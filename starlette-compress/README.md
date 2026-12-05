@@ -43,6 +43,8 @@ client's `Accept-Encoding` header.
 
 ### FastAPI
 
+With FastAPI installed in the same environment, add the middleware to your app:
+
 ```py
 from fastapi import FastAPI
 from starlette_compress import CompressMiddleware
@@ -61,11 +63,11 @@ async def homepage():
 
 ### Changing minimum response size
 
-`minimum_size` applies to an ordinary one-shot body: a terminal first body
-message below the threshold is forwarded unchanged. Once an ordinary response
-sends `more_body=True`, compression begins without buffering to reach the
-threshold, even if the entire response is small. Streaming-registered types
-(e.g. `text/event-stream`) bypass the threshold for one-shot bodies too.
+For types outside `streaming_content_types`, the middleware skips compression
+when a single body message is smaller than `minimum_size` bytes. If the first
+body message has `more_body=True`, the middleware does not wait to reach the
+threshold before compressing. Types in `streaming_content_types` (such as
+`text/event-stream`) bypass the threshold even for a single body message.
 Negative values raise `ValueError` at setup.
 See the [constructor reference](starlette_compress/__init__.py) for defaults.
 
@@ -149,7 +151,9 @@ app = Starlette(
 )
 ```
 
-NDJSON / JSONL are not registered by default. Opt in for compressed,
+### Streaming NDJSON and JSON Lines
+
+NDJSON and JSON Lines types are not registered by default. Opt in for compressed,
 incremental line delivery via `streaming_content_types` (types passed here are
 automatically included in `content_types`):
 
@@ -203,8 +207,9 @@ ordinary bodies below threshold. Raw pathsend forwarding preserves the
 original headers.
 
 Ordinary streams have no per-message flush guarantee; include a type in
-`streaming_content_types` (see [Server-sent events (SSE)](#server-sent-events-sse))
-for incremental delivery. Omitted `more_body` means `False`. Media types are
+`streaming_content_types` for incremental delivery, as in the
+[NDJSON and JSON Lines example](#streaming-ndjson-and-json-lines).
+Omitted `more_body` means `False`. Media types are
 normalized case-insensitively when the middleware is constructed.
 
 `http.response.pathsend` is forwarded uncompressed when it is the first

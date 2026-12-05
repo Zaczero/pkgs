@@ -1,6 +1,6 @@
 # Compare PostgreSQL drivers on the same application work
 
-Compare Gres, asyncpg and Psycopg 3's async interface on one PostgreSQL server over a Unix socket. [The worker](workloads.py) shows the actual calls each driver makes; there is no driver-neutral query layer in the timed code. The [benchmarks page](../docs/benchmarks.md) publishes one complete collection.
+Compare Gres, asyncpg and Psycopg 3's async interface on one PostgreSQL server over a Unix socket. The [workloads](workloads.py) call each driver directly, without an abstraction layer. See the [benchmark results](https://gres.monicz.dev/benchmarks/) for the measured environment and driver versions.
 
 | Case | Timed result | Correctness check outside the timer |
 | --- | --- | --- |
@@ -33,21 +33,21 @@ python gres/bench/benchmark.py collect .cache/gres-comparison --wheel "$GRES_WHE
 python gres/bench/benchmark.py report .cache/gres-comparison
 ```
 
-`--rounds` sets how many times the six driver orders repeat (default 2, twelve blocks); the published collection uses `--rounds 6`. On a shared host, pin the PostgreSQL server and the collector to separate idle cores, for example with `taskset`: the manifest records both CPU sets and visible cgroup v2 CPU quotas, including limits shared between processes. Use the same client and database placement and bandwidth for all collections in a report. A PgBouncer process can share the database CPU; its socket and CPU set are recorded separately. Reports can be rendered for a subset of workloads. Publishing requires the full single-process collection, individual read timings, memory measurements and the eight-process comparison.
+`--rounds` sets how many times the six driver orders repeat (default: two rounds, or twelve blocks). The published single-process comparisons use six rounds. On a shared host, pin PostgreSQL and the collector to separate idle cores, for example with `taskset`. Use the same CPU sets and quotas for the client and database in every collection you plan to report together. A PgBouncer process can share the database's cores. The manifest records CPU sets and visible cgroup v2 CPU quotas, including shared limits.
 
 `--processes N` runs N copies of each driver's workload at once in every block, to compare overlapping application processes on the same client CPUs. The published page adds such a collection with `report MAIN --saturated SATURATED`, which requires the same measured software; `--rounds 2 --processes 8` measures eight client **processes**, not necessarily eight CPUs. Their batch times under contention are not aggregate throughput. A multi-process block omits memory, since its copies share the host.
 
-The output directory must be new. Add `--case lookup` to collect just the relational lookup; repeat `--case` to select several. GeoArrow requires `--gometry-wheel` so all three drivers use the same verified geometry code. A failed equivalence check or mismatched installation stops collection. A partial file remains inspectable but cannot generate a comparison. Keep the wheels, environment lock or `pip freeze`, raw files and generated tables together.
+The output directory must be new. Add `--case lookup` to collect just the relational lookup; repeat `--case` to select several. GeoArrow requires `--gometry-wheel` so all three drivers use the same geometry library. A result mismatch or a different installed wheel stops collection. You can inspect incomplete measurements, but `report` will not compare them. Keep the wheels, environment lock or `pip freeze`, raw files and generated tables together if you need to repeat the run.
 
 To compare individual read latency, collect `--case lookup-latency --rounds 6` in a separate directory with the same wheel, CPU placement and server. Pass that directory as `report MAIN --latency LATENCY` (optionally alongside `--saturated SATURATED`). After the uninstrumented batch timings, each worker times three passes over the same 128 keys, checking the typed row outside each timer. The latency chart shows the median of the process medians and the median of their inclusive 95th percentiles; individual calls are not independent process replicates.
 
-To publish the complete page, set `MAIN`, `LATENCY` and `SATURATED` to those three collection directories. For a profile-guided wheel, set `PGO_RECEIPT` to the matching profile-use `.build.json` or tagged `release.json`:
+To regenerate the full report, set `MAIN`, `LATENCY` and `SATURATED` to the single-process, latency and eight-process collection directories. Include both inventory deployments. For a profile-guided wheel, set `PGO_RECEIPT` to the matching profile-use `.build.json` or tagged `release.json`:
 
 ```sh
 python gres/bench/benchmark.py report "$MAIN" --latency "$LATENCY" --saturated "$SATURATED" --deployments "$DIRECT" "$PGBOUNCER" --pgo-receipt "$PGO_RECEIPT" --publish gres
 ```
 
-Omit `--pgo-receipt` for an ordinary build. The report updates `bench/published.md`, which contains the charts and tables, and the throughput summary in `README.md`, which the docs home page includes. Raw measurements and local statistics stay in the collection directories. A partial suite or a receipt for another wheel is rejected before publication.
+Omit `--pgo-receipt` for an ordinary build. `--publish gres` overwrites `gres/bench/published.md` and the throughput summary in `gres/README.md`; it does not deploy a site. Raw measurements and statistics stay in the collection directories. The command rejects incomplete reports and receipts for a different wheel.
 
 ## Interpret the results
 
@@ -69,21 +69,16 @@ The [training plan](pgo/adapter.py) weights **completed application calls**.
 Out of 10,000 calls the design mix is 5,000 ordinary typed reads, 1,600 prepared
 reads, 3,300 pooled checkouts with a query, 75 committed 2,048-row inserts,
 15 binary COPY operations of 8,192 rows, and 10 Arrow streams of 4,096 nullable
-PostGIS points. These are engineering weights, not an estimate of customer
-traffic. A batch or stream counts once, not once per row. Weights apply after
-normalizing for the number of completed calls collected in each process.
+PostGIS points. A batch or stream counts once, not once per row. Weights apply
+after normalizing for the number of completed calls collected in each process.
 
-For native qualification, put `initdb`, `pg_ctl`, `postgres`, and `psql` from
+To build a wheel with the same profile settings, put `initdb`, `pg_ctl`, `postgres`, and `psql` from
 the same PostgreSQL 19.0 and PostGIS 3.7.0 installation on `PATH` and use the [shared wheel
 build, collection and verification commands](../../tools/pgo.md#local-qualification)
-with `gres` as the package. Run as a non-root user. The optimized wheel must
-read UUID keys and uncached statements, materialize a large result, complete
-transactional inserts and COPY, and stream spatial rows with their coordinates,
-SRIDs and nulls intact. The downstream package tests also exercise that wheel.
+with `gres` as the package. Run as a non-root user.
 
 Training focuses on established connections, not connection startup or TLS
-negotiation. Compare changes to the corpus on separate read and batch fixtures;
-profile coverage alone does not establish a latency or throughput improvement.
+negotiation.
 
 ## Measure individual Gres operations
 

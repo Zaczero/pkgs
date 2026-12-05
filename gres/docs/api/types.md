@@ -4,7 +4,7 @@ description: Reference for PostgreSQL value types, ranges, arrays, vectors, and 
 
 # Types and adapters
 
-[Types and adapters](../guide/types.md) explains when each representation applies.
+Look up the Python types Gres uses for PostgreSQL values, along with options for decoding and custom conversion. See the [types and adapters guide](../guide/types.md) for the PostgreSQL-to-Python mappings.
 
 ## Decoding and adapters
 

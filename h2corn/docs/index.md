@@ -14,23 +14,22 @@ hide:
 
 # The fastest ASGI server for Python
 
-Built in Rust. Ready for HTTP/2, HTTP/1.1, WebSockets, direct TLS, and gRPC.
+h2corn serves Python ASGI applications over HTTP/2 and HTTP/1.1, with WebSockets, direct TLS, and gRPC support. See [installation requirements](installation.md#requirements) for supported Python runtimes.
 
-Up to **36× the throughput** of [Uvicorn](https://www.uvicorn.org/), [Hypercorn](https://hypercorn.readthedocs.io/), and [Gunicorn](https://gunicorn.org/). [Explore the benchmarks](benchmarks.md).
-
-[Get started](installation.md){ .md-button .md-button--primary }
+[Install h2corn](installation.md){ .md-button .md-button--primary }
+[Quickstart](quickstart.md){ .md-button }
 [User guide](guide/index.md){ .md-button }
 
 </div>
 
 <div class="grid cards" markdown>
 
--   :material-flash:{ .lg .middle } **Native protocol core**
+-   :material-flash:{ .lg .middle } **ASGI and gRPC**
 
     ---
 
-    HTTP framing, TLS, and stream multiplexing run in Rust. Connect, native
-    gRPC, and gRPC-Web applications use the same ASGI boundary.
+    Run your Python web app or serve Connect, native gRPC, and gRPC-Web
+    endpoints through ASGI. HTTP framing, TLS, and multiplexing run in Rust.
 
     [:octicons-arrow-right-24: ASGI surface](asgi.md) ·
     [gRPC and Connect](guide/grpc.md)
@@ -53,7 +52,7 @@ Up to **36× the throughput** of [Uvicorn](https://www.uvicorn.org/), [Hypercorn
     scaling, worker recycling, heartbeats, and bounded graceful shutdown.
 
     [:octicons-arrow-right-24: Operations](guide/operations.md) ·
-    [Configuration](configuration.md)
+    [Configuration](configuration.md) · [Support](about/support.md)
 
 </div>
 
@@ -61,10 +60,10 @@ Up to **36× the throughput** of [Uvicorn](https://www.uvicorn.org/), [Hypercorn
 
 ## Benchmarks
 
-Serving the same [Starlette](https://www.starlette.io/) application on one
-worker, h2corn delivered **116,913 req/s** — **10×** [Gunicorn](https://gunicorn.org/),
-**15×** [Uvicorn](https://www.uvicorn.org/), and **36×**
-[Hypercorn](https://hypercorn.readthedocs.io/).
+For an HTTP/1.1 text response from the same [Starlette](https://www.starlette.io/)
+app over loopback TCP, h2corn served a median of **116,913 requests/s** with one
+worker on standard `asyncio`: **10×** [Gunicorn](https://gunicorn.org/), **15×**
+[Uvicorn](https://www.uvicorn.org/), and **36×** [Hypercorn](https://hypercorn.readthedocs.io/).
 
 <picture>
   <source media="(max-width: 600px)" srcset="assets/benchmarks/benchmark_http_1_get_1_worker-loopback-narrow.svg">

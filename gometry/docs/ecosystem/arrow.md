@@ -87,8 +87,8 @@ print("IDs:", list(restored.ids))
 print("rank type:", table.schema.field("rank").type)
 ```
 
-Input buffers are snapshotted at admission, so later changes to the producer
-cannot change the features. Replacements share unchanged columns. Whole-column
+Import copies input buffers, so later changes to the producer cannot change the
+features. Replacements share unchanged columns. Whole-column
 and contiguous-window exports share compatible owned buffers; gathers may
 allocate. Use `features.materialize()` to detach a small selection from its
 larger backing storage.
@@ -99,7 +99,7 @@ the original reader. The complete Space is resolved from the schema, explicit
 `space=`/`crs=`/`epoch=`/`model=` hints, or the first batch's present geometry
 records before that batch is yielded. Each later batch must agree.
 Use `interior="left"` or `"smaller"` to select the geographic ring convention
-for every batch; omission uses directed-left admission.
+for every batch. By default, the interior is on the left of the directed ring.
 
 An empty or all-missing first batch with no declared CRS commits an unreferenced
 Space immediately. If a later batch contains EWKB SRIDs, it fails before being
@@ -309,8 +309,8 @@ structures, pointer tables, readable spans, capsule names, and release-callback
 rules; a provider that forges pointers or capacities is outside this boundary.
 Native producers must keep exported memory valid and its addressed contents
 quiescent until release; PyArrow objects must not be modified during
-`from_arrow`. Copying a foreign span gives gometry ownership after capture but
-does not synchronize a producer that writes during the copy.
+`from_arrow`. Once the copy is complete, later changes do not affect the
+result; copying does not make concurrent writes safe.
 
 Gometry copies and validates imported geometry buffers, rejecting malformed
 schemas, offsets, validity data, encodings, and non-finite coordinates.
@@ -320,8 +320,8 @@ limits are documented in [Security & untrusted input](../about/security.md).
 ## CRS as PROJJSON, epoch and exact identity as gometry extensions
 
 The GeoArrow extension metadata writes the CRS as **PROJJSON** — GeoArrow's
-recommended encoding, and the one [GeoParquet](https://geoparquet.org/) 1.1
-requires when columns land in a lakehouse. Gometry also writes
+recommended encoding and the one [GeoParquet](https://geoparquet.org/) 1.1
+requires for its `crs` field. Gometry also writes
 `gometry:crs_definition`, a namespaced string containing the exact CRS
 definition stored by the producer. Its readers restore that exact identity only
 after verifying that it describes the standard PROJJSON CRS. External

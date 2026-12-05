@@ -100,9 +100,8 @@ IsolationLevel = Literal[
 class Executor(SessionResource):
     """SQL execution interface shared by pools, connections, and transactions.
 
-    Accept an `Executor` when a helper issues statements without owning commit or
-    close authority. Gres provides every implementation; the class is not
-    constructed directly.
+    Type a query helper's parameter as `Executor` so callers can pass a pool,
+    connection, or transaction. Do not construct `Executor` directly.
 
     Positional parameters use `$1`, `$2`, ... and named parameters use `$name`
     with a mapping. Common keyword options across query methods:
@@ -776,9 +775,10 @@ class Executor(SessionResource):
         fetch_size: int | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> AsyncGenerator[ArrowStream, None]:
-        """Read owning Arrow record batches; the stream schema is available on context entry.
+        """Read Arrow record batches that remain valid after the stream closes.
 
-        PostGIS columns arrive as GeoArrow: a column declared with one geometry kind uses
+        The schema is available when you enter the context. PostGIS columns
+        arrive as GeoArrow: a column declared with one geometry kind uses
         that kind's native layout, any other column `geoarrow.wkb`, with the CRS of the
         column's SRID (or of its first non-NULL value when the column declares none).
         A value in another CRS raises `DecodingError`. `geometry='exact'` keeps each

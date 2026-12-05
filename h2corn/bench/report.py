@@ -86,7 +86,7 @@ def render_accessible_results(record: dict[str, Any]) -> str:
             if rpc
             else record.get('rate_unit', 'Sessions/s' if websocket else 'Requests/s')
         ),
-        'Blocks',
+        'Trials',
         *(['Median complete RPC/s'] if message_rate else []),
         *(['Median completed RPCs/trial'] if rpc else []),
         f'p50 {duration} (ms)',
@@ -100,6 +100,10 @@ def render_accessible_results(record: dict[str, Any]) -> str:
     ]
     contrasts = record.get('paired_contrasts', {})
     names = record.get('requested_servers', list(results))
+    reason_labels = {
+        'calibration-limited': 'calibration rates did not stabilize',
+        'insufficient paired blocks': 'too few paired trials',
+    }
     for name in names:
         if name not in results:
             status = (
@@ -118,8 +122,8 @@ def render_accessible_results(record: dict[str, Any]) -> str:
         if name in contrasts:
             contrast = contrasts[name]
             comparison = contrast['decision']
-            if contrast.get('decision_reason'):
-                comparison += f' ({contrast["decision_reason"]})'
+            if reason := contrast.get('decision_reason'):
+                comparison += f' ({reason_labels.get(reason, reason)})'
         percentiles = result['latency_percentiles']
         cells = [
             record.get('stack_labels', {}).get(name, name),
@@ -135,8 +139,6 @@ def render_accessible_results(record: dict[str, Any]) -> str:
             comparison,
         ]
         rows.append('| ' + ' | '.join(cells) + ' |')
-    if record.get('look_history'):
-        rows.extend(['', f'Collection: {record["stopped"]}.'])
     return '\n'.join(rows) + '\n'
 
 
@@ -299,19 +301,14 @@ def _plot_results(
     else:
         latency.set_title('Latency data unavailable')
 
-    sampling = (
-        f'\nSampling: {record["duration"]} load · {record["warmup_duration"]} warmup · '
-        f'{record["planned_trials"]} production blocks · calibration excluded'
-    )
-    if record.get('look_history'):
-        sampling += f' · {record["stopped"]}'
+    sampling = f'\nEach trial: {record["warmup_duration"]} warmup, then {record["duration"]} measured'
     calibration_note = (
-        ' · calibration-limited; comparisons inconclusive'
+        '\nInconclusive: calibration rates did not stabilize'
         if record.get('calibration_limited')
         else ''
     )
     footer = (
-        'Bars: median rate · Dots: fresh-start production blocks · Whiskers: observed range'
+        'Bars: median rate · Dots: individual trials · Whiskers: observed range'
         + sampling
         + calibration_note
         + (
@@ -319,7 +316,7 @@ def _plot_results(
             if record.get('benchmark_family') == 'grpc'
             else '\nLatency: median trial percentiles'
         )
-        + ' · PSS: maximum of initial, 1s periodic, and final samples; decimal MB\n'
+        + ' · PSS: peak sampled memory (decimal MB)\n'
         + textwrap.fill(record.get('workload', ''), width=55 if narrow else 110)
     )
     if narrow:

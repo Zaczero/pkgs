@@ -671,15 +671,14 @@ selected surface and the complete represented support, including retained
 curves and selected polygon interiors.
 
 `tolerance` is an absolute optimization-accuracy target in the radius units.
-Omission selects a scale-aware target; zero requests the highest useful
-accuracy under the numerical and work limits. It is a practical target, not a
-per-call certificate of the exact global optimum. `polylabel` remains a
-separate approximate label-placement search.
+If omitted, the target depends on the scale of the input. Zero asks for the
+best accuracy the numerical and work limits allow; it does not guarantee an
+exact global optimum. Use [`polylabel`][gometry.Geometry.polylabel] for
+approximate label placement instead.
 
-Call `.to_geometry()` when you need a geometry realization. It uses the retained
-solution rather than repeating the optimization; a Polygon or Point result
-keeps the source Space and epoch. The realization is a separate approximation
-of the numerical disk, not a new optimization.
+Call [`Circle.to_geometry`][gometry.Circle.to_geometry] to convert the solved
+disk into a Polygon or Point. It approximates the disk in the source Space and
+epoch without solving for the circle again.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm

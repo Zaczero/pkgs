@@ -342,12 +342,11 @@ suitable for `json.dumps` **only when every property value is JSON-serializable*
 (strings, numbers, bools, `None`, and nested lists/dicts of those) — arbitrary
 Python objects in `properties` raise `TypeError` at dump time.
 
-`to_geojson` honors
-the WGS84 contract on the way out too: transform with
-[`to_space(Space(crs=4326, model="planar"))`][gometry.Geometry.to_space] first if your
-geometry is in another frame.
-For CRS-free geometry, the same contract assumes that the stored coordinates
-already are WGS84 longitude/latitude.
+`to_geojson` writes WGS84 longitude/latitude and raises `CRSError` for
+geometry in another CRS. Transform it first with
+[`to_space(Space(crs=4326, model="planar"))`][gometry.Geometry.to_space].
+If the geometry has no CRS, the writer assumes its coordinates are already
+WGS84 longitude/latitude.
 
 Pass one mapping to broadcast shared metadata across every row (each feature gets
 an independent outer dictionary), or pass an aligned iterable of mappings/`None`.
@@ -363,22 +362,23 @@ Pickle applies to durable public value and container types: [`Geometry`][gometry
 [`S2Cell`][gometry.S2Cell].
 Their CRS, epoch, and Z/M metadata remain intact through pickle.
 
-The same value
-protocol supports [`multiprocessing`](https://docs.python.org/3/library/multiprocessing.html),
-[`concurrent.futures`](https://docs.python.org/3/library/concurrent.futures.html), joblib, and cache
-storage; [`copy`](https://docs.python.org/3/library/copy.html#copy.copy)/[`deepcopy`](https://docs.python.org/3/library/copy.html#copy.deepcopy) use it as well.
+Use these values with tools that serialize through pickle, such as
+[`multiprocessing`](https://docs.python.org/3/library/multiprocessing.html),
+[`concurrent.futures`](https://docs.python.org/3/library/concurrent.futures.html),
+joblib, and pickle-backed caches.
 
 Spatial indexes and prepared
 geometries serialize durable input state and rebuild derived acceleration
-structures when loaded. [`Coordinates`][gometry.Coordinates] is picklable as an owner-retaining
-view, preserving its selected layout and flattened row indexes; iterator types
-are not picklable. [`GeometryParts`][gometry.GeometryParts] is picklable as an
-immutable parent view; it is reconstructed from its geometry when unpickled.
+structures when loaded. A pickled [`Coordinates`][gometry.Coordinates] view
+keeps its selected layout and flattened row indexes.
+[`GeometryParts`][gometry.GeometryParts] is restored from its parent geometry.
+Iterators cannot be pickled.
 
-Both `copy.copy(features)` and `copy.deepcopy(features)` share the admitted
-immutable geometry, property and ID storage. Neither operation needs to walk
-every row. Use `features.materialize()` when a small selection should stop
-retaining its larger parent buffers.
+Both [`copy.copy(features)`](https://docs.python.org/3/library/copy.html#copy.copy)
+and [`copy.deepcopy(features)`](https://docs.python.org/3/library/copy.html#copy.deepcopy)
+share immutable geometry, property, and ID storage without visiting each row.
+Use `features.materialize()` if a small selection should no longer keep its
+larger parent buffers alive.
 
 On Python 3.13 and newer, `copy.replace` works with both `Feature` and `Features`.
 It shares omitted fields and validates replacement values. An explicit `None`

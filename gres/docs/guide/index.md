@@ -4,7 +4,7 @@ description: Overview of the Gres guides — connections, queries, SQL compositi
 
 # Guide
 
-Signatures and defaults live in the [API reference](../api/index.md).
+Use these guides to connect Gres to your database, run queries, and work with PostgreSQL types. Look up signatures and defaults in the [API reference](../api/index.md).
 
 | Guide | Topic |
 | --- | --- |

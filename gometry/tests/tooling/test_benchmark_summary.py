@@ -479,7 +479,7 @@ def test_summary_distinguishes_harness_commit_from_unbound_producer_commit() -> 
         },
     )
 
-    assert any('Benchmark harness commit: `12345678`' in line for line in lines)
+    assert any('/tree/12345678abcdef/gometry/benches)' in line for line in lines)
     assert any(
         'producer source commit: unknown (producer source is not commit-bound).' in line
         for line in lines

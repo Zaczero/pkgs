@@ -46,6 +46,7 @@ DOMAIN_ORDER = (
 PRACTICAL_EQUIVALENCE_MARGIN = 0.03
 DEFAULT_BOOTSTRAP_SEED = 20_260_824
 SMOKE_BANNER = 'Smoke/debug run — not publishable release evidence.'
+_PROJECTION_FOOTNOTE = '‡ gometry uses built-in projection formulas for these CRS pairs. Other pairs may use PROJ.'
 SAMPLING_PLAN_ARTIFACT = 'sampling-plan.json'
 
 
@@ -1218,15 +1219,19 @@ def render(
         lines.extend((f'> **{SMOKE_BANNER}**', ''))
     if environment is not None and any(environment.values()):
         lines.extend(('<!-- --8<-- [start:environment] -->', ''))
-        commit = environment.get('harness_commit') or 'unknown'
         lines.extend((
             '## Run environment',
             '',
             f'Measured on {environment.get("cpu_model") or "an unknown CPU"} with Linux '
             f'{environment.get("kernel") or "unknown"} and CPython '
-            f'{environment.get("python") or "unknown"}. Benchmark harness commit: '
-            f'`{commit[:8]}`.',
+            f'{environment.get("python") or "unknown"}.',
         ))
+        if commit := environment.get('harness_commit'):
+            lines.extend((
+                '',
+                '[Benchmark code for these measurements]'
+                f'(https://github.com/Zaczero/pkgs/tree/{commit}/gometry/benches).',
+            ))
         if include_producer:
             producer_commits: set[str] = set()
             producer_unknown = False
@@ -1327,9 +1332,7 @@ def render(
     if any('geodesic' in row.meta.footnotes for row in rows):
         lines.append('† geodesic/ellipsoidal metric.')
     if any('in_core' in row.meta.footnotes for row in rows):
-        lines.append(
-            '‡ gometry uses its admitted in-core projection path; this is not a claim about arbitrary CRS transforms.'
-        )
+        lines.append(_PROJECTION_FOOTNOTE)
     lines.extend(('', '<!-- --8<-- [end:comparisons] -->'))
     reference_rows = [row for row in rows if 'reference' in row.meta.footnotes]
     lines.extend(('', '<!-- --8<-- [start:references] -->', ''))

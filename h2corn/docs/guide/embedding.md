@@ -20,12 +20,12 @@ Running `python embedded.py` prints `embedded request: 200`.
 
 ## Readiness, ephemeral ports, and shutdown
 
-- **[`wait_started()`][h2corn.Server.wait_started]** resolves after listeners are bound and lifespan startup completes. Startup errors and early shutdowns propagate to current waiters; only success is sticky. Waiters may run on any thread's event loop.
+- **[`wait_started()`][h2corn.Server.wait_started]** waits for the server to bind its listeners, finish lifespan startup, and begin accepting connections. It returns immediately while the server is ready. Startup errors and shutdown before readiness reach the calls already waiting. You can wait on another thread's event loop.
 - **[`addresses`][h2corn.Server.addresses]** exposes the resolved listener strings once bound; multiple `port=0` TCP listeners share one kernel-assigned port.
-- **[`shutdown()`][h2corn.Server.shutdown]** is thread-safe and returns immediately; `serve()` owns the drain wait. Cooperative requests get [`timeout_graceful_shutdown`](../configuration.md#option-timeout_graceful_shutdown) seconds, followed by a second budget for cancellation cleanup. Blocking synchronous Python code cannot be preempted in-process; if a request outlives both budgets, `serve()` raises `RuntimeError`, [`is_draining`][h2corn.Server.is_draining] stays true, and lifespan shutdown waits for release. Use supervised workers when a hard kill bound is required.
+- **[`shutdown()`][h2corn.Server.shutdown]** is thread-safe and returns immediately. Await `serve()` for the result of shutdown. Active requests have up to [`timeout_graceful_shutdown`](../configuration.md#option-timeout_graceful_shutdown) seconds to finish, followed by the same amount of time for cancellation cleanup. h2corn cannot interrupt blocking synchronous Python code in an embedded worker. If requests outlive both deadlines, `serve()` raises `RuntimeError` and [`is_draining`][h2corn.Server.is_draining] stays true; lifespan shutdown waits for the requests to finish. Use supervised workers when you need the server to kill workers that miss the deadline.
 
 ## Lifecycle
 
-- **Sequential reuse**: once `serve()` finishes and all requests and lifespan shutdown have released (`is_draining` is false), the same `Server` can `serve()` again.
+- **Sequential reuse**: after `serve()` finishes, wait until `is_draining` is false before starting the same server again.
 - **Concurrent calls rejected**: a second `serve()` while active or draining raises `RuntimeError`.
 - **Task cancellation**: cancelling the `serve()` task runs the same bounded graceful drain as `shutdown()` and re-raises `CancelledError` when it settles or times out (never the over-budget `RuntimeError`).

@@ -40,7 +40,7 @@ class ConnectionTarget:
 
 @dataclass(frozen=True, slots=True)
 class PasswordRequest:
-    """An admitted server password challenge, before any response is sent."""
+    """The server's password challenge before Gres sends credentials."""
 
     target: ConnectionTarget
     mechanism: Mechanism
@@ -56,7 +56,13 @@ class OAuthDiscovery:
 
 @dataclass(frozen=True, slots=True)
 class OAuthRequest:
-    """Bearer token request for one endpoint, with metadata only after deliberate discovery."""
+    """A bearer token request for one endpoint.
+
+    `discovery` is `None` at the start of an authentication attempt. Return
+    `None` to request discovery from PostgreSQL. If the server supplies valid
+    metadata, Gres calls the provider again with the discovery URL and optional
+    scope. Returning `None` again fails the connection with `ConfigurationError`.
+    """
 
     target: ConnectionTarget
     discovery: OAuthDiscovery | None
@@ -72,7 +78,7 @@ class KeyPasswordRequest:
 KeyPasswordProvider: TypeAlias = Callable[[KeyPasswordRequest], Awaitable[str | bytes]]
 """Async callback returning the passphrase for an encrypted `sslkey`."""
 OAuthProvider: TypeAlias = Callable[[OAuthRequest], Awaitable[str | None]]
-"""Async callback returning an OAuth bearer token, or `None` to request server discovery metadata."""
+"""Async callback returning a bearer token, or `None` on a request without discovery metadata to start discovery."""
 PasswordProvider: TypeAlias = Callable[[PasswordRequest], Awaitable[str]]
 """Async callback returning a password when the server challenges with a password mechanism."""
 

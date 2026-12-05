@@ -38,9 +38,8 @@ impl RectCoverSpec for TileCoverSpec {
 ///
 /// zoom : int
 ///     Tile zoom (``0``-``29``; finer at higher values).
-///     Tile rectangles use their emitted binary64 boundaries; this is a
-///     representational contract rather than exact ideal-transcendental
-///     Web Mercator arithmetic.
+///     Coverage uses the tile boundaries returned as binary64 coordinates.
+///     Independently calculated Web Mercator bounds can round differently.
 ///
 /// cell_rule : {'within', 'center', 'overlap', 'bbox'}, default 'overlap'
 ///     Which cells to materialize. ``'within'`` selects cells entirely inside;

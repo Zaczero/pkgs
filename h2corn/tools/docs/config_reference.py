@@ -70,8 +70,4 @@ def python_constructor_description() -> str:
         for option in config_options()
     ):
         raise RuntimeError('Config option reference expects keyword-only fields')
-    return (
-        '`Config(...)` takes keyword-only options. Each entry lists the accepted '
-        'Python input type, the normalized stored type, and any conversion the '
-        'constructor applies.'
-    )
+    return '`Config(...)` takes keyword-only options.'

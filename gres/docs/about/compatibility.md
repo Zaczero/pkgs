@@ -4,13 +4,17 @@ description: Python, PostgreSQL, platform and connection-pooler compatibility fo
 
 # Compatibility
 
+Check which Python runtimes, PostgreSQL versions, and connection poolers you can use with Gres.
+
 ## Python
 
 Gres supports CPython 3.11 and newer, including free-threaded builds, in the main interpreter only. Subinterpreters and other Python implementations are not supported. Each connection and pool belongs to the asyncio event loop that opened it.
 
 ## PostgreSQL
 
-Continuous integration uses PostgreSQL 19.0 with PostGIS 3.7.0 on Linux, macOS and Windows, and also exercises pgvector on Linux and macOS. Older PostgreSQL releases are untested. Gres speaks protocol 3: by default it requests 3.2 and accepts a server's downgrade to 3.0 rather than rejecting the server by release number. [Requiring protocol 3.2](../guide/connections.md#lifecycle-and-timeouts) disables that downgrade. [OAuth authentication](../guide/connections.md#oauth-bearer-tokens) requires a server that offers it; PostgreSQL added it in 18.
+Gres is tested with PostgreSQL 19.0 and PostGIS 3.7.0 on Linux, macOS and Windows, and with pgvector on Linux and macOS. Older PostgreSQL releases are untested.
+
+Gres requests protocol 3.2 and can fall back to 3.0. [Requiring protocol 3.2](../guide/connections.md#lifecycle-and-timeouts) disables that fallback. [OAuth authentication](../guide/connections.md#oauth-bearer-tokens) requires server support, available in PostgreSQL 18 and later.
 
 Extension types are supported when the extension is installed in the database:
 

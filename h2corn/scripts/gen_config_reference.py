@@ -75,7 +75,7 @@ def _option_section(option: ConfigOption) -> str:
         f'| **Python input** | {_format_type_cell(python_input_type(option))} |',
         f'| **Normalized value** | {_format_type_cell(stored_type(option.name))} |',
         f'| **CLI** | {_format_cli(option)} |',
-        f'| **Env** | `{option.env_var}` |',
+        f'| **Environment variable** | `{option.env_var}` |',
         f'| **TOML key** | `{option.name}` |',
     ]
     if meta.normalize.__doc__:
@@ -100,17 +100,17 @@ def _intro_section() -> str:
         'description: Every h2corn server option with its CLI flag, environment variable, TOML key, default, precedence, and operational conditions.\n'
         '---\n\n'
         '# Configuration\n\n'
-        'Every server option accepts CLI (`h2corn`), environment (`H2CORN_*`), '
-        'and TOML (`--config` or `H2CORN_CONFIG`) inputs with precedence '
-        '**CLI > environment > TOML > defaults**.\n\n'
+        'Set server options with `h2corn` flags, `H2CORN_*` environment '
+        'variables, or a TOML file selected by `--config` or `H2CORN_CONFIG`. '
+        'Flags override environment variables, which override the TOML file. '
+        'Unset options use their defaults.\n\n'
         '`--host` / `--port` and `H2CORN_HOST` / `H2CORN_PORT` are shortcuts for '
-        'one TCP listener and cannot be combined with `bind`. Command-only CLI '
-        'controls are listed [below](#command-only-cli-controls).\n\n'
+        'one TCP listener. See [`--host`](#command-host) and [`--port`](#command-port) '
+        'for how they interact with `bind`.\n\n'
         + python_constructor_description()
-        + ' Integer and boolean fields require exact built-in `int`/`bool` values '
-        'without coercion; non-trivial conversions are noted per option. Direct '
-        'construction does not read CLI flags, environment variables, or TOML '
-        'files.\n\n'
+        + ' Pass built-in `int` or `bool` values to integer or boolean options, '
+        'not strings. The constructor does not read flags, the environment, '
+        'or a TOML file.\n\n'
         '## Option index\n\n'
         '<div class="option-index" markdown>\n\n'
     )
@@ -130,12 +130,11 @@ def _index_table() -> str:
 def _factories_section() -> str:
     return (
         '## Building a `Config` programmatically\n\n'
-        '`Config` is a frozen dataclass; instantiate it directly or use '
-        '[`Config.from_env()`][h2corn.Config.from_env], '
-        '[`Config.from_mapping()`][h2corn.Config.from_mapping], or '
-        '[`Config.from_toml()`][h2corn.Config.from_toml]. Each option entry '
-        'above gives its keyword-only Python input and normalized value types. '
-        'See the [Config API reference](api/config.md) for helper signatures.\n\n'
+        'A [`Config`][h2corn.Config] cannot be changed after construction. '
+        'To load options from another source, use '
+        '[`Config.from_env()`][h2corn.Config.from_env] for environment variables, '
+        '[`Config.from_mapping()`][h2corn.Config.from_mapping] for a mapping, or '
+        '[`Config.from_toml()`][h2corn.Config.from_toml] for a TOML file.\n\n'
     )
 
 
@@ -145,10 +144,10 @@ def _command_only_section() -> str:
     parser = build_parser(Config(), None)
     entries: list[str] = []
     meanings = {
-        'config': 'Select the TOML file; `H2CORN_CONFIG` selects the same file.',
-        'factory': 'Construct an application on each running request loop using the zero-argument target.',
-        'app_dir': 'Import the target from this directory.',
-        'env_file': 'Load application environment before import.',
+        'config': 'Read server options from this TOML file. Overrides `H2CORN_CONFIG`.',
+        'factory': 'Call the target with no arguments to create an application on each request loop.',
+        'app_dir': 'Import the target from this directory instead of the current directory.',
+        'env_file': 'Load application variables before importing the target. Existing environment variables are not overwritten.',
         'reload': 'Watch application files and restart one development worker.',
         'reload_dir': 'Add a development reload directory; repeatable.',
         'reload_include': 'Add a development reload glob; repeatable.',
@@ -157,8 +156,8 @@ def _command_only_section() -> str:
         'print_config': 'Print the fully resolved configuration, then exit.',
         'version': 'Print the installed h2corn version, then exit.',
         'help': 'Print command help, then exit.',
-        'host': 'TCP host convenience input for `bind`; `H2CORN_HOST` is equivalent when `H2CORN_BIND` is unset.',
-        'port': 'TCP port convenience input for `bind`; `H2CORN_PORT` is equivalent when `H2CORN_BIND` is unset.',
+        'host': 'Change the host of a single TCP listener. Do not combine with `--bind` on the command line. `H2CORN_HOST` applies only when `H2CORN_BIND` is unset.',
+        'port': 'Change the port of a single TCP listener. Do not combine with `--bind` on the command line. `H2CORN_PORT` applies only when `H2CORN_BIND` is unset.',
     }
     seen: set[str] = set()
     for action in parser._actions:

@@ -6,20 +6,20 @@ hide:
 
 # Benchmarks
 
+Compare Gres, asyncpg, and Psycopg on the same workloads over a local PostgreSQL Unix socket. These results do not include network or TLS latency.
+
 --8<-- "bench/published.md"
 
 ## Measurement method {#measurement-method}
 
-Each block runs the drivers in fresh processes. Every round uses all six driver
-orders. Each process warms up once, then times three batches. Batch results show
-the median of the block medians; individual-read latency is measured separately.
-Setup and correctness checks are outside the timer. Ratios divide peer time by
-Gres time within a block; intervals apply to individual comparisons.
+Each block runs all three drivers in fresh processes. Each round covers all six
+driver orders. A process warms up once, then times three batches; setup and
+correctness checks are outside the timer.
 
-The eight clients share the same CPU allocation as the one-process run. See
-[Test environment](#environment) for the recorded placement. Each eight-process
-block includes 24 batch timings per driver. The results are per-batch times
-under contention, not aggregate throughput.
+Batch results show the median of the block medians. To compare drivers, divide
+each peer's time by Gres's time within the same block. Confidence intervals
+apply to each comparison separately. The eight-process test uses the same CPUs
+as the one-process test and collects 24 batch timings per driver per block.
 
 ### Workload notes {#workloads}
 
@@ -29,10 +29,10 @@ under contention, not aggregate throughput.
 - **Bulk writes** use temporary tables. Timings include client encoding and acknowledged commit, not durable table writeback.
 - **Spatial exports** return the same points as EWKB or GeoArrow. The EWKB query calls `ST_AsEWKB` on the server and times fetching `(id, bytea)` tuples; it does not measure geometry-object decoding. Gres produces GeoArrow directly; asyncpg and Psycopg read through cursors and convert with [gometry](https://gometry.monicz.dev/).
 
-### Data and reproduction
+<span id="data-and-reproduction"></span>
 
-Run the [Gres benchmark harness](https://github.com/Zaczero/pkgs/tree/main/gres/bench)
-against a disposable local PostgreSQL database. Follow its setup to install the
-measurement wheels and configure the database socket, then run `benchmark.py
-collect` and `benchmark.py report` from the repository root as shown there.
-The harness also gives the commands for the PgBouncer and eight-process runs.
+### Run the benchmarks
+
+Use the [Gres benchmark harness](https://github.com/Zaczero/pkgs/tree/main/gres/bench)
+to run these workloads against a disposable local PostgreSQL database. Its setup
+covers the driver wheels, database socket, and separate PgBouncer and eight-process runs.

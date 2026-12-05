@@ -66,9 +66,11 @@ impl PyGeometry {
     /// Parts, rings, CRS, epoch, and ordinate schemas stay with their source.
     /// Empty output empties a point or line, removes a hole, or empties a
     /// polygon whose rings all become empty. A nonempty hole with an empty
-    /// shell is an error. Nonempty lines need two vertices; nonempty rings
-    /// use constructor admission (three open corners, or four closed
-    /// vertices, closed on all active ordinates). No validity repair is run.
+    /// shell is an error. Nonempty lines need at least two vertices. Return at
+    /// least three vertices for an open ring or four for a closed ring. Gometry
+    /// closes open rings. If you close a ring yourself, the closing vertex must
+    /// match the first on all active ordinates. This method does not repair
+    /// invalid geometry.
     ///
     /// Parameters
     /// ----------

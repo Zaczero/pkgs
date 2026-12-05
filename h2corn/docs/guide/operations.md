@@ -27,7 +27,7 @@ h2corn hello:app --workers 4
 
 Workers share the listeners opened by the supervisor and accept connections directly.
 
-[`--loop`](../configuration.md#option-loop) (`auto`, `asyncio`, `uvloop`) selects the Python event loop (`auto` uses `uvloop` when installed; see [Installation](../installation.md#optional-uvloop-extra)). Because h2corn runs accept, framing, and socket I/O in Rust, the Python loop only schedules application callbacks — choose based on application benchmarks.
+[`--loop`](../configuration.md#option-loop) selects the Python event loop used by the application, not the Rust runtime that handles protocol framing and socket I/O. To compare `asyncio` and `uvloop`, measure with your application. See [Installing `uvloop`](../installation.md#optional-uvloop-extra).
 
 ### Application factories
 
@@ -73,9 +73,9 @@ Send signals to the supervisor PID (set [`--pidfile`](../configuration.md#option
 | Python module and application state | Re-imported in each replacement worker | `kill -HUP <supervisor-pid>` |
 | TOML file ([`--config`](../configuration.md#command-config)) | Not re-read | `--check-config`, then restart supervisor |
 | `H2CORN_*` environment variables | Not re-read | Restart with new environment |
-| [`--env-file`](../configuration.md#command-env_file) | Not re-read (loaded once before fork) | Restart supervisor |
+| [`--env-file`](../configuration.md#command-env_file) | Not re-read | Restart supervisor |
 | Bind addresses, limits, worker count | Not re-read | Restart (or `SIGTTIN`/`SIGTTOU` for worker count) |
-| TLS cert, key, CA bundle, ALPN | Not re-read (acceptor prepared once) | Rotate atomically, then restart; see [Direct TLS](tls.md#rotation-and-restart) |
+| TLS cert, key, CA bundle, ALPN | Unchanged | See [TLS rotation and restart](tls.md#rotation-and-restart) |
 
 ### Shared ports across processes
 
@@ -99,7 +99,7 @@ Crashed workers restart with exponential backoff; a sustained crash loop stops t
 
 ### Shutdown budget
 
-Shutdown runs three sequential phases: native request drain ([`timeout_graceful_shutdown`](../configuration.md#option-timeout_graceful_shutdown)), cancellation cleanup (up to `timeout_graceful_shutdown` again), and lifespan shutdown ([`timeout_lifespan_shutdown`](../configuration.md#option-timeout_lifespan_shutdown)):
+On shutdown, requests have up to [`timeout_graceful_shutdown`](../configuration.md#option-timeout_graceful_shutdown) to finish. Any requests still active are cancelled and get the same amount of time to clean up. The worker then runs ASGI lifespan shutdown for up to [`timeout_lifespan_shutdown`](../configuration.md#option-timeout_lifespan_shutdown). Allow time for all three phases:
 
 ```text
 2 * timeout_graceful_shutdown

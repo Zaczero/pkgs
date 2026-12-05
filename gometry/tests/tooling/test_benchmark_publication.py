@@ -1174,8 +1174,7 @@ def test_publication_accepts_docs_and_summary_commit_with_unchanged_harness(
 
     results = json.loads(published.read_bytes())
     assert (
-        f'Benchmark harness commit: `{harness_commit[:8]}`.'
-        in results['sections']['environment']
+        f'/tree/{harness_commit}/gometry/benches)' in results['sections']['environment']
     )
     assert not (tmp_path / 'docs').exists()
 
@@ -1380,10 +1379,8 @@ def test_publication_writes_only_compact_documentation_results(
     environment = rendered['sections']['environment']
     assert '## Run environment' in environment
     assert 'Measured on test with Linux' in environment
-    assert (
-        f'CPython 3.14. Benchmark harness commit: `{_CURRENT_COMMIT[:8]}`.'
-        in environment
-    )
+    assert 'CPython 3.14.' in environment
+    assert f'/tree/{_CURRENT_COMMIT}/gometry/benches)' in environment
     assert 'Versions:' in environment and 'GEOS 3.13.0, PROJ 9.5.0.' in environment
     point = rendered['curves']['overlay-input-count']['points'][0]
     for arm in ('gometry', 'competitor'):

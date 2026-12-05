@@ -10,15 +10,8 @@
 </p>
 
 <p align="center">
-  Gres is a PostgreSQL and PostGIS driver for Python, with a Rust core, strict types end to end,<br>
-  and Arrow, COPY and spatial data built in.
-</p>
-
-<p align="center">
-  <!-- --8<-- [start:pooled-summary] -->
-  Gres delivered <strong>up to 2.5× the pooled throughput</strong> and <strong>up to 2.4× the binary COPY speed</strong> of asyncpg and Psycopg.
-  <!-- --8<-- [end:pooled-summary] -->
-  <a href="https://gres.monicz.dev/benchmarks/">Explore the benchmarks</a>.
+  Gres is an asyncio driver for PostgreSQL and PostGIS, with typed query results,
+  Arrow streaming, and binary COPY.
 </p>
 
 <p align="center">
@@ -38,10 +31,10 @@
 
 ---
 
-- **Rust core** — the wire protocol, type codecs, and bulk transfer are implemented in Rust on a dedicated I/O thread. Repeated statements are prepared automatically, and batched writes are pipelined.
+- **Queries and transactions** — Gres prepares repeated statements automatically and pipelines batches of writes. By default, Rust handles database I/O on a dedicated thread.
 - **Typed results** — select a scalar, tuple, or dataclass as the row type. Use exact representations to preserve array bounds, infinite dates, or raw JSON text.
 - **Arrow and COPY** — results stream as [Apache Arrow](https://arrow.apache.org/) record batches, and binary `COPY` loads tables from Python rows or Arrow data.
-- **PostGIS** — `geometry` and `geography` values arrive as [gometry](https://gometry.monicz.dev/) objects carrying the database's CRS, as [GeoArrow](https://geoarrow.org/) columns, or as exact EWKB.
+- **PostGIS** — read `geometry` and `geography` as [gometry](https://gometry.monicz.dev/) objects with the database's coordinate reference system, as [GeoArrow](https://geoarrow.org/) columns, or as exact EWKB bytes.
 - **TLS and authentication** — TCP connections verify the server certificate and host name by default. SCRAM-SHA-256 with channel binding, OAuth, Kerberos, and client certificates are supported.
 - **Retry safety** — Gres distinguishes a statement it did not send from one that may have executed and never replays a write.
 - **Integrations** — connection pooling, [PgBouncer](https://www.pgbouncer.org/) transaction mode, `LISTEN`/`NOTIFY`, [OpenTelemetry](https://opentelemetry.io/), an async [SQLAlchemy](https://www.sqlalchemy.org/) dialect, and free-threaded CPython.
@@ -55,6 +48,8 @@ pip install gres
 Requires CPython 3.11+. Tested with PostgreSQL 19.0; see [PostgreSQL compatibility](https://gres.monicz.dev/about/compatibility/#postgresql) and [Installation](https://gres.monicz.dev/installation/) for optional extras.
 
 ## Example
+
+Set `PGHOST`, `PGDATABASE`, and `PGUSER` for a PostgreSQL database you can connect to. Use a password file or `PGPASSWORD` if your server requires a password. The query needs no existing tables.
 
 ```python
 import asyncio
@@ -82,15 +77,20 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment, like libpq clients.
-
 ## Documentation
 
 - [Quickstart](https://gres.monicz.dev/quickstart/) — pooling, transactions, error handling, and binary `COPY`.
 - [User guide](https://gres.monicz.dev/guide/) — connections, queries, types, PgBouncer, Arrow, PostGIS, and SQLAlchemy.
 - [Migrating](https://gres.monicz.dev/migrating/) — asyncpg and Psycopg 3 equivalents.
 - [API reference](https://gres.monicz.dev/api/) — public classes and functions.
-- [Benchmarks](https://gres.monicz.dev/benchmarks/) — comparisons with asyncpg and Psycopg.
+
+## Benchmarks
+
+  <!-- --8<-- [start:pooled-summary] -->
+  In local PostgreSQL benchmarks, Gres delivered <strong>up to 2.5× the pooled throughput</strong> and <strong>up to 2.4× the binary COPY speed</strong> of asyncpg and Psycopg.
+  <!-- --8<-- [end:pooled-summary] -->
+
+See the [benchmarks](https://gres.monicz.dev/benchmarks/) for workloads, timings, and the test environment.
 
 ## Support
 

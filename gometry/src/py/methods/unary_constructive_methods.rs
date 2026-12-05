@@ -658,17 +658,17 @@ numpy.ndarray
 
 method_doc! {
     doc_minimum_clearance_line;
-    body: concat!(r"Shortest connector realizing original-feature ``minimum_clearance``.
-The metric measures the input Space's original curves; refinement creates no
-new clearance sites. The connector uses the same representation, admission and
-refinement as ``shortest_line`` and preserves the input Space. A physical
-connector may contain more than two coordinates when the model's edges differ
-from the metric geodesic.
+    body: concat!(r"Return the shortest connector that realizes ``minimum_clearance``.
+Clearance is measured on the original curves, without treating any vertices
+added during refinement as new clearance sites. As with ``shortest_line``, the
+connector preserves the input Space. A physical connector may contain more than
+two coordinates when the model's edges differ from the metric geodesic.
 
 No eligible pair gives an empty LineString; actual zero separation gives a
-nonempty zero-length line. Missing rows remain missing. Endpoint fields use
-the original source resolver. Chart and Spherical field stationing uses the
-original CRS ellipsoid independently of the selected measuring surface.
+nonempty zero-length line. Missing rows remain missing. Endpoint ordinates come
+from the original geometry. For Chart and Spherical geometries, the positions
+used to interpolate those ordinates are measured along the curves on the CRS
+ellipsoid, regardless of the metric selected for clearance.
 
 A physical connector with a genuine planar longitude-branch, wrapping or pole
 conflict raises GeometryError and requires explicit geographic conversion.

@@ -26,8 +26,8 @@ use crate::py::errors::{ParseError, parse_error, tag_parse_format};
 /// ``Tile(x=..., y=..., zoom=...)``. Explicit tile coordinates are keyword-only.
 /// Geographic point ownership follows the emitted binary64 tile boundaries,
 /// with longitude west-inclusive/east-exclusive and latitude
-/// north-inclusive/south-exclusive ties. This is a representational boundary
-/// contract, not a claim of exact ideal-transcendental Web Mercator rounding.
+/// north-inclusive/south-exclusive ties. Near a tile edge, use the returned
+/// boundary coordinates rather than independently calculated Web Mercator bounds.
 #[pyclass(
     name = "Tile",
     module = "gometry",

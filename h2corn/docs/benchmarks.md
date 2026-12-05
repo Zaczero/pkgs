@@ -6,37 +6,42 @@ hide:
 
 # Benchmarks
 
-**h2corn delivered 10–36× the throughput of Gunicorn, Uvicorn, and Hypercorn**
-on one worker over loopback TCP (**116,913 req/s** median; **6.7–22×** at 4
-workers, **271,624 req/s**), and **8.5–33×** over Unix sockets
-(**115,820 req/s**; **6.2–21×** at 4 workers, **282,154 req/s**). Over HTTP/2,
-h2corn reached **108,974 req/s** (**44×** Hypercorn on one worker; **26×** at
-4 workers). All stacks serve the same [Starlette](https://www.starlette.io/)
-application on standard asyncio.
+For a 13-byte HTTP/1.1 text response from the same
+[Starlette](https://www.starlette.io/) application on standard `asyncio`,
+h2corn served a median of **116,913 requests/s** on one worker over loopback TCP,
+**10–36×** the throughput of Gunicorn, Uvicorn, and Hypercorn. With four workers
+it served **271,624 requests/s** (**6.7–22×**). Over a Unix socket it reached
+**115,820 requests/s** with one worker (**8.5–33×**) and **282,154 requests/s**
+with four (**6.2–21×**). The cleartext HTTP/2 test reached **108,974 requests/s**
+with one worker, **44×** Hypercorn's throughput; the four-worker ratio was **26×**.
 
-**Connect on h2corn delivered 1.1–2.1× the throughput of
-[grpc.aio](https://grpc.io/docs/languages/python/)** across seven
-direction-resolved gRPC workloads (**2.0–2.1×** on U32, Duplex, and TLS) and
-**2.5–4.6×** Connect on Hypercorn across all eight; Upload remained
-statistically unresolved against `grpc.aio` (1,067 vs 1,072 RPC/s at 68.8 MB
-vs 164.9 MB PSS). These compare complete stacks using common Python handlers
-and protobuf codecs, not the host server in isolation.
+In the gRPC tests, **Connect on h2corn delivered 1.1–2.1× the throughput of
+[grpc.aio](https://grpc.io/docs/languages/python/)** in seven of eight workloads
+(**2.0–2.1×** on U32, Duplex, and TLS) and **2.5–4.6×** Connect on Hypercorn across
+all eight. The Upload test did not establish which stack was faster between
+Connect on h2corn and `grpc.aio`: 1,067 vs 1,072 RPC/s, with 68.8 MB vs 164.9 MB
+of sampled peak memory (PSS), respectively. These are comparisons of complete
+stacks using the same Python handler work and protobuf messages.
 
 --8<-- "bench/results/_generated/benchmark-results.md"
 
 ## Reading the results {#measurement-method}
 
-Rates are medians; dots show individual trials and whiskers their observed
-range. Headline ratios use paired trials. Each scenario uses six fresh-start
-blocks, extended up to twelve for unresolved comparisons, with server order
-rotated on an unpinned, shared host. Paired comparisons report 95% intervals;
-host drift still limits their interpretation. “Inconclusive” does not mean equal.
+Bars show median rates, dots show individual trials, and whiskers show the
+lowest and highest observed rates. Each scenario starts with six rounds. In
+each round the servers start fresh and run in a rotating order on a shared host
+without CPU pinning. Where the faster server is unclear, the test can run up to
+twelve rounds. Comparisons use 95% confidence intervals for ratios paired by
+round; changing host load can still affect the results. An inconclusive result
+does not establish equal throughput.
 
 Latency curves show medians of per-trial percentiles under closed-loop load,
 not production arrival-rate guarantees. Memory is sampled peak proportional
-set size (PSS) across the supervisor and workers; short peaks can be missed.
-Responses are checked, and failed or unstable comparisons are identified
-in the detailed results.
+set size (PSS) across the supervisor and workers at the start, every second,
+and at the end of each trial; short peaks can be missed. Charts use decimal MB.
+Warmup and calibration are excluded from measured rates.
+The harness checks responses. The detailed tables flag failed trials and cases
+where the test could not establish which server was faster.
 
 HTTP tests use standard asyncio, direct connections without TLS or a proxy,
 Uvicorn's h11 parser, and Gunicorn's Python HTTP parser. HTTP/2 uses cleartext
@@ -82,6 +87,7 @@ U64K, and Duplex.
 
 ### Known gRPC failures {#grpc-qualification}
 
-Valid-request and cancellation checks passed for all measured workloads.
-Released Connect failed the reserved-flag and truncated-suffix checks.
-Throughput results do not imply that these error paths conform.
+All measured stacks passed the valid-request and cancellation checks. The
+tested Connect release did not pass the checks for reserved message flags or
+truncated message suffixes. The throughput measurements cover valid requests,
+not those error cases.

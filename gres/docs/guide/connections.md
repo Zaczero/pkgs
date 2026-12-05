@@ -4,7 +4,7 @@ description: Configure Gres connections with libpq precedence, TLS and authentic
 
 # Connections
 
-`Connection` and `Pool` accept standard libpq option names; the [`Connection` reference](../api/connections.md#gres.Connection) lists every parameter and default.
+Configure a dedicated PostgreSQL session with `Connection` or a group of shared sessions with `Pool`. Both use standard libpq option names; see the [`Connection` reference](../api/connections.md#gres.Connection) for parameters and defaults.
 
 ## Configuration and precedence
 
@@ -44,7 +44,7 @@ An open pool freezes its resolved settings for new physical connections; after a
 
 ## Lifecycle and timeouts
 
-Constructing a `Connection` or `Pool` performs no I/O. Open with `async with` or `await db.open()`, and close terminally with `await db.aclose()`.
+Constructing a `Connection` or `Pool` performs no I/O. Use `async with` to open and close it, or call `await db.open()` and then `await db.aclose()`. A closed handle cannot be reopened.
 
 ```python
 # Partial: run inside a coroutine; settings come from the libpq environment.
@@ -88,8 +88,8 @@ TCP connections default to `sslmode='verify-full'`, requiring TLS and verifying 
 
 PostgreSQL 18+ supports [OAuth bearer tokens](https://www.postgresql.org/docs/current/auth-oauth.html). Pass a token string or an async `OAuthProvider` accepting an `OAuthRequest`:
 
-1. Return a cached token to authenticate immediately, or `None` to request the server's discovery URL and scope.
-2. On the second call, validate `request.discovery` against your trusted identity provider, obtain a token, and return it.
+1. Return a cached token to authenticate immediately, or `None` to request discovery from PostgreSQL.
+2. If PostgreSQL supplies valid discovery metadata, Gres calls the provider again. Validate `request.discovery` against your trusted identity provider, obtain a token, and return it. Returning `None` again raises `ConfigurationError`.
 
 Gres makes no HTTP requests (libpq's `oauth_issuer`/`oauth_ca_file` device-flow options do not apply); your provider owns HTTP and trust configuration. A rejected token does not trigger a refresh. On TCP, OAuth requires hostname-verified TLS; `channel_binding='require'` precludes OAuth because it requires SCRAM-SHA-256-PLUS. Discovery reconnects to the same address within the remaining opening budget.
 

@@ -361,15 +361,19 @@ class Server:
         app: An ASGI 3 application callable, or a synchronous zero-argument
             constructor when `factory=True`.
         config: Server configuration; defaults to `Config()`.
-        factory: Treat `app` as a synchronous zero-argument factory called once
-            per request-serving loop on each serve generation. Without this
-            flag, `app` is shared across request loops.
+        factory: Call `app` with no arguments to create an application for each
+            request loop each time the server starts. Without this flag,
+            request loops share the same application object.
 
     Raises:
         TypeError: If `config` is neither `None` nor a [`Config`][h2corn.Config]
             instance.
 
     Examples:
+        With `asyncio`, `Config`, and your ASGI application `app` already
+        available, run this fragment inside a coroutine. For a complete
+        example, see [Embedding](../guide/embedding.md#inside-an-asyncio-app).
+
         ```python
         server = Server(app, Config(bind=('127.0.0.1:0',)))
         serving = asyncio.create_task(server.serve())
@@ -460,9 +464,10 @@ class Server:
     async def wait_started(self) -> None:
         """Wait until listeners are bound, lifespan startup has finished, and the server is accepting connections.
 
-        Startup failures propagate to callers waiting on that generation; a
-        later call waits for the next serve generation instead of replaying a
-        prior error.
+        Returns immediately if the server is already ready. A startup failure
+        reaches calls already waiting. Once the failed start has cleaned up,
+        new calls wait for the next start. You can wait from another thread's
+        event loop.
 
         Raises:
             RuntimeError: If the server is already shutting down, or if
@@ -471,6 +476,8 @@ class Server:
                 TLS, or running lifespan startup.
 
         Examples:
+            Inside a coroutine with an existing `server` and `asyncio` imported:
+
             ```python
             serving = asyncio.create_task(server.serve())
             await server.wait_started()
@@ -496,11 +503,9 @@ class Server:
         """
         Whether a previous `serve()` is still draining and releasing application resources.
 
-        A startup failure or an expired graceful budget can settle `serve()`
-        while cancellation cleanup still owns the application and its loops.
-        The same `Server` cannot `serve()` again until this becomes false.
-        Lifespan shutdown follows actual request settlement, and private loop
-        cleanup finishes before the generation releases.
+        A startup error or shutdown timeout can end `serve()` before cleanup
+        finishes. Wait for this property to become false before calling
+        `serve()` again. Lifespan shutdown waits for outstanding requests.
         """
         with self._state_lock:
             generation = self._generation
@@ -516,11 +521,14 @@ class Server:
         Carries the kernel-assigned port when bound to port `0`.
 
         Examples:
+            Inside a coroutine with an existing `server` and `asyncio` imported:
+
             ```python
-            server = Server(app, Config(bind=('127.0.0.1:0',)))
             serving = asyncio.create_task(server.serve())
             await server.wait_started()
             print(server.addresses)
+            server.shutdown()
+            await serving
             ```
         """
         with self._state_lock:
@@ -700,8 +708,9 @@ class Server:
         """Run the server until [`shutdown()`][h2corn.Server.shutdown] or task cancellation.
 
         Binds listeners, runs lifespan startup, serves requests, drains
-        in-flight work, and then runs lifespan shutdown. Reusable sequentially
-        once a generation releases; concurrent calls raise `RuntimeError`.
+        in-flight work, and then runs lifespan shutdown. Call again only once
+        the previous call has returned and [`is_draining`][h2corn.Server.is_draining]
+        is false. Concurrent calls raise `RuntimeError`.
 
         Cancelling the `serve()` task triggers the same bounded graceful drain
         as `shutdown()` and re-raises `CancelledError` once the drain settles
@@ -1269,9 +1278,9 @@ def serve(
         app: An ASGI 3 application callable, or a synchronous zero-argument
             constructor when `factory=True`.
         config: Server configuration; defaults to `Config()`.
-        factory: Treat `app` as a synchronous zero-argument factory called once
-            per request loop on each worker generation. Without this flag,
-            `app` is shared across request loops.
+        factory: Call `app` with no arguments to create an application for each
+            request loop when a worker starts. Without this flag, request
+            loops in the same worker share the application object.
 
     Raises:
         TypeError: If `config` is neither `None` nor a [`Config`][h2corn.Config]
@@ -1289,6 +1298,8 @@ def serve(
             supervision, or if lifespan startup/shutdown fails in-process.
 
     Examples:
+        On POSIX, with your ASGI application `app` already defined:
+
         ```python
         from h2corn import Config, serve
 

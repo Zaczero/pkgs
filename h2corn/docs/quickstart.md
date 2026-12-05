@@ -20,7 +20,7 @@ Start the development server:
 h2corn hello:app
 ```
 
-By default h2corn binds [`127.0.0.1:8000`](configuration.md#option-bind). Visiting <http://127.0.0.1:8000/> returns `{"message": "hello from h2corn"}`.
+By default h2corn binds [`127.0.0.1:8000`](configuration.md#option-bind). Visiting <http://127.0.0.1:8000/> returns `{"message":"hello from h2corn"}`.
 
 ## Try HTTP/2
 

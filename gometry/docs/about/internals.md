@@ -14,8 +14,8 @@ package bundle its geometry and CRS engines together.
 | --- | --- |
 | Native geometry core | Construction, predicates, overlay, measurement, CRS handling, geodesy, grids, indexing, validation, repair, and geometry I/O. |
 | Python interface | Python protocols, type annotations, and optional adapters. |
-| CRS authority | The bundled PROJ backend supplies CRS definitions, datum pipelines, grid-aware transforms, and standards parsing. Gometry owns frame checks, X/Y ordering, Z/M policy, and Python errors around that boundary. |
-| Interchange adapters | Arrow/GeoArrow, WKB, dataframe, GeoParquet, and map adapters translate at explicit boundaries and state when they copy or lose metadata. |
+| CRS transformations | Bundled PROJ reads CRS definitions and supplies datum transformations, including grid-based transforms. Gometry checks Spaces and uses X/Y order regardless of the native axis order. |
+| Interchange adapters | Convert between gometry values and Arrow/GeoArrow, dataframes, GeoParquet, and maps. |
 
 ## Bundled CRS transformations {#crs-authority-boundary}
 
@@ -46,17 +46,15 @@ for the trust and resource boundaries.
 
 ## Runtime concurrency
 
-On standard CPython, native work can release the interpreter lock after Python
-inputs are captured, including bulk array work and scalar topology predicate and
-nearest-point evaluation. Lock release is an implementation detail, not a
-per-API parallelism guarantee. On a [free-threaded build](compatibility.md#runtime-and-platform-matrix),
-the same public API is used without separate thread-specific entry points.
+On standard CPython, bulk array operations and scalar predicates and nearest-point
+queries can release the interpreter lock after reading their Python inputs. Do not
+assume every call can run in parallel. On a
+[free-threaded build](compatibility.md#runtime-and-platform-matrix), use the same APIs.
 
-Immutable geometries, arrays, cells, CRS values, and grouped containers can be
-shared after construction, including the indexes a geometry builds for itself
-when it is probed repeatedly. [`SpatialIndex`][gometry.SpatialIndex] supports concurrent
-query-only use; callers should serialize writes and queries that must observe a
-particular write boundary.
+You can share immutable geometries, arrays, cells, CRS values, and grouped
+containers between threads. [`SpatialIndex`][gometry.SpatialIndex] supports
+concurrent queries. Serialize writes and any queries that must see the index
+at a particular point in that write sequence.
 
 Use processes when hard isolation, independent resource budgets, or standard
 CPython process-level parallelism is the requirement. [`pickle`](https://docs.python.org/3/library/pickle.html) carries the durable

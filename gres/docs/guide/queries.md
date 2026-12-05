@@ -4,7 +4,7 @@ description: Run PostgreSQL queries with Gres — fetch methods, row shapes, par
 
 # Queries and transactions
 
-`Connection`, `Pool`, checked-out pool connections, transactions, and savepoints all share the [`Executor`](../api/queries.md#gres.Executor) interface, differing only in which session runs the statement and when effects commit.
+Use the same [`Executor`](../api/queries.md#gres.Executor) methods on a connection, pool, or transaction. Choose a connection to keep statements on one session, a pool to share sessions across tasks, or a transaction to commit several statements together.
 
 ## Fetching rows and running commands
 

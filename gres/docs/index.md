@@ -12,25 +12,21 @@ hide:
 
 # <span>Rust speed.</span> <span>Python feel.</span> <span>All of PostgreSQL.</span>
 
-Gres is a PostgreSQL and PostGIS driver for Python, with a Rust core, strict types end to end, and Arrow, COPY and spatial data built in.
+Gres is an asyncio driver for PostgreSQL and PostGIS, with typed query results, Arrow streaming, and binary COPY. It runs on [CPython 3.11 and newer](installation.md#requirements), including free-threaded builds.
 
---8<-- "README.md:pooled-summary"
-[Explore the benchmarks](benchmarks.md).
-
-[Get started](installation.md){ .md-button .md-button--primary }
+[Install Gres](installation.md){ .md-button .md-button--primary }
 [User guide](guide/index.md){ .md-button }
 
 </div>
 
 <div class="grid cards" markdown>
 
--   :material-flash:{ .lg .middle } **Rust core**
+-   :material-flash:{ .lg .middle } **Queries and transactions**
 
     ---
 
-    The wire protocol, type codecs and bulk transfer are implemented in Rust
-    and run on a dedicated I/O thread. Repeated statements are prepared
-    automatically, and batched writes are pipelined.
+    Gres prepares repeated statements automatically and pipelines batches of
+    writes. By default, Rust handles database I/O on a dedicated thread.
 
     [:octicons-arrow-right-24: Queries and transactions](guide/queries.md)
 
@@ -74,7 +70,7 @@ Gres is a PostgreSQL and PostGIS driver for Python, with a Rust core, strict typ
 
     [:octicons-arrow-right-24: Connections](guide/connections.md)
 
--   :material-cog-sync:{ .lg .middle } **Defined failure behavior**
+-   :material-cog-sync:{ .lg .middle } **Decide when to retry**
 
     ---
 
@@ -88,6 +84,8 @@ Gres is a PostgreSQL and PostGIS driver for Python, with a Rust core, strict typ
 </div>
 
 ## A first query
+
+Set `PGHOST`, `PGDATABASE`, and `PGUSER` for a PostgreSQL database you can connect to. Use a password file or `PGPASSWORD` if your server requires a password. The query needs no existing tables.
 
 ```python
 import asyncio
@@ -115,9 +113,13 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment, like libpq clients.
-
 - [Quickstart](quickstart.md) — pooling, transactions, error handling, and binary `COPY`.
 - [Migrating](migrating.md) — asyncpg and Psycopg 3 equivalents.
 - [API reference](api/index.md) — public classes and functions.
 - [Support](about/support.md) — bug reports and security disclosures.
+
+## Benchmarks
+
+--8<-- "README.md:pooled-summary"
+
+See the [benchmarks](benchmarks.md) for workloads, timings, and the test environment.

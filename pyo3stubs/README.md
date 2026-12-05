@@ -22,6 +22,9 @@ uv pip install ./pyo3stubs
 
 ## First check
 
+Run the following commands from the root of your extension project. Replace
+`mypkg` with its Python package name:
+
 ```bash
 uv run pyo3stubs init --package mypkg
 ```
@@ -31,9 +34,8 @@ files do not already exist. It does not build the extension or author the
 hand-written stub. Adjust the generated paths and import name to match the
 consumer package.
 
-The generated configuration is a template. It assumes a package named `mypkg`
-whose compiled module is `mypkg._lib`, whose stub is at
-`python/mypkg/_lib.pyi`, and whose Rust sources are under `src/`.
+For `mypkg`, the generated configuration points to the compiled module
+`mypkg._lib`, the stub at `python/mypkg/_lib.pyi`, and Rust sources under `src/`.
 
 ```python
 # Configuration template: replace the module and paths if the project differs.
@@ -82,15 +84,14 @@ authority and are not sandboxed.
 
 ## Optional gates
 
-Each optional gate is switched on by one nested config. `surface` requires
-non-empty targets, `duality` requires non-empty class pairs, and
-`token-vocabulary` requires a `TokenConfig` naming the Rust macro, runtime
-vocabulary export, and `Literal` module. An unset or inactive gate is reported
-separately; it is never presented as a passing check.
+To enable an optional check, configure its field in `StubConfig`:
 
-Configure `surface`, `duality`, and `tokens` with the corresponding record
-classes. Their accepted values and defaults are listed under their field
-headings in the [configuration reference](REFERENCE.md).
+- `surface` needs at least one target.
+- `duality` needs at least one class pair.
+- `tokens` enables `token-vocabulary` with a `TokenConfig` naming the Rust
+  macro, runtime vocabulary export, and `Literal` module.
+
+See the [configuration reference](REFERENCE.md) for accepted values and defaults.
 
 ## CLI
 

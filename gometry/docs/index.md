@@ -14,9 +14,8 @@ hide:
 Geometry, geodesy, coordinate systems, grids, and spatial indexing, built in
 Rust. Self-contained wheels — no system libraries to install.
 
-<!-- benchmark-home --> [Explore the benchmarks](benchmarks.md).
-
-[Get started](installation.md){ .md-button .md-button--primary }
+[Install gometry](installation.md){ .md-button .md-button--primary }
+[Quickstart](quickstart.md){ .md-button }
 [User guide](guide/index.md){ .md-button }
 
 </div>
@@ -65,9 +64,9 @@ for name, coordinates in landmarks.items():
     ---
 
     [`Space`][gometry.Space] records the CRS, curve model, and epoch. Measurements choose a
-    metric independently: geographic values use the ellipsoid by default, while
-    projected and unreferenced Planar values use Cartesian coordinates — no guessing whether
-    [`area`][gometry.Geometry.area] is degrees² or m², or whether [`buffer(100)`][gometry.Geometry.buffer] means meters.
+    metric independently: geographic values use the CRS ellipsoid by default,
+    projected Planar values use native linear units, and unreferenced Planar
+    values use raw coordinate units.
 
     [:octicons-arrow-right-24: Measurement & the CRS](guide/crs.md)
 
@@ -75,10 +74,11 @@ for name, coordinates in landmarks.items():
 
     ---
 
-    Batched Rust kernels, [NumPy](https://numpy.org/)-native outputs, [GeoArrow](https://geoarrow.org/)-compatible interchange, and
-    [vectorized array methods](guide/arrays.md). Scalar calls stay a single, ordinary method call.
+    Use the same operations on one geometry or an array. Dense numeric results
+    are [NumPy](https://numpy.org/) arrays; geometry arrays can be exchanged using
+    [GeoArrow](https://geoarrow.org/).
 
-    [:octicons-arrow-right-24: Benchmarks](benchmarks.md)
+    [:octicons-arrow-right-24: Geometry arrays](guide/arrays.md) · [Benchmarks](benchmarks.md)
 
 -   :material-vector-polygon:{ .lg .middle } **Grids, indexes, geodesy**
 

@@ -5,9 +5,8 @@ compiles it. For Python 3.11+ applications using source-backed Jinja loaders.
 
 <a id="why-use-this"></a>
 
-Source minification removes selected HTML comments, spacing, and attribute
-syntax before compilation. Repeated renders of Jinja's cached templates reuse
-that work.
+Source minification can remove HTML comments, whitespace, and unnecessary
+attribute syntax before compilation.
 
 ## Installation
 
@@ -41,9 +40,9 @@ escape or sanitize HTML.
 ## Loader and Cache Behavior
 
 `minify_loader` mutates the supplied loader's `get_source` method and returns
-that same object. Configure it before loading templates. `DictLoader`,
-`FileSystemLoader`, `PackageLoader`, and `FunctionLoader` use this source
-boundary. Jinja's `ChoiceLoader` and `PrefixLoader` delegate loading directly
+that same object. Configure it before loading templates. It works with
+`DictLoader`, `FileSystemLoader`, `PackageLoader`, and `FunctionLoader`.
+Jinja's `ChoiceLoader` and `PrefixLoader` delegate loading directly
 to child loaders: wrap each source-backed child, rather than the composite.
 For example:
 

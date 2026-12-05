@@ -1271,13 +1271,12 @@ those are straight longitude/latitude edges; Spherical values retain their
 great-circle arcs. Returned points lie on the represented edge, and linear
 referencing carries Z/M at the selected source parameter.
 
-On the Chart path, the attained binary64 minimum uses a radius-scaled gap
-`4e-11 × a` and at most 128 evaluations per point-edge query. Reaching that
-budget returns the best attained sample; these are numerical quality budgets,
-not real-arithmetic error certificates. Search results are attained witnesses,
-not topological contacts. Exact topology establishes contact; a small positive
-distance does not. `line_locate` measures the attained parameter along its
-represented edge and adds the preceding path length.
+For a Chart edge, the binary64 search aims for a gap of `4e-11 × a` and uses
+at most 128 evaluations per point-edge query. If it reaches that limit, it
+returns the best sample found. This is not a guaranteed error bound against
+an exact distance. A small positive distance does not establish contact; use
+a topological predicate for that. `line_locate` measures along the edge to
+the point found by the search and adds the length of the preceding path.
 
 `dwithin` includes a pair only when a sampled distance is at or below the
 requested radius, and excludes it only when the search resolves that threshold.
@@ -1288,9 +1287,10 @@ row positions, with `False` for missing or empty inputs; an unresolved present
 pair raises.
 
 Hausdorff distance compares point, curve, filled-area, collection and Full
-support under the selected metric. Its physical `max_error` is a nonnegative
-finite absolute accuracy target in output distance units; omission selects an
-automatic target. The target is not a per-call exact-real certificate.
+support under the selected metric. For physical measurements, `max_error` is a
+finite, nonnegative absolute accuracy target in output distance units. If
+omitted, gometry chooses the target. It is not a guaranteed bound on the error
+in the returned distance.
 
 ## See also
 

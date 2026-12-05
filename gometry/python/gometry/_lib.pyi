@@ -1605,9 +1605,11 @@ class Geometry:
         Parts, rings, CRS, epoch, and ordinate schemas stay with their source.
         Empty output empties a point or line, removes a hole, or empties a
         polygon whose rings all become empty. A nonempty hole with an empty
-        shell is an error. Nonempty lines need two vertices; nonempty rings
-        use constructor admission (three open corners, or four closed
-        vertices, closed on all active ordinates). No validity repair is run.
+        shell is an error. Nonempty lines need at least two vertices. Return at
+        least three vertices for an open ring or four for a closed ring. Gometry
+        closes open rings. If you close a ring yourself, the closing vertex must
+        match the first on all active ordinates. This method does not repair
+        invalid geometry.
 
         Parameters
         ----------
@@ -2140,17 +2142,17 @@ class Geometry:
         unit: DistanceUnit | None = None,
         metric: Literal['cartesian'] | Sphere | None = None,
     ) -> LineString:
-        """Shortest connector realizing original-feature ``minimum_clearance``.
-        The metric measures the input Space's original curves; refinement creates no
-        new clearance sites. The connector uses the same representation, admission and
-        refinement as ``shortest_line`` and preserves the input Space. A physical
-        connector may contain more than two coordinates when the model's edges differ
-        from the metric geodesic.
+        """Return the shortest connector that realizes ``minimum_clearance``.
+        Clearance is measured on the original curves, without treating any vertices
+        added during refinement as new clearance sites. As with ``shortest_line``, the
+        connector preserves the input Space. A physical connector may contain more than
+        two coordinates when the model's edges differ from the metric geodesic.
 
         No eligible pair gives an empty LineString; actual zero separation gives a
-        nonempty zero-length line. Missing rows remain missing. Endpoint fields use
-        the original source resolver. Chart and Spherical field stationing uses the
-        original CRS ellipsoid independently of the selected measuring surface.
+        nonempty zero-length line. Missing rows remain missing. Endpoint ordinates come
+        from the original geometry. For Chart and Spherical geometries, the positions
+        used to interpolate those ordinates are measured along the curves on the CRS
+        ellipsoid, regardless of the metric selected for clearance.
 
         A physical connector with a genuine planar longitude-branch, wrapping or pole
         conflict raises GeometryError and requires explicit geographic conversion.
@@ -9930,17 +9932,17 @@ class GeometryArray(Sequence[_GeometryT_co]):
         unit: DistanceUnit | None = None,
         metric: Literal['cartesian'] | Sphere | None = None,
     ) -> GeometryArray[LineString | None]:
-        """Shortest connector realizing original-feature ``minimum_clearance``.
-        The metric measures the input Space's original curves; refinement creates no
-        new clearance sites. The connector uses the same representation, admission and
-        refinement as ``shortest_line`` and preserves the input Space. A physical
-        connector may contain more than two coordinates when the model's edges differ
-        from the metric geodesic.
+        """Return the shortest connector that realizes ``minimum_clearance``.
+        Clearance is measured on the original curves, without treating any vertices
+        added during refinement as new clearance sites. As with ``shortest_line``, the
+        connector preserves the input Space. A physical connector may contain more than
+        two coordinates when the model's edges differ from the metric geodesic.
 
         No eligible pair gives an empty LineString; actual zero separation gives a
-        nonempty zero-length line. Missing rows remain missing. Endpoint fields use
-        the original source resolver. Chart and Spherical field stationing uses the
-        original CRS ellipsoid independently of the selected measuring surface.
+        nonempty zero-length line. Missing rows remain missing. Endpoint ordinates come
+        from the original geometry. For Chart and Spherical geometries, the positions
+        used to interpolate those ordinates are measured along the curves on the CRS
+        ellipsoid, regardless of the metric selected for clearance.
 
         A physical connector with a genuine planar longitude-branch, wrapping or pole
         conflict raises GeometryError and requires explicit geographic conversion.
@@ -18661,8 +18663,8 @@ class Tile(_NumericCell):
     ``Tile(x=..., y=..., zoom=...)``. Explicit tile coordinates are keyword-only.
     Geographic point ownership follows the emitted binary64 tile boundaries,
     with longitude west-inclusive/east-exclusive and latitude
-    north-inclusive/south-exclusive ties. This is a representational boundary
-    contract, not a claim of exact ideal-transcendental Web Mercator rounding.
+    north-inclusive/south-exclusive ties. Near a tile edge, use the returned
+    boundary coordinates rather than independently calculated Web Mercator bounds.
     """
 
     __match_args__: Final = ('id',)
@@ -26947,9 +26949,8 @@ def tile_cover(
 
     zoom : int
         Tile zoom (``0``-``29``; finer at higher values).
-        Tile rectangles use their emitted binary64 boundaries; this is a
-        representational contract rather than exact ideal-transcendental
-        Web Mercator arithmetic.
+        Coverage uses the tile boundaries returned as binary64 coordinates.
+        Independently calculated Web Mercator bounds can round differently.
 
     cell_rule : {'within', 'center', 'overlap', 'bbox'}, default 'overlap'
         Which cells to materialize. ``'within'`` selects cells entirely inside;

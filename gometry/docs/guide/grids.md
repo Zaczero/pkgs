@@ -601,16 +601,14 @@ print('difference:', len(gm.CellArray([cell]) - children[:1]), 'cells remain')
 
 ## Geohash and XYZ tiles
 
-Geohash and tiles are *rectangular* grids — every cell is an exact lon/lat
-rectangle, and their cover keys use those rectangles rather than a separate
-bounding-box approximation. They wear the same API as H3 and S2.
+Geohash and XYZ tile covers use the cells' longitude/latitude rectangles,
+not a separate approximation of the cells. Both grids use the same
+[`CellArray`][gometry.CellArray] API as H3 and S2.
 
-Tile point ownership is representational: geographic construction uses the
-same emitted binary64 edges as the tile footprint. Longitude is
-west-inclusive/east-exclusive, and latitude is north-inclusive/south-exclusive
-at shared edges. This defines stable cell IDs for stored floating-point
-coordinates; it is not a claim that the ideal Web Mercator transcendental
-function is exactly rounded in binary64.
+When assigning a geographic point to a tile, gometry uses the same binary64
+edges it returns for the tile footprint. At shared edges a tile includes its
+west and north edges and excludes its east and south edges. Independently
+calculated Web Mercator bounds can round differently near an edge.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm

@@ -38,8 +38,7 @@ places. Coordinates are rounded half away from zero. Scaled coordinates and
 their successive differences must fit signed 32-bit integers; overflow and
 malformed encodings raise `ValueError`.
 
-`order='lonlat'` (the default) uses longitude first; `order='latlon'` uses
-latitude first. Rows accept at least two numbers and ignore additional values.
+Each input row must contain at least two numbers; additional values are ignored.
 
 ## API reference and support
 

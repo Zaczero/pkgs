@@ -4,11 +4,10 @@ description: The ASGI surface h2corn presents to an application — advertised e
 
 # ASGI surface
 
-`h2corn` implements [ASGI 3](https://asgi.readthedocs.io/en/latest/specs/main.html).
-Server-specific behavior is its advertised extensions, file-send paths, and
-the exceptions raised by invalid `await send(...)` messages.
-Connect-generated applications can serve native gRPC, Connect, and gRPC-Web
-through this same boundary; see [gRPC and Connect](guide/grpc.md).
+h2corn runs [ASGI 3](https://asgi.readthedocs.io/en/latest/specs/main.html)
+applications. Use `scope["extensions"]` to see which extensions a connection
+supports, and check the `send()` errors below when handling an invalid
+application message. For RPC applications, see [gRPC and Connect](guide/grpc.md).
 
 ## Extensions
 
@@ -78,9 +77,8 @@ shared, while keys added during a request stay local to that request.
 
 ## What `send()` raises
 
-`h2corn` checks an outbound message's shape and values at `await send(message)`. Response or
-WebSocket driver failures discovered after queueing terminate that response or session instead of
-being raised from that `send()` call.
+h2corn checks outbound fields when you call `await send(message)`. A later
+failure can end the response or WebSocket session even if that `send()` succeeded.
 
 | Exception | Raised for |
 | --------- | ---------- |
@@ -91,12 +89,12 @@ being raised from that `send()` call.
 
 An exception raised by the application itself propagates unchanged.
 
-Driver outcomes include a WebSocket handshake timeout, compression failure, an unexpected session
-event, or an application returning before completing an HTTP response; they are not exceptions
-raised from an earlier `send()` call. A failed handshake ends with an HTTP error response; an
-accepted-session failure terminates the WebSocket session and may abort the application. A peer
-close is delivered to an accepted application as `websocket.disconnect`. `http.response.pathsend`
-maps a missing file to `404` and a permission failure or non-regular file to `403`.
+Later failures include a WebSocket handshake timeout, compression failure, an unexpected session
+event, or the application returning before completing an HTTP response. A failed handshake ends
+with an HTTP error response. A failure after acceptance closes the WebSocket and may abort the
+application. After acceptance, a peer close is delivered as `websocket.disconnect`.
+`http.response.pathsend` maps a missing file to `404` and a permission failure or non-regular file
+to `403`.
 
 `ValueError` also covers a `websocket.accept` that names a subprotocol the client did not offer, or
 that carries a header the handshake owns. Both are raised from the `send()` call that supplied them,

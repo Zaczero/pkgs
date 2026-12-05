@@ -62,12 +62,15 @@ Report("Operation time", series, unit="seconds").save("comparison.svg")
 The importer averages readings within each worker run and omits warmup-only
 runs. It accepts timing benchmarks in seconds.
 
-## Adapt paired collection
+<a id="adapt-paired-collection"></a>
 
-Use `benchroom.sampling` when your runner can collect fresh paired process
-blocks. Calibration chooses timing exposure; production blocks supply
-uncertainty. Repeated timings or requests in one process are not additional
-independent blocks.
+## Decide when to stop collecting paired measurements
+
+Use `benchroom.sampling` when your runner can measure the candidate and
+reference in fresh, independent blocks. Calibrate how much work to time in
+each block, but estimate uncertainty from the measured blocks, not the
+calibration runs. Repeated timings or requests in one process do not count as
+additional independent blocks.
 
 ```python
 from benchroom.sampling import assess_ratios
@@ -90,18 +93,18 @@ equivalence.
 
 The intervals use exact binomial order statistics for a common population
 median. They require independent blocks with a common median; process restarts
-do not remove persistent host drift. The two looks allocate error probabilities
-of 1/32 and 3/160. Their sum bounds the probability that any reported interval
-misses the median by 5%, per comparison. This is not a simultaneous guarantee
-across different workloads or competitors. See the
+do not remove persistent host drift. The analyses at six and twelve blocks
+allocate error probabilities of 1/32 and 3/160. Together they limit the chance
+that either interval misses the median to at most 5% per comparison. This is
+not a simultaneous guarantee across different workloads or competitors. See the
 [NIST median confidence-limit construction](https://www.itl.nist.gov/div898/software/dataplot/refman1/auxillar/mediancl.htm).
 
-Decide the policy before production and inspect only at its allowed looks.
-Keep calibration observations out of the production ratios and preserve the
-selected production exposure. `rates_are_stable` compares adjacent calibration
-rates; `next_batch_size` doubles a short timing batch. Neither supplies
-statistical confidence. The runner owns startup, correctness, artifact identity,
-deadlines, and cleanup.
+Choose the policy before collecting measurements, use the calibrated workload
+size, and assess the ratios only at the block counts allowed by the policy.
+`rates_are_stable` compares adjacent calibration rates; `next_batch_size`
+doubles a short timing batch. Neither supplies statistical confidence. Your
+runner is responsible for startup, correctness, artifact identity, deadlines,
+and cleanup.
 
 <a id="choose-a-chart"></a>
 

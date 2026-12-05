@@ -27,14 +27,17 @@ or Base32 text. `window=1` accepts the previous, current, or next time step to
 allow for clock drift. Choose the algorithm, number of digits, and step length
 to match the authenticator.
 
+Verification compares code bytes in constant time, but validation and the drift
+search can return early. The library does not store replay state or rate-limit
+attempts; enforce those in your application.
+
 <a id="inputs-and-errors"></a>
 <a id="mutually-exclusive-time-inputs"></a>
 
 ## Explicit timestamps
 
-Pass `time` for a fixed Unix timestamp, or `counter` for a counter directly;
-the two are mutually exclusive. This example reproduces the RFC's SHA-1 test
-vector:
+Pass either `time` for a fixed Unix timestamp or `counter` for a precomputed
+time-step count. This example reproduces the RFC's SHA-1 test vector:
 
 ```py
 from totp_rs import generate
@@ -44,14 +47,9 @@ print(code)  # 94287082
 ```
 
 Timestamps must be finite and fit signed 64-bit whole seconds after flooring;
-negative timestamps are supported. Deriving a counter requires a positive
-step length. An explicit `counter` uses the supplied counter directly and
-ignores the step length and origin. Use `counter(time, ...)` to compute the
-counter value directly.
-
-Verification compares code bytes in constant time, but validation and the drift
-search can return early. The library does not store replay state or rate-limit
-attempts; enforce those in your application.
+negative timestamps are supported. Use `counter(time, ...)` to derive a counter
+with a positive step length. When you pass an explicit `counter` to `generate`
+or `verify`, the step length and origin are ignored.
 
 ## Benchmarks
 

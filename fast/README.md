@@ -1,9 +1,8 @@
 # fast
 
-`fast` compares Linux commands in randomized order and prints timing, resource
-measurements, and the evidence behind the comparison. It is a stateless command
-benchmark: results go to stdout, diagnostics go to stderr, and saving belongs to
-your shell.
+`fast` benchmarks commands on Linux in randomized order and reports elapsed
+times, resource use, and uncertainty. Results go to stdout and diagnostics go
+to stderr. Use shell redirection to save a report.
 
 ## Install
 
@@ -71,14 +70,16 @@ displayed baseline. `--runs` measures an exact number of runs; `--once` runs eac
 command exactly once and cannot include warmup.
 
 By default `fast` plans about 30 seconds, using pilot runs to choose a fixed
-sample count. Slow commands get at least 3 runs, even if that takes longer.
+sample count. Automatic planning uses run costs and how much pilot timings
+vary, not which command is faster. Slow commands get at least 3 runs, even if
+that takes longer.
 An inexpensive first run is discarded as warmup. Set `--warmup N` to choose
 explicitly, or `--warmup 0` to keep every run.
 
 `--time` sets a strict budget instead: after the first run, no run starts unless
 the plan expects it to fit. `--timeout` terminates a single run that exceeds its
 deadline. Ctrl-C stops early and still reports the completed runs and their
-comparisons. None of these decisions looks at which command is winning.
+comparisons.
 The effort target and invocation deadline do not bound process cleanup:
 an uninterruptible kernel wait cannot be made immediately reapable.
 
@@ -108,9 +109,9 @@ Both hooks apply to every invocation, including pilots and requested warmups.
 Hooks run outside the command timer, but their cost enters effort planning.
 They receive `FAST_COMMAND_INDEX` (one-based), `FAST_COMMAND_ID` (`A`, `B`, …),
 `FAST_PHASE` (`warmup`, `pilot`, `production`), and `FAST_RUN_INDEX` (one-based,
-counting every run in order). Hook timeout is 30 seconds unless `--timeout` supplies another
-value. A command or verifier failure aborts the experiment; no replacement runs
-or discarded slow successes improve the result.
+counting every run in order). Hook timeout is 30 seconds unless `--timeout`
+supplies another value. A command or verifier failure aborts the benchmark
+without a replacement run. Slow measured runs remain in the result.
 
 Repeated execution does not mean cold caches or guaranteed steady state. `fast`
 does not change affinity, priorities, governors, cgroups, global caches, or other
@@ -185,7 +186,7 @@ and `CLICOLOR_FORCE`. JSON never contains ANSI. `--quiet` suppresses progress.
 The report lists each command as a shell would read it back: arguments are quoted
 only where needed, and control characters appear as `$'...'` escapes. Each
 command's timeline groups consecutive runs and compares them with its mean, so
-cold starts, drift and outliers are visible; a flat line is a steady command.
+cold starts, drift and outliers can be visible.
 Verdicts state a factor beyond 1.5× and a percentage of time below that, with the
 95% interval. `--details` adds every command pair, medians and ranges, the plan,
 and the assumptions behind the intervals.
@@ -196,15 +197,14 @@ JSON schema 2 records each candidate as its exact argument vector and uses tagge
 UTF-8 or byte-array strings for Unix arguments. Explicit shell commands include
 the shell executable and `-c` in that vector.
 
-Elapsed
-and CPU nanoseconds and PMU counters are decimal strings to avoid JavaScript
-integer rounding. Missing measurements are `null` with availability metadata.
-Readers should ignore unfamiliar fields.
+Elapsed and CPU times are in nanoseconds. Both times and PMU counters are
+decimal strings to avoid JavaScript integer rounding. Missing measurements
+are `null` with availability metadata. Readers should ignore unfamiliar fields.
 
-Raw invocations preserve phase,
-chronological run index, order, failures, and partial completion. `plan` records
-the planning mode, warmup, pilot and discarded runs, and the planned run count;
-the analysis uses the kept pilot runs and the production runs.
+Raw invocations preserve phase, chronological run index, order, failures, and
+partial completion. `plan` records the planning mode, warmup, pilot and
+discarded runs, and the planned run count. The analysis uses the kept pilot runs
+and the production runs.
 
 `retention` reports `allowance_bytes`, `retained_bytes` (including unused buffer
 capacity), and `task_detail_omitted`. These bytes cover invocation storage and the stop reason, not

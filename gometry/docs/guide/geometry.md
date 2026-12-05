@@ -647,11 +647,11 @@ membership, including empty slots. Empty source components skip the callback. Em
 empties a point or line and removes a hole; a polygon becomes empty when all its
 rings become empty. An empty shell with nonempty holes is an error.
 
-Callback output uses ordinary constructor admission: a nonempty line needs at
-least two vertices, and a nonempty ring needs three open corners or four closed
-vertices. Open rings are closed on all active ordinates; conflicting Z/M closure
-is rejected. Non-finite coordinates and changed ordinate widths raise errors.
-No validity repair is performed.
+Return at least two vertices for a nonempty line. For a nonempty ring, return
+at least three vertices if you leave it open, or four if you close it. Gometry
+closes open rings on all active ordinates and rejects a closing vertex with
+conflicting Z or M. Non-finite coordinates and changes to the number of
+ordinates raise errors. The callback does not trigger geometry repair.
 
 ## Z/M under operations
 

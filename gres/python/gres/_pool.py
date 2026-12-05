@@ -244,7 +244,7 @@ class Pool(_ListenSource):
 
     @property
     def stats(self) -> PoolStats:
-        """Snapshot occupancy without checking out a session; physical states are mutually exclusive."""
+        """Report session counts and waiting callers without checking out a session."""
         worker_resets = sum(session.resetting for session in self._idle)
         resetting = sum(self._cleanups.values()) + worker_resets
         cleanup = len(self._cleanups) + self._closing_idle + worker_resets

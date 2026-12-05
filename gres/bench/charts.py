@@ -31,16 +31,14 @@ LABELS = {
     'geoarrow': '8,192 points as GeoArrow',
 }
 DETAILS = {
-    'reservation-direct': '128 committed writes · 16 pooled tasks',
-    'reservation-pgbouncer': '128 committed writes · transaction mode',
     'lookup': '128 typed dataclass rows · parsed JSONB',
     'uuid-lookup': '128 typed rows · UUID key & JSONB',
     'prepared-lookup': '128 typed rows · explicitly prepared',
     'uncached-lookup': '128 typed rows · automatic reuse disabled',
-    'repeated-insert': '2,048 parameterized inserts · 1 transaction',
-    'row-copy': '8,192 Python rows · binary COPY & commit',
-    'spatial-export': '8,192 nullable points · ST_AsEWKB tuples',
-    'geoarrow': '8,192 nullable points · Arrow batches',
+    'repeated-insert': 'Parameterized inserts in one transaction',
+    'row-copy': 'Binary COPY from Python rows',
+    'spatial-export': 'Tuples of IDs and EWKB from ST_AsEWKB',
+    'geoarrow': 'Nullable points in Arrow batches',
 }
 
 
@@ -144,7 +142,7 @@ def _row_badge(contrasts: Sequence[Contrast]) -> tuple[str, str]:
         return 'mixed', f'{_format_num(best.speedup)}\u00d7 vs {NAMES[best.peer]}'
     if len(slower) == len(contrasts) and slower:
         return 'slower', 'slower'
-    return 'neutral', 'similar'
+    return 'neutral', 'no clear difference'
 
 
 def _matrix(label_header: str, cases: Sequence[Case]) -> list[str]:
@@ -401,7 +399,7 @@ def _fragment(
         lines += [
             '## Single-read latency {#result-latency}',
             '',
-            'One connection reads one primary key at a time and returns a typed Python row with decoded JSONB. The solid bar ends at the median. The line ends at p95: 95% of reads in a process finished within that time.',
+            'One connection reads one primary key at a time and returns a typed Python row with decoded JSONB. The bar ends at the median read time and the line at the 95th percentile (p95), not a confidence limit. Both values are medians across processes.',
             '',
             _latency(latency),
             '',
@@ -414,7 +412,7 @@ def _fragment(
         lines += [
             '## Time and memory for a large result {#result-memory}',
             '',
-            'Lower left means a faster fetch **and** less client memory. Time measures a warmed fetch; memory is the increase in peak resident set size during the first fetch, excluding PostgreSQL.',
+            'The plot compares the time to fetch a result after warmup with the increase in peak resident memory during the first fetch. Memory covers the client process, not PostgreSQL.',
             '',
             _cost(by_key['large-fetch'], memory),
             '',
@@ -439,7 +437,7 @@ def _fragment(
         lines += [
             f'## One client process versus {count} {{#result-saturated}}',
             '',
-            'The client CPU set stays fixed. Each process runs its own batch: 256 queries through a pool, or 128 lookups on a dedicated connection. Values are **milliseconds per batch**, not aggregate throughput. Each pair compares the two measured process counts.',
+            'Each process runs its own batch: 256 queries through a pool, or 128 lookups on a dedicated connection. The charts show **milliseconds per batch**, not total throughput.',
             '',
             '<div class="bench-scales">',
             *panels,
@@ -468,7 +466,7 @@ def _fragment(
     lines += [
         '## Workload timings',
         '',
-        'One client process, median milliseconds per batch. Lookups return 128 typed rows. Writes include commit; spatial exports preserve point order and nulls. A dagger (†) marks a comparison with no clear difference from Gres.',
+        'Median milliseconds per batch with one client process. Lookups return 128 typed rows. Writes include commit; spatial exports preserve point order and nulls.',
         '',
     ]
     for anchor, title, keys in families:
@@ -601,7 +599,9 @@ def _public_copy(
         factor, peers = copy_gain
         copy_head = f'<strong>{factor} the binary COPY speed</strong> of {peers}'
         copy_note = f' ({factor} the speed of {peers})'
-    headline = f'Gres delivered {pool_head} and {copy_head}.'
+    headline = (
+        f'In local PostgreSQL benchmarks, Gres delivered {pool_head} and {copy_head}.'
+    )
 
     fetch = _typical(by_key['large-fetch'])['gres']
     growth = statistics.median(memory['gres'])
@@ -613,7 +613,7 @@ def _public_copy(
         parts.append(f'**{p50:.1f} µs** median [single-read latency](#result-latency)')
     parts.extend((
         f'**{copy_time}** for [8,192-row binary COPY](#result-bulk){copy_note}',
-        f'**{fetch:.0f} ms / {growth:.0f} MiB** peak client memory growth for [524,288 rows](#result-memory)',
+        f'**{fetch:.0f} ms** to [fetch 524,288 rows](#result-memory), with **{growth:.0f} MiB** of peak client memory growth',
     ))
     return headline, ', '.join(parts[:-1]) + ', and ' + parts[-1] + '.'
 
@@ -659,19 +659,19 @@ def render(
             f"Time to commit 128 inventory reservations on local {target}. Sixteen tasks share each driver's default pool. Each reservation updates stock and inserts a row in one transaction on logged tables. Lower times are better.",
             '',
             *_matrix('Deployment', service),
-            f'The second deployment uses {proxy} in transaction mode with named-statement tracking; Gres declares that capability with `auto_prepare=True`. {environment["proxy_placement"]} See [Workload notes](#workloads).',
+            f'The proxy test uses {proxy} in transaction mode with named-statement tracking enabled and Gres set to `auto_prepare=True`. {environment["proxy_placement"]} See [Workload notes](#workloads).',
             '',
         ])
         + '\n'
     )
     note = (
-        '\nGres used the release profile with profile-guided optimization.\n'
+        '\nThe Gres wheel uses the release profile with profile-guided optimization.\n'
         if profile_guided
         else ''
     )
     key = (
-        '**Reading the charts.** Values are medians. Capped whiskers show 95% confidence intervals across process blocks; '
-        'the latency chart instead shows the median and p95 of individual reads. A dagger (†) or a note of no clear difference means the paired runs did not resolve a difference.'
+        '**Reading the charts.** Values are medians. Whiskers show 95% confidence intervals across blocks; the single-read latency chart shows median and p95 read times instead. '
+        'A dagger (†) or “no clear difference” means the benchmark did not establish a difference from Gres.'
     )
     (package / 'bench' / 'published.md').write_text(
         f'{intro}\n\n{key}\n\n' + service_text + fragment + note,
