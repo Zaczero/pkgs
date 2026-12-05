@@ -52,7 +52,7 @@
 pip install gres
 ```
 
-Requires CPython 3.11+ and PostgreSQL 17+. See [Installation](https://gres.monicz.dev/installation/) for optional extras.
+Requires CPython 3.11+. Tested with PostgreSQL 19.0; see [PostgreSQL compatibility](https://gres.monicz.dev/about/compatibility/#postgresql) and [Installation](https://gres.monicz.dev/installation/) for optional extras.
 
 ## Example
 

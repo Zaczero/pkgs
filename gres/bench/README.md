@@ -62,7 +62,7 @@ For `large-fetch`, the time–memory plot reports peak resident memory growth du
 On a release tag, standard CPython 3.15 manylinux wheels for x86-64 and AArch64
 train separately on their native runners. Other interpreter and platform builds
 use the ordinary distribution profile. Training uses the installed driver and
-a private Unix-socket PostgreSQL server with PostGIS. It does not need a DSN,
+a private Unix-socket PostgreSQL 19.0 server with PostGIS 3.7.0. It does not need a DSN,
 production data, Gometry, or either comparison driver.
 
 The [training plan](pgo/adapter.py) weights **completed application calls**.
@@ -74,7 +74,7 @@ traffic. A batch or stream counts once, not once per row. Weights apply after
 normalizing for the number of completed calls collected in each process.
 
 For native qualification, put `initdb`, `pg_ctl`, `postgres`, and `psql` from
-the same PostGIS-enabled installation on `PATH` and use the [shared wheel
+the same PostgreSQL 19.0 and PostGIS 3.7.0 installation on `PATH` and use the [shared wheel
 build, collection and verification commands](../../tools/pgo.md#local-qualification)
 with `gres` as the package. Run as a non-root user. The optimized wheel must
 read UUID keys and uncached statements, materialize a large result, complete

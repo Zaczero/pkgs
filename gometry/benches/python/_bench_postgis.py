@@ -25,7 +25,8 @@ from _bench_mvt_workload import (
     ZOOM,
 )
 
-_IMAGE = 'postgis/postgis:18-3.6'
+# Published linux/amd64 image with PostgreSQL 19.0 and PostGIS 3.7.0.
+_IMAGE = 'postgis/postgis:19-3.7@sha256:062e1dbcc3c42115eff42ba9972ab5bbefc136e5ec5be97f36a3d15d40005bf3'
 
 
 def _query(workload: Workload) -> str:

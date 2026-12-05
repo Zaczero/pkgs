@@ -86,8 +86,8 @@ def test_mvt_server_evidence_excludes_planning_and_checks_affinity(
                         'postgres_affinity': '2',
                         'server_execution_ms': execution_ms,
                         'image_id': 'sha256:example',
-                        'postgres': '18',
-                        'postgis': '3.6',
+                        'postgres': '19.0',
+                        'postgis': '3.7.0',
                     }
                 },
             })

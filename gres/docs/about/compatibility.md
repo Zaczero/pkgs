@@ -10,7 +10,9 @@ Gres supports CPython 3.11 and newer, including free-threaded builds, in the mai
 
 ## PostgreSQL
 
-Gres supports PostgreSQL 19, 18 and 17: the major versions first released in 2024 or later that the PostgreSQL project still [maintains](https://www.postgresql.org/support/versioning/). The test suite runs against each of them with PostGIS and pgvector installed. Gres speaks protocol 3 and does not refuse an older server, but older servers are outside the tested range. Extension types are supported when the extension is installed in the database:
+Continuous integration uses PostgreSQL 19.0 with PostGIS 3.7.0 on Linux, macOS and Windows, and also exercises pgvector on Linux and macOS. Older PostgreSQL releases are untested. Gres speaks protocol 3: by default it requests 3.2 and accepts a server's downgrade to 3.0 rather than rejecting the server by release number. [Requiring protocol 3.2](../guide/connections.md#lifecycle-and-timeouts) disables that downgrade. [OAuth authentication](../guide/connections.md#oauth-bearer-tokens) requires a server that offers it; PostgreSQL added it in 18.
+
+Extension types are supported when the extension is installed in the database:
 
 | Extension | Types |
 | --- | --- |

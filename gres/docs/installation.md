@@ -23,7 +23,7 @@ Install Gres from [PyPI](https://pypi.org/project/gres/):
 | Requirement | Detail |
 | --- | --- |
 | Python | CPython 3.11 or newer, including free-threaded builds. |
-| PostgreSQL | PostgreSQL 17 or newer. |
+| PostgreSQL | Tested with PostgreSQL 19.0; see [PostgreSQL compatibility](about/compatibility.md#postgresql). |
 | Platforms | Linux, macOS, and Windows. Prebuilt wheels need no compiler. |
 | System libraries | None. Gres implements the PostgreSQL wire protocol directly and does not use [libpq](https://www.postgresql.org/docs/current/libpq.html). |
 
