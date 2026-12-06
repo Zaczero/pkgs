@@ -3,13 +3,12 @@ mod sink;
 
 use core::fmt::NumBuffer;
 use std::ascii::Char;
-use std::fmt::{self, Write as _};
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
 use std::num::{NonZeroU8, NonZeroU64};
-use std::str;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+use std::{fmt, str};
 
 use anstream::{AutoStream, ColorChoice};
 use http::Method;
@@ -140,17 +139,6 @@ struct AccessLogIoSummary {
     tx_bytes: u64,
 }
 
-struct RequestSummaryDisplay<'a> {
-    request: &'a AccessLogRequest,
-    summary_kind: RequestSummaryKind,
-}
-
-impl fmt::Display for RequestSummaryDisplay<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_request_summary_to(f, self.request, self.summary_kind)
-    }
-}
-
 struct IoSummaryDisplay(AccessLogIoSummary);
 
 impl fmt::Display for IoSummaryDisplay {
@@ -240,33 +228,23 @@ impl fmt::Write for AccessLogWriter<'_> {
 /// it here, rather than scrubbing at the write end, keeps the entry faithful:
 /// `/\x1b[31m` is what was requested, where stripping it left `/` and said
 /// nothing about the difference.
-struct Escaped<'a>(&'a str);
-
-impl fmt::Display for Escaped<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut rest = self.0;
-        while let Some(offset) = rest.find(char::is_control) {
-            let (printable, tail) = rest.split_at(offset);
-            f.write_str(printable)?;
-            let mut chars = tail.chars();
-            let control = chars.next().ok_or(fmt::Error)?;
-            // `\xNN` names one byte, so it may only stand for a character that
-            // *is* one byte; C1 controls are two and get their code point.
-            if control.is_ascii() {
-                write!(f, "\\x{:02x}", u32::from(control))?;
-            } else {
-                write!(f, "\\u{{{:02x}}}", u32::from(control))?;
-            }
-            rest = chars.as_str();
+fn write_escaped(out: &mut impl fmt::Write, value: &str) -> fmt::Result {
+    let mut rest = value;
+    while let Some(offset) = rest.find(char::is_control) {
+        let (printable, tail) = rest.split_at(offset);
+        out.write_str(printable)?;
+        let mut chars = tail.chars();
+        let control = chars.next().ok_or(fmt::Error)?;
+        // `\xNN` names one byte, so it may only stand for a character that
+        // *is* one byte; C1 controls are two and get their code point.
+        if control.is_ascii() {
+            write!(out, "\\x{:02x}", u32::from(control))?;
+        } else {
+            write!(out, "\\u{{{:02x}}}", u32::from(control))?;
         }
-        f.write_str(rest)
+        rest = chars.as_str();
     }
-}
-
-impl AsRef<str> for Escaped<'_> {
-    fn as_ref(&self) -> &str {
-        self.0
-    }
+    out.write_str(rest)
 }
 
 struct HostDisplay<T>(T);
@@ -631,7 +609,7 @@ pub(crate) fn emit_http_access_log(entry: &HttpAccessLogEntry<'_>) {
         entry.client_label,
         entry.request,
         RequestSummaryKind::Http,
-        entry.status,
+        entry.status.get(),
         status_style(entry.status),
         AccessLogIoSummary {
             duration: entry.duration,
@@ -657,17 +635,15 @@ pub(crate) fn emit_websocket_access_log(entry: &WebSocketAccessLogEntry<'_>) {
     );
 }
 
-fn emit_access_log<T>(
+fn emit_access_log(
     format: LogFormat,
     client_label: &str,
     request: &AccessLogRequest,
     summary_kind: RequestSummaryKind,
-    code: T,
+    code: u16,
     code_style: Style,
     io_summary: AccessLogIoSummary,
-) where
-    T: fmt::Display + Copy,
-{
+) {
     let mut line = AccessLogBuf::new();
     if format == LogFormat::Json {
         // Never styled: this stream is parsed, not read. ANSI escapes in a
@@ -691,25 +667,19 @@ fn emit_access_log<T>(
         });
         return;
     }
-    let summary = RequestSummaryDisplay {
+    let style = match *ACCESS_LOG_MODE {
+        AccessLogMode::Plain => None,
+        AccessLogMode::Styled => Some(code_style),
+    };
+    let _format_result = write_access_log_line(
+        &mut AccessLogWriter(&mut line),
+        client_label,
         request,
         summary_kind,
-    };
-    let io_summary = IoSummaryDisplay(io_summary);
-    match *ACCESS_LOG_MODE {
-        AccessLogMode::Plain => {
-            write_access_log_line(&mut line, client_label, &summary, &code, &io_summary);
-        },
-        AccessLogMode::Styled => {
-            write_access_log_line(
-                &mut line,
-                client_label,
-                &summary,
-                &code.style(code_style),
-                &io_summary.style(Style::new().dimmed()),
-            );
-        },
-    }
+        code,
+        style,
+        io_summary,
+    );
     sink::write_line(format, line.as_slice());
 }
 
@@ -729,8 +699,8 @@ fn format_listen_target(bind: &BindTarget, tls: bool) -> String {
 ///
 /// Called from the serve path so the writer thread is created in the process
 /// that will use it — never in a supervisor that later forks.
-pub(crate) fn start_log_sink() {
-    sink::start();
+pub(crate) fn start_log_sink() -> io::Result<()> {
+    sink::start()
 }
 
 /// Give queued access-log lines a bounded chance to reach stderr.
@@ -738,19 +708,45 @@ pub(crate) fn flush_log_sink() {
     sink::flush(LOG_FLUSH_TIMEOUT);
 }
 
-/// Render one access-log line. Styling is applied by the caller, so both the
-/// plain and the coloured form share this one layout.
+/// Render the same text fields with or without ANSI decoration. The common
+/// plain path writes the final fragments without nested `fmt::Display` calls.
 fn write_access_log_line(
-    line: &mut AccessLogBuf,
+    out: &mut impl fmt::Write,
     client_label: &str,
-    summary: &dyn fmt::Display,
-    code: &dyn fmt::Display,
-    io_summary: &dyn fmt::Display,
-) {
-    let _format_result = writeln!(
-        AccessLogWriter(line),
-        "{client_label} {summary} {code} {io_summary}"
-    );
+    request: &AccessLogRequest,
+    summary_kind: RequestSummaryKind,
+    code: u16,
+    style: Option<Style>,
+    io_summary: AccessLogIoSummary,
+) -> fmt::Result {
+    out.write_str(client_label)?;
+    out.write_char(' ')?;
+    write_request_summary_to(out, request, summary_kind)?;
+    out.write_char(' ')?;
+    if let Some(style) = style {
+        write!(
+            out,
+            "{} {}",
+            code.style(style),
+            IoSummaryDisplay(io_summary).style(Style::new().dimmed())
+        )?;
+    } else {
+        if let (RequestSummaryKind::Http, Some(status)) = (summary_kind, HttpStatusCode::new(code))
+        {
+            out.write_str(digits::three_digits(status).as_str())?;
+        } else {
+            let mut buffer = NumBuffer::new();
+            out.write_str(code.format_into(&mut buffer))?;
+        }
+        out.write_char(' ')?;
+        write_io_summary_to(
+            out,
+            io_summary.duration,
+            io_summary.rx_bytes,
+            io_summary.tx_bytes,
+        )?;
+    }
+    out.write_char('\n')
 }
 
 fn append_escaped_client_host(out: &mut String, host: &str) {
@@ -829,7 +825,7 @@ fn write_request_summary_to(
             out.write_str("WEBSOCKET ")?;
         },
     }
-    write!(out, "{}", Escaped(request.path_and_query.as_str()))?;
+    write_escaped(out, request.path_and_query.as_str())?;
     out.write_char(' ')?;
     out.write_str(request.http_version.log_label())?;
     out.write_char('"')
@@ -843,17 +839,15 @@ fn write_io_summary_to(
 ) -> fmt::Result {
     out.write_char(' ')?;
     write_duration_to(out, duration)?;
-    write_nonzero_byte_field(out, "rx", rx_bytes)?;
-    write_nonzero_byte_field(out, "tx", tx_bytes)
+    write_nonzero_byte_field(out, " rx=", rx_bytes)?;
+    write_nonzero_byte_field(out, " tx=", tx_bytes)
 }
 
 fn write_nonzero_byte_field(out: &mut impl fmt::Write, label: &str, bytes: u64) -> fmt::Result {
     if bytes == 0 {
         return Ok(());
     }
-    out.write_char(' ')?;
     out.write_str(label)?;
-    out.write_char('=')?;
     write_bytes_to(out, bytes)
 }
 
@@ -883,24 +877,59 @@ fn write_duration_to(out: &mut impl fmt::Write, duration: Duration) -> fmt::Resu
         write_two_digits(out, seconds as u8)?;
         return out.write_char('s');
     }
-    // Sub-second durations are the overwhelmingly common case, and `u64`
-    // microseconds span 584,000 years; the saturation is a type boundary, not
-    // a limit anyone can reach.
-    if duration < Duration::from_secs(1) {
-        let micros = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
-        return write_scaled_to(
-            out,
-            micros,
-            const { NonZeroU64::new(1_000).expect("positive unit scale") },
-            "ms",
-        );
+    if secs == 0 {
+        return write_subsecond_duration(out, duration.subsec_micros());
     }
-    let millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    // The longer-duration cases returned above, so this is below a minute.
+    let millis = u64::try_from(duration.as_millis()).expect("milliseconds below a minute");
     write_scaled_to(
         out,
         millis,
         const { NonZeroU64::new(1_000).expect("positive unit scale") },
         "s",
+    )
+}
+
+/// Format a sub-second duration in one append. Precision is selected before
+/// rounding, so 9.995 ms becomes `10ms` and 999.5 ms becomes `1000ms`.
+fn write_subsecond_duration(out: &mut impl fmt::Write, micros: u32) -> fmt::Result {
+    use Char::{Digit0, FullStop, Null, SmallM, SmallS};
+
+    let whole = micros / 1_000;
+    let remainder = micros % 1_000;
+    let hundredths = if whole < 10 {
+        remainder.wrapping_add(5) / 10
+    } else if whole < 100 {
+        (remainder.wrapping_add(50) / 100).wrapping_mul(10)
+    } else if remainder < 500 {
+        0
+    } else {
+        100
+    };
+    let integer = whole.wrapping_add(hundredths / 100);
+    if integer == 1_000 {
+        return out.write_str("1000ms");
+    }
+    let hundreds = Char::digit((integer / 100) as u8).expect("decimal hundreds digit");
+    let [tens, units] = digits::two_digits((integer % 100) as u8);
+    let start = if integer < 10 {
+        2
+    } else {
+        usize::from(integer < 100)
+    };
+    let [f1, f2] = digits::two_digits((hundredths % 100) as u8);
+    let (suffix, length) = match (f1, f2) {
+        (Digit0, Digit0) => ([SmallM, SmallS, Null, Null, Null], 2),
+        (_, Digit0) => ([FullStop, f1, SmallM, SmallS, Null], 4),
+        (..) => ([FullStop, f1, f2, SmallM, SmallS], 5),
+    };
+    let [a, b, c, d, e] = suffix;
+    let line = [hundreds, tens, units, a, b, c, d, e];
+    let end = 3_usize.wrapping_add(length);
+    out.write_str(
+        line.get(start..end)
+            .expect("duration digits form a valid span")
+            .as_str(),
     )
 }
 
@@ -1017,9 +1046,9 @@ mod tests {
     use pyo3::Python;
 
     use super::{
-        AccessLogBuf, AccessLogRequest, ActiveAccessLog, Escaped, RequestSummaryDisplay,
-        RequestSummaryKind, append_client_label, append_connection_client_label, write_bytes_to,
-        write_duration_to, write_io_summary_to,
+        AccessLogBuf, AccessLogRequest, ActiveAccessLog, RequestSummaryKind, append_client_label,
+        append_connection_client_label, write_bytes_to, write_duration_to, write_escaped,
+        write_io_summary_to, write_request_summary_to,
     };
     use crate::config::{ForwardedFields, ProxyConfig, ServerConfig};
     use crate::http::header_meta::RequestHeaderMeta;
@@ -1113,15 +1142,19 @@ mod tests {
             .expect("writing to String cannot fail");
     }
 
+    fn escaped(value: &str) -> String {
+        let mut out = String::new();
+        write_escaped(&mut out, value).unwrap();
+        out
+    }
+
     fn format_request_summary(
         request: &AccessLogRequest,
         summary_kind: RequestSummaryKind,
     ) -> String {
-        RequestSummaryDisplay {
-            request,
-            summary_kind,
-        }
-        .to_string()
+        let mut out = String::new();
+        write_request_summary_to(&mut out, request, summary_kind).unwrap();
+        out
     }
 
     #[test]
@@ -1294,6 +1327,30 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case(0, "0ms")]
+    #[case(4, "0ms")]
+    #[case(5, "0.01ms")]
+    #[case(100, "0.1ms")]
+    #[case(1_005, "1.01ms")]
+    #[case(9_994, "9.99ms")]
+    #[case(9_995, "10ms")]
+    #[case(10_049, "10ms")]
+    #[case(10_050, "10.1ms")]
+    #[case(99_949, "99.9ms")]
+    #[case(99_950, "100ms")]
+    #[case(100_499, "100ms")]
+    #[case(100_500, "101ms")]
+    #[case(999_499, "999ms")]
+    #[case(999_500, "1000ms")]
+    #[case(1_000_000, "1s")]
+    fn duration_keeps_rounding_boundaries(#[case] micros: u64, #[case] expected: &str) {
+        assert_eq!(
+            render(|out| append_duration_to(out, Duration::from_micros(micros))),
+            expected
+        );
+    }
+
     #[test]
     fn byte_format_is_binary() {
         assert_eq!(render(|out| append_bytes_to(out, 0)), "0b");
@@ -1358,11 +1415,8 @@ mod tests {
 
     #[test]
     fn escaping_leaves_ordinary_targets_untouched() {
-        assert_eq!(
-            Escaped("/a/b?c=d&e=%20f+g#h").to_string(),
-            "/a/b?c=d&e=%20f+g#h"
-        );
-        assert_eq!(Escaped("/π/漢").to_string(), "/π/漢");
+        assert_eq!(escaped("/a/b?c=d&e=%20f+g#h"), "/a/b?c=d&e=%20f+g#h");
+        assert_eq!(escaped("/π/漢"), "/π/漢");
     }
 
     #[test]

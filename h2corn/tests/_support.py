@@ -218,6 +218,24 @@ async def read_h2_response(
     raise ConnectionAbortedError('response stream ended unexpectedly')
 
 
+async def finish_h2_connection(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    conn: h2.connection.H2Connection,
+) -> None:
+    """Stop a one-shot HTTP/2 session and consume the peer's remaining output."""
+    async with asyncio.timeout(HANG_BOUND):
+        conn.close_connection()
+        writer.write(conn.data_to_send())
+        await writer.drain()
+        # A half-close leaves the final server output readable and lets the
+        # server cancel any app still parked after returning its response.
+        if writer.can_write_eof():
+            writer.write_eof()
+        while await reader.read(65_536):
+            pass
+
+
 def find_free_port() -> int:
     """Allocate a port for SUBPROCESS-spawned servers only.
 
@@ -299,7 +317,9 @@ async def h2_request_details(
             conn.send_data(stream_id, body, end_stream=True)
         writer.write(conn.data_to_send())
         await writer.drain()
-        return await read_h2_response(reader, writer, conn, stream_id)
+        response = await read_h2_response(reader, writer, conn, stream_id)
+        await finish_h2_connection(reader, writer, conn)
+        return response
     finally:
         writer.close()
         await writer.wait_closed()

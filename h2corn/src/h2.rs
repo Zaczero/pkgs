@@ -20,7 +20,7 @@ use tokio::sync::watch;
 use tokio::task::yield_now;
 use tokio::time::{Instant as TokioInstant, sleep_until, timeout_at};
 
-use crate::async_util::with_optional_timeout;
+use crate::async_util::{linger_close, with_optional_timeout};
 use crate::error::{ErrorExt as _, ErrorKind, H2CornError, H2Error};
 use crate::h2::frame::{
     ErrorCode, FrameFlags, FrameHeader, FrameRead, FrameReadError, FrameType, HandledFrameKind,
@@ -666,7 +666,7 @@ where
 
 async fn drive_h2_upgraded_connection<R, W>(
     reader: R,
-    writer: W,
+    mut writer: W,
     connection: ConnectionContext,
     shutdown: watch::Receiver<ShutdownState>,
     upgraded: UpgradedH2Request,
@@ -676,12 +676,21 @@ where
     W: AsyncWrite + Unpin + Send + 'static + WriteTarget,
 {
     let mut reader = frame::BufferedConnectionReader::with_buffer(reader, upgraded.buffer);
-    with_optional_timeout(
+    let preface = with_optional_timeout(
         connection.config.timeout_handshake,
         read_h2_preface(&mut reader),
     )
     .await
-    .map_err(|_| H2Error::Http2HandshakeTimedOut)??;
+    .map_err(|_| H2Error::Http2HandshakeTimedOut)?;
+    if let Err(error) = preface {
+        return crate::server::close_invalid_h2_preface(
+            &mut reader,
+            &mut writer,
+            &connection.config,
+            error,
+        )
+        .await;
+    }
     let peer_settings = upgraded.peer_settings;
     let mut connection =
         start_h2_connection(reader, writer, connection, shutdown, Some(peer_settings)).await?;
@@ -1170,18 +1179,19 @@ where
     // `Drop` remains only the panic/abort backstop.
     state.streams.clear();
     state.request_tasks.begin_cancel_all();
+    let server_deadline = state
+        .drain_state
+        .server_deadline()
+        .map(TokioInstant::from_std);
+    let graceful_budget = state.context.config.timeout_graceful_shutdown;
     let result = match result {
         Ok(()) => {
-            let deadline = state.drain_state.server_deadline().map_or_else(
-                || {
-                    TokioInstant::now()
-                        .checked_add(state.context.config.timeout_graceful_shutdown)
-                        .expect("configured shutdown duration fits the clock")
-                },
-                TokioInstant::from_std,
-            );
-
-            timeout_at(deadline, async {
+            let deadline = server_deadline.unwrap_or_else(|| {
+                TokioInstant::now()
+                    .checked_add(graceful_budget)
+                    .expect("timeout_graceful_shutdown is validated to fit the monotonic clock")
+            });
+            let result = timeout_at(deadline, async {
                 state.writer.goaway(
                     state.last_client_stream_id,
                     ErrorCode::NO_ERROR,
@@ -1203,17 +1213,19 @@ where
                     "HTTP/2 shutdown output stalled",
                 )
                 .into())
-            })
+            });
+            if result.is_ok() {
+                linger_after_goaway(&mut state, graceful_budget, server_deadline).await
+            } else {
+                result
+            }
         },
         Err(error) => {
-            // The fatal GOAWAY was already written. Linger briefly
-            // (nginx-style) so it actually reaches the peer: dropping the
-            // socket with unread inbound bytes makes the kernel RST the
-            // connection, and the peer's kernel then discards the unread
-            // GOAWAY from its receive buffer.
+            // Preserve a fatal GOAWAY already submitted to the writer.
             state.writer.begin_closing();
             if !matches!(error.kind(), ErrorKind::Io(_))
-                && let Err(shutdown_error) = linger_after_fatal_goaway(&mut state).await
+                && let Err(shutdown_error) =
+                    linger_after_goaway(&mut state, graceful_budget, server_deadline).await
             {
                 crate::server::report_failure(
                     state.context.config.log_format,
@@ -1230,46 +1242,32 @@ where
     result
 }
 
-/// Bounded lingering close: half-close the write side, then discard inbound
-/// bytes until the peer closes or the linger window expires.
-async fn linger_after_fatal_goaway<R, W>(
+async fn linger_after_goaway<R, W>(
     state: &mut H2ConnectionState<R, W>,
+    graceful_budget: Duration,
+    server_deadline: Option<TokioInstant>,
 ) -> Result<(), H2CornError>
 where
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin + WriteTarget,
+    W: WriteTarget,
 {
-    const FATAL_GOAWAY_LINGER: Duration = Duration::from_secs(1);
-
-    let deadline = TokioInstant::now()
-        .checked_add(FATAL_GOAWAY_LINGER)
-        .expect("GOAWAY linger fits monotonic clock");
-    let shutdown_result = timeout_at(deadline, async {
-        loop {
-            let active = state.request_tasks.active_count() != 0;
-            tokio::select! {
-                result = state.writer.shutdown_write() => break result,
-                () = state.request_tasks.wait_for_completion(), if active => {},
+    let writer = &mut state.writer;
+    let tasks = &mut state.request_tasks;
+    linger_close(
+        state.reader.inner_mut(),
+        async {
+            loop {
+                let active = tasks.active_count() != 0;
+                tokio::select! {
+                    result = writer.shutdown_write() => break result,
+                    () = tasks.wait_for_completion(), if active => {},
+                }
             }
-        }
-    })
+        },
+        graceful_budget,
+        server_deadline,
+    )
     .await
-    .unwrap_or_else(|_| {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "HTTP/2 closing output stalled",
-        )
-        .into())
-    });
-    loop {
-        let buffered = state.reader.buffered().len();
-        state.reader.consume(buffered);
-        match timeout_at(deadline, state.reader.read_more_capped(64 * 1024)).await {
-            Ok(Ok(true)) => {},
-            _ => break, // peer closed, read error, or linger window expired
-        }
-    }
-    shutdown_result
 }
 
 async fn drive_h2_connection<R, W>(state: &mut H2ConnectionState<R, W>) -> Result<(), H2CornError>

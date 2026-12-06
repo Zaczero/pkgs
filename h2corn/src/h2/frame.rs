@@ -569,6 +569,11 @@ where
         (self.reader, self.buffer)
     }
 
+    /// Read the transport directly once protocol parsing has ended.
+    pub(crate) const fn inner_mut(&mut self) -> &mut R {
+        &mut self.reader
+    }
+
     pub(crate) async fn read_frame(
         &mut self,
         max_frame_size: usize,

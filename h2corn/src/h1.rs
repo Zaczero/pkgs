@@ -11,7 +11,7 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWriteExt as _, BufWriter};
 use tokio::sync::{mpsc, watch};
 
-use crate::async_util::send_best_effort;
+use crate::async_util::{linger_close, send_best_effort};
 use crate::bridge::RequestBodyCounter;
 use crate::config::ServerConfig;
 use crate::error::{ErrorKind, H2CornError, Http1Error};
@@ -156,15 +156,15 @@ where
     let mut shutdown_signal = shutdown.clone();
     let mut shutdown_changed = Box::pin(shutdown_signal.changed());
 
-    loop {
+    let result = loop {
         if shutdown.borrow().kind().is_some() {
-            break;
+            break Ok(());
         }
 
         let parsed = tokio::select! {
             changed = &mut shutdown_changed => {
                 if changed.is_ok() && shutdown.borrow().kind().is_some() {
-                    break;
+                    break Ok(());
                 }
                 // Dropping first ends the receiver borrow the old future
                 // held, so the replacement can take a fresh one.
@@ -182,9 +182,13 @@ where
                 first_request,
                 connection.config.proxy.trust_headers,
             ) => parsed,
-        }?;
+        };
 
-        let Some(parsed) = parsed else { break };
+        let parsed = match parsed {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
+        };
         first_request = false;
         let ParsedRequest {
             request,
@@ -208,14 +212,14 @@ where
                 )
                 .await
                 {
-                    Ok(ConnectionPersistence::Close) => break,
+                    Ok(ConnectionPersistence::Close) => break Ok(()),
                     Ok(ConnectionPersistence::KeepAlive) => {},
                     Err(err) => {
                         crate::server::report_request_failure(
                             connection.config.log_format,
                             Err(err),
                         );
-                        break;
+                        break Ok(());
                     },
                 }
             },
@@ -235,10 +239,31 @@ where
                 .await;
             },
         }
-    }
+    };
 
-    writer.flush().await?;
-    Ok(())
+    close_connection(&mut reader, &mut writer, &connection.config, result).await
+}
+
+/// Settle a closing HTTP/1 connection after its final response or WebSocket
+/// frame. The response/terminal error takes precedence over teardown I/O.
+async fn close_connection<R: AsyncRead + Unpin, W: WriteTarget>(
+    reader: &mut R,
+    writer: &mut BufWriter<W>,
+    config: &ServerConfig,
+    result: Result<(), H2CornError>,
+) -> Result<(), H2CornError> {
+    if matches!(&result, Err(error) if matches!(error.kind(), ErrorKind::Io(_))) {
+        return result;
+    }
+    let closed = linger_close(
+        reader,
+        writer.shutdown(),
+        config.timeout_graceful_shutdown,
+        None,
+    )
+    .await
+    .map_err(H2CornError::from);
+    result.and(closed)
 }
 
 fn request_head_timeout(config: &ServerConfig, first_request: bool) -> Option<Duration> {
@@ -258,7 +283,7 @@ async fn handle_upgrade_request<R, W>(
     request: RequestHead,
     upgrade: UpgradeRequest,
     policy: ResolvedRequestPolicy,
-    reader: R,
+    mut reader: R,
     buffer: BytesMut,
     mut writer: BufWriter<W>,
     context: H1UpgradeContext,
@@ -277,7 +302,13 @@ where
                     true,
                 )
                 .await?;
-                return Ok(());
+                return close_connection(
+                    &mut reader,
+                    &mut writer,
+                    &context.connection.config,
+                    Ok(()),
+                )
+                .await;
             };
             let log_format = context.connection.config.log_format;
             let result = Box::pin(websocket::handle_request(
@@ -313,7 +344,7 @@ where
                 true,
             )
             .await?;
-            Ok(())
+            close_connection(&mut reader, &mut writer, &context.connection.config, Ok(())).await
         },
         UpgradeRequest::WebSocketBadRequest => {
             write_empty_response(
@@ -323,7 +354,7 @@ where
                 true,
             )
             .await?;
-            Ok(())
+            close_connection(&mut reader, &mut writer, &context.connection.config, Ok(())).await
         },
         UpgradeRequest::H2c { settings } => {
             Box::pin(serve_h2c_upgrade_request(

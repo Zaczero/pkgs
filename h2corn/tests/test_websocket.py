@@ -15,6 +15,7 @@ from h2corn.types import WebSocketScope
 
 from tests._support import (
     close_on_error,
+    finish_h2_connection,
     h2_request,
     open_h2_connection,
     read_http1_response,
@@ -339,17 +340,13 @@ async def _http1_websocket_round_trip(
         writer.write(_encode_ws_client_frame(0x1, text.encode()))
         await writer.drain()
 
-        ws_buffer = b''
-        echoed = None
-        while echoed is None:
-            ws_buffer += await asyncio.wait_for(reader.read(65535), timeout=5)
-            frames, ws_buffer = _parse_ws_frames(ws_buffer)
-            for opcode, payload in frames:
-                if opcode == 0x1:
-                    echoed = payload.decode()
-                    break
-        writer.write(_encode_ws_client_frame(0x8, (1000).to_bytes(2, 'big')))
+        frames = await _read_http1_ws_server_result(reader)
+        echoed = next(payload.decode() for opcode, payload in frames if opcode == 0x1)
+        close = next(payload for opcode, payload in frames if opcode == 0x8)
+        assert _decode_ws_close_payload(close)[0] == 1000
+        writer.write(_encode_ws_client_frame(0x8, close))
         await writer.drain()
+        assert await asyncio.wait_for(reader.read(), timeout=5) == b''
         return headers, echoed
     finally:
         writer.close()
@@ -596,34 +593,14 @@ async def _h2_websocket_round_trip(
                 writer.write(pending)
                 await writer.drain()
 
-        ws_buffer = b''
-        echoed = None
         conn.send_data(
             stream_id, _encode_ws_client_frame(0x1, text.encode()), end_stream=False
         )
         writer.write(conn.data_to_send())
         await writer.drain()
-
-        while echoed is None:
-            data = await reader.read(65535)
-            if not data:
-                raise RuntimeError('websocket closed before echo')
-            for event in conn.receive_data(data):
-                if isinstance(event, h2.events.DataReceived):
-                    ws_buffer += event.data
-                    conn.acknowledge_received_data(
-                        event.flow_controlled_length, stream_id
-                    )
-            frames, ws_buffer = _parse_ws_frames(ws_buffer)
-            for opcode, payload in frames:
-                if opcode == 0x1:
-                    echoed = payload.decode()
-                    break
-            pending = conn.data_to_send()
-            if pending:
-                writer.write(pending)
-                await writer.drain()
-
+        echoed, ws_buffer, terminal, detail, frames = await _read_next_ws_text(
+            reader, writer, conn, stream_id, b''
+        )
         conn.send_data(
             stream_id,
             _encode_ws_client_frame(0x8, (1000).to_bytes(2, 'big')),
@@ -631,6 +608,18 @@ async def _h2_websocket_round_trip(
         )
         writer.write(conn.data_to_send())
         await writer.drain()
+        terminal, detail, frames = await _read_ws_server_result(
+            reader,
+            writer,
+            conn,
+            stream_id,
+            _H2WsHandshake(terminal, detail, frames, ws_buffer),
+        )
+        assert terminal in {'ended', 'goaway'}, (terminal, detail)
+        close = next(payload for opcode, payload in frames if opcode == 0x8)
+        assert _decode_ws_close_payload(close)[0] == 1000
+        if terminal == 'ended':
+            await finish_h2_connection(reader, writer, conn)
         return status, accepted_subprotocol, echoed
     finally:
         writer.close()

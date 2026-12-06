@@ -52,6 +52,54 @@ async def test_http1_request_round_trip() -> None:
     assert trailers == []
 
 
+async def test_http1_connection_close_delivers_response_before_eof() -> None:
+    request_entered = asyncio.Event()
+    pipeline_sent = asyncio.Event()
+    response_queued = asyncio.Event()
+    payload = b'f' * 65_536
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append(scope['path'])
+        request_entered.set()
+        await pipeline_sent.wait()
+        await send({
+            'type': 'http.response.start',
+            'status': 200,
+            'headers': [(b'content-length', str(len(payload)).encode())],
+        })
+        await send({'type': 'http.response.body', 'body': payload})
+        response_queued.set()
+
+    async with running_server(app, Config(port=0, lifespan='off')) as server:
+        loop = asyncio.get_running_loop()
+        with socket.socket() as sock:
+            # Keep some of the final response in the sender's kernel buffer.
+            # A StreamReader would prefetch it before the test starts reading.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            sock.setblocking(False)
+            async with asyncio.timeout(5):
+                await loop.sock_connect(sock, ('127.0.0.1', server_port(server)))
+                await loop.sock_sendall(
+                    sock,
+                    b'GET /first HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n',
+                )
+                await request_entered.wait()
+                await loop.sock_sendall(
+                    sock, b'GET /ignored HTTP/1.1\r\nHost: localhost\r\n\r\n' * 2048
+                )
+                pipeline_sent.set()
+                await response_queued.wait()
+                response = bytearray()
+                while chunk := await loop.sock_recv(sock, 4096):
+                    response.extend(chunk)
+
+    head, body = response.split(b'\r\n\r\n', 1)
+    assert head.startswith(b'HTTP/1.1 200 ')
+    assert body == payload
+    assert seen == ['/first']
+
+
 async def test_http1_absolute_form_preserves_cleartext_scheme() -> None:
     async def app(scope, receive, send):
         assert scope['type'] == 'http'

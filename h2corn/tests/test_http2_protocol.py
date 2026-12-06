@@ -2472,15 +2472,18 @@ async def test_invalid_h2_preface_emits_goaway_protocol_error() -> None:
     config = Config(port=0)
     async with running_server(app, config) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
-        writer.write(b'PRI * HTTP/2.0\r\n\r\nSM\r\n\rX')
-        await writer.drain()
         try:
+            # The invalid preface ends parsing, but data already queued behind
+            # it must not turn the GOAWAY's orderly close into a TCP reset.
+            writer.write(b'PRI * HTTP/2.0\r\n\r\nSM\r\n\rX' + b'x' * 64_000)
+            await writer.drain()
             header = await asyncio.wait_for(reader.readexactly(9), timeout=5)
             assert header[3] == 0x07
             payload = await asyncio.wait_for(
                 reader.readexactly(int.from_bytes(header[:3], 'big')),
                 timeout=5,
             )
+            assert await asyncio.wait_for(reader.read(), timeout=5) == b''
         finally:
             writer.close()
             await writer.wait_closed()

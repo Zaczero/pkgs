@@ -8,9 +8,11 @@ from h2corn._server import TlsMaterial
 __all__ = [
     'SendAfterCloseError',
     '_PreparedTls',
+    'duration_fits_monotonic_clock',
     'emit_banner',
     'prepare_tls',
     'serve_fds',
+    'validate_response_headers',
 ]
 
 class SendAfterCloseError(OSError):
@@ -22,6 +24,26 @@ class _PreparedTls:
 
     Built while the process can still read the key files; workers reuse the
     same value after privilege drop and never reopen the paths.
+    """
+
+def duration_fits_monotonic_clock(seconds: float) -> bool:
+    """Check whether a duration can be added to the current monotonic time.
+
+    Args:
+        seconds: Duration in seconds.
+
+    Returns:
+        True if seconds can form a native monotonic deadline; otherwise False.
+    """
+
+def validate_response_headers(headers: tuple[str, ...]) -> None:
+    """Check configured response header syntax without retaining a native copy.
+
+    Args:
+        headers: Strings in lowercase ``name: value`` form.
+
+    Raises:
+        ValueError: A header has an invalid or reserved name or a malformed value.
     """
 
 def prepare_tls(

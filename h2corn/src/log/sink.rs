@@ -1,16 +1,9 @@
-//! Batched stderr sink for access-log lines, installed only for regular files.
-//!
-//! Coalescing in one writer thread amortizes the process stderr lock and shared
-//! file-position lock without a timer: idle sinks flush immediately, busy sinks
-//! batch naturally. Pipes and `/dev/null` absorb small writes directly without
-//! cross-thread coordination.
+//! Process-wide access-log writer. Producers submit complete records without
+//! waiting for the sink; the writer drains them in admission order.
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::io::{Read as _, Write as _};
-    use std::os::unix::net::UnixStream;
-
-    use super::{CAPACITY, LogSink, fd_is_regular_file};
+    use super::{CAPACITY, LogSink, write_batch};
     use crate::config::LogFormat;
 
     #[rstest::rstest]
@@ -19,32 +12,32 @@ mod tests {
         LogFormat::Json,
         "{\"level\":\"error\",\"event\":\"failed\",\"pid\":PID,\"subject\":\"access log sink\",\"detail\":\"sink too slow\",\"dropped_lines\":3}"
     )]
-    fn saturated_sink_reports_drops_directly_before_draining(
+    fn saturated_sink_reports_drops_after_accepted_lines(
         #[case] format: LogFormat,
         #[case] notice: &str,
     ) {
+        const PADDING: usize = CAPACITY - "{\"event\":\"request\",\"target\":\"\"}\n".len();
         let sink = LogSink::new();
         let mut output = tempfile::NamedTempFile::new().unwrap();
-        assert!(fd_is_regular_file(output.as_file()));
         let oversized = format!(
             "{{\"event\":\"request\",\"target\":\"{}\"}}\n",
-            "x".repeat(CAPACITY)
+            "x".repeat(PADDING),
         );
         sink.enqueue(format, oversized.as_bytes());
         for _ in 0..3 {
             sink.enqueue(format, b"{\"event\":\"request\",\"target\":\"/dropped\"}\n");
         }
 
-        sink.drain_once(&mut output);
+        sink.drain_once(&mut output, usize::MAX);
         sink.enqueue(format, b"{\"event\":\"request\",\"target\":\"/after\"}\n");
         sink.enqueue(format, b"{\"event\":\"request\",\"target\":\"/batch\"}\n");
-        sink.drain_once(&mut output);
+        sink.drain_once(&mut output, usize::MAX);
 
         let actual = std::fs::read_to_string(output.path()).unwrap();
         let mut lines = actual.lines();
         let notice = notice.replace("PID", &std::process::id().to_string());
-        assert_eq!(lines.next(), Some(notice.as_str()));
         assert_eq!(lines.next(), Some(oversized.trim_end()));
+        assert_eq!(lines.next(), Some(notice.as_str()));
         assert_eq!(
             lines.next(),
             Some("{\"event\":\"request\",\"target\":\"/after\"}")
@@ -59,13 +52,12 @@ mod tests {
     #[test]
     fn saturated_sink_keeps_each_servers_notice_format() {
         let sink = LogSink::new();
-        sink.enqueue(LogFormat::Text, &vec![b'x'; CAPACITY]);
-        sink.enqueue(LogFormat::Text, b"dropped text\n");
-        sink.enqueue(LogFormat::Json, b"{\"event\":\"dropped\"}\n");
-        sink.enqueue(LogFormat::Json, b"{\"event\":\"dropped\"}\n");
+        sink.enqueue(LogFormat::Text, &vec![b'x'; CAPACITY + 1]);
+        sink.enqueue(LogFormat::Json, &vec![b'x'; CAPACITY + 1]);
+        sink.enqueue(LogFormat::Json, &vec![b'x'; CAPACITY + 1]);
 
         let mut output = Vec::new();
-        sink.drain_once(&mut output);
+        sink.drain_once(&mut output, usize::MAX);
         let output = String::from_utf8(output).unwrap();
         let mut lines = output.lines();
         assert_eq!(
@@ -78,48 +70,47 @@ mod tests {
     }
 
     #[test]
-    fn regular_file_is_classified_without_taking_ownership() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        assert!(fd_is_regular_file(file.as_file()));
-        file.as_file().metadata().unwrap();
-    }
-
-    #[test]
-    fn socket_descriptors_are_not_regular_files() {
-        let (mut left, mut right) = UnixStream::pair().unwrap();
-        assert!(!fd_is_regular_file(&left));
-        assert!(!fd_is_regular_file(&right));
-        left.write_all(b"alive").unwrap();
-        let mut received = [0; 5];
-        right.read_exact(&mut received).unwrap();
-        assert_eq!(&received, b"alive");
+    fn batches_split_only_between_complete_lines() {
+        #[derive(Default)]
+        struct Writes(Vec<Vec<u8>>);
+        impl std::io::Write for Writes {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.push(data.to_vec());
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut output = Writes::default();
+        write_batch(&mut output, b"aa\nb\nlonger\ndd\ne\n", 5).unwrap();
+        assert_eq!(output.0, [b"aa\nb\n".as_slice(), b"longer\n", b"dd\ne\n"]);
     }
 }
 
-use std::io::{self, Write as _};
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use std::{mem, thread};
+use std::{io, mem, thread};
 
 use parking_lot::{Condvar, Mutex};
 
 use super::Event;
 use crate::config::LogFormat;
 
-/// Initial capacity of each buffer. A batch is never split to fit it: one
-/// batch is one `write(2)`, which is what keeps a line whole when several
-/// workers append to the same file.
+/// Initial capacity of each of the two buffers (pending and in flight).
 const INITIAL_CAPACITY: usize = 32 * 1024;
-/// Backpressure threshold. A sink that stops draining (a stalled disk) must
-/// cost bounded memory and must never stall a request; once this much is
-/// already queued, further lines are counted and dropped. An idle sink always
-/// accepts, however long the line.
+/// Byte limit per buffer. Lines that do not fit are dropped whole, including
+/// individual lines larger than the budget.
 const CAPACITY: usize = 1 << 20;
+/// Give sparse arrivals time to share a wake and a write, but do not wait
+/// for the timer once enough data is buffered to make a useful batch.
+const BATCH_BYTES: usize = 4 * 1024;
+const BATCH_DELAY: Duration = Duration::from_millis(1);
 
 /// Set only once a writer thread exists to drain it, so a queued line always
 /// has something that will write it.
-static SINK: OnceLock<&'static LogSink> = OnceLock::new();
-static START: Once = Once::new();
+static SINK: OnceLock<Arc<LogSink>> = OnceLock::new();
+static START: Mutex<()> = Mutex::new(());
 
 struct Pending {
     lines: Vec<u8>,
@@ -135,46 +126,32 @@ struct Pending {
 
 struct LogSink {
     pending: Mutex<Pending>,
-    /// Signalled when the buffer becomes non-empty.
+    /// Signalled when work first arrives or the batch reaches its target size.
     ready: Condvar,
     /// Signalled when the writer has drained everything it took.
     drained: Condvar,
 }
 
-/// Start the batching writer thread for this process.
-///
-/// Called from the serve path, which runs in the worker process — never before
-/// the supervisor forks, since the child of a fork inherits the buffer but not
-/// the thread that drains it. Until this is called (embedded use, tests), lines
-/// are written inline. Two servers in one process share the one writer: a
-/// second buffer would need a second writer, and a second writer interleaving
-/// batches into the same file is exactly what batching exists to avoid.
-pub(crate) fn start() {
-    if !stderr_is_regular_file() {
-        return;
-    }
-    START.call_once(|| {
-        let sink: &'static LogSink = Box::leak(Box::new(LogSink::new()));
-        // Publish the buffer only once its writer exists. A queue nothing
-        // drains is the one state `write_line` must never find.
-        if thread::Builder::new()
+/// Start the one process-wide writer after any supervisor fork, before serving.
+/// Do not silently fall back to request-path writes if thread creation fails.
+pub(crate) fn start() -> io::Result<()> {
+    let _start = START.lock();
+    if SINK.get().is_none() {
+        let sink = Arc::new(LogSink::new());
+        let writer = Arc::clone(&sink);
+        thread::Builder::new()
             .name("h2corn-access-log".to_owned())
-            .spawn(move || drain_forever(sink))
-            .is_ok()
-        {
-            SINK.get_or_init(|| sink);
-        }
-    });
+            .spawn(move || drain_forever(&writer))?;
+        SINK.get_or_init(|| sink);
+    }
+    Ok(())
 }
 
-/// Queue one formatted line, or write it inline if there is no writer.
+/// Queue one formatted line; serving with access logging requires `start`.
 pub(crate) fn write_line(format: LogFormat, line: &[u8]) {
-    let Some(sink) = SINK.get() else {
-        drop(io::stderr().write_all(line));
-        return;
-    };
-
-    sink.enqueue(format, line);
+    if let Some(sink) = SINK.get() {
+        sink.enqueue(format, line);
+    }
 }
 
 /// Wait for queued lines to reach stderr, giving up after `timeout`.
@@ -188,31 +165,73 @@ pub(crate) fn flush(timeout: Duration) {
         .checked_add(timeout)
         .expect("log flush timeout fits monotonic clock");
     let mut pending = sink.pending.lock();
-    while !pending.lines.is_empty() || pending.writing {
+    while pending.has_work() || pending.writing {
         if sink.drained.wait_until(&mut pending, deadline).timed_out() {
             return;
         }
     }
 }
 
-fn stderr_is_regular_file() -> bool {
-    std::cfg_select! {
-        unix => fd_is_regular_file(io::stderr()),
-        _ => false,
+#[cfg(unix)]
+struct StderrFd(io::Stderr);
+
+#[cfg(unix)]
+impl io::Write for StderrFd {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        // Unlike `Stderr::write`, this does not hold Rust's process-wide
+        // stderr lock while the kernel waits for a collector to read.
+        Ok(rustix::io::write(&self.0, data)?)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
-#[cfg(unix)]
-fn fd_is_regular_file(fd: impl rustix::fd::AsFd) -> bool {
-    rustix::fs::fstat(fd).is_ok_and(|stat| {
-        rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile
-    })
+fn drain_forever(sink: &LogSink) -> ! {
+    let stderr = io::stderr();
+    #[cfg(unix)]
+    let (mut output, limit) = {
+        use rustix::fs::{FileType, fstat};
+
+        let limit = match fstat(&stderr).map(|stat| FileType::from_raw_mode(stat.st_mode)) {
+            Ok(FileType::Fifo | FileType::Socket) => {
+                // POSIX minimum on other Unix targets. The socket limit avoids
+                // very large stream writes but cannot guarantee atomicity.
+                #[cfg(target_os = "linux")]
+                let size = rustix::pipe::PIPE_BUF;
+                #[cfg(not(target_os = "linux"))]
+                let size = 512;
+                size
+            },
+            _ => usize::MAX,
+        };
+        (StderrFd(stderr), limit)
+    };
+    #[cfg(not(unix))]
+    let (mut output, limit) = (stderr, usize::MAX);
+    loop {
+        sink.drain_once(&mut output, limit);
+    }
 }
 
-fn drain_forever(sink: &'static LogSink) -> ! {
-    let mut stderr = io::stderr();
-    loop {
-        sink.drain_once(&mut stderr);
+fn write_batch(output: &mut impl io::Write, mut batch: &[u8], limit: usize) -> io::Result<()> {
+    while batch.len() > limit {
+        let end = batch
+            .get(..limit)
+            .and_then(|prefix| memchr::memrchr(b'\n', prefix))
+            .or_else(|| memchr::memchr(b'\n', batch))
+            .map_or(batch.len(), |i| i.wrapping_add(1));
+        let (prefix, rest) = batch.split_at(end);
+        output.write_all(prefix)?;
+        batch = rest;
+    }
+    output.write_all(batch)
+}
+
+impl Pending {
+    const fn has_work(&self) -> bool {
+        !self.lines.is_empty() || self.dropped_text != 0 || self.dropped_json != 0
     }
 }
 
@@ -233,31 +252,48 @@ impl LogSink {
 
     fn enqueue(&self, format: LogFormat, line: &[u8]) {
         let mut pending = self.pending.lock();
-        if !pending.lines.is_empty() && line.len() > CAPACITY.saturating_sub(pending.lines.len()) {
+        let was_empty = !pending.has_work();
+        let len = pending.lines.len();
+        // The pending length is capped on every append. Only add the line's
+        // length once it is known to fit in the remaining capacity.
+        if line.len() > CAPACITY.wrapping_sub(len) {
             let dropped = match format {
                 LogFormat::Text => &mut pending.dropped_text,
                 LogFormat::Json => &mut pending.dropped_json,
             };
             *dropped = dropped.saturating_add(1);
-            return;
+        } else {
+            let capacity = pending.lines.capacity();
+            let required = len.wrapping_add(line.len());
+            if required > capacity {
+                let grown = capacity.saturating_mul(2).max(required).min(CAPACITY);
+                pending.lines.reserve_exact(grown.wrapping_sub(len));
+            }
+            pending.lines.extend_from_slice(line);
         }
-        let was_empty = pending.lines.is_empty();
-        pending.lines.extend_from_slice(line);
+        let batch_ready = len < BATCH_BYTES && pending.lines.len() >= BATCH_BYTES;
         drop(pending);
-        // Only the empty -> non-empty transition can have a parked writer to wake;
-        // while it is writing there is no waiter and the notify costs nothing.
-        if was_empty {
+        if was_empty || batch_ready {
             self.ready.notify_one();
         }
     }
 
-    fn drain_once(&self, output: &mut impl io::Write) {
+    fn drain_once(&self, output: &mut impl io::Write, limit: usize) {
         // The two buffers swap roles every round: producers fill one while the
         // writer drains the other, so a batch never blocks an append.
         let (mut batch, dropped_text, dropped_json) = {
             let mut pending = self.pending.lock();
-            while pending.lines.is_empty() {
+            while !pending.has_work() {
                 self.ready.wait(&mut pending);
+            }
+            if pending.lines.len() < BATCH_BYTES
+                && pending.dropped_text == 0
+                && pending.dropped_json == 0
+            {
+                // One bounded wait per non-empty batch. Producers only wake
+                // this waiter at the size threshold; a spurious wake can at
+                // worst shorten the hold, not delay the records further.
+                let _ = self.ready.wait_for(&mut pending, BATCH_DELAY);
             }
             let spare = mem::take(&mut pending.spare);
             pending.writing = true;
@@ -268,6 +304,7 @@ impl LogSink {
             )
         };
 
+        drop(write_batch(output, &batch, limit));
         for (format, dropped) in [
             (LogFormat::Text, dropped_text),
             (LogFormat::Json, dropped_json),
@@ -287,18 +324,11 @@ impl LogSink {
             // Enqueueing here could drop the notice into the saturated sink again.
             drop(output.write_all(notice.as_slice()));
         }
-        // One batch, one write. Linux holds the file's lock for the whole of a
-        // regular-file write, so a batch appended by one worker cannot have
-        // another worker's batch spliced into the middle of a line. Splitting
-        // it here — at any fixed size, since lines do not land on that
-        // boundary — is what would break that.
-        drop(output.write_all(&batch));
-
         batch.clear();
         let mut pending = self.pending.lock();
         pending.spare = mem::take(&mut batch);
         pending.writing = false;
-        if pending.lines.is_empty() {
+        if !pending.has_work() {
             self.drained.notify_all();
         }
     }

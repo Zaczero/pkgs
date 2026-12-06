@@ -59,11 +59,10 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
-use crate::async_util::with_optional_timeout;
+use crate::async_util::{linger_close, with_optional_timeout};
 use crate::config::{BindTarget, ServerConfig};
 use crate::error::{
-    ErrorExt as _, ErrorKind, FailureDomain, H2CornError, H2Error, ProxyError,
-    unexpected_join_error,
+    ErrorKind, FailureDomain, H2CornError, H2Error, ProxyError, unexpected_join_error,
 };
 use crate::h2::frame::{self, BufferedConnectionReader, ErrorCode};
 use crate::proxy_protocol::{
@@ -410,7 +409,7 @@ pub(crate) async fn serve_from_fds(
         // Started here, not lazily on the first request: this runs in the
         // worker process, after any supervisor fork, so the buffer and the
         // thread that drains it always belong to the same process.
-        log::start_log_sink();
+        log::start_log_sink()?;
     }
     if let Some(trigger) = ready_trigger {
         // Through the pump, not `Python::attach`: this runs on a tokio thread,
@@ -865,8 +864,7 @@ where
                 ErrorKind::Proxy(ProxyError::InvalidHttp2Preface)
             ) =>
         {
-            write_invalid_h2_preface_goaway(&mut writer).await?;
-            return ProxyError::InvalidHttp2Preface.err();
+            return close_invalid_h2_preface(&mut reader, &mut writer, &config, err).await;
         },
         Err(err) => return Err(err),
     };
@@ -955,10 +953,12 @@ async fn negotiate_tls_connection(
         None if http1 => DetectedProtocol::Http1,
         _ => return Ok(None),
     };
-    let (reader, writer) = split(tls_stream);
+    let (reader, mut writer) = split(tls_stream);
     let mut reader = BufferedConnectionReader::new(reader);
-    if protocol == DetectedProtocol::Http2 {
-        read_h2_preface(&mut reader).await?;
+    if protocol == DetectedProtocol::Http2
+        && let Err(error) = read_h2_preface(&mut reader).await
+    {
+        close_invalid_h2_preface(&mut reader, &mut writer, config, error).await?;
     }
     Ok(Some((proxy, protocol, reader, writer, session)))
 }
@@ -985,14 +985,33 @@ where
     }
 }
 
-async fn write_invalid_h2_preface_goaway<W>(writer: &mut W) -> Result<(), H2CornError>
+pub(crate) async fn close_invalid_h2_preface<R, W>(
+    reader: &mut BufferedConnectionReader<R>,
+    writer: &mut W,
+    config: &ServerConfig,
+    error: H2CornError,
+) -> Result<(), H2CornError>
 where
+    R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let frame = frame::encode_goaway_frame(None, ErrorCode::PROTOCOL_ERROR);
-    writer.write_all(&frame).await?;
-    writer.flush().await?;
-    Ok(())
+    if matches!(
+        error.kind(),
+        ErrorKind::Proxy(ProxyError::InvalidHttp2Preface)
+    ) {
+        linger_close(
+            reader.inner_mut(),
+            async {
+                let frame = frame::encode_goaway_frame(None, ErrorCode::PROTOCOL_ERROR);
+                writer.write_all(&frame).await?;
+                writer.shutdown().await
+            },
+            config.timeout_graceful_shutdown,
+            None,
+        )
+        .await?;
+    }
+    Err(error)
 }
 
 async fn shutdown_future(trigger: Py<PyAny>, shard: Shard) -> ShutdownKind {

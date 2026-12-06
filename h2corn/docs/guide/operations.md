@@ -31,7 +31,7 @@ Workers share the listeners opened by the supervisor and accept connections dire
 
 ### Application factories
 
-Pass [`--factory`](../configuration.md#command-factory) (or `factory=True` with [`serve()`][h2corn.serve] / [`Server`][h2corn.Server]) when the target is a synchronous zero-argument constructor. h2corn invokes it once per request loop on startup and reload; acquire async resources inside the returned app's lifespan.
+Pass [`--factory`](../configuration.md#command-factory), set `H2CORN_FACTORY=true`, or use `factory=True` with [`serve()`][h2corn.serve] / [`Server`][h2corn.Server] when the target is a synchronous zero-argument constructor. h2corn invokes it once per request loop on startup and reload; acquire async resources inside the returned app's lifespan.
 
 ```python title="factory.py"
 --8<-- "factory.py"
@@ -95,11 +95,28 @@ Each worker retires after `max_requests` plus up to [`--max-requests-jitter`](..
 
 Workers emit periodic heartbeats to the supervisor; a worker silent past [`--timeout-worker-healthcheck`](../configuration.md#option-timeout_worker_healthcheck) seconds (wedged in a blocking call or busy loop) is replaced. Set `none` to disable.
 
-Crashed workers restart with exponential backoff; a sustained crash loop stops the supervisor and exits non-zero.
+Crashed workers restart with exponential backoff, from 0.1 s up to 1 s. When three workers in a row exit without any worker becoming ready in between, and none is serving, the supervisor stops and exits non-zero.
+
+### Startup failures
+
+A worker whose ASGI lifespan startup fails or exceeds [`--timeout-lifespan-startup`](../configuration.md#option-timeout_lifespan_startup) logs the reason once and exits with status 3. What the supervisor does next depends on whether the server is already serving:
+
+| When startup fails | Result |
+| --- | --- |
+| Before every worker has become ready | The server stops and exits 1. Startup is not repeated, so its side effects (migrations, connections) do not repeat either. |
+| Replacement during a `SIGHUP` reload or [`--max-requests`](../configuration.md#option-max_requests) recycle | The running workers keep serving and queued replacements are cancelled. Send `SIGHUP` to retry. |
+| Worker added by `SIGTTIN` | The increment is withdrawn and the worker count stays where it was. Send `SIGTTIN` to retry. |
+| Replacement for a worker that crashed | Retried with the crash backoff above. |
 
 ### Shutdown budget
 
-On shutdown, requests have up to [`timeout_graceful_shutdown`](../configuration.md#option-timeout_graceful_shutdown) to finish. Any requests still active are cancelled and get the same amount of time to clean up. The worker then runs ASGI lifespan shutdown for up to [`timeout_lifespan_shutdown`](../configuration.md#option-timeout_lifespan_shutdown). Allow time for all three phases:
+For a supervised POSIX service, set the service manager stop timeout to cover
+request draining, cancellation cleanup, and primary-loop ASGI lifespan shutdown.
+Requests have up to [`timeout_graceful_shutdown`](../configuration.md#option-timeout_graceful_shutdown)
+to finish, and any still active are cancelled and get the same amount of time
+to clean up. The worker then runs primary lifespan shutdown for up to
+[`timeout_lifespan_shutdown`](../configuration.md#option-timeout_lifespan_shutdown).
+Allow time for all three phases:
 
 ```text
 2 * timeout_graceful_shutdown
@@ -107,7 +124,11 @@ On shutdown, requests have up to [`timeout_graceful_shutdown`](../configuration.
 + margin for signal delivery and process reaping
 ```
 
-At the defaults (`30s` and `30s`), worker cleanup takes up to `90s`; set the service manager stop budget to at least `100s`.
+At the defaults (`30s` and `30s`), the phase budgets total `90s`; `100s` leaves
+`10s` for the margin. A graceful timeout of `0` skips the wait for in-flight
+requests, not lifespan shutdown. Setting `timeout_lifespan_shutdown` to `none`
+removes its deadline, so no finite service manager timeout can guarantee that
+lifespan shutdown finishes. With `lifespan=off` there is no lifespan phase.
 
 <figure markdown>
 
@@ -132,6 +153,14 @@ gantt
 </figure>
 
 The supervisor kills any retiring worker that exceeds its phase deadline.
+Connection closing shares the request drain budget. Secondary-loop lifespan
+shutdown on free-threaded Python happens before the supervisor switches to the
+primary lifespan deadline, so it must fit within the request and cancellation
+budget rather than adding another phase.
+
+### Closing client connections
+
+When h2corn closes an HTTP/1 connection, including after a WebSocket session, or closes an HTTP/2 connection after its final `GOAWAY`, it shuts down the write side before discarding further input. On TLS connections it sends `close_notify` before closing the write side. This helps the peer receive the final response or control frame even if it is still sending. h2corn stops discarding at peer end-of-input, after 256 KiB of input, or after at most one second, whichever comes first. The window is capped by [`timeout_graceful_shutdown`](../configuration.md#option-timeout_graceful_shutdown); closing does not extend an in-progress worker shutdown. A closing connection still counts toward [`limit_connections`](../configuration.md#option-limit_connections).
 
 ## Deployment environments
 
@@ -143,6 +172,24 @@ The supervisor kills any retiring worker that exceeds its phase deadline.
 ENTRYPOINT ["/srv/app/.venv/bin/h2corn", "myapp.asgi:application", "--config", "/etc/myapp/h2corn.toml"]
 ```
 
+For [`docker stop -t`](https://docs.docker.com/reference/cli/docker/container/stop/#stop-container-with-timeout--t---timeout)
+and Compose [`stop_grace_period`](https://docs.docker.com/reference/compose-file/services/#stop_grace_period),
+allow `2 * timeout_graceful_shutdown + timeout_lifespan_shutdown` plus margin.
+For example, with 5 seconds for draining, another 5 for cancellation cleanup,
+and 30 for lifespan shutdown, allow 50 seconds (including a 10-second margin).
+Add these settings to the h2corn service in Compose:
+
+```yaml title="Compose service settings (configuration)"
+environment:
+  H2CORN_TIMEOUT_GRACEFUL_SHUTDOWN: "5"
+  H2CORN_TIMEOUT_LIFESPAN_SHUTDOWN: "30"
+stop_grace_period: 50s
+```
+
+For the same settings on a standalone running container named `myapp`, use
+`docker stop -t 50 myapp`. Docker sends `SIGTERM` by default, then `SIGKILL`
+if the stop timeout expires.
+
 - **Probes**: Kubernetes does not consume systemd `READY=1` or internal worker heartbeats; expose an application route (e.g. `/healthz`). Kubernetes HTTP probes speak HTTP/1.1, so `--no-http1` listeners need a TCP probe, an HTTP/1.1 proxy endpoint, or a separate listener.
 - **Termination**: set `terminationGracePeriodSeconds` to cover the [shutdown budget](#shutdown-budget) plus any `preStop` hook delay.
 
@@ -152,7 +199,13 @@ Under `Type=notify` (`NOTIFY_SOCKET`), h2corn sends `READY=1` once every worker 
 
 #### Full systemd unit
 
-`ExecStartPre` validates TOML and TLS before startup; `ExecReload` sends `SIGHUP` (application code only); `TimeoutStopSec` covers the default [shutdown budget](#shutdown-budget). If the TLS key is root-only (`0600`), run the supervisor as root and drop privileges with [`--user`](../configuration.md#option-user)/[`--group`](../configuration.md#option-group) instead of setting `User=` in the unit.
+`ExecStartPre` validates TOML and TLS before startup; `ExecReload` sends `SIGHUP` (application code only). Set [`TimeoutStopSec`](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#TimeoutStopSec=) to at least `2 * timeout_graceful_shutdown + timeout_lifespan_shutdown` plus margin; the unit below uses `100s` for the [default shutdown budget](#shutdown-budget). If the TLS key is root-only (`0600`), run the supervisor as root and drop privileges with [`--user`](../configuration.md#option-user)/[`--group`](../configuration.md#option-group) instead of setting `User=` in the unit.
+
+[Unsetting inherited `user` or `group` settings](../configuration.md#command-unset)
+removes that identity override. Only do this if the supervisor's launch identity
+and any remaining worker identity setting already give workers the intended
+privileges. An empty user or group name fails validation rather than skipping the
+identity change.
 
 ```ini title="myapp.service (configuration template)"
 [Unit]
@@ -212,7 +265,7 @@ The supervisor binds listeners, reads TLS PEM files (so private keys may remain 
 
 #### Reading records
 
-Every record includes `level` (`info` or `error`), `event`, and `pid`; worker events add `worker_pid`. HTTP error statuses stay `info` access records, and ordinary client disconnects or malformed traffic do not emit `error` logs.
+Every record includes `level` (`info`, `warning`, or `error`), `event`, and `pid`; worker events add `worker_pid`. HTTP error statuses stay `info` access records, and ordinary client disconnects or malformed traffic do not emit `error` logs.
 
 | Event | Key fields and meaning |
 | --- | --- |
@@ -221,9 +274,27 @@ Every record includes `level` (`info` or `error`), `event`, and `pid`; worker ev
 | `request` | `client`, `method`, `target` (includes query string; no headers or body), `protocol`, `status`, `duration_ms` (post-header handling), `rx_bytes`/`tx_bytes` (body payload accepted for output). |
 | `websocket_closed` | Same connection/payload fields with `close_code` instead of `status`; handshake itself logs an HTTP `request` record. |
 | `failed` | `subject` and `detail` for server failures. |
-| `worker_failed`, `cli_error` | Uncaught failure `detail` including Python traceback and exception chain. |
+| `env_bind_override` | `detail` names the environment variables ignored because `H2CORN_BIND` was set. |
+| `worker_failed`, `cli_error` | Uncaught failure `detail` including Python traceback and exception chain; a failed lifespan startup is a `worker_failed` record whose `detail` gives the reason. |
+| `replacement_aborted`, `scale_up_withdrawn` | A [startup failure](#startup-failures) after readiness: queued replacements were cancelled, or a `SIGTTIN` increment was withdrawn; `workers` is the count kept serving. |
 
 Event names and existing field types/units remain stable within a major release; consumers should ignore newly added events or fields (see [Upgrading](../about/compatibility.md#upgrading)). [`--no-access-log`](../configuration.md#option-access_log) with `--log-format json` suppresses per-request records while keeping JSON diagnostics.
+
+#### Access logs under backpressure
+
+Each worker writes access records to stderr in the order that worker queued them.
+During a rolling reload or with multiple workers, records from different workers can
+interleave; use the `pid` field to distinguish them. A worker does not wait for the
+collector in the request path. It can hold up to 1 MiB of pending access records and
+another 1 MiB of records being written. If a whole record does not fit, the worker
+counts it as dropped and reports the count once the collector can read again. In
+JSON this is a `failed` record with `subject` set to `access log sink` and a numeric
+`dropped_lines` field.
+
+On graceful shutdown or worker replacement, access logs get up to 500 ms to reach
+stderr. A persistently blocked, disconnected, or rate-limiting collector can still
+lose records. Access logs are not an audit trail. Worker lifecycle and application
+error diagnostics are written separately and can still wait on a blocked stderr.
 
 #### Application logging
 

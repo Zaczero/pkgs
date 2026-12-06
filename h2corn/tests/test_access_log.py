@@ -464,3 +464,113 @@ asyncio.run(main(), debug=False)
     assert sessions[0]['target'] == '/echo'
     assert sessions[0]['rx_bytes'] == 5
     assert sessions[0]['tx_bytes'] == 5
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='controlled Linux pipe capacity')
+@pytest.mark.parametrize('recover', [False, True])
+async def test_blocked_access_log_pipe_does_not_block_requests_or_shutdown(
+    recover: bool,
+) -> None:
+    import fcntl
+
+    script = """
+import asyncio
+import sys
+from h2corn import Config, Server
+
+async def app(scope, receive, send):
+    await send({'type': 'http.response.start', 'status': 204, 'headers': []})
+    await send({'type': 'http.response.body', 'body': b''})
+
+async def main():
+    server = Server(app, Config(port=0, lifespan='off', log_format='json'))
+    task = asyncio.create_task(server.serve())
+    await server.wait_started()
+    print(server.addresses[0], flush=True)
+    await asyncio.to_thread(sys.stdin.buffer.read)
+    server.shutdown()
+    await task
+
+asyncio.run(main())
+"""
+    read_fd, write_fd = os.pipe()
+    with (
+        os.fdopen(read_fd, 'rb', buffering=0) as output,
+        os.fdopen(write_fd, 'wb', buffering=0) as stderr,
+    ):
+        fcntl.fcntl(stderr, fcntl.F_SETPIPE_SZ, 4096)
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            '-c',
+            script,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=stderr,
+        )
+        try:
+            assert process.stdout is not None
+            assert process.stdin is not None
+            address = await asyncio.wait_for(process.stdout.readline(), HANG_BOUND)
+            port = int(address.rsplit(b':', 1)[1])
+            # Fill the pipe only after the banner has been written. On Linux a
+            # single-byte nonblocking write succeeding means it was not full.
+            os.set_blocking(write_fd, False)
+            try:
+                while True:
+                    os.write(write_fd, b'\n')
+            except BlockingIOError:
+                pass
+            finally:
+                os.set_blocking(write_fd, True)
+                stderr.close()
+
+            # Exceed the shared writer's byte budget with valid requests. In
+            # the inline implementation the first writes never complete.
+            count = 220 if recover else 3
+            padding = b'x' * 5200 if recover else b''
+            targets = [f'/pipe/{i}'.encode() + padding for i in range(count)]
+            for target in targets:
+                status, _, _, _ = await asyncio.wait_for(
+                    http1_request(
+                        port=port,
+                        request=(
+                            b'GET '
+                            + target
+                            + b' HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'
+                        ),
+                    ),
+                    HANG_BOUND,
+                )
+                assert status == 204
+            if recover:
+                reader = asyncio.StreamReader()
+                transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+                    lambda: asyncio.StreamReaderProtocol(reader), output
+                )
+                try:
+                    records: list[bytes] = []
+                    dropped = 0
+                    async with asyncio.timeout(HANG_BOUND):
+                        while line := await reader.readline():
+                            if not line.strip():
+                                continue
+                            record = json.loads(line)
+                            if record['event'] == 'request':
+                                records.append(record['target'].encode())
+                            elif record.get('dropped_lines'):
+                                dropped += record['dropped_lines']
+                                process.stdin.close()
+                        assert await process.wait() == 0
+                    assert dropped > 0
+                    assert len(records) + dropped == count
+                    assert len(set(records)) == len(records)
+                    assert set(records) <= set(targets)
+                finally:
+                    transport.close()
+            else:
+                process.stdin.close()
+                assert await asyncio.wait_for(process.wait(), HANG_BOUND) == 0
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()

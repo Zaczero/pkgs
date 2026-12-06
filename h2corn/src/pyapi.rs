@@ -4,6 +4,7 @@ pub(crate) mod errors;
 
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
+use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -28,9 +29,9 @@ use crate::log::emit_banner as emit_access_banner;
 use crate::proxy_protocol::{ProxyProtocolMode, TrustedPeer, parse_trusted_peer};
 use crate::pyapi::errors::{IntoPyResult as _, into_pyerr};
 use crate::pyloop::{
-    PumpEvent, ResolvePayload, RustFuture, SecondaryLoopFactory, Shard, ShardHandle, ShardThread,
-    SlotFuture, call_awaitable, init_runtime, new_rust_future, release_app,
-    report_shard_thread_panic, runtime, spawn_shard_thread,
+    PumpEvent, ResolvePayload, SecondaryLoopFactory, Shard, ShardHandle, ShardThread, SlotFuture,
+    call_awaitable, init_runtime, new_rust_future, release_app, report_shard_thread_panic, runtime,
+    spawn_shard_thread,
 };
 use crate::runtime::{AppRuntime, AppRuntimeHandle, RuntimeLimits};
 use crate::server::{
@@ -103,8 +104,6 @@ struct ServeTask {
     preparation_config: ApplicationPreparationConfig,
     secondary_sources: Vec<Py<PyAny>>,
     shard_threads: Vec<ShardThread>,
-    main_shard: Shard,
-    resolve_fut: Py<RustFuture>,
 }
 
 impl<'py> PyConfig<'py> {
@@ -320,28 +319,12 @@ impl<'py> PyConfig<'py> {
     fn response_headers(&self) -> PyResult<ResponseHeaderConfig> {
         let raw_headers = self.get::<Vec<String>>("response_headers")?;
         let mut headers = Vec::with_capacity(raw_headers.len());
-        for raw in raw_headers {
-            let Some((name, value)) = raw.split_once(':') else {
-                return Err(into_pyerr(ConfigError::invalid_response_header_format(
-                    &raw,
-                )));
-            };
-            let name = name.trim();
-            let value = value.trim();
-            if !lowercase_header_name_is_valid(name.as_bytes()) {
-                return Err(into_pyerr(ConfigError::invalid_response_header_name(name)));
-            }
-            if configured_response_field_is_forbidden(name.as_bytes()) {
-                return Err(into_pyerr(ConfigError::invalid_response_header_name(name)));
-            }
-            if !header_value_is_valid(value.as_bytes()) {
-                return Err(into_pyerr(ConfigError::invalid_response_header_value(name)));
-            }
+        parse_response_headers(&raw_headers, |name, value| {
             headers.push(ConfiguredResponseHeader::new(
-                Bytes::copy_from_slice(name.as_bytes()),
-                Bytes::copy_from_slice(value.as_bytes()),
+                Bytes::copy_from_slice(name),
+                Bytes::copy_from_slice(value),
             ));
-        }
+        })?;
         Ok(ResponseHeaderConfig {
             server_header: self.server_header()?,
             date_header: self.get("date_header")?,
@@ -395,25 +378,71 @@ impl<'py> PyConfig<'py> {
     }
 }
 
-/// Convert a configured number of seconds into a `Duration`.
+fn parse_response_headers(
+    raw_headers: &[String],
+    mut accept: impl FnMut(&[u8], &[u8]),
+) -> PyResult<()> {
+    for raw in raw_headers {
+        let Some((name, value)) = raw.split_once(':') else {
+            return Err(into_pyerr(ConfigError::invalid_response_header_format(raw)));
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if !lowercase_header_name_is_valid(name.as_bytes())
+            || configured_response_field_is_forbidden(name.as_bytes())
+        {
+            return Err(into_pyerr(ConfigError::invalid_response_header_name(name)));
+        }
+        if !header_value_is_valid(value.as_bytes()) {
+            return Err(into_pyerr(ConfigError::invalid_response_header_value(name)));
+        }
+        accept(name.as_bytes(), value.as_bytes());
+    }
+    Ok(())
+}
+
+/// Check configured response header syntax without retaining a native copy.
 ///
-/// `Duration::from_secs_f64` panics on NaN, on a negative value, and on any
-/// finite value too large to represent — all three of which a configuration
-/// file can contain — so the fallible conversion is the one to use.
+/// Args:
+///     headers: Strings in lowercase ``name: value`` form.
+///
+/// Raises:
+///     ValueError: A header has an invalid or reserved name or a malformed value.
+#[pyfunction]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "PyO3 extracts a Python sequence argument as an owned Vec"
+)]
+pub(crate) fn validate_response_headers(headers: Vec<String>) -> PyResult<()> {
+    parse_response_headers(&headers, |_, _| {})
+}
+
+/// Convert only seconds representable both as a Duration and as a deadline.
+fn checked_duration(seconds: f64) -> Option<Duration> {
+    let duration = Duration::try_from_secs_f64(seconds).ok()?;
+    std::time::Instant::now().checked_add(duration)?;
+    Some(duration)
+}
+
+/// Check whether a duration can be added to the current monotonic time.
+///
+/// Args:
+///     seconds: Duration in seconds.
+///
+/// Returns:
+///     True if seconds can form a native monotonic deadline; otherwise False.
+#[pyfunction]
+pub(crate) fn duration_fits_monotonic_clock(seconds: f64) -> bool {
+    checked_duration(seconds).is_some()
+}
+
 fn duration_from_seconds(name: &'static str, seconds: f64) -> PyResult<Duration> {
-    let duration = Duration::try_from_secs_f64(seconds)
-        .map_err(|_| into_pyerr(ConfigError::invalid_duration(name)))?;
-    std::time::Instant::now()
-        .checked_add(duration)
-        .ok_or_else(|| into_pyerr(ConfigError::invalid_duration(name)))?;
-    Ok(duration)
+    checked_duration(seconds).ok_or_else(|| into_pyerr(ConfigError::invalid_duration(name, false)))
 }
 
 fn positive_duration_from_seconds(name: &'static str, seconds: f64) -> PyResult<Duration> {
-    if !seconds.is_finite() || seconds <= 0.0 {
-        return Err(into_pyerr(ConfigError::invalid_duration(name)));
-    }
-    duration_from_seconds(name, seconds)
+    let duration = (seconds > 0.0).then(|| checked_duration(seconds)).flatten();
+    duration.ok_or_else(|| into_pyerr(ConfigError::invalid_duration(name, true)))
 }
 
 fn policy_optional_duration(name: &'static str, seconds: f64) -> PyResult<Option<Duration>> {
@@ -886,7 +915,7 @@ fn record_shutdown_failure(
     }
 }
 
-async fn run_serve_task(task: ServeTask) {
+async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc<RuntimeLimits>>) {
     let ServeTask {
         app,
         fds,
@@ -898,9 +927,8 @@ async fn run_serve_task(task: ServeTask) {
         preparation_config,
         secondary_sources,
         shard_threads,
-        main_shard,
-        resolve_fut,
     } = task;
+    let main_shard = app.main_shard();
     let log_format = config.log_format;
     let mut fds = Some(fds);
     // Bind secondary owners where startup runs, not via declare-then-reassign.
@@ -1006,7 +1034,7 @@ async fn run_serve_task(task: ServeTask) {
         Ok(shared) => {
             let (limits, shards) = shared.into_teardown();
             drop(shards);
-            Some(limits)
+            limits
         },
         Err(app) => {
             let owners = Arc::strong_count(&app);
@@ -1058,16 +1086,7 @@ async fn run_serve_task(task: ServeTask) {
             },
         }
     }
-    // Keep the terminal delivery alive until the weak pump upgrades the shard.
-    let delivery_shard = Arc::clone(&main_shard);
-    main_shard.push(PumpEvent::Detach {
-        fut: resolve_fut,
-        payload: ResolvePayload::Simple(Box::new(move |py| {
-            drop(delivery_shard);
-            drop(loop_owned);
-            result.into_pyresult().map(|()| py.None())
-        })),
-    });
+    (result, loop_owned)
 }
 
 #[pyfunction]
@@ -1221,8 +1240,6 @@ pub(crate) fn serve_fds<'py>(
             return Err(err);
         },
     };
-    let panic_shard = Arc::clone(&main_shard);
-    let panic_future = server_done.clone_ref(py);
     let shutdown_trigger = match py
         .import("asyncio")
         .and_then(|asyncio| asyncio.call_method1("ensure_future", (shutdown_trigger,)))
@@ -1246,23 +1263,41 @@ pub(crate) fn serve_fds<'py>(
         preparation_config,
         secondary_sources,
         shard_threads,
-        main_shard,
-        resolve_fut: server_done.clone_ref(py),
     };
+    let resolve_fut = server_done.clone_ref(py);
     runtime().spawn(async move {
-        let task = runtime().spawn(run_serve_task(task));
-        if let Err(error) = task.await
-            && let Some(error) = unexpected_join_error(error)
-        {
-            let message = format!("server task panicked: {error}");
-            let delivery_shard = Arc::clone(&panic_shard);
-            panic_shard.push(PumpEvent::Detach {
-                fut: panic_future,
-                payload: ResolvePayload::Simple(Box::new(move |_| {
-                    drop(delivery_shard);
-                    Err(PyRuntimeError::new_err(message))
-                })),
-            });
+        // Complete the Python future only after the joined task has dropped
+        // its native owners. Publishing from inside that task left a separate
+        // panic observer holding a strong reference to the serving future.
+        let (result, loop_owned) = match runtime().spawn(run_serve_task(task)).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let Some(error) = unexpected_join_error(error) else {
+                    return;
+                };
+                (
+                    Err(PyRuntimeError::new_err(format!("server task panicked: {error}")).into()),
+                    None,
+                )
+            },
+        };
+        // The pump can see Detach before the publisher finishes ringing.
+        // Transfer its shard handle before completing the future, and drop
+        // the handle on the Python loop. Windows notification may itself
+        // enter Python, so the pump waits with the interpreter detached.
+        let (release, publisher) = channel();
+        main_shard.push(PumpEvent::Detach {
+            fut: resolve_fut,
+            payload: ResolvePayload::Simple(Box::new(move |py| {
+                drop(py.detach(|| publisher.recv().ok()));
+                drop(loop_owned);
+                result.into_pyresult().map(|()| py.None())
+            })),
+        });
+        if let Err(abandoned) = release.send(main_shard) {
+            // The future was cancelled and the pump discarded the payload.
+            // Do not defer the shard's last Python decrefs to another call.
+            Python::attach(|_| drop(abandoned));
         }
     });
     Ok(server_done.into_bound(py).into_any())

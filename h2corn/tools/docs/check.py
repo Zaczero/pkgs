@@ -185,7 +185,7 @@ def check_configuration(
     """Check exact option and command-control entries in rendered Config docs."""
     import h2corn
     from h2corn._cli import build_parser
-    from h2corn._config import config_options
+    from h2corn._config import config_options, import_options
 
     from tools.docs.config_reference import (
         format_type,
@@ -224,6 +224,7 @@ def check_configuration(
     # stable entries rather than merely occurring somewhere in the site.
     parser = build_parser(h2corn.Config(), None)
     config_names = {option.name for option in config_options()}
+    import_env = {option.name: option.env_var for option in import_options()}
     seen: set[str] = set()
     for action in parser._actions:
         if action.dest in config_names or not action.option_strings:
@@ -239,7 +240,8 @@ def check_configuration(
             )
             continue
         entry = config_page.sections[identifier][0]
-        if any(flag not in entry for flag in action.option_strings):
+        required = (*action.option_strings, import_env.get(action.dest, ''))
+        if any(token not in entry for token in required):
             missing.append(
                 f'command-only flag group {action.dest!r}: incomplete rendered entry'
             )

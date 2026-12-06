@@ -1609,7 +1609,82 @@ def test_expected_retirement_does_not_count_as_a_worker_failure() -> None:
     )
     supervisor.retire_worker(11, worker)
 
-    assert not supervisor.failure_times
+    assert supervisor.unready_failures == 0
+
+
+def _startup_failed_worker(sentinel: int, **fields: Any) -> Any:
+    from h2corn import _supervisor
+
+    read_fd, write_fd = os.pipe()
+    process = _FakeWorkerProcess(sentinel)
+    process.exitcode = _supervisor._EXIT_STARTUP_FAILED
+    return _supervisor._Worker(process, read_fd, write_fd, **fields)
+
+
+@_posix_supervisor
+def test_lifespan_startup_failure_before_readiness_stops_the_server() -> None:
+    """The same application fails the same way: no respawn, no repeated side effects."""
+    supervisor = _supervisor_state(Config(workers=2))
+
+    supervisor.retire_worker(11, _startup_failed_worker(11))
+
+    assert supervisor.stopping
+    assert supervisor.fatal_error == (
+        'Stopped: worker [1011] failed lifespan startup before the server was '
+        'ready. The reason is logged above.'
+    )
+
+
+@_posix_supervisor
+def test_failed_replacement_startup_keeps_the_serving_fleet() -> None:
+    from h2corn import _supervisor
+
+    supervisor = _supervisor_state(Config(workers=2))
+    supervisor.fleet_ready = True
+    for sentinel in (11, 12):
+        supervisor.workers[sentinel] = _supervisor._Worker(
+            _FakeWorkerProcess(sentinel, alive=True), -1, None, ready=True
+        )
+        supervisor.schedule_worker_retire(sentinel)
+
+    supervisor.retire_worker(13, _startup_failed_worker(13), replacement=True)
+
+    assert not supervisor.stopping
+    assert not supervisor.reload_queue
+    assert not any(worker.reload_scheduled for worker in supervisor.workers.values())
+    assert supervisor.unready_failures == 0
+
+
+@_posix_supervisor
+def test_failed_scale_up_startup_withdraws_the_increment() -> None:
+    supervisor = _supervisor_state(Config(workers=2))
+    supervisor.fleet_ready = True
+    supervisor.handle_scale_up()
+
+    supervisor.retire_worker(13, _startup_failed_worker(13, scale_up=True))
+
+    assert supervisor.target_workers == 2
+    assert not supervisor.stopping
+
+
+@_posix_supervisor
+def test_slow_failures_with_nothing_serving_stop_without_a_time_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failures a minute apart, each a timed-out startup, used to respawn forever."""
+    from h2corn import _supervisor
+
+    supervisor = _supervisor_state(Config(workers=1))
+    supervisor.fleet_ready = True
+    now = [1000.0]
+    monkeypatch.setattr(_supervisor.time, 'monotonic', lambda: now[0])
+    for _ in range(3):
+        now[0] += 60
+        supervisor.retire_worker(11, _startup_failed_worker(11))
+
+    assert supervisor.stopping
+    assert supervisor.fatal_error is not None
+    assert supervisor.fatal_error.startswith('Stopped: 3 workers exited')
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX file permissions')

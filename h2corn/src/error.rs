@@ -154,8 +154,14 @@ pub(crate) enum ConfigError {
     InvalidTrustedProxyEntry { value: Box<str> },
     #[error("invalid trusted proxy CIDR prefix: {value:?}")]
     InvalidTrustedProxyCidrPrefix { value: Box<str> },
-    #[error("{name} must be a non-negative number of seconds that fits a duration")]
-    InvalidDuration { name: &'static str },
+    #[error(
+        "{name} must be a {constraint} number of seconds within the runtime monotonic-clock range{disabled}"
+    )]
+    InvalidDuration {
+        name: &'static str,
+        constraint: &'static str,
+        disabled: &'static str,
+    },
     #[error("invalid proxy_protocol mode: {value:?}")]
     InvalidProxyProtocolMode { value: Box<str> },
     #[error("invalid server_header mode: {value:?}")]
@@ -164,11 +170,15 @@ pub(crate) enum ConfigError {
     InvalidClientCertMode { value: Box<str> },
     #[error("{detail}")]
     InvalidTlsMaterial { detail: Box<str> },
-    #[error("invalid response header {value:?}: expected 'name: value'")]
+    #[error("invalid response header {value:?}: expected lowercase 'name: value'")]
     InvalidResponseHeaderFormat { value: Box<str> },
-    #[error("invalid response header name: {value:?}")]
+    #[error(
+        "invalid response header name {value:?}: expected a lowercase HTTP field name other than pseudo-headers, content-length, or hop-by-hop fields"
+    )]
     InvalidResponseHeaderName { value: Box<str> },
-    #[error("invalid response header value for {name:?}")]
+    #[error(
+        "invalid response header value for {name:?}: control characters other than horizontal tab are not accepted"
+    )]
     InvalidResponseHeaderValue { name: Box<str> },
     #[error("invalid {kind} bind target {value:?}: {detail}")]
     InvalidBindTarget {
@@ -198,8 +208,17 @@ impl ConfigError {
         }
     }
 
-    pub(crate) const fn invalid_duration(name: &'static str) -> Self {
-        Self::InvalidDuration { name }
+    pub(crate) const fn invalid_duration(name: &'static str, positive: bool) -> Self {
+        let (constraint, disabled) = if positive {
+            ("positive", " or None to disable")
+        } else {
+            ("non-negative", "")
+        };
+        Self::InvalidDuration {
+            name,
+            constraint,
+            disabled,
+        }
     }
 
     pub(crate) fn invalid_proxy_protocol_mode(value: &str) -> Self {
@@ -1138,7 +1157,7 @@ mod tests {
         rendered!(messages;
             ConfigError::InvalidTrustedProxyEntry { value: "value".into() },
             ConfigError::InvalidTrustedProxyCidrPrefix { value: "value".into() },
-            ConfigError::InvalidDuration { name: "timeout_handshake" },
+            ConfigError::invalid_duration("timeout_handshake", true),
             ConfigError::InvalidProxyProtocolMode { value: "value".into() },
             ConfigError::InvalidServerHeaderMode { value: "value".into() },
             ConfigError::InvalidClientCertMode { value: "value".into() },

@@ -20,6 +20,24 @@ if TYPE_CHECKING:
     FrameworkMessage = MutableMapping[str, Any]
 
 
+class LifespanStartupError(RuntimeError):
+    """The application's lifespan startup did not complete, so serving cannot begin.
+
+    It failed (`lifespan.startup.failed`), timed out, was cancelled, sent an
+    unexpected event, or is required (`lifespan='on'`) but unsupported. A
+    supervisor treats it as a deterministic boot failure rather than a crash.
+    """
+
+
+def startup_timeout_message(seconds: float) -> str:
+    """Name the limit that expired and the three spellings that change it."""
+    return (
+        f'lifespan startup timed out after {seconds:g} s; raise '
+        'timeout_lifespan_startup (--timeout-lifespan-startup, '
+        'H2CORN_TIMEOUT_LIFESPAN_STARTUP) or set it to "none"'
+    )
+
+
 async def cancel_task(
     task: asyncio.Future[Any] | None,
     *,
@@ -83,6 +101,7 @@ async def await_with_timeout(
     awaitable: Awaitable[None],
     timeout_seconds: float | None,
     message: str,
+    error: type[RuntimeError] = RuntimeError,
 ):
     if timeout_seconds is None or timeout_seconds <= 0:
         await awaitable
@@ -91,9 +110,11 @@ async def await_with_timeout(
     try:
         async with timeout:
             await awaitable
-    except TimeoutError as exc:
+    except TimeoutError:
         if timeout.expired():
-            raise RuntimeError(message) from exc
+            # The chained CancelledError/TimeoutError only show asyncio's own
+            # frames; the application ran in another task.
+            raise error(message) from None
         raise
 
 
@@ -185,7 +206,7 @@ class LifespanRunner:
                     return
                 case 'lifespan.startup.failed':
                     detail = message.get('message', '')
-                    raise RuntimeError(
+                    raise LifespanStartupError(
                         'lifespan startup failed'
                         if not detail
                         else f'lifespan startup failed: {detail}'
@@ -194,7 +215,7 @@ class LifespanRunner:
                     await self.discard_task()
                     return
                 case message_type:
-                    raise RuntimeError(
+                    raise LifespanStartupError(
                         f'unexpected lifespan startup event: {message_type}'
                     )
 
@@ -202,7 +223,7 @@ class LifespanRunner:
         if self._task.cancelled():
             self._task = None
             if startup_seen:
-                raise RuntimeError('lifespan startup was cancelled')
+                raise LifespanStartupError('lifespan startup was cancelled')
             return
         exc = self._task.exception()
         self._task = None
@@ -222,7 +243,7 @@ class LifespanRunner:
             # reads like the server failed (an app raising `TimeoutError` looks
             # exactly like the startup timeout), while the diagnosis alone
             # hides where it came from.
-            raise RuntimeError(
+            raise LifespanStartupError(
                 'lifespan startup is required but the app does not support it'
             ) from exc
         return
@@ -374,7 +395,8 @@ async def start_prepared_application(
         await await_with_timeout(
             runner.startup(required=required),
             startup_timeout,
-            'lifespan startup timed out',
+            startup_timeout_message(startup_timeout or 0),
+            LifespanStartupError,
         )
     except BaseException:
         # Bound discard by the same startup budget: an app that ignores

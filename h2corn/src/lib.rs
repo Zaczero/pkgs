@@ -61,6 +61,6 @@ fn init_lib_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "SendAfterCloseError",
         m.py().get_type::<pyapi::errors::SendAfterCloseError>(),
     )?;
-    pyo3_extra::add_functions!(m; pyapi::prepare_tls, pyapi::emit_banner, pyapi::serve_fds);
+    pyo3_extra::add_functions!(m; pyapi::prepare_tls, pyapi::emit_banner, pyapi::serve_fds, pyapi::duration_fits_monotonic_clock, pyapi::validate_response_headers);
     Ok(())
 }

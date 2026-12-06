@@ -13,8 +13,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast, overload
 
 from h2corn._cli import ImportSettings, run_cli
-from h2corn._config import Config, config_options
-from h2corn._lifespan import PreparedApplication, await_with_timeout, cancel_task
+from h2corn._config import Config, config_options, option_name
+from h2corn._lifespan import (
+    LifespanStartupError,
+    PreparedApplication,
+    await_with_timeout,
+    cancel_task,
+    startup_timeout_message,
+)
 from h2corn._log import Event, exit_on_error
 from h2corn._socket import (
     ListenerLease,
@@ -130,8 +136,18 @@ class TlsMaterial:
     client_ca: bytes | None
 
 
-def _read_pem(path: os.PathLike[str] | str) -> bytes:
-    return Path(path).read_bytes()
+def _read_pem(path: Path, option: str) -> bytes:
+    try:
+        return Path(path).read_bytes()
+    except OSError as exc:
+        exc.strerror = (
+            f'{option_name(option)} must name a readable PEM file: {exc.strerror}'
+        )
+        raise
+    except ValueError as exc:
+        raise ValueError(
+            f'{option_name(option)} must name a readable PEM file: {exc}'
+        ) from exc
 
 
 def load_tls_material(config: Config) -> TlsMaterial | None:
@@ -142,9 +158,11 @@ def load_tls_material(config: Config) -> TlsMaterial | None:
     # client_cert_mode, so only the presence of a certificate is checked here.
     assert config.keyfile is not None
     return TlsMaterial(
-        certificate=_read_pem(config.certfile),
-        private_key=_read_pem(config.keyfile),
-        client_ca=None if config.ca_certs is None else _read_pem(config.ca_certs),
+        certificate=_read_pem(config.certfile, 'certfile'),
+        private_key=_read_pem(config.keyfile, 'keyfile'),
+        client_ca=None
+        if config.ca_certs is None
+        else _read_pem(config.ca_certs, 'ca_certs'),
     )
 
 
@@ -213,7 +231,9 @@ def resolve_process_identity(config: Config) -> ProcessIdentity:
     if sys.platform == 'win32':
         if config.user is None and config.group is None:
             return ProcessIdentity()
-        raise NotImplementedError('user and group are supported only on Unix')
+        raise NotImplementedError(
+            f'{option_name("user")} and {option_name("group")} are supported only on Unix'
+        )
 
     import grp
     import pwd
@@ -237,7 +257,9 @@ def resolve_process_identity(config: Config) -> ProcessIdentity:
         try:
             passwd = pwd.getpwnam(user)
         except KeyError as exc:
-            raise ValueError(f'unknown user: {user!r}') from exc
+            raise ValueError(
+                f'unknown {option_name("user")}: {user!r}; expected a known user name or numeric UID'
+            ) from exc
         uid = passwd.pw_uid
         username = passwd.pw_name
         primary_gid = passwd.pw_gid
@@ -248,13 +270,15 @@ def resolve_process_identity(config: Config) -> ProcessIdentity:
         try:
             gid = grp.getgrnam(group).gr_gid
         except KeyError as exc:
-            raise ValueError(f'unknown group: {group!r}') from exc
+            raise ValueError(
+                f'unknown {option_name("group")}: {group!r}; expected a known group name or numeric GID'
+            ) from exc
     elif primary_gid is not None:
         gid = primary_gid
 
     if config.user is not None and uid is not None and gid is None:
         raise ValueError(
-            'group is required when user does not resolve to a primary group'
+            f'{option_name("group")} is required when {option_name("user")} does not resolve to a primary group'
         )
 
     return ProcessIdentity(uid=uid, gid=gid, username=username)
@@ -803,7 +827,15 @@ class Server:
         except BaseException:
             _release_owned()
             raise
-        await self._await_generation(generation)
+        try:
+            await self._await_generation(generation)
+        finally:
+            # This call ends the worker process. Let the generation finish
+            # releasing inside the running loop: returning first would leave
+            # `asyncio.Runner` to cancel that cleanup mid-flight and report its
+            # error a second time during shutdown. A cleanup error distinct from
+            # the returned one is reported by `_clear_generation`.
+            await asyncio.wait({generation.released})
 
     def _warn_about_supervisor_only_settings(self) -> None:
         """Name the settings this entry point cannot act on.
@@ -994,7 +1026,8 @@ class Server:
             await_with_timeout(
                 lifespan.startup(required=mode == 'on'),
                 startup_timeout,
-                'lifespan startup timed out',
+                startup_timeout_message(startup_timeout or 0),
+                LifespanStartupError,
             )
         )
 

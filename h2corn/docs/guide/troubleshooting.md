@@ -35,7 +35,7 @@ Check for an occupied port (`ss -ltnp 'sport = :8000'`) or directory permissions
 
 ## Lifespan startup or shutdown failure
 
-Run `h2corn --check-config` to separate config/TLS errors from app import or lifespan failures. Check the lifespan traceback and [`--timeout-lifespan-startup`](../configuration.md#option-timeout_lifespan_startup) / [`--timeout-lifespan-shutdown`](../configuration.md#option-timeout_lifespan_shutdown). Under `lifespan=on`, apps without lifespan support fail startup (`auto` skips it). If you raise shutdown timeouts, raise the service manager's [shutdown budget](operations.md#shutdown-budget) to match.
+Run `h2corn --check-config` to separate config/TLS errors from app import or lifespan failures. A worker whose lifespan startup fails or outlives [`--timeout-lifespan-startup`](../configuration.md#option-timeout_lifespan_startup) logs one `worker_failed` record with the reason and the application's traceback, if it raised one. Before the server has become ready, the supervisor then stops and exits 1 instead of repeating startup; see [startup failures](operations.md#startup-failures) for what happens after that. Under `lifespan=on`, apps without lifespan support fail startup (`auto` skips it). If you raise [`--timeout-lifespan-shutdown`](../configuration.md#option-timeout_lifespan_shutdown), raise the service manager's [shutdown budget](operations.md#shutdown-budget) to match.
 
 ## Worker crash loop or healthcheck replacement
 

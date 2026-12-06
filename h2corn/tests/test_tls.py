@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 from tests._support import (
     close_on_error,
     find_free_port,
+    finish_h2_connection,
     http1_request,
     proxy_v1_prefix,
     proxy_v2_prefix,
@@ -182,6 +183,7 @@ async def tls_h2_request(
         writer.write(conn.data_to_send())
         await writer.drain()
         status, body, _ = await read_h2_response(reader, writer, conn, stream_id)
+        await finish_h2_connection(reader, writer, conn)
         return status, body
     finally:
         writer.close()
@@ -1090,7 +1092,9 @@ async def test_tls_extension_is_built_once_per_connection(tmp_path: Path) -> Non
             for _ in range(3):
                 writer.write(b'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
                 await writer.drain()
-                await reader.readuntil(b'ok')
+                status, _, body, _ = await read_http1_response(reader)
+                assert status == 200
+                assert body == b'ok'
         finally:
             writer.close()
             with suppress(OSError, ssl.SSLError):

@@ -2,6 +2,7 @@ import asyncio
 import ctypes
 import errno
 import gc
+import json
 import os
 import re
 import signal
@@ -1599,7 +1600,7 @@ async def _wait_for_h2_body_any(
             await asyncio.sleep(0.05)
 
 
-_LISTENING_BANNER = re.compile(rb'Listening on http://127\.0\.0\.1:(\d+)')
+_LISTENING_BANNER = re.compile(rb'(?:Listening on |"url":")http://127\.0\.0\.1:(\d+)')
 
 
 async def _wait_for_listening_port(
@@ -1982,6 +1983,82 @@ async def test_access_log_regular_file_sink_flushes_every_line_on_graceful_shutd
         f'missing request ids: {sorted(set(range(request_count)) - set(logged))}; '
         f'file has {len(text)} bytes and {text.count(chr(10))} newlines\n{text}'
     )
+
+
+@pytest.mark.parametrize('replacement', ['reload', 'recycle'])
+async def test_pipe_access_log_keeps_worker_order_across_replacement(
+    tmp_path: Path,
+    replacement: str,
+) -> None:
+    records: list[dict] = []
+    worker_stopped = asyncio.Event()
+    old_pid: int | None = None
+    args = ['--log-format', 'json', '--lifespan', 'off']
+    if replacement == 'recycle':
+        args += ['--max-requests', '12', '--max-requests-jitter', '0']
+    process, port = await _spawn_server_process(
+        tmp_path=tmp_path,
+        module_name='access_log_replacement_app',
+        module_source="""
+        import os
+        async def app(scope, receive, send):
+            await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+            await send({'type': 'http.response.body', 'body': str(os.getpid()).encode()})
+        """,
+        workers=1,
+        extra_args=args,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def collect() -> None:
+        assert process.stderr is not None
+        while line := await process.stderr.readline():
+            record = json.loads(line)
+            records.append(record)
+            if record['event'] == 'worker_stopped' and record['worker_pid'] == old_pid:
+                worker_stopped.set()
+
+    collector = asyncio.create_task(collect())
+
+    async def request(path: str) -> int:
+        status, body = await asyncio.wait_for(
+            h2_request(port=port, path=path), HANG_BOUND
+        )
+        assert status == 200
+        return int(body)
+
+    old_targets = [f'/old/{i}' for i in range(12)]
+    new_targets = [f'/new/{i}' for i in range(3)]
+    try:
+        old_pid = await request(old_targets[0])
+        for path in old_targets[1:]:
+            assert await request(path) == old_pid
+        if replacement == 'reload':
+            process.send_signal(signal.SIGHUP)
+        await asyncio.wait_for(worker_stopped.wait(), HANG_BOUND)
+        new_pid = int(
+            await _wait_for_pid_change(port=port, previous_pid=str(old_pid).encode())
+        )
+        for path in new_targets:
+            assert await request(path) == new_pid
+    finally:
+        await _terminate_process(process)
+        await asyncio.wait_for(collector, HANG_BOUND)
+
+    for pid, targets in [(old_pid, old_targets), (new_pid, new_targets)]:
+        stop_index = next(
+            i
+            for i, record in enumerate(records)
+            if record['event'] == 'worker_stopped' and record['worker_pid'] == pid
+        )
+        access = [
+            record['target']
+            for record in records[:stop_index]
+            if record['event'] == 'request'
+            and record['pid'] == pid
+            and record['target'].startswith(('/old/', '/new/'))
+        ]
+        assert access == targets
 
 
 async def test_unix_socket_cleanup_removes_owned_socket_path(
@@ -2639,6 +2716,47 @@ async def test_worker_supervisor_exits_on_startup_watchdog_crash_loop(
     assert stderr.count('failed healthcheck and will be replaced') >= 3
     assert 'Stopped: 3 workers exited without ever becoming ready' in stderr
     assert 'The worker error is logged above.' in stderr
+
+
+async def test_lifespan_startup_timeout_stops_the_server_with_one_actionable_line(
+    tmp_path: Path,
+) -> None:
+    """A startup that outlives its limit stops the server once, naming the option."""
+    stderr_lines: list[bytes] = []
+    process, _ = await _spawn_server_process(
+        tmp_path=tmp_path,
+        module_name='slow_startup_app',
+        module_source="""
+        import asyncio
+
+        async def app(scope, receive, send):
+            if scope['type'] == 'lifespan':
+                await receive()
+                await asyncio.sleep(60)
+        """,
+        workers=1,
+        extra_args=['--timeout-lifespan-startup', '0.3'],
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stderr_task = asyncio.create_task(_collect_lines(process.stderr, stderr_lines))
+
+    try:
+        exit_code = await asyncio.wait_for(process.wait(), timeout=10)
+    finally:
+        await _terminate_process(process)
+        await asyncio.wait_for(stderr_task, timeout=5)
+
+    stderr = b''.join(stderr_lines).decode()
+    assert exit_code == 1
+    assert stderr.count('Started worker') == 1
+    assert (
+        'failed lifespan startup: lifespan startup timed out after 0.3 s; raise '
+        'timeout_lifespan_startup (--timeout-lifespan-startup, '
+        'H2CORN_TIMEOUT_LIFESPAN_STARTUP) or set it to "none"'
+    ) in stderr
+    assert 'failed lifespan startup before the server was ready' in stderr
+    assert 'Traceback' not in stderr
+    assert 'asyncio.run() shutdown' not in stderr
 
 
 @pytest.mark.parametrize('workers', [1, 2])

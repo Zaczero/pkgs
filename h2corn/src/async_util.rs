@@ -1,11 +1,51 @@
 use std::io::{self, IoSlice};
 use std::time::Duration;
 
-use tokio::io::{AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::error::Elapsed;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
+
+const CLOSE_LINGER: Duration = Duration::from_secs(1);
+const CLOSE_DISCARD_LIMIT: usize = 256 * 1024;
+
+/// Flush final protocol output and half-close before discarding bytes still
+/// arriving from the peer (RFC 9112 §9.6). An immediate drop with unread
+/// bytes can reset TCP and truncate the final response. The caller retains
+/// the connection's admission slot and any earlier server drain deadline.
+/// `shutdown_write` must also send TLS close_notify on encrypted connections.
+pub(crate) async fn linger_close<R, E>(
+    reader: &mut R,
+    shutdown_write: impl Future<Output = Result<(), E>>,
+    graceful_budget: Duration,
+    server_deadline: Option<Instant>,
+) -> Result<(), E>
+where
+    R: AsyncRead + Unpin,
+    E: From<io::Error>,
+{
+    let deadline = Instant::now()
+        .checked_add(CLOSE_LINGER.min(graceful_budget))
+        .expect("a linger of at most CLOSE_LINGER fits the monotonic clock");
+    let deadline = server_deadline.map_or(deadline, |server| server.min(deadline));
+    timeout_at(deadline, shutdown_write).await.map_err(|_| {
+        io::Error::new(io::ErrorKind::TimedOut, "connection closing output stalled")
+    })??;
+    // Discard only bytes still upstream of the protocol reader. Any bytes
+    // it already buffered are out of the kernel and no longer need draining.
+    // Reaching the deadline ends the drain the same way the peer's FIN does.
+    timeout_at(deadline, Box::pin(discard_closing_input(reader)))
+        .await
+        .unwrap_or_default();
+    Ok(())
+}
+
+async fn discard_closing_input<R: AsyncRead + Unpin>(reader: &mut R) {
+    let mut buffer = [0; 4096];
+    let mut reader = reader.take(CLOSE_DISCARD_LIMIT as u64);
+    while let Ok(1..) = reader.read(&mut buffer).await {}
+}
 
 pub(crate) enum TryPush<T> {
     Sent,

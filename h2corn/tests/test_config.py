@@ -1,6 +1,7 @@
 import argparse
 import base64
 import dataclasses
+import json
 import os
 import pickle
 import sys
@@ -10,7 +11,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 from h2corn import Config, RequestPolicy
-from h2corn._cli import CliSettings, ImportSettings, build_parser, parse_cli
+from h2corn._cli import CliSettings, ImportSettings, build_parser, parse_cli, run_cli
 from h2corn._config import config_options, tcp_bind_convenience
 
 if TYPE_CHECKING:
@@ -610,7 +611,9 @@ def test_config_from_toml_rejects_websocket_message_size_inherit(
     config_path = tmp_path / 'h2corn.toml'
     config_path.write_text('websocket_max_message_size = "inherit"')
 
-    with pytest.raises(ValueError, match='invalid literal for int'):
+    with pytest.raises(
+        ValueError, match=r'websocket_max_message_size.*integer.*"none"'
+    ):
         Config.from_toml(config_path)
 
 
@@ -835,7 +838,9 @@ def test_config_from_env_accepts_csv_bind_values() -> None:
 
 
 def test_config_from_env_rejects_websocket_message_size_inherit() -> None:
-    with pytest.raises(ValueError, match='invalid literal for int'):
+    with pytest.raises(
+        ValueError, match=r'H2CORN_WEBSOCKET_MAX_MESSAGE_SIZE.*integer.*"none"'
+    ):
         Config.from_env({'H2CORN_WEBSOCKET_MAX_MESSAGE_SIZE': 'inherit'})
 
 
@@ -848,12 +853,12 @@ def test_config_from_env_rejects_websocket_message_size_inherit() -> None:
         pytest.param(float('nan'), id='not-a-number'),
     ],
 )
-def test_native_config_rejects_unrepresentable_durations(seconds: float) -> None:
-    """A duration the native layer cannot represent is a config error, not a panic."""
-    from h2corn._lib import prepare_tls
-
-    with pytest.raises(ValueError, match='timeout_keep_alive'):
-        prepare_tls(Config(timeout_keep_alive=seconds))
+def test_config_rejects_unrepresentable_durations(seconds: float) -> None:
+    """Report an invalid native deadline before starting the server."""
+    with pytest.raises(
+        ValueError, match=r'timeout_keep_alive.*positive.*seconds.*"none"'
+    ):
+        Config(timeout_keep_alive=seconds)
 
 
 @pytest.mark.parametrize(
@@ -863,12 +868,10 @@ def test_native_config_rejects_unrepresentable_durations(seconds: float) -> None
         ('timeout_h2_response_stall', 1e300),
     ],
 )
-def test_native_config_rejects_unrepresentable_request_policy_durations(
+def test_request_policy_rejects_unrepresentable_durations(
     field: str,
     seconds: float,
 ) -> None:
-    from h2corn._lib import prepare_tls
-
     values: dict[str, object] = {
         'path': '/upload',
         'max_request_body_size': 0,
@@ -876,10 +879,8 @@ def test_native_config_rejects_unrepresentable_request_policy_durations(
         'timeout_h2_response_stall': 0.0,
     }
     values[field] = seconds
-    policy = RequestPolicy(**values)  # type: ignore[arg-type]
-
     with pytest.raises(ValueError, match=field):
-        prepare_tls(Config(request_policies=(policy,)))
+        RequestPolicy(**values)  # type: ignore[arg-type]
 
 
 def test_config_rejects_empty_unix_bind_path() -> None:
@@ -1145,7 +1146,9 @@ def test_config_rejects_stream_window_larger_than_connection_window() -> None:
 
 
 def test_config_rejects_websocket_message_size_inherit() -> None:
-    with pytest.raises(ValueError, match='invalid literal for int'):
+    with pytest.raises(
+        ValueError, match=r'websocket_max_message_size.*integer.*"none"'
+    ):
         Config.from_mapping({'websocket_max_message_size': 'inherit'})
 
 
@@ -1174,7 +1177,6 @@ def test_cli_parser_defaults_and_flags_follow_config_option_schema() -> None:
         if option.metadata.cli_action == 'bool':
             assert isinstance(action, argparse.BooleanOptionalAction)
         else:
-            assert action.type == option.metadata.cli_type
             assert action.choices == option.metadata.cli_choices
             assert action.metavar == option.metadata.cli_metavar
 
@@ -1386,6 +1388,92 @@ def test_parse_cli_accepts_env_file() -> None:
         env_file=Path('.env').resolve(),
     )
     assert isinstance(config, Config)
+
+
+def test_cli_loads_import_settings_from_environment(tmp_path: Path) -> None:
+    env = {
+        'H2CORN_FACTORY': 'yes',
+        'H2CORN_APP_DIR': str(tmp_path / 'src'),
+        'H2CORN_ENV_FILE': str(tmp_path / 'dev.env'),
+    }
+    _, app, _ = parse_cli(['example:create_app'], env)
+    assert app == ImportSettings(
+        target='example:create_app',
+        factory=True,
+        app_dir=tmp_path / 'src',
+        env_file=tmp_path / 'dev.env',
+    )
+    _, overridden, _ = parse_cli(
+        ['--no-factory', '--app-dir', 'other', '--env-file', '.env', 'example:app'],
+        env,
+    )
+    assert overridden == ImportSettings(
+        target='example:app',
+        app_dir=Path('other').resolve(),
+        env_file=Path('.env').resolve(),
+    )
+    assert Config.from_env(env) == Config()
+
+
+def test_invalid_factory_environment_names_the_option(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        parse_cli(['example:create_app'], {'H2CORN_FACTORY': 'maybe'})
+    assert raised.value.code == 2
+    assert 'H2CORN_FACTORY: expected true or false' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('log_format', ['text', 'json'])
+def test_cli_warns_when_environment_bind_shadows_host_and_port(
+    capsys: pytest.CaptureFixture[str],
+    log_format: str,
+) -> None:
+    run_cli(
+        lambda *_: pytest.fail('must not serve'),
+        [
+            '--print-config',
+            '--log-format',
+            log_format,
+        ],
+        {
+            'H2CORN_BIND': '127.0.0.1:9001',
+            'H2CORN_HOST': '127.0.0.2',
+            'H2CORN_PORT': 'not parsed',
+        },
+    )
+    captured = capsys.readouterr()
+    assert tomllib.loads(captured.out)['bind'] == ['127.0.0.1:9001']
+    lines = captured.err.splitlines()
+    assert len(lines) == 1
+    if log_format == 'json':
+        record = json.loads(lines[0])
+        assert record['level'] == 'warning'
+        assert record['event'] == 'env_bind_override'
+        detail = record['detail']
+    else:
+        assert lines[0].startswith('h2corn: warning: ')
+        detail = lines[0]
+    assert 'H2CORN_BIND' in detail
+    assert 'H2CORN_HOST' in detail
+    assert 'H2CORN_PORT' in detail
+
+
+def test_config_from_env_warns_only_for_shadowed_h2corn_variables(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env = {'H2CORN_BIND': '127.0.0.1:9001', 'HOST': 'inherited', 'PORT': 'invalid'}
+    run_cli(lambda *_: pytest.fail('must not serve'), ['--print-config'], env)
+    assert capsys.readouterr().err == ''
+    config = Config.from_env(
+        env | {'H2CORN_PORT': 'invalid', 'H2CORN_LOG_FORMAT': 'json'}
+    )
+    assert config.bind == ('127.0.0.1:9001',)
+    record = json.loads(capsys.readouterr().err)
+    assert record['level'] == 'warning'
+    assert 'H2CORN_BIND' in record['detail']
+    assert 'H2CORN_PORT' in record['detail']
+    assert 'H2CORN_HOST' not in record['detail']
 
 
 def test_parse_cli_accepts_check_config_flag() -> None:
@@ -1688,3 +1776,251 @@ def test_response_header_values_may_contain_commas(
     assert Config(
         response_headers='cache-control: public, max-age=60'
     ).response_headers == ('cache-control: public, max-age=60',)
+
+
+def test_configuration_errors_identify_the_supplied_spelling(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(ValueError, match=r'H2CORN_ACCESS_LOG.*true.*false.*yes.*no'):
+        Config.from_env({'H2CORN_ACCESS_LOG': 'maybe'})
+    with pytest.raises(ValueError, match=r'H2CORN_LIMIT_CONCURRENCY.*"none"'):
+        Config.from_env({'H2CORN_LIMIT_CONCURRENCY': '0'})
+    with pytest.raises(SystemExit) as raised:
+        parse_cli(['--check-config', '-w', '0'], {})
+    assert raised.value.code == 2
+    assert '-w must be at least 1' in capsys.readouterr().err
+    path = tmp_path / 'h2corn.toml'
+    path.write_text('workers = "oops"\n')
+    with pytest.raises(ValueError, match=r'workers.*integer'):
+        Config.from_toml(path)
+
+
+def test_cli_preserves_request_policy_field_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        parse_cli(['--check-config', '--request-policy', '{path="/a", bad=1}'], {})
+    assert raised.value.code == 2
+    assert '--request-policy' in (error := capsys.readouterr().err)
+    assert 'unknown: bad' in error
+
+
+def test_request_policy_toml_error_has_fragment_coordinates() -> None:
+    with pytest.raises(
+        tomllib.TOMLDecodeError, match=r'H2CORN_REQUEST_POLICIES.*column 1\)'
+    ):
+        Config.from_env({'H2CORN_REQUEST_POLICIES': 'not TOML'})
+
+
+def test_enum_and_octal_errors_describe_accepted_values() -> None:
+    with pytest.raises(ValueError, match=r'log_format.*text.*json'):
+        Config(log_format='yaml')  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=r'unix_permissions.*0o777'):
+        Config(unix_permissions=0o1000)
+
+
+def test_config_validates_string_inputs_and_header_syntax_eagerly() -> None:
+    with pytest.raises(TypeError, match=r'root_path.*str'):
+        Config(root_path=123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match=r'host.*str'):
+        Config(host=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=r'host.*empty'):
+        Config(host='')
+    with pytest.raises(ValueError, match=r'response_headers.*name: value'):
+        Config(response_headers=('missing colon',))
+
+
+def test_bad_process_identity_fails_check_config_without_starting(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform == 'win32':
+        pytest.skip('process identity lookup requires POSIX')
+    import pwd
+
+    def no_account(name: str) -> None:
+        raise KeyError(name)
+
+    def no_start(*_: object) -> None:
+        pytest.fail('--check-config must not start serving')
+
+    monkeypatch.setattr(pwd, 'getpwnam', no_account)
+    with pytest.raises(SystemExit) as raised:
+        run_cli(no_start, ['--check-config', '--user', 'unknown'], {})
+    assert raised.value.code == 2
+    assert '--user' in capsys.readouterr().err
+
+
+def test_print_config_preserves_octal_modes(capsys: pytest.CaptureFixture[str]) -> None:
+    def no_start(*_: object) -> None:
+        pytest.fail('--print-config must not start serving')
+
+    run_cli(no_start, ['--print-config', '--umask', '027'], {})
+    printed = capsys.readouterr().out
+    assert 'umask = 0o27' in printed
+    assert Config.from_mapping(tomllib.loads(printed)).umask == 0o27
+
+
+def test_request_policy_none_disables_across_configuration_sources(
+    tmp_path: Path,
+) -> None:
+    expected = RequestPolicy(
+        path='/upload/*',
+        max_request_body_size=0,
+        timeout_request_body_idle=0,
+        timeout_h2_response_stall=0,
+    )
+    assert (
+        RequestPolicy(
+            path='/upload/*',
+            max_request_body_size='none',
+            timeout_request_body_idle='none',
+            timeout_h2_response_stall='none',
+        )
+        == expected
+    )
+
+    body = (
+        'path = "/upload/*", max_request_body_size = "none", '
+        'timeout_request_body_idle = "none", timeout_h2_response_stall = "none"'
+    )
+    env = {'H2CORN_REQUEST_POLICIES': f'[{{ {body} }}]'}
+    path = tmp_path / 'h2corn.toml'
+    path.write_text(f'request_policies = [{{ {body} }}]')
+    assert Config.from_toml(path).request_policies == (expected,)
+    assert Config.from_env(env).request_policies == (expected,)
+    assert parse_cli(['--request-policy', f'{{ {body} }}', 'example:app'], {})[
+        2
+    ].request_policies == (expected,)
+    assert RequestPolicy(path='/upload/*').max_request_body_size is None
+
+
+def test_unset_optional_paths_and_principals_follows_precedence(tmp_path: Path) -> None:
+    path = tmp_path / 'h2corn.toml'
+    path.write_text(
+        'certfile = "none"\nkeyfile = "key.pem"\nca_certs = "ca.pem"\n'
+        'client_cert_mode = "optional"\npidfile = "h2corn.pid"\nuser = "none"\ngroup = 7\n'
+    )
+    args = ['--config', str(path), 'example:app']
+    base = parse_cli(args, {})[2]
+    assert base.certfile == Path('none')
+    assert base.user == 'none'
+    env = {
+        'H2CORN_UNSET': 'certfile, keyfile, ca_certs, user',
+        'H2CORN_CLIENT_CERT_MODE': 'none',
+        'H2CORN_PIDFILE': 'elsewhere.pid',
+    }
+    config = parse_cli(
+        [
+            *args,
+            '--unset',
+            'pidfile',
+            '--unset',
+            'group',
+            '--user',
+            'restored',
+        ],
+        env,
+    )[2]
+    assert config.certfile is None
+    assert config.keyfile is None
+    assert config.ca_certs is None
+    assert config.pidfile is None
+    assert config.user == 'restored'
+    assert config.group is None
+    assert Config.from_env({'H2CORN_UNSET': 'pidfile'}).pidfile is None
+    assert Config.from_env({'H2CORN_PIDFILE': 'none'}).pidfile == Path('none')
+    assert parse_cli(['--user', 'none', 'example:app'], {})[2].user == 'none'
+
+
+@pytest.mark.parametrize(
+    ('args', 'env', 'expected'),
+    [
+        (['--unset', 'workers'], {}, ('--unset', 'workers', 'pidfile')),
+        ([], {'H2CORN_UNSET': 'missing'}, ('H2CORN_UNSET', 'missing', 'pidfile')),
+        ([], {'H2CORN_UNSET': ''}, ('H2CORN_UNSET', 'pidfile')),
+        (
+            ['-u', 'alice', '--unset', 'user'],
+            {},
+            ('--unset', '-u', 'user'),
+        ),
+        (
+            [],
+            {'H2CORN_UNSET': 'pidfile', 'H2CORN_PIDFILE': 'server.pid'},
+            ('H2CORN_UNSET', 'H2CORN_PIDFILE', 'pidfile'),
+        ),
+    ],
+)
+def test_unset_rejects_bad_names_and_same_source_conflicts(
+    args: list[str],
+    env: dict[str, str],
+    expected: tuple[str, ...],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        parse_cli([*args, 'example:app'], env)
+    assert raised.value.code == 2
+    error = capsys.readouterr().err
+    for text in expected:
+        assert text in error
+
+
+def test_optional_octal_values_disable_and_round_trip(tmp_path: Path) -> None:
+    path = tmp_path / 'h2corn.toml'
+    path.write_text('unix_permissions = 0o660\numask = 0o022\n')
+    args = ['--config', str(path), 'example:app']
+    env = {'H2CORN_UNIX_PERMISSIONS': 'NoNe', 'H2CORN_UMASK': '0027'}
+    config = parse_cli(args, env)[2]
+    assert config.unix_permissions is None
+    assert config.umask == 0o27
+    config = parse_cli([*args, '--umask', 'none', '--unix-permissions', '000'], env)[2]
+    assert config.umask is None
+    assert config.unix_permissions == 0
+    path.write_text('unix_permissions = "none"\numask = "none"\n')
+    config = Config.from_toml(path)
+    assert config.unix_permissions is None
+    assert config.umask is None
+
+
+@pytest.mark.parametrize(
+    ('name', 'config'),
+    [
+        ('certfile', lambda: Config(certfile='')),
+        ('keyfile', lambda: Config(keyfile='')),
+        ('ca_certs', lambda: Config(ca_certs='')),
+        ('pidfile', lambda: Config(pidfile='')),
+    ],
+)
+def test_empty_config_path_does_not_become_current_directory(
+    name: str, config: 'Callable[[], Config]'
+) -> None:
+    with pytest.raises(ValueError, match=rf'{name}.*must not be empty'):
+        config()
+    with pytest.raises(ValueError, match=rf'{name}.*must not be empty'):
+        Config.from_mapping({name: ''})
+    with pytest.raises(ValueError, match=rf'H2CORN_{name.upper()}.*must not be empty'):
+        Config.from_env({f'H2CORN_{name.upper()}': ''})
+
+
+@pytest.mark.parametrize(
+    ('args', 'env', 'label'),
+    [
+        (['-c', ''], {}, '-c'),
+        ([], {'H2CORN_CONFIG': ''}, 'H2CORN_CONFIG'),
+        (['--reload', '--reload-dir', ''], {}, '--reload-dir'),
+        (['--pidfile', ''], {}, '--pidfile'),
+        (['--app-dir', ''], {}, '--app-dir'),
+        ([], {'H2CORN_APP_DIR': ''}, 'H2CORN_APP_DIR'),
+        (['--env-file', ''], {}, '--env-file'),
+        ([], {'H2CORN_ENV_FILE': ''}, 'H2CORN_ENV_FILE'),
+    ],
+)
+def test_cli_rejects_empty_filesystem_paths(
+    args: list[str],
+    env: dict[str, str],
+    label: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        parse_cli([*args, 'example:app'], env)
+    assert raised.value.code == 2
+    assert f'{label}: path must not be empty' in capsys.readouterr().err

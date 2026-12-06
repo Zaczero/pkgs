@@ -191,7 +191,14 @@ where
         response: H1ResponseState::new(true),
         writer,
     };
-    run_websocket(&mut transport, context).await
+    let result = run_websocket(&mut transport, context).await;
+    super::close_connection(
+        &mut transport.reader,
+        &mut transport.writer,
+        &transport.config,
+        result,
+    )
+    .await
 }
 
 async fn write_websocket_frames_vectored<W>(

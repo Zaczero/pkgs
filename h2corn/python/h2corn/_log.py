@@ -40,15 +40,20 @@ class Event(Enum):
     QUIESCE_SIGNAL_FAILED = ('quiesce_signal_failed', 'error')
     SUPERVISOR_STOPPING = ('supervisor_stopping', 'info')
     SUPERVISOR_FAILED = ('supervisor_failed', 'error')
+    REPLACEMENT_ABORTED = ('replacement_aborted', 'error')
+    SCALE_UP_WITHDRAWN = ('scale_up_withdrawn', 'error')
     RELOAD_ENABLED = ('reload_enabled', 'info')
     RELOAD_TRIGGERED = ('reload_triggered', 'info')
     CLI_ERROR = ('cli_error', 'error')
+    ENV_BIND_OVERRIDE = ('env_bind_override', 'warning')
 
-    def __init__(self, name: str, level: Literal['info', 'error']) -> None:
+    def __init__(self, name: str, level: Literal['info', 'error', 'warning']) -> None:
         self.event = name
         self.level = level
 
-    def log(self, template: str, /, **fields: object) -> None:
+    def log(
+        self, template: str, log_format: LogFormat | None = None, /, **fields: object
+    ) -> None:
         """Write this event in the configured encoding.
 
         `template` is the human sentence, written as a format string over
@@ -62,7 +67,7 @@ class Event(Enum):
 
             Event.WORKER_KILLED.log('{message}', message=message, worker_pid=pid)
         """
-        if _format == 'json':
+        if (_format if log_format is None else log_format) == 'json':
             record: dict[str, object] = {
                 'level': self.level,
                 'event': self.event,
