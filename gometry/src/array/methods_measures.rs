@@ -119,7 +119,7 @@ impl PyGeometryArray {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
+    ///     Writable ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
     ///     where Z is absent or the row is missing.
     #[getter]
     pub fn min_z(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -130,7 +130,7 @@ impl PyGeometryArray {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
+    ///     Writable ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
     ///     where Z is absent or the row is missing.
     #[getter]
     pub fn max_z(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -141,7 +141,7 @@ impl PyGeometryArray {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
+    ///     Writable ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
     ///     where M is absent or the row is missing.
     #[getter]
     pub fn min_m(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -152,7 +152,7 @@ impl PyGeometryArray {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
+    ///     Writable ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
     ///     where M is absent or the row is missing.
     #[getter]
     pub fn max_m(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -175,7 +175,7 @@ impl PyGeometryArray {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``0`` for
+    ///     Writable ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``0`` for
     ///     points and curves; ``nan`` for missing rows.
     ///
     /// Raises
@@ -206,7 +206,7 @@ impl PyGeometryArray {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``0`` for
+    ///     Writable ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``0`` for
     ///     points; ``nan`` for missing rows.
     ///
     /// Raises
@@ -228,7 +228,7 @@ impl PyGeometryArray {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
+    ///     Writable ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
     ///     where Z is missing on a vertex or the row is missing.
     ///
     /// Raises

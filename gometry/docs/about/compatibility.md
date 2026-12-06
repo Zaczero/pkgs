@@ -42,7 +42,7 @@ require those extras.
 | GeoPandas | `gometry[geopandas]`, `geopandas>=1.1.4` | [`to_geopandas`][gometry.GeometryArray.to_geopandas], [`from_geopandas`][gometry.from_geopandas] | Accepts planar geometry; explicitly convert non-planar geometry before export. GeoPandas retains supported CRS metadata, not the coordinate epoch. |
 | GeoParquet | `gometry[arrow]` | [`to_geoparquet`][gometry.GeometryArray.to_geoparquet], [`from_geoparquet`][gometry.from_geoparquet] | Uses PyArrow and GeoParquet column metadata; see [Arrow & storage](../ecosystem/arrow.md) for CRS and epoch portability. |
 | lonboard maps | `gometry[viz]`, `lonboard>=0.16.0` plus its map runtime | [`explore`][gometry.explore], notebook HTML preview | Prepare a planar WGS 84 display copy without changing the source geometry. |
-| NumPy | Core dependency `numpy>=1.26` | Coordinate views and dense result arrays | Numeric results are read-only NumPy arrays; input buffer capture requires a quiescent producer and copies into native storage. Gometry is not a Python Array API provider. See [NumPy arrays & coordinates](../ecosystem/numpy.md). |
+| NumPy | Core dependency `numpy>=1.26` | Coordinate views and dense result arrays | Computed results are writable NumPy arrays; views of Gometry-owned storage are read-only (`.copy()` gives a writable array); input buffer capture requires a quiescent producer and copies into native storage. Gometry is not a Python Array API provider. See [NumPy arrays & coordinates](../ecosystem/numpy.md). |
 
 For protocol-level details, see [Ecosystem & interoperability](../ecosystem/index.md),
 [Arrow & storage](../ecosystem/arrow.md), and [Text & binary formats](../ecosystem/text-formats.md).

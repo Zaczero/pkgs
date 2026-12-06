@@ -203,6 +203,9 @@ impl PyCellArray {
     /// Returns
     /// -------
     /// numpy.ndarray
+    ///     A contiguous numeric-id view is read-only and retains this
+    ///     ``CellArray`` as its NumPy base. Use ``.copy()`` for a writable
+    ///     copy. Materialized arrays, including object arrays, are writable.
     #[pyo3(signature = (dtype=None, copy=None))]
     fn __array__(
         slf: &Bound<'_, Self>,
@@ -236,7 +239,10 @@ impl PyCellArray {
                 };
                 if !native {
                     let dtype = dtype.expect("non-native ids require a requested dtype");
-                    return astype_readonly(array.bind(py), dtype.bind(py));
+                    return Ok(array
+                        .bind(py)
+                        .call_method1(pyo3::intern!(py, "astype"), (dtype,))?
+                        .unbind());
                 }
                 Ok(array)
             },
@@ -372,7 +378,7 @@ impl PyCellArray {
         Ok((callable, (payload, self.kind().token().to_owned(), mask)))
     }
 
-    /// Return a read-only NumPy identity column.
+    /// Return the cell identities as a NumPy array.
     ///
     /// H3, S2, and tile arrays expose their validated ids as uint64
     /// (zero-copy for contiguous selections). Geohash has no public numeric
@@ -381,6 +387,9 @@ impl PyCellArray {
     /// Returns
     /// -------
     /// numpy.ndarray
+    ///     A contiguous numeric-id view is read-only and retains this
+    ///     ``CellArray`` as its NumPy base. Use ``.copy()`` for a writable
+    ///     copy. Materialized arrays, including object arrays, are writable.
     ///
     /// Examples
     /// --------

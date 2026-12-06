@@ -18,7 +18,7 @@ def test_bounds_array_semantics() -> None:
     assert isinstance(values, np.ndarray)
     assert values.shape == (3, 4)
     assert values.dtype == np.float64
-    assert values.flags.writeable is False
+    assert values.flags.writeable is True
     np.testing.assert_allclose(
         values,
         [[0.0, 0.0, 0.0, 0.0], [np.nan, np.nan, np.nan, np.nan], [2.0, 3.0, 4.0, 5.0]],
@@ -151,7 +151,7 @@ def test_spherical_bounds_include_interior_arc_extrema(
     )
     for rows in (packed, mixed):
         assert rows.bounds[1] == pytest.approx(expected, abs=1e-10, rel=0)
-        assert not rows.bounds.flags.writeable
+        assert rows.bounds.flags.writeable
         assert rows.total_bounds == pytest.approx(expected, abs=1e-10, rel=0)
         selected = rows[[1, 0, 1]]
         np.testing.assert_allclose(

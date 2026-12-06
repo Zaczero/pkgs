@@ -33,7 +33,7 @@ fn hex_token(id: u64) -> String {
 /// An immutable array of H3 topological vertex ids.
 ///
 /// Index with an integer for an `H3Vertex`; slice or mask for another
-/// `H3VertexArray`. The id column is exposed as read-only ``uint64`` data.
+/// `H3VertexArray`. The id column is exposed as ``uint64`` data.
 #[pyclass(
     name = "H3VertexArray",
     module = "gometry",
@@ -68,7 +68,7 @@ pub(super) struct PyH3VertexArrayIter {
 /// An immutable array of H3 directed-edge ids.
 ///
 /// Index with an integer for an `H3Edge`; slice or mask for another
-/// `H3EdgeArray`. The id column is exposed as read-only ``uint64`` data.
+/// `H3EdgeArray`. The id column is exposed as ``uint64`` data.
 #[pyclass(
     name = "H3EdgeArray",
     module = "gometry",
@@ -568,7 +568,7 @@ macro_rules! h3_index_array_common {
             /// Returns
             /// -------
             /// tuple
-            ///     ``(unique_values, counts)`` with read-only ``int64`` counts.
+            ///     ``(unique_values, counts)`` with writable ``int64`` counts.
             ///
             /// Examples
             /// --------
@@ -666,14 +666,14 @@ macro_rules! h3_index_array_common {
                 tokens.into_py_any(py)
             }
 
-            /// Return a read-only ``uint64`` ndarray view of the id column.
-            ///
-            /// Contiguous selections are zero-copy; gathered selections
-            /// materialize the logical id order.
+            /// Return the ids in logical order as a ``uint64`` array.
             ///
             /// Returns
             /// -------
             /// numpy.ndarray
+            ///     A contiguous numeric-id view is read-only and retains
+            ///     this H3 array as its NumPy base. Use ``.copy()`` for a
+            ///     writable copy. Materialized arrays are writable.
             ///
             /// Examples
             /// --------
@@ -714,6 +714,9 @@ macro_rules! h3_index_array_common {
             /// Returns
             /// -------
             /// numpy.ndarray
+            ///     A contiguous numeric-id view is read-only and retains
+            ///     this H3 array as its NumPy base. Use ``.copy()`` for a
+            ///     writable copy. Materialized arrays are writable.
             #[pyo3(signature = (dtype=None, copy=None))]
             fn __array__(
                 slf: Bound<'_, Self>,
@@ -782,7 +785,7 @@ macro_rules! h3_index_array_common {
                 };
                 if !native {
                     let dtype = ids_dtype.expect("non-native ids require a requested dtype");
-                    return crate::py::numpy::astype_readonly(array.bind(py), dtype.as_any());
+                    return Ok(array.bind(py).call_method1(pyo3::intern!(py, "astype"), (dtype,))?.unbind());
                 }
                 Ok(array)
             }
@@ -821,7 +824,7 @@ h3_index_array_common! {
     /// Returns
     /// -------
     /// H3VertexArray
-    ///     An immutable array in input order with an owned, read-only
+    ///     An immutable array in input order with an owned, immutable
     ///     ``uint64`` id column.
     ///
     /// Raises
@@ -864,7 +867,7 @@ h3_index_array_common! {
     /// Returns
     /// -------
     /// H3EdgeArray
-    ///     An immutable array in input order with an owned, read-only
+    ///     An immutable array in input order with an owned, immutable
     ///     ``uint64`` id column.
     ///
     /// Raises

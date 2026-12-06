@@ -250,7 +250,7 @@ print("dict keys:", list(coords.to_dict().keys()))
 ```
 
 [`.x`][gometry.Coordinates.x]/[`.y`][gometry.Coordinates.y] (and [`.z`][gometry.Coordinates.z]/[`.m`][gometry.Coordinates.m] when present) are zero-copy columns; [`.to_dict()`][gometry.Coordinates.to_dict] returns
-read-only NumPy columns such as `{'x': ndarray, 'y': ndarray}` for direct use
+NumPy columns such as `{'x': ndarray, 'y': ndarray}` for direct use
 with `pd.DataFrame` or `pl.DataFrame` (forced Z/M use `NaN` where absent);
 `np.asarray(coords)` materializes an `(N, dims)` array; and [`.row_index`][gometry.Coordinates.row_index] tags each vertex
 with its source row when the geometry is a [`GeometryArray`](arrays.md).
@@ -622,7 +622,7 @@ Use [`map_coordinates`][gometry.Geometry.map_coordinates] for one flattened,
 same-shape coordinate transform. Use
 [`map_coordinate_sequences`][gometry.Geometry.map_coordinate_sequences] when
 lines and rings need independent edits or a different vertex count. Its callback
-receives a read-only `(N, D)` float64 array in each sequence's native ordinate
+receives a writable `(N, D)` float64 array in each sequence's native ordinate
 schema. Return a matrix with any number of rows and the same `D`.
 
 ```python exec="on" source="block" result="text"

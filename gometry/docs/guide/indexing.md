@@ -275,9 +275,9 @@ candidates; refined distances determine the returned order.
 
 - `max_distance=` caps the search radius.
 - `return_distance=True` returns `(indices, distances)` for a scalar query or
-  `(matches, distances)` for an array query; scalar `indices` is a read-only
+  `(matches, distances)` for an array query; scalar `indices` is a writable
   `int64` NumPy array, array `matches` is CSR [`ListArray`][gometry.ListArray], and `distances` is a
-  read-only `float64` NumPy array aligned with the ids.
+  writable `float64` NumPy array aligned with the ids.
 - For array queries, missing input rows are `None` groups; present queries with
   no indexed match are empty groups.
 - `exclusive=True` skips candidates structurally equal to the query and returns the
@@ -328,7 +328,7 @@ not selective; large sparse multipolygons are a common cause.
 
 [`gm.join`][gometry.join] returns every matching pair across two collections. It
 runs the bbox prefilter and exact refine in Rust and returns a
-`(left, right)` pair of read-only `int64` NumPy columns. Zipping the columns
+`(left, right)` pair of writable `int64` NumPy columns. Zipping the columns
 produces row pairs.
 
 ```python exec="on" source="block" result="text"

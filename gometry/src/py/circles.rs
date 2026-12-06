@@ -323,7 +323,7 @@ impl PyCircle {
 
 /// An immutable sequence of solved circles with null-aware vector projections.
 ///
-/// ``center`` returns a point GeometryArray; ``radius`` returns a read-only
+/// ``center`` returns a point GeometryArray; ``radius`` returns a writable
 /// NumPy array with NaN for empty or missing rows. ``is_missing`` distinguishes
 /// missing rows from empty circles. Scalar indexing returns Circle or None;
 /// slices, integer gathers, and boolean masks retain the circle solutions
@@ -587,14 +587,14 @@ impl PyCircleArray {
         })
     }
 
-    /// Read-only float64 radii in each circle's selected units.
+    /// Writable float64 radii in each circle's selected units.
     /// Empty and missing rows are NaN. Finite radii can display as zero or
     /// infinity when conversion falls outside the representable float range.
     ///
     /// Returns
     /// -------
     /// numpy.ndarray of float
-    ///     Read-only radius per row; NaN for empty and missing rows.
+    ///     Writable radius per row; NaN for empty and missing rows.
     #[getter]
     fn radius(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let values = py.detach(|| {
@@ -611,7 +611,7 @@ impl PyCircleArray {
         float64_array(py, values)
     }
 
-    /// Read-only boolean mask identifying empty circles.
+    /// Writable boolean mask identifying empty circles.
     ///
     /// Returns
     /// -------
@@ -628,7 +628,7 @@ impl PyCircleArray {
         )
     }
 
-    /// Read-only boolean mask distinguishing missing rows from empty circles.
+    /// Writable boolean mask distinguishing missing rows from empty circles.
     ///
     /// Returns
     /// -------

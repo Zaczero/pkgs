@@ -141,13 +141,13 @@ def test_crs_transform_returns_column_tuple_even_for_two_points() -> None:
     xs, ys = gm.crs_transform(4326, 3857, [0.0, 1.0], [0.0, 2.0])
     assert isinstance(xs, np.ndarray) and isinstance(ys, np.ndarray)
     assert xs.shape == (2,) and ys.shape == (2,)
-    assert not xs.flags.writeable and not ys.flags.writeable
+    assert xs.flags.writeable and ys.flags.writeable
     assert xs[0] == pytest.approx(0.0) and ys[0] == pytest.approx(0.0)
     assert xs[1] > 100_000.0 and ys[1] > 200_000.0
 
     xs3, ys3, zs3 = gm.crs_transform(4979, 4978, [0.0, 1.0], [0.0, 2.0], [10.0, 20.0])
     assert xs3.shape == ys3.shape == zs3.shape == (2,)
-    assert not zs3.flags.writeable
+    assert zs3.flags.writeable
 
 
 def test_removed_legacy_exports_absent() -> None:

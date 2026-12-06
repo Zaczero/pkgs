@@ -264,14 +264,14 @@ impl PyGeometry {
     }
     /// Apply a vectorized callback to this geometry's coordinate matrix.
     ///
-    /// The callback receives a read-only ``(N, dims)`` float64 matrix and must
+    /// The callback receives a writable ``(N, dims)`` float64 matrix and must
     /// return a matrix with the same shape. Topology, CRS, epoch, and ordinate
     /// layout are preserved.
     ///
     /// Parameters
     /// ----------
     /// func : callable
-    ///     Function called with the read-only coordinate matrix.
+    ///     Function called with the writable coordinate matrix.
     ///
     /// Returns
     /// -------

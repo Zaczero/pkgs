@@ -44,7 +44,7 @@ def test_crs_roundtrip_admitted_in_core_pair_scalar_and_zt_batch() -> None:
     )
     assert errors.shape == (9,)
     assert errors.dtype == np.float64
-    assert errors.flags.writeable is False
+    assert errors.flags.writeable is True
     assert np.all(errors < 1e-8)
 
     proj_pipeline = next(

@@ -1,6 +1,6 @@
 //! Bulk result containers and shared ragged-row publication.
 //!
-//! Public numeric lanes return read-only NumPy ndarrays; [`ListArray`] is the
+//! Integer columns can borrow immutable CSR storage; [`ListArray`] is the
 //! shared CSR ragged container (Arrow ListArray shape: flat `values` +
 //! `offsets`). Spatial-index match call sites use the `Int64` backing; geometry
 //! row groups use the `Geometry` backing; ragged cell rows (a cell array's
@@ -741,8 +741,10 @@ impl ListArray {
     /// Returns
     /// -------
     /// Group values
-    ///     The selected flat payload window. Numeric values are read-only;
-    ///     geometry and cell payloads retain their immutable array types.
+    ///     The selected flat payload window. Integer values are a read-only
+    ///     view retaining this ``ListArray`` as their NumPy base; use ``.copy()``
+    ///     for a writable copy. Float values are writable copies. Geometry and
+    ///     cell payloads retain their immutable array types.
     #[getter]
     fn values(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         match &slf.borrow().values {
@@ -828,8 +830,10 @@ impl ListArray {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     A read-only int64 array of row boundaries. Slices are rebased to
-    ///     start at zero; a slice starting after row zero owns a rebased copy.
+    ///     An ``int64`` array starting at zero. When no rebasing is needed, it
+    ///     is a read-only view retaining this ``ListArray`` as its NumPy base;
+    ///     use ``.copy()`` for a writable copy. A slice starting after row zero
+    ///     returns a writable rebased copy.
     #[getter]
     fn offsets(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         if slf.borrow().rows.start == 0 {
@@ -865,7 +869,7 @@ impl ListArray {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     A materialized, read-only int64 count for each group in row order.
+    ///     A writable int64 count for each group in row order.
     #[getter]
     fn counts(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         if slf.borrow().rows.is_empty() {
@@ -891,7 +895,7 @@ impl ListArray {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     A read-only boolean mask in group order.
+    ///     A writable boolean mask in group order.
     #[getter]
     fn is_missing(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         let this = slf.borrow();
@@ -917,7 +921,9 @@ impl ListArray {
     /// Returns
     /// -------
     /// tuple of numpy.ndarray
-    ///     Parallel read-only int64 ``(row_ids, values)`` columns.
+    ///     Parallel ``int64`` columns. ``row_ids`` is writable. ``values``
+    ///     retains this ``ListArray`` as its NumPy base; use ``values.copy()``
+    ///     for a writable copy.
     ///
     /// Raises
     /// ------
@@ -1002,7 +1008,8 @@ impl ListArray {
         !self.rows.is_empty()
     }
 
-    /// Iterate one row group at a time.
+    /// Iterate one row group at a time, with the same array behavior as
+    /// integer indexing.
     ///
     /// Returns
     /// -------
@@ -1011,7 +1018,8 @@ impl ListArray {
         ListArrayIter::new((*self).clone(), false)
     }
 
-    /// Iterate row groups in reverse order.
+    /// Iterate row groups in reverse order, with the same array behavior as
+    /// integer indexing.
     ///
     /// Returns
     /// -------
@@ -1025,6 +1033,8 @@ impl ListArray {
     /// An ``int`` returns one group's values (for example an ``int64``
     /// ndarray of matched ids), or ``None`` for a missing source group. A
     /// ``slice`` returns a ``ListArray`` view or selection preserving validity.
+    /// Integer row arrays are read-only views retaining their ``ListArray``
+    /// owner; use ``.copy()`` for a writable copy. Float rows are writable copies.
     ///
     /// Returns
     /// -------

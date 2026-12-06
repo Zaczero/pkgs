@@ -18,8 +18,8 @@ def test_numeric_groups_copy_values_and_preserve_csr_selection_and_pickle() -> N
     )
     values[:] = 999
     np.testing.assert_array_equal(groups.values, [0.25, 1.5, 2.75, 7.25, 8.5])
-    assert not groups.values.flags.writeable
-    assert not groups[0].flags.writeable
+    assert groups.values.flags.writeable
+    assert groups[0].flags.writeable
     assert groups.to_list() == [[0.25, 1.5, 2.75], None, [], [7.25, 8.5]]
     selected = groups[::-1][1:]
     assert selected.to_list() == [[], None, [0.25, 1.5, 2.75]]

@@ -15,8 +15,64 @@ def assert_optional_float_array(actual: object, expected: list[float | None]) ->
         [np.nan if value is None else value for value in expected], dtype=np.float64
     )
     assert array.dtype == np.float64
-    assert array.flags.writeable is False
+    assert array.flags.writeable is True
     np.testing.assert_allclose(array, want, equal_nan=True)
+
+
+def test_numpy_results_are_writable_unless_they_share_gometry_storage() -> None:
+    point = gm.Point(0, 0)
+    window = gm.box(-1, -1, 2, 2)
+    rows = gm.GeometryArray([point, gm.Point(1, 1)])
+    index = gm.SpatialIndex(rows)
+    hits = index.candidates(window)
+    hits.sort()  # In-place sort is the consumer operation that previously failed.
+    np.testing.assert_array_equal(hits, [0, 1])
+    hits[0] = 9
+    np.testing.assert_array_equal(index.candidates(window), [0, 1])
+
+    groups = index.query(rows)
+    row_ids, values = groups.to_pairs()
+    float_groups = gm.ListArray(np.array([1.5], dtype=np.float64), [0, 1])
+    nearest, distances = index.nearest(point, return_distance=True)
+    cell = gm.H3Cell(13.4, 52.5, resolution=7)
+    cells = gm.CellArray([cell, cell, cell])
+    coords = rows.coords
+    for label, array, dtype, writable in (
+        ('query', index.query(window), np.int64, True),
+        ('nearest handles', nearest, np.int64, True),
+        ('nearest distances', distances, np.float64, True),
+        ('geometry predicate', gm.dwithin(rows, point, 1), np.bool_, True),
+        ('geometry measurement', rows.area, np.float64, True),
+        ('geometry keys', rows.spatial_key(), np.uint64, True),
+        ('geometry objects', rows.to_numpy(), np.object_, True),
+        ('coordinates matrix', np.asarray(coords), np.float64, True),
+        ('coordinates absent axis', coords.z, np.float64, True),
+        ('coordinates column', coords.x, np.float64, False),
+        ('groups all-present mask', groups.is_missing, np.bool_, True),
+        ('groups offsets', groups.offsets, np.int64, False),
+        ('groups rebased offsets', groups[1:].offsets, np.int64, True),
+        ('groups row', groups[0], np.int64, False),
+        ('float groups row', float_groups[0], np.float64, True),
+        ('groups pair row IDs', row_ids, np.int64, True),
+        ('groups pair values', values, np.int64, False),
+        ('cell IDs', cells.to_numpy(), np.uint64, False),
+        ('cell gathered IDs', cells[[2, 0]].to_numpy(), np.uint64, True),
+        ('cell copied IDs', cells.__array__(copy=True), np.uint64, True),
+        ('cell objects', cells.__array__(dtype=object), np.object_, True),
+        ('H3 vertex IDs', cell.vertices.to_numpy(), np.uint64, False),
+        ('H3 edge lengths', cell.edges.length, np.float64, True),
+    ):
+        assert type(array) is np.ndarray, label
+        assert array.dtype == np.dtype(dtype), label
+        assert array.flags.writeable is writable, label
+        if not writable:
+            with pytest.raises(ValueError, match='WRITEABLE'):
+                array.setflags(write=True)
+            assert array.copy().flags.writeable, label
+
+    objects = rows.to_numpy()
+    objects[0] = None
+    assert rows[0] == point
 
 
 def test_packed_point_array_values_and_auto_packing() -> None:
@@ -78,7 +134,7 @@ def test_array_bounds_with_empty_rows_and_empty_arrays() -> None:
         equal_nan=True,
     )
     assert arr.bounds.dtype == np.float64
-    assert arr.bounds.flags.writeable is False
+    assert arr.bounds.flags.writeable is True
     assert arr.total_bounds == (0.0, 0.0, 2.0, 3.0)
     empty = gm.GeometryArray([])
     assert empty.bounds.shape == (0, 4)
@@ -132,8 +188,8 @@ def test_mixed_axes_arrays_summarize_honestly() -> None:
     assert mixed.common_coordinate_axes is None
     np.testing.assert_array_equal(mixed.has_z, [True, False])
     np.testing.assert_array_equal(mixed.has_m, [False, True])
-    assert not mixed.has_z.flags.writeable
-    assert not mixed.has_m.flags.writeable
+    assert mixed.has_z.flags.writeable
+    assert mixed.has_m.flags.writeable
     with pytest.raises(ValueError, match='got mixed \\(XYZ, XYM\\)'):
         gm.require(mixed, axes='XYZM')
     with pytest.raises(gm.InvalidGeometryError) as mismatch:
@@ -388,8 +444,8 @@ def test_array_parts_preserve_source_row_grouping() -> None:
     assert groups.offsets.tolist() == [0, 2, 3, 3, 3]
 
 
-def test_groups_counts_dtype_values_and_readonly() -> None:
-    """``Groups.counts`` is a read-only int64 ndarray aligned with row lengths."""
+def test_groups_counts_dtype_values_and_writable() -> None:
+    """``Groups.counts`` is a writable int64 ndarray aligned with row lengths."""
     rows = gm.GeometryArray([
         gm.MultiPoint([(0, 0), (1, 1), (2, 2)]),
         gm.Point(3, 3),
@@ -403,7 +459,7 @@ def test_groups_counts_dtype_values_and_readonly() -> None:
     assert counts.dtype == np.dtype('int64')
     assert counts.shape == (len(groups),)
     assert counts.tolist() == [3, 1, 0, 0, 2]
-    assert not counts.flags.writeable
+    assert counts.flags.writeable
     # Missing rows have zero values but remain distinguishable from empty rows.
     for i, count in enumerate(counts.tolist()):
         row = groups[i]
@@ -420,7 +476,7 @@ def test_groups_counts_dtype_values_and_readonly() -> None:
     )
     child_groups = cells.children(7)
     assert child_groups.counts.dtype == np.dtype('int64')
-    assert not child_groups.counts.flags.writeable
+    assert child_groups.counts.flags.writeable
     assert child_groups.counts.tolist() == [
         cells[0].children_count(7),
         cells[1].children_count(7),
@@ -528,7 +584,7 @@ def test_geometry_array_fancy_getitem_routes_to_take_and_filter() -> None:
     ids = gm.SpatialIndex(non_empty).query(gm.box(-1, -1, 0.5, 0.5))
     assert isinstance(ids, np.ndarray)
     assert ids.dtype == np.int64
-    assert not ids.flags.writeable
+    assert ids.flags.writeable
     assert list(non_empty[ids]) == [non_empty[0]]
     assert len(array[[]]) == 0
     with pytest.raises(TypeError, match='boolean scalar'):

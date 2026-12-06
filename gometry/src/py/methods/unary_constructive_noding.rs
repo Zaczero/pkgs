@@ -56,7 +56,7 @@ impl PyGeometry {
 
     /// Map each line, ring, or point coordinate sequence independently.
     ///
-    /// The callback receives a read-only ``(N, D)`` float64 array in native
+    /// The callback receives a writable ``(N, D)`` float64 array in native
     /// ordinate order (XY, XYZ, XYM, or XYZM). It may change N, but must retain
     /// D and return finite coordinates. A point receives one coordinate and
     /// may return zero or one. A multipoint receives its stored point sequence;
@@ -176,7 +176,7 @@ impl PyGeometryArray {
     /// Parameters
     /// ----------
     /// func : callable
-    ///     Receives one read-only ``(N, D)`` float64 matrix at a time and may
+    ///     Receives one writable ``(N, D)`` float64 matrix at a time and may
     ///     change N while preserving D.
     ///
     /// Returns

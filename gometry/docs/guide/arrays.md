@@ -154,7 +154,7 @@ print(round(cell_area(gm.H3Cell("871fb4662ffffff"))))
 of geometry handles; NumPy's array protocol also supports `np.asarray(arr, dtype=object)`.
 [`gm.GeometryArray`][gometry.GeometryArray] is the inverse for object ndarrays
 and `__geo_interface__` rows. Coordinate columns live on [`.coords`][gometry.GeometryArray.coords] ([`.x`][gometry.Coordinates.x]/[`.y`][gometry.Coordinates.y]/[`.z`][gometry.Coordinates.z]/[`.m`][gometry.Coordinates.m]
-are read-only `float64` ndarrays):
+are writable `float64` ndarrays):
 
 ```python exec="on" source="block" result="text"
 import numpy as np
@@ -182,7 +182,7 @@ print(arr._repr_html_svg())
 ## Vectorized calls & broadcasting
 
 Array methods and binary free functions accept arrays and return arrays. A scalar
-polygon tested against an array of points is evaluated in one native pass, returning a read-only
+polygon tested against an array of points is evaluated in one native pass, returning a writable
 `numpy.ndarray` that shares Rust-owned storage with no copy:
 
 ```python exec="on" source="block" result="text"
@@ -448,8 +448,9 @@ can share backing, while gathered values may be materialized. A slice whose
 first row is source row zero can share its offsets; a slice starting later
 returns rebased offsets. `ListArray.counts` is materialized from adjacent offsets.
 
-Index hits use read-only `int64` value and offset arrays; geometry-valued ragged
-results wrap per-row [`GeometryArray`][gometry.GeometryArray] slices.
+Integer index-hit groups expose read-only value views and read-only offsets
+when no rebasing is needed. Use `.copy()` to edit those views. Geometry-valued
+ragged results wrap per-row [`GeometryArray`][gometry.GeometryArray] slices.
 
 [`GeometryArray.parts`][gometry.GeometryArray.parts] and other ragged array
 operations return one group per source row. A missing source row is `None`;

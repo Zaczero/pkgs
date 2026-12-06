@@ -202,7 +202,7 @@ pub(crate) fn crs_operations<'py>(
 /// -------
 /// tuple
 ///     Scalars in, scalars out: ``(x, y)`` or ``(x, y, z)``. Sequence or array
-///     inputs return a tuple of read-only 1D ``float64`` ``numpy.ndarray``
+///     inputs return a tuple of writable 1D ``float64`` ``numpy.ndarray``
 ///     columns ``(xs, ys)`` or ``(xs, ys, zs)``, matching ``crs_apply``. The
 ///     input epoch ``t`` is not a transformed spatial ordinate and is not
 ///     returned (use ``crs_apply`` if you need the raw columns echoed back).
@@ -313,7 +313,7 @@ pub(crate) fn crs_transform(
 ///     The transformed columns — ``(x, y)``, ``(x, y, z)``, ``(x, y, t)``
 ///     when T is supplied without Z, or ``(x, y, z, t)``. Scalars in, scalars
 ///     out; sequence or array inputs return
-///     read-only ``float64`` ``numpy.ndarray`` columns (``np.asarray(column)``
+///     writable ``float64`` ``numpy.ndarray`` columns (``np.asarray(column)``
 ///     reads the values directly, ``list(column)`` materializes them).
 ///
 /// Raises
@@ -837,7 +837,7 @@ fn classify_bounds_shape(
 ///     after the out-and-back legs. When Z or T is present the hypot mixes
 ///     those column units with X and Y. There is no geodesic distance and no
 ///     circular-longitude normalization. Scalar in, scalar out, and lane
-///     inputs return a read-only ``float64`` ``numpy.ndarray``.
+///     inputs return a writable ``float64`` ``numpy.ndarray``.
 ///
 /// Raises
 /// ------

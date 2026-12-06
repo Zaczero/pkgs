@@ -20,7 +20,7 @@ def test_coords_sequence_is_flat_and_columnar() -> None:
     assert list(seq.x) == [0.0, 1.0, 3.0]
     assert list(seq.y) == [0.0, 2.0, 4.0]
     assert seq.z.dtype == np.float64 and seq.m.dtype == np.float64
-    assert seq.z.flags.writeable is False and seq.m.flags.writeable is False
+    assert seq.z.flags.writeable is True and seq.m.flags.writeable is True
     assert np.isnan(seq.z).all() and np.isnan(seq.m).all()
     assert len(seq.z) == len(seq) == len(seq.m)
     np.testing.assert_array_equal(seq.row_index, [0, 0, 0])
@@ -61,11 +61,11 @@ def test_coords_sequence_is_flat_and_columnar() -> None:
     np.testing.assert_array_equal(columns['y'], [0.0, 1.0, 2.0, 3.0])
     np.testing.assert_array_equal(columns['index'], [0, 1, 1, 2])
     assert 'z' not in columns and 'm' not in columns
-    assert all(not column.flags.writeable for column in columns.values())
+    assert all(column.flags.writeable for column in columns.values())
     mat = np.asarray(line.coords)
     assert mat.shape == (3, 2) and mat.dtype == np.float64
     assert mat.tolist() == [[0.0, 0.0], [1.0, 2.0], [3.0, 4.0]]
-    assert mat.flags.writeable is False
+    assert mat.flags.writeable is True
     forced = np.asarray(line.coords.select('XYZ'))
     assert forced.shape == (3, 3) and np.isnan(forced[:, 2]).all()
     ragged = gm.GeometryArray([gm.Point(0, 0), gm.Point(1, 2, z=9)])
@@ -85,7 +85,7 @@ def test_coords_sequence_is_flat_and_columnar() -> None:
     np.testing.assert_array_equal(selected['x'], [0.0, 1.0])
     np.testing.assert_array_equal(selected['y'], [0.0, 2.0])
     np.testing.assert_allclose(selected['z'], [np.nan, 9.0], equal_nan=True)
-    assert all(not column.flags.writeable for column in selected.values())
+    assert all(column.flags.writeable for column in selected.values())
     assert list(gm.LineString([(0, 0), (1, 1)], z=[5, 6]).coords.select('XY')) == [
         (0.0, 0.0),
         (1.0, 1.0),
@@ -162,7 +162,7 @@ def test_coordinates_numpy_protocol_honors_direct_opposite_endian_dtype() -> Non
     for dtype in (None, np.dtype(np.float64)):
         direct = coords.__array__(dtype=dtype)
         assert direct.dtype == np.dtype(np.float64)
-        assert direct.flags.writeable is False
+        assert direct.flags.writeable is True
         np.testing.assert_array_equal(direct, expected)
 
     for copy in (None, True):
@@ -171,7 +171,7 @@ def test_coordinates_numpy_protocol_honors_direct_opposite_endian_dtype() -> Non
         for result in (direct, via_numpy):
             assert result.dtype == requested
             assert result.dtype.isnative is False
-            assert result.flags.writeable is False
+            assert result.flags.writeable is True
             np.testing.assert_array_equal(result, expected)
 
     with pytest.raises(ValueError, match='without copying'):
@@ -225,9 +225,9 @@ def test_coordinates_support_numeric_numpy_ufuncs() -> None:
     np.testing.assert_array_equal(np.add.reduce(coords, axis=0), [2.0, 4.0])
 
     matrix = np.asarray(coords)
-    assert matrix.flags.writeable is False
-    with pytest.raises(ValueError, match='read-only'):
-        np.add(coords, 1.0, out=matrix)
+    assert matrix.flags.writeable is True
+    np.add(coords, 1.0, out=matrix)
+    np.testing.assert_array_equal(matrix, result)
 
 
 def test_coordinates_equality_propagates_type_errors_after_iterator_admission() -> None:
@@ -403,17 +403,7 @@ def test_array_ragged_helpers_retain_empty_missing_rows_and_views() -> None:
     np.testing.assert_array_equal(selected_indexes, [0] * 8)
 
 
-def test_coordinate_matrix_is_readonly() -> None:
-    matrix = np.asarray(
-        gm.GeometryArray([gm.Point(1, 2), None]).coords, dtype=np.float64
-    )
-
-    assert matrix.flags.writeable is False
-    with pytest.raises(ValueError, match='read-only'):
-        matrix[0, 0] = 9.0
-
-
-def test_coordinate_columns_are_readonly_ndarrays() -> None:
+def test_coordinate_columns_borrow_stored_ordinates() -> None:
     line = gm.LineString([(0, 0), (1, 1)], z=[5, 6])
     xs = line.coords.x
     assert xs.dtype == np.float64
@@ -432,7 +422,7 @@ def test_coordinate_columns_are_readonly_ndarrays() -> None:
     # Absent Z/M are NaN-filled float64 ndarrays of view length, never None.
     bare = gm.Point(1, 2, space=gm.Space(crs=4326)).coords
     assert bare.z.dtype == np.float64 and bare.m.dtype == np.float64
-    assert bare.z.flags.writeable is False and bare.m.flags.writeable is False
+    assert bare.z.flags.writeable is True and bare.m.flags.writeable is True
     assert np.isnan(bare.z).all() and np.isnan(bare.m).all()
     assert len(bare.z) == 1 == len(bare.m)
 
@@ -480,7 +470,7 @@ def test_coords_matrix_and_row_index() -> None:
     indexes = arr_view.row_index
     np.testing.assert_array_equal(grouped, [[0, 0], [1, 1], [2, 2]])
     assert indexes.dtype == np.int64
-    assert indexes.flags.writeable is False
+    assert indexes.flags.writeable is True
     np.testing.assert_array_equal(indexes, [0, 1, 1])
     iterable_view = gm.GeometryArray([gm.Point(5, 6), None, gm.Point(7, 8)]).coords
     iterable = np.asarray(iterable_view, dtype=np.float64)
@@ -1365,12 +1355,12 @@ def test_array_accepts_shapely_via_geo_interface() -> None:
     assert gm.equals_exact(arr[1], gm.Point(1, 1))
 
 
-def test_coords_z_m_always_readonly_float64_nan_when_absent() -> None:
+def test_coords_z_m_materialize_float64_nan_when_absent() -> None:
     coords = gm.Point(1, 2, space=gm.Space(crs=4326)).coords
     for col in (coords.z, coords.m):
         assert isinstance(col, np.ndarray)
         assert col.dtype == np.float64
-        assert col.flags.writeable is False
+        assert col.flags.writeable is True
         assert col.shape == (1,)
         assert np.isnan(col).all()
 

@@ -521,7 +521,7 @@ impl PySpatialIndex {
     /// Returns
     /// -------
     /// int64 numpy.ndarray or ListArray
-    ///     Matching index handles (row ids). A scalar query returns a read-only
+    ///     Matching index handles (row ids). A scalar query returns a writable
     ///     ``int64`` ndarray of handles; an array query returns ``ListArray`` of
     ///     handles, one row per query row. Missing queries yield ``None`` rows,
     ///     while present queries with no matches yield empty groups. Each result
@@ -616,7 +616,7 @@ impl PySpatialIndex {
     /// Returns
     /// -------
     /// tuple of numpy.ndarray
-    ///     ``(query_ids, handles)`` parallel read-only int64 columns.
+    ///     ``(query_ids, handles)`` parallel writable int64 columns.
     ///
     /// Raises
     /// ------
@@ -773,7 +773,8 @@ impl PySpatialIndex {
     /// Returns
     /// -------
     /// int64 numpy.ndarray or ListArray
-    ///     Source-row handles in ascending order.
+    ///     Source-row handles in ascending order. For scalar input the result
+    ///     is a writable array independent of the index.
     ///
     /// Raises
     /// ------
@@ -974,7 +975,7 @@ impl PySpatialIndex {
     /// Insert one geometry or many geometries and return their stable handles.
     ///
     /// A single `Geometry` returns one ``int`` handle. A `GeometryArray`, `Features`, or
-    /// generic iterable of geometries returns a read-only `int64` ndarray of
+    /// generic iterable of geometries returns a writable `int64` ndarray of
     /// handles in input order. Batch inserts follow the same Space rules as
     /// scalar insert: the first inserted row fixes an empty index's Space,
     /// and later inserts must match it. A GeometryArray containing a
@@ -994,7 +995,7 @@ impl PySpatialIndex {
     /// -------
     /// int or numpy.ndarray
     ///     Stable handle for a scalar insert, or stable handles assigned to a
-    ///     batch insert in input order as a read-only int64 ndarray.
+    ///     batch insert in input order as a writable int64 ndarray.
     ///
     /// Raises
     /// ------
@@ -1021,8 +1022,6 @@ impl PySpatialIndex {
             };
             return handle.into_py_any(py);
         }
-        // Batch handles return a read-only int64 ndarray, matching every other
-        // index id lane (query/candidates/nearest/join/self_join).
         let handles = if let Some(column) = native_geometry_column(values)? {
             let array = column.array();
             py.detach(|| self.insert_array(array).map(index_ids))?

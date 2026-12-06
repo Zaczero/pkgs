@@ -430,7 +430,7 @@ impl PyGeometryArray {
         )
     }
     /// Per-geometry bounds ``(minx, miny, maxx, maxy)`` (see
-    /// `Geometry.bounds`), as a read-only ``(rows, 4)`` float64 ndarray.
+    /// `Geometry.bounds`), as a writable ``(rows, 4)`` float64 ndarray.
     /// Empty and missing rows are all-``nan``; use `.is_missing` to distinguish
     /// missing rows.
     /// Geographic longitude intervals may cross the seam, with ``minx > maxx``.
@@ -694,7 +694,7 @@ impl PyGeometryArray {
     }
     /// Apply a vectorized callback to this array's coordinate matrix.
     ///
-    /// The callback receives a read-only ``(N, dims)`` float64 matrix for
+    /// The callback receives a writable ``(N, dims)`` float64 matrix for
     /// present rows and must return a matrix with the same shape.
     /// Non-uniform arrays (mixed-axes rows or a heterogeneous
     /// GeometryCollection) use the view's union layout with NaN padding;
@@ -703,7 +703,7 @@ impl PyGeometryArray {
     /// Parameters
     /// ----------
     /// func : callable
-    ///     Function called with the read-only coordinate matrix.
+    ///     Function called with the writable coordinate matrix.
     ///
     /// Returns
     /// -------

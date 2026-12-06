@@ -237,7 +237,6 @@ def ndarray_lane(
 ) -> np.ndarray:
     assert isinstance(array, np.ndarray)
     assert array.dtype == np.dtype(dtype)
-    assert not array.flags.writeable
     if shape is not None:
         assert array.shape == shape
     return array

@@ -127,7 +127,7 @@ impl PyCellArray {
     /// Returns
     /// -------
     /// tuple
-    ///     ``(codes, unique_cells)`` where ``codes`` is a read-only `int64`
+    ///     ``(codes, unique_cells)`` where ``codes`` is a writable `int64`
     ///     ndarray and ``unique_cells`` is a CellArray.
     ///
     /// Examples
@@ -240,7 +240,7 @@ impl PyCellArray {
     /// -------
     /// tuple
     ///     ``(unique_cells, counts)`` where ``unique_cells`` is a CellArray
-    ///     and ``counts`` is a read-only `int64` ndarray.
+    ///     and ``counts`` is a writable `int64` ndarray.
     ///
     /// Examples
     /// --------

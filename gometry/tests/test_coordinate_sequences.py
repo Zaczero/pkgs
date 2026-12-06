@@ -39,7 +39,7 @@ def test_sequence_callback_arrays_are_readonly_owned_snapshots() -> None:
     saved: list[np.ndarray] = []
 
     def retain(coords: np.ndarray) -> np.ndarray:
-        assert not coords.flags.writeable
+        assert coords.flags.writeable
         saved.append(coords)
         return coords[::-1]
 

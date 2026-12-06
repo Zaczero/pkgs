@@ -11,7 +11,7 @@ use crate::py::classes::coordinate_methods::{
     RowIndexOrSlice, column_axis_to_py, coordinates, coordinates_object, parse_row_index_or_slice,
     py_bool, pymethods,
 };
-use crate::py::numpy::{astype_readonly, int64_array, parse_numpy_dtype};
+use crate::py::numpy::{int64_array, parse_numpy_dtype};
 use crate::py::row::normalize_row;
 use crate::py::sizeof::python_sizeof;
 use crate::py::support::note_array_row;
@@ -234,62 +234,68 @@ impl PyCoordinates {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     A materialized, read-only int64 array in flat coordinate order, one
+    ///     A writable int64 array in flat coordinate order, one
     ///     source-row label per vertex.
     #[getter]
     pub fn row_index(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         int64_array(py, self.view.try_row_index_i64(py)?)
     }
 
-    /// The X ordinates as a read-only ``float64`` ``numpy.ndarray``.
+    /// The X ordinates in view order.
     ///
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     One read-only value per vertex in view order, in the geometry's
-    ///     native coordinate units (raw coordinate units when CRS-free). The
-    ///     array shares the immutable coordinate column when one is available.
+    ///     One ``float64`` value per vertex in the geometry's native
+    ///     coordinate units (raw units when CRS-free).
+    ///     A directly available column is a read-only view whose NumPy base
+    ///     retains this ``Coordinates`` object. A materialized column is
+    ///     writable. Use ``.copy()`` for a writable copy of a view.
     #[getter]
     pub fn x(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
         column_axis_to_py(py, slf, CoordinateAxis::X)
     }
 
-    /// The Y ordinates as a read-only ``float64`` ``numpy.ndarray``.
+    /// The Y ordinates in view order.
     ///
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     One read-only value per vertex in view order, in the geometry's
-    ///     native coordinate units (raw coordinate units when CRS-free). The
-    ///     array shares the immutable coordinate column when one is available.
+    ///     One ``float64`` value per vertex in the geometry's native
+    ///     coordinate units (raw units when CRS-free).
+    ///     A directly available column is a read-only view whose NumPy base
+    ///     retains this ``Coordinates`` object. A materialized column is
+    ///     writable. Use ``.copy()`` for a writable copy of a view.
     #[getter]
     pub fn y(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
         column_axis_to_py(py, slf, CoordinateAxis::Y)
     }
 
-    /// The Z ordinates as a read-only ``float64`` ``numpy.ndarray`` of view
-    /// length (``NaN`` when no coordinate carries Z).
+    /// The Z ordinates in view order.
     ///
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     One read-only value per vertex in view order; missing Z ordinates
-    ///     are ``NaN``. Values remain in the geometry's native coordinate
-    ///     units; absent columns are materialized.
+    ///     One ``float64`` value per vertex in the geometry's native
+    ///     coordinate units. Missing ordinates are ``NaN``.
+    ///     A directly available column is a read-only view whose NumPy base
+    ///     retains this ``Coordinates`` object. A materialized column is
+    ///     writable. Use ``.copy()`` for a writable copy of a view.
     #[getter]
     pub fn z(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
         column_axis_to_py(py, slf, CoordinateAxis::Z)
     }
 
-    /// The M ordinates as a read-only ``float64`` ``numpy.ndarray`` of view
-    /// length (``NaN`` when no coordinate carries M).
+    /// The M ordinates in view order.
     ///
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     One read-only value per vertex in view order; missing M ordinates
-    ///     are ``NaN``. M is a measure ordinate, not a CRS unit; absent columns
-    ///     are materialized.
+    ///     One ``float64`` measure ordinate per vertex, not in CRS units.
+    ///     Missing ordinates are ``NaN``.
+    ///     A directly available column is a read-only view whose NumPy base
+    ///     retains this ``Coordinates`` object. A materialized column is
+    ///     writable. Use ``.copy()`` for a writable copy of a view.
     #[getter]
     pub fn m(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
         column_axis_to_py(py, slf, CoordinateAxis::M)
@@ -310,7 +316,10 @@ impl PyCoordinates {
     /// Returns
     /// -------
     /// dict
-    ///     One read-only ndarray per axis (plus ``'index'`` when requested).
+    ///     One ``float64`` array per axis, with the same view-or-copy behavior
+    ///     as the axis properties. A read-only view retains this ``Coordinates``
+    ///     object; use ``.copy()`` for a writable copy. The optional ``'index'``
+    ///     is a writable ``int64`` array.
     ///
     /// Examples
     /// --------
@@ -373,7 +382,7 @@ impl PyCoordinates {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     The ``(N, dims)`` coordinate matrix (``float64`` by default).
+    ///     A writable ``(N, dims)`` coordinate matrix (``float64`` by default).
     ///
     /// Raises
     /// ------
@@ -411,7 +420,10 @@ impl PyCoordinates {
                 "dtype must be a floating dtype or None",
             ));
         }
-        astype_readonly(array.bind(py), dtype.as_any())
+        Ok(array
+            .bind(py)
+            .call_method1(pyo3::intern!(py, "astype"), (dtype,))?
+            .unbind())
     }
 
     /// Return the coordinates as a nested structure mirroring the geometry's topology

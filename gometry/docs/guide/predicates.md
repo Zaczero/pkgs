@@ -66,7 +66,7 @@ and keeps it.
 
 The module-level predicates are **vectorized**: when one argument is scalar and
 the other is a [`GeometryArray`][gometry.GeometryArray] or another gometry geometry
-sequence, they return a read-only `bool_` `numpy.ndarray` mask evaluated in Rust
+sequence, they return a writable `bool_` `numpy.ndarray` mask evaluated in Rust
 without the Python per-pair overhead.
 
 ```python exec="on" source="block" result="text"

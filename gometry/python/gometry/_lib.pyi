@@ -581,7 +581,7 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
         Returns
         -------
         numpy.ndarray
-            The ``(N, dims)`` coordinate matrix (``float64`` by default).
+            A writable ``(N, dims)`` coordinate matrix (``float64`` by default).
 
         Raises
         ------
@@ -749,54 +749,60 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
         Returns
         -------
         numpy.ndarray
-            A materialized, read-only int64 array in flat coordinate order, one
+            A writable int64 array in flat coordinate order, one
             source-row label per vertex.
         """
     @property
     def x(self) -> npt.NDArray[np.float64]:
-        """The X ordinates as a read-only ``float64`` ``numpy.ndarray``.
+        """The X ordinates in view order.
 
         Returns
         -------
         numpy.ndarray
-            One read-only value per vertex in view order, in the geometry's
-            native coordinate units (raw coordinate units when CRS-free). The
-            array shares the immutable coordinate column when one is available.
+            One ``float64`` value per vertex in the geometry's native
+            coordinate units (raw units when CRS-free).
+            A directly available column is a read-only view whose NumPy base
+            retains this ``Coordinates`` object. A materialized column is
+            writable. Use ``.copy()`` for a writable copy of a view.
         """
     @property
     def y(self) -> npt.NDArray[np.float64]:
-        """The Y ordinates as a read-only ``float64`` ``numpy.ndarray``.
+        """The Y ordinates in view order.
 
         Returns
         -------
         numpy.ndarray
-            One read-only value per vertex in view order, in the geometry's
-            native coordinate units (raw coordinate units when CRS-free). The
-            array shares the immutable coordinate column when one is available.
+            One ``float64`` value per vertex in the geometry's native
+            coordinate units (raw units when CRS-free).
+            A directly available column is a read-only view whose NumPy base
+            retains this ``Coordinates`` object. A materialized column is
+            writable. Use ``.copy()`` for a writable copy of a view.
         """
     @property
     def z(self) -> npt.NDArray[np.float64]:
-        """The Z ordinates as a read-only ``float64`` ``numpy.ndarray`` of view
-        length (``NaN`` when no coordinate carries Z).
+        """The Z ordinates in view order.
 
         Returns
         -------
         numpy.ndarray
-            One read-only value per vertex in view order; missing Z ordinates
-            are ``NaN``. Values remain in the geometry's native coordinate
-            units; absent columns are materialized.
+            One ``float64`` value per vertex in the geometry's native
+            coordinate units. Missing ordinates are ``NaN``.
+            A directly available column is a read-only view whose NumPy base
+            retains this ``Coordinates`` object. A materialized column is
+            writable. Use ``.copy()`` for a writable copy of a view.
         """
     @property
     def m(self) -> npt.NDArray[np.float64]:
-        """The M ordinates as a read-only ``float64`` ``numpy.ndarray`` of view
-        length (``NaN`` when no coordinate carries M).
+        """The M ordinates in view order.
 
         Returns
         -------
         numpy.ndarray
-            One read-only value per vertex in view order; missing M ordinates
-            are ``NaN``. M is a measure ordinate, not a CRS unit; absent columns
-            are materialized.
+            One ``float64`` measure ordinate per vertex, not in CRS units.
+            Missing ordinates are ``NaN``.
+            A directly available column is a read-only view whose NumPy base
+            retains this ``Coordinates`` object. A materialized column is
+            writable. Use ``.copy()`` for a writable copy of a view.
         """
     def to_nested(self) -> NestedCoordinates:
         """Return the coordinates as a nested structure mirroring the geometry's topology
@@ -842,7 +848,10 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
         Returns
         -------
         dict
-            One read-only ndarray per axis (plus ``'index'`` when requested).
+            One ``float64`` array per axis, with the same view-or-copy behavior
+            as the axis properties. A read-only view retains this ``Coordinates``
+            object; use ``.copy()`` for a writable copy. The optional ``'index'``
+            is a writable ``int64`` array.
 
         Examples
         --------
@@ -1600,7 +1609,7 @@ class Geometry:
     ) -> Self:
         """Map each line, ring, or point coordinate sequence independently.
 
-        The callback receives a read-only ``(N, D)`` float64 array in native
+        The callback receives a writable ``(N, D)`` float64 array in native
         ordinate order (XY, XYZ, XYM, or XYZM). It may change N, but must retain
         D and return finite coordinates. A point receives one coordinate and
         may return zero or one. A multipoint receives its stored point sequence;
@@ -1630,14 +1639,14 @@ class Geometry:
     ) -> Self:
         """Apply a vectorized callback to this geometry's coordinate matrix.
 
-        The callback receives a read-only ``(N, dims)`` float64 matrix and must
+        The callback receives a writable ``(N, dims)`` float64 matrix and must
         return a matrix with the same shape. Topology, CRS, epoch, and ordinate
         layout are preserved.
 
         Parameters
         ----------
         func : callable
-            Function called with the read-only coordinate matrix.
+            Function called with the writable coordinate matrix.
 
         Returns
         -------
@@ -8607,7 +8616,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
     @property
     def bounds(self) -> npt.NDArray[np.float64]:
         """Per-geometry bounds ``(minx, miny, maxx, maxy)`` (see
-        `Geometry.bounds`), as a read-only ``(rows, 4)`` float64 ndarray.
+        `Geometry.bounds`), as a writable ``(rows, 4)`` float64 ndarray.
         Empty and missing rows are all-``nan``; use `.is_missing` to distinguish
         missing rows.
         Geographic longitude intervals may cross the seam, with ``minx > maxx``.
@@ -8763,7 +8772,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Parameters
         ----------
         func : callable
-            Receives one read-only ``(N, D)`` float64 matrix at a time and may
+            Receives one writable ``(N, D)`` float64 matrix at a time and may
             change N while preserving D.
 
         Returns
@@ -8775,7 +8784,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
     ) -> Self:
         """Apply a vectorized callback to this array's coordinate matrix.
 
-        The callback receives a read-only ``(N, dims)`` float64 matrix for
+        The callback receives a writable ``(N, dims)`` float64 matrix for
         present rows and must return a matrix with the same shape.
         Non-uniform arrays (mixed-axes rows or a heterogeneous
         GeometryCollection) use the view's union layout with NaN padding;
@@ -8784,7 +8793,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Parameters
         ----------
         func : callable
-            Function called with the read-only coordinate matrix.
+            Function called with the writable coordinate matrix.
 
         Returns
         -------
@@ -8888,7 +8897,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Returns
         -------
         numpy.ndarray
-            Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``0`` for
+            Writable ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``0`` for
             points and curves; ``nan`` for missing rows.
 
         Raises
@@ -8918,7 +8927,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Returns
         -------
         numpy.ndarray
-            Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``0`` for
+            Writable ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``0`` for
             points; ``nan`` for missing rows.
 
         Raises
@@ -8939,7 +8948,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Returns
         -------
         numpy.ndarray
-            Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
+            Writable ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
             where Z is missing on a vertex or the row is missing.
 
         Raises
@@ -9640,7 +9649,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Returns
         -------
         numpy.ndarray
-            Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
+            Writable ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
             where Z is absent or the row is missing.
         """
     @property
@@ -9650,7 +9659,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Returns
         -------
         numpy.ndarray
-            Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
+            Writable ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
             where Z is absent or the row is missing.
         """
     @property
@@ -9660,7 +9669,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Returns
         -------
         numpy.ndarray
-            Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
+            Writable ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
             where M is absent or the row is missing.
         """
     @property
@@ -9670,7 +9679,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Returns
         -------
         numpy.ndarray
-            Read-only ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
+            Writable ``float64`` ``numpy.ndarray`` of shape ``(n,)``; ``nan``
             where M is absent or the row is missing.
         """
     @property
@@ -13550,7 +13559,7 @@ class Circle:
 class CircleArray(Sequence[_CircleT_co], Generic[_CircleT_co]):
     """An immutable sequence of solved circles with null-aware vector projections.
 
-    ``center`` returns a point GeometryArray; ``radius`` returns a read-only
+    ``center`` returns a point GeometryArray; ``radius`` returns a writable
     NumPy array with NaN for empty or missing rows. ``is_missing`` distinguishes
     missing rows from empty circles. Scalar indexing returns Circle or None;
     slices, integer gathers, and boolean masks retain the circle solutions
@@ -13568,18 +13577,18 @@ class CircleArray(Sequence[_CircleT_co], Generic[_CircleT_co]):
     """
     @property
     def radius(self) -> npt.NDArray[np.float64]:
-        """Read-only float64 radii in each circle's selected units.
+        """Writable float64 radii in each circle's selected units.
         Empty and missing rows are NaN. Finite radii can display as zero or
         infinity when conversion falls outside the representable float range.
 
         Returns
         -------
         numpy.ndarray of float
-            Read-only radius per row; NaN for empty and missing rows.
+            Writable radius per row; NaN for empty and missing rows.
         """
     @property
     def is_missing(self) -> npt.NDArray[np.bool_]:
-        """Read-only boolean mask distinguishing missing rows from empty circles.
+        """Writable boolean mask distinguishing missing rows from empty circles.
 
         Returns
         -------
@@ -13642,7 +13651,7 @@ class CircleArray(Sequence[_CircleT_co], Generic[_CircleT_co]):
         """
     @property
     def is_empty(self) -> npt.NDArray[np.bool_]:
-        """Read-only boolean mask identifying empty circles.
+        """Writable boolean mask identifying empty circles.
 
         Returns
         -------
@@ -13807,8 +13816,10 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
     Returns
     -------
     Group values
-        The selected flat payload window. Numeric values are read-only;
-        geometry and cell payloads retain their immutable array types.
+        The selected flat payload window. Integer values are a read-only
+        view retaining this ``ListArray`` as their NumPy base; use ``.copy()``
+        for a writable copy. Float values are writable copies. Geometry and
+        cell payloads retain their immutable array types.
     """
     @property
     def offsets(self) -> np.ndarray[tuple[int], np.dtype[np.int64]]:
@@ -13818,8 +13829,10 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
         Returns
         -------
         numpy.ndarray
-            A read-only int64 array of row boundaries. Slices are rebased to
-            start at zero; a slice starting after row zero owns a rebased copy.
+            An ``int64`` array starting at zero. When no rebasing is needed, it
+            is a read-only view retaining this ``ListArray`` as its NumPy base;
+            use ``.copy()`` for a writable copy. A slice starting after row zero
+            returns a writable rebased copy.
         """
     @property
     def counts(self) -> np.ndarray[tuple[int], np.dtype[np.int64]]:
@@ -13830,7 +13843,7 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
         Returns
         -------
         numpy.ndarray
-            A materialized, read-only int64 count for each group in row order.
+            A writable int64 count for each group in row order.
         """
     @property
     def is_missing(self) -> np.ndarray[tuple[int], np.dtype[np.bool_]]:
@@ -13839,7 +13852,7 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
         Returns
         -------
         numpy.ndarray
-            A read-only boolean mask in group order.
+            A writable boolean mask in group order.
         """
     @property
     def nbytes(self) -> int:
@@ -13876,7 +13889,8 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
     def __bool__(self) -> bool: ...
     def __iter__(self) -> ListArrayIterator[_GroupRowT_co]: ...
     def __reversed__(self) -> ListArrayIterator[_GroupRowT_co]:
-        """Iterate row groups in reverse order.
+        """Iterate row groups in reverse order, with the same array behavior as
+        integer indexing.
 
         Returns
         -------
@@ -13901,7 +13915,9 @@ class ListArray(Sequence[_GroupRowT_co], Generic[_GroupRowT_co]):
         Returns
         -------
         tuple of numpy.ndarray
-            Parallel read-only int64 ``(row_ids, values)`` columns.
+            Parallel ``int64`` columns. ``row_ids`` is writable. ``values``
+            retains this ``ListArray`` as its NumPy base; use ``values.copy()``
+            for a writable copy.
 
         Raises
         ------
@@ -14384,7 +14400,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         Returns
         -------
         int64 numpy.ndarray or ListArray
-            Matching index handles (row ids). A scalar query returns a read-only
+            Matching index handles (row ids). A scalar query returns a writable
             ``int64`` ndarray of handles; an array query returns ``ListArray`` of
             handles, one row per query row. Missing queries yield ``None`` rows,
             while present queries with no matches yield empty groups. Each result
@@ -14477,7 +14493,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         Returns
         -------
         tuple of numpy.ndarray
-            ``(query_ids, handles)`` parallel read-only int64 columns.
+            ``(query_ids, handles)`` parallel writable int64 columns.
 
         Raises
         ------
@@ -14692,7 +14708,8 @@ class SpatialIndex(Mapping[int, Geometry]):
         Returns
         -------
         int64 numpy.ndarray or ListArray
-            Source-row handles in ascending order.
+            Source-row handles in ascending order. For scalar input the result
+            is a writable array independent of the index.
 
         Raises
         ------
@@ -14944,7 +14961,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         """Insert one geometry or many geometries and return their stable handles.
 
         A single `Geometry` returns one ``int`` handle. A `GeometryArray`, `Features`, or
-        generic iterable of geometries returns a read-only `int64` ndarray of
+        generic iterable of geometries returns a writable `int64` ndarray of
         handles in input order. Batch inserts follow the same Space rules as
         scalar insert: the first inserted row fixes an empty index's Space,
         and later inserts must match it. A GeometryArray containing a
@@ -14964,7 +14981,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         -------
         int or numpy.ndarray
             Stable handle for a scalar insert, or stable handles assigned to a
-            batch insert in input order as a read-only int64 ndarray.
+            batch insert in input order as a writable int64 ndarray.
 
         Raises
         ------
@@ -15983,7 +16000,7 @@ class CellArray(Sequence[_CellT_co]):
         Returns
         -------
         numpy.ndarray
-            One read-only boolean per row.
+            One writable boolean per row.
 
         Raises
         ------
@@ -16033,7 +16050,7 @@ class CellArray(Sequence[_CellT_co]):
         Returns
         -------
         numpy.ndarray
-            One read-only boolean per row.
+            One writable boolean per row.
 
         Raises
         ------
@@ -16061,7 +16078,7 @@ class CellArray(Sequence[_CellT_co]):
         -------
         tuple
             ``(unique_cells, counts)`` where ``unique_cells`` is a CellArray
-            and ``counts`` is a read-only `int64` ndarray.
+            and ``counts`` is a writable `int64` ndarray.
 
         Examples
         --------
@@ -16080,7 +16097,7 @@ class CellArray(Sequence[_CellT_co]):
         Returns
         -------
         tuple
-            ``(codes, unique_cells)`` where ``codes`` is a read-only `int64`
+            ``(codes, unique_cells)`` where ``codes`` is a writable `int64`
             ndarray and ``unique_cells`` is a CellArray.
 
         Examples
@@ -16132,7 +16149,7 @@ class CellArray(Sequence[_CellT_co]):
         """
     @property
     def is_missing(self) -> npt.NDArray[np.bool_]:
-        """Per-row missing mask as a read-only boolean NumPy array.
+        """Per-row missing mask as a writable boolean NumPy array.
 
         Bulk cell factories set a missing row when the corresponding geometry
         was missing; dense constructions return all-``False``.
@@ -16150,7 +16167,7 @@ class CellArray(Sequence[_CellT_co]):
         Dense cells yield one polygon per row. Missing rows in a nullable
         ``CellArray`` remain ``None``.
     """
-    def children_count(self, depth: int | None = None, /) -> npt.NDArray[np.float64]:
+    def children_count(self, depth: int | None = None, /) -> npt.NDArray[np.int64]:
         """Number of descendant cells each cell has at ``depth``.
 
         The columnar mirror of the scalar ``children_count`` — the count only,
@@ -16168,7 +16185,7 @@ class CellArray(Sequence[_CellT_co]):
         Returns
         -------
         numpy.ndarray
-            Read-only ``int64`` ``numpy.ndarray`` of shape ``(n,)``;
+            Writable ``int64`` ``numpy.ndarray`` of shape ``(n,)``;
             missing rows are ``-1``.
 
         Raises
@@ -16720,7 +16737,7 @@ class CellArray(Sequence[_CellT_co]):
     def to_numpy(
         self: CellArray[Cell | None],
     ) -> npt.NDArray[np.uint64] | npt.NDArray[np.object_]:
-        """Return a read-only NumPy identity column.
+        """Return the cell identities as a NumPy array.
 
         H3, S2, and tile arrays expose their validated ids as uint64
         (zero-copy for contiguous selections). Geohash has no public numeric
@@ -16729,6 +16746,9 @@ class CellArray(Sequence[_CellT_co]):
         Returns
         -------
         numpy.ndarray
+            A contiguous numeric-id view is read-only and retains this
+            ``CellArray`` as its NumPy base. Use ``.copy()`` for a writable
+            copy. Materialized arrays, including object arrays, are writable.
 
         Examples
         --------
@@ -16785,6 +16805,9 @@ class CellArray(Sequence[_CellT_co]):
         Returns
         -------
         numpy.ndarray
+            A contiguous numeric-id view is read-only and retains this
+            ``CellArray`` as its NumPy base. Use ``.copy()`` for a writable
+            copy. Materialized arrays, including object arrays, are writable.
         """
 
 @final
@@ -16811,7 +16834,7 @@ class H3VertexArray(Sequence[H3Vertex]):
     """An immutable array of H3 topological vertex ids.
 
     Index with an integer for an `H3Vertex`; slice or mask for another
-    `H3VertexArray`. The id column is exposed as read-only ``uint64`` data.
+    `H3VertexArray`. The id column is exposed as ``uint64`` data.
     """
 
     __array_ufunc__: ClassVar[None]
@@ -16860,7 +16883,7 @@ class H3VertexArray(Sequence[H3Vertex]):
         Returns
         -------
         H3VertexArray
-            An immutable array in input order with an owned, read-only
+            An immutable array in input order with an owned, immutable
             ``uint64`` id column.
 
         Raises
@@ -16893,14 +16916,14 @@ class H3VertexArray(Sequence[H3Vertex]):
     def nbytes(self) -> int:
         """Logical id payload in bytes (``len * 8``)."""
     def to_numpy(self) -> npt.NDArray[np.uint64]:
-        """Return a read-only ``uint64`` ndarray view of the id column.
-
-        Contiguous selections are zero-copy; gathered selections
-        materialize the logical id order.
+        """Return the ids in logical order as a ``uint64`` array.
 
         Returns
         -------
         numpy.ndarray
+            A contiguous numeric-id view is read-only and retains
+            this H3 array as its NumPy base. Use ``.copy()`` for a
+            writable copy. Materialized arrays are writable.
 
         Examples
         --------
@@ -16944,6 +16967,9 @@ class H3VertexArray(Sequence[H3Vertex]):
         Returns
         -------
         numpy.ndarray
+            A contiguous numeric-id view is read-only and retains
+            this H3 array as its NumPy base. Use ``.copy()`` for a
+            writable copy. Materialized arrays are writable.
         """
     def value_counts(
         self,
@@ -16954,7 +16980,7 @@ class H3VertexArray(Sequence[H3Vertex]):
         Returns
         -------
         tuple
-            ``(unique_values, counts)`` with read-only ``int64`` counts.
+            ``(unique_values, counts)`` with writable ``int64`` counts.
 
         Examples
         --------
@@ -17125,7 +17151,7 @@ class H3EdgeArray(Sequence[H3Edge]):
     """An immutable array of H3 directed-edge ids.
 
     Index with an integer for an `H3Edge`; slice or mask for another
-    `H3EdgeArray`. The id column is exposed as read-only ``uint64`` data.
+    `H3EdgeArray`. The id column is exposed as ``uint64`` data.
     """
 
     __array_ufunc__: ClassVar[None]
@@ -17174,7 +17200,7 @@ class H3EdgeArray(Sequence[H3Edge]):
         Returns
         -------
         H3EdgeArray
-            An immutable array in input order with an owned, read-only
+            An immutable array in input order with an owned, immutable
             ``uint64`` id column.
 
         Raises
@@ -17249,14 +17275,14 @@ class H3EdgeArray(Sequence[H3Edge]):
     def nbytes(self) -> int:
         """Logical id payload in bytes (``len * 8``)."""
     def to_numpy(self) -> npt.NDArray[np.uint64]:
-        """Return a read-only ``uint64`` ndarray view of the id column.
-
-        Contiguous selections are zero-copy; gathered selections
-        materialize the logical id order.
+        """Return the ids in logical order as a ``uint64`` array.
 
         Returns
         -------
         numpy.ndarray
+            A contiguous numeric-id view is read-only and retains
+            this H3 array as its NumPy base. Use ``.copy()`` for a
+            writable copy. Materialized arrays are writable.
 
         Examples
         --------
@@ -17300,6 +17326,9 @@ class H3EdgeArray(Sequence[H3Edge]):
         Returns
         -------
         numpy.ndarray
+            A contiguous numeric-id view is read-only and retains
+            this H3 array as its NumPy base. Use ``.copy()`` for a
+            writable copy. Materialized arrays are writable.
         """
     def value_counts(
         self,
@@ -17310,7 +17339,7 @@ class H3EdgeArray(Sequence[H3Edge]):
         Returns
         -------
         tuple
-            ``(unique_values, counts)`` with read-only ``int64`` counts.
+            ``(unique_values, counts)`` with writable ``int64`` counts.
 
         Examples
         --------
@@ -26155,7 +26184,7 @@ def crs_roundtrip(
         after the out-and-back legs. When Z or T is present the hypot mixes
         those column units with X and Y. There is no geodesic distance and no
         circular-longitude normalization. Scalar in, scalar out, and lane
-        inputs return a read-only ``float64`` ``numpy.ndarray``.
+        inputs return a writable ``float64`` ``numpy.ndarray``.
 
     Raises
     ------
@@ -26413,7 +26442,7 @@ def crs_apply(
         The transformed columns — ``(x, y)``, ``(x, y, z)``, ``(x, y, t)``
         when T is supplied without Z, or ``(x, y, z, t)``. Scalars in, scalars
         out; sequence or array inputs return
-        read-only ``float64`` ``numpy.ndarray`` columns (``np.asarray(column)``
+        writable ``float64`` ``numpy.ndarray`` columns (``np.asarray(column)``
         reads the values directly, ``list(column)`` materializes them).
 
     Raises
@@ -26611,7 +26640,7 @@ def crs_transform(
     -------
     tuple
         Scalars in, scalars out: ``(x, y)`` or ``(x, y, z)``. Sequence or array
-        inputs return a tuple of read-only 1D ``float64`` ``numpy.ndarray``
+        inputs return a tuple of writable 1D ``float64`` ``numpy.ndarray``
         columns ``(xs, ys)`` or ``(xs, ys, zs)``, matching ``crs_apply``. The
         input epoch ``t`` is not a transformed spatial ordinate and is not
         returned (use ``crs_apply`` if you need the raw columns echoed back).

@@ -180,7 +180,7 @@ impl PyCellArray {
         })
     }
 
-    /// Per-row missing mask as a read-only boolean NumPy array.
+    /// Per-row missing mask as a writable boolean NumPy array.
     ///
     /// Bulk cell factories set a missing row when the corresponding geometry
     /// was missing; dense constructions return all-``False``.

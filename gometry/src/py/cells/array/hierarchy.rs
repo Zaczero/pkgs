@@ -578,7 +578,7 @@ impl PyCellArray {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     Read-only ``int64`` ``numpy.ndarray`` of shape ``(n,)``;
+    ///     Writable ``int64`` ``numpy.ndarray`` of shape ``(n,)``;
     ///     missing rows are ``-1``.
     ///
     /// Raises
@@ -844,7 +844,7 @@ impl PyCellArray {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     One read-only boolean per row.
+    ///     One writable boolean per row.
     ///
     /// Raises
     /// ------
@@ -877,7 +877,7 @@ impl PyCellArray {
     /// Returns
     /// -------
     /// numpy.ndarray
-    ///     One read-only boolean per row.
+    ///     One writable boolean per row.
     ///
     /// Raises
     /// ------

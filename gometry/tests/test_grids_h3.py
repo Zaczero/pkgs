@@ -849,14 +849,14 @@ def test_h3_vertex_and_edge_value_counts_and_factorize() -> None:
         assert list(uniques) == [first, second, third]
         np.testing.assert_array_equal(codes, [0, 1, 0, 2, 1, 1])
         assert codes.dtype == np.int64
-        assert not codes.flags.writeable
+        assert codes.flags.writeable
 
         counted, counts = values.value_counts()
         assert isinstance(counted, array_type)
         assert list(counted) == [second, first, third]
         np.testing.assert_array_equal(counts, [3, 2, 1])
         assert counts.dtype == np.int64
-        assert not counts.flags.writeable
+        assert counts.flags.writeable
 
         tied = array_type([third, first, second, first, second, third])
         tied_counted, tied_counts = tied.value_counts()

@@ -830,7 +830,7 @@ def test_cell_array_missing_rows_are_pythonic_and_lossless_in_numpy() -> None:
         cells.index(cells[0], 1)
     values = cells.to_numpy()
     assert values.dtype == object and values[1] is None
-    assert not values.flags.writeable
+    assert values.flags.writeable
     with pytest.raises(ValueError, match='masked'):
         np.asarray(cells, dtype=np.uint64)
     with pytest.raises(gm.GeometryError, match='copying'):

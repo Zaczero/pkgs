@@ -457,8 +457,8 @@ def test_cell_array_outputs_preserve_nullable_reversed_duplicate_gathers() -> No
 
     centers = cells.center
     assert centers.crs == gm.CRS('OGC:CRS84')
-    assert not centers.coords.x.flags.writeable
-    assert not centers.coords.y.flags.writeable
+    assert centers.coords.x.flags.writeable
+    assert centers.coords.y.flags.writeable
     assert centers.to_wkt() == [
         None if cell is None else cell.center.to_wkt() for cell in expected
     ]
@@ -816,7 +816,7 @@ def test_cell_array_hierarchical_predicate_broadcast(grid: GridCase) -> None:
     np.testing.assert_array_equal(values.contains(paired), [True, False])
     np.testing.assert_array_equal(values.intersects(parent), [True, True])
     np.testing.assert_array_equal(values.intersects(paired), [True, True])
-    assert not values.contains(child).flags.writeable
+    assert values.contains(child).flags.writeable
     with pytest.raises(gm.GeometryError, match='equal lengths'):
         values.contains(paired[:1])
 
@@ -927,13 +927,13 @@ def test_cell_array_value_counts_and_factorize() -> None:
     assert isinstance(uniques, gm.CellArray)
     assert list(uniques) == [a, b, c]
     np.testing.assert_array_equal(codes, [0, 1, 0, 2, 1, 1])
-    assert not codes.flags.writeable
+    assert codes.flags.writeable
 
     counted, counts = cells.value_counts()
     assert isinstance(counted, gm.CellArray)
     assert list(counted) == [b, a, c]
     np.testing.assert_array_equal(counts, [3, 2, 1])
-    assert not counts.flags.writeable
+    assert counts.flags.writeable
 
     tied = gm.CellArray([c, a, b, a, b, c], type=gm.H3Cell)
     tied_counted, tied_counts = tied.value_counts()
@@ -1080,12 +1080,12 @@ def test_h3_numeric_array_protocol_honors_endian_dtype_and_copy_contract() -> No
             for result in (direct, via_numpy):
                 assert result.dtype == requested
                 assert result.dtype.isnative is False
-                assert result.flags.writeable is False
+                assert result.flags.writeable is True
                 np.testing.assert_array_equal(result, expected)
 
         objects = array.__array__(dtype=object)
         assert objects.dtype == np.dtype(object)
-        assert objects.flags.writeable is False
+        assert objects.flags.writeable is True
         assert objects[0] == array[0]
 
         with pytest.raises(gm.GeometryError, match='dtype must be uint64'):

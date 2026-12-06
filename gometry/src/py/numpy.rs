@@ -1,10 +1,9 @@
 //! NumPy-native return helpers.
 //!
-//! Public bulk numeric lanes return fixed-width, read-only `numpy.ndarray`
-//! objects. Keep the conversions here so call sites state their domain result
-//! shape rather than each spelling out rust-numpy mechanics.
+//! Transfer fresh buffers to writable NumPy arrays. Only views of immutable
+//! Gometry storage are read-only; the array base keeps their owner alive.
 
-use numpy::ndarray::{Array1, Array2, ArrayView1};
+use numpy::ndarray::{Array2, ArrayView1};
 use numpy::{
     Element, IntoPyArray as _, PyArray1, PyArrayDescr, PyArrayDescrMethods as _, PyUntypedArray,
     PyUntypedArrayMethods as _,
@@ -65,11 +64,7 @@ pub(crate) fn reject_fixed_width_binary_array(
 }
 
 pub(crate) fn object_array(py: Python<'_>, values: Vec<Py<PyAny>>) -> PyResult<Py<PyAny>> {
-    Ok(
-        PyArray1::try_from_owned_object_array_readonly(py, Array1::from_vec(values))?
-            .into_any()
-            .unbind(),
-    )
+    Ok(values.try_into_pyarray(py)?.into_any().unbind())
 }
 
 /// Normalize an admitted NumPy numeric dtype to native byte order and aligned
@@ -126,25 +121,25 @@ pub(crate) fn reject_masked_array(value: &Bound<'_, PyAny>) -> PyResult<()> {
 }
 
 pub(crate) fn float64_array(py: Python<'_>, values: Vec<f64>) -> PyResult<Py<PyAny>> {
-    Ok(values.try_into_pyarray_readonly(py)?.into_any().unbind())
+    Ok(values.try_into_pyarray(py)?.into_any().unbind())
 }
 
 pub(crate) fn bool_array(py: Python<'_>, values: Vec<bool>) -> PyResult<Py<PyAny>> {
-    Ok(values.try_into_pyarray_readonly(py)?.into_any().unbind())
+    Ok(values.try_into_pyarray(py)?.into_any().unbind())
 }
 
 pub(crate) fn false_bool_array(py: Python<'_>, len: usize) -> PyResult<Py<PyAny>> {
-    Ok(PyArray1::<bool>::try_zeros_readonly(py, len, false)?
+    Ok(PyArray1::<bool>::try_zeros(py, len, false)?
         .into_any()
         .unbind())
 }
 
 pub(crate) fn int64_array(py: Python<'_>, values: Vec<i64>) -> PyResult<Py<PyAny>> {
-    Ok(values.try_into_pyarray_readonly(py)?.into_any().unbind())
+    Ok(values.try_into_pyarray(py)?.into_any().unbind())
 }
 
 pub(crate) fn uint64_array(py: Python<'_>, values: Vec<u64>) -> PyResult<Py<PyAny>> {
-    Ok(values.try_into_pyarray_readonly(py)?.into_any().unbind())
+    Ok(values.try_into_pyarray(py)?.into_any().unbind())
 }
 
 /// Resolve an explicit NumPy dtype. Omission and Python `None` leave the
@@ -157,15 +152,6 @@ pub(crate) fn requested_dtype<'py>(
         .filter(|value| !value.is_none())
         .map(|value| PyArrayDescr::new(py, value))
         .transpose()
-}
-
-pub(crate) fn astype_readonly(
-    array: &Bound<'_, PyAny>,
-    dtype: &Bound<'_, PyAny>,
-) -> PyResult<Py<PyAny>> {
-    let cast = array.call_method1(pyo3::intern!(array.py(), "astype"), (dtype,))?;
-    cast.call_method1(pyo3::intern!(array.py(), "setflags"), (false,))?;
-    Ok(cast.unbind())
 }
 
 pub(crate) fn optional_float64_array(
@@ -189,7 +175,7 @@ pub(crate) fn float64_matrix(
 ) -> PyResult<Py<PyAny>> {
     let array = Array2::from_shape_vec((rows, columns), values)
         .map_err(|_| PyValueError::new_err("matrix values do not match shape"))?
-        .try_into_pyarray_readonly(py)?;
+        .try_into_pyarray(py)?;
     Ok(array.into_any().unbind())
 }
 

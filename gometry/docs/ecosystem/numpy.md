@@ -1,5 +1,5 @@
 ---
-description: NumPy interchange in gometry — read-only typed ndarrays for every bulk result, accepted PEP-3118 input buffers, zero-copy coordinate columns, and SciPy handoffs.
+description: NumPy interchange in gometry — writable results and read-only views, accepted PEP-3118 input buffers, zero-copy coordinate columns, and SciPy handoffs.
 ---
 
 # NumPy arrays & coordinates
@@ -26,9 +26,10 @@ print("mask:", mask.dtype, repr(mask))
 print("pairs:", left.dtype, list(zip(left.tolist(), right.tolist())))
 ```
 
-The arrays come back read-only and already in the right dtype, so
-`numpy.asarray(result)` is a **zero-copy view** when the dtype matches and
-`.tolist()` returns plain Python lists. Per-row bounds are `(rows, 4)`
+Fresh arrays are writable: you can sort or change them without affecting a
+Gometry object. Zero-copy views of Gometry storage are read-only; call `.copy()`
+to edit one. `numpy.asarray(result)` doesn't copy an ndarray when the dtype
+matches, and `.tolist()` returns plain Python lists. Per-row bounds are `(rows, 4)`
 `float64` matrices (`nan` rows for empty geometries); array index queries return
 [`ListArray`][gometry.ListArray], a CSR wrapper whose [`.values`][gometry.ListArray.values]/[`.offsets`][gometry.ListArray.offsets] and
 per-row views are `int64` ndarrays. Text outputs ([`to_wkt`][gometry.Geometry.to_wkt], geohash tokens), byte
@@ -48,10 +49,10 @@ affect the constructed geometry.
 ## Coordinate views and matrix exports
 
 [`geom.coords`][gometry.Coordinates] exposes per-axis columns directly. [`.x`][gometry.Coordinates.x]/[`.y`][gometry.Coordinates.y]
-are always read-only `float64` ndarrays. [`.z`][gometry.Coordinates.z]/[`.m`][gometry.Coordinates.m]
-are also always read-only `float64` ndarrays of the view length; they contain
-`NaN` when no coordinate carries that ordinate, and mixed-dimension rows use
-`NaN` for the rows that lack it.
+and [`.z`][gometry.Coordinates.z]/[`.m`][gometry.Coordinates.m] are `float64`
+ndarrays. Directly available columns are read-only views. Materialized columns
+are writable, including absent or mixed-dimension columns filled with `NaN`
+where an ordinate is missing.
 
 ```python exec="on" source="block" result="text"
 import numpy as np
@@ -71,10 +72,10 @@ print("source-row index:", row_index.tolist())
 
 Per-axis columns can borrow storage when the carried layout permits it;
 `np.asarray(coords, dtype=np.float64)` materializes a dense
-`(N, dims)` matrix and always copies, with `NaN` for absent Z/M.
+`(N, dims)` writable matrix, with `NaN` for absent Z/M.
 
 [`coords.to_dict()`][gometry.Coordinates.to_dict] returns
-read-only ndarray columns such as `{'x': ndarray, 'y': ndarray}` for direct
+ndarray columns such as `{'x': ndarray, 'y': ndarray}` for direct
 Pandas/Polars construction. It omits Z/M when the view does not carry those
 axes; mixed views include their union and use `NaN` where a row lacks an axis.
 
@@ -125,14 +126,12 @@ NumPy ufuncs defer with a clear `TypeError` instead of assigning numeric meaning
 to spatial values. `GeometryArray` and `Coordinates` implement `__array__`, so
 `np.asarray(arr)` gives an `object` array and `np.asarray(coords)` gives an
 `(N, dims)` `float64` matrix. Coordinates therefore work directly with numeric
-ufuncs. Exported coordinate arrays are read-only inputs; a ufunc that allocates
-its result returns a normal writable NumPy array. A read-only export cannot be
-used as the ufunc's `out=` target.
+ufuncs. Use a materialized matrix as a writable `out=` target, not a
+read-only view of a coordinate column.
 
 ### NumPy ufunc results and `out=`
 
-This example shows the distinction between a read-only coordinate export, a
-newly allocated ufunc result, and a rejected write into the export:
+This example edits a matrix without changing the source coordinates:
 
 ```python exec="on" source="block" result="text"
 import numpy as np
@@ -140,18 +139,9 @@ import gometry as gm
 
 coords = gm.LineString([(0.0, 1.0), (2.0, 3.0)]).coords
 matrix = np.asarray(coords)
-result = np.add(matrix, 1.0)
-
-print("export read-only:", not matrix.flags.writeable)
-print("new result writable:", result.flags.writeable)
-assert not matrix.flags.writeable
-assert result.flags.writeable
-try:
-    np.add(matrix, 1.0, out=matrix)
-except ValueError:
-    print("read-only out: rejected")
-else:
-    raise AssertionError("NumPy accepted a read-only array as its output")
+np.add(matrix, 1.0, out=matrix)
+print("edited matrix:", matrix.tolist())
+print("source x:", coords.x.tolist())
 ```
 
 Integer-array selection preserves known NumPy rank in its result type: a
@@ -165,15 +155,16 @@ dimensions gives a scalar-or-container result; when NumPy erases the shape to
 ## Cell arrays
 
 [`CellArray`][gometry.CellArray] exposes H3, S2, and tile ids as `uint64`
-through [`.to_numpy()`][gometry.CellArray.to_numpy] (zero-copy when contiguous) and NumPy's array protocol.
+through [`.to_numpy()`][gometry.CellArray.to_numpy] and NumPy's array protocol.
+Contiguous id views are read-only; gathered ids and explicit copies are writable.
 For those numeric grids, `np.asarray(cells)` gives raw ids, while
 `np.asarray(cells, dtype=object)` gives typed cell objects. Geohash's public
 identity is its base-32 string token, not an implementation integer, so
-`geohash_cells.to_numpy()` and `np.asarray(geohash_cells)` return a read-only
+`geohash_cells.to_numpy()` and `np.asarray(geohash_cells)` return a writable
 object array of [`GeohashCell`][gometry.GeohashCell] values; use [`.token`][gometry.Cell.token] for strings.
 
 Cell arrays with missing rows are logical sequences of [`Cell | None`][gometry.Cell]. Their
-default NumPy export is a read-only object array containing the typed cells and
+default NumPy export is a writable object array containing the typed cells and
 `None`; `dtype=object` always has this behavior. Explicit `dtype=uint64` is
 rejected for a masked array, and `copy=False` is rejected whenever an object,
 masked, or gathered export would need materialization. A selection containing

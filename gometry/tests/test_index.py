@@ -1428,7 +1428,7 @@ def test_index_query_groups_expand_to_pair_columns() -> None:
     assert left.tolist() == [0, 0]
     assert right.tolist() == [0, 1]
     assert left.dtype == right.dtype == np.int64
-    assert not left.flags.writeable and not right.flags.writeable
+    assert left.flags.writeable and not right.flags.writeable
 
     sliced_left, sliced_right = matches[1:].to_pairs()
     assert sliced_left.tolist() == []

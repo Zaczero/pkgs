@@ -698,7 +698,7 @@ Point. Missing array rows remain missing; empty circles retain empty centers
 and `NaN` radii.
 
 Array circle operations return [`CircleArray`][gometry.CircleArray].
-`.center` is a point `GeometryArray`, `.radius` is a read-only `float64` NumPy
+`.center` is a point `GeometryArray`, `.radius` is a writable `float64` NumPy
 column, and `.is_missing` distinguishes missing rows from empty results.
 Both have `NaN` radii. Indexing returns a `Circle` or `None`; slicing and
 `.to_geometry()` preserve row order and missingness.

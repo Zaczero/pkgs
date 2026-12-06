@@ -38,7 +38,8 @@ Operations accept one value or a sequence under one name (for example,
 array or pair equal-length arrays row by row; unequal array lengths raise
 [`GeometryError`][gometry.GeometryError].
 
-- Dense numeric results are read-only [NumPy](https://numpy.org/) `ndarray`s.
+- Fresh results are writable [NumPy](https://numpy.org/) `ndarray`s. Zero-copy
+  views of Gometry storage are read-only; use `.copy()` to edit them.
 - Geometry batches are [`GeometryArray`][gometry.GeometryArray].
 - Variable-length per-row results are [`ListArray`][gometry.ListArray] (a missing
   row is `None`; a present row with no matches is an empty group).
