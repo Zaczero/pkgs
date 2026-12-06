@@ -341,9 +341,6 @@ def on_pre_build(config, **_kwargs):
     classifications = results['classifications']
     count = sum(classifications.values())
     faster = classifications.get('faster', 0)
-    config.extra['_benchmark_home'] = (
-        f'**gometry ran faster on {faster} of {count} measured workloads** on one Linux host.'
-    )
     config.extra['_benchmark_verdict'] = (
         f'**On this run ({count} workloads):** gometry faster: {faster}; '
         f'slower: {classifications.get("slower", 0)}; '
@@ -413,10 +410,6 @@ def on_pre_build(config, **_kwargs):
 
 
 def on_page_markdown(markdown, page, config, **_kwargs):
-    if page.file.src_uri == 'index.md':
-        return markdown.replace(
-            '<!-- benchmark-home -->', config.extra['_benchmark_home']
-        )
     if page.file.src_uri == 'benchmarks.md':
         sections = config.extra['_benchmark_sections'] | {
             'verdict': config.extra['_benchmark_verdict'],

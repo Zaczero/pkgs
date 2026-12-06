@@ -14,8 +14,6 @@ hide:
 Geometry, geodesy, coordinate systems, grids, and spatial indexing, built in
 Rust. Self-contained wheels — no system libraries to install.
 
-<!-- benchmark-home --> [Explore the benchmarks](benchmarks.md).
-
 [Get started](installation.md){ .md-button .md-button--primary }
 [User guide](guide/index.md){ .md-button }
 
@@ -64,10 +62,9 @@ for name, coordinates in landmarks.items():
 
     ---
 
-    [`Space`][gometry.Space] records the CRS, curve model, and epoch. Measurements choose a
-    metric independently: geographic values use the ellipsoid by default, while
-    projected and unreferenced Planar values use Cartesian coordinates — no guessing whether
-    [`area`][gometry.Geometry.area] is degrees² or m², or whether [`buffer(100)`][gometry.Geometry.buffer] means meters.
+    Every geometry carries its CRS, curve model, and epoch in a [`Space`][gometry.Space].
+    No guessing whether [`area`][gometry.Geometry.area] is degrees² or m², or whether
+    [`buffer(100)`][gometry.Geometry.buffer] means meters.
 
     [:octicons-arrow-right-24: Measurement & the CRS](guide/crs.md)
 
