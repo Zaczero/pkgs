@@ -6,12 +6,49 @@ import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
-from gres import Array, Decoding, Literal, errors
+from gres import Array, Decoding, Literal, errors, scalar
 
 if TYPE_CHECKING:
     from typing import Literal as LiteralType
 
-    from conftest import Postgres
+    from conftest import Postgres, RecordedMetrics
+
+
+def test_null_array_parameters_need_no_catalog_plan(
+    postgres: Postgres, recorded_metrics: RecordedMetrics
+) -> None:
+    async def run() -> None:
+        async with postgres.pool(
+            max_size=1, meter_provider=recorded_metrics.provider
+        ) as pool:
+            query = (
+                'SELECT $1::integer + coalesce(cardinality($2::bigint[]), 0) '
+                '+ coalesce(cardinality($3::text[]), 0) '
+                '+ coalesce(cardinality($4::double precision[]), 0)'
+            )
+            target = scalar(int)
+            for i in range(3):
+                async with pool.connection() as conn:
+                    assert (
+                        await conn.fetch_one(query, (i, None, None, None), row=target)
+                        == i
+                    )
+            assert not recorded_metrics.counts(
+                'gres.type_cache.lookups', 'gres.cache.result'
+            )
+            async with pool.connection() as conn:
+                assert (
+                    await conn.fetch_one(query, (1, [1, None], [''], [1.5]), row=target)
+                    == 5
+                )
+            assert (
+                recorded_metrics.counts('gres.type_cache.lookups', 'gres.cache.result')[
+                    'miss'
+                ]
+                == 3
+            )
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(

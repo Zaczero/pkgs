@@ -14,6 +14,14 @@ use crate::query::{self, Boundary, ResultMode, Statement};
 use crate::rows::field::{admit_size, encode_python_binary, remaining};
 use crate::rows::{Codec, Integer};
 use crate::wire::Wire;
+/// These built-in PostgreSQL array OIDs can bind a SQL NULL without a catalog plan.
+/// Bind encodes a NULL with no payload, but its format still needs a receiver on the
+/// server. Keep custom types, pseudotypes, and non-NULL arrays in catalog admission.
+pub(crate) const fn builtin_binary_null(oid: u32) -> bool {
+    // pg_type.dat: text[], int8[], float8[] (not their scalar element OIDs).
+    matches!(oid, 1009 | 1016 | 1022)
+}
+
 /// A standalone CALL must be the first Execute in its implicit transaction. Parse a
 /// constant witness without executing a query. In an explicit transaction the backend
 /// is pinned: read the setting normally so refusing it does not abort the caller's work.

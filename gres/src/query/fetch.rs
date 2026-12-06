@@ -132,23 +132,27 @@ impl Params {
                 Self::Primitive(values) => {
                     values.len() == desc.params.len()
                         && values.iter().zip(&desc.params).all(|(v, &id)| {
-                            matches!(
-                                (v, Codec::from_oid(id)),
-                                (None, Some(_))
-                                    | (Some(Value::Bool(_)), Some(Codec::Bool))
-                                    | (
-                                        Some(Value::Int(_)),
-                                        Some(
-                                            Codec::Integer(
-                                                Integer::I16 | Integer::I32 | Integer::I64
-                                            ) | Codec::Float4
-                                                | Codec::Float8
+                            (v.is_none() && crate::array::builtin_binary_null(id))
+                                || matches!(
+                                    (v, Codec::from_oid(id)),
+                                    (None, Some(_))
+                                        | (Some(Value::Bool(_)), Some(Codec::Bool))
+                                        | (
+                                            Some(Value::Int(_)),
+                                            Some(
+                                                Codec::Integer(
+                                                    Integer::I16 | Integer::I32 | Integer::I64
+                                                ) | Codec::Float4
+                                                    | Codec::Float8
+                                            )
                                         )
-                                    )
-                                    | (Some(Value::Float(_)), Some(Codec::Float4 | Codec::Float8))
-                                    | (Some(Value::Text(_)), Some(Codec::Text))
-                                    | (Some(Value::Bytes(_)), Some(Codec::Bytea))
-                            )
+                                        | (
+                                            Some(Value::Float(_)),
+                                            Some(Codec::Float4 | Codec::Float8)
+                                        )
+                                        | (Some(Value::Text(_)), Some(Codec::Text))
+                                        | (Some(Value::Bytes(_)), Some(Codec::Bytea))
+                                )
                         })
                 },
             }
