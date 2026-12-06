@@ -382,7 +382,7 @@ async def test_http1_expect_continue_is_not_sent_for_a_doomed_request(
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    config = Config(port=0, max_request_body_size=body_limit)
+    config = Config(port=0, limit_request_body_size=body_limit)
     async with running_server(app, config) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         try:
@@ -1471,7 +1471,7 @@ async def test_http1_request_line_limit_returns_414() -> None:
     async def app(scope, receive, send):
         raise AssertionError('request line limit should reject before the app runs')
 
-    config = Config(port=0, limit_request_line=16)
+    config = Config(port=0, limit_request_line_size=16)
     async with running_server(app, config) as server:
         status, _headers, body, _trailers = await asyncio.wait_for(
             http1_request(
@@ -1556,7 +1556,7 @@ async def test_http1_content_length_limit_returns_413() -> None:
             'request body size limit should reject before the app runs'
         )
 
-    config = Config(port=0, max_request_body_size=4)
+    config = Config(port=0, limit_request_body_size=4)
     async with running_server(app, config) as server:
         status, _headers, body, _trailers = await asyncio.wait_for(
             http1_request(
@@ -1592,11 +1592,11 @@ async def test_http1_request_policy_allows_buffered_and_chunked_uploads() -> Non
 
     config = Config(
         port=0,
-        max_request_body_size=4,
+        limit_request_body_size=4,
         request_policies=(
             RequestPolicy(
                 path='/upload/*',
-                max_request_body_size=0,
+                limit_request_body_size=0,
                 timeout_request_body_idle=0,
                 timeout_h2_response_stall=0,
             ),
@@ -1646,11 +1646,11 @@ async def test_http1_request_policy_selects_before_100_continue() -> None:
 
     config = Config(
         port=0,
-        max_request_body_size=4,
+        limit_request_body_size=4,
         request_policies=(
             RequestPolicy(
                 path='/upload',
-                max_request_body_size=0,
+                limit_request_body_size=0,
                 timeout_request_body_idle=0,
                 timeout_h2_response_stall=0,
             ),
@@ -1707,7 +1707,7 @@ async def test_http1_request_policy_owns_body_idle_timeout() -> None:
         request_policies=(
             RequestPolicy(
                 path='/slow',
-                max_request_body_size=0,
+                limit_request_body_size=0,
                 timeout_request_body_idle=0.8,
                 timeout_h2_response_stall=0,
             ),
@@ -1759,7 +1759,7 @@ async def test_http1_connect_stream_uses_the_global_body_cap() -> None:
     config = Config(
         port=0,
         grpc=True,
-        max_request_body_size=4,
+        limit_request_body_size=4,
         timeout_request_body_idle=0.05,
     )
     request = (
@@ -1792,7 +1792,7 @@ async def test_http1_native_grpc_is_rejected_even_with_an_unlimited_path_policy(
         request_policies=(
             RequestPolicy(
                 path='/rpc',
-                max_request_body_size=0,
+                limit_request_body_size=0,
                 timeout_request_body_idle=0,
                 timeout_h2_response_stall=0,
             ),
@@ -1825,7 +1825,7 @@ async def test_h2c_native_grpc_upgrade_is_rejected_before_switching_protocols() 
         request_policies=(
             RequestPolicy(
                 path='/rpc',
-                max_request_body_size=0,
+                limit_request_body_size=0,
                 timeout_request_body_idle=0,
                 timeout_h2_response_stall=0,
             ),
@@ -1871,7 +1871,7 @@ async def test_http1_body_limit_closes_connection_before_buffered_bytes_are_repa
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': scope['path'].encode()})
 
-    config = Config(port=0, max_request_body_size=4)
+    config = Config(port=0, limit_request_body_size=4)
     async with running_server(app, config) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         try:

@@ -421,9 +421,7 @@ def collect(root: Path, leaves: tuple[Leaf, ...] = LEAVES) -> Path:
             context.minimum_version = context.maximum_version = version
             context.set_alpn_protocols(['h2' if leaf.protocol == 'h2' else 'http/1.1'])
             if leaf.mtls:
-                config.update(
-                    ca_certs=str(files / 'ca.pem'), client_cert_mode='required'
-                )
+                config.update(cafile=str(files / 'ca.pem'), client_cert_mode='required')
                 context.load_cert_chain(files / 'client.pem', files / 'client-key.pem')
         counts = {}
         handshakes = {'full': 0, 'resumed': 0}

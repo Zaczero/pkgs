@@ -105,14 +105,14 @@ def _config_converter_input_types() -> None:
         bind='127.0.0.1:8000',
         certfile='server.pem',
         keyfile='server.key',
-        ca_certs='ca.pem',
+        cafile='ca.pem',
         client_cert_mode='optional',
         pidfile='h2corn.pid',
         trusted_peers='127.0.0.1',
         forwarded_fields=('for', 'proto'),
         response_headers='x-demo: 1',
         timeout_keep_alive=10,
-        max_request_body_size=None,
+        limit_request_body_size=None,
     )
     assert_type(cfg.forwarded_fields, tuple[ForwardedField, ...])
     assert_type(cfg.client_cert_mode, ClientCertMode)
@@ -168,7 +168,7 @@ def _request_policy_types_are_precise(
     config: Config,
 ) -> None:
     assert_type(policy.path, str)
-    assert_type(policy.max_request_body_size, int | None)
+    assert_type(policy.limit_request_body_size, int | None)
     assert_type(policy.timeout_request_body_idle, float | None)
     assert_type(policy.timeout_h2_response_stall, float | None)
     assert_type(config.request_policies, tuple[RequestPolicy, ...])
@@ -177,11 +177,11 @@ def _request_policy_types_are_precise(
 def test_request_policy_is_available_from_the_public_package() -> None:
     policy = RequestPolicy(
         path='/example.Chat/*',
-        max_request_body_size=0,
+        limit_request_body_size=0,
         timeout_request_body_idle=0,
         timeout_h2_response_stall=60,
     )
-    partial = RequestPolicy(path='/upload/*', max_request_body_size=0)
+    partial = RequestPolicy(path='/upload/*', limit_request_body_size=0)
 
     assert h2corn.RequestPolicy is RequestPolicy
     assert policy.timeout_request_body_idle == 0.0

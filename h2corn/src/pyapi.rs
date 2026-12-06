@@ -227,7 +227,7 @@ impl<'py> PyConfig<'py> {
         Ok(Http1Config {
             enabled: self.get("http1")?,
             limit_request_head_size: self.nonzero_usize("limit_request_head_size")?,
-            limit_request_line: self.nonzero_usize("limit_request_line")?,
+            limit_request_line_size: self.nonzero_usize("limit_request_line_size")?,
             limit_request_field_size: self.nonzero_usize("limit_request_field_size")?,
         })
     }
@@ -257,7 +257,7 @@ impl<'py> PyConfig<'py> {
     fn request_policies(&self) -> PyResult<RequestPolicies> {
         let grpc_enabled = self.get("grpc")?;
         let default = ResolvedRequestPolicy {
-            max_request_body_size: self.nonzero_u64("max_request_body_size")?,
+            limit_request_body_size: self.nonzero_u64("limit_request_body_size")?,
             timeout_request_body_idle: self.optional_duration("timeout_request_body_idle")?,
             timeout_h2_response_stall: self.optional_duration("timeout_h2_response_stall")?,
         };
@@ -265,10 +265,10 @@ impl<'py> PyConfig<'py> {
         for item in self.attr("request_policies")?.try_iter()? {
             let item = item?;
             let path = item.getattr("path")?.extract::<String>()?;
-            let max_request_body_size = item
-                .getattr("max_request_body_size")?
+            let limit_request_body_size = item
+                .getattr("limit_request_body_size")?
                 .extract::<Option<u64>>()?
-                .map_or(default.max_request_body_size, NonZeroU64::new);
+                .map_or(default.limit_request_body_size, NonZeroU64::new);
             let timeout_request_body_idle = match item
                 .getattr("timeout_request_body_idle")?
                 .extract::<Option<f64>>()?
@@ -284,7 +284,7 @@ impl<'py> PyConfig<'py> {
                 Some(seconds) => policy_optional_duration("timeout_h2_response_stall", seconds)?,
             };
             rules.push((path, ResolvedRequestPolicy {
-                max_request_body_size,
+                limit_request_body_size,
                 timeout_request_body_idle,
                 timeout_h2_response_stall,
             }));
@@ -1521,7 +1521,7 @@ mod tests {
         config.setattr("access_log", false).unwrap();
         config.setattr("log_format", "json").unwrap();
         config.setattr("root_path", "/api").unwrap();
-        config.setattr("max_request_body_size", 987_654).unwrap();
+        config.setattr("limit_request_body_size", 987_654).unwrap();
         config.setattr("runtime_threads", 7).unwrap();
         config.setattr("loop_threads", 1).unwrap();
     }
@@ -1529,7 +1529,7 @@ mod tests {
     fn set_http_options(config: &Bound<'_, PyAny>) {
         config.setattr("http1", false).unwrap();
         config.setattr("limit_request_head_size", 8_193).unwrap();
-        config.setattr("limit_request_line", 4_097).unwrap();
+        config.setattr("limit_request_line_size", 4_097).unwrap();
         config.setattr("limit_request_fields", 17).unwrap();
         config.setattr("limit_request_field_size", 211).unwrap();
         config.setattr("h2_max_concurrent_streams", 321).unwrap();
@@ -1582,7 +1582,7 @@ mod tests {
         config.setattr("proxy_protocol", "v2").unwrap();
         config.setattr("certfile", py.None()).unwrap();
         config.setattr("keyfile", py.None()).unwrap();
-        config.setattr("ca_certs", py.None()).unwrap();
+        config.setattr("cafile", py.None()).unwrap();
         config.setattr("client_cert_mode", "none").unwrap();
         config.setattr("server_header", "on").unwrap();
         config.setattr("date_header", false).unwrap();
@@ -1606,7 +1606,7 @@ mod tests {
             extracted
                 .request_policies
                 .default_policy()
-                .max_request_body_size
+                .limit_request_body_size
                 .map(NonZeroU64::get),
             Some(987_654)
         );
@@ -1624,7 +1624,10 @@ mod tests {
             Some(8_193),
         );
         assert_eq!(
-            extracted.http1.limit_request_line.map(NonZeroUsize::get),
+            extracted
+                .http1
+                .limit_request_line_size
+                .map(NonZeroUsize::get),
             Some(4_097),
         );
         assert_eq!(
@@ -1753,9 +1756,21 @@ mod tests {
             set_websocket_and_proxy_options(&config, py);
             let policy = config_stub(py);
             policy.setattr("path", "/example.Chat/*").unwrap();
-            policy.setattr("max_request_body_size", 123_456).unwrap();
+            policy.setattr("limit_request_body_size", 123_456).unwrap();
             policy.setattr("timeout_request_body_idle", 1.25).unwrap();
             policy.setattr("timeout_h2_response_stall", 2.5).unwrap();
+            // The public classes call into `h2corn._lib` while validating.
+            // Serve it from this test binary so the check exercises this
+            // build, not whichever extension the interpreter could import.
+            py.import("sys")
+                .and_then(|sys| sys.getattr("modules"))
+                .and_then(|modules| {
+                    modules.set_item(
+                        "h2corn._lib",
+                        pyo3::wrap_pymodule!(crate::init_lib_module)(py),
+                    )
+                })
+                .expect("in-process extension module is registered");
             let module = py.import("h2corn").expect("public h2corn package imports");
             let policy = module
                 .getattr("RequestPolicy")
@@ -1818,7 +1833,7 @@ mod tests {
                 .resolve(&request)
                 .expect("Config.grpc enables native gRPC admission");
             assert_eq!(
-                policy.max_request_body_size.map(NonZeroU64::get),
+                policy.limit_request_body_size.map(NonZeroU64::get),
                 Some(123_456)
             );
             assert_eq!(

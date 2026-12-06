@@ -6,7 +6,7 @@ use crate::http::types::{HttpStatusCode, RequestHead, status_code};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ResolvedRequestPolicy {
-    pub(crate) max_request_body_size: Option<NonZeroU64>,
+    pub(crate) limit_request_body_size: Option<NonZeroU64>,
     pub(crate) timeout_request_body_idle: Option<Duration>,
     pub(crate) timeout_h2_response_stall: Option<Duration>,
 }
@@ -91,7 +91,7 @@ impl RequestPolicies {
 
     const fn grpc_stream_default(&self) -> ResolvedRequestPolicy {
         ResolvedRequestPolicy {
-            max_request_body_size: None,
+            limit_request_body_size: None,
             timeout_request_body_idle: None,
             ..self.default
         }
@@ -103,7 +103,7 @@ impl Default for RequestPolicies {
         Self {
             grpc_enabled: false,
             default: ResolvedRequestPolicy {
-                max_request_body_size: None,
+                limit_request_body_size: None,
                 timeout_request_body_idle: None,
                 timeout_h2_response_stall: None,
             },
@@ -180,7 +180,7 @@ mod tests {
         stall: Option<u64>,
     ) -> ResolvedRequestPolicy {
         ResolvedRequestPolicy {
-            max_request_body_size: size,
+            limit_request_body_size: size,
             timeout_request_body_idle: body_idle.map(Duration::from_secs),
             timeout_h2_response_stall: stall.map(Duration::from_secs),
         }

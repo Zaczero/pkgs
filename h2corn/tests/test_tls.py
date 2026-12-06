@@ -777,7 +777,7 @@ async def test_required_client_certificate_accepts_trusted_client(
         port=0,
         certfile=server_cert,
         keyfile=server_key,
-        ca_certs=ca_cert,
+        cafile=ca_cert,
         client_cert_mode='required',
     )
     context = client_context(ca_cert, certfile=client_cert, keyfile=client_key)
@@ -799,7 +799,7 @@ async def test_required_client_certificate_rejects_missing_client_cert(
         port=0,
         certfile=server_cert,
         keyfile=server_key,
-        ca_certs=ca_cert,
+        cafile=ca_cert,
         client_cert_mode='required',
     )
     context = client_context(ca_cert)
@@ -831,7 +831,7 @@ async def test_optional_client_certificate_allows_missing_client_cert(
         port=0,
         certfile=server_cert,
         keyfile=server_key,
-        ca_certs=ca_cert,
+        cafile=ca_cert,
         client_cert_mode='optional',
     )
     context = client_context(ca_cert)
@@ -906,7 +906,7 @@ async def test_tls_extension_reports_the_verified_client_certificate(
         port=0,
         certfile=server_cert,
         keyfile=server_key,
-        ca_certs=ca_cert,
+        cafile=ca_cert,
         client_cert_mode='required',
     )
     context = client_context(ca_cert, certfile=client_cert, keyfile=client_key)
@@ -971,7 +971,7 @@ async def test_client_certificate_chain_exact_der_order(tmp_path: Path) -> None:
         port=0,
         certfile=server_cert,
         keyfile=server_key,
-        ca_certs=root_path,
+        cafile=root_path,
         client_cert_mode='required',
     )
     context = client_context(root_path, certfile=client_cert, keyfile=client_key)
@@ -1188,12 +1188,12 @@ async def test_prepare_tls_rejects_empty_and_malformed_pem(tmp_path: Path) -> No
         )
     ca_path = tmp_path / 'ca.pem'
     ca_path.write_bytes(b'')
-    with pytest.raises(ValueError, match='ca_certs'):
+    with pytest.raises(ValueError, match='cafile'):
         prepare_tls(
             Config(
                 certfile=certfile,
                 keyfile=keyfile,
-                ca_certs=ca_path,
+                cafile=ca_path,
                 client_cert_mode='required',
             ),
             TlsMaterial(
@@ -1245,7 +1245,7 @@ async def test_check_config_validates_tls_in_subprocess(tmp_path: Path) -> None:
             str(certfile),
             '--keyfile',
             str(keyfile),
-            '--ca-certs',
+            '--cafile',
             str(tmp_path / 'missing-ca.pem'),
             '--client-cert-mode',
             'required',
@@ -1255,7 +1255,7 @@ async def test_check_config_validates_tls_in_subprocess(tmp_path: Path) -> None:
             str(certfile),
             '--keyfile',
             str(keyfile),
-            '--ca-certs',
+            '--cafile',
             str(empty),
             '--client-cert-mode',
             'required',
@@ -1342,7 +1342,7 @@ async def test_supervisor_replacement_uses_inherited_tls_material(
         str(server_cert),
         '--keyfile',
         str(server_key),
-        '--ca-certs',
+        '--cafile',
         str(ca_cert),
         '--client-cert-mode',
         'required',
@@ -1413,7 +1413,7 @@ async def test_client_cert_name_matches_leaf_rfc4514(tmp_path: Path) -> None:
         port=0,
         certfile=server_cert,
         keyfile=server_key,
-        ca_certs=ca_cert,
+        cafile=ca_cert,
         client_cert_mode='required',
     )
     context = client_context(ca_cert, certfile=client_cert, keyfile=client_key)
@@ -1546,7 +1546,7 @@ async def test_rfc4514_client_name_matches_cryptography(
         port=0,
         certfile=srv_cert,
         keyfile=srv_key,
-        ca_certs=ca_path,
+        cafile=ca_path,
         client_cert_mode='required',
     )
     ctx = client_context(srv_cert, certfile=c_cert, keyfile=c_key)

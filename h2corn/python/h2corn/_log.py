@@ -45,7 +45,6 @@ class Event(Enum):
     RELOAD_ENABLED = ('reload_enabled', 'info')
     RELOAD_TRIGGERED = ('reload_triggered', 'info')
     CLI_ERROR = ('cli_error', 'error')
-    ENV_BIND_OVERRIDE = ('env_bind_override', 'warning')
 
     def __init__(self, name: str, level: Literal['info', 'error', 'warning']) -> None:
         self.event = name

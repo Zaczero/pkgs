@@ -64,9 +64,9 @@ impl RejectedResponse {
 /// this and handed tunnel requests to the application as an ordinary `GET /`.
 pub(crate) fn reject_before_launch(
     request: &RequestHead,
-    max_request_body_size: Option<NonZeroU64>,
+    limit_request_body_size: Option<NonZeroU64>,
 ) -> Result<(), RejectedResponse> {
-    reject_oversized_request(request, max_request_body_size)?;
+    reject_oversized_request(request, limit_request_body_size)?;
     reject_tunnel(request)
 }
 
@@ -84,9 +84,9 @@ const fn reject_tunnel(request: &RequestHead) -> Result<(), RejectedResponse> {
 
 fn reject_oversized_request(
     request: &RequestHead,
-    max_request_body_size: Option<NonZeroU64>,
+    limit_request_body_size: Option<NonZeroU64>,
 ) -> Result<(), RejectedResponse> {
-    if max_request_body_size.is_some_and(|limit| {
+    if limit_request_body_size.is_some_and(|limit| {
         request
             .content_length()
             .is_some_and(|len| len > limit.get())
@@ -112,9 +112,9 @@ pub(crate) fn plan_request<WebSocketMeta>(
     websocket: Option<Result<WebSocketMeta, RejectedResponse>>,
     input_finished: bool,
     access_log: bool,
-    max_request_body_size: Option<NonZeroU64>,
+    limit_request_body_size: Option<NonZeroU64>,
 ) -> Result<RequestLaunchPlan<WebSocketMeta>, RejectedResponse> {
-    reject_oversized_request(request, max_request_body_size)?;
+    reject_oversized_request(request, limit_request_body_size)?;
 
     match websocket {
         Some(Ok(meta)) => Ok(RequestLaunchPlan::WebSocket { meta }),

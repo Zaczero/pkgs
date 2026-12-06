@@ -143,11 +143,11 @@ if __name__ == '__main__':
             port=8000,
             grpc=True,
             lifespan='on',
-            max_request_body_size=64 * 1024 * 1024,
+            limit_request_body_size=64 * 1024 * 1024,
             request_policies=(
                 RequestPolicy(
                     path='/h2corn.interop.v1.NotebookService/UploadNote',
-                    max_request_body_size=1024 * 1024 * 1024,
+                    limit_request_body_size=1024 * 1024 * 1024,
                     timeout_request_body_idle=300.0,
                     timeout_h2_response_stall=60.0,
                 ),

@@ -38,7 +38,7 @@ pub(crate) const SERVER_NAME_AND_VERSION: &str = concat!("h2corn/", env!("CARGO_
 pub(crate) struct Http1Config {
     pub enabled: bool,
     pub limit_request_head_size: Option<NonZeroUsize>,
-    pub limit_request_line: Option<NonZeroUsize>,
+    pub limit_request_line_size: Option<NonZeroUsize>,
     pub limit_request_field_size: Option<NonZeroUsize>,
 }
 

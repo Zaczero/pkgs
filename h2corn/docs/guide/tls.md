@@ -17,21 +17,21 @@ ALPN advertises `h2,http/1.1` by default, or `h2` only with [`--no-http1`](../co
 
 ## Mutual TLS
 
-Provide [`--ca-certs`](../configuration.md#option-ca_certs) and set [`--client-cert-mode`](../configuration.md#option-client_cert_mode) to `optional` or `required` (default `none`):
+Provide [`--cafile`](../configuration.md#option-cafile) and set [`--client-cert-mode`](../configuration.md#option-client_cert_mode) to `optional` or `required` (default `none`):
 
 ```bash
 h2corn hello:app \
   --certfile /etc/ssl/example/fullchain.pem \
   --keyfile /etc/ssl/example/privkey.pem \
-  --ca-certs /etc/ssl/example/client-ca.pem \
+  --cafile /etc/ssl/example/client-ca.pem \
   --client-cert-mode required
 ```
 
-`optional` verifies a client certificate if presented; `required` rejects the handshake without a valid one. Either mode requires `--ca-certs`, `--certfile`, and `--keyfile`.
+`optional` verifies a client certificate if presented; `required` rejects the handshake without a valid one. Either mode requires `--cafile`, `--certfile`, and `--keyfile`.
 
 If a proxy now terminates TLS and forwards to h2corn over a trusted private network,
 [unset both inherited keypair paths](../configuration.md#command-unset). If the
-base also verifies client certificates, unset `ca_certs` and set
+base also verifies client certificates, unset `cafile` and set
 `client_cert_mode` to `none` in the same override layer. Empty certificate,
 key, and CA paths are errors: an empty shell substitution cannot turn off TLS.
 
@@ -50,7 +50,7 @@ async def app(scope, receive, send):
     suite = tls['cipher_suite']       # e.g. 0x1302
 ```
 
-Every certificate in a non-empty `client_cert_chain` passed verification against `--ca-certs`; failed handshakes never reach the application, so `client_cert_error` is always `None`. Known extension mappings (including `tls`) are shared per connection and read-only; copy before mutating, or attach custom keys to the outer `scope["extensions"]` dict.
+Every certificate in a non-empty `client_cert_chain` passed verification against `--cafile`; failed handshakes never reach the application, so `client_cert_error` is always `None`. Known extension mappings (including `tls`) are shared per connection and read-only; copy before mutating, or attach custom keys to the outer `scope["extensions"]` dict.
 
 ## Rotation and restart
 

@@ -8,7 +8,7 @@ description: Install h2corn with uv or pip, add the optional uvloop extra, or bu
 
 - **Python**: CPython 3.11+ (standard builds) or CPython 3.14t+ (free-threaded builds).
 - **Platforms**: prebuilt wheels for Linux (`x86-64-v2` and AArch64), macOS, and Windows. Multi-worker supervision, rolling reload, and Unix sockets require POSIX; Windows runs a single worker in-process.
-- See [Compatibility](about/compatibility.md) for wheel families and upgrade policy.
+- See [Compatibility](about/compatibility.md) for wheel families and release policy.
 
 ## Install
 

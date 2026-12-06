@@ -162,7 +162,7 @@ pub(super) fn spawn_request_stream(
         websocket,
         end_stream,
         config.access_log,
-        policy.max_request_body_size,
+        policy.limit_request_body_size,
     )
     .and_then(|plan| {
         prepare_request_execution(&context.connection.app, plan).ok_or_else(|| RejectedResponse {
@@ -182,7 +182,7 @@ pub(super) fn spawn_request_stream(
                     content_length,
                     None,
                     ResolvedRequestPolicy {
-                        max_request_body_size: None,
+                        limit_request_body_size: None,
                         ..policy
                     },
                     config.http2.initial_stream_window_size.get(),

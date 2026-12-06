@@ -721,7 +721,7 @@ async def test_enabled_grpc_upload_is_exempt_from_the_global_body_cap() -> None:
     config = Config(
         port=0,
         lifespan='on',
-        max_request_body_size=128,
+        limit_request_body_size=128,
     )
     app, config = _connect_app(_NotebookService(), config)
 
@@ -830,7 +830,7 @@ async def test_grpc_over_mutual_tls_uses_existing_certificate_helpers(
             lifespan='on',
             certfile=server_cert,
             keyfile=server_key,
-            ca_certs=ca_cert,
+            cafile=ca_cert,
             client_cert_mode='required',
         ),
     )

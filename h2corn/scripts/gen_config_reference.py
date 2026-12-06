@@ -108,14 +108,16 @@ def _intro_section() -> str:
         '# Configuration\n\n'
         'Set server options with `h2corn` flags, `H2CORN_*` environment '
         'variables, or a TOML file selected by `--config` or `H2CORN_CONFIG`. '
-        'Flags override environment variables, which override the TOML file, '
-        'except that `--header` appends to existing response headers. '
-        'Options with no configured value use their defaults.\n\n'
+        'Long flags use the full spelling shown below. '
+        'Flags override environment variables, which override the TOML file. '
+        'Options with no configured value use their defaults. A list from a higher '
+        'source replaces the whole list from a lower source. Repeat a list flag to '
+        'add entries within the same invocation; to keep an inherited entry, '
+        'pass it explicitly with the flag.\n\n'
         '`--host` / `--port` and `H2CORN_HOST` / `H2CORN_PORT` are shortcuts for '
         'one TCP listener. See [`--host`](#command-host) and [`--port`](#command-port) '
-        'for how they interact with `bind`. If `H2CORN_BIND` and either '
-        'convenience variable are set, h2corn uses `H2CORN_BIND` and logs a '
-        'warning naming whichever variables it ignored.\n\n'
+        'for how they interact with `bind`. h2corn rejects `H2CORN_BIND` '
+        'combined with `H2CORN_HOST` or `H2CORN_PORT`.\n\n'
         + python_constructor_description()
         + ' Pass built-in `int` or `bool` values to integer or boolean options, '
         'not strings. The constructor does not read flags, the environment, '
@@ -165,14 +167,14 @@ def _command_section() -> str:
         ),
         'reload': 'Watch application files and restart one development worker.',
         'reload_dir': 'Add a development reload directory; repeatable. Empty paths are rejected.',
-        'reload_include': 'Glob for files that trigger reload. Repeat to append patterns to the defaults.',
-        'reload_exclude': 'Glob for files or directories to ignore. Repeat to append patterns to the defaults.',
+        'reload_include': 'Glob for files that trigger reload. The first flag replaces the default patterns; repeat to add patterns.',
+        'reload_exclude': 'Glob for files or directories to ignore. The first flag replaces the default patterns; repeat to add patterns.',
         'check_config': 'Validate configuration, TLS material, and process user and group, then exit without importing the application or binding listeners.',
         'print_config': 'Print the fully resolved configuration, then exit.',
         'version': 'Print the installed h2corn version, then exit.',
         'help': 'Print command help, then exit.',
-        'host': 'Change the host of a single TCP listener. Do not combine with `--bind` on the command line. `H2CORN_HOST` applies only when `H2CORN_BIND` is unset.',
-        'port': 'Change the port (0 through 65535) of a single TCP listener. Do not combine with `--bind` on the command line. `H2CORN_PORT` applies only when `H2CORN_BIND` is unset.',
+        'host': 'Change the host of a single TCP listener. h2corn rejects `--host` combined with `--bind` and `H2CORN_HOST` combined with `H2CORN_BIND`.',
+        'port': 'Change the port (0 through 65535) of a single TCP listener. h2corn rejects `--port` combined with `--bind` and `H2CORN_PORT` combined with `H2CORN_BIND`.',
     }
     seen: set[str] = set()
     for action in parser._actions:

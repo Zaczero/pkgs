@@ -421,7 +421,7 @@ where
         buffer,
         writer,
     } = io;
-    if let Err(rejection) = reject_before_launch(&ctx.request, policy.max_request_body_size) {
+    if let Err(rejection) = reject_before_launch(&ctx.request, policy.limit_request_body_size) {
         write_simple_response(
             writer,
             config,
@@ -540,7 +540,7 @@ where
                     StreamedBodyKind::Chunked => None,
                 },
                 body_bytes_read,
-                policy.max_request_body_size,
+                policy.limit_request_body_size,
             ),
             policy.timeout_request_body_idle,
             parse::FieldLimits {

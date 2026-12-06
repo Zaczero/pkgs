@@ -360,9 +360,9 @@ pub(crate) enum Http1Error {
     InvalidContentLength,
     #[error("unsupported transfer coding")]
     UnsupportedTransferCoding,
-    #[error("HTTP/1.1 request body exceeds max_request_body_size")]
+    #[error("HTTP/1.1 request body exceeds limit_request_body_size")]
     RequestBodyTooLarge,
-    #[error("HTTP/1.1 request body exceeded max_request_body_size")]
+    #[error("HTTP/1.1 request body exceeded limit_request_body_size")]
     RequestBodyLimitExceeded,
     #[error("connection closed while reading the HTTP/1.1 request body")]
     RequestBodyClosed,

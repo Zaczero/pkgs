@@ -824,7 +824,7 @@ impl InboundStream {
             body: RequestBodyState::new(
                 expected_content_length,
                 body_bytes,
-                policy.max_request_body_size,
+                policy.limit_request_body_size,
             ),
         }
     }

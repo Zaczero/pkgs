@@ -154,15 +154,13 @@ def load_tls_material(config: Config) -> TlsMaterial | None:
     """Read the configured TLS files, or return `None` when TLS is off."""
     if config.certfile is None:
         return None
-    # Config validation pairs certfile with keyfile, and ca_certs with
+    # Config validation pairs certfile with keyfile, and cafile with
     # client_cert_mode, so only the presence of a certificate is checked here.
     assert config.keyfile is not None
     return TlsMaterial(
         certificate=_read_pem(config.certfile, 'certfile'),
         private_key=_read_pem(config.keyfile, 'keyfile'),
-        client_ca=None
-        if config.ca_certs is None
-        else _read_pem(config.ca_certs, 'ca_certs'),
+        client_ca=None if config.cafile is None else _read_pem(config.cafile, 'cafile'),
     )
 
 

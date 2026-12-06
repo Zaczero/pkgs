@@ -274,11 +274,10 @@ Every record includes `level` (`info`, `warning`, or `error`), `event`, and `pid
 | `request` | `client`, `method`, `target` (includes query string; no headers or body), `protocol`, `status`, `duration_ms` (post-header handling), `rx_bytes`/`tx_bytes` (body payload accepted for output). |
 | `websocket_closed` | Same connection/payload fields with `close_code` instead of `status`; handshake itself logs an HTTP `request` record. |
 | `failed` | `subject` and `detail` for server failures. |
-| `env_bind_override` | `detail` names the environment variables ignored because `H2CORN_BIND` was set. |
 | `worker_failed`, `cli_error` | Uncaught failure `detail` including Python traceback and exception chain; a failed lifespan startup is a `worker_failed` record whose `detail` gives the reason. |
 | `replacement_aborted`, `scale_up_withdrawn` | A [startup failure](#startup-failures) after readiness: queued replacements were cancelled, or a `SIGTTIN` increment was withdrawn; `workers` is the count kept serving. |
 
-Event names and existing field types/units remain stable within a major release; consumers should ignore newly added events or fields (see [Upgrading](../about/compatibility.md#upgrading)). [`--no-access-log`](../configuration.md#option-access_log) with `--log-format json` suppresses per-request records while keeping JSON diagnostics.
+Event names and existing field types/units remain stable within a major release; consumers should ignore newly added events or fields (see [Release policy](../about/compatibility.md#release-policy)). [`--no-access-log`](../configuration.md#option-access_log) with `--log-format json` suppresses per-request records while keeping JSON diagnostics.
 
 #### Access logs under backpressure
 

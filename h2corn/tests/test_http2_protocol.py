@@ -607,7 +607,7 @@ async def test_content_length_mismatch_is_rejected() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'unreachable'})
 
-    config = Config(port=0, max_request_body_size=None)
+    config = Config(port=0, limit_request_body_size=None)
     async with running_server(app, config) as server:
         kind, detail = await _h2_expect_error(
             port=server_port(server),
@@ -1827,11 +1827,11 @@ async def test_disabled_grpc_rejects_before_policy_and_keeps_h2_sibling_usable()
     config = Config(
         port=0,
         grpc=False,
-        max_request_body_size=4,
+        limit_request_body_size=4,
         request_policies=(
             RequestPolicy(
                 path='/rpc/*',
-                max_request_body_size=0,
+                limit_request_body_size=0,
                 timeout_request_body_idle=0,
                 timeout_h2_response_stall=0,
             ),
@@ -2030,7 +2030,7 @@ async def test_request_policy_owns_initial_and_refreshed_body_idle_deadlines() -
         request_policies=(
             RequestPolicy(
                 path='/designated',
-                max_request_body_size=0,
+                limit_request_body_size=0,
                 timeout_request_body_idle=0.8,
                 timeout_h2_response_stall=0,
             ),
@@ -2385,13 +2385,13 @@ async def test_h2_response_stall_policies_are_owned_per_stream() -> None:
         request_policies=(
             RequestPolicy(
                 path='/finite',
-                max_request_body_size=0,
+                limit_request_body_size=0,
                 timeout_request_body_idle=0,
                 timeout_h2_response_stall=0.08,
             ),
             RequestPolicy(
                 path='/disabled',
-                max_request_body_size=0,
+                limit_request_body_size=0,
                 timeout_request_body_idle=0,
                 timeout_h2_response_stall=0,
             ),

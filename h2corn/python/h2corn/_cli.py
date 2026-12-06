@@ -12,7 +12,6 @@ from h2corn._config import (
     CONFIG_PATH_ENV_VAR,
     CONVENIENCE_PARSERS,
     OPTION_GROUPS,
-    RENAMED_OPTIONS,
     UNSET_ENV_VAR,
     Config,
     ConfigOption,
@@ -30,7 +29,6 @@ from h2corn._config import (
     tcp_bind_convenience,
     unset_option_names,
     unsettable_options,
-    warn_ignored_bind_env,
 )
 from h2corn._log import Event, set_format
 from h2corn._systemd import notification_configured
@@ -70,7 +68,6 @@ class CliSettings:
     reload_dirs: tuple[Path, ...] = ()
     reload_includes: tuple[str, ...] = _DEFAULT_RELOAD_INCLUDE_PATTERNS
     reload_excludes: tuple[str, ...] = _DEFAULT_RELOAD_EXCLUDE_PATTERNS
-    ignored_bind_env: tuple[str, ...] = ()
     option_names: Mapping[str, str] | None = field(
         default=None, compare=False, repr=False
     )
@@ -137,26 +134,18 @@ class _ConfigValue(argparse.Action):
         if not self.append:
             setattr(namespace, self.dest, value)
             return
+        # Inherited values are immutable; the first occurrence owns a new list.
         current: object = getattr(namespace, self.dest, ())
         items: list[object]
-        if self.dest in {'bind', 'request_policies'} and isinstance(current, tuple):
-            items = []
-        elif isinstance(current, tuple | list):
-            existing = cast('tuple[object, ...] | list[object]', current)
-            items = (
-                list(existing)
-                if self.dest == 'request_policies'
-                else [str(item) for item in existing]
-            )
+        if isinstance(current, list):
+            items = cast('list[object]', current)
         else:
             items = []
-        if self.dest == 'request_policies':
-            if type(value) is not RequestPolicy:
-                raise TypeError('request_policies requires a RequestPolicy value')
-        elif not isinstance(value, str):
-            raise TypeError(f'{self.dest} requires a string value')
-        items.append(value)
-        setattr(namespace, self.dest, items)
+            setattr(namespace, self.dest, items)
+        if isinstance(value, tuple):
+            items.extend(cast('tuple[object, ...]', value))
+        else:
+            items.append(value)
 
 
 def _add_config_argument(
@@ -289,13 +278,17 @@ def build_parser(base: Config, config_path: Path | None) -> argparse.ArgumentPar
 
     parser = argparse.ArgumentParser(
         prog='h2corn',
+        allow_abbrev=False,
         # argparse spells out every flag it knows, which is 47 wrapped lines
         # here. It prints that before the description and before a parse
         # error, so both arrive below the fold -- a rejected option reads as
         # a wall of syntax with the reason buried under it. The grouped
         # option sections below carry the same information where it is read.
         usage='h2corn [OPTIONS] [target]',
-        description=f'h2corn v{version}: ASGI server for Python, built in Rust',
+        description=(
+            f'h2corn v{version}: ASGI server for Python, built in Rust. '
+            'List flags replace inherited values; repeat a flag to add entries.'
+        ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
@@ -347,7 +340,7 @@ def build_parser(base: Config, config_path: Path | None) -> argparse.ArgumentPar
                 '--host',
                 action=_ConfigValue,
                 default=argparse.SUPPRESS,
-                help='TCP host convenience override for a single listener. When --port is omitted, the base configuration port is reused. [env: H2CORN_HOST]',
+                help='TCP host override for a single listener. Reuses the base port unless --port is set. Rejected with --bind. [env: H2CORN_HOST; rejected with H2CORN_BIND]',
             )
             section.add_argument(
                 '-p',
@@ -355,7 +348,7 @@ def build_parser(base: Config, config_path: Path | None) -> argparse.ArgumentPar
                 action=_ConfigValue,
                 config_parse=CONVENIENCE_PARSERS['port'],
                 default=argparse.SUPPRESS,
-                help='TCP port convenience override for a single listener. When --host is omitted, the base configuration host is reused. [env: H2CORN_PORT]',
+                help='TCP port override for a single listener. Reuses the base host unless --host is set. Rejected with --bind. [env: H2CORN_PORT; rejected with H2CORN_BIND]',
             )
         _add_named_config_arguments(section, base, option_map, group.options)
         if group.title == 'Application':
@@ -386,7 +379,7 @@ def _add_development_arguments(parser: argparse.ArgumentParser) -> None:
         action=_ConfigValue,
         append=True,
         default=_DEFAULT_RELOAD_INCLUDE_PATTERNS,
-        help='Glob pattern for files that should trigger reload. Repeat the flag to append to the default patterns.',
+        help='Glob for files that trigger reload. The first flag replaces the default patterns; repeat to add patterns.',
         metavar='PATTERN',
     )
     development.add_argument(
@@ -394,7 +387,7 @@ def _add_development_arguments(parser: argparse.ArgumentParser) -> None:
         action=_ConfigValue,
         append=True,
         default=_DEFAULT_RELOAD_EXCLUDE_PATTERNS,
-        help='Glob pattern for files or directories that should be ignored by reload. Repeat the flag to append to the default patterns.',
+        help='Glob for files or directories to ignore. The first flag replaces the default patterns; repeat to add patterns.',
         metavar='PATTERN',
     )
 
@@ -424,11 +417,15 @@ def _apply_tcp_bind_sugar(
     host: object = getattr(args, 'host', MISSING)
     port: object = getattr(args, 'port', MISSING)
     if isinstance(cli_bind, list):
-        if host is not MISSING or port is not MISSING:
+        conflicts = [
+            option_name(key)
+            for key, value in (('host', host), ('port', port))
+            if value is not MISSING
+        ]
+        if conflicts:
             raise ValueError(
-                f'{option_name("bind")} cannot be combined with {option_name("host")} or {option_name("port")}'
+                f'{option_name("bind")} cannot be combined with {", ".join(conflicts)}'
             )
-        values['bind'] = tuple(cast('list[str]', cli_bind))
         return
     if host is MISSING and port is MISSING:
         return
@@ -444,7 +441,7 @@ def parse_cli(
     argv: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> tuple[CliSettings, ImportSettings, Config]:
-    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     pre_parser.add_argument(
         '-c', '--config', action=_ConfigValue, config_parse=parse_path
     )
@@ -475,7 +472,7 @@ def parse_cli(
             f'{config_source}: could not load TOML configuration file {config_path}: {exc}'
         )
     try:
-        environment_values, names, ignored_bind_env = env_values(env)
+        environment_values, names = env_values(env)
         import_defaults = {
             option.name: option.parse(raw, option.env_var)
             for option in import_options()
@@ -483,7 +480,7 @@ def parse_cli(
         }
         with config_source_names(names):
             if environment_values:
-                values = {
+                merged = {
                     option.name: environment_values.get(
                         option.name, getattr(base, option.name)
                     )
@@ -497,8 +494,8 @@ def parse_cli(
                         raise ValueError(
                             f'{option_name("host")}/{option_name("port")} overrides require a single configured TCP listener'
                         )
-                    values['bind'] = bind
-                base = Config(**values)
+                    merged['bind'] = bind
+                base = Config(**merged)
     except (
         ValueError,
         TypeError,
@@ -511,20 +508,17 @@ def parse_cli(
         parser.error(str(exc))
     parser = build_parser(base, config_path)
     parser.set_defaults(**import_defaults)
-    for token in sys.argv[1:] if argv is None else argv:
-        if token == '--':
-            break
-        flag = token.partition('=')[0]
-        if flag.startswith('--') and (
-            new := RENAMED_OPTIONS.get(flag[2:].replace('-', '_'))
-        ):
-            parser.error(f'{flag} was renamed to --{new.replace("_", "-")}')
     args = parser.parse_args(argv)
     if args.target is None and not (args.check_config or args.print_config):
         parser.error('target is required')
 
-    values = {option.name: getattr(args, option.name) for option in config_options()}
-    values['request_policies'] = tuple(values['request_policies'])
+    values: dict[str, Any] = {
+        option.name: tuple(cast('list[object]', value))
+        if isinstance(value, list)
+        else value
+        for option in config_options()
+        for value in (getattr(args, option.name),)
+    }
     cli_names: Mapping[str, str] = getattr(args, '_config_option_names', {})
     names.update(cli_names)
     try:
@@ -567,7 +561,6 @@ def parse_cli(
             reload_dirs=tuple(Path(item).resolve() for item in args.reload_dir),
             reload_includes=tuple(args.reload_include),
             reload_excludes=tuple(args.reload_exclude),
-            ignored_bind_env=ignored_bind_env,
             option_names=names,
         ),
         ImportSettings(
@@ -589,7 +582,6 @@ def run_cli(
     # Publish before anything else can log: the supervisor and reloader emit
     # from callbacks that hold no configuration.
     set_format(config.log_format)
-    warn_ignored_bind_env(cli_settings.ignored_bind_env, config.log_format)
     if cli_settings.print_config:
         _print_config(config)
         return

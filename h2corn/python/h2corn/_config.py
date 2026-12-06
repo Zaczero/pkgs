@@ -27,7 +27,6 @@ from typing import (
     overload,
 )
 
-from h2corn._log import Event
 from h2corn.types import (
     ClientCertMode,
     ForwardedField,
@@ -217,38 +216,6 @@ def _validate_trusted_peer(value: str) -> str:
             "expected an IP address, CIDR network, 'unix', or '*' on its own"
         ) from exc
     return value
-
-
-# Options renamed in h2corn 3.0 and 4.0. The old names are rejected, not aliased;
-# naming the replacement in the error turns a failed upgrade into its own fix.
-RENAMED_OPTIONS: Mapping[str, str] = {
-    'cert_reqs': 'client_cert_mode',
-    'forwarded_allow_ips': 'trusted_peers',
-    'h2_timeout_response_stall': 'timeout_h2_response_stall',
-    'h2_timeout_write': 'timeout_h2_write',
-    'max_concurrent_streams': 'h2_max_concurrent_streams',
-    'pid': 'pidfile',
-    'uds_permissions': 'unix_permissions',
-    'websocket_ping_timeout': 'timeout_websocket_ping',
-}
-
-
-def _unknown_names(
-    kind: str, names: Iterable[str], *, env_prefix: str = ''
-) -> ValueError:
-    """Reject unknown config keys or `H2CORN_*` variables, naming a renamed option's replacement."""
-    described: list[str] = []
-    for name in names:
-        new = RENAMED_OPTIONS.get(
-            name.removeprefix(env_prefix).lower() if env_prefix else name
-        )
-        if new is None:
-            described.append(name)
-        else:
-            described.append(
-                f'{name} (renamed to {env_prefix + new.upper() if env_prefix else new})'
-            )
-    return ValueError(f'unknown {kind}: {", ".join(described)}')
 
 
 def _invalid_bind_target(kind: str, value: str, detail: str) -> ValueError:
@@ -720,7 +687,7 @@ def _request_policy_path(value: str) -> str:
 
 
 _VALIDATE_POLICY_BODY_SIZE = _optional_bounded_int(
-    'max_request_body_size',
+    'limit_request_body_size',
     minimum=0,
     maximum=_U64_MAX,
     unit='bytes',
@@ -755,7 +722,7 @@ class RequestPolicy:
             `/*`. Matched case-sensitively without query strings or
             percent-decoding; `/service/*` matches `/service/` and descendants,
             not `/service`.
-        max_request_body_size: Maximum request body bytes (`0` through
+        limit_request_body_size: Maximum request body bytes (`0` through
             `2**64 - 1`), `"none"` or `0` to disable, or `None` to inherit.
         timeout_request_body_idle: Maximum idle seconds while reading a request
             body, `"none"` or `0` to disable, or `None` to inherit.
@@ -769,7 +736,7 @@ class RequestPolicy:
     """
 
     path: str
-    max_request_body_size: int | None = None
+    limit_request_body_size: int | None = None
     timeout_request_body_idle: float | None = None
     timeout_h2_response_stall: float | None = None
 
@@ -779,25 +746,20 @@ class RequestPolicy:
             self,
             *,
             path: str,
-            max_request_body_size: int | Literal['none'] | None = None,
+            limit_request_body_size: int | Literal['none'] | None = None,
             timeout_request_body_idle: float | Literal['none'] | None = None,
             timeout_h2_response_stall: float | Literal['none'] | None = None,
         ) -> None: ...
-
-    def __reduce__(self) -> tuple[object, tuple[Any, ...]]:
-        values = {item.name: getattr(self, item.name) for item in fields(self)}
-        args = (values,) if type(self) is RequestPolicy else (values, type(self))
-        return _restore_request_policy_v1, args
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'path', _request_policy_path(self.path))
         object.__setattr__(
             self,
-            'max_request_body_size',
+            'limit_request_body_size',
             _VALIDATE_POLICY_BODY_SIZE(
                 0
-                if _is_none(self.max_request_body_size)
-                else self.max_request_body_size
+                if _is_none(self.limit_request_body_size)
+                else self.limit_request_body_size
             ),
         )
         object.__setattr__(
@@ -838,13 +800,13 @@ def _request_policy_from_mapping(value: object) -> RequestPolicy:
             details.append(f'unknown: {", ".join(unknown)}')
         raise ValueError(
             f'{option_name("request_policies")} entries require path and accept only '
-            'max_request_body_size, timeout_request_body_idle, and '
+            'limit_request_body_size, timeout_request_body_idle, and '
             'timeout_h2_response_stall (' + '; '.join(details) + ')'
         )
     return RequestPolicy(
         path=cast('str', mapping['path']),
-        max_request_body_size=cast(
-            'int | Literal["none"] | None', mapping.get('max_request_body_size')
+        limit_request_body_size=cast(
+            'int | Literal["none"] | None', mapping.get('limit_request_body_size')
         ),
         timeout_request_body_idle=cast(
             'float | Literal["none"] | None', mapping.get('timeout_request_body_idle')
@@ -1164,7 +1126,7 @@ OPTION_GROUPS: tuple[OptionGroup, ...] = (
     OptionGroup(
         'TLS',
         'Direct TLS for TCP listeners. Leave unset when terminating TLS at a proxy.',
-        ('certfile', 'keyfile', 'ca_certs', 'client_cert_mode'),
+        ('certfile', 'keyfile', 'cafile', 'client_cert_mode'),
     ),
     OptionGroup(
         'Process and workers',
@@ -1191,7 +1153,7 @@ OPTION_GROUPS: tuple[OptionGroup, ...] = (
             'grpc',
             'h2_max_concurrent_streams',
             'limit_request_head_size',
-            'limit_request_line',
+            'limit_request_line_size',
             'limit_request_fields',
             'limit_request_field_size',
             'h2_max_header_list_size',
@@ -1199,7 +1161,7 @@ OPTION_GROUPS: tuple[OptionGroup, ...] = (
             'h2_max_inbound_frame_size',
             'h2_initial_stream_window_size',
             'h2_initial_connection_window_size',
-            'max_request_body_size',
+            'limit_request_body_size',
             'request_policies',
             'limit_concurrency',
             'limit_connections',
@@ -1288,7 +1250,8 @@ def unset_option_names(
     for key in keys:
         if key not in allowed:
             raise ValueError(
-                f'{source}: cannot unset {key!r}; accepted options: {", ".join(allowed)}'
+                f'{source}: cannot unset {key!r}; '
+                f'accepted options: {", ".join(allowed)}'
             )
         if key in supplied:
             raise ValueError(
@@ -1300,8 +1263,8 @@ def unset_option_names(
 
 def env_values(
     env: Mapping[str, str],
-) -> tuple[dict[str, Any], dict[str, str], tuple[str, ...]]:
-    """Parse server values, their source names, and ignored listener overrides."""
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Parse server values and record the variables that set them."""
     convenience = env_option_names(CONVENIENCE_PARSERS)
     known = {
         CONFIG_PATH_ENV_VAR,
@@ -1314,7 +1277,13 @@ def env_values(
         name for name in env if name.startswith('H2CORN_') and name not in known
     )
     if unknown:
-        raise _unknown_names('environment variables', unknown, env_prefix='H2CORN_')
+        raise ValueError(f'unknown environment variables: {", ".join(unknown)}')
+    if 'H2CORN_BIND' in env:
+        conflicts = [variable for variable in convenience.values() if variable in env]
+        if conflicts:
+            raise ValueError(
+                f'H2CORN_BIND cannot be combined with {", ".join(conflicts)}'
+            )
     values = {
         option.name: option.parse(raw, option.env_var)
         for option in config_options()
@@ -1327,8 +1296,6 @@ def env_values(
         )
         names.update(unset_names)
         values.update(dict.fromkeys(unset_names))
-    if 'bind' in values:
-        return values, names, tuple(var for var in convenience.values() if var in env)
     values |= {
         key: parse_option_text(parse, raw, convenience[key])
         for key, parse in CONVENIENCE_PARSERS.items()
@@ -1337,16 +1304,7 @@ def env_values(
     names.update(
         (key, variable) for key, variable in convenience.items() if key in values
     )
-    return values, names, ()
-
-
-def warn_ignored_bind_env(ignored: tuple[str, ...], log_format: LogFormat) -> None:
-    if ignored:
-        Event.ENV_BIND_OVERRIDE.log(
-            'h2corn: warning: {detail}',
-            log_format,
-            detail=f'H2CORN_BIND is set; ignoring {", ".join(ignored)}',
-        )
+    return values, names
 
 
 @_config_dataclass
@@ -1473,11 +1431,11 @@ class Config:
         cli_type=parse_path,
         can_unset=True,
     )
-    ca_certs: Path | None = _option(
+    cafile: Path | None = _option(
         default=None,
         doc='PEM CA bundle used to verify client certificates for direct TLS.',
         env_parse=parse_path,
-        converter=_optional_path('ca_certs'),
+        converter=_optional_path('cafile'),
         cli_type=parse_path,
         can_unset=True,
     )
@@ -1667,12 +1625,12 @@ class Config:
         ),
         cli_type=_parse_optional_int,
     )
-    limit_request_line: int | None = _option(
+    limit_request_line_size: int | None = _option(
         default=16_384,
         doc='Maximum HTTP/1.1 request line size in bytes. Use None (or "none") for no limit.',
         env_parse=_parse_optional_int,
         converter=_optional_bounded_int(
-            'limit_request_line', minimum=1, maximum=_USIZE_MAX, unit='bytes'
+            'limit_request_line_size', minimum=1, maximum=_USIZE_MAX, unit='bytes'
         ),
         cli_type=_parse_optional_int,
     )
@@ -1748,7 +1706,7 @@ class Config:
         ),
         cli_type=_parse_integer,
     )
-    max_request_body_size: int | None = _option(
+    limit_request_body_size: int | None = _option(
         default=1_073_741_824,
         doc=(
             'Maximum request body size in bytes as an exact positive integer '
@@ -1763,7 +1721,7 @@ class Config:
         ),
         env_parse=_parse_optional_int,
         converter=_optional_bounded_int(
-            'max_request_body_size', minimum=1, maximum=_U64_MAX, unit='bytes'
+            'limit_request_body_size', minimum=1, maximum=_U64_MAX, unit='bytes'
         ),
         cli_type=_parse_optional_int,
     )
@@ -1789,15 +1747,14 @@ class Config:
             'HTTP/2; WebSockets keep their dedicated policy.\n\n'
             '**Input forms:**\n\n'
             '- Environment: `H2CORN_REQUEST_POLICIES` accepts a TOML array of inline tables.\n'
-            '- CLI: repeat `--request-policy` with one TOML inline table per rule. '
-            'Explicit CLI rules replace the inherited table as a whole.\n'
+            '- CLI: repeat `--request-policy` with one TOML inline table per rule.\n'
             '- Python: pass a tuple of [`RequestPolicy`][h2corn.RequestPolicy] records.\n\n'
             'Config validation rejects timeout values outside the runtime '
             'monotonic-clock range.'
         ),
         cli_help=(
             'Path-specific body and HTTP/2 stall policy as a TOML inline table '
-            '(repeatable; replaces inherited policies). Omit a limit to inherit it; '
+            '(repeatable). Omit a limit to inherit it; '
             'use "none" (or 0) to disable it.'
         ),
         env_parse=_parse_request_policies_toml,
@@ -1937,25 +1894,31 @@ class Config:
     )
     trusted_peers: tuple[str, ...] = _option(
         default_factory=lambda: ('127.0.0.1', '::1', 'unix'),
-        doc="Allowed IPs, CIDR networks, or 'unix' for proxy headers. Use '*' to trust all.",
+        doc=(
+            "Allowed IPs, CIDR networks, or 'unix' for proxy headers. Use '*' to trust all. "
+            'Pass a comma-separated list on the CLI or in the environment.'
+        ),
         env_parse=_parse_csv_tuple,
         converter=_normalize_trusted_peers,
         cli_type=_parse_csv_tuple,
+        cli_action='append',
     )
     forwarded_fields: tuple[ForwardedField, ...] = _option(
         default_factory=lambda: ('for', 'proto'),
         doc=(
             'Forwarding facts to interpret from a trusted proxy: `for`, `proto`, '
             '`host`, `port`, `prefix` select X-Forwarded-* fields; `forwarded` '
-            'selects RFC 7239 Forwarded. The dialects cannot be combined.'
+            'selects RFC 7239 Forwarded. The dialects cannot be combined. '
+            'Pass a comma-separated list on the CLI or in the environment.'
         ),
         cli_help=(
             'Forwarding facts to read from trusted proxies: for, proto, host, '
-            'port, prefix (X-Forwarded-*), or forwarded (RFC 7239).'
+            'port, prefix (X-Forwarded-*), or forwarded (RFC 7239). Pass comma-separated entries.'
         ),
         env_parse=_parse_csv_tuple,
         converter=_normalize_forwarded_fields,
         cli_type=_parse_csv_tuple,
+        cli_action='append',
     )
     proxy_protocol: ProxyProtocolMode = _option(
         default='off',
@@ -1969,7 +1932,7 @@ class Config:
         doc=(
             'Identify the server in a Server header: `off` sends none, `on` '
             'sends the name, `full` adds the version. Any other value goes '
-            'through `--header`, which also wins over this.'
+            'through `--response-header`, which also wins over this.'
         ),
         cli_help=(
             'Server response header mode: off (none), on (name), or full '
@@ -1990,16 +1953,18 @@ class Config:
         default_factory=tuple,
         doc=(
             'Default response headers in lowercase `name: value` form, added '
-            'only when the application did not set that name itself. Repeat '
-            'the flag to add more headers.'
+            'only when the application did not set that name itself. The first '
+            '`--response-header` replaces headers from TOML or the environment; '
+            'repeat the flag to add more headers.'
         ),
         cli_help=(
             'Default response header in lowercase "name: value" form '
-            '(repeatable; appends to inherited headers, skipped if the app sets that name).'
+            '(skipped if the app sets that name). The first flag replaces headers '
+            'from TOML or the environment; repeat to add headers.'
         ),
         env_parse=_parse_header_lines,
         converter=_normalize_header_tuple,
-        cli_flags=('--header',),
+        cli_flags=('--response-header',),
         cli_action='append',
         cli_type=str,
         cli_metavar='HEADER',
@@ -2025,7 +1990,7 @@ class Config:
             reuse_port: bool = False,
             certfile: str | os.PathLike[str] | None = None,
             keyfile: str | os.PathLike[str] | None = None,
-            ca_certs: str | os.PathLike[str] | None = None,
+            cafile: str | os.PathLike[str] | None = None,
             client_cert_mode: ClientCertMode = 'none',
             pidfile: str | os.PathLike[str] | None = None,
             user: str | int | None = None,
@@ -2044,7 +2009,7 @@ class Config:
             log_format: LogFormat = 'text',
             h2_max_concurrent_streams: int = 256,
             limit_request_head_size: int | None = 1_048_576,
-            limit_request_line: int | None = 16_384,
+            limit_request_line_size: int | None = 16_384,
             limit_request_fields: int | None = 100,
             limit_request_field_size: int | None = 32_768,
             h2_max_header_list_size: int | None = 1_048_576,
@@ -2052,7 +2017,7 @@ class Config:
             h2_max_inbound_frame_size: int = 65_536,
             h2_initial_stream_window_size: int = 8_388_608,
             h2_initial_connection_window_size: int = 8_388_608,
-            max_request_body_size: int | None = 1_073_741_824,
+            limit_request_body_size: int | None = 1_073_741_824,
             request_policies: tuple[RequestPolicy, ...] = (),
             limit_concurrency: int | None = None,
             limit_connections: int | None = None,
@@ -2127,19 +2092,19 @@ class Config:
             raise ValueError(
                 f'{option_name("certfile")} and {option_name("keyfile")} must be configured together'
             )
-        if self.ca_certs is not None and self.client_cert_mode == 'none':
+        if self.cafile is not None and self.client_cert_mode == 'none':
             raise ValueError(
-                f'{option_name("ca_certs")} requires {option_name("client_cert_mode")} to be optional or required'
+                f'{option_name("cafile")} requires {option_name("client_cert_mode")} to be optional or required'
             )
-        if self.client_cert_mode != 'none' and self.ca_certs is None:
+        if self.client_cert_mode != 'none' and self.cafile is None:
             raise ValueError(
-                f'{option_name("client_cert_mode")} optional/required requires {option_name("ca_certs")}'
+                f'{option_name("client_cert_mode")} optional/required requires {option_name("cafile")}'
             )
         if (
-            self.ca_certs is not None or self.client_cert_mode != 'none'
+            self.cafile is not None or self.client_cert_mode != 'none'
         ) and not tls_enabled:
             raise ValueError(
-                f'client certificate verification requires {option_name("certfile")} and {option_name("keyfile")} (check {option_name("client_cert_mode")} and {option_name("ca_certs")})'
+                f'client certificate verification requires {option_name("certfile")} and {option_name("keyfile")} (check {option_name("client_cert_mode")} and {option_name("cafile")})'
             )
         if tls_enabled:
             for bind in self.bind:
@@ -2178,21 +2143,15 @@ class Config:
                 'a stream window cannot exceed its connection window'
             )
 
-    def __reduce__(self) -> tuple[object, tuple[Any, ...]]:
-        values = {item.name: getattr(self, item.name) for item in fields(self)}
-        args = (values,) if type(self) is Config else (values, type(self))
-        return _restore_config_v1, args
-
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Self:
         """Build a [`Config`][h2corn.Config] from `H2CORN_*` environment variables.
 
         Each field maps to `H2CORN_<FIELD_NAME>` (unset variables use defaults;
         unknown `H2CORN_*` names raise `ValueError`; other names are ignored).
-        `H2CORN_HOST` and `H2CORN_PORT` apply only when `H2CORN_BIND` is unset.
-        When shadowed, they are ignored without parsing and a warning is sent
-        to stderr in the resulting Config's log format. Environment variables
-        for CLI application loading and TOML selection are not applied here.
+        Raises `ValueError` if `H2CORN_BIND` is combined with `H2CORN_HOST`
+        or `H2CORN_PORT`.
+        Variables for CLI application loading and TOML selection are not applied here.
 
         Args:
             env: Environment mapping to read; defaults to `os.environ`.
@@ -2208,11 +2167,9 @@ class Config:
             >>> (config.bind, config.workers)
             (('127.0.0.1:9000',), 2)
         """
-        values, names, ignored_bind_env = env_values(os.environ if env is None else env)
+        values, names = env_values(os.environ if env is None else env)
         with config_source_names(names):
-            config = cls(**values)
-        warn_ignored_bind_env(ignored_bind_env, config.log_format)
-        return config
+            return cls(**values)
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, object]) -> Self:
@@ -2238,7 +2195,7 @@ class Config:
         """
         option_map = {option.name: option for option in config_options()}
         if unknown := sorted(data.keys() - option_map.keys() - CONVENIENCE_KEYS):
-            raise _unknown_names('config keys', unknown)
+            raise ValueError(f'unknown config keys: {", ".join(unknown)}')
 
         values: dict[str, Any] = {}
         for key, value in data.items():
@@ -2283,7 +2240,7 @@ class Config:
 
             [[request_policies]]
             path = "/example.Chat/*"
-            max_request_body_size = "none"
+            limit_request_body_size = "none"
             timeout_request_body_idle = "none"
             ```
 
@@ -2300,30 +2257,3 @@ class Config:
         with path.open('rb') as handle:
             data = tomllib.load(handle)
         return cls.from_mapping(data)
-
-
-def _restore_config_v1(
-    values: dict[str, Any], config_type: type[Config] = Config
-) -> Config:
-    restored = dict(values)
-    for legacy, current in (
-        ('h2_timeout_response_stall', 'timeout_h2_response_stall'),
-        ('h2_timeout_write', 'timeout_h2_write'),
-    ):
-        if legacy in restored and current not in restored:
-            restored[current] = restored.pop(legacy)
-    return config_type(**restored)
-
-
-def _restore_request_policy_v1(
-    values: dict[str, Any], policy_type: type[RequestPolicy] = RequestPolicy
-) -> RequestPolicy:
-    restored = dict(values)
-    if (
-        'h2_timeout_response_stall' in restored
-        and 'timeout_h2_response_stall' not in restored
-    ):
-        restored['timeout_h2_response_stall'] = restored.pop(
-            'h2_timeout_response_stall'
-        )
-    return policy_type(**restored)

@@ -901,7 +901,7 @@ async def test_h2_content_length_limit_returns_413() -> None:
             'request body size limit should reject before the app runs'
         )
 
-    config = Config(port=0, max_request_body_size=4)
+    config = Config(port=0, limit_request_body_size=4)
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(
@@ -927,7 +927,7 @@ async def test_h2_enabled_native_grpc_exceeds_global_body_cap() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': body})
 
-    config = Config(port=0, grpc=True, max_request_body_size=4)
+    config = Config(port=0, grpc=True, limit_request_body_size=4)
     async with running_server(app, config) as server:
         grpc_status, grpc_body = await h2_request(
             port=server_port(server),
@@ -969,7 +969,7 @@ async def test_h2_connect_and_grpc_web_keep_the_global_body_cap(
     async def app(scope, receive, send):
         raise AssertionError('oversized request should be rejected before the app')
 
-    config = Config(port=0, grpc=grpc_enabled, max_request_body_size=4)
+    config = Config(port=0, grpc=grpc_enabled, limit_request_body_size=4)
     async with running_server(app, config) as server:
         status, body = await h2_request(
             port=server_port(server),
@@ -997,11 +997,11 @@ async def test_h2_request_policy_allows_content_length_and_streaming_uploads() -
 
     config = Config(
         port=0,
-        max_request_body_size=4,
+        limit_request_body_size=4,
         request_policies=(
             RequestPolicy(
                 path='/upload/*',
-                max_request_body_size=0,
+                limit_request_body_size=0,
                 timeout_request_body_idle=0,
                 timeout_h2_response_stall=0,
             ),

@@ -478,9 +478,9 @@ where
 
 fn parse_request_line_or_reject(
     request_line: &[u8],
-    limit_request_line: Option<usize>,
+    limit_request_line_size: Option<usize>,
 ) -> Result<HeadParseOutcome<RequestLineParts<'_>>, H2CornError> {
-    if limit_request_line.is_some_and(|limit| request_line.len() > limit) {
+    if limit_request_line_size.is_some_and(|limit| request_line.len() > limit) {
         return Ok(HeadParseOutcome::Reject(status_code::URI_TOO_LONG));
     }
     let (method, target, version) = parse_request_line(request_line)?;
@@ -700,7 +700,7 @@ where
 {
     let http1 = &config.http1;
     let limit_request_head_size = http1.limit_request_head_size.map(NonZeroUsize::get);
-    let limit_request_line = http1.limit_request_line.map(NonZeroUsize::get);
+    let limit_request_line_size = http1.limit_request_line_size.map(NonZeroUsize::get);
     let limit_request_fields = config.limit_request_fields.map(NonZeroUsize::get);
     let limit_request_field_size = http1.limit_request_field_size.map(NonZeroUsize::get);
 
@@ -746,7 +746,7 @@ where
         let Some(request_line) = first else {
             return Http1Error::EmptyRequestHead.err();
         };
-        let line = match parse_request_line_or_reject(request_line, limit_request_line)? {
+        let line = match parse_request_line_or_reject(request_line, limit_request_line_size)? {
             HeadParseOutcome::Parsed(line) => line,
             HeadParseOutcome::Reject(status) => {
                 write_empty_response(writer, config, status, true).await?;
@@ -805,7 +805,7 @@ where
             .is_some_and(|body| body != RequestBodyKind::None)
         && reject_before_launch(
             &parsed.request.request,
-            parsed.request.policy.max_request_body_size,
+            parsed.request.policy.limit_request_body_size,
         )
         .is_ok()
     {

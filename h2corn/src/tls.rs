@@ -154,12 +154,12 @@ pub(crate) fn build_tls_config(
     let verifier = match cert_mode {
         ClientCertMode::None => WebPkiClientVerifier::no_client_auth(),
         ClientCertMode::Optional | ClientCertMode::Required => {
-            let Some(ca_certs) = material.client_ca.as_deref() else {
+            let Some(client_ca) = material.client_ca.as_deref() else {
                 return Err(ConfigError::invalid_tls_material(
-                    "client_cert_mode optional/required requires ca_certs",
+                    "client_cert_mode optional/required requires cafile",
                 ));
             };
-            let roots = Arc::new(load_root_store(ca_certs)?);
+            let roots = Arc::new(load_root_store(client_ca)?);
             let builder = WebPkiClientVerifier::builder_with_provider(roots, provider);
             if cert_mode == ClientCertMode::Optional {
                 builder.allow_unauthenticated().build()
@@ -216,7 +216,7 @@ fn load_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, ConfigError> {
 }
 
 fn load_root_store(pem: &[u8]) -> Result<RootCertStore, ConfigError> {
-    let certs = load_certificates(pem, "ca_certs")?;
+    let certs = load_certificates(pem, "cafile")?;
     let mut roots = RootCertStore::empty();
     for cert in certs {
         roots.add(cert).map_err(ConfigError::invalid_tls_material)?;

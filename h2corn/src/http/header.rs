@@ -767,7 +767,7 @@ fn default_response_header_capacity(
 /// The ladder is: the application's own header wins, then a header the
 /// operator configured by name, then this server's built-in defaults. That
 /// ordering is why the configured headers are applied first — a `server:`
-/// given with `--header` is a deliberate choice and must beat the generic
+/// given with `--response-header` is a deliberate choice and must beat the generic
 /// `server_header` mode.
 fn append_default_response_headers(
     headers: &mut ResponseHeaders,

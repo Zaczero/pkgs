@@ -1,7 +1,5 @@
 import argparse
-import base64
 import dataclasses
-import json
 import os
 import pickle
 import sys
@@ -31,78 +29,34 @@ class _NamedPolicy(RequestPolicy):
 @pytest.mark.parametrize(
     'value',
     [
-        Config(workers=3, backlog=1234),
+        Config(
+            workers=3,
+            backlog=1234,
+            limit_request_body_size=456,
+            request_policies=(
+                RequestPolicy(path='/upload/*', limit_request_body_size=0),
+            ),
+        ),
         _NamedConfig(workers=3, label='service'),
         RequestPolicy(
             path='/service/*',
-            max_request_body_size=123,
+            limit_request_body_size=123,
             timeout_request_body_idle=7,
             timeout_h2_response_stall=9,
         ),
         _NamedPolicy(
             path='/service/*',
-            max_request_body_size=123,
+            limit_request_body_size=123,
             timeout_request_body_idle=7,
             timeout_h2_response_stall=9,
             label='stream',
         ),
     ],
 )
-def test_config_pickle_preserves_named_options(value) -> None:
+def test_config_pickle_round_trips(value: Config | RequestPolicy) -> None:
     restored = pickle.loads(pickle.dumps(value))  # ruff: ignore[suspicious-pickle-usage] - Locally generated configuration.
     assert type(restored) is type(value)
     assert restored == value
-
-
-def test_config_pickle_named_state_is_independent_of_field_order() -> None:
-    from h2corn._config import _restore_config_v1, _restore_request_policy_v1
-
-    restored = _restore_config_v1({'backlog': 1234, 'workers': 3})
-    assert restored.backlog == 1234
-    assert restored.workers == 3
-    assert restored.bind == ('127.0.0.1:8000',)
-    policy = _restore_request_policy_v1({
-        'timeout_h2_response_stall': 9,
-        'path': '/service/*',
-        'timeout_request_body_idle': 7,
-        'max_request_body_size': 123,
-    })
-    assert policy.path == '/service/*'
-    assert policy.max_request_body_size == 123
-    assert policy.timeout_request_body_idle == 7
-    assert policy.timeout_h2_response_stall == 9
-
-
-def test_v1_config_pickle_preserves_released_option_names() -> None:
-    from h2corn._config import _restore_config_v1
-
-    payload = base64.b64encode(pickle.dumps(Config(workers=3, backlog=1234))).decode()
-    restored = pickle.loads(base64.b64decode(payload))  # ruff: ignore[suspicious-pickle-usage] - Locally generated configuration.
-    assert restored.workers == 3
-    assert restored.backlog == 1234
-    assert restored.bind == ('127.0.0.1:8000',)
-
-    legacy = _restore_config_v1({
-        'h2_timeout_response_stall': 15.0,
-        'h2_timeout_write': 20.0,
-    })
-    assert legacy.timeout_h2_response_stall == 15.0
-    assert legacy.timeout_h2_write == 20.0
-
-
-def test_v1_request_policy_pickle_preserves_field_meanings() -> None:
-    payload = (
-        'gASVsQAAAAAAAACMDmgyY29ybi5fY29uZmlnlIwaX3Jlc3RvcmVfcmVxdWVzdF9wb2xpY3lfdjGUk5R9lCiMBHBh'
-        'dGiUjAovc2VydmljZS8qlIwVbWF4X3JlcXVlc3RfYm9keV9zaXpllEt7jBl0aW1lb3V0X3JlcXVlc3RfYm9keV9p'
-        'ZGxllEdAHAAAAAAAAIwZaDJfdGltZW91dF9yZXNwb25zZV9zdGFsbJRHQCIAAAAAAAB1hZRSlC4='
-    )
-    restored = pickle.loads(base64.b64decode(payload))  # ruff: ignore[suspicious-pickle-usage] - Frozen trusted fixture.
-    assert restored == RequestPolicy(
-        path='/service/*',
-        max_request_body_size=123,
-        timeout_request_body_idle=7,
-        timeout_h2_response_stall=9,
-    )
 
 
 def test_server_and_serve_reject_non_config_argument() -> None:
@@ -144,8 +98,8 @@ def test_config_fields_are_exactly_the_documented_options() -> None:
         ({'umask': 0o1000}, 'umask'),
         ({'unix_permissions': -1}, 'unix_permissions'),
         ({'unix_permissions': 0o1000}, 'unix_permissions'),
-        ({'limit_request_line': 0}, 'limit_request_line'),
-        ({'limit_request_line': -1}, 'limit_request_line'),
+        ({'limit_request_line_size': 0}, 'limit_request_line_size'),
+        ({'limit_request_line_size': -1}, 'limit_request_line_size'),
         ({'limit_request_head_size': 0}, 'limit_request_head_size'),
         ({'limit_request_head_size': -1}, 'limit_request_head_size'),
         ({'limit_request_fields': 0}, 'limit_request_fields'),
@@ -177,9 +131,9 @@ def test_config_fields_are_exactly_the_documented_options() -> None:
             {'h2_initial_connection_window_size': 65_534},
             'h2_initial_connection_window_size',
         ),
-        ({'max_request_body_size': 0}, 'max_request_body_size'),
-        ({'max_request_body_size': -1}, 'max_request_body_size'),
-        ({'max_request_body_size': 1 << 64}, 'max_request_body_size'),
+        ({'limit_request_body_size': 0}, 'limit_request_body_size'),
+        ({'limit_request_body_size': -1}, 'limit_request_body_size'),
+        ({'limit_request_body_size': 1 << 64}, 'limit_request_body_size'),
         ({'max_requests': 0}, 'max_requests'),
         ({'max_requests': -1}, 'max_requests'),
         ({'max_requests_jitter': -1}, 'max_requests_jitter'),
@@ -225,7 +179,7 @@ _INTEGER_FIELDS: tuple[str, ...] = (
     'max_requests_jitter',
     'h2_max_concurrent_streams',
     'limit_request_head_size',
-    'limit_request_line',
+    'limit_request_line_size',
     'limit_request_fields',
     'limit_request_field_size',
     'h2_max_header_list_size',
@@ -233,7 +187,7 @@ _INTEGER_FIELDS: tuple[str, ...] = (
     'h2_max_inbound_frame_size',
     'h2_initial_stream_window_size',
     'h2_initial_connection_window_size',
-    'max_request_body_size',
+    'limit_request_body_size',
     'limit_concurrency',
     'limit_connections',
     'websocket_max_message_size',
@@ -277,7 +231,7 @@ _INTEGER_BOUNDARIES: dict[str, int] = {
     'max_requests_jitter': 0,
     'h2_max_concurrent_streams': 1,
     'limit_request_head_size': 1,
-    'limit_request_line': 1,
+    'limit_request_line_size': 1,
     'limit_request_fields': 1,
     'limit_request_field_size': 1,
     'h2_max_header_list_size': 1,
@@ -285,7 +239,7 @@ _INTEGER_BOUNDARIES: dict[str, int] = {
     'h2_max_inbound_frame_size': 16_384,
     'h2_initial_stream_window_size': 65_535,
     'h2_initial_connection_window_size': 65_535,
-    'max_request_body_size': 1,
+    'limit_request_body_size': 1,
     'limit_concurrency': 1,
     'limit_connections': 1,
     'websocket_max_message_size': 1,
@@ -481,32 +435,32 @@ def test_config_optional_sentinels_accept_none_and_keep_graceful_zero() -> None:
     assert Config(timeout_graceful_shutdown=0).timeout_graceful_shutdown == 0.0
     disabled = Config(
         timeout_keep_alive=None,
-        max_request_body_size=None,
-        limit_request_line=None,
+        limit_request_body_size=None,
+        limit_request_line_size=None,
     )
     assert disabled.timeout_keep_alive is None
-    assert disabled.max_request_body_size is None
-    assert disabled.limit_request_line is None
+    assert disabled.limit_request_body_size is None
+    assert disabled.limit_request_line_size is None
 
     from_env = Config.from_env({
         'H2CORN_TIMEOUT_KEEP_ALIVE': 'none',
-        'H2CORN_MAX_REQUEST_BODY_SIZE': 'none',
+        'H2CORN_LIMIT_REQUEST_BODY_SIZE': 'none',
     })
     assert from_env.timeout_keep_alive is None
-    assert from_env.max_request_body_size is None
+    assert from_env.limit_request_body_size is None
 
     _cli, _import, from_cli = parse_cli(
         [
             '--timeout-keep-alive',
             'none',
-            '--max-request-body-size',
+            '--limit-request-body-size',
             'none',
             'example:app',
         ],
         {},
     )
     assert from_cli.timeout_keep_alive is None
-    assert from_cli.max_request_body_size is None
+    assert from_cli.limit_request_body_size is None
 
 
 def test_config_from_toml_reads_options_and_request_policy_tables(
@@ -526,7 +480,7 @@ lifespan = "on"
 pidfile = "server.pid"
 certfile = "server.crt"
 keyfile = "server.key"
-ca_certs = "clients.pem"
+cafile = "clients.pem"
 client_cert_mode = "optional"
 user = "www-data"
 group = "www-data"
@@ -553,7 +507,7 @@ response_headers = ["x-demo: one", "x-extra: two"]
 
 [[request_policies]]
 path = "/example.Chat/*"
-max_request_body_size = 0
+limit_request_body_size = 0
 timeout_request_body_idle = 0
 timeout_h2_response_stall = 4.25
 """.strip()
@@ -571,7 +525,7 @@ timeout_h2_response_stall = 4.25
     assert config.pidfile == Path('server.pid')
     assert config.certfile == Path('server.crt')
     assert config.keyfile == Path('server.key')
-    assert config.ca_certs == Path('clients.pem')
+    assert config.cafile == Path('clients.pem')
     assert config.client_cert_mode == 'optional'
     assert config.user == 'www-data'
     assert config.group == 'www-data'
@@ -598,7 +552,7 @@ timeout_h2_response_stall = 4.25
     assert config.request_policies == (
         RequestPolicy(
             path='/example.Chat/*',
-            max_request_body_size=0,
+            limit_request_body_size=0,
             timeout_request_body_idle=0,
             timeout_h2_response_stall=4.25,
         ),
@@ -622,7 +576,7 @@ def test_config_from_mapping_converts_request_policy_tables() -> None:
         'request_policies': [
             {
                 'path': '/upload/*',
-                'max_request_body_size': 0,
+                'limit_request_body_size': 0,
                 'timeout_request_body_idle': 0,
                 'timeout_h2_response_stall': 2.5,
             }
@@ -632,7 +586,7 @@ def test_config_from_mapping_converts_request_policy_tables() -> None:
     assert config.request_policies == (
         RequestPolicy(
             path='/upload/*',
-            max_request_body_size=0,
+            limit_request_body_size=0,
             timeout_request_body_idle=0,
             timeout_h2_response_stall=2.5,
         ),
@@ -655,7 +609,7 @@ def test_request_policy_rejects_invalid_paths(path: str) -> None:
     with pytest.raises((TypeError, ValueError), match='request policy path'):
         RequestPolicy(
             path=path,
-            max_request_body_size=0,
+            limit_request_body_size=0,
             timeout_request_body_idle=0,
             timeout_h2_response_stall=0,
         )
@@ -664,9 +618,9 @@ def test_request_policy_rejects_invalid_paths(path: str) -> None:
 @pytest.mark.parametrize(
     ('field', 'value', 'error'),
     [
-        ('max_request_body_size', True, TypeError),
-        ('max_request_body_size', -1, ValueError),
-        ('max_request_body_size', 1 << 64, ValueError),
+        ('limit_request_body_size', True, TypeError),
+        ('limit_request_body_size', -1, ValueError),
+        ('limit_request_body_size', 1 << 64, ValueError),
         ('timeout_request_body_idle', True, TypeError),
         ('timeout_request_body_idle', -0.1, ValueError),
         ('timeout_request_body_idle', float('nan'), ValueError),
@@ -679,7 +633,7 @@ def test_request_policy_uses_config_field_validators(
 ) -> None:
     values: dict[str, object] = {
         'path': '/upload',
-        'max_request_body_size': 4,
+        'limit_request_body_size': 4,
         'timeout_request_body_idle': 5.0,
         'timeout_h2_response_stall': 6.0,
     }
@@ -693,15 +647,15 @@ def test_config_mapping_accepts_partial_request_policy_and_rejects_invalid_keys(
     None
 ):
     partial = Config.from_mapping({
-        'request_policies': [{'path': '/upload/*', 'max_request_body_size': 0}]
+        'request_policies': [{'path': '/upload/*', 'limit_request_body_size': 0}]
     })
     assert partial.request_policies == (
-        RequestPolicy(path='/upload/*', max_request_body_size=0),
+        RequestPolicy(path='/upload/*', limit_request_body_size=0),
     )
 
     for table in (
-        {'max_request_body_size': 0},
-        {'path': '/upload', 'max_request_body_size': 0, 'extra': True},
+        {'limit_request_body_size': 0},
+        {'path': '/upload', 'limit_request_body_size': 0, 'extra': True},
     ):
         with pytest.raises(
             ValueError, match='request_policies entries require path and accept only'
@@ -720,7 +674,7 @@ def test_config_from_env_reads_layered_values(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv('H2CORN_PIDFILE', 'server.pid')
     monkeypatch.setenv('H2CORN_CERTFILE', 'server.crt')
     monkeypatch.setenv('H2CORN_KEYFILE', 'server.key')
-    monkeypatch.setenv('H2CORN_CA_CERTS', 'clients.pem')
+    monkeypatch.setenv('H2CORN_CAFILE', 'clients.pem')
     monkeypatch.setenv('H2CORN_CLIENT_CERT_MODE', 'required')
     monkeypatch.setenv('H2CORN_USER', 'www-data')
     monkeypatch.setenv('H2CORN_GROUP', 'www-data')
@@ -740,12 +694,12 @@ def test_config_from_env_reads_layered_values(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv('H2CORN_LIFESPAN', 'off')
     monkeypatch.setenv('H2CORN_TIMEOUT_LIFESPAN_STARTUP', '5.5')
     monkeypatch.setenv('H2CORN_TIMEOUT_LIFESPAN_SHUTDOWN', '6.5')
-    monkeypatch.setenv('H2CORN_LIMIT_REQUEST_LINE', '4094')
+    monkeypatch.setenv('H2CORN_LIMIT_REQUEST_LINE_SIZE', '4094')
     monkeypatch.setenv('H2CORN_H2_MAX_HEADER_LIST_SIZE', '65536')
-    monkeypatch.setenv('H2CORN_MAX_REQUEST_BODY_SIZE', '1048576')
+    monkeypatch.setenv('H2CORN_LIMIT_REQUEST_BODY_SIZE', '1048576')
     monkeypatch.setenv(
         'H2CORN_REQUEST_POLICIES',
-        '[{ path = "/example.Chat/*", max_request_body_size = 0, '
+        '[{ path = "/example.Chat/*", limit_request_body_size = 0, '
         'timeout_request_body_idle = 0, timeout_h2_response_stall = 60.0 }]',
     )
     monkeypatch.setenv('H2CORN_WEBSOCKET_MAX_MESSAGE_SIZE', '2048')
@@ -769,7 +723,7 @@ def test_config_from_env_reads_layered_values(monkeypatch: pytest.MonkeyPatch) -
     assert config.pidfile == Path('server.pid')
     assert config.certfile == Path('server.crt')
     assert config.keyfile == Path('server.key')
-    assert config.ca_certs == Path('clients.pem')
+    assert config.cafile == Path('clients.pem')
     assert config.client_cert_mode == 'required'
     assert config.user == 'www-data'
     assert config.group == 'www-data'
@@ -789,13 +743,13 @@ def test_config_from_env_reads_layered_values(monkeypatch: pytest.MonkeyPatch) -
     assert config.lifespan == 'off'
     assert config.timeout_lifespan_startup == 5.5
     assert config.timeout_lifespan_shutdown == 6.5
-    assert config.limit_request_line == 4094
+    assert config.limit_request_line_size == 4094
     assert config.h2_max_header_list_size == 65536
-    assert config.max_request_body_size == 1048576
+    assert config.limit_request_body_size == 1048576
     assert config.request_policies == (
         RequestPolicy(
             path='/example.Chat/*',
-            max_request_body_size=0,
+            limit_request_body_size=0,
             timeout_request_body_idle=0,
             timeout_h2_response_stall=60.0,
         ),
@@ -874,7 +828,7 @@ def test_request_policy_rejects_unrepresentable_durations(
 ) -> None:
     values: dict[str, object] = {
         'path': '/upload',
-        'max_request_body_size': 0,
+        'limit_request_body_size': 0,
         'timeout_request_body_idle': 0.0,
         'timeout_h2_response_stall': 0.0,
     }
@@ -903,18 +857,18 @@ def test_config_rejects_tls_on_unix_listener() -> None:
 
 
 def test_config_rejects_mtls_without_ca_bundle() -> None:
-    with pytest.raises(ValueError, match='requires ca_certs'):
+    with pytest.raises(ValueError, match='requires cafile'):
         Config(client_cert_mode='required')
 
 
 def test_config_rejects_mtls_without_tls_keypair() -> None:
     with pytest.raises(ValueError, match='requires certfile and keyfile'):
-        Config(ca_certs='clients.pem', client_cert_mode='required')
+        Config(cafile='clients.pem', client_cert_mode='required')
 
 
 def test_config_rejects_unused_ca_bundle() -> None:
-    with pytest.raises(ValueError, match='ca_certs requires client_cert_mode'):
-        Config(ca_certs='clients.pem')
+    with pytest.raises(ValueError, match='cafile requires client_cert_mode'):
+        Config(cafile='clients.pem')
 
 
 def test_parse_cli_accepts_tls_options() -> None:
@@ -924,7 +878,7 @@ def test_parse_cli_accepts_tls_options() -> None:
             'server.crt',
             '--keyfile',
             'server.key',
-            '--ca-certs',
+            '--cafile',
             'clients.pem',
             '--client-cert-mode',
             'optional',
@@ -937,7 +891,7 @@ def test_parse_cli_accepts_tls_options() -> None:
     assert import_settings == ImportSettings(target='example:app')
     assert config.certfile == Path('server.crt')
     assert config.keyfile == Path('server.key')
-    assert config.ca_certs == Path('clients.pem')
+    assert config.cafile == Path('clients.pem')
     assert config.client_cert_mode == 'optional'
 
 
@@ -1043,29 +997,28 @@ def test_config_rejects_unknown_mapping_keys() -> None:
         Config.from_mapping({'proxy': {'proxy_headers': True}})
 
 
-def test_renamed_options_name_their_replacement_everywhere(
+@pytest.mark.parametrize(
+    'flag', ['--pid', '--limit-request-line', '--header', '--worker']
+)
+def test_cli_rejects_unknown_flags(
+    flag: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        parse_cli([f'{flag}=1', '--check-config'], {})
+    assert excinfo.value.code == 2
+    assert f'unrecognized arguments: {flag}=1' in capsys.readouterr().err
+
+
+def test_unknown_config_names_are_rejected(tmp_path: Path) -> None:
+    config_file = tmp_path / 'h2corn.toml'
+    config_file.write_text('ca_certs = "clients.pem"\n')
+    with pytest.raises(ValueError, match=r'^unknown config keys: ca_certs$'):
+        Config.from_toml(config_file)
     with pytest.raises(
-        ValueError, match=r'forwarded_allow_ips \(renamed to trusted_peers\)'
+        ValueError, match=r'^unknown environment variables: H2CORN_PID$'
     ):
-        Config.from_mapping({'forwarded_allow_ips': ['*']})
-    with pytest.raises(ValueError, match=r'H2CORN_PID \(renamed to H2CORN_PIDFILE\)'):
-        Config.from_env({'H2CORN_PID': 'h2corn.pid'})
-    # Checked before argparse, whose prefix matching would otherwise read --pid as --pidfile.
-    for argv, message in (
-        (
-            ['--forwarded-allow-ips', '*', 'app:app'],
-            '--forwarded-allow-ips was renamed to --trusted-peers',
-        ),
-        (['--pid=h2corn.pid', 'app:app'], '--pid was renamed to --pidfile'),
-    ):
-        with pytest.raises(SystemExit) as excinfo:
-            parse_cli(argv, {})
-        assert excinfo.value.code == 2
-        assert message in capsys.readouterr().err
-    # After `--`, a token is an argument rather than a flag.
-    assert parse_cli(['--', '--pid'], {})[1].target == '--pid'
+        Config.from_env({'H2CORN_PID': 'server.pid'})
 
 
 def test_trusted_peers_wildcard_cannot_be_narrowed() -> None:
@@ -1102,17 +1055,17 @@ def test_request_policy_table_defaults_to_global_body_and_stall_values() -> None
     config = Config()
 
     assert config.request_policies == ()
-    assert config.max_request_body_size == 1_073_741_824
+    assert config.limit_request_body_size == 1_073_741_824
     assert config.timeout_request_body_idle == 60.0
     assert config.timeout_h2_response_stall == 60.0
 
     disabled = Config(
-        max_request_body_size=None,
+        limit_request_body_size=None,
         timeout_request_body_idle=None,
         timeout_h2_response_stall=None,
     )
     assert disabled.request_policies == ()
-    assert disabled.max_request_body_size is None
+    assert disabled.limit_request_body_size is None
     assert disabled.timeout_request_body_idle is None
     assert disabled.timeout_h2_response_stall is None
 
@@ -1227,14 +1180,14 @@ def test_request_policy_environment_and_cli_precedence(tmp_path: Path) -> None:
         """
 [[request_policies]]
 path = "/from-toml"
-max_request_body_size = 10
+limit_request_body_size = 10
 timeout_request_body_idle = 11.0
 timeout_h2_response_stall = 12.0
 """.strip()
     )
     env = {
         'H2CORN_REQUEST_POLICIES': (
-            '[{ path = "/from-env", max_request_body_size = 20, '
+            '[{ path = "/from-env", limit_request_body_size = 20, '
             'timeout_request_body_idle = 21.0, timeout_h2_response_stall = 22.0 }]'
         )
     }
@@ -1250,9 +1203,9 @@ timeout_h2_response_stall = 12.0
             '--config',
             str(config_path),
             '--request-policy',
-            '{ path = "/first", max_request_body_size = 30, timeout_request_body_idle = 31.0, timeout_h2_response_stall = 32.0 }',
+            '{ path = "/first", limit_request_body_size = 30, timeout_request_body_idle = 31.0, timeout_h2_response_stall = 32.0 }',
             '--request-policy',
-            '{ path = "/second", max_request_body_size = 40, timeout_request_body_idle = 41.0, timeout_h2_response_stall = 42.0 }',
+            '{ path = "/second", limit_request_body_size = 40, timeout_request_body_idle = 41.0, timeout_h2_response_stall = 42.0 }',
             'example:app',
         ],
         env,
@@ -1271,21 +1224,21 @@ def test_check_config_accepts_partial_request_policy_and_rejects_missing_path(
         """
 [[request_policies]]
 path = "/upload/*"
-max_request_body_size = 0
+limit_request_body_size = 0
 """.strip()
     )
     _cli, _import, parsed = parse_cli(
         ['--check-config', '--config', str(partial_path)], {}
     )
     assert parsed.request_policies == (
-        RequestPolicy(path='/upload/*', max_request_body_size=0),
+        RequestPolicy(path='/upload/*', limit_request_body_size=0),
     )
 
     missing_path = tmp_path / 'missing-path.toml'
     missing_path.write_text(
         """
 [[request_policies]]
-max_request_body_size = 0
+limit_request_body_size = 0
 """.strip()
     )
 
@@ -1306,7 +1259,7 @@ def test_check_config_rejects_unrepresentable_policy_before_importing_target(
             [
                 '--check-config',
                 '--request-policy',
-                '{ path = "/upload", max_request_body_size = 0, timeout_request_body_idle = 1e300, timeout_h2_response_stall = 0 }',
+                '{ path = "/upload", limit_request_body_size = 0, timeout_request_body_idle = 1e300, timeout_h2_response_stall = 0 }',
                 'missing_application:app',
             ],
             {},
@@ -1424,56 +1377,30 @@ def test_invalid_factory_environment_names_the_option(
     assert 'H2CORN_FACTORY: expected true or false' in capsys.readouterr().err
 
 
-@pytest.mark.parametrize('log_format', ['text', 'json'])
-def test_cli_warns_when_environment_bind_shadows_host_and_port(
+@pytest.mark.parametrize(
+    'shortcuts',
+    [('H2CORN_HOST',), ('H2CORN_PORT',), ('H2CORN_HOST', 'H2CORN_PORT')],
+)
+def test_bind_environment_rejects_tcp_shortcuts(
+    shortcuts: tuple[str, ...],
     capsys: pytest.CaptureFixture[str],
-    log_format: str,
 ) -> None:
-    run_cli(
-        lambda *_: pytest.fail('must not serve'),
-        [
-            '--print-config',
-            '--log-format',
-            log_format,
-        ],
-        {
-            'H2CORN_BIND': '127.0.0.1:9001',
-            'H2CORN_HOST': '127.0.0.2',
-            'H2CORN_PORT': 'not parsed',
-        },
-    )
+    env = {'H2CORN_BIND': '127.0.0.1:9001'} | dict.fromkeys(shortcuts, 'not parsed')
+    with pytest.raises(ValueError, match='H2CORN_BIND cannot be combined') as error:
+        Config.from_env(env)
+    with pytest.raises(SystemExit) as excinfo:
+        parse_cli(['--print-config'], env)
+    assert excinfo.value.code == 2
     captured = capsys.readouterr()
-    assert tomllib.loads(captured.out)['bind'] == ['127.0.0.1:9001']
-    lines = captured.err.splitlines()
-    assert len(lines) == 1
-    if log_format == 'json':
-        record = json.loads(lines[0])
-        assert record['level'] == 'warning'
-        assert record['event'] == 'env_bind_override'
-        detail = record['detail']
-    else:
-        assert lines[0].startswith('h2corn: warning: ')
-        detail = lines[0]
-    assert 'H2CORN_BIND' in detail
-    assert 'H2CORN_HOST' in detail
-    assert 'H2CORN_PORT' in detail
+    assert not captured.out
+    for variable in shortcuts:
+        assert variable in str(error.value)
+        assert variable in captured.err
 
 
-def test_config_from_env_warns_only_for_shadowed_h2corn_variables(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_bind_environment_ignores_unprefixed_variables() -> None:
     env = {'H2CORN_BIND': '127.0.0.1:9001', 'HOST': 'inherited', 'PORT': 'invalid'}
-    run_cli(lambda *_: pytest.fail('must not serve'), ['--print-config'], env)
-    assert capsys.readouterr().err == ''
-    config = Config.from_env(
-        env | {'H2CORN_PORT': 'invalid', 'H2CORN_LOG_FORMAT': 'json'}
-    )
-    assert config.bind == ('127.0.0.1:9001',)
-    record = json.loads(capsys.readouterr().err)
-    assert record['level'] == 'warning'
-    assert 'H2CORN_BIND' in record['detail']
-    assert 'H2CORN_PORT' in record['detail']
-    assert 'H2CORN_HOST' not in record['detail']
+    assert Config.from_env(env).bind == ('127.0.0.1:9001',)
 
 
 def test_parse_cli_accepts_check_config_flag() -> None:
@@ -1510,13 +1437,13 @@ def test_print_config_round_trips_request_policy_inline_tables(
         request_policies=(
             RequestPolicy(
                 path='/example.Chat/*',
-                max_request_body_size=0,
+                limit_request_body_size=0,
                 timeout_request_body_idle=0,
                 timeout_h2_response_stall=60.0,
             ),
             RequestPolicy(
                 path='/upload/%2F',
-                max_request_body_size=4096,
+                limit_request_body_size=4096,
                 timeout_request_body_idle=2.5,
                 timeout_h2_response_stall=0,
             ),
@@ -1529,13 +1456,13 @@ def test_print_config_round_trips_request_policy_inline_tables(
     assert tomllib.loads(printed)['request_policies'] == [
         {
             'path': '/example.Chat/*',
-            'max_request_body_size': 0,
+            'limit_request_body_size': 0,
             'timeout_request_body_idle': 0.0,
             'timeout_h2_response_stall': 60.0,
         },
         {
             'path': '/upload/%2F',
-            'max_request_body_size': 4096,
+            'limit_request_body_size': 4096,
             'timeout_request_body_idle': 2.5,
             'timeout_h2_response_stall': 0.0,
         },
@@ -1679,6 +1606,8 @@ def test_parse_cli_accepts_reload_patterns() -> None:
             '--reload',
             '--reload-include',
             '*.mo',
+            '--reload-include',
+            '*.html',
             '--reload-exclude',
             'tests',
             '--reload-exclude',
@@ -1690,18 +1619,55 @@ def test_parse_cli_accepts_reload_patterns() -> None:
 
     assert cli_settings == CliSettings(
         reload=True,
-        reload_includes=('*.py', '*.mo'),
-        reload_excludes=(
-            '.*',
-            '.py[cod]',
-            '.sw.*',
-            '~*',
-            'tests',
-            'scripts',
-        ),
+        reload_includes=('*.mo', '*.html'),
+        reload_excludes=('tests', 'scripts'),
     )
     assert import_settings == ImportSettings(target='example:app')
     assert isinstance(config, Config)
+
+
+def test_cli_lists_replace_inherited_values(tmp_path: Path) -> None:
+    config_file = tmp_path / 'h2corn.toml'
+    config_file.write_text(
+        'response_headers = ["x-toml: one"]\n'
+        'trusted_peers = ["192.0.2.1"]\n'
+        'forwarded_fields = ["for"]\n'
+    )
+    env = {
+        'H2CORN_CONFIG': str(config_file),
+        'H2CORN_RESPONSE_HEADERS': 'x-env: two',
+        'H2CORN_TRUSTED_PEERS': '192.0.2.2',
+        'H2CORN_FORWARDED_FIELDS': 'forwarded',
+    }
+    _, _, inherited = parse_cli(['--print-config'], env)
+    assert inherited.response_headers == ('x-env: two',)
+    assert inherited.trusted_peers == ('192.0.2.2',)
+    assert inherited.forwarded_fields == ('forwarded',)
+
+    _, _, overridden = parse_cli(
+        [
+            '--print-config',
+            '--response-header',
+            'x-cli: three',
+            '--response-header',
+            'cache-control: public, max-age=60',
+            '--trusted-peers',
+            '127.0.0.1,::1',
+            '--trusted-peers',
+            'unix',
+            '--forwarded-fields',
+            'host,port',
+            '--forwarded-fields',
+            'prefix',
+        ],
+        env,
+    )
+    assert overridden.response_headers == (
+        'x-cli: three',
+        'cache-control: public, max-age=60',
+    )
+    assert overridden.trusted_peers == ('127.0.0.1', '::1', 'unix')
+    assert overridden.forwarded_fields == ('host', 'port', 'prefix')
 
 
 def test_parse_cli_rejects_reload_patterns_without_reload() -> None:
@@ -1770,7 +1736,7 @@ def test_response_header_values_may_contain_commas(
         'x-demo: 1',
     )
 
-    # A lone string is one header, matching how the CLI's repeated --header
+    # A lone string is one header, matching how the CLI's repeated --response-header
     # flag and an explicit tuple both behave.
     assert Config(response_headers='cache-control: public, max-age=60').response_headers
     assert Config(
@@ -1865,14 +1831,14 @@ def test_request_policy_none_disables_across_configuration_sources(
 ) -> None:
     expected = RequestPolicy(
         path='/upload/*',
-        max_request_body_size=0,
+        limit_request_body_size=0,
         timeout_request_body_idle=0,
         timeout_h2_response_stall=0,
     )
     assert (
         RequestPolicy(
             path='/upload/*',
-            max_request_body_size='none',
+            limit_request_body_size='none',
             timeout_request_body_idle='none',
             timeout_h2_response_stall='none',
         )
@@ -1880,7 +1846,7 @@ def test_request_policy_none_disables_across_configuration_sources(
     )
 
     body = (
-        'path = "/upload/*", max_request_body_size = "none", '
+        'path = "/upload/*", limit_request_body_size = "none", '
         'timeout_request_body_idle = "none", timeout_h2_response_stall = "none"'
     )
     env = {'H2CORN_REQUEST_POLICIES': f'[{{ {body} }}]'}
@@ -1891,13 +1857,13 @@ def test_request_policy_none_disables_across_configuration_sources(
     assert parse_cli(['--request-policy', f'{{ {body} }}', 'example:app'], {})[
         2
     ].request_policies == (expected,)
-    assert RequestPolicy(path='/upload/*').max_request_body_size is None
+    assert RequestPolicy(path='/upload/*').limit_request_body_size is None
 
 
 def test_unset_optional_paths_and_principals_follows_precedence(tmp_path: Path) -> None:
     path = tmp_path / 'h2corn.toml'
     path.write_text(
-        'certfile = "none"\nkeyfile = "key.pem"\nca_certs = "ca.pem"\n'
+        'certfile = "none"\nkeyfile = "key.pem"\ncafile = "ca.pem"\n'
         'client_cert_mode = "optional"\npidfile = "h2corn.pid"\nuser = "none"\ngroup = 7\n'
     )
     args = ['--config', str(path), 'example:app']
@@ -1905,7 +1871,7 @@ def test_unset_optional_paths_and_principals_follows_precedence(tmp_path: Path) 
     assert base.certfile == Path('none')
     assert base.user == 'none'
     env = {
-        'H2CORN_UNSET': 'certfile, keyfile, ca_certs, user',
+        'H2CORN_UNSET': 'certfile, keyfile, cafile, user',
         'H2CORN_CLIENT_CERT_MODE': 'none',
         'H2CORN_PIDFILE': 'elsewhere.pid',
     }
@@ -1923,7 +1889,7 @@ def test_unset_optional_paths_and_principals_follows_precedence(tmp_path: Path) 
     )[2]
     assert config.certfile is None
     assert config.keyfile is None
-    assert config.ca_certs is None
+    assert config.cafile is None
     assert config.pidfile is None
     assert config.user == 'restored'
     assert config.group is None
@@ -1986,7 +1952,7 @@ def test_optional_octal_values_disable_and_round_trip(tmp_path: Path) -> None:
     [
         ('certfile', lambda: Config(certfile='')),
         ('keyfile', lambda: Config(keyfile='')),
-        ('ca_certs', lambda: Config(ca_certs='')),
+        ('cafile', lambda: Config(cafile='')),
         ('pidfile', lambda: Config(pidfile='')),
     ],
 )

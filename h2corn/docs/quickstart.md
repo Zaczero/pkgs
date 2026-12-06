@@ -38,7 +38,7 @@ Add [`--reload`](configuration.md#command-reload) for development auto-restart o
 h2corn hello:app --reload
 ```
 
-Watches `*.py` by default; filter with [`--reload-include`](configuration.md#command-reload_include) and [`--reload-exclude`](configuration.md#command-reload_exclude).
+Watches `*.py` by default. The first [`--reload-include`](configuration.md#command-reload_include) replaces `*.py`, so pass `--reload-include '*.py'` as well if you still want Python files to trigger reload. The first [`--reload-exclude`](configuration.md#command-reload_exclude) replaces the default exclusions listed in the reference.
 
 ## Next steps
 

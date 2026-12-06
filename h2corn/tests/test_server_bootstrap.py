@@ -3424,7 +3424,7 @@ def test_supervisor_prepares_tls_before_workers_with_mtls_files(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Supervisor privilege path loads certfile/keyfile/ca_certs once, prepares
+    Supervisor privilege path loads certfile/keyfile/cafile once, prepares
     the acceptor, and hands the same prepared object to every worker.
     """
     import trustme
@@ -3503,7 +3503,7 @@ def test_supervisor_prepares_tls_before_workers_with_mtls_files(
         bind=('127.0.0.1:0',),
         certfile=certfile,
         keyfile=keyfile,
-        ca_certs=ca_cert,
+        cafile=ca_cert,
         client_cert_mode='required',
     )
     try:
