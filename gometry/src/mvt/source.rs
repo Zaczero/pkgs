@@ -289,10 +289,7 @@ impl SourceSnapshot {
         let (selected, base_windows): (_, Option<Cow<'_, [Bounds]>>) = if clip {
             match self.index_kind {
                 IndexKind::RawMercator { geographic } => {
-                    let mut windows: Vec<_> = target_windows
-                        .iter()
-                        .map(|&bounds| self.geometry.mercator_source_bounds(bounds))
-                        .collect();
+                    let windows = raw_mercator_windows(&self.geometry, &target_windows);
                     // Nominate on the original sheet first; the physical clip
                     // then restricts this same cover to its canonical bank.
                     let rows = self.index.candidates(
@@ -300,17 +297,10 @@ impl SourceSnapshot {
                         periodic || geographic,
                         &self.unbounded,
                     )?;
-                    if geographic {
-                        for bounds in &mut windows {
-                            *bounds = Bounds::new_raw(
-                                bounds.minx().max(-180.0),
-                                bounds.miny(),
-                                bounds.maxx().min(180.0),
-                                bounds.maxy(),
-                            );
-                        }
-                    }
-                    (Some(rows), Some(Cow::Owned(merge_windows(windows))))
+                    (
+                        Some(rows),
+                        Some(Cow::Owned(merge_mercator_windows(windows, geographic))),
+                    )
                 },
                 IndexKind::Literal | IndexKind::Target => {
                     let rows = self.index.candidates(
@@ -797,6 +787,53 @@ fn translated_window(
         right.outward_bounds()?.1
     };
     Ok(Bounds::new_raw(left, window.miny(), right, window.maxy()))
+}
+
+pub(super) fn raw_mercator_windows(
+    transform: &SpaceShapeTransform,
+    windows: &[Bounds],
+) -> Vec<Bounds> {
+    windows
+        .iter()
+        .map(|&bounds| transform.mercator_source_bounds(bounds))
+        .collect()
+}
+
+/// Conservative nominations of the small source-window overhangs at the seam.
+/// The indexed Planar path tests each actual translated window exactly.
+pub(super) fn wrapped_mercator_overhangs(windows: &[Bounds]) -> crate::error::Result<Vec<Bounds>> {
+    let mut wrapped = Vec::new();
+    for window in windows {
+        for (lower, upper) in [
+            (window.minx(), window.maxx().min(-180.0)),
+            (window.minx().max(180.0), window.maxx()),
+        ] {
+            if lower < upper {
+                wrapped.extend(
+                    super::index::canonical_intervals(lower, upper, 180.0)?
+                        .into_iter()
+                        .map(|[minx, maxx]| {
+                            Bounds::new_raw(minx, window.miny(), maxx, window.maxy())
+                        }),
+                );
+            }
+        }
+    }
+    Ok(wrapped)
+}
+
+pub(super) fn merge_mercator_windows(mut windows: Vec<Bounds>, geographic: bool) -> Vec<Bounds> {
+    if geographic {
+        for bounds in &mut windows {
+            *bounds = Bounds::new_raw(
+                bounds.minx().max(-180.0),
+                bounds.miny(),
+                bounds.maxx().min(180.0),
+                bounds.maxy(),
+            );
+        }
+    }
+    merge_windows(windows)
 }
 
 /// Coalesce source windows before the single source drawing is restricted.

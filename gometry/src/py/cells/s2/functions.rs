@@ -19,13 +19,15 @@ use crate::py::cells::{
     Python, bounding_query_bounds, coverage_ops, dispatch_grid_cell_array, grid_cover_dispatch,
     parse_error, pyfunction,
 };
+use crate::py::support::native_geometry_column;
 use crate::{PyGeometry, Typed};
 /// Build S2 cells from points, coordinate rows, or parallel lon/lat columns.
 ///
 /// Parameters
 /// ----------
-/// values : GeometryArray of Point, iterable of Point or None, coordinate matrix, or float
-///     Point geometries (``None`` makes a missing cell), a coordinate matrix
+/// values : GeometryArray or Features of Point, iterable of Point or None, coordinate matrix, or float
+///     Point geometries (``None`` makes a missing cell; empty points are rejected),
+///     a coordinate matrix
 ///     with at least two columns, or WGS84 longitudes. Iterable points must
 ///     share one CRS and epoch; projected point inputs are reprojected to
 ///     WGS84. Coordinate matrices use only X and Y, ignoring extra ordinates.
@@ -153,8 +155,8 @@ pub(crate) fn _unpickle_s2_cell_v1(
 /// 8
 #[pyfunction]
 pub(crate) fn s2_bounding_cell(value: &Bound<'_, PyAny>) -> PyResult<PyS2Cell> {
+    use crate::exact_geometry;
     use crate::py::errors::InvalidGeometryError;
-    use crate::{exact_geometry, exact_geometry_array};
 
     // Kernel routes single-point → L30 leaf and multi-point/region → R18 bbox.
     if let Some(geometry) = exact_geometry(value) {
@@ -167,8 +169,8 @@ pub(crate) fn s2_bounding_cell(value: &Bound<'_, PyAny>) -> PyResult<PyS2Cell> {
         }
         return bounding_cell_result(bounding::bounding_cell(shape));
     }
-    if let Some(array) = exact_geometry_array(value) {
-        let array = array.clone();
+    if let Some(column) = native_geometry_column(value)? {
+        let array = column.array().clone();
         let result = value.py().detach(move || {
             let admission = match GridSourceAdmission::new_for_array(&array) {
                 Ok(admission) => admission,

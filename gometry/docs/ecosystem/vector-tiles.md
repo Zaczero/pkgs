@@ -4,37 +4,57 @@ description: Prepare, encode and decode Mapbox Vector Tiles with immutable featu
 
 # Mapbox Vector Tiles
 
-Mapbox Vector Tiles (MVT) contain tile-local geometry and scalar attributes for
-rendering. Gometry prepares feature snapshots for a tile, encodes MVT bytes,
-and decodes selected layers and properties. The caller owns tile storage and
+[Mapbox Vector Tiles (MVT)](https://github.com/mapbox/vector-tile-spec/blob/master/2.1/README.md)
+contain tile-local geometry and scalar attributes for rendering. Use Gometry
+to prepare a feature snapshot for a tile, encode MVT bytes,
+and decode selected layers and properties. The caller owns tile storage and
 transport.
 
 ## Prepare and encode
 
+### Encode a point layer
+
+For XYZ tiles, start with points in a known coordinate reference system
+(CRS). Here the input is WGS 84 longitude and latitude in degrees.
+
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-features = gm.Features(
-    [gm.Point(-73.9857, 40.7484, space=gm.Space(crs=4326))],
-    properties=[{'name': 'Empire State Building'}],
-    ids=[1],
+points = gm.points(
+    [-73.9857, -73.9851], [40.7484, 40.7489], space=gm.Space(crs=4326)
+)
+features = gm.Features.from_columns(
+    points, columns={'name': ['Empire State Building', 'Koreatown']}
 )
 tile = gm.Tile(x=1206, y=1539, zoom=12)
 payload = gm.to_mvt(features, layer='places', tile=tile)
+local = gm.from_mvt(payload, layer='places')
+print(list(local.features.column('name')))
 ```
 
-XYZ tiles use planar Web Mercator. Gometry maps the input's selected support
-from its original Space into the buffered work region, then constructs an integer grid.
-Curve conversion uses this tile's 0.1 continuous-grid-unit positional objective
-before integer rounding and optional simplification. `extent` controls grid
-resolution and `buffer` is measured in grid units; their defaults are 4096 and
-64. The default `tolerance=0` preserves grid detail. Set `tolerance` and
-`method='vw'` or `'dp'` to simplify in tile-grid units.
+Use [`Features.from_columns`][gometry.Features.from_columns] for one array per
+attribute, or `Features(points, properties=[...])` for one mapping per point.
+A single `properties` mapping is a shared row, not a mapping of columns.
+
+### Clipping, buffer and grid rounding
+
+XYZ tiles use planar Web Mercator. By default, Gometry clips to the tile plus
+the buffer. `extent` sets the number of grid units across the tile; `buffer` is
+measured in those units. Pass `clip=False` to keep preselected points outside the
+buffer. This also disables per-tile spatial selection for an `MVTSource`, so do
+not use it to page through an unfiltered data set.
+
+Curve conversion uses a positional objective of 0.1 continuous grid units
+before rounding to the nearest integer; exact ties round toward positive
+infinity (for example, −0.5 becomes 0 and 0.5 becomes 1). See
+[`mvt_prepare`][gometry.mvt_prepare] for the defaults and simplification methods.
 
 MVT stores XY only. Set `drop_zm=True` to permit discarding Z or M after any
 coordinate conversion that needs those ordinates. Components
 that collapse on the grid are omitted by default; set `on_collapse='raise'`
-to detect them.
+to detect them. Missing and empty geometries are also omitted, but their
+IDs and properties are still checked. For counts instead of individual
+markers, see [render point counts as a cluster layer](../guide/grids.md#render-point-counts-as-a-cluster-layer).
 
 For a different projection or tile scheme, supply a `TileBounds` with bounds
 and a planar `space`. Omitted Space means an unreferenced plane. A referenced
@@ -84,7 +104,8 @@ tiles.close()
 
 The explicit-address iterator preserves order and repeated addresses, including
 empty tiles. Use `min_zoom` and `max_zoom` instead of `tiles` to traverse
-nonempty tiles in `(zoom, x, y)` order. Close an iterator when ending early.
+nonempty tiles in `(zoom, x, y)` order; this requires clipping to be enabled.
+Close an iterator when ending early.
 For a valid polygonal coverage, `coverage=True` makes shared boundaries part
 of source preparation.
 
@@ -94,7 +115,9 @@ continues to own its reader. `mvt_query_regions` returns conservative rectangles
 including the work halo, in planar EPSG:3857 for XYZ tiles or the custom frame's
 complete Space. Each returned frame exposes `.bounds` and `.space`. External
 spatial selection needs an index in that same Space; these rectangles are not
-inverse-projected windows in an arbitrary dataset CRS.
+inverse-projected windows in an arbitrary dataset CRS. See
+[select features for a viewport](../guide/indexing.md#select-features-for-a-viewport)
+for how to gather feature rows from index results.
 
 ## Decode
 
@@ -123,8 +146,9 @@ Space, while an explicit target with `epoch=None` clears its epoch. Decode's
 `tolerance` and `unit` use ordinary spatial `to_space` semantics for that
 conversion, rather than preparation's integer-grid simplification units. Use
 `layers=[...]` to select several layer names, `layer='name'` for one layer,
-and `properties=[...]` to select fields. MVT bytes carry neither their tile
-address, Space or coordinate epoch, so retain that context separately.
+and `properties=[...]` to select fields. Unknown layer names raise `KeyError`;
+unknown property names are skipped. MVT bytes do not carry the tile address,
+Space, or coordinate epoch, so retain that context separately.
 
 Feature IDs are unsigned integers; a missing ID remains distinct from ID zero.
 MVT properties are strings, booleans, integers, or floating-point values.

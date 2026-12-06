@@ -14,8 +14,9 @@ use crate::py::errors::InvalidGeometryError;
 ///
 /// Parameters
 /// ----------
-/// values : GeometryArray of Point, iterable of Point or None, coordinate matrix, or float
-///     Point geometries (``None`` makes a missing cell), a coordinate matrix
+/// values : GeometryArray or Features of Point, iterable of Point or None, coordinate matrix, or float
+///     Point geometries (``None`` makes a missing cell; empty points are rejected),
+///     a coordinate matrix
 ///     with at least two columns, or WGS84 longitudes. Iterable points must
 ///     share one CRS and epoch; projected point inputs are reprojected to
 ///     WGS84. Coordinate matrices use only X and Y, ignoring extra ordinates.

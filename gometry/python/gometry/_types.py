@@ -758,6 +758,28 @@ FeatureId: TypeAlias = str | int | float | None
 
 
 def _feature_id(value: Any) -> FeatureId:
+    if value is None or type(value) in (str, int):
+        return value
+    from gometry._feature_values import pandas_missing
+
+    if pandas_missing(value):
+        return None
+    pa = sys.modules.get('pyarrow')
+    if pa is not None and isinstance(value, pa.Scalar):
+        if not value.is_valid:
+            return None
+        data_type = value.type
+        if pa.types.is_dictionary(data_type):
+            return _feature_id(value.value)
+        if not (
+            pa.types.is_integer(data_type)
+            or pa.types.is_floating(data_type)
+            or pa.types.is_string(data_type)
+            or pa.types.is_large_string(data_type)
+            or pa.types.is_string_view(data_type)
+        ):
+            raise TypeError('feature ids must be strings, numbers, or None')
+        value = value.as_py()
     if isinstance(value, np.generic):
         # datetime64/timedelta64.item() can return an integer for nanosecond units.
         if value.dtype.kind in 'Mm':
@@ -1018,8 +1040,9 @@ class Feature(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             longitude/latitude bounds.
         CRSError
             If a CRS-tagged geometry is not WGS 84 longitude/latitude.
-        TypeError
-            If a property value is not JSON-serializable.
+        GeometryError
+            If a property value is not valid GeoJSON data. The error names
+            the feature index and property.
         """
         from gometry._lib import _to_feature
 
@@ -1031,7 +1054,7 @@ class Feature(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
 
     @property
     def __geo_interface__(self) -> GeoJsonFeature:
-        """A detached GeoJSON Feature mapping."""
+        """A detached GeoJSON Feature mapping with the same limits as ``to_geojson``."""
         from gometry._lib import _to_feature
 
         return _to_feature(self)
@@ -1303,10 +1326,16 @@ def _snapshot_feature_columns(
     columns: Mapping[str, Iterable[Any]], rows: int
 ) -> PropertyRows:
     from gometry._feature_values import check_arrow_type
-    from gometry._lib import _arrow_column, _ArrowColumn, _snapshot_arrow_array
+    from gometry._lib import (
+        _arrow_column,
+        _ArrowColumn,
+        _snapshot_arrow_array,
+        _snapshot_feature_column,
+    )
 
     pa = sys.modules.get('pyarrow')
     owned: dict[str, Any] = {}
+    summaries: dict[str, int] = {}
     for name, values in mapping_as_dict(columns).items():
         if not isinstance(name, str):
             raise TypeError('column names must be strings')
@@ -1351,16 +1380,8 @@ def _snapshot_feature_columns(
                 values, Iterable
             ):
                 raise TypeError(f'column {name!r} must be an iterable')
-            column = tuple(
-                _snapshot_feature_value(value, f'columns.{name}[{index}]')
-                for index, value in enumerate(itertools.islice(values, rows + 1))
-            )
-            if len(column) != rows:
-                raise GeometryError(
-                    f'column {name!r} length {len(column)} does not match geometries length {rows}'
-                )
-            owned[name] = column
-    return PropertyRows.from_columns(owned, rows)
+            owned[name], summaries[name] = _snapshot_feature_column(values, name, rows)
+    return PropertyRows.from_columns(owned, rows, summaries)
 
 
 class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
@@ -1499,8 +1520,12 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             One geometry or ``None`` for each input feature.
         properties : Mapping[str, Any] or Iterable[Mapping[str, Any] | None] or None
             A mapping or object with a callable ``keys()`` is snapshotted once
-            and broadcast. An iterable supplies one mapping or ``None`` per
-            geometry and is consumed once. ``None`` supplies null properties.
+            and broadcast as one shared property row, even if its values are
+            lists. Pass one mapping or ``None`` per geometry for distinct
+            rows. This iterable is consumed once. ``None`` supplies null
+            properties. If you have one array per property, use
+            ``Features.from_columns(geometries, columns={"rank": [2, 1]})``
+            for two input geometries.
         ids : Iterable[FeatureId] or None
             One string, non-boolean integer, finite float, or ``None`` per
             geometry. ``None`` supplies one missing id per geometry.
@@ -1666,6 +1691,14 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         GeometryError
             If any column or ``ids`` length mismatches ``geometries``, a
             numeric column is not 1D, or a numeric ID is non-finite.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> points = gm.points([1, 2], [4, 5])
+        >>> features = gm.Features.from_columns(points, columns={"rank": [2, 1]})
+        >>> list(features.column("rank"))
+        [2, 1]
         """
         if not isinstance(geometries, GeometryArray):
             geometries = GeometryArray(geometries)
@@ -1986,8 +2019,9 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             longitude/latitude bounds.
         CRSError
             If a CRS-tagged geometry is not WGS 84 longitude/latitude.
-        TypeError
-            If a property value is not JSON-serializable.
+        GeometryError
+            If a property value is not valid GeoJSON data. The error names
+            the feature index and property.
         """
         from gometry._lib import _to_feature_collection
 
@@ -2033,7 +2067,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             the geometry or ID column name conflicts with another column.
         """
         from gometry._feature_arrow import _property_columns
-        from gometry._lib import _ArrowColumn
+        from gometry._feature_columns import property_column
         from gometry._pandas import pd
 
         geometry_name = self._geometry_name if geometry is None else geometry
@@ -2045,7 +2079,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         if self._id_column is None and id_column is not None:
             raise GeometryError('features have no ID column to rename')
 
-        columns = _property_columns(self)
+        columns = _property_columns(self, classify=True)
         if geometry_name in columns:
             raise GeometryError(
                 f'geometry column {geometry_name!r} conflicts with a property'
@@ -2061,10 +2095,8 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         for name, values in columns.items():
             if isinstance(values, GeometryArray):
                 data[name] = values.to_pandas()
-            elif isinstance(values, _ArrowColumn):
-                data[name] = pd.Series(list(values), dtype=object)
             else:
-                data[name] = values
+                data[name] = property_column(pd, values, 'pandas', name)
         if role_name is not None:
             data[role_name] = pd.Series(list(self.ids), dtype=object)
         frame = pd.DataFrame(data)
@@ -2114,7 +2146,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             column name conflicts, or if a selected region has no WKB form.
         """
         from gometry._feature_arrow import _property_columns
-        from gometry._lib import _ArrowColumn
+        from gometry._feature_columns import property_column
         from gometry._polars import _polars, to_polars
 
         pl = _polars()
@@ -2127,7 +2159,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         if self._id_column is None and id_column is not None:
             raise GeometryError('features have no ID column to rename')
 
-        columns = _property_columns(self)
+        columns = _property_columns(self, classify=True)
         if geometry_name in columns:
             raise GeometryError(
                 f'geometry column {geometry_name!r} conflicts with a property'
@@ -2147,12 +2179,10 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         for name, values in columns.items():
             if isinstance(values, GeometryArray):
                 series[name] = to_polars(values, name=name, srids=srids)
-            elif isinstance(values, _ArrowColumn):
-                series[name] = pl.Series(name, list(values))
             else:
-                series[name] = pl.Series(name, values)
+                series[name] = property_column(pl, values, 'polars', name)
         if role_name is not None:
-            series[role_name] = pl.Series(role_name, list(self.ids))
+            series[role_name] = property_column(pl, list(self.ids), 'polars', role_name)
         return pl.DataFrame(series)
 
     def to_geopandas(self) -> GeoPandasDataFrame:
@@ -2302,7 +2332,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
 
     @property
     def __geo_interface__(self) -> GeoJsonFeatureCollection:
-        """Return a fresh GeoJSON FeatureCollection with this record's metadata."""
+        """A detached GeoJSON FeatureCollection with the same limits as ``to_geojson``."""
         from gometry._lib import _to_feature_collection
 
         return _to_feature_collection(self)

@@ -1,4 +1,175 @@
+use std::ffi::CStr;
+
+use numpy::PyArrayDescrMethods as _;
+use pyo3::buffer::{Element, ElementType, PyUntypedBuffer};
+
 use super::*;
+use crate::boundary::coordinates::checked_vector_len;
+use crate::boundary::input::{complex_not_supported, reject_complex_array};
+
+/// The formats captured in bulk at the float-column boundary.
+pub(crate) struct FloatBuffer {
+    storage: FloatStorage,
+    count: usize,
+}
+
+enum FloatStorage {
+    F64(PyBuffer<f64>),
+    F32(PyBuffer<Float32Bytes>),
+}
+
+/// An f32 bit pattern in the exporter's byte order. PyO3's built-in f32
+/// buffer accepts only host byte order; decoding here also admits swapped f32.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct Float32Bytes([u8; 4]);
+
+// SAFETY: Float32Bytes has the size of a 32-bit float, alignment 1, and all
+// bit patterns (including any swapped float) are valid values of this type.
+unsafe impl Element for Float32Bytes {
+    fn is_compatible_format(format: &CStr) -> bool {
+        ElementType::from_format(format) == (ElementType::Float { bytes: 4 })
+    }
+}
+
+/// Acquire once, distinguishing an unsupported type from a failing exporter.
+fn get_real_buffer(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Option<PyUntypedBuffer>> {
+    let buffer = buffer_endian::get_untyped_buffer(value)?;
+    if let Some(buffer) = &buffer {
+        let format = buffer.format().to_bytes();
+        let format = match format {
+            [b'@' | b'=' | b'<' | b'>' | b'!', inner @ ..] => inner,
+            _ => format,
+        };
+        if matches!(format, b"Zf" | b"Zd" | b"Zg") {
+            return Err(complex_not_supported(name));
+        }
+    }
+    Ok(buffer)
+}
+
+impl FloatBuffer {
+    /// Complex dtype and buffer format are rejected before any scalar casts;
+    /// real dtypes without a bulk lane still use the numeric item protocol.
+    pub(crate) fn get(
+        value: &Bound<'_, PyAny>,
+        name: &str,
+        kind: FloatInput,
+    ) -> PyResult<Option<Self>> {
+        reject_masked_array(value)?;
+        let array = value.cast::<PyUntypedArray>().ok();
+        if let Some(array) = array {
+            let dtype = array.dtype();
+            // Some NumPy dtypes do not even export a PEP 3118 view. Diagnose
+            // complex before asking for a buffer and let other NumPy types
+            // outside the f32/f64 lanes use their ordinary scalar conversion.
+            if dtype.kind() == b'c' {
+                return Err(complex_not_supported(name));
+            }
+            if matches!(kind, FloatInput::Coordinate) {
+                reject_coordinate_buffer_rank(array.ndim(), name)?;
+            }
+            if dtype.kind() != b'f' || !matches!(dtype.itemsize(), 4 | 8) {
+                return Ok(None);
+            }
+        }
+        if let Some(buffer) = get_real_buffer(value, name)? {
+            let typed = match buffer.item_size() {
+                8 => buffer.into_typed::<f64>().ok().map(FloatStorage::F64),
+                4 => buffer
+                    .into_typed::<Float32Bytes>()
+                    .ok()
+                    .map(FloatStorage::F32),
+                _ => None,
+            };
+            if let Some(storage) = typed {
+                let (dimensions, count) = match &storage {
+                    FloatStorage::F64(buffer) => (buffer.dimensions(), buffer_item_count(buffer)?),
+                    FloatStorage::F32(buffer) => (buffer.dimensions(), buffer_item_count(buffer)?),
+                };
+                if matches!(kind, FloatInput::Coordinate) {
+                    reject_coordinate_buffer_rank(dimensions, name)?;
+                }
+                return Ok(Some(Self { storage, count }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn dimensions(&self) -> usize {
+        match &self.storage {
+            FloatStorage::F64(buffer) => buffer.dimensions(),
+            FloatStorage::F32(buffer) => buffer.dimensions(),
+        }
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Capture while holding the export, whose producer must stay quiescent.
+    pub(crate) fn copy_column(&self, py: Python<'_>) -> PyResult<Vec<f64>> {
+        match &self.storage {
+            FloatStorage::F64(buffer) => {
+                coordinate_column_values_from_buffer(py, buffer, self.count)
+            },
+            FloatStorage::F32(buffer) => widen_float32_column(py, buffer, self.count),
+        }
+    }
+}
+
+fn widen_float32_column(
+    py: Python<'_>,
+    buffer: &PyBuffer<Float32Bytes>,
+    count: usize,
+) -> PyResult<Vec<f64>> {
+    fn snapshot<const SWAP: bool>(
+        py: Python<'_>,
+        buffer: &PyBuffer<Float32Bytes>,
+        count: usize,
+    ) -> PyResult<Vec<f64>> {
+        let widen = |Float32Bytes(bytes)| {
+            let bits = u32::from_ne_bytes(bytes);
+            f64::from(f32::from_bits(if SWAP { bits.swap_bytes() } else { bits }))
+        };
+        if buffer_endian::exporter_supports_direct_capture(py, buffer)
+            && buffer.suboffsets().is_none()
+        {
+            if let Some(pointer) = buffer.as_slice_ptr() {
+                // SAFETY: the admitted contiguous export has count compatible
+                // elements and stays pinned and quiescent throughout this copy.
+                let source = unsafe { pointer.as_ref() };
+                return Ok(source.iter().copied().map(widen).collect());
+            }
+            if let [stride] = buffer.strides() {
+                let source = buffer.buf_ptr().cast::<u8>();
+                let mut values = vec![0.0; count];
+                for (i, dst) in values.iter_mut().enumerate() {
+                    let offset = (i as isize).wrapping_mul(*stride);
+                    // SAFETY: len() checked the entire stride span, the
+                    // producer stays quiescent, and there is no indirection.
+                    // Each item consists of four bytes with no alignment requirement.
+                    let item = unsafe { source.offset(offset).cast::<Float32Bytes>().read() };
+                    *dst = widen(item);
+                }
+                return Ok(values);
+            }
+        }
+        // CPython follows indirect/ND views and captures mutable free-threaded
+        // exporters just as for f64. Bytes stay in exporter order until widen.
+        Ok(buffer.to_vec(py)?.into_iter().map(widen).collect())
+    }
+
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    checked_vector_len::<f64>(count, "coordinate column")?;
+    if buffer_endian::buffer_format_is_native_endian(buffer.format()) {
+        snapshot::<false>(py, buffer, count)
+    } else {
+        snapshot::<true>(py, buffer, count)
+    }
+}
 
 /// Capture a coordinate column in owned native-endian storage. Contiguous and
 /// simple strided buffers fill the column directly; general inputs use
@@ -10,12 +181,6 @@ pub(crate) fn coordinate_column_values(
     value: &Bound<'_, PyAny>,
     name: &str,
 ) -> PyResult<Vec<f64>> {
-    reject_masked_array(value)?;
-    if let Some(buffer) = try_typed_buffer::<f64>(value)? {
-        let item_count = buffer_item_count(&buffer)?;
-        reject_coordinate_buffer_rank(buffer.dimensions(), name)?;
-        return coordinate_column_values_from_buffer(py, &buffer, item_count);
-    }
     float_values(py, value, name, FloatInput::Coordinate)
 }
 
@@ -24,7 +189,7 @@ pub(crate) fn coordinate_column_values(
 /// second `PyBuffer::get` and preserves the same contiguous/strided safety
 /// paths as [`coordinate_column_values`]. `item_count` must come from
 /// [`buffer_item_count`] for this buffer.
-pub(crate) fn coordinate_column_values_from_buffer(
+fn coordinate_column_values_from_buffer(
     py: Python<'_>,
     buffer: &PyBuffer<f64>,
     item_count: usize,
@@ -209,12 +374,16 @@ pub(crate) fn try_coordseq_from_nd_buffer(
     mode: CoordSeqBufferMode,
 ) -> PyResult<Option<CoordSeqBuffer>> {
     reject_masked_array(value)?;
+    reject_complex_array(value, "coordinates")?;
     if matches!(mode, CoordSeqBufferMode::GeometryArray(_))
         && value.cast_exact::<PyUntypedArray>().is_err()
     {
         return Ok(None);
     }
-    let Some(buffer) = try_typed_buffer::<f64>(value)? else {
+    let Some(buffer) = get_real_buffer(value, "coordinates")? else {
+        return Ok(None);
+    };
+    let Ok(buffer) = buffer.into_typed::<f64>() else {
         return Ok(None);
     };
     let item_count = buffer_item_count(&buffer)?;
@@ -460,15 +629,6 @@ pub(crate) fn coordinate_column_values_exact(
     expected: usize,
     on_len: impl FnOnce(usize) -> PyErr,
 ) -> PyResult<Vec<f64>> {
-    reject_masked_array(value)?;
-    if let Some(buffer) = try_typed_buffer::<f64>(value)? {
-        let got = buffer_item_count(&buffer)?;
-        reject_coordinate_buffer_rank(buffer.dimensions(), name)?;
-        if got != expected {
-            return Err(on_len(got));
-        }
-        return coordinate_column_values_from_buffer(py, &buffer, got);
-    }
     float_values_exact(py, value, name, FloatInput::Coordinate, expected, on_len)
 }
 
@@ -492,25 +652,6 @@ pub(crate) fn optional_coordinate_column_values(
         ))
     })?;
     Ok(Some(values))
-}
-
-/// Length-check and copy an already-admitted optional `f64` column.
-pub(crate) fn optional_coordinate_column_values_from_buffer(
-    py: Python<'_>,
-    buffer: Option<&PyBuffer<f64>>,
-    expected_len: usize,
-    name: &str,
-) -> PyResult<Option<Vec<f64>>> {
-    let Some(buffer) = buffer else {
-        return Ok(None);
-    };
-    let got = buffer_item_count(buffer)?;
-    if got != expected_len {
-        return Err(InvalidGeometryError::new_err(format!(
-            "{name} must have the same length as x/y coordinates (got length {got})"
-        )));
-    }
-    coordinate_column_values_from_buffer(py, buffer, got).map(Some)
 }
 
 #[cfg(test)]

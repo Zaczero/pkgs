@@ -220,7 +220,115 @@ pub(crate) fn snapshot_feature_rows(
     Ok(PyTuple::new(py, rows)?.unbind())
 }
 
+// Facts consumed by Python only at export. Keep the metadata with the tuple
+// whose values establish it; the untyped snapshot never changes afterwards.
+const NULL: u16 = 1;
+const INT: u16 = 2;
+const FLOAT: u16 = 4;
+const BOOL: u16 = 8;
+const NESTED: u16 = 16;
+const SPECIAL: u16 = 32;
+const WIDE: u16 = 64;
+const INEXACT: u16 = 128;
+const TEXT: u16 = 256;
+
+fn mark(flags: &mut u16, value: &Bound<'_, PyAny>) {
+    *flags |= if value.is_exact_instance_of::<PyInt>() {
+        value.extract::<i64>().map_or(INT | WIDE, |value| {
+            let magnitude = value.unsigned_abs();
+            // A binary64 significand has 53 bits; trailing zeros are exact.
+            if (magnitude >> magnitude.trailing_zeros().min(63)).leading_zeros() < 11 {
+                INT | INEXACT
+            } else {
+                INT
+            }
+        })
+    } else if value.is_none() {
+        NULL
+    } else if value.is_exact_instance_of::<PyFloat>() {
+        FLOAT
+    } else if value.is_exact_instance_of::<PyBool>() {
+        BOOL
+    } else if value.is_exact_instance_of::<PyString>() || value.is_exact_instance_of::<PyBytes>() {
+        TEXT
+    } else if value.is_exact_instance_of::<PyTuple>()
+        || value.is_exact_instance_of::<PyDict>()
+        || value.is_exact_instance_of::<PyList>()
+    {
+        NESTED
+    } else {
+        SPECIAL
+    };
+}
+
+/// Conversion hints for an existing untyped tuple (e.g. a selected window).
+pub(super) fn tuple_flags(values: &Bound<'_, PyTuple>) -> PyResult<u16> {
+    let mut flags = 0;
+    for (index, value) in values.iter_borrowed().enumerate() {
+        crate::check_python_signals(values.py(), index)?;
+        mark(&mut flags, &value);
+    }
+    Ok(flags)
+}
+
+#[pyfunction(name = "_feature_property_flags")]
+fn feature_property_flags(values: &Bound<'_, PyAny>) -> PyResult<u16> {
+    if let Ok(tuple) = values.cast_exact::<PyTuple>() {
+        return tuple_flags(tuple);
+    }
+    let mut flags = 0;
+    for (index, value) in values.try_iter()?.enumerate() {
+        crate::check_python_signals(values.py(), index)?;
+        mark(&mut flags, &value?);
+    }
+    Ok(flags)
+}
+
+#[pyfunction(name = "_snapshot_feature_column")]
+fn snapshot_feature_column(
+    py: Python<'_>,
+    values: &Bound<'_, PyAny>,
+    name: &Bound<'_, PyString>,
+    expected: usize,
+) -> PyResult<(Py<PyTuple>, u16)> {
+    let mut flags = 0;
+    let mut index = 0_usize;
+    let mut active = try_hash_set()?;
+    let result = crate::collect_py_iter_exact(
+        values,
+        expected,
+        |value| {
+            let owned = if atomic(&value) {
+                value.unbind()
+            } else {
+                snapshot(
+                    &value,
+                    &format!("columns.{}[{index}]", name.to_string_lossy()),
+                    &mut active,
+                )?
+            };
+            mark(&mut flags, owned.bind(py));
+            index = index.saturating_add(1);
+            Ok(owned)
+        },
+        |got| {
+            GeometryError::new_err(format!(
+                "column {} length {got} does not match geometries length {expected}",
+                name.repr().map_or_else(
+                    |_| name.to_string_lossy().into_owned(),
+                    |value| value.to_string_lossy().into_owned()
+                ),
+            ))
+        },
+    )?;
+    Ok((PyTuple::new(py, result)?.unbind(), flags))
+}
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    pyo3_extra::add_functions!(module; snapshot_feature_value, snapshot_feature_rows);
+    pyo3_extra::add_functions!(module; snapshot_feature_value, snapshot_feature_rows, snapshot_feature_column, feature_property_flags);
+    module.add(
+        "_FEATURE_PROPERTY_FLAGS",
+        (NULL, INT, FLOAT, BOOL, NESTED, SPECIAL, WIDE, INEXACT),
+    )?;
     Ok(())
 }

@@ -4,10 +4,11 @@ use crate::py::errors::GeometryError;
 use crate::py::index::{
     Bound, DistanceUnit, DwithinDistance, IndexPredicate, MetricSelection, NearestCount,
     PreparedIndexQuery, Py, PyAny, PyResult, PySpatialIndex, Python, build_spatial_index,
-    exact_geometry, exact_geometry_array, parse_nearest_count, pyfunction, query_distance,
+    exact_geometry, parse_nearest_count, pyfunction, query_distance,
 };
 use crate::py::metric::parse_metric;
 use crate::py::numpy::int64_array;
+use crate::py::support::native_geometry_column;
 #[pyfunction]
 #[pyo3(
     signature = (geom, values, *, k = NearestCount::One, max_distance = None, return_distance = false, metric = None, unit = None, exclusive = false, ties = false),
@@ -17,10 +18,10 @@ use crate::py::numpy::int64_array;
 ///
 /// Parameters
 /// ----------
-/// geom : Geometry, GeometryArray, or iterable of Geometry or None
+/// geom : Geometry, GeometryArray, Features, or iterable of Geometry or None
 ///     Query geometry or one query per sequence row. Missing rows produce
 ///     missing result groups and retain their logical positions.
-/// values : Geometry, GeometryArray, or iterable of geometry-like values or None
+/// values : Geometry, GeometryArray, Features, or iterable of geometry-like values or None
 ///     Candidate geometries to index and search.
 /// k : int, default 1
 ///     Number of nearest neighbors to return per query; ``0`` returns no
@@ -103,7 +104,7 @@ pub(crate) fn nearest(
 ///
 /// Parameters
 /// ----------
-/// left, right : Geometry, GeometryArray, or iterable of geometry-like values or None
+/// left, right : Geometry, GeometryArray, Features, or iterable of geometry-like values or None
 ///     The two geometry collections to join. Missing rows produce no pairs;
 ///     their original row positions are preserved in every returned id.
 /// predicate : str
@@ -195,7 +196,7 @@ pub(crate) fn join_indexed(
     (int64_array(py, left)?, int64_array(py, right)?).into_py_any(py)
 }
 
-/// Parallel `(left, right)` int64 join columns plus the left collection length.
+/// Parallel `(left, right)` int64 join columns.
 ///
 /// Writes the final pair columns during the scan — no intermediate
 /// `Vec<(usize, usize)>` that would double peak memory on dense joins.
@@ -225,7 +226,8 @@ pub(crate) fn join_pair_columns(
             )
         })?);
     }
-    if let Some(array) = exact_geometry_array(left) {
+    if let Some(column) = native_geometry_column(left)? {
+        let array = column.array();
         return Ok(
             py.detach(|| join_array_pairs(array, index, predicate, distance, selection, unit))?
         );

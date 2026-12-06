@@ -37,9 +37,13 @@ single dense ndarray shape.
 
 Numeric inputs accept PEP-3118 buffers where an operation takes a `FloatColumn`
 or integer column. Geometry containers do not export this numeric buffer
-protocol. Input coordinates are copied into native float64 storage, converting
-float32 values when needed. Do not modify an input buffer until the call
-returns; later changes cannot affect the constructed geometry.
+protocol. Coordinate columns accept real NumPy floating-point, signed and
+unsigned integer, and Boolean arrays (`False` is `0`, `True` is `1`). Values
+are copied into native `float64` storage, so large integers can round. Complex
+values are rejected even when the imaginary part is zero. Object arrays use
+each element's numeric conversion protocol and also reject complex values.
+Do not modify an input buffer until the call returns; later changes cannot
+affect the constructed geometry.
 
 ## Coordinate views and matrix exports
 

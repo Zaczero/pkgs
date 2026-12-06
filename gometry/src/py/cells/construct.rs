@@ -18,10 +18,11 @@ use crate::py::cells::{
     Bound, CellArrayError, GeometryError, GridKind, PyCellArray, PyResult, Python,
 };
 use crate::py::errors::InvalidGeometryError;
+use crate::py::support::native_geometry_column;
 use crate::{
     I64Param, broadcast_coordinate_group, coordinate_input_with_expected,
     coordinate_inputs_are_scalar, coordinate_sequence_len_hint, exact_geometry,
-    exact_geometry_array, finite_coordinate_required, point_xy,
+    finite_coordinate_required, point_xy,
 };
 
 pub(crate) trait CellArrayId {
@@ -270,8 +271,8 @@ where
         )));
     }
     let mut matrix = None;
-    let array = if let Some(array) = exact_geometry_array(values) {
-        Some(array.clone())
+    let array = if let Some(column) = native_geometry_column(values)? {
+        Some(column.array().clone())
     } else if lat.is_none() {
         match point_cell_input(values)? {
             Some(PointCellInput::GeometryArray(array)) => Some(array),

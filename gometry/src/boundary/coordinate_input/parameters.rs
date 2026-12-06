@@ -25,25 +25,6 @@ fn not_a_float_iterable(name: &str) -> PyErr {
     ))
 }
 
-/// Coordinate columns are scalar or one-dimensional.  A two-dimensional
-/// numeric array is a coordinate matrix, not a column; accepting its buffer
-/// item count would silently flatten rows into unrelated points.
-pub(crate) fn reject_multidimensional_coordinate_array(
-    value: &Bound<'_, PyAny>,
-    name: &str,
-) -> PyResult<()> {
-    reject_masked_array(value)?;
-    let dimensions = if let Some(buffer) = try_typed_buffer::<f64>(value)? {
-        buffer_item_count(&buffer)?;
-        buffer.dimensions()
-    } else if let Ok(array) = value.cast::<PyUntypedArray>() {
-        array.ndim()
-    } else {
-        return Ok(());
-    };
-    reject_coordinate_buffer_rank(dimensions, name)
-}
-
 pub(super) fn reject_coordinate_buffer_rank(dimensions: usize, name: &str) -> PyResult<()> {
     if dimensions > 1 {
         Err(PyTypeError::new_err(format!(
@@ -54,7 +35,7 @@ pub(super) fn reject_coordinate_buffer_rank(dimensions: usize, name: &str) -> Py
     }
 }
 
-pub(super) fn coordinate_scalar_named(
+pub(crate) fn coordinate_scalar_named(
     name: &str,
     value: &Bound<'_, PyAny>,
 ) -> PyResult<Option<f64>> {
@@ -357,20 +338,8 @@ pub(crate) fn float_values(
     name: &str,
     kind: FloatInput,
 ) -> PyResult<Vec<f64>> {
-    reject_masked_array(value)?;
-    if let Some(buffer) = try_typed_buffer::<f64>(value)? {
-        // Normalize non-native endian (e.g. NumPy `>f8` on little-endian) —
-        // raw `to_vec` reinterprets bytes and silently corrupts.
-        let item_count = buffer_item_count(&buffer)?;
-        if matches!(kind, FloatInput::Coordinate) {
-            reject_coordinate_buffer_rank(buffer.dimensions(), name)?;
-        }
-        return buffer_to_vec_f64(py, &buffer, item_count);
-    }
-    if matches!(kind, FloatInput::Coordinate)
-        && let Ok(array) = value.cast::<PyUntypedArray>()
-    {
-        reject_coordinate_buffer_rank(array.ndim(), name)?;
+    if let Some(buffer) = FloatBuffer::get(value, name, kind)? {
+        return buffer.copy_column(py);
     }
     let iter = py_iter_or_error(value, || not_a_float_iterable(name))?;
     collect_py_iter_from_iter(value, iter, |item| kind.item(name, &item))
@@ -387,21 +356,12 @@ pub(crate) fn float_values_at_most(
     maximum: usize,
     on_excess: impl FnOnce(usize) -> PyErr,
 ) -> PyResult<Vec<f64>> {
-    reject_masked_array(value)?;
-    if let Some(buffer) = try_typed_buffer::<f64>(value)? {
-        let got = buffer_item_count(&buffer)?;
-        if matches!(kind, FloatInput::Coordinate) {
-            reject_coordinate_buffer_rank(buffer.dimensions(), name)?;
-        }
+    if let Some(buffer) = FloatBuffer::get(value, name, kind)? {
+        let got = buffer.len();
         if got > maximum {
             return Err(on_excess(got));
         }
-        return buffer_to_vec_f64(py, &buffer, got);
-    }
-    if matches!(kind, FloatInput::Coordinate)
-        && let Ok(array) = value.cast::<PyUntypedArray>()
-    {
-        reject_coordinate_buffer_rank(array.ndim(), name)?;
+        return buffer.copy_column(py);
     }
     let iter = py_iter_or_error(value, || not_a_float_iterable(name))?;
     collect_py_iter_at_most_from_iter(
@@ -427,21 +387,12 @@ pub(crate) fn float_values_exact(
     expected: usize,
     on_len: impl FnOnce(usize) -> PyErr,
 ) -> PyResult<Vec<f64>> {
-    reject_masked_array(value)?;
-    if let Some(buffer) = try_typed_buffer::<f64>(value)? {
-        let got = buffer_item_count(&buffer)?;
-        if matches!(kind, FloatInput::Coordinate) {
-            reject_coordinate_buffer_rank(buffer.dimensions(), name)?;
-        }
+    if let Some(buffer) = FloatBuffer::get(value, name, kind)? {
+        let got = buffer.len();
         if got != expected {
             return Err(on_len(got));
         }
-        return buffer_to_vec_f64(py, &buffer, got);
-    }
-    if matches!(kind, FloatInput::Coordinate)
-        && let Ok(array) = value.cast::<PyUntypedArray>()
-    {
-        reject_coordinate_buffer_rank(array.ndim(), name)?;
+        return buffer.copy_column(py);
     }
     let iter = py_iter_or_error(value, || not_a_float_iterable(name))?;
     collect_py_iter_exact_from_iter(value, iter, expected, |item| kind.item(name, &item), on_len)

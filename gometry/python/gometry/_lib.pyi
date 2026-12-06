@@ -139,7 +139,12 @@ from gometry._types import (
 _GeometryT = TypeVar('_GeometryT', bound=Geometry)
 _GeometryOtherT = TypeVar('_GeometryOtherT', bound=Geometry)
 _GeometryRowT = TypeVar('_GeometryRowT', bound=Geometry | None)
-_GeometryBatch: TypeAlias = GeometryArray[_GeometryRowT] | Iterable[_GeometryRowT]
+_NativeGeometryColumn: TypeAlias = (
+    GeometryArray[_GeometryRowT] | Features[_GeometryRowT]
+)
+_GeometryBatch: TypeAlias = (
+    _NativeGeometryColumn[_GeometryRowT] | Iterable[_GeometryRowT]
+)
 # Dissolve group key element type (the `by` iterable's element type).
 _GroupKeyT = TypeVar('_GroupKeyT')
 _DefaultT = TypeVar('_DefaultT')
@@ -8473,7 +8478,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
     @overload
     def __new__(
         cls,
-        values: Iterable[_GeometryT_co],
+        values: Iterable[_GeometryT_co] | Features[_GeometryT_co],
         *,
         space: Space | None = None,
     ) -> Self: ...
@@ -8496,7 +8501,8 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Parameters
         ----------
-        values : iterable of Geometry, Buffer, Mapping, or None
+        values : GeometryArray, Features, or iterable of Geometry, Buffer, Mapping, or None
+            A ``Features`` collection supplies its native geometry column and Space.
             One native geometry, WKB buffer, GeoJSON mapping, or object exposing
             ``__geo_interface__`` per input position; ``None`` marks a missing
             row.
@@ -14076,7 +14082,7 @@ class SpatialIndex(Mapping[int, Geometry]):
     def __new__(
         cls,
         values: Geometry
-        | GeometryArray[Geometry | None]
+        | _NativeGeometryColumn[Geometry | None]
         | Iterable[_GeometryLike | None]
         | None = None,
         *,
@@ -14086,8 +14092,9 @@ class SpatialIndex(Mapping[int, Geometry]):
 
         Parameters
         ----------
-        values : Geometry, GeometryArray, iterable, or None, default None
-            Geometries to index. Iterable rows may be native geometries, WKB
+        values : Geometry, GeometryArray, Features, iterable, or None, default None
+            Geometries to index. A ``Features`` collection supplies its geometry
+            column and Space, not its properties or IDs. Iterable rows may be native geometries, WKB
             buffers, GeoJSON mappings, or objects exposing
             ``__geo_interface__``. ``None`` builds an empty mutable index for
             later ``insert`` calls. Every indexed geometry must share the same
@@ -14345,7 +14352,7 @@ class SpatialIndex(Mapping[int, Geometry]):
 
         Parameters
         ----------
-        geom : Geometry, GeometryArray, or iterable of Geometry or None
+        geom : Geometry, GeometryArray, Features, or iterable of Geometry or None
             One query geometry or one query per sequence row. Missing rows
             produce missing result groups (`None`); present rows with no matches
             produce empty groups.
@@ -14442,7 +14449,7 @@ class SpatialIndex(Mapping[int, Geometry]):
 
         Parameters
         ----------
-        queries : Geometry, GeometryArray, or iterable of Geometry or None
+        queries : Geometry, GeometryArray, Features, or iterable of Geometry or None
             Left-side geometries to join against the indexed rows.
         predicate : str, default varies by call form
             Spatial predicate each returned pair must satisfy. Topological forms
@@ -14659,7 +14666,7 @@ class SpatialIndex(Mapping[int, Geometry]):
 
         Parameters
         ----------
-        geom : Geometry, GeometryArray, or iterable of Geometry or None
+        geom : Geometry, GeometryArray, Features, or iterable of Geometry or None
             One query geometry or one query per sequence row. Missing rows
             produce ``None`` groups; present rows with no candidates produce
             empty groups.
@@ -14862,7 +14869,7 @@ class SpatialIndex(Mapping[int, Geometry]):
 
         Parameters
         ----------
-        geom : Geometry, GeometryArray, or iterable of Geometry or None
+        geom : Geometry, GeometryArray, Features, or iterable of Geometry or None
             One query geometry or one query per sequence row. Missing rows
             produce ``None`` groups and retain their logical positions.
         k : int, default 1
@@ -14925,16 +14932,18 @@ class SpatialIndex(Mapping[int, Geometry]):
     def insert(self, values: Geometry) -> int: ...
     @overload
     def insert(
-        self, values: GeometryArray[Geometry | None] | Iterable[_GeometryLike]
+        self, values: _NativeGeometryColumn[Geometry | None] | Iterable[_GeometryLike]
     ) -> np.ndarray[tuple[int], np.dtype[np.int64]]: ...
     @overload
     def insert(
         self,
-        values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike],
+        values: Geometry
+        | _NativeGeometryColumn[Geometry | None]
+        | Iterable[_GeometryLike],
     ) -> int | np.ndarray[tuple[int], np.dtype[np.int64]]:
         """Insert one geometry or many geometries and return their stable handles.
 
-        A single `Geometry` returns one ``int`` handle. A `GeometryArray` or
+        A single `Geometry` returns one ``int`` handle. A `GeometryArray`, `Features`, or
         generic iterable of geometries returns a read-only `int64` ndarray of
         handles in input order. Batch inserts follow the same Space rules as
         scalar insert: the first inserted row fixes an empty index's Space,
@@ -14945,10 +14954,10 @@ class SpatialIndex(Mapping[int, Geometry]):
 
         Parameters
         ----------
-        values : Geometry or GeometryArray or iterable of Geometry
+        values : Geometry, GeometryArray, Features, or iterable of Geometry
             Values to append to the index; all must share its exact complete
             Space, including the retained CRS label.
-            Empty geometries and missing GeometryArray rows
+            Empty geometries and missing rows
             cannot be inserted.
 
         Returns
@@ -19051,6 +19060,8 @@ def points(
 
     Raises
     ------
+    TypeError
+        If a coordinate is complex, even when its imaginary part is zero.
     InvalidGeometryError
         If columns differ in length or are non-finite.
     CRSError
@@ -22138,7 +22149,9 @@ def dwithin(
 @overload
 def nearest(
     geom: Geometry,
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     k: int = 1,
     max_distance: float | None = None,
@@ -22151,7 +22164,9 @@ def nearest(
 @overload
 def nearest(
     geom: Geometry,
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     k: int = 1,
     max_distance: float | None = None,
@@ -22164,7 +22179,9 @@ def nearest(
 @overload
 def nearest(
     geom: _GeometryBatch[Geometry],
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     k: int = 1,
     max_distance: float | None = None,
@@ -22177,7 +22194,9 @@ def nearest(
 @overload
 def nearest(
     geom: _GeometryBatch[Geometry | None],
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     k: int = 1,
     max_distance: float | None = None,
@@ -22190,7 +22209,9 @@ def nearest(
 @overload
 def nearest(
     geom: _GeometryBatch[Geometry],
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     k: int = 1,
     max_distance: float | None = None,
@@ -22206,7 +22227,9 @@ def nearest(
 @overload
 def nearest(
     geom: _GeometryBatch[Geometry | None],
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     k: int = 1,
     max_distance: float | None = None,
@@ -22222,7 +22245,9 @@ def nearest(
 @overload
 def nearest(
     geom: Geometry,
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     k: int = 1,
     max_distance: float | None = None,
@@ -22235,7 +22260,9 @@ def nearest(
 @overload
 def nearest(
     geom: _GeometryBatch[Geometry],
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     k: int = 1,
     max_distance: float | None = None,
@@ -22254,7 +22281,9 @@ def nearest(
 @overload
 def nearest(
     geom: _GeometryBatch[Geometry | None],
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     k: int = 1,
     max_distance: float | None = None,
@@ -22270,7 +22299,9 @@ def nearest(
 @overload
 def nearest(
     geom: Geometry | _GeometryBatch[Geometry | None],
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     k: int = 1,
     max_distance: float | None = None,
@@ -22292,10 +22323,10 @@ def nearest(
 
     Parameters
     ----------
-    geom : Geometry, GeometryArray, or iterable of Geometry or None
+    geom : Geometry, GeometryArray, Features, or iterable of Geometry or None
         Query geometry or one query per sequence row. Missing rows produce
         missing result groups and retain their logical positions.
-    values : Geometry, GeometryArray, or iterable of geometry-like values or None
+    values : Geometry, GeometryArray, Features, or iterable of geometry-like values or None
         Candidate geometries to index and search.
     k : int, default 1
         Number of nearest neighbors to return per query; ``0`` returns no
@@ -22385,7 +22416,7 @@ def join(
 
     Parameters
     ----------
-    left, right : Geometry, GeometryArray, or iterable of geometry-like values or None
+    left, right : Geometry, GeometryArray, Features, or iterable of geometry-like values or None
         The two geometry collections to join. Missing rows produce no pairs;
         their original row positions are preserved in every returned id.
     predicate : str
@@ -23238,7 +23269,7 @@ def symmetric_difference(
 def coverage_is_valid(
     values: Polygon
     | MultiPolygon
-    | GeometryArray[Polygon | MultiPolygon]
+    | _NativeGeometryColumn[Polygon | MultiPolygon]
     | Iterable[_ArealLike | None],
     *,
     gap_width: float = 0.0,
@@ -23313,7 +23344,7 @@ def coverage_is_valid(
 def coverage_invalid_edges(
     values: Polygon
     | MultiPolygon
-    | GeometryArray[Polygon | MultiPolygon]
+    | _NativeGeometryColumn[Polygon | MultiPolygon]
     | Iterable[_ArealLike],
     *,
     gap_width: float = 0.0,
@@ -23322,7 +23353,8 @@ def coverage_invalid_edges(
 ) -> GeometryArray[LineString | MultiLineString]: ...
 @overload
 def coverage_invalid_edges(
-    values: GeometryArray[Polygon | MultiPolygon | None] | Iterable[_ArealLike | None],
+    values: _NativeGeometryColumn[Polygon | MultiPolygon | None]
+    | Iterable[_ArealLike | None],
     *,
     gap_width: float = 0.0,
     metric: Literal['cartesian'] | Sphere | None = None,
@@ -23383,7 +23415,7 @@ def coverage_invalid_edges(
 def coverage_simplify(
     values: Polygon
     | MultiPolygon
-    | GeometryArray[Polygon | MultiPolygon]
+    | _NativeGeometryColumn[Polygon | MultiPolygon]
     | Iterable[_ArealLike],
     tolerance: float,
     *,
@@ -23394,7 +23426,8 @@ def coverage_simplify(
 ) -> GeometryArray[Polygon | MultiPolygon]: ...
 @overload
 def coverage_simplify(
-    values: GeometryArray[Polygon | MultiPolygon | None] | Iterable[_ArealLike | None],
+    values: _NativeGeometryColumn[Polygon | MultiPolygon | None]
+    | Iterable[_ArealLike | None],
     tolerance: float,
     *,
     method: SimplifyMethod = 'vw',
@@ -23476,31 +23509,37 @@ def coverage_simplify(
 
 @overload
 def polygonize_all(
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     diagnostics: Literal[False] = False,
 ) -> GeometryArray[Polygon]: ...
 @overload
 def polygonize_all(
-    values: Geometry | GeometryArray[Geometry] | Iterable[_GeometryLike],
+    values: Geometry | _NativeGeometryColumn[Geometry] | Iterable[_GeometryLike],
     *,
     diagnostics: Literal[True],
 ) -> PolygonizeResult[Never]: ...
 @overload
 def polygonize_all(
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     diagnostics: Literal[True],
 ) -> PolygonizeResult[None]: ...
 @overload
 def polygonize_all(
-    values: Geometry | GeometryArray[Geometry] | Iterable[_GeometryLike],
+    values: Geometry | _NativeGeometryColumn[Geometry] | Iterable[_GeometryLike],
     *,
     diagnostics: bool,
 ) -> GeometryArray[Polygon] | PolygonizeResult[Never]: ...
 @overload
 def polygonize_all(
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     diagnostics: bool,
 ) -> GeometryArray[Polygon] | PolygonizeResult[None]:
@@ -23561,7 +23600,7 @@ def polygonize_all(
 def coverage_union_all(
     values: Polygon
     | MultiPolygon
-    | GeometryArray[Polygon | MultiPolygon | None]
+    | _NativeGeometryColumn[Polygon | MultiPolygon | None]
     | Iterable[_ArealLike | None],
 ) -> Polygon | MultiPolygon:
     """Union a polygonal *coverage* into one geometry by dissolving shared edges.
@@ -23619,7 +23658,7 @@ def coverage_union_all(
 def coverage_clean(
     values: Polygon
     | MultiPolygon
-    | GeometryArray[Polygon | MultiPolygon]
+    | _NativeGeometryColumn[Polygon | MultiPolygon]
     | Iterable[_ArealLike],
     *,
     grid_size: float = 0.0,
@@ -23630,7 +23669,8 @@ def coverage_clean(
 ) -> GeometryArray[Polygon | MultiPolygon]: ...
 @overload
 def coverage_clean(
-    values: GeometryArray[Polygon | MultiPolygon | None] | Iterable[_ArealLike | None],
+    values: _NativeGeometryColumn[Polygon | MultiPolygon | None]
+    | Iterable[_ArealLike | None],
     *,
     grid_size: float = 0.0,
     gap_width: float = 0.0,
@@ -23728,7 +23768,7 @@ def coverage_clean(
 def union_all(
     values: Point
     | MultiPoint
-    | GeometryArray[Point | MultiPoint | None]
+    | _NativeGeometryColumn[Point | MultiPoint | None]
     | Iterable[Point | MultiPoint | None],
     *,
     grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
@@ -23736,7 +23776,9 @@ def union_all(
 ) -> Point | MultiPoint: ...
 @overload
 def union_all(
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
     origin: GridOrigin = (0.0, 0.0),
@@ -23803,7 +23845,7 @@ def union_all(
 def intersection_all(
     values: Point
     | MultiPoint
-    | GeometryArray[Point | MultiPoint | None]
+    | _NativeGeometryColumn[Point | MultiPoint | None]
     | Iterable[Point | MultiPoint | None],
     *,
     grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
@@ -23811,7 +23853,9 @@ def intersection_all(
 ) -> Point | MultiPoint: ...
 @overload
 def intersection_all(
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
     origin: GridOrigin = (0.0, 0.0),
@@ -23877,7 +23921,7 @@ def intersection_all(
 def symmetric_difference_all(
     values: Point
     | MultiPoint
-    | GeometryArray[Point | MultiPoint | None]
+    | _NativeGeometryColumn[Point | MultiPoint | None]
     | Iterable[Point | MultiPoint | None],
     *,
     grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
@@ -23885,7 +23929,9 @@ def symmetric_difference_all(
 ) -> Point | MultiPoint: ...
 @overload
 def symmetric_difference_all(
-    values: Geometry | GeometryArray[Geometry | None] | Iterable[_GeometryLike | None],
+    values: Geometry
+    | _NativeGeometryColumn[Geometry | None]
+    | Iterable[_GeometryLike | None],
     *,
     grid_size: _FloatScalarInput | tuple[float, float] | Iterable[float] = 0.0,
     origin: GridOrigin = (0.0, 0.0),
@@ -24092,8 +24138,9 @@ def from_wkt(
         If a nonzero SRID is unresolved, ``epoch`` is set without ``crs``, or
         PostGIS geography cannot derive an effective payload CRS.
     TypeError
-        If ``srids`` is not a mapping from integer identifiers to CRS values, or
-        ``left``/``smaller`` is requested without ``model`` or complete ``space``.
+        If ``srids`` is not a mapping from integer identifiers to CRS values,
+        ``left``/``smaller`` is requested without ``model`` or complete ``space``,
+        or the input is a fixed-width NumPy ``S`` or ``V`` array.
     GeometryError
         If ``epoch`` is not a finite decimal year,
         ``model`` or ``convention`` is unsupported, the convention conflicts
@@ -24361,6 +24408,9 @@ def from_wkb(
     The (E)WKB format does not carry a coordinate epoch and one does not
     survive a WKB round-trip; ``epoch=`` attaches it as frame metadata (as
     with ``GeometryArray``), and Arrow interchange preserves it on export.
+    Build NumPy batches from the original bytes with ``dtype=object`` or use a
+    list. The fixed-width ``S`` dtype strips trailing NUL bytes on row access;
+    fixed-width ``V`` may include padding instead of preserving payload lengths.
 
     See Also
     --------
@@ -24700,12 +24750,18 @@ def _mvt_encode_layer(
 def _mvt_decode_local(
     data: object, layers: list[str] | None = None, properties: list[str] | None = None
 ) -> dict[str, tuple[Features, int]]: ...
-def _mvt_validate_layer(
+def _mvt_layer_payload(
     geometries: GeometryArray[Geometry | None],
     properties: _FeaturePropertyRows,
     ids: Sequence[FeatureId],
     extent: int,
-) -> None: ...
+) -> _MVTLayerPayload: ...
+
+@final
+class _MVTLayerPayload:
+    """Name-independent validated output of an immutable local feature snapshot."""
+    def encode(self, name: str) -> bytes: ...
+
 def _mvt_validate_inputs(
     geometries: GeometryArray[Geometry | None],
     properties: _FeaturePropertyRows,
@@ -24738,7 +24794,9 @@ class _MVTCoverageSource:
     ) -> list[int]: ...
 
 def _mvt_prepare_grid(
-    sources: Sequence[_MVTOriginalSource] | _MVTCoverageSource,
+    sources: Sequence[_MVTOriginalSource]
+    | _MVTCoverageSource
+    | GeometryArray[Geometry | None],
     bounds: tuple[float, float, float, float] | None,
     tile: tuple[int, int, int] | None,
     extent: int,
@@ -24748,6 +24806,7 @@ def _mvt_prepare_grid(
     tolerance: float,
     douglas_peucker: bool,
     row_offset: int = 0,
+    target: Space | None = None,
 ) -> tuple[GeometryArray[Geometry], list[int]]: ...
 def _mvt_locate_grid(
     geometries: GeometryArray[Geometry],
@@ -24780,6 +24839,13 @@ def _restore_arrow_column(
     schema: object, chunks: tuple[object, ...]
 ) -> _ArrowColumn: ...
 def _restore_arrow_value(schema: object, data: object) -> ArrowValue: ...
+
+_FEATURE_PROPERTY_FLAGS: tuple[int, int, int, int, int, int, int, int]
+
+def _feature_property_flags(values: Iterable[Any]) -> int: ...
+def _snapshot_feature_column(
+    values: Iterable[Any], name: str, expected: int
+) -> tuple[tuple[Any, ...], int]: ...
 def _snapshot_feature_value(value: object, path: str) -> Any: ...
 def _snapshot_feature_rows(
     values: Iterable[Mapping[str, Any] | None], expected: int
@@ -24811,7 +24877,9 @@ class _FeaturePropertyRows(Sequence[Mapping[str, Any] | None]):
     ) -> _FeaturePropertyRows: ...
     def _broadcast_shallow_size(self) -> int | None: ...
     @staticmethod
-    def from_columns(columns: dict[str, Any], len: int) -> _FeaturePropertyRows: ...
+    def from_columns(
+        columns: dict[str, Any], len: int, summaries: dict[str, int] | None = None
+    ) -> _FeaturePropertyRows: ...
     @staticmethod
     def concatenate(parts: list[_FeaturePropertyRows]) -> _FeaturePropertyRows: ...
     def _compact(self) -> _FeaturePropertyRows: ...
@@ -24835,8 +24903,12 @@ class _FeaturePropertyRows(Sequence[Mapping[str, Any] | None]):
     def with_columns(self, additions: _FeaturePropertyRows) -> _FeaturePropertyRows: ...
     def mutable_rows(self) -> tuple[dict[str, Any] | None, ...]: ...
     def _projection_snapshot(self) -> tuple[str, ...] | None: ...
-    def _column_snapshot(self, *, detach: bool = True) -> dict[str, Any] | None: ...
-    def _mixed_snapshot(self, *, detach: bool = True) -> Any: ...
+    def _column_snapshot(
+        self, *, detach: bool = True, classify: bool = False
+    ) -> dict[str, Any] | None: ...
+    def _mixed_snapshot(
+        self, *, detach: bool = True, classify: bool = False
+    ) -> Any: ...
 
 def _expose_feature_value(value: Any) -> Any: ...
 def _thaw_feature_value(value: Any) -> Any: ...
@@ -25382,7 +25454,7 @@ def require(
 ) -> _GeometryT: ...
 @overload
 def require(
-    value: GeometryArray[_GeometryRowT],
+    value: _NativeGeometryColumn[_GeometryRowT],
     *,
     space: Space | None = None,
     crs: CrsInput | None = None,
@@ -26739,7 +26811,7 @@ def crs_transform_bounds(
 
 @overload
 def geohash_cover(
-    geom: GeometryArray[Geometry] | Iterable[Geometry],
+    geom: _GeometryBatch[Geometry],
     precision: int,
     *,
     cell_rule: CellRule = 'overlap',
@@ -26747,7 +26819,7 @@ def geohash_cover(
 ) -> ListArray[CellArray[GeohashCell]]: ...
 @overload
 def geohash_cover(
-    geom: GeometryArray[Geometry | None] | Iterable[Geometry | None],
+    geom: _GeometryBatch[Geometry | None],
     precision: int,
     *,
     cell_rule: CellRule = 'overlap',
@@ -26817,14 +26889,14 @@ def geohash_cover(
 
 @overload
 def geohash_cells(
-    values: GeometryArray[Point] | Iterable[Point] | _CoordinateMatrix | FloatInput,
+    values: _GeometryBatch[Point] | _CoordinateMatrix | FloatInput,
     lat: FloatInput | None = None,
     *,
     precision: _IntInput,
 ) -> CellArray[GeohashCell]: ...
 @overload
 def geohash_cells(
-    values: GeometryArray[Point | None] | Iterable[Point | None],
+    values: _GeometryBatch[Point | None],
     lat: None = None,
     *,
     precision: _IntInput,
@@ -26833,8 +26905,9 @@ def geohash_cells(
 
     Parameters
     ----------
-    values : GeometryArray of Point, iterable of Point or None, coordinate matrix, or float
-        Point geometries (``None`` makes a missing cell), a coordinate matrix
+    values : GeometryArray or Features of Point, iterable of Point or None, coordinate matrix, or float
+        Point geometries (``None`` makes a missing cell; empty points are rejected),
+        a coordinate matrix
         with at least two columns, or WGS84 longitudes. Iterable points must
         share one CRS and epoch; projected point inputs are reprojected to
         WGS84. Coordinate matrices use only X and Y, ignoring extra ordinates.
@@ -26872,7 +26945,7 @@ def geohash_cells(
     """
 
 def geohash_bounding_cell(
-    value: Geometry | GeometryArray[Geometry | None] | Iterable[float],
+    value: Geometry | _NativeGeometryColumn[Geometry | None] | Iterable[float],
 ) -> GeohashCell:
     """Return the deepest single geohash cell containing a geometry or lon/lat bounds.
 
@@ -26910,7 +26983,7 @@ def geohash_bounding_cell(
 
 @overload
 def tile_cover(
-    geom: GeometryArray[Geometry] | Iterable[Geometry],
+    geom: _GeometryBatch[Geometry],
     zoom: int,
     *,
     cell_rule: CellRule = 'overlap',
@@ -26918,7 +26991,7 @@ def tile_cover(
 ) -> ListArray[CellArray[Tile]]: ...
 @overload
 def tile_cover(
-    geom: GeometryArray[Geometry | None] | Iterable[Geometry | None],
+    geom: _GeometryBatch[Geometry | None],
     zoom: int,
     *,
     cell_rule: CellRule = 'overlap',
@@ -26991,14 +27064,14 @@ def tile_cover(
 
 @overload
 def tile_cells(
-    values: GeometryArray[Point] | Iterable[Point] | _CoordinateMatrix | FloatInput,
+    values: _GeometryBatch[Point] | _CoordinateMatrix | FloatInput,
     lat: FloatInput | None = None,
     *,
     zoom: _IntInput,
 ) -> CellArray[Tile]: ...
 @overload
 def tile_cells(
-    values: GeometryArray[Point | None] | Iterable[Point | None],
+    values: _GeometryBatch[Point | None],
     lat: None = None,
     *,
     zoom: _IntInput,
@@ -27007,8 +27080,9 @@ def tile_cells(
 
     Parameters
     ----------
-    values : GeometryArray of Point, iterable of Point or None, coordinate matrix, or float
-        Point geometries (``None`` makes a missing cell), a coordinate matrix
+    values : GeometryArray or Features of Point, iterable of Point or None, coordinate matrix, or float
+        Point geometries (``None`` makes a missing cell; empty points are rejected),
+        a coordinate matrix
         with at least two columns, or WGS84 longitudes. Iterable points must
         share one CRS and epoch; projected point inputs are reprojected to
         WGS84. Coordinate matrices use only X and Y, ignoring extra ordinates.
@@ -27053,7 +27127,7 @@ def tile_cells(
     """
 
 def tile_bounding_cell(
-    value: Geometry | GeometryArray[Geometry | None] | Iterable[float],
+    value: Geometry | _NativeGeometryColumn[Geometry | None] | Iterable[float],
 ) -> Tile:
     """Return the deepest single tile containing a geometry or lon/lat bounds.
 
@@ -27102,11 +27176,11 @@ def pluscode_encode(
 ) -> str: ...
 @overload
 def pluscode_encode(
-    value: GeometryArray[Point], lat: None = None, *, length: _IntScalar = 10
+    value: _NativeGeometryColumn[Point], lat: None = None, *, length: _IntScalar = 10
 ) -> list[str]: ...
 @overload
 def pluscode_encode(
-    value: GeometryArray[Point | None],
+    value: _NativeGeometryColumn[Point | None],
     lat: None = None,
     *,
     length: _IntScalar = 10,
@@ -27150,7 +27224,7 @@ def pluscode_encode(
 
     Parameters
     ----------
-    value : Point, GeometryArray, or float
+    value : Point, GeometryArray, Features, or float
         The point(s) to encode, or a bare longitude.
     lat : float, optional
         Latitude when ``value`` is a longitude.
@@ -27398,14 +27472,14 @@ def osm_shortlink_encode(
 ) -> str: ...
 @overload
 def osm_shortlink_encode(
-    value: GeometryArray[Point],
+    value: _NativeGeometryColumn[Point],
     lat: None = None,
     *,
     zoom: _IntScalar = 16,
 ) -> list[str]: ...
 @overload
 def osm_shortlink_encode(
-    value: GeometryArray[Point | None],
+    value: _NativeGeometryColumn[Point | None],
     lat: None = None,
     *,
     zoom: _IntScalar = 16,
@@ -27448,7 +27522,7 @@ def osm_shortlink_encode(
 
     Parameters
     ----------
-    value : Point, GeometryArray, or float
+    value : Point, GeometryArray, Features, or float
         The point(s) to encode, or a bare longitude.
     lat : float, optional
         Latitude when ``value`` is a longitude.
@@ -27524,7 +27598,7 @@ def osm_shortlink_location(
 
 @overload
 def h3_cover(
-    geom: GeometryArray[Geometry] | Iterable[Geometry],
+    geom: _GeometryBatch[Geometry],
     resolution: int,
     *,
     cell_rule: CellRule = 'overlap',
@@ -27532,7 +27606,7 @@ def h3_cover(
 ) -> ListArray[CellArray[H3Cell]]: ...
 @overload
 def h3_cover(
-    geom: GeometryArray[Geometry | None] | Iterable[Geometry | None],
+    geom: _GeometryBatch[Geometry | None],
     resolution: int,
     *,
     cell_rule: CellRule = 'overlap',
@@ -27606,14 +27680,14 @@ def h3_cover(
 
 @overload
 def h3_cells(
-    values: GeometryArray[Point] | Iterable[Point] | _CoordinateMatrix | FloatInput,
+    values: _GeometryBatch[Point] | _CoordinateMatrix | FloatInput,
     lat: FloatInput | None = None,
     *,
     resolution: _IntInput,
 ) -> CellArray[H3Cell]: ...
 @overload
 def h3_cells(
-    values: GeometryArray[Point | None] | Iterable[Point | None],
+    values: _GeometryBatch[Point | None],
     lat: None = None,
     *,
     resolution: _IntInput,
@@ -27622,8 +27696,9 @@ def h3_cells(
 
     Parameters
     ----------
-    values : GeometryArray of Point, iterable of Point or None, coordinate matrix, or float
-        Point geometries (``None`` makes a missing cell), a coordinate matrix
+    values : GeometryArray or Features of Point, iterable of Point or None, coordinate matrix, or float
+        Point geometries (``None`` makes a missing cell; empty points are rejected),
+        a coordinate matrix
         with at least two columns, or WGS84 longitudes. Iterable points must
         share one CRS and epoch; projected point inputs are reprojected to
         WGS84. Coordinate matrices use only X and Y, ignoring extra ordinates.
@@ -27662,7 +27737,7 @@ def h3_cells(
     """
 
 def h3_bounding_cell(
-    value: Geometry | GeometryArray[Geometry | None] | Iterable[float],
+    value: Geometry | _NativeGeometryColumn[Geometry | None] | Iterable[float],
 ) -> H3Cell:
     """Return the deepest single H3 cell containing a geometry or lon/lat bounds.
 
@@ -27738,7 +27813,7 @@ def h3_base_cells() -> CellArray[H3Cell]:
 
 @overload
 def s2_cover(
-    geom: GeometryArray[Geometry] | Iterable[Geometry],
+    geom: _GeometryBatch[Geometry],
     level: int | None = None,
     *,
     target_cells: int = 8,
@@ -27750,7 +27825,7 @@ def s2_cover(
 ) -> ListArray[CellArray[S2Cell]]: ...
 @overload
 def s2_cover(
-    geom: GeometryArray[Geometry | None] | Iterable[Geometry | None],
+    geom: _GeometryBatch[Geometry | None],
     level: int | None = None,
     *,
     target_cells: int = 8,
@@ -27852,14 +27927,14 @@ def s2_cover(
 
 @overload
 def s2_cells(
-    values: GeometryArray[Point] | Iterable[Point] | _CoordinateMatrix | FloatInput,
+    values: _GeometryBatch[Point] | _CoordinateMatrix | FloatInput,
     lat: FloatInput | None = None,
     *,
     level: _IntInput,
 ) -> CellArray[S2Cell]: ...
 @overload
 def s2_cells(
-    values: GeometryArray[Point | None] | Iterable[Point | None],
+    values: _GeometryBatch[Point | None],
     lat: None = None,
     *,
     level: _IntInput,
@@ -27868,8 +27943,9 @@ def s2_cells(
 
     Parameters
     ----------
-    values : GeometryArray of Point, iterable of Point or None, coordinate matrix, or float
-        Point geometries (``None`` makes a missing cell), a coordinate matrix
+    values : GeometryArray or Features of Point, iterable of Point or None, coordinate matrix, or float
+        Point geometries (``None`` makes a missing cell; empty points are rejected),
+        a coordinate matrix
         with at least two columns, or WGS84 longitudes. Iterable points must
         share one CRS and epoch; projected point inputs are reprojected to
         WGS84. Coordinate matrices use only X and Y, ignoring extra ordinates.
@@ -27907,7 +27983,7 @@ def s2_cells(
     """
 
 def s2_bounding_cell(
-    value: Geometry | GeometryArray[Geometry | None] | Iterable[float],
+    value: Geometry | _NativeGeometryColumn[Geometry | None] | Iterable[float],
 ) -> S2Cell:
     """Return the deepest S2 cell that **provably** contains a geometry's lon/lat bounding box.
 

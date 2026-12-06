@@ -195,15 +195,10 @@ def _dataframe_values(series: Any) -> Any:
     """Keep native dense columns bulk; normalize pandas null sentinels."""
     import pandas as pd
 
-    values = (
+    return (
         series.to_numpy(dtype=object, na_value=None)
         if pd.api.types.is_extension_array_dtype(series.dtype) and series.isna().any()
         else series.to_numpy()
-    )
-    if values.dtype.kind != 'O':
-        return values
-    return tuple(
-        None if value is pd.NA or value is pd.NaT else value for value in values
     )
 
 
@@ -248,16 +243,18 @@ def to_geopandas(
         return values.to_geopandas()
     with _geopandas_import():
         import geopandas as gpd
-    from gometry._lib import _ArrowColumn
     from gometry._types import Features
 
     if isinstance(values, Features):
         _require_planar_geometry(values.geometries)
+        import pandas as pd
+
         from gometry._feature_arrow import _property_columns
+        from gometry._feature_columns import property_column
 
         features = values
         geometry_name = features._geometry_name
-        columns = _property_columns(features)
+        columns = _property_columns(features, classify=True)
         if geometry_name in columns:
             raise GeometryError(
                 f'geometry column {geometry_name!r} conflicts with a property'
@@ -265,15 +262,11 @@ def to_geopandas(
         for name, column_values in columns.items():
             if isinstance(column_values, GeometryArray):
                 columns[name] = to_geopandas(column_values)
-            elif isinstance(column_values, _ArrowColumn):
-                import pandas as pd
-
-                columns[name] = pd.Series(list(column_values), dtype=object)
+            else:
+                columns[name] = property_column(pd, column_values, 'pandas', name)
         if features._id_column is not None:
             if features._id_column in columns or features._id_column == geometry_name:
                 raise GeometryError('feature ID column conflicts with another column')
-            import pandas as pd
-
             columns[features._id_column] = pd.Series(list(features.ids), dtype=object)
         columns[geometry_name] = to_geopandas(features.geometries)
         frame = gpd.GeoDataFrame(columns, geometry=geometry_name)

@@ -13,9 +13,8 @@ use crate::py::cells::input::geometry_iterable_array;
 use crate::py::cells::{Bound, GridKind, Point, Py, PyAny, PyCellArray, PyResult, Python, Shape};
 use crate::py::errors::{GeometryError, InvalidGeometryError};
 use crate::py::list_array::ListArray;
-use crate::{
-    Bounds, PyGeometry, Typed, exact_geometry, exact_geometry_array, expected_geometry_or_array,
-};
+use crate::py::support::native_geometry_column;
+use crate::{Bounds, PyGeometry, Typed, exact_geometry, expected_geometry_or_array};
 
 /// Resolve a bounding-cell query into validated lon/lat bounds: a Geometry
 /// or `GeometryArray` (grid input policy — non-WGS84 frames reproject), or a
@@ -98,8 +97,8 @@ pub(super) fn bounding_query_region(value: &Bound<'_, PyAny>) -> PyResult<Boundi
             },
         );
     }
-    if let Some(array) = exact_geometry_array(value) {
-        let array = array.clone();
+    if let Some(column) = native_geometry_column(value)? {
+        let array = column.array().clone();
         let model = array.frame.model();
         let result = value.py().detach(move || {
             let admission = match GridSourceAdmission::new_for_array(&array) {
@@ -240,8 +239,8 @@ fn grid_cover_dispatch_inner<'py>(
         });
         return result?.into_py_any(py);
     }
-    let array = match exact_geometry_array(geom) {
-        Some(array) => Some(array.clone()),
+    let array = match native_geometry_column(geom)? {
+        Some(column) => Some(column.array().clone()),
         None => geometry_iterable_array(geom, false, "GeometryArray")?,
     };
     let Some(array) = array else {

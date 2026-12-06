@@ -19,6 +19,7 @@ use crate::py::arrow_c::values::snapshot_arrow_array;
 use crate::py::functions::bulk_rows::{
     SridBulkImport, StreamedSridRow, batch_bulk_srid, stream_bulk_srid,
 };
+use crate::py::numpy::reject_fixed_width_binary_array;
 use crate::py::space::{PySpace, parse_model};
 use crate::py::support;
 use crate::py::wire_crs::{
@@ -334,8 +335,9 @@ pub(crate) fn apply_wire_convention_to_array(
 ///     If a nonzero SRID is unresolved, ``epoch`` is set without ``crs``, or
 ///     PostGIS geography cannot derive an effective payload CRS.
 /// TypeError
-///     If ``srids`` is not a mapping from integer identifiers to CRS values, or
-///     ``left``/``smaller`` is requested without ``model`` or complete ``space``.
+///     If ``srids`` is not a mapping from integer identifiers to CRS values,
+///     ``left``/``smaller`` is requested without ``model`` or complete ``space``,
+///     or the input is a fixed-width NumPy ``S`` or ``V`` array.
 /// GeometryError
 ///     If ``epoch`` is not a finite decimal year,
 ///     ``model`` or ``convention`` is unsupported, the convention conflicts
@@ -512,6 +514,9 @@ pub(crate) fn from_wkt(
 /// The (E)WKB format does not carry a coordinate epoch and one does not
 /// survive a WKB round-trip; ``epoch=`` attaches it as frame metadata (as
 /// with ``GeometryArray``), and Arrow interchange preserves it on export.
+/// Build NumPy batches from the original bytes with ``dtype=object`` or use a
+/// list. The fixed-width ``S`` dtype strips trailing NUL bytes on row access;
+/// fixed-width ``V`` may include padding instead of preserving payload lengths.
 ///
 /// See Also
 /// --------
@@ -538,6 +543,7 @@ pub(crate) fn from_wkb(
     let context = import_context(crs, epoch, model, space, convention)?;
     let namespace = parse_srid_namespace(srids)?;
     let collect_namespace_srids = namespace.is_some();
+    reject_fixed_width_binary_array(data, "use dtype=object or a list of the original WKB bytes")?;
     if data.hasattr(pyo3::intern!(py, "__arrow_c_array__"))? && !crate::is_one_byte_buffer(data)? {
         let column = snapshot_arrow_array(py, data)?;
         let array = py

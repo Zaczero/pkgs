@@ -93,6 +93,94 @@ def test_one_shot_encoding_matches_explicit_preparation() -> None:
     assert direct_features.geometries.to_wkt() == explicit_features.geometries.to_wkt()
 
 
+def test_xyz_point_scan_keeps_gathered_attributes_and_unclipped_rows() -> None:
+    space = gm.Space(crs=4326)
+    geometry = gm.GeometryArray([
+        gm.Point(1, -1, space=space),
+        None,
+        gm.Point(130, -1, space=space),
+        gm.Point(2, -2, space=space),
+    ])
+    features = gm.Features(geometry, [{'rank': i} for i in range(4)], ids=range(4))[
+        [3, 1, 0, 3, 2]
+    ]
+    tile = gm.Tile(x=32, y=32, zoom=6)
+    for clip, ids in [(True, (3, 0, 3)), (False, (3, 0, 3, 2))]:
+        fast = gm.to_mvt(features, layer='places', tile=tile, buffer=0, clip=clip)
+        indexed = gm.to_mvt(
+            gm.MVTSource(features, buffer=0, clip=clip), layer='places', tile=tile
+        )
+        assert fast == indexed
+        result = gm.from_mvt(fast, layer='places').features
+        assert result.ids == ids
+        assert [feature.properties['rank'] for feature in result] == list(ids)
+
+
+@pytest.mark.parametrize('model', ['planar', 'chart', 'spherical'])
+def test_xyz_point_scan_preserves_wrapped_halo(
+    model: Literal['planar', 'chart', 'spherical'],
+) -> None:
+    features = gm.Features(
+        gm.points([179, -179, 176, -170], -1, space=gm.Space(crs=4326, model=model)),
+        ids=range(4),
+    )
+    tile = gm.Tile(x=0, y=32, zoom=6)
+    fast = gm.to_mvt(features, layer='places', tile=tile, buffer=2048)
+    indexed = gm.to_mvt(gm.MVTSource(features, buffer=2048), layer='places', tile=tile)
+    assert fast == indexed
+    result = gm.from_mvt(fast, layer='places').features
+    assert result.ids == (0, 1)
+    assert [feature.geometry.x for feature in result] == [-728, 728]
+
+
+def test_xyz_point_scan_preserves_affine_narrowing_at_grid_ties() -> None:
+    tie = 11.25
+    features = gm.Features(
+        gm.points(
+            [math.nextafter(tie, -math.inf), tie, math.nextafter(tie, math.inf), -tie],
+            0,
+            space=gm.Space(crs=4326),
+        ),
+        ids=range(4),
+    )
+    tile = gm.Tile(x=2, y=2, zoom=2)
+    fast = gm.to_mvt(features, layer='places', tile=tile, extent=4, buffer=1)
+    indexed = gm.to_mvt(
+        gm.MVTSource(features, extent=4, buffer=1), layer='places', tile=tile
+    )
+    assert fast == indexed
+    decoded = gm.from_mvt(fast, layer='places').features
+    assert decoded.ids == (0, 1, 2, 3)
+    assert decoded.geometries.to_wkt() == [
+        'POINT (0 0)',
+        'POINT (1 0)',
+        'POINT (1 0)',
+        'POINT (0 0)',
+    ]
+
+
+def test_xyz_point_scan_defers_poles_and_exact_seam_aliases() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    features = gm.Features(
+        gm.points([0, 180, -179.9], [90, 84, 84], space=space), ids=range(3)
+    )
+    tile = gm.Tile(x=0, y=0, zoom=1)
+    fast = gm.to_mvt(features, layer='places', tile=tile, buffer=1)
+    indexed = gm.to_mvt(gm.MVTSource(features, buffer=1), layer='places', tile=tile)
+    assert fast == indexed
+    assert gm.from_mvt(fast, layer='places').features.ids == (1, 2)
+    with pytest.raises(gm.GeometryError, match='finite Web Mercator'):
+        gm.to_mvt(features, layer='places', tile=tile, clip=False)
+
+
+def test_local_layer_renaming_does_not_change_its_validated_payload() -> None:
+    original = gm.from_mvt(INDEPENDENT_TILE, layer='stations')
+    validated = gm.MVTLayer(original.features)
+    for name in ['stations', '🚉' * 40, '']:
+        assert gm.to_mvt(validated, layer=name) == gm.to_mvt(original, layer=name)
+    assert gm.to_mvt(validated, layer='stations') == INDEPENDENT_TILE
+
+
 def test_local_layer_rejects_fractional_geometry_and_invalid_ids() -> None:
     with pytest.raises(gm.GeometryError):
         gm.MVTLayer(gm.Features([gm.Point(0.5, 2)]))
@@ -343,3 +431,33 @@ def test_adjacent_frames_keep_a_shared_line_boundary_anchor() -> None:
         gm.intersection(east.features.geometries[0], east_edge).to_wkt()
         == 'POINT (0 4)'
     )
+
+
+@pytest.mark.parametrize('option', ['clip', 'drop_zm'])
+def test_prepare_identifies_the_non_boolean_flag(option: str) -> None:
+    features = gm.Features([gm.Point(1, 1)])
+    frame = gm.TileBounds((0, 0, 2, 2))
+    with pytest.raises(TypeError, match=rf'^{option} must be boolean$'):
+        gm.mvt_prepare(features, frame=frame, **{option: 0})
+
+
+def test_encode_distinguishes_invalid_and_missing_layer_names() -> None:
+    local = gm.MVTLayer(gm.Features([gm.Point(1, 1)]))
+    with pytest.raises(TypeError, match='requires layer='):
+        gm.to_mvt(local)
+    with pytest.raises(TypeError, match='layer must be a string'):
+        gm.to_mvt(local, layer=1)
+
+
+def test_prepare_without_clipping_bypasses_index_nomination() -> None:
+    space = gm.Space(crs=3857, model='planar')
+    frame = gm.TileBounds((0, 0, 2, 2), space=space)
+    features = gm.Features(
+        gm.points([1, 3], [1, 1], space=space),
+        ids=[41, 52],
+    )
+    source = gm.MVTSource(features, target_space=space, extent=2, buffer=0)
+    assert gm.mvt_prepare(source, frame=frame).features.ids == (41,)
+    unclipped = gm.mvt_prepare(source.with_options(clip=False), frame=frame)
+    assert unclipped.features.ids == (41, 52)
+    assert unclipped.features.geometries.to_wkt() == ['POINT (1 1)', 'POINT (3 1)']

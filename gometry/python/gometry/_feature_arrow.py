@@ -7,6 +7,11 @@ import sys
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from gometry._arrow import _pyarrow
+from gometry._feature_columns import (
+    ExportColumn,
+    arrow_property_column,
+    property_column,
+)
 from gometry._lib import (
     Geometry,
     GeometryArray,
@@ -638,13 +643,7 @@ def _row_columns(rows: Sequence[Mapping[str, Any] | None]) -> dict[str, list[Any
 def _id_array(pa: Any, ids: Sequence[str | int | float | None]) -> Any:
     if isinstance(ids, _FeaturePropertyColumn):
         values = ids._snapshot(detach=False)
-        if isinstance(values, _ArrowColumn):
-            return _pyarrow_column(pa, values)
-        return (
-            values
-            if isinstance(values, (pa.Array, pa.ChunkedArray))
-            else pa.array(values)
-        )
+        return property_column(pa, values, 'arrow', '')
     kind: type[int | float | str] | None = None
     minimum = 0
     maximum = 0
@@ -675,32 +674,37 @@ def _id_array(pa: Any, ids: Sequence[str | int | float | None]) -> Any:
     return pa.array(ids, type=pa.string())
 
 
-def _pyarrow_column(pa: Any, column: _ArrowColumn) -> Any:
-    values = pa.chunked_array([pa.array(chunk) for chunk in column._chunks()])
-    indices = column._indices()
-    return (
-        values if indices is None else values.take(pa.array(indices, type=pa.int64()))
-    )
-
-
-def _property_columns(features: Features) -> dict[str, Any]:
-    mixed = features._properties._mixed_snapshot(detach=False)
-    if mixed is not None:
-        base_columns, rows, groups, projection = mixed
-        columns = dict(base_columns) if base_columns is not None else _row_columns(rows)
-        for group in groups:
-            columns.update(group)
-    else:
-        snapshot = features._properties._column_snapshot(detach=False)
+def _property_columns(features: Features, *, classify: bool = False) -> dict[str, Any]:
+    mixed = features._properties._mixed_snapshot(detach=False, classify=classify)
+    if mixed is None:
+        snapshot = features._properties._column_snapshot(
+            detach=False, classify=classify
+        )
         if snapshot is not None:
-            return snapshot
+            return _with_export_facts(snapshot) if classify else snapshot
         columns = _row_columns(features._geojson_properties())
         projection = features._properties._projection_snapshot()
+    else:
+        base_columns, rows, groups, projection = mixed
+        columns = (
+            _row_columns(rows)
+            if base_columns is None
+            else (_with_export_facts(base_columns) if classify else dict(base_columns))
+        )
+        for group in groups:
+            columns.update(_with_export_facts(group) if classify else group)
     if projection is not None:
         return {
             name: columns[name] if name in columns else [None] * len(features)
             for name in projection
         }
+    return columns
+
+
+def _with_export_facts(columns: dict[str, Any]) -> dict[str, Any]:
+    for name, column in columns.items():
+        if isinstance(column, tuple):
+            columns[name] = ExportColumn(*column)
     return columns
 
 
@@ -717,7 +721,7 @@ def to_arrow(
         geometry=geometry,
         id_column=id_column,
         encoding=encoding,
-        columns=_property_columns(features),
+        columns=_property_columns(features, classify=True),
     )
 
 
@@ -762,17 +766,8 @@ def _feature_table(
                 if geometry_columns is None
                 else geometry_columns[name]
             )
-        elif isinstance(values, _ArrowColumn):
-            array = _pyarrow_column(pa, values)
-        elif isinstance(values, (pa.Array, pa.ChunkedArray)):
-            array = values
         else:
-            try:
-                array = pa.array(values)
-            except (TypeError, ValueError, OverflowError, pa.ArrowException) as error:
-                raise TypeError(
-                    f'cannot export property column {name!r}: {error}'
-                ) from error
+            array = arrow_property_column(pa, name, values)
         entries.append((name, array, name))
     if role_name is not None:
         entries.append((role_name, _id_array(pa, features.ids), features._id_column))

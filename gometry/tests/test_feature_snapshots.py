@@ -1,5 +1,6 @@
 """Feature values remain snapshots across import, export and caller mutation."""
 
+import io
 import json
 import pickle
 import weakref
@@ -888,3 +889,164 @@ def test_mapping_provider_keys_must_be_an_iterable_of_keys() -> None:
 
     with pytest.raises(TypeError, match=r'keys\(\)'):
         gm.Features(gm.GeometryArray([gm.Point(1, 2)]), properties=MappingProvider())
+
+
+@pytest.mark.parametrize('storage', ['rows', 'broadcast', 'columns', 'replacement'])
+def test_nullable_uint64_exports_exactly(storage: str) -> None:
+    pa = pytest.importorskip('pyarrow')
+    g = gm.points([1.0, 2.0], [3.0, 4.0])
+    rank = 2**64 - 1
+    f = gm.Features(g)
+    expected = [rank, None]
+    if storage == 'rows':
+        f = gm.Features(g, [{'rank': rank}, None])
+    elif storage == 'broadcast':
+        f = gm.Features(g, {'rank': rank})
+        expected = [rank, rank]
+    elif storage == 'columns':
+        f = gm.Features.from_columns(g, columns={'rank': iter(expected)})
+    else:
+        f = f.with_columns({'rank': expected})
+    assert f.to_arrow()['rank'].type == pa.uint64()
+    assert f.to_arrow()['rank'].to_pylist() == expected
+
+    stream = io.BytesIO()
+    f.to_geoparquet(stream)
+    assert list(gm.from_geoparquet(stream).column('rank')) == expected
+    if storage == 'columns':
+        stream = io.BytesIO()
+        g.to_geoparquet(stream, attributes={'rank': iter(expected)})
+        assert list(gm.from_geoparquet(stream).column('rank')) == expected
+
+
+@pytest.mark.parametrize('destination', ['pandas', 'geopandas', 'polars'])
+def test_dataframe_does_not_round_integers(destination: str) -> None:
+    pytest.importorskip(destination)
+    cols = {
+        'nullable': [2**64 - 1, None],
+        'mixed': [0.5, 2**53 + 1],
+        'unbounded': [2**140 + 1, None],
+        'both_signs': [-1, 2**64 - 1],
+    }
+    f = gm.Features.from_columns(gm.points([0, 1], [0, 2]), columns=cols)
+    frame = getattr(f, f'to_{destination}')()
+    for key, values in cols.items():
+        actual = frame[key].to_list()
+        assert actual == values
+        for got, want in zip(actual, values, strict=True):
+            if type(want) is int:
+                assert isinstance(got, (int, np.integer))
+                assert int(got) == want
+
+
+def test_feature_selection_uses_live_property_type_facts() -> None:
+    pa = pytest.importorskip('pyarrow')
+    g = gm.points([0, 1, 2, 3], [0, 2, 4, 6])
+    original = gm.Features.from_columns(g, columns={'n': [-1, 2**64 - 1, None, 1]})
+    for selected in (original[1:3], original[[2, 1]][[1, 0]]):
+        table = selected.select_columns(['n']).to_arrow()
+        assert table['n'].type == pa.uint64()
+        assert table['n'].to_pylist() == [2**64 - 1, None]
+    replaced = original.with_columns({'n': [11, 12, 13, 14]})
+    assert replaced.to_arrow()['n'].type == pa.int64()
+    assert replaced.to_arrow()['n'].to_pylist() == [11, 12, 13, 14]
+
+
+def test_arrow_property_and_id_export_from_byteswapped_numpy() -> None:
+    pa = pytest.importorskip('pyarrow')
+    swapped = '>' if np.little_endian else '<'
+    values = np.array([2**64 - 1, 0], dtype=f'{swapped}u8')
+    f = gm.Features.from_columns(
+        gm.points([0, 1], [0, 2]), columns={'rank': values}, ids=values
+    )[[1, 0]]
+    exported = f.to_arrow()
+    for name in ('rank', 'id'):
+        assert exported[name].type == pa.uint64()
+        assert exported[name].to_pylist() == [0, 2**64 - 1]
+    assert not values.dtype.isnative
+    assert list(f.column('rank')) == [0, 2**64 - 1]
+
+
+def test_numpy_temporal_arrow_export_is_exact_in_nested_and_typed_columns() -> None:
+    pa = pytest.importorskip('pyarrow')
+    f = gm.Features.from_columns(
+        gm.points([0, 1], [0, 2]),
+        columns={
+            'day': [np.datetime64('2026-01-01', 'D'), None],
+            'instant': [
+                {'values': [np.datetime64(1, 'ns'), np.datetime64('NaT', 'ns')]},
+                None,
+            ],
+            'multiplied': np.array([1, 'NaT'], dtype='datetime64[2s]'),
+        },
+    )
+    arrow = f.to_arrow()
+    assert arrow['day'].to_pylist() == [date(2026, 1, 1), None]
+    instants = arrow['instant'].chunk(0).field('values').values
+    assert instants.type == pa.timestamp('ns')
+    assert instants.cast(pa.int64()).to_pylist() == [1, None]
+    assert arrow['multiplied'].cast(pa.int64()).to_pylist() == [2, None]
+    stream = io.BytesIO()
+    f.to_geoparquet(stream)
+    restored = gm.from_geoparquet(stream).to_arrow()['instant'].chunk(0)
+    assert restored.field('values').values.cast(pa.int64()).to_pylist() == [1, None]
+    oversized = f.with_columns({'day': np.array([2**31, 'NaT'], dtype='datetime64[D]')})
+    with pytest.raises(TypeError, match=r"column 'day'.*signed 32-bit Date"):
+        oversized.to_arrow()
+
+
+def test_numpy_temporal_polars_export_uses_exact_units() -> None:
+    pl = pytest.importorskip('polars')
+    f = gm.Features(
+        gm.points([0, 1], [0, 2]),
+        [
+            {
+                'day': np.datetime64('2026-01-01', 'D'),
+                'duration': np.timedelta64(1, 'ns'),
+            },
+            None,
+        ],
+    )
+    frame = f.to_polars()
+    assert frame['day'].to_list() == [date(2026, 1, 1), None]
+    assert frame['duration'].dtype == pl.Duration('ns')
+    assert frame['duration'].to_physical().to_list() == [1, None]
+
+
+def test_nullable_dataframe_values_enter_through_all_feature_boundaries() -> None:
+    pd = pytest.importorskip('pandas')
+    gpd = pytest.importorskip('geopandas')
+    g = gm.points([0, 1], [0, 2])
+    values = pd.Series([2**64 - 1, None], dtype='UInt64')
+    f = gm.Features.from_columns(g, columns={'n': values}, ids=values)
+    assert list(f.column('n')) == list(f.ids) == [2**64 - 1, None]
+    assert list(f.with_columns({'n': values.array}).column('n')) == list(f.ids)
+    assert list(f.with_ids(values.array).ids) == list(f.ids)
+    feature = gm.Feature(g[0], properties={'n': pd.NaT, 'x': float('nan')}, id=pd.NA)
+    assert feature.id is None
+    assert feature.properties['n'] is None
+    assert np.isnan(feature.properties['x'])
+    frame = gpd.GeoDataFrame({'n': values}, geometry=gpd.points_from_xy([0, 1], [0, 2]))
+    assert list(gm.from_geopandas(frame).column('n')) == list(f.column('n'))
+
+
+def test_arrow_scalar_ids_match_arrow_columns() -> None:
+    pa = pytest.importorskip('pyarrow')
+    g = gm.points([0, 1], [0, 2])
+    ids = pa.array([2**64 - 1, None], type=pa.uint64())
+    assert list(gm.Features(g, ids=list(ids)).ids) == list(gm.Features(g, ids=ids).ids)
+    with pytest.raises(TypeError, match='feature ids'):
+        gm.Feature(g[0], id=pa.scalar(1, type=pa.timestamp('ns')))
+
+
+def test_arrow_property_does_not_narrow_unsupported_values() -> None:
+    pytest.importorskip('pyarrow')
+    g = gm.points([0, 1], [0, 2])
+    f = gm.Features.from_columns(g, columns={'n': [2**64 - 1, -1]})
+    with pytest.raises(TypeError, match=r"column 'n'.*single Arrow int64 or uint64"):
+        f.to_arrow()
+    if np.dtype(np.longdouble).itemsize <= 8:
+        return
+    f = f.with_columns({'n': [1, np.longdouble('1.000000000000000001')]})
+    with pytest.raises(TypeError, match=r"column 'n'.*extended-precision"):
+        f.to_arrow()

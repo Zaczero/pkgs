@@ -33,11 +33,12 @@ from gometry._lib import (
     _FeaturePropertyRows,
     _mvt_decode_local,
     _mvt_encode_layer,
+    _mvt_layer_payload,
     _mvt_locate_grid,
     _mvt_prepare_grid,
     _mvt_validate_inputs,
-    _mvt_validate_layer,
     _MVTCoverageSource,
+    _MVTLayerPayload,
     _MVTOriginalSource,
     box,
 )
@@ -58,12 +59,12 @@ class _TileOptions(TypedDict, total=False):
     buffer: SupportsIndex
     tolerance: FloatScalar | ScalarFloatArray
     method: Literal['vw', 'dp']
-    clip: bool
+    clip: bool | np.bool_
     on_collapse: Literal['omit', 'raise']
 
 
 class _PrepareOptions(_TileOptions, total=False):
-    drop_zm: bool
+    drop_zm: bool | np.bool_
 
 
 def _extent(value: SupportsIndex) -> int:
@@ -205,10 +206,11 @@ class TileBounds:
 class MVTLayer:
     """An immutable feature snapshot in an MVT-local integer grid."""
 
-    __slots__ = ('_extent', '_features')
+    __slots__ = ('_extent', '_features', '_payload')
 
     _extent: int
     _features: _MVTFeatures
+    _payload: _MVTLayerPayload | None
 
     def __init__(self, features: Features, *, extent: SupportsIndex = 4096) -> None:
         """Create a layer from geometry already in the local integer grid.
@@ -217,7 +219,8 @@ class MVTLayer:
         ----------
         features : Features
             Local geometries, supported scalar properties, and optional
-            unsigned integer IDs. Missing and empty geometries are omitted.
+            unsigned 64-bit integer IDs. Properties and IDs are validated
+            even for rows whose missing or empty geometries are omitted.
         extent : int, default 4096
             Positive integer width and height of the tile grid.
 
@@ -229,7 +232,7 @@ class MVTLayer:
         if not isinstance(features, Features):
             raise TypeError('MVTLayer requires Features')
         extent = _extent(extent)
-        _mvt_validate_layer(
+        payload = _mvt_layer_payload(
             features.geometries, features._properties, features.ids, extent
         )
         keep = ~(features.geometries.is_missing | features.geometries.is_empty)
@@ -237,12 +240,14 @@ class MVTLayer:
             features = features[keep]
         object.__setattr__(self, '_features', cast('_MVTFeatures', features))
         object.__setattr__(self, '_extent', extent)
+        object.__setattr__(self, '_payload', payload)
 
     @classmethod
     def _from_decoded(cls, features: Features, extent: int) -> MVTLayer:
         result = object.__new__(cls)
         object.__setattr__(result, '_features', cast('_MVTFeatures', features))  # ruff: ignore[unnecessary-dunder-call] — initialize immutable instance
         object.__setattr__(result, '_extent', extent)  # ruff: ignore[unnecessary-dunder-call] — initialize immutable instance
+        object.__setattr__(result, '_payload', None)  # ruff: ignore[unnecessary-dunder-call] — initialize immutable instance
         return result
 
     @property
@@ -505,16 +510,16 @@ def _policy(
     buffer: SupportsIndex = 64,
     tolerance: FloatScalar | ScalarFloatArray = 0,
     method: str = 'vw',
-    clip: bool = True,
+    clip: bool | np.bool_ = True,
     on_collapse: str = 'omit',
-    drop_zm: bool = False,
+    drop_zm: bool | np.bool_ = False,
 ) -> _Policy:
     extent = _extent(extent)
     buffer = _buffer(buffer)
-    if not isinstance(clip, (bool, np.bool_)) or not isinstance(
-        drop_zm, (bool, np.bool_)
-    ):
-        raise TypeError('clip and drop_zm must be boolean')
+    if not isinstance(clip, (bool, np.bool_)):
+        raise TypeError('clip must be boolean')
+    if not isinstance(drop_zm, (bool, np.bool_)):
+        raise TypeError('drop_zm must be boolean')
     if method not in ('vw', 'dp'):
         raise ValueError("method must be 'vw' or 'dp'")
     if on_collapse not in ('omit', 'raise'):
@@ -612,7 +617,7 @@ class MVTSource:
         features: Features | Iterable[Features],
         *,
         target_space: Space | None = None,
-        coverage: bool = False,
+        coverage: bool | np.bool_ = False,
         **options: Unpack[_PrepareOptions],
     ) -> None:
         """Snapshot and index a feature collection for repeated tile preparation.
@@ -628,10 +633,9 @@ class MVTSource:
         coverage : bool, default False
             Treat the source as a polygonal coverage and validate it jointly.
         **options
-            Preparation settings: ``extent`` (4096), ``buffer`` (64),
-            ``tolerance`` (0, in grid units), ``method`` (``'vw'`` by
-            default, or ``'dp'``), ``clip`` (True), ``on_collapse``
-            (``'omit'`` by default, or ``'raise'``), and ``drop_zm`` (False).
+            Settings described in ``mvt_prepare``. ``clip=False`` bypasses
+            this source's per-tile spatial selection as well as clipping,
+            so every source row is considered for each requested address.
 
         Returns
         -------
@@ -726,7 +730,8 @@ class MVTSource:
         ----------
         **options
             Replacement ``extent``, ``buffer``, ``tolerance``, ``method``,
-            ``clip``, or ``on_collapse`` settings.
+            ``clip``, or ``on_collapse`` settings (see ``mvt_prepare``).
+            ``clip=False`` disables per-tile spatial selection and clipping.
 
         Returns
         -------
@@ -801,22 +806,52 @@ def mvt_prepare(
     frame : TileBounds
         Custom tile frame.
     **options
-        Preparation settings for ordinary features: ``extent`` (4096),
-        ``buffer`` (64), ``tolerance`` (0, in grid units), ``method`` (``'vw'``
-        by default, or ``'dp'``), ``clip`` (True), ``on_collapse`` (``'omit'``
-        by default, or ``'raise'``), and ``drop_zm`` (False). An ``MVTSource``
-        owns its settings and does not accept per-call options.
+        An ``MVTSource`` owns its settings and does not accept per-call
+        options. For ordinary features the options are:
+
+        - ``extent``: positive unsigned 32-bit grid size, default 4096.
+        - ``buffer``: nonnegative integer clipping margin in grid units, default 64.
+        - ``tolerance``: finite nonnegative scalar simplification tolerance
+          in grid units, default 0 (no simplification).
+        - ``method``: ``'vw'`` (Visvalingam-Whyatt, default) or ``'dp'``
+          (Douglas-Peucker).
+        - ``clip``: boolean, default True. Clip to the tile plus its buffer.
+          False retains encodable out-of-buffer geometry from preselected
+          rows. On an ``MVTSource``, False also bypasses per-tile spatial
+          selection.
+        - ``on_collapse``: ``'omit'`` (default) or ``'raise'`` when grid
+          preparation collapses a component.
+        - ``drop_zm``: boolean, default False. Allow the tile to discard
+          Z and M after conversion.
 
     Returns
     -------
     MVTLayer
         Prepared local integer geometry and aligned properties and IDs.
 
+    Raises
+    ------
+    TypeError
+        For incompatible arguments, non-boolean flags, or unsupported
+        property or ID types.
+    ValueError
+        If the simplification method, collapse policy, tolerance, or a
+        property string is invalid.
+    OverflowError
+        If an integer property does not fit in the MVT wire range.
+    CRSError
+        If the source and tile Spaces do not admit coordinate conversion.
+    GeometryError
+        For out-of-range extent or buffer, unsupported input geometry, or
+        geometry that cannot be represented on the tile grid.
+
     Notes
     -----
     Coordinate conversion uses the original geometry's Space and a positional
-    objective of 0.1 continuous grid units for this tile, before integer rounding
-    and optional simplification. ``drop_zm=True`` permits Z/M loss in the tile;
+    objective of 0.1 continuous grid units for this tile. Coordinates round to
+    the nearest integer, with exact ties toward positive infinity, before
+    optional simplification. Properties and IDs are checked before omission
+    of missing or empty geometries. ``drop_zm=True`` permits Z/M loss in the tile;
     physical source Z still participates in coordinate conversion.
     """
     if (tile is None) == (frame is None):
@@ -856,6 +891,12 @@ def _prepare_layer(
     **options: Unpack[_TileOptions],
 ) -> MVTLayer:
     """Prepare one batch, retaining global diagnostics and local row selectors."""
+    direct_target = None
+    native_sources: (
+        GeometryArray[Geometry | None]
+        | tuple[_MVTOriginalSource, ...]
+        | _MVTCoverageSource
+    )
     if isinstance(features, MVTSource):
         if options:
             raise TypeError('an MVTSource owns its preparation settings')
@@ -871,14 +912,21 @@ def _prepare_layer(
         geometry_column = data.geometry_column
     else:
         policy = _policy(**options)
-        native_sources = (
-            _capture_source_batch(
-                features,
-                target,
-                drop_zm=policy.drop_zm,
-                row_offset=row_offset,
-            ),
-        )
+        if tile is not None:
+            _validate_features(
+                features, drop_zm=policy.drop_zm, coverage=False, row_offset=row_offset
+            )
+            native_sources = features.geometries
+            direct_target = target
+        else:
+            native_sources = (
+                _capture_source_batch(
+                    features,
+                    target,
+                    drop_zm=policy.drop_zm,
+                    row_offset=row_offset,
+                ),
+            )
         properties = features._properties
         ids = cast('Sequence[int | None]', features.ids)
         id_column = features._id_column
@@ -900,6 +948,7 @@ def _prepare_layer(
         policy.tolerance,
         policy.method == 'dp',
         row_offset,
+        direct_target,
     )
     selected_rows = tuple(selected)
     selected_features = Features._from_property_rows(
@@ -1002,14 +1051,18 @@ def from_mvt(
     Parameters
     ----------
     data : buffer
-        Uncompressed MVT bytes.
+        One uncompressed byte buffer. Decompress compressed tile data first.
     layer : str or None
         Select one named layer and return it directly.
     layers : iterable of str or None
         Select named layers, returning a mapping. Mutually exclusive with
-        ``layer``; if both are omitted, all layers are returned.
+        ``layer``; if both are omitted, all layers are returned. Pass a
+        sequence such as ``["places"]``, not a bare string. Repeated names
+        are selected once.
     properties : iterable of str or None, default None
-        Property names to retain, or ``None`` for all properties.
+        Property names to retain, or ``None`` for all properties. Unknown
+        fields are skipped and repeated names are selected once. Pass an
+        iterable of names, not a bare string.
     tile : Tile or None
         Locate geometries in an XYZ tile. Mutually exclusive with ``frame``.
     frame : TileBounds or None
@@ -1040,6 +1093,8 @@ def from_mvt(
         If decoded geometry is invalid.
     ParseError
         If the vector tile is malformed.
+    KeyError
+        If a requested layer does not exist.
     """
     if layer is not None and layers is not None:
         raise TypeError('layer and layers are mutually exclusive')
@@ -1174,17 +1229,32 @@ def to_mvt(
         Custom tile frame, mutually exclusive with ``tile``.
     **options
         Preparation settings for ordinary features; see ``mvt_prepare``.
-        Local layers and indexed sources do not accept per-call settings.
+        Use ``clip=False`` for preselected ordinary features that may lie
+        outside the buffered tile. Preparation rounds exact half-grid ties
+        toward positive infinity. Local layers and indexed sources do not
+        accept per-call settings; an indexed source owns its clipping policy.
 
     Returns
     -------
     bytes
         Uncompressed MVT data.
+
+    Raises
+    ------
+    TypeError
+        For invalid layer arguments or unsupported property or ID types.
+    OverflowError
+        If an integer property does not fit in the MVT wire range.
+    GeometryError
+        If input cannot be represented on the tile grid. See
+        ``mvt_prepare`` for preparation errors.
     """
     layers: Mapping[str, MVTLayer | Features | MVTSource | Iterable[Features]]
     if not isinstance(values, Mapping):
-        if not isinstance(layer, str):
+        if layer is None:
             raise TypeError('a single layer requires layer= as its name')
+        if not isinstance(layer, str):
+            raise TypeError('layer must be a string')
         layers = {layer: values}
     else:
         if layer is not None:
@@ -1219,6 +1289,9 @@ def to_mvt(
             value = mvt_prepare(value, frame=frame, **options)
         else:
             raise TypeError('choose exactly one tile or frame')
+        if type(value) is MVTLayer and value._payload is not None:
+            parts.append(value._payload.encode(name))
+            continue
         features = value.features
         parts.append(
             _mvt_encode_layer(

@@ -29,6 +29,7 @@ use crate::py::functions::bulk_rows::stream_geometry_values;
 use crate::py::functions::geometry_io;
 use crate::py::numpy::{int64_array, is_numpy_ndarray, object_array};
 use crate::py::space::{PySpace, declared_space};
+use crate::py::support::native_geometry_column;
 use crate::py::vectors::Groups;
 use crate::py::viz;
 
@@ -151,7 +152,8 @@ impl PyGeometryArray {
     ///
     /// Parameters
     /// ----------
-    /// values : iterable of Geometry, Buffer, Mapping, or None
+    /// values : GeometryArray, Features, or iterable of Geometry, Buffer, Mapping, or None
+    ///     A ``Features`` collection supplies its native geometry column and Space.
     ///     One native geometry, WKB buffer, GeoJSON mapping, or object exposing
     ///     ``__geo_interface__`` per input position; ``None`` marks a missing
     ///     row.
@@ -185,7 +187,8 @@ impl PyGeometryArray {
             ));
         }
         let selected = space.map(|space| &space.value);
-        if let Some(array) = crate::exact_geometry_array(values) {
+        if let Some(column) = native_geometry_column(values)? {
+            let array = column.array();
             return match selected {
                 Some(space) => {
                     Ok(array.retag_frame(space.compatible(&array.frame, "GeometryArray")?))

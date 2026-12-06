@@ -2,7 +2,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 
 use crate::boundary::metadata;
-use crate::geometry::Shape;
+use crate::geometry::GeometryKind;
 use crate::geometry::storage::ValidityMask;
 use crate::{PyGeometryArray, finite_coordinate_required};
 
@@ -24,6 +24,9 @@ pub(super) fn geometry_iterable_array(
 }
 
 pub(super) fn point_cell_input(values: &Bound<'_, PyAny>) -> PyResult<Option<PointCellInput>> {
+    use crate::boundary::input::reject_complex_array;
+
+    reject_complex_array(values, "values")?;
     let Some(items) = collect_iterable(values)? else {
         return Ok(None);
     };
@@ -84,7 +87,7 @@ fn geometry_array_from_items(
         }
         let geometry = crate::exact_geometry(&item)
             .expect("recognized geometry collection contains a Geometry");
-        if point_only && !matches!(geometry.shape.shape(), Shape::Point(_)) {
+        if point_only && GeometryKind::of(geometry.shape.shape()) != GeometryKind::Point {
             return Err(PyTypeError::new_err(format!(
                 "point cell input row {row} must be a Point geometry"
             )));

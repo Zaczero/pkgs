@@ -246,7 +246,7 @@ impl JsonValueError {
         }
     }
 
-    fn into_geojson_py_err(self) -> PyErr {
+    pub(crate) fn into_geojson_py_err(self) -> PyErr {
         match self {
             Self::NonFinite => crate::io::IoError::geojson("JSON number must be finite").into(),
             Self::NonStringKey => {
@@ -343,7 +343,7 @@ fn python_json_type_summary(
     value: &Bound<'_, PyAny>,
     depth: usize,
 ) -> Result<Value, JsonValueError> {
-    validate_python_json_value_inner(value, depth, MAX_JSON_NESTING, true)?;
+    validate_python_json_value_inner(value, depth, MAX_JSON_NESTING)?;
     if value.is_none() {
         return Ok(Value::Null);
     }
@@ -396,7 +396,7 @@ fn py_to_json_value_mapping(
                 "crs" | "type" | "coordinates" | "geometries" | "geometry" | "features" | "bbox"
             )
         {
-            validate_python_json_value_inner(&val, depth.wrapping_add(1), MAX_JSON_NESTING, true)?;
+            validate_python_json_value_inner(&val, depth.wrapping_add(1), MAX_JSON_NESTING)?;
             continue;
         }
         let child_projection = match projection {
@@ -520,14 +520,9 @@ fn validate_python_json_value_inner(
     value: &Bound<'_, PyAny>,
     depth: usize,
     depth_limit: usize,
-    check_number_range: bool,
 ) -> Result<(), JsonValueError> {
     if depth > depth_limit {
-        return Err(if depth_limit == crate::geometry::MAX_NESTING {
-            JsonValueError::FeatureDataNestingLimit
-        } else {
-            JsonValueError::NestingLimit(depth_limit)
-        });
+        return Err(JsonValueError::NestingLimit(depth_limit));
     }
     if value.is_none() || value.cast::<PyBool>().is_ok() || value.cast::<PyString>().is_ok() {
         return Ok(());
@@ -537,40 +532,24 @@ fn validate_python_json_value_inner(
             if key.cast::<PyString>().is_err() {
                 return Err(JsonValueError::NonStringKey);
             }
-            validate_python_json_value_inner(
-                &item,
-                depth.wrapping_add(1),
-                depth_limit,
-                check_number_range,
-            )?;
+            validate_python_json_value_inner(&item, depth.wrapping_add(1), depth_limit)?;
         }
         return Ok(());
     }
     if let Ok(list) = value.cast::<PyList>() {
         for item in list.iter() {
-            validate_python_json_value_inner(
-                &item,
-                depth.wrapping_add(1),
-                depth_limit,
-                check_number_range,
-            )?;
+            validate_python_json_value_inner(&item, depth.wrapping_add(1), depth_limit)?;
         }
         return Ok(());
     }
     if let Ok(tuple) = value.cast::<PyTuple>() {
         for item in tuple.iter() {
-            validate_python_json_value_inner(
-                &item,
-                depth.wrapping_add(1),
-                depth_limit,
-                check_number_range,
-            )?;
+            validate_python_json_value_inner(&item, depth.wrapping_add(1), depth_limit)?;
         }
         return Ok(());
     }
     if value.cast::<PyInt>().is_ok() {
-        if check_number_range
-            && value.extract::<i64>().is_err()
+        if value.extract::<i64>().is_err()
             && value.extract::<u64>().is_err()
             && !json_integer_float(value)?.is_finite()
         {
@@ -594,13 +573,156 @@ pub(crate) fn validate_geojson_json_value(
     value: &Bound<'_, PyAny>,
     depth_limit: usize,
 ) -> PyResult<()> {
-    validate_python_json_value_inner(value, 0, depth_limit, true)
+    validate_python_json_value_inner(value, 0, depth_limit)
         .map_err(JsonValueError::into_geojson_py_err)
 }
 
-pub(crate) fn validate_geojson_feature_side_data(value: &Bound<'_, PyAny>) -> PyResult<()> {
-    validate_python_json_value_inner(value, 0, crate::geometry::MAX_NESTING, false)
-        .map_err(JsonValueError::into_geojson_py_err)
+/// Publish detached, JSON-only property objects for the mapping protocol,
+/// json.dumps, and Python mapping ingress. Type dispatch both admits the
+/// value and publishes it: there is no separate validation pass. Foreign
+/// mappings are admitted through the same keystone as geometry mappings.
+/// Feature snapshots use plain dictionaries and tuples; tuples become lists.
+/// Neither Decimal, binary, temporal, nor geometry leaves are coerced.
+pub(crate) fn geojson_feature_properties<'py>(
+    value: &Bound<'py, PyAny>,
+    row: usize,
+    emitting: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    if value.is_none() {
+        return Ok(value.clone());
+    }
+    let foreign;
+    let dict = if let Ok(dict) = value.cast_exact::<PyDict>() {
+        dict
+    } else {
+        foreign = mapping_as_dict(value)?.ok_or_else(|| {
+            if emitting {
+                GeometryError::new_err("feature properties must be a mapping or None")
+            } else {
+                crate::io::validate_geojson_feature_properties(crate::io::GeoJsonMemberKind::Other)
+                    .expect_err("non-mapping Feature properties are rejected")
+                    .into()
+            }
+        })?;
+        &foreign
+    };
+    let output = PyDict::new(value.py());
+    for (key, value) in dict.iter() {
+        let check = || -> Result<(), JsonValueError> {
+            geojson_property_key(&key)?;
+            output.set_item(&key, geojson_property_value(&value, 1)?)?;
+            Ok(())
+        };
+        if let Err(error) = check() {
+            return Err(located_property_error(&key, row, emitting, error)?);
+        }
+    }
+    Ok(output.into_any())
+}
+
+#[cold]
+fn located_property_error(
+    key: &Bound<'_, PyAny>,
+    row: usize,
+    emitting: bool,
+    error: JsonValueError,
+) -> PyResult<PyErr> {
+    let error = error.into_geojson_py_err();
+    let message = geojson_property_error(
+        row,
+        &key.repr()?.to_string(),
+        &error.value(key.py()).str()?.to_string(),
+    );
+    Ok(if emitting {
+        GeometryError::new_err(message)
+    } else {
+        parse_error(message, crate::error::ParseFormat::GeoJson)
+    })
+}
+
+fn geojson_property_key(key: &Bound<'_, PyAny>) -> Result<(), JsonValueError> {
+    key.cast::<PyString>()
+        .map_err(|_| JsonValueError::NonStringKey)?
+        .to_str()?;
+    Ok(())
+}
+
+fn geojson_property_value<'py>(
+    value: &Bound<'py, PyAny>,
+    depth: usize,
+) -> Result<Bound<'py, PyAny>, JsonValueError> {
+    if depth > crate::geometry::MAX_NESTING {
+        return Err(JsonValueError::FeatureDataNestingLimit);
+    }
+    if let Ok(dict) = value.cast_exact::<PyDict>() {
+        return geojson_property_dict(dict, depth);
+    }
+    if let Ok(tuple) = value.cast::<PyTuple>() {
+        return geojson_property_list(value.py(), tuple.iter(), depth);
+    }
+    if let Ok(list) = value.cast::<PyList>() {
+        return geojson_property_list(value.py(), list.iter(), depth);
+    }
+    if let Ok(text) = value.cast::<PyString>() {
+        // CPython can hold lone surrogates that the GeoJSON decoder rejects.
+        text.to_str()?;
+    } else if let Ok(number) = value.cast::<PyFloat>() {
+        validate_finite_json_number(number.value())?;
+    } else if value.cast::<PyInt>().is_ok() {
+        // json.dumps and int(text) respect Python's configurable maximum
+        // decimal digit count. Only integers wider than 64 bits need a repr.
+        if value.extract::<i64>().is_err() && value.extract::<u64>().is_err() {
+            value
+                .py()
+                .get_type::<PyInt>()
+                .call_method1("__repr__", (value,))?;
+        }
+    } else if !value.is_none() {
+        if let Some(dict) = mapping_as_dict(value)? {
+            return geojson_property_dict(&dict, depth);
+        }
+        return Err(JsonValueError::UnsupportedType(
+            value.get_type().name()?.to_cow()?.into_owned(),
+        ));
+    }
+    Ok(value.clone())
+}
+
+fn geojson_property_dict<'py>(
+    source: &Bound<'py, PyDict>,
+    depth: usize,
+) -> Result<Bound<'py, PyAny>, JsonValueError> {
+    let output = PyDict::new(source.py());
+    for (key, value) in source.iter() {
+        geojson_property_key(&key)?;
+        output.set_item(key, geojson_property_value(&value, depth.wrapping_add(1))?)?;
+    }
+    Ok(output.into_any())
+}
+
+fn geojson_property_list<'py>(
+    py: Python<'py>,
+    values: impl Iterator<Item = Bound<'py, PyAny>>,
+    depth: usize,
+) -> Result<Bound<'py, PyAny>, JsonValueError> {
+    let values = values
+        .map(|value| geojson_property_value(&value, depth.wrapping_add(1)))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(PyList::new(py, values)?.into_any())
+}
+
+pub(crate) const fn validate_finite_json_number(value: f64) -> Result<(), JsonValueError> {
+    if value.is_finite() {
+        Ok(())
+    } else {
+        Err(JsonValueError::NonFinite)
+    }
+}
+
+pub(crate) fn geojson_property_error(row: usize, key_repr: &str, detail: &str) -> String {
+    format!(
+        "feature {row} property {key_repr}: {detail}; use a finite JSON value (objects must have string keys) or null"
+    )
 }
 
 pub(crate) fn py_to_json_value_classified(

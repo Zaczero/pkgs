@@ -52,10 +52,47 @@ pub(crate) struct Layer {
     pub version: Option<u32>,
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub(crate) struct Tile {
-    #[prost(message, repeated, tag = "3")]
-    pub layers: Vec<Layer>,
+/// A single named layer in a tile. The name precedes the already validated
+/// body on the wire, so callers can reuse the body without copying it.
+pub(super) struct NamedLayer<'a> {
+    name: &'a str,
+    body: &'a Layer,
+    payload_len: usize,
+}
+
+impl Layer {
+    pub(super) fn named<'a>(&'a self, name: &'a str) -> NamedLayer<'a> {
+        debug_assert!(self.name.is_none());
+        let body_len = self.encoded_len();
+        let payload_len = length_field_size(name.len()).wrapping_add(body_len);
+        NamedLayer {
+            name,
+            body: self,
+            payload_len,
+        }
+    }
+}
+
+/// The two length-delimited fields here (the tile's layer and the layer's
+/// name) each use a one-byte field key followed by a varint length.
+fn length_field_size(len: usize) -> usize {
+    len.wrapping_add(prost::length_delimiter_len(len))
+        .wrapping_add(1)
+}
+
+impl NamedLayer<'_> {
+    pub(super) fn encoded_len(&self) -> usize {
+        length_field_size(self.payload_len)
+    }
+
+    pub(super) fn encode(&self, buffer: &mut impl prost::bytes::BufMut) {
+        prost::encoding::encode_key(3, WireType::LengthDelimited, buffer);
+        prost::encoding::encode_varint(self.payload_len as u64, buffer);
+        prost::encoding::encode_key(1, WireType::LengthDelimited, buffer);
+        prost::encoding::encode_varint(self.name.len() as u64, buffer);
+        buffer.put_slice(self.name.as_bytes());
+        self.body.encode_raw(buffer);
+    }
 }
 
 #[derive(Clone, PartialEq, Message)]

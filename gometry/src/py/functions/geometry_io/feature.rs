@@ -2,7 +2,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use crate::geometry::space::Space;
-use crate::py::support::feature_type;
+use crate::py::feature_views::{FeaturePropertyRows, property_snapshot};
+use crate::py::support::{feature_type, geojson_feature_properties};
 use crate::{
     GeometryError, InvalidGeometryError, PyTypeError, Shape, exact_geometry, exact_geometry_array,
     geometry_type_err, mapping_as_dict, require_geojson_crs,
@@ -12,32 +13,15 @@ fn properties_value<'py>(
     py: Python<'py>,
     value: Option<&Bound<'py, PyAny>>,
     preserve_explicit_null: bool,
+    row: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
     let Some(value) = value else {
         return Ok(PyDict::new(py).into_any());
     };
-    if value.is_none() {
-        return if preserve_explicit_null {
-            Ok(py.None().into_bound(py))
-        } else {
-            Ok(PyDict::new(py).into_any())
-        };
+    if !preserve_explicit_null && value.is_none() {
+        return Ok(PyDict::new(py).into_any());
     }
-    // Shared keys()+seen copier (N4): accepts keys()-only ducks and rejects
-    // repeated-key streams immediately — never dict.update object-iteration.
-    let Some(out) = mapping_as_dict(value)? else {
-        return Err(GeometryError::new_err(
-            "feature properties must be a mapping or None",
-        ));
-    };
-    for key in out.keys().iter() {
-        if !key.is_instance_of::<PyString>() {
-            return Err(GeometryError::new_err(
-                "feature properties keys must be strings",
-            ));
-        }
-    }
-    Ok(out.into_any())
+    geojson_feature_properties(value, row, true)
 }
 
 fn set_feature_id(feature: &Bound<'_, PyDict>, value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
@@ -73,8 +57,9 @@ fn feature_dict<'py>(
     properties: Option<&Bound<'py, PyAny>>,
     id: Option<&Bound<'py, PyAny>>,
     preserve_explicit_null: bool,
+    row: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let properties = properties_value(py, properties, preserve_explicit_null)?;
+    let properties = properties_value(py, properties, preserve_explicit_null, row)?;
     let feature = PyDict::new(py);
     feature.set_item(pyo3::intern!(py, "type"), "Feature")?;
     if let Some(geometry) = geometry {
@@ -183,19 +168,6 @@ fn side_rows<'py>(
     )
 }
 
-fn materialize_feature<'py>(
-    py: Python<'py>,
-    geometry: Option<&Py<PyAny>>,
-    properties: Option<&Py<PyAny>>,
-    id: Option<&Py<PyAny>>,
-    preserve_explicit_null: bool,
-) -> PyResult<Bound<'py, PyDict>> {
-    let geometry = geometry.map(|text| text.bind(py));
-    let properties = properties.map(|value| value.bind(py));
-    let id = id.map(|value| value.bind(py));
-    feature_dict(py, geometry, properties, id, preserve_explicit_null)
-}
-
 enum FeatureGeometryRows {
     Array(crate::PyGeometryArray),
     Shapes(Vec<Option<(Shape, Space)>>),
@@ -266,7 +238,7 @@ pub(crate) fn _to_feature(
             }
             Some((
                 value.getattr("geometry")?,
-                value.call_method0("_geojson_property")?,
+                property_snapshot(&value.getattr("_properties")?)?,
                 value.getattr("id")?,
             ))
         },
@@ -297,7 +269,7 @@ pub(crate) fn _to_feature(
         .map(|text| geometry_from_json_text(py, text))
         .transpose()?;
     let geometry = geometry.as_ref().map(|text| text.bind(py));
-    Ok(feature_dict(py, geometry, properties, id, feature_values.is_some())?.unbind())
+    Ok(feature_dict(py, geometry, properties, id, feature_values.is_some(), 0)?.unbind())
 }
 
 /// Build a GeoJSON FeatureCollection from geometries and aligned side data.
@@ -364,7 +336,7 @@ pub(crate) fn _to_feature_collection(
         // Normalize Features once and call the private impl — do not re-enter
         // the public pyfunction.
         let feature_geometries = values.getattr("geometries")?;
-        let feature_properties = values.call_method0("_geojson_properties")?;
+        let feature_properties = values.getattr("_properties")?;
         let feature_ids = values.getattr("ids")?;
         return to_feature_collection_impl(
             py,
@@ -425,12 +397,20 @@ fn to_feature_collection_impl(
         (FeatureGeometryRows::Shapes(shapes), row_count)
     };
 
-    let properties = side_rows(
-        properties,
-        row_count,
-        "properties",
-        broadcast_properties.as_ref(),
-    )?;
+    let snapshot = properties
+        .and_then(|value| value.cast::<FeaturePropertyRows>().ok())
+        .map(Bound::borrow);
+    let mut supplied = if snapshot.is_none() {
+        side_rows(
+            properties,
+            row_count,
+            "properties",
+            broadcast_properties.as_ref(),
+        )?
+    } else {
+        Vec::new()
+    }
+    .into_iter();
     let ids = side_rows(ids, row_count, "ids", None)?;
     let geometry_texts = match geometry_rows {
         FeatureGeometryRows::Array(array) => serialize_array_feature_shapes(py, array)?,
@@ -438,19 +418,26 @@ fn to_feature_collection_impl(
     };
     let features = PyList::empty(py);
     debug_assert_eq!(geometry_texts.len(), row_count);
-    debug_assert_eq!(properties.len(), row_count);
     debug_assert_eq!(ids.len(), row_count);
-    for ((geometry_text, properties), id) in geometry_texts.into_iter().zip(properties).zip(ids) {
+    for (row, (geometry_text, id)) in geometry_texts.into_iter().zip(ids).enumerate() {
         let geometry = geometry_text
             .as_deref()
             .map(|text| geometry_from_json_text(py, text))
             .transpose()?;
-        let feature = materialize_feature(
+        let property = if let Some(snapshot) = &snapshot {
+            Some(snapshot.row_snapshot(py, row)?)
+        } else {
+            supplied
+                .next()
+                .expect("admitted property rows align with geometries")
+        };
+        let feature = feature_dict(
             py,
-            geometry.as_ref(),
-            properties.as_ref(),
-            id.as_ref(),
+            geometry.as_ref().map(|value| value.bind(py)),
+            property.as_ref().map(|value| value.bind(py)),
+            id.as_ref().map(|value| value.bind(py)),
             true,
+            row,
         )?;
         features.append(feature)?;
     }

@@ -1078,7 +1078,87 @@ pub(crate) struct TileGrid {
     world_span: Option<i64>,
 }
 
+/// Invocation-local grid policy for native point observations.
+pub(in crate::geometry) struct NativeTilePoints<'a> {
+    grid: &'a TileGrid,
+    buffer: &'a ExactRational,
+    publication: TileGrid,
+    clip: bool,
+    limits: Option<(GridCoordinate, GridCoordinate)>,
+}
+
+impl NativeTilePoints<'_> {
+    /// Use the shared certified grid placement; uncertain cases preserve the
+    /// original binary64 narrowing *before* rounding to an integer pixel.
+    pub(in crate::geometry) fn prepare(&self, native: Point) -> Result<Option<Shape>> {
+        if let (Some(x), Some(y)) = (
+            self.grid.x.certified(native.x),
+            self.grid.y.certified(-native.y),
+        ) {
+            // Certification uses binary64 interval endpoints. Binary64 rounding
+            // is monotone and cannot move an enclosed rational beyond them.
+            if !self.clip {
+                return grid_point([GridCoordinate::Small(x), GridCoordinate::Small(y)])
+                    .map(Shape::Point)
+                    .map(Some);
+            }
+            if let Some((GridCoordinate::Small(lower), GridCoordinate::Small(upper))) = &self.limits
+            {
+                if y < *lower || y > *upper {
+                    return Ok(None);
+                }
+                if let Some(period) = self.grid.world_span {
+                    // The clipped lattice starts at `lower`; all differences
+                    // and one period fit i128. Only the single-image case has
+                    // no optional copies to charge. The shared router owns all
+                    // multiple-image per-row accounting.
+                    let lower = i128::from(*lower);
+                    let upper = i128::from(*upper);
+                    let period = i128::from(period);
+                    let image =
+                        lower.wrapping_add(i128::from(x).wrapping_sub(lower).rem_euclid(period));
+                    if image > upper {
+                        return Ok(None);
+                    }
+                    if image.wrapping_add(period) > upper {
+                        let point = [
+                            GridCoordinate::Small(
+                                i64::try_from(image).expect("image is inside i64 clip limits"),
+                            ),
+                            GridCoordinate::Small(y),
+                        ];
+                        return grid_point(point).map(Shape::Point).map(Some);
+                    }
+                }
+            }
+        }
+        let [x, y] = self.grid.position_exact(
+            &ExactRational::from_f64(native.x),
+            &ExactRational::from_f64(native.y),
+        )?;
+        let narrowed = Shape::Point(Point::new_raw_xy(x.round()?, -y.round()?));
+        self.publication
+            .prepare_shape(&narrowed, self.buffer, self.clip, false)
+            .map(|(shape, _)| shape)
+    }
+}
+
 impl TileGrid {
+    /// Bind one point publication policy to this tile for a batch of records.
+    pub(in crate::geometry) fn native_tile_points<'a>(
+        &'a self,
+        buffer: &'a ExactRational,
+        clip: bool,
+    ) -> Result<NativeTilePoints<'a>> {
+        Ok(NativeTilePoints {
+            grid: self,
+            buffer,
+            publication: self.publication_grid(),
+            clip,
+            limits: self.pixel_limits(buffer, clip)?,
+        })
+    }
+
     /// Pixel adapter for an image already in `(tile X, -tile Y)` coordinates.
     ///
     /// Preserve the requested extent and periodic pixel span. Both affine axes
@@ -1444,6 +1524,20 @@ impl TileGrid {
         Ok((shape, false))
     }
 
+    fn pixel_limits(
+        &self,
+        buffer: &ExactRational,
+        clip: bool,
+    ) -> Result<Option<(GridCoordinate, GridCoordinate)>> {
+        if !clip {
+            return Ok(None);
+        }
+        Ok(Some((
+            GridCoordinate::from_exact(ceil_exact(&integer(0)?.try_subtract(buffer)?)?),
+            GridCoordinate::from_exact(floor_exact(&self.extent.try_add(buffer)?)?),
+        )))
+    }
+
     /// Clip and route completed point images before scalar pixel publication.
     fn prepare_point_pixels(
         &self,
@@ -1453,14 +1547,7 @@ impl TileGrid {
         budget: &mut ExpansionBudget,
     ) -> Result<Option<Shape>> {
         let mut output = Vec::with_capacity(points.size_hint().0);
-        let limits = if clip {
-            Some((
-                GridCoordinate::from_exact(ceil_exact(&integer(0)?.try_subtract(buffer)?)?),
-                GridCoordinate::from_exact(floor_exact(&self.extent.try_add(buffer)?)?),
-            ))
-        } else {
-            None
-        };
+        let limits = self.pixel_limits(buffer, clip)?;
         let period = self
             .world_span
             .filter(|_| clip)

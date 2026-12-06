@@ -30,6 +30,24 @@ selections, and boolean masks return [`Features`][gometry.Features], carrying
 the corresponding [`properties`][gometry.Features.properties] and
 [`ids`][gometry.Features.ids] with the [`geometries`][gometry.Features.geometries].
 
+## Property rows or columns
+
+Use one mapping per geometry, as above, when your data arrives as records.
+A single mapping passed to `properties=` is **one row shared by every
+geometry**. For example, `properties={"rank": [2, 1]}` gives both features
+the entire list as their `rank` value; it does not assign one rank per feature.
+
+If your data arrives as one array per attribute, use
+[`Features.from_columns`][gometry.Features.from_columns]:
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+points = gm.points([1, 2], [4, 5])
+places = gm.Features.from_columns(points, columns={"rank": [2, 1]})
+print(list(places.column("rank")))
+```
+
 ## Filter and update
 
 Compute a mask from the [`GeometryArray`][gometry.GeometryArray] with a free

@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
 import gometry as gm
+import numpy as np
 import pytest
 from gometry import _lib
 
@@ -976,3 +977,168 @@ def test_native_python_iterator_checks_signals() -> None:
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.parametrize(
+    'value',
+    [
+        pytest.param(1 + 2j, id='python-complex'),
+        pytest.param(np.complex64(1 + 2j), id='numpy-scalar'),
+        pytest.param(np.clongdouble(1 + 0j), id='numpy-zero-imaginary-scalar'),
+        pytest.param(np.array(1 + 2j), id='zero-dimensional'),
+        pytest.param(
+            np.array(np.complex64(1 + 2j), dtype=object), id='zero-dimensional-object'
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ('construct', 'argument'),
+    [
+        pytest.param(lambda x: gm.Point(x, 3), 'x', id='point'),
+        pytest.param(lambda x: gm.points(x, [3, 4]), 'x', id='points'),
+        pytest.param(lambda x: gm.box(x, 0, 3, 4), 'minx', id='box'),
+        pytest.param(
+            lambda x: gm.H3Cell(x, 3, resolution=5), 'longitude', id='h3-cell'
+        ),
+    ],
+)
+def test_complex_scalar_coordinates_are_rejected(value, construct, argument) -> None:
+    with pytest.raises(TypeError, match=rf'{argument}.*complex.*not supported'):
+        construct(value)
+
+
+@pytest.mark.parametrize(
+    'column',
+    [
+        pytest.param(np.array([1 + 2j], dtype=np.complex64), id='array'),
+        pytest.param(
+            np.array([0, 1 + 2j, 0], dtype='>c16')[1::2], id='strided-big-endian'
+        ),
+        pytest.param(np.array([np.complex64(1 + 2j)], dtype=object), id='object-array'),
+        pytest.param(memoryview(np.array([1 + 2j])), id='memoryview'),
+        pytest.param(
+            np.array([1 + 2j], dtype=np.dtype(np.clongdouble).newbyteorder('S')),
+            id='swapped-clongdouble',
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ('construct', 'argument'),
+    [
+        pytest.param(lambda c: gm.points(c, [3]), 'x', id='points'),
+        pytest.param(lambda c: gm.boxes(c, 0, 3, 4), 'minx', id='boxes'),
+        pytest.param(lambda c: gm.h3_cells(c, [3], resolution=5), 'lon', id='h3'),
+        pytest.param(lambda c: gm.s2_cells(c, [3], level=5), 'lon', id='s2'),
+        pytest.param(
+            lambda c: gm.geohash_cells(c, [3], precision=5), 'lon', id='geohash'
+        ),
+        pytest.param(lambda c: gm.tile_cells(c, [3], zoom=5), 'lon', id='tiles'),
+        pytest.param(lambda c: gm.points([1], [3], z=c), 'z', id='z-column'),
+        pytest.param(lambda c: gm.points([1], [3], m=c), 'm', id='m-column'),
+    ],
+)
+def test_complex_coordinate_columns_are_rejected(column, construct, argument) -> None:
+    with pytest.raises(TypeError, match=rf'{argument}.*complex.*not supported'):
+        construct(column)
+
+
+@pytest.mark.parametrize('dtype', [np.complex64, object])
+def test_complex_coordinate_matrix_is_not_cast_to_float(dtype) -> None:
+    matrix = np.array([[np.complex64(1 + 2j), 3], [4, 5]], dtype=dtype)
+    line = gm.LineString([(0, 0), (1, 1)])
+    with pytest.raises(TypeError, match=r'coordinate.*complex.*not supported'):
+        line.with_coordinates(matrix)
+    with pytest.raises(TypeError, match=r'coordinate.*complex.*not supported'):
+        line.map_coordinates(lambda _coords: matrix)
+    with pytest.raises(TypeError, match=r'coordinate.*complex.*not supported'):
+        gm.LineString(matrix)
+
+
+def test_empty_complex_coordinate_dtype_is_rejected() -> None:
+    with pytest.raises(TypeError, match=r'x.*complex.*not supported'):
+        gm.points(np.empty(0, dtype=np.complex64), np.empty(0))
+    matrix = np.empty((0, 2), dtype=np.complex64)
+    with pytest.raises(TypeError, match=r'x.*complex.*not supported'):
+        gm.points(matrix)
+    with pytest.raises(TypeError, match=r'coordinate.*complex.*not supported'):
+        gm.LineString(matrix)
+    with pytest.raises(TypeError, match=r'values.*complex.*not supported'):
+        gm.h3_cells(matrix, resolution=5)
+
+
+@pytest.mark.parametrize('error_type', [TypeError, RuntimeError])
+def test_coordinate_conversions_preserve_provider_exceptions(error_type) -> None:
+    failure = error_type('provider boom')
+
+    class FailingFloat:
+        def __float__(self):
+            raise failure
+
+    class FailingIndex:
+        def __index__(self):
+            raise failure
+
+    def check(value) -> None:
+        assert_same(lambda: gm.points(value, [3]), failure)
+        assert_same(lambda: gm.points(np.array([value], dtype=object), [3]), failure)
+        assert_same(lambda: gm.points(np.array(value, dtype=object), [3]), failure)
+        assert_same(lambda: gm.Point(value, 3), failure)
+
+    check(FailingFloat())
+    check(FailingIndex())
+
+
+def test_ndarray_provider_type_error_is_not_a_rank_diagnostic() -> None:
+    failure = TypeError('subclass conversion boom')
+
+    class FloatProvider(np.ndarray):
+        def __float__(self):
+            raise failure
+
+    assert_same(lambda: gm.points(np.array([1]).view(FloatProvider), [3]), failure)
+
+
+@pytest.mark.parametrize('byte_order', ['=', '>'])
+def test_float32_columns_preserve_strides_byte_order_and_all_ordinates(
+    byte_order,
+) -> None:
+    source = np.array([-0.0, 0.1, 25.25, 3.5], dtype=f'{byte_order}f4')
+    x, y = source[::2], memoryview(source[::-2])
+    z, m = np.broadcast_to(source[1], (2,)), source[1:3].copy()
+    result = gm.points(x, y, z=z, m=m)
+    expected = [
+        tuple(map(float, row)) for row in zip(x, source[::-2], z, m, strict=True)
+    ]
+    assert list(result.coords) == expected
+    assert np.signbit(result.coords.x[0])
+    source[:] = 99
+    assert list(result.coords) == expected
+
+
+def test_zero_dimensional_float_columns_broadcast_regardless_of_dtype() -> None:
+    actual = gm.points(
+        np.array(1, dtype=np.float64), [2, 3], z=np.array(4, dtype='>f4')
+    )
+    assert list(actual.coords) == [(1, 2, 4), (1, 3, 4)]
+
+
+@pytest.mark.parametrize(
+    'dtype',
+    ['i1', 'u1', 'i2', 'u2', 'i4', 'u4', 'i8', 'u8', 'f2', 'f4', 'f8', '?', 'O'],
+)
+def test_real_numpy_coordinate_dtypes_agree_across_constructors(dtype) -> None:
+    x = np.array([0, 1], dtype=dtype)
+    y = np.array([1, 0], dtype=dtype)
+    rows = [(0.0, 1.0), (1.0, 0.0)]
+    assert list(gm.points(x, y).coords) == rows
+    assert list(gm.points(np.column_stack((x, y))).coords) == rows
+    assert list(gm.LineString(x=x, y=y).coords) == rows
+    assert gm.boxes(x, y, 3, 4).to_wkt() == gm.boxes([0, 1], [1, 0], 3, 4).to_wkt()
+    assert list(gm.h3_cells(x, y, resolution=5)) == list(
+        gm.h3_cells([0, 1], [1, 0], resolution=5)
+    )
+
+
+def test_uint64_column_rounds_as_scalar_without_narrowing_to_signed() -> None:
+    x = np.array([2**64 - 1], dtype=np.uint64)
+    assert gm.points(x, [0])[0].x == gm.Point(x[0], 0).x == float(2**64 - 1)

@@ -13,10 +13,11 @@ use crate::py::index::{
     Bound, BoxedRows, GeometryArrayStorage, IndexEntry, IndexRows, PackedRowAddressing,
     PackedStore, PyAny, PyAnyMethods as _, PyGeometry, PyGeometryArray, PyResult, PySpatialIndex,
     Python, ShapeData, Space, StaticStrForest, StaticStrTree, bounds_envelope,
-    checked_index_handle_end, cover_count_exceptions, exact_geometry, exact_geometry_array,
+    checked_index_handle_end, cover_count_exceptions, exact_geometry,
     geodesic_pruning_requires_full_scan, index_bounds, index_envelopes, index_geographic_frame,
 };
 use crate::py::space::declared_space;
+use crate::py::support::native_geometry_column;
 
 pub(crate) fn spatial_index(
     mut items: Vec<PyGeometry>,
@@ -276,14 +277,17 @@ pub(crate) fn build_spatial_index(
     values: &Bound<'_, PyAny>,
     selected: Option<&Space>,
 ) -> PyResult<PySpatialIndex> {
-    let declared = bind_index_space(selected.cloned(), declared_space(values).cloned())?;
     if let Some(geometry) = exact_geometry(values) {
+        let declared = selected.cloned();
         return Ok(py.detach(|| spatial_index(vec![geometry.clone()], declared))?);
     }
-    if let Some(array) = exact_geometry_array(values) {
+    if let Some(column) = native_geometry_column(values)? {
+        let array = column.array();
+        bind_index_space(selected.cloned(), Some(array.frame.clone()))?;
         return Ok(py.detach(|| spatial_index_array(array))?);
     }
 
+    let declared = bind_index_space(selected.cloned(), declared_space(values).cloned())?;
     let raw_items = crate::collect_py_iter(values, Ok)?;
     if raw_items.iter().all(|item| !item.is_none()) {
         let items = crate::coerce_present_geometry_items(

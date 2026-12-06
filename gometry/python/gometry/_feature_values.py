@@ -72,6 +72,12 @@ def column_value(scalar: Any) -> Any:
     return scalar
 
 
+def pandas_missing(value: Any) -> bool:
+    """Recognize only pandas' missing singletons, never an actual float NaN."""
+    pd = sys.modules.get('pandas')
+    return pd is not None and (value is pd.NA or value is pd.NaT)
+
+
 def normalize_scalar(value: Any, path: str) -> tuple[Any, bool]:
     """Admit non-builtin scalar providers; container traversal stays native."""
     if isinstance(value, ArrowValue):
@@ -92,6 +98,8 @@ def normalize_scalar(value: Any, path: str) -> tuple[Any, bool]:
     if type(value) is Decimal:
         return value, True
     pa = sys.modules.get('pyarrow')
+    if pandas_missing(value):
+        return None, False
     if pa is not None and isinstance(value, pa.Scalar):
         check_arrow_type(pa, value.type, path)
         from gometry._lib import _snapshot_arrow_array

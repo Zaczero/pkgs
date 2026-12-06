@@ -393,8 +393,8 @@ fn materialize_text_features(py: Python<'_>, output: TextFeatureOutput) -> PyRes
     let mut properties = Vec::with_capacity(output.side_rows.len());
     let mut ids = Vec::with_capacity(output.side_rows.len());
     let mut key_intern: HashMap<String, Py<PyString>> = try_hash_map()?;
-    for (property, id) in output.side_rows {
-        let (property, id) = normalize_feature_side_data(py, property, id, &mut key_intern)?;
+    for (row, (property, id)) in output.side_rows.into_iter().enumerate() {
+        let (property, id) = normalize_feature_side_data(py, property, id, &mut key_intern, row)?;
         properties.push(property);
         ids.push(id);
     }
@@ -406,10 +406,11 @@ fn normalize_feature_side_data(
     property: FeatureSideData,
     id: FeatureSideData,
     key_intern: &mut HashMap<String, Py<PyString>>,
+    row: usize,
 ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
     let property = match property {
         FeatureSideData::Json(value) => {
-            feature_properties_raw_py(py, value.as_deref(), key_intern)?
+            feature_properties_raw_py(py, value.as_deref(), key_intern, row)?
         },
         FeatureSideData::Python(value) => value,
         FeatureSideData::Null => py.None(),
@@ -642,6 +643,7 @@ fn build_python_features(
                             py,
                             &item,
                             feature_geometry_path(FeaturePathKind::Collection, row),
+                            row,
                         )?;
                         reconcile_legacy_crs_detached(py, &feature, crs_for_rows.as_deref())?;
                         Ok(feature)
@@ -656,6 +658,7 @@ fn build_python_features(
                     py,
                     &data,
                     feature_geometry_path(FeaturePathKind::Single, 0),
+                    0,
                 )?;
                 reconcile_legacy_crs_detached(py, &feature, crs.as_deref())?;
                 let output = build_features(py, std::iter::once(Ok(feature)), crs, epoch, true)?;
@@ -702,8 +705,13 @@ fn build_python_features(
         |item, row| {
             let feature = python_input_row(py, item, row, row_crs.as_deref())?;
             has_feature |= feature.is_feature;
-            let (property, id) =
-                normalize_feature_side_data(py, feature.properties, feature.id, &mut key_intern)?;
+            let (property, id) = normalize_feature_side_data(
+                py,
+                feature.properties,
+                feature.id,
+                &mut key_intern,
+                row,
+            )?;
             properties.push(property);
             ids.push(id);
             Ok((feature.geometry, feature.geometry_path, feature.legacy_crs))
@@ -814,7 +822,7 @@ fn python_input_row(
         .ok_or_else(|| PyTypeError::new_err("each row must be a GeoJSON mapping"))?;
     let path = feature_geometry_path(FeaturePathKind::Sequence, row);
     match python_mapping_kind(&mapping)? {
-        Some(PythonFeatureKind::Feature) => python_feature_row_mapping(py, &mapping, path),
+        Some(PythonFeatureKind::Feature) => python_feature_row_mapping(py, &mapping, path, row),
         Some(PythonFeatureKind::Collection) => Err(feature_parse_error(
             "FeatureCollection cannot appear inside a row batch",
         )),
@@ -880,17 +888,19 @@ fn python_feature_row(
     py: Python<'_>,
     feature: &Bound<'_, PyAny>,
     geometry_path: String,
+    row: usize,
 ) -> PyResult<FeatureRow> {
     // keys()+seen copier (N4): accept keys()-only ducks, not only abc.Mapping.
     let feature = mapping_as_dict(feature)?
         .ok_or_else(|| feature_parse_error("each feature must be a mapping"))?;
-    python_feature_row_mapping(py, &feature, geometry_path)
+    python_feature_row_mapping(py, &feature, geometry_path, row)
 }
 
 fn python_feature_row_mapping(
     py: Python<'_>,
     feature: &Bound<'_, PyDict>,
     geometry_path: String,
+    row: usize,
 ) -> PyResult<FeatureRow> {
     validate_python_geojson_mapping_keys(feature)?;
     validate_python_geojson_extensions(feature, &[
@@ -928,7 +938,7 @@ fn python_feature_row_mapping(
         .get_item(pyo3::intern!(py, "geometry"))?
         .ok_or_else(|| feature_parse_error("each feature must have a geometry"))?;
     let properties =
-        python_feature_properties(py, feature.get_item(pyo3::intern!(py, "properties"))?)?;
+        python_feature_properties(py, feature.get_item(pyo3::intern!(py, "properties"))?, row)?;
     let id = python_feature_id(py, feature.get_item(pyo3::intern!(py, "id"))?)?;
     let legacy_crs = feature
         .get_item(pyo3::intern!(py, "crs"))?
@@ -952,6 +962,7 @@ fn python_feature_row_mapping(
 fn python_feature_properties(
     py: Python<'_>,
     value: Option<Bound<'_, PyAny>>,
+    row: usize,
 ) -> PyResult<Py<PyAny>> {
     let Some(value) = value else {
         io::validate_geojson_feature_properties(io::GeoJsonMemberKind::Missing)?;
@@ -961,18 +972,7 @@ fn python_feature_properties(
         io::validate_geojson_feature_properties(io::GeoJsonMemberKind::Null)?;
         return Ok(py.None());
     }
-    // Shared keys()+seen copier (N4): accepts keys()-only ducks and rejects
-    // repeated-key streams immediately — never dict.update object-iteration.
-    let Some(output) = mapping_as_dict(&value)? else {
-        return Err(
-            io::validate_geojson_feature_properties(io::GeoJsonMemberKind::Other)
-                .expect_err("non-mapping Feature properties are rejected")
-                .into(),
-        );
-    };
-    io::validate_geojson_feature_properties(io::GeoJsonMemberKind::Object)?;
-    support::validate_geojson_feature_side_data(output.as_any())?;
-    Ok(output.unbind().into())
+    Ok(support::geojson_feature_properties(&value, row, false)?.unbind())
 }
 
 fn python_feature_id(py: Python<'_>, value: Option<Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
@@ -1052,7 +1052,7 @@ fn build_features(
         };
 
         let (property, id) =
-            normalize_feature_side_data(py, row_properties, row_id, &mut key_intern)?;
+            normalize_feature_side_data(py, row_properties, row_id, &mut key_intern, row_index)?;
         properties.push(property);
         ids.push(id);
     }
@@ -1446,12 +1446,13 @@ fn feature_properties_raw_py(
     py: Python<'_>,
     value: Option<&RawValue>,
     key_intern: &mut HashMap<String, Py<PyString>>,
+    row: usize,
 ) -> PyResult<Py<PyAny>> {
     match value {
         None => Ok(PyDict::new(py).unbind().into()),
         Some(value) if value.get().trim() == "null" => Ok(py.None()),
         Some(value) if value.get().trim_start().starts_with('{') => {
-            raw_json_to_py(py, value, key_intern)
+            raw_json_to_py(py, value, key_intern, Some(row))
         },
         Some(_) => Err(feature_parse_error(
             "feature properties must be a mapping or None",
@@ -1471,7 +1472,7 @@ fn feature_id_raw_py(
     if text == "null" {
         return Ok(py.None());
     }
-    let result = raw_json_to_py(py, value, key_intern)?;
+    let result = raw_json_to_py(py, value, key_intern, None)?;
     let result = result.bind(py);
     if result.is_instance_of::<PyString>()
         || (!result.is_instance_of::<PyBool>() && result.is_instance_of::<PyInt>())
@@ -1495,12 +1496,14 @@ fn raw_json_to_py(
     py: Python<'_>,
     value: &RawValue,
     key_intern: &mut HashMap<String, Py<PyString>>,
+    feature_row: Option<usize>,
 ) -> PyResult<Py<PyAny>> {
     let mut parser = RawJsonToPy {
         py,
         text: value.get(),
         position: 0,
         key_intern,
+        feature_row,
     };
     let result = parser.parse_value(0)?;
     parser.skip_whitespace();
@@ -1518,6 +1521,7 @@ struct RawJsonToPy<'py, 'text, 'intern> {
     text: &'text str,
     position: usize,
     key_intern: &'intern mut HashMap<String, Py<PyString>>,
+    feature_row: Option<usize>,
 }
 
 impl<'text> RawJsonToPy<'_, 'text, '_> {
@@ -1624,7 +1628,24 @@ impl<'text> RawJsonToPy<'_, 'text, '_> {
             let key = self.parse_string()?;
             self.skip_whitespace();
             self.consume(b':')?;
-            let value = self.parse_value(depth.wrapping_add(1))?;
+            let value = match self.parse_value(depth.wrapping_add(1)) {
+                Err(error)
+                    if depth == 0
+                        && let Some(row) = self.feature_row =>
+                {
+                    let key_repr = PyString::new(self.py, key.as_ref()).repr()?;
+                    let detail = error.value(self.py).str()?;
+                    return Err(errors::parse_error(
+                        support::geojson_property_error(
+                            row,
+                            &key_repr.to_string(),
+                            &detail.to_string(),
+                        ),
+                        crate::error::ParseFormat::GeoJson,
+                    ));
+                },
+                value => value?,
+            };
             if let Some(entries) = &mut spilled {
                 entries.push((key, value));
             } else if prev_key.as_deref().is_none_or(|prev| prev < key.as_ref()) {
@@ -1806,9 +1827,9 @@ impl<'text> RawJsonToPy<'_, 'text, '_> {
         }
         let value = text
             .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .ok_or_else(|| self.invalid("number out of range"))?;
+            .map_err(|_| self.invalid("invalid JSON number"))?;
+        support::validate_finite_json_number(value)
+            .map_err(support::JsonValueError::into_geojson_py_err)?;
         Ok(value.into_pyobject(self.py)?.unbind().into())
     }
 }

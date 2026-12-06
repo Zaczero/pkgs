@@ -16,6 +16,43 @@ its rows, with [`crs`][gometry.SpatialIndex.crs] and
 iterable of `Geometry | None` rows. Missing query rows remain `None` groups
 and keep their original row positions.
 
+## Select features for a viewport
+
+Build a [`SpatialIndex`][gometry.SpatialIndex] once over the geometries in a
+[`Features`][gometry.Features] snapshot. For each viewport, query a
+rectangle in the same Space and use the returned handles to select aligned
+geometry, properties, and IDs. This example uses a planar Web Mercator
+viewport in EPSG:3857 map units (metres), not ground distances.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+space = gm.Space(crs=3857, model="planar")
+places = gm.Features.from_columns(
+    gm.points([200, 800, 1400], [300, 700, 500], space=space),
+    columns={"name": ["Station", "Museum", "Library"]},
+    ids=[41, 52, 63],
+)
+index = gm.SpatialIndex(places.geometries)
+viewport = gm.box(0, 0, 1000, 1000, space=space)
+rows = index.query(viewport, predicate="intersects")
+visible = places[rows]
+print(rows.tolist())
+print(list(visible.ids))
+```
+
+The handles here are row positions in `places`, not its feature IDs.
+[`query`][gometry.SpatialIndex.query] checks intersection with the viewport;
+[`candidates`][gometry.SpatialIndex.candidates] only checks bounding boxes.
+Missing and empty geometries do not match this query. Keep the index and
+snapshot together; when replacing or reordering rows, rebuild from the new
+snapshot rather than editing the index alone.
+
+For tile-aligned selection, see
+[`mvt_query_regions`][gometry.mvt_query_regions] for conservative buffered
+rectangles in the tile's preparation Space, or use an
+[`MVTSource`][gometry.MVTSource] to have tile preparation select the rows.
+
 ## Candidates vs query
 
 [`idx.candidates(q)`][gometry.SpatialIndex.candidates] returns bounding-box

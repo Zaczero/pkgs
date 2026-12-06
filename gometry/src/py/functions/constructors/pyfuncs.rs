@@ -1,14 +1,15 @@
-use crate::boundary::buffer_endian::{buffer_item_count, try_typed_buffer};
-use crate::boundary::coordinate_input::broadcast_optional_coordinate_input;
+use crate::boundary::coordinate_input::{
+    FloatBuffer, FloatInput, broadcast_optional_coordinate_input,
+};
 use crate::boundary::coordinates::checked_vector_len;
+use crate::boundary::input::reject_complex_array;
 use crate::geometry::space::{ModelConstraint, SpaceRequest, SpaceResolver};
 use crate::geometry::{GeometryKind, MOrdinate, Point, Shape, ZOrdinate};
 use crate::py::errors::geometry_type_err_with;
 use crate::py::functions::constructors::{
     Bound, CoordSeq, InvalidGeometryError, PyAny, PyAnyMethods as _, PyGeometry, PyGeometryArray,
     PyResult, Python, Space, Typed, broadcast_coordinate_group, broadcast_crs_coordinate_inputs,
-    build_box_shape, build_geometry_array, coordinate_column_values_from_buffer,
-    finite_coordinate_required, optional_coordinate_column_values_from_buffer, pyfunction,
+    build_box_shape, build_geometry_array, finite_coordinate_required, pyfunction,
 };
 use crate::py::numpy;
 use crate::py::space::{PySpace, declared_space};
@@ -117,6 +118,8 @@ pub(super) fn box_(
 ///
 /// Raises
 /// ------
+/// TypeError
+///     If a coordinate is complex, even when its imaginary part is zero.
 /// InvalidGeometryError
 ///     If columns differ in length or are non-finite.
 /// CRSError
@@ -155,21 +158,8 @@ pub(super) fn points(
     let Some(y) = y else {
         return points_from_rows(py, x, z, m, request);
     };
-    for (name, value) in [("x", x), ("y", y)] {
-        crate::reject_multidimensional_coordinate_array(value, name)?;
-    }
-    for (name, value) in [("z", z), ("m", m)]
-        .into_iter()
-        .filter_map(|(name, value)| {
-            value
-                .filter(|value| !value.is_none())
-                .map(|value| (name, value))
-        })
-    {
-        crate::reject_multidimensional_coordinate_array(value, name)?;
-    }
-    // Contiguous non-scalar buffers → final Arc columns (Item 12). Scalar
-    // broadcast and arbitrary iterators keep the CoordinateInput path below.
+    // Admit the supplied columns once, then fill final columns from the held
+    // exports when no scalar broadcasts or Python iteration are needed.
     if let Some(seq) = try_points_from_arc_columns(py, x, y, z, m)? {
         let frame = request.into_raw();
         return Ok(PyGeometryArray::packed_points(seq, frame)?);
@@ -225,6 +215,7 @@ fn points_from_rows(
     request: SpaceRequest,
 ) -> PyResult<PyGeometryArray> {
     numpy::reject_masked_array(values)?;
+    reject_complex_array(values, "x")?;
     let mut resolver = SpaceResolver::default();
     let mut shapes = if let Ok(native) = values.cast_exact::<crate::PyCoordinates>() {
         let coords = native.get();
@@ -383,11 +374,8 @@ fn points_from_rows(
     Ok(PyGeometryArray::from_shapes(shapes, frame)?)
 }
 
-/// Fast path for `points(x, y, …)` when every supplied column is a real f64
-/// buffer (NumPy/memoryview) — builds final Arc columns without the
-/// intermediate `CoordinateInput` `Vec` bounce.
-///
-/// Returns `None` for scalars and sequences without f64 buffers.
+/// Column-form points can capture every numeric buffer in bulk while
+/// retaining all exports through the shared length checks.
 fn try_points_from_arc_columns(
     py: Python<'_>,
     x: &Bound<'_, PyAny>,
@@ -395,49 +383,49 @@ fn try_points_from_arc_columns(
     z: Option<&Bound<'_, PyAny>>,
     m: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Option<CoordSeq>> {
-    numpy::reject_masked_array(x)?;
-    numpy::reject_masked_array(y)?;
-    if let Some(value) = z {
-        numpy::reject_masked_array(value)?;
-    }
-    if let Some(value) = m {
-        numpy::reject_masked_array(value)?;
-    }
-    let Some(x_buffer) = try_typed_buffer::<f64>(x)? else {
+    let z = z.filter(|value| !value.is_none());
+    let m = m.filter(|value| !value.is_none());
+    let admit = |name, value| FloatBuffer::get(value, name, FloatInput::Coordinate);
+    let x_buffer = admit("x", x)?;
+    let y_buffer = admit("y", y)?;
+    let z_buffer = z.map(|value| admit("z", value)).transpose()?.flatten();
+    let m_buffer = m.map(|value| admit("m", value)).transpose()?.flatten();
+    let (Some(x_buffer), Some(y_buffer)) = (x_buffer, y_buffer) else {
         return Ok(None);
     };
-    let Some(y_buffer) = try_typed_buffer::<f64>(y)? else {
+    let only_vector =
+        |buffer: Option<&FloatBuffer>| buffer.is_some_and(|buffer| buffer.dimensions() == 1);
+    if !(only_vector(Some(&x_buffer))
+        && only_vector(Some(&y_buffer))
+        && (z.is_none() || only_vector(z_buffer.as_ref()))
+        && (m.is_none() || only_vector(m_buffer.as_ref())))
+    {
         return Ok(None);
-    };
-    let z_buffer = match z {
-        Some(value) if !value.is_none() => {
-            let Some(buffer) = try_typed_buffer::<f64>(value)? else {
-                return Ok(None);
-            };
-            Some(buffer)
-        },
-        _ => None,
-    };
-    let m_buffer = match m {
-        Some(value) if !value.is_none() => {
-            let Some(buffer) = try_typed_buffer::<f64>(value)? else {
-                return Ok(None);
-            };
-            Some(buffer)
-        },
-        _ => None,
-    };
-    let x_len = buffer_item_count(&x_buffer)?;
-    let y_len = buffer_item_count(&y_buffer)?;
+    }
+    let x_len = x_buffer.len();
+    let y_len = y_buffer.len();
     if x_len != y_len {
         return Err(InvalidGeometryError::new_err(format!(
             "x and y must have the same length, got {x_len} and {y_len}",
         )));
     }
-    let xs = coordinate_column_values_from_buffer(py, &x_buffer, x_len)?;
-    let ys = coordinate_column_values_from_buffer(py, &y_buffer, y_len)?;
-    let zs = optional_coordinate_column_values_from_buffer(py, z_buffer.as_ref(), x_len, "z")?;
-    let ms = optional_coordinate_column_values_from_buffer(py, m_buffer.as_ref(), x_len, "m")?;
+    let optional_column = |buffer: Option<FloatBuffer>, name| {
+        buffer
+            .map(|buffer| {
+                let got = buffer.len();
+                if got != x_len {
+                    return Err(InvalidGeometryError::new_err(format!(
+                        "{name} must have the same length as x/y coordinates (got length {got})"
+                    )));
+                }
+                buffer.copy_column(py)
+            })
+            .transpose()
+    };
+    let xs = x_buffer.copy_column(py)?;
+    let ys = y_buffer.copy_column(py)?;
+    let zs = optional_column(z_buffer, "z")?;
+    let ms = optional_column(m_buffer, "m")?;
     Ok(Some(CoordSeq::from_owned_columns(xs, ys, zs, ms)?))
 }
 

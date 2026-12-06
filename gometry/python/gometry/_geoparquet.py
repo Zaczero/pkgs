@@ -243,7 +243,14 @@ def _attributes_table(
         table = attributes
     elif isinstance(attributes, Mapping) or callable(getattr(attributes, 'keys', None)):
         # Accept keys()-only mappings and cap non-Arrow iterators at row_count + 1.
-        table = pa.table(_normalize_attribute_columns(attributes, row_count))
+        from gometry._feature_columns import arrow_property_column
+
+        table = pa.table({
+            name: arrow_property_column(pa, name, values)
+            for name, values in _normalize_attribute_columns(
+                attributes, row_count
+            ).items()
+        })
     else:
         raise TypeError(
             'attributes must be a pyarrow Table, mapping of columns, or None'
@@ -314,7 +321,7 @@ def to_geoparquet(
         from gometry._feature_arrow import _property_columns
 
         geometry_name = values._geometry_name
-        properties = _property_columns(values)
+        properties = _property_columns(values, classify=True)
         geometries = {
             geometry_name: values.geometries,
             **{

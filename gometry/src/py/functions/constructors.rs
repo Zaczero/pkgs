@@ -7,11 +7,9 @@ use crate::py::errors::InvalidGeometryError;
 use crate::{
     CoordinateAxes, GeometryKind, PyGeometry, PyGeometryArray, Space, Typed, box_polygon,
     broadcast_coordinate_group, broadcast_crs_coordinate_inputs, coordinate_column_values,
-    coordinate_column_values_exact, coordinate_column_values_from_buffer,
-    coordinate_sequence_len_hint, crs, ensure_homogeneous_axes, exact_geometry, extract_coordinate,
-    extract_coordinate_or_empty, extract_points, finite_coordinate_required,
-    optional_coordinate_column_values, optional_coordinate_column_values_from_buffer,
-    optional_coordinates,
+    coordinate_column_values_exact, coordinate_sequence_len_hint, crs, ensure_homogeneous_axes,
+    exact_geometry, extract_coordinate, extract_coordinate_or_empty, extract_points,
+    finite_coordinate_required, optional_coordinate_column_values, optional_coordinates,
 };
 
 mod builders;

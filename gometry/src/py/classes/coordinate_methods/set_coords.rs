@@ -1,6 +1,8 @@
+use numpy::{PyUntypedArray, PyUntypedArrayMethods as _};
 use pyo3::types::{PyDict, PyTuple};
 
-use crate::boundary::coordinate_input::coordinate_column_values;
+use crate::boundary::coordinate_input::{FloatInput, coordinate_scalar_named, float_values};
+use crate::boundary::input::reject_complex_array;
 use crate::geometry::storage::replacement::{CoordinateReplacement, ReplacementAxis};
 use crate::geometry::{CoordSeq, MColumn, SharedSlice, column_all_finite};
 use crate::py::classes::coordinate_methods::{
@@ -9,7 +11,7 @@ use crate::py::classes::coordinate_methods::{
     coordinates,
 };
 use crate::py::errors::{GeometryError, InvalidGeometryError};
-use crate::py::numpy::{float64_matrix, numpy_module};
+use crate::py::numpy::{float64_matrix, numpy_module, reject_masked_array};
 
 fn replacement_len_error(expected: usize, got: usize) -> PyErr {
     InvalidGeometryError::new_err(format!(
@@ -47,12 +49,8 @@ fn replacement_axis_values(
     name: &str,
     expected_len: usize,
 ) -> PyResult<SharedSlice<f64>> {
-    let is_scalar = match value.getattr_opt(pyo3::intern!(py, "ndim"))? {
-        Some(ndim) => ndim.extract::<usize>()? == 0,
-        None => value.getattr_opt(pyo3::intern!(py, "__float__"))?.is_some(),
-    };
-    let values = if is_scalar {
-        vec![crate::finite_coordinate_required(name, value)?; expected_len]
+    let values = if let Some(scalar) = coordinate_scalar_named(name, value)? {
+        vec![scalar; expected_len]
     } else {
         crate::coordinate_column_values_exact(py, value, name, expected_len, |got| {
             axis_length_error(name, expected_len, got)
@@ -214,19 +212,15 @@ fn replacement_from_matrix(
         return replacement_from_coordinates_view(py, &coords, axes, len);
     }
 
-    let numpy = numpy_module(py)?;
-    let kwargs = PyDict::new(py);
-    kwargs.set_item(
-        pyo3::intern!(py, "dtype"),
-        numpy.getattr(pyo3::intern!(py, "float64"))?,
-    )?;
-    let array = numpy
-        .getattr(pyo3::intern!(py, "asarray"))?
-        .call((value,), Some(&kwargs))?;
-    let shape = array
-        .getattr(pyo3::intern!(py, "shape"))?
-        .extract::<Vec<usize>>()?;
-    let [rows, width] = shape.as_slice() else {
+    reject_masked_array(value)?;
+    // Shape recognition must not cast complex or invoke a numeric slot. The
+    // shared float boundary below also checks individual object-array cells.
+    let array = numpy_module(py)?
+        .call_method1(pyo3::intern!(py, "asarray"), (value,))?
+        .cast_into::<PyUntypedArray>()?;
+    reject_complex_array(array.as_any(), "coordinates")?;
+    let shape = array.shape();
+    let [rows, width] = shape else {
         return Err(InvalidGeometryError::new_err(
             "coordinates must be a two-dimensional matrix",
         ));
@@ -247,7 +241,9 @@ fn replacement_from_matrix(
     coordinates::checked_vector_len::<f64>(cells, "coordinate replacement matrix")?;
     coordinates::checked_vector_len::<f64>(rows, "coordinate replacement")?;
     let flat_obj = array.call_method0("ravel")?;
-    let flat = coordinate_column_values(py, &flat_obj, "coordinates")?;
+    // Treat Z/M padding as a raw float here; the member that uses a cell
+    // owns its finiteness check. X/Y are checked below.
+    let flat = float_values(py, &flat_obj, "coordinates", FloatInput::Parameter)?;
     let mut xs = Vec::with_capacity(rows);
     let mut ys = Vec::with_capacity(rows);
     let mut zs = axes.has_z().then(|| Vec::with_capacity(rows));

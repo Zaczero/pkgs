@@ -2,6 +2,8 @@ use pyo3::types::PyTuple;
 
 use crate::crs::frame::WGS84_LONLAT;
 use crate::geographic::lonlat as geographic;
+use crate::geometry::storage::GeometryArrayStorage;
+use crate::py::cells::GridSourceAdmission;
 use crate::py::errors;
 use crate::py::functions::location_codes::pluscode::{
     olc_decode, olc_encode, olc_recover, olc_require_full, olc_shorten, validate_pluscode_length,
@@ -13,9 +15,10 @@ use crate::py::functions::location_codes::{
     Bound, CodeInput, IntoPyObject as _, Py, PyAny, PyErr, PyResult, Python, pyfunction,
 };
 use crate::py::numpy::{float64_array, int64_array};
+use crate::py::support::native_geometry_column;
 use crate::{
     F64Param, GeometryError, LonLatPointsError, PyGeometry, PyGeometryArray, Shape, Space, Typed,
-    broadcast_coordinate_group, exact_geometry, exact_geometry_array, lonlat_points,
+    broadcast_coordinate_group, exact_geometry, lonlat_points,
 };
 
 #[derive(Clone, Copy)]
@@ -37,6 +40,20 @@ fn geocode_array_codes(
     array: &PyGeometryArray,
     encoder: GeocodeEncoder,
 ) -> PyResult<Vec<Option<String>>> {
+    if matches!(array.storage(), GeometryArrayStorage::Mixed(_)) {
+        // Mixed columns can contain missing positions without placeholders
+        // that are points. Follow the same live-point admission as grid cells.
+        let (xs, ys) = GridSourceAdmission::admit_point_columns(array)?;
+        let mut points = xs.into_iter().zip(ys);
+        return Ok((0..array.len())
+            .map(|row| {
+                (!array.is_row_missing(row)).then(|| {
+                    let (x, y) = points.next().expect("one coordinate pair per present row");
+                    encoder.encode(x, y)
+                })
+            })
+            .collect());
+    }
     let points = match lonlat_points(array) {
         Ok(points) => points,
         Err(LonLatPointsError::Type) => {
@@ -99,7 +116,8 @@ fn geocode_encode_broadcast(
         let (lon, lat) = crate::point_xy(&shape)?;
         return encoder.encode(lon, lat).into_py_any(py);
     }
-    if let Some(array) = exact_geometry_array(value) {
+    if let Some(column) = native_geometry_column(value)? {
+        let array = column.array();
         if lat.is_some() {
             return Err(pyo3::exceptions::PyTypeError::new_err(
                 "lat must not be provided when the first argument is a geometry array",
@@ -243,7 +261,7 @@ fn code_lonlat_broadcast(
 ///
 /// Parameters
 /// ----------
-/// value : Point, GeometryArray, or float
+/// value : Point, GeometryArray, Features, or float
 ///     The point(s) to encode, or a bare longitude.
 /// lat : float, optional
 ///     Latitude when ``value`` is a longitude.
@@ -455,7 +473,7 @@ pub(crate) fn pluscode_recover(
 ///
 /// Parameters
 /// ----------
-/// value : Point, GeometryArray, or float
+/// value : Point, GeometryArray, Features, or float
 ///     The point(s) to encode, or a bare longitude.
 /// lat : float, optional
 ///     Latitude when ``value`` is a longitude.

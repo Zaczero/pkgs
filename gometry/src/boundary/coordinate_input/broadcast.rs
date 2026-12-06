@@ -7,16 +7,12 @@ pub(crate) fn coordinate_sequence_len_hint(
     value: &Bound<'_, PyAny>,
     name: &str,
 ) -> PyResult<Option<usize>> {
-    reject_masked_array(value)?;
     // Do not invoke a user `__float__` provider merely to discover the pair
     // length. Numeric admission below owns that conversion and must call it
-    // once. Check f64 buffers first because their item count is authoritative
-    // after the rank check below.
-    if let Some(buffer) = try_typed_buffer::<f64>(value)? {
-        let item_count = buffer_item_count(&buffer)?;
-        let dimensions = buffer.dimensions();
-        reject_coordinate_buffer_rank(dimensions, name)?;
-        return Ok((dimensions != 0).then_some(item_count));
+    // once. Use validated buffer length when available.
+    if let Some(buffer) = FloatBuffer::get(value, name, FloatInput::Coordinate)? {
+        let item_count = buffer.len();
+        return Ok((buffer.dimensions() != 0).then_some(item_count));
     }
     // NumPy integer/object arrays do not export as f64 buffers, but their
     // reported length still pins a paired bare iterator. A 0-D array is a

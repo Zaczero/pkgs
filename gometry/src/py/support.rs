@@ -66,8 +66,8 @@ pub(crate) use constructive::py_polygonize_full;
 pub(crate) use extract::{
     OwnedBytes, coerce_present_geometry_items, copy_wkb_payload, ensure_homogeneous_axes,
     exact_backed_bytes, extract_coordinate, extract_coordinate_or_empty, extract_points,
-    geometry_items, missing_geometry_items_error, normalize_geometry_batch, optional_coordinates,
-    own_geometry_item, parse_owned_geometry_item, point_xy,
+    geometry_items, missing_geometry_items_error, native_geometry_column, normalize_geometry_batch,
+    optional_coordinates, own_geometry_item, parse_owned_geometry_item, point_xy,
 };
 pub(crate) use frame_args::{
     Wgs84DefaultCrs, deserialized_epoch, guard_epoch_frame, parse_crs, py_text_borrow,
@@ -75,11 +75,11 @@ pub(crate) use frame_args::{
 pub(crate) use geojson::{
     GeoJsonDecodeContext, JsonValueError, MAX_JSON_NESTING, ScalarOrIterator,
     classify_scalar_or_iterator, coerce_geojson_geometry_value, coerce_geojson_geometry_value_at,
-    deserialize_json, is_concrete_batch, is_mapping_like, is_py_bytes_or_bytearray,
-    is_wgs84_family_crs, is_wkt_string, mapping_as_dict, normalize_format_column,
-    parse_geojson_geometry_value, parse_geojson_slice, parse_geojson_text,
+    deserialize_json, geojson_feature_properties, geojson_property_error, is_concrete_batch,
+    is_mapping_like, is_py_bytes_or_bytearray, is_wgs84_family_crs, is_wkt_string, mapping_as_dict,
+    normalize_format_column, parse_geojson_geometry_value, parse_geojson_slice, parse_geojson_text,
     py_to_geojson_data_value, py_to_geojson_json_value, py_to_json_value,
-    py_to_json_value_classified, require_geojson_crs, validate_geojson_feature_side_data,
+    py_to_json_value_classified, require_geojson_crs, validate_finite_json_number,
     validate_geojson_json_value,
 };
 pub(crate) use io_encoders::box_polygon;

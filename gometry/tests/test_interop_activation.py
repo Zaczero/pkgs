@@ -180,6 +180,10 @@ def test_pandas_and_polars_converters_are_inert_and_pyarrow_independent() -> Non
             None,
             gm.Point(1, 1, space=gm.Space(crs=4326)),
         ])
+        features = gm.Features(values[:2], [{'n': 2**64 - 1}, {'n': None}])
+        assert features.to_pandas()['n'].to_list() == [2**64 - 1, None]
+        assert features.to_polars()['n'].to_list() == [2**64 - 1, None]
+
         pandas_series = values.to_pandas(name='geometry')
         pandas_back = gm.from_pandas(pandas_series)
         assert pandas_back.to_wkt() == values.to_wkt()

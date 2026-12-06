@@ -47,6 +47,47 @@ pub(crate) fn exact_backed_bytes(value: &Bound<'_, PyAny>) -> Option<PyBackedByt
         .map(|bytes| bytes.clone().into())
 }
 
+/// Extract a native feature collection before interpreting individual rows as
+/// foreign geometry-like objects. Its column retains row positions and Space.
+fn feature_geometry_column<'py>(
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyGeometryArray>>> {
+    let py = value.py();
+    if value.is_instance(super::features_type(py)?)? {
+        return Ok(Some(
+            value
+                .getattr(pyo3::intern!(py, "geometries"))?
+                .cast_into_exact()?,
+        ));
+    }
+    Ok(None)
+}
+
+/// Geometry rows already owned by a native array, directly or through Features.
+/// Do not clone the array or acquire a Python reference in the direct lane.
+pub(crate) enum NativeGeometryColumn<'a, 'py> {
+    Array(&'a PyGeometryArray),
+    Features(Bound<'py, PyGeometryArray>),
+}
+
+impl NativeGeometryColumn<'_, '_> {
+    pub(crate) fn array(&self) -> &PyGeometryArray {
+        match self {
+            Self::Array(array) => array,
+            Self::Features(column) => column.get(),
+        }
+    }
+}
+
+pub(crate) fn native_geometry_column<'a, 'py>(
+    value: &'a Bound<'py, PyAny>,
+) -> PyResult<Option<NativeGeometryColumn<'a, 'py>>> {
+    if let Some(array) = crate::exact_geometry_array(value) {
+        return Ok(Some(NativeGeometryColumn::Array(array)));
+    }
+    Ok(feature_geometry_column(value)?.map(NativeGeometryColumn::Features))
+}
+
 /// One canonical boundary representation for APIs that reduce a geometry,
 /// ``GeometryArray``, or general iterable to present geometry items.
 ///
@@ -100,6 +141,9 @@ pub(crate) fn normalize_geometry_batch<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     if classify_input(value).is_some() {
         return Ok(value.clone());
+    }
+    if let Some(column) = feature_geometry_column(value)? {
+        return Ok(column.into_any());
     }
     let iterator = crate::py_iter_or_error(value, || {
         crate::broadcast::expected_geometry_or_array_for(value)

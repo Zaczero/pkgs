@@ -8,9 +8,9 @@ use crate::geographic::{
 };
 use crate::geometry::space::GeometryModel;
 use crate::geometry::storage::{
-    ArrayRows, GeometryArrayStorage, LogicalRow, StorageLayout, ValidityMask,
+    ArrayRows, GeometryArrayStorage, LogicalRow, PackedStorage, StorageLayout, ValidityMask,
 };
-use crate::geometry::{Shape, SpaceShapeTransform, TopologyDomain};
+use crate::geometry::{GeometryKind, Shape, SpaceShapeTransform, TopologyDomain};
 use crate::grid::cell::{HierarchicalCell, RectGridCell};
 use crate::grid::coverer::{self, RectCoverRule};
 use crate::grid::source_query::GridSourceOwner;
@@ -71,6 +71,7 @@ pub(crate) enum GridCoverError {
     Row { row: usize, error: Box<Self> },
     Budget(CoverBudgetExceeded),
     Empty(&'static str),
+    EmptyPoint,
     Type,
     TileLatitude(f64),
     Geographic(Box<GeographicDiagnostic>),
@@ -125,6 +126,9 @@ fn grid_cover_error_py(error: GridCoverError) -> PyErr {
         },
         GridCoverError::Budget(error) => cover_budget_err(error),
         GridCoverError::Empty(label) => empty_coverage_err(label),
+        GridCoverError::EmptyPoint => {
+            InvalidGeometryError::new_err("cannot build a cell for an empty Point")
+        },
         GridCoverError::Type => errors::geometry_type_err("expected Point geometry"),
         GridCoverError::TileLatitude(lat) => InvalidGeometryError::new_err(format!(
             "latitude {lat} is outside the square Web Mercator tile grid ±85.05112878 degrees"
@@ -468,7 +472,24 @@ impl GridSourceAdmission {
     pub(crate) fn admit_point_columns(
         array: &PyGeometryArray,
     ) -> Result<(Vec<f64>, Vec<f64>), GridCoverError> {
-        array.storage().point_rows().ok_or(GridCoverError::Type)?;
+        // The direct packed lane already guarantees one coordinate per present
+        // row. A view over mixed storage proves that from its visible rows,
+        // never from unselected shapes or missing-row placeholders.
+        if !matches!(
+            array.storage(),
+            GeometryArrayStorage::Packed(PackedStorage::Points { .. })
+        ) {
+            for row in array.row_owner().logical_rows() {
+                if let LogicalRow::Present { logical, row } = row {
+                    if row.kind() != GeometryKind::Point {
+                        return Err(GridCoverError::Type.at_row(logical));
+                    }
+                    if row.is_empty() {
+                        return Err(GridCoverError::EmptyPoint.at_row(logical));
+                    }
+                }
+            }
+        }
         let admission = Self::new_for_array(array)?;
         let present_count = array
             .missing()

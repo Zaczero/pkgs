@@ -11,9 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyFloat, PyInt};
 
 use crate::boundary::buffer_endian;
-use crate::boundary::buffer_endian::{
-    buffer_item_count, buffer_to_column_f64, buffer_to_vec_f64, try_typed_buffer,
-};
+use crate::boundary::buffer_endian::{buffer_item_count, buffer_to_column_f64, buffer_to_vec_f64};
 use crate::crs::{Zt, ZtLaneRefs, ZtLanes};
 use crate::geometry::{CoordWindow, column_all_finite};
 use crate::py::errors;
@@ -40,15 +38,14 @@ pub(crate) use broadcast::{
     optional_coordinate_input_with_expected, parameter_input_with_expected,
 };
 pub(crate) use buffer::{
-    coordinate_column_values, coordinate_column_values_exact, coordinate_column_values_from_buffer,
-    optional_coordinate_column_values, optional_coordinate_column_values_from_buffer,
-    try_coordseq_from_nd_buffer,
+    FloatBuffer, coordinate_column_values, coordinate_column_values_exact,
+    optional_coordinate_column_values, try_coordseq_from_nd_buffer,
 };
 pub(crate) use model::{
     CoordSeqBuffer, CoordSeqBufferMode, CoordSeqShape, CoordSeqStructure, CoordinateInput,
 };
+use parameters::reject_coordinate_buffer_rank;
 pub(crate) use parameters::{
-    DefaultedF64Input, F64Param, FloatInput, I64Param, float_values, float_values_at_most,
-    float_values_exact, reject_multidimensional_coordinate_array,
+    DefaultedF64Input, F64Param, FloatInput, I64Param, coordinate_scalar_named, float_values,
+    float_values_at_most, float_values_exact,
 };
-use parameters::{coordinate_scalar_named, reject_coordinate_buffer_rank};

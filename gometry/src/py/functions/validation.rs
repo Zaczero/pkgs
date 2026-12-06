@@ -16,15 +16,15 @@ use crate::py::errors::crs_mismatch_error;
 use crate::py::functions::bulk_rows::{StreamedRow, stream_bulk};
 use crate::py::sizeof::python_sizeof;
 use crate::py::space::{PySpace, declared_space, parse_model};
+use crate::py::support::native_geometry_column;
 use crate::py::wire_crs::{rebase_ewkt_parse_error, resolve_wire_crs, split_ewkt_srid};
 use crate::py::{errors, support, vectors};
 use crate::{
     CoordinateAxes, Crs, FrameError, GeoJsonDecodeContext, HeapSize, PyGeometry, PyGeometryArray,
     ScalarOrIterator, Typed, ValidationIssue, classify_scalar_or_iterator,
-    coerce_geojson_geometry_value, crs_arc, crs_label, exact_geometry, exact_geometry_array,
-    expected_geometry_or_array, geometry, guard_epoch_frame, io, is_one_byte_buffer, is_wkt_string,
-    parse_crs, parse_geojson_geometry_value, parse_geojson_slice, parse_wkb_geometry,
-    with_one_byte_buffer,
+    coerce_geojson_geometry_value, crs_arc, crs_label, exact_geometry, expected_geometry_or_array,
+    geometry, guard_epoch_frame, io, is_one_byte_buffer, is_wkt_string, parse_crs,
+    parse_geojson_geometry_value, parse_geojson_slice, parse_wkb_geometry, with_one_byte_buffer,
 };
 
 /// Parse and require a geometry contract at an input boundary.
@@ -139,7 +139,8 @@ pub(crate) fn require(
             require_geometry_contract(geometry.clone(), &contract, axes, None, Some(py))?;
         return Ok(Typed(geometry).into_pyobject(py)?.into_any().unbind());
     }
-    if let Some(array) = exact_geometry_array(value) {
+    if let Some(column) = native_geometry_column(value)? {
+        let array = column.array();
         let array = require_array_contract(array.clone(), &contract, axes, Some(py))?;
         return Ok(array.into_pyobject(py)?.into_any().unbind());
     }

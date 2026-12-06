@@ -3,10 +3,12 @@
 //! Small boundary helpers that coerce Python ints/floats/option values and
 //! parse affine-transform / origin / epoch / accuracy arguments. Re-exported at
 //! the crate root so every module reaches them through `use super::*`.
-use numpy::PyUntypedArray;
+use numpy::{PyArrayDescrMethods as _, PyUntypedArray, PyUntypedArrayMethods as _};
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyBool, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyString, PyType};
+use pyo3::{PyTypeInfo as _, ffi};
 use pyo3_extra::protocol::{has_float_slot, has_index};
 
 use crate::boundary::FloatInput;
@@ -116,10 +118,52 @@ pub(crate) fn py_index_object<'py>(
     pyo3_extra::protocol::index(value)
 }
 
-/// Convert a number once, without looking up special methods as attributes.
-/// With `ALLOW_ARRAY_SEQUENCE`, an ndarray that cannot convert to a scalar
-/// can also return `None`; otherwise, only absent numeric slots do.
-fn f64_number<const ALLOW_ARRAY_SEQUENCE: bool>(value: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+pub(super) fn complex_not_supported(name: &str) -> PyErr {
+    PyTypeError::new_err(format!("{name}: complex numbers are not supported"))
+}
+
+/// Test the actual NumPy dtype, not a subclass's Python attribute.
+pub(crate) fn reject_complex_array(value: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
+    if let Ok(array) = value.cast::<PyUntypedArray>()
+        && array.dtype().kind() == b'c'
+    {
+        return Err(complex_not_supported(name));
+    }
+    Ok(())
+}
+
+fn is_complex_scalar(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    static NUMPY_COMPLEX: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    if value.cast::<PyComplex>().is_ok() {
+        return Ok(true);
+    }
+    // NumPy complex floating scalars do not all inherit Python's complex.
+    // Look at the actual type, without invoking provider attributes such as
+    // __class__, dtype, or __complex__.
+    let complex = NUMPY_COMPLEX.import(value.py(), "numpy", "complexfloating")?;
+    value.get_type().is_subclass(complex.as_any())
+}
+
+/// Only ndarray's own float implementation is known to reject array rank
+/// rather than report a provider error. Preserve overridden slots on subclasses.
+fn uses_numpy_float_slot(array: &Bound<'_, PyUntypedArray>) -> bool {
+    if array.is_exact_instance_of::<PyUntypedArray>() {
+        return true;
+    }
+    let ndarray = PyUntypedArray::type_object_raw(array.py());
+    // SAFETY: Both pointers name live types; Py_nb_float is a public slot ID.
+    unsafe {
+        ffi::PyType_GetSlot(array.get_type_ptr(), ffi::Py_nb_float)
+            == ffi::PyType_GetSlot(ndarray, ffi::Py_nb_float)
+    }
+}
+
+/// Convert a number once without probing a provider's conversion first.
+/// Nonzero-rank arrays stay in the sequence lane when that lane is allowed.
+fn f64_number<const ALLOW_ARRAY_SEQUENCE: bool>(
+    name: &str,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<Option<f64>> {
     if let Ok(float) = value.cast_exact::<PyFloat>() {
         return Ok(Some(float.value()));
     }
@@ -127,30 +171,38 @@ fn f64_number<const ALLOW_ARRAY_SEQUENCE: bool>(value: &Bound<'_, PyAny>) -> PyR
         return value.extract().map(Some);
     }
     reject_masked_array(value)?;
-    if has_float_slot(value) || has_index(value) {
-        match value.extract::<f64>() {
-            Err(error)
-                if ALLOW_ARRAY_SEQUENCE
-                    && error.is_instance_of::<PyTypeError>(value.py())
-                    && value.cast::<PyUntypedArray>().is_ok() =>
-            {
-                Ok(None)
+    if let Ok(array) = value.cast::<PyUntypedArray>() {
+        match array.dtype().kind() {
+            b'c' => return Err(complex_not_supported(name)),
+            b'O' if array.ndim() == 0 => {
+                // NumPy delegates a 0-D object array's float conversion to
+                // its cell. Inspect that cell before conversion can discard
+                // the imaginary part of a NumPy complex scalar.
+                let item = value
+                    .py()
+                    .get_type::<PyUntypedArray>()
+                    .call_method1(pyo3::intern!(value.py(), "item"), (array,))?;
+                if is_complex_scalar(&item)? {
+                    return Err(complex_not_supported(name));
+                }
             },
-            result => result.map(Some),
+            _ => {},
         }
+        if ALLOW_ARRAY_SEQUENCE && array.ndim() != 0 && uses_numpy_float_slot(array) {
+            return Ok(None);
+        }
+    } else if is_complex_scalar(value)? {
+        return Err(complex_not_supported(name));
+    }
+    if has_float_slot(value) || has_index(value) {
+        value.extract::<f64>().map(Some)
     } else {
         Ok(None)
     }
 }
 
-/// Try scalar conversion, deferring ndarray conversion TypeErrors to the
-/// sequence lane (0-D numeric arrays can convert successfully).
-pub(crate) fn f64_scalar(value: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
-    f64_number::<true>(value)
-}
-
 pub(crate) fn f64_scalar_named(name: &str, value: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
-    match f64_scalar(value) {
+    match f64_number::<true>(name, value) {
         Err(_error) if value.cast_exact::<PyInt>().is_ok() => Err(not_a_float(name)),
         result => result,
     }
@@ -249,7 +301,7 @@ pub(crate) fn parse_snap_grid(
     value: &Bound<'_, PyAny>,
     origin: GridOrigin,
 ) -> PyResult<PlanarGrid> {
-    let scalar = f64_scalar(value)?;
+    let scalar = f64_number::<true>("grid_size", value)?;
     let spacing = positive_spacing(value, scalar)?;
     Ok(PlanarGrid::from_admitted(spacing, origin.0))
 }
@@ -273,7 +325,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for OverlaySpacing {
     type Error = PyErr;
 
     fn extract(value: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        let scalar = f64_scalar(&value)?;
+        let scalar = f64_number::<true>("grid_size", &value)?;
         if scalar == Some(0.0) {
             return Ok(Self::DISABLED);
         }
@@ -531,7 +583,7 @@ pub(super) fn finite_coordinate_with(
     value: &Bound<'_, PyAny>,
     on_absence: impl FnOnce() -> PyErr,
 ) -> PyResult<f64> {
-    let value = match f64_number::<false>(value) {
+    let value = match f64_number::<false>(name, value) {
         Ok(value) => value.ok_or_else(on_absence)?,
         Err(_error) if value.cast_exact::<PyInt>().is_ok() => {
             return Err(InvalidGeometryError::new_err(format!(
@@ -556,7 +608,7 @@ pub(super) fn f64_required_with(
     value: &Bound<'_, PyAny>,
     on_absence: impl FnOnce() -> PyErr,
 ) -> PyResult<f64> {
-    match f64_number::<false>(value) {
+    match f64_number::<false>(name, value) {
         Ok(value) => value.ok_or_else(on_absence),
         Err(_error) if value.cast_exact::<PyInt>().is_ok() => Err(not_a_float(name)),
         Err(error) => Err(error),

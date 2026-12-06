@@ -16,6 +16,7 @@ use crate::error::Result;
 #[cfg(test)]
 use crate::geometry::source_curve::MappedSourceInterval;
 use crate::geometry::storage::ShapeRow;
+use crate::geometry::storage::packed_columns::PointColumns;
 use crate::geometry::{Bounds, ExactRational, MOrdinate, Point, Shape, TileGrid, ZOrdinate};
 
 mod coverage;
@@ -183,6 +184,93 @@ impl CompletePointImage {
 }
 
 impl super::SpaceShapeTransform {
+    /// Consume packed XY records on the principal degree bank of the fixed
+    /// in-core Mercator executor. The optional clipped windows contain the
+    /// same padded source windows as indexed preparation, then any additional
+    /// conservative nominations for shifted Planar windows. If the batch
+    /// needs general source preparation, return false before visiting any row.
+    pub(crate) fn visit_raw_tile_points(
+        &self,
+        columns: PointColumns<'_>,
+        grid: &TileGrid,
+        buffer: &ExactRational,
+        windows: Option<(&[Bounds], &[Bounds])>,
+        row_offset: usize,
+        mut visit: impl FnMut(usize, Shape) -> pyo3::PyResult<()>,
+    ) -> pyo3::PyResult<bool> {
+        if !self.coordinates.is_raw_web_mercator_forward()
+            || columns.coords().axes() != crate::geometry::CoordinateAxes::XY
+        {
+            return Ok(false);
+        }
+        // Check before publishing any row. This is eligibility, not another
+        // geometry validity rule: the general owner admits all other inputs.
+        for (logical, physical) in columns.rows().cursor() {
+            if let Some(physical) = physical {
+                crate::check_detached_python_signals(logical)?;
+                let (x, y) = columns.physical_xy_at(physical);
+                if !(-180.0 < x && x < 180.0 && -90.0 < y && y < 90.0) {
+                    return Ok(false);
+                }
+                if let Some((source, wrapped)) = windows {
+                    let point = Point::new_raw_xy(x, y);
+                    if wrapped
+                        .iter()
+                        .any(|&window| super::window_contains(window, point))
+                        && !source
+                            .iter()
+                            .any(|&window| super::window_contains(window, point))
+                    {
+                        // The literal Planar path may select an exact translated
+                        // window. Its outward nomination alone does not prove it.
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        let publication = grid.native_tile_points(buffer, windows.is_some())?;
+        let emitted = self
+            .coordinates
+            .with_request(|request| {
+                // This actual in-core backend has no native stage suffix to
+                // condition, selection to retry, or original Z to evaluate.
+                let mut run = || -> pyo3::PyResult<()> {
+                    for (logical, physical) in columns.rows().cursor() {
+                        let Some(physical) = physical else { continue };
+                        crate::check_detached_python_signals(logical)?;
+                        let (x, y) = columns.physical_xy_at(physical);
+                        let point = Point::new_raw_xy(x, y);
+                        // Preflight excluded nominations that would need a
+                        // translated source window. A point inside an original
+                        // window also intersects its conservative index cover.
+                        if let Some((windows, _)) = windows
+                            && !windows
+                                .iter()
+                                .any(|&window| super::window_contains(window, point))
+                        {
+                            continue;
+                        }
+                        let global = row_offset.wrapping_add(logical);
+                        let tile = request
+                            .map_sample_record(point)
+                            .and_then(|native| publication.prepare(native))
+                            .map_err(|error| crate::error::BatchError::Row {
+                                row: global,
+                                error,
+                            })?;
+                        if let Some(tile) = tile {
+                            visit(global, tile)?;
+                        }
+                    }
+                    Ok(())
+                };
+                Ok(run())
+            })
+            .map_err(crate::error::BatchError::Batch)?;
+        emitted?;
+        Ok(true)
+    }
+
     /// Capture complete point output before avoidable absolute affine narrowing.
     ///
     /// The caller supplies Point/MultiPoint support. Every original XYZ record

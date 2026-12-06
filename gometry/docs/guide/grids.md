@@ -679,6 +679,38 @@ Cell equality is a candidate join, not polygon truth. After exporting cells
 to a DataFrame or lakehouse, refine matched rows with [`SpatialIndex.query`][gometry.SpatialIndex.query],
 `gm.join`, or the corresponding exact predicate against the original geometry.
 
+## Render point counts as a cluster layer
+
+For one map marker per occupied cell, assign WGS 84 longitude and latitude
+points (in degrees) to H3 cells in bulk. Count rows per cell and use the cell
+centres as the marker geometry. The centres are not averages of the points;
+changing the resolution changes the bins. Count the dataset before selecting
+individual tiles so a cell keeps the same count across tile boundaries.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+space = gm.Space(crs=4326)
+points = gm.points([-73.9857, -73.9856, -73.9855], [40.7484, 40.7485, 40.7486], space=space)
+cells = gm.h3_cells(points, resolution=8)
+occupied, counts = cells.value_counts()
+clusters = gm.Features.from_columns(
+    occupied.center,
+    columns={"point_count": counts, "cell": occupied.token},
+)
+tile = gm.Tile(x=1206, y=1539, zoom=12)
+payload = gm.to_mvt(clusters, tile=tile, layer="clusters")
+local = gm.from_mvt(payload, layer="clusters")
+print(sum(local.features.column("point_count")))
+```
+
+The example uses nonempty XY points. [`value_counts`][gometry.CellArray.value_counts]
+counts the cells, and [`center`][gometry.CellArray.center] and
+[`token`][gometry.CellArray.token] produce the point and string columns in
+that same order. Use the tokens, not cell objects, for tile attributes.
+The [MVT encoder](../ecosystem/vector-tiles.md#clipping-buffer-and-grid-rounding)
+projects the centres to Web Mercator and clips and quantises them for the tile.
+
 ## Ordering & locality
 
 A [space-filling curve](https://en.wikipedia.org/wiki/Hilbert_curve) threads a

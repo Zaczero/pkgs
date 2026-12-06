@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use prost::Message as _;
 use pyo3::IntoPyObjectExt as _;
 use pyo3::exceptions::{PyKeyError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -13,9 +12,12 @@ use super::source::source_row_offset;
 use super::{geometry, wire};
 use crate::array::{ArrayRow, StreamingShapes};
 use crate::error::ParseFormat;
+use crate::geometry::space::GeometryModel;
+use crate::geometry::storage::packed_columns::PackedColumns;
 use crate::py::crs::drain_accuracy_warning;
 use crate::py::errors::{CRSError, GeometryError, geometry_type_err_with, parse_error};
 use crate::py::feature_views::FeaturePropertyRows;
+use crate::py::numpy::reject_fixed_width_binary_array;
 use crate::py::space::PySpace;
 use crate::py::support::{OwnedBytes, exact_backed_bytes, features_type};
 use crate::{PyGeometryArray, Space, copy_one_byte_buffer};
@@ -136,6 +138,7 @@ fn validate_source_query(target: &Space, regions: &[[f64; 4]], periodic: bool) -
 
 /// Independent rows and original-global coverage retain different source owners.
 enum TileSources {
+    Direct(Py<PyGeometryArray>, Space),
     Independent(Vec<Py<MVTOriginalSource>>),
     Coverage(Py<MVTCoverageSource>),
 }
@@ -293,7 +296,7 @@ fn validate_inputs(
 }
 
 #[pyfunction(name = "_mvt_prepare_grid")]
-#[pyo3(signature = (sources, bounds, tile, extent, buffer, clip, raise_on_collapse, tolerance, douglas_peucker, row_offset=0))]
+#[pyo3(signature = (sources, bounds, tile, extent, buffer, clip, raise_on_collapse, tolerance, douglas_peucker, row_offset=0, target=None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "this private Python bridge transfers the preparation policy's independently typed fields"
@@ -310,8 +313,11 @@ fn prepare_grid(
     tolerance: f64,
     douglas_peucker: bool,
     row_offset: usize,
+    target: Option<&PySpace>,
 ) -> PyResult<(Py<PyGeometryArray>, Vec<usize>)> {
-    let sources = if sources.is_instance_of::<MVTCoverageSource>() {
+    let sources = if let Some(target) = target {
+        TileSources::Direct(sources.extract()?, target.value.clone())
+    } else if sources.is_instance_of::<MVTCoverageSource>() {
         TileSources::Coverage(sources.extract()?)
     } else {
         TileSources::Independent(sources.extract()?)
@@ -356,7 +362,86 @@ fn prepare_grid(
             }
             Ok(())
         };
+        let prepare_image = |logical, image: crate::geometry::TileShapeImage<'_>| {
+            let (shape, collapsed) =
+                image
+                    .prepare(&buffer, clip, raise_on_collapse)
+                    .map_err(|error| crate::error::BatchError::Row {
+                        row: logical,
+                        error,
+                    })?;
+            Ok::<_, PyErr>((shape, collapsed))
+        };
         match &sources {
+            TileSources::Direct(geometries, target) => {
+                let geometries = geometries.get();
+                let rows = geometries.row_owner();
+                let end = source_row_offset(row_offset, rows.len())?;
+                let fast = if tile.is_some()
+                    && let Some(PackedColumns::Points(points)) = rows.packed_columns()
+                {
+                    let transform = crate::geometry::SpaceShapeTransform::new(
+                        &geometries.frame,
+                        target.clone(),
+                        crate::crs::TransformOptions::default(),
+                        None,
+                        false,
+                    )
+                    .map_err(crate::error::BatchError::Batch)?;
+                    if transform.has_mercator_window() {
+                        let source_windows;
+                        let wrapped;
+                        let windows = if clip {
+                            let geographic = geometries.frame.model() != GeometryModel::Planar;
+                            let regions = super::source::projection_regions(&grid, &buffer, true)?;
+                            let raw = super::source::raw_mercator_windows(&transform, &regions);
+                            wrapped = if geographic {
+                                Vec::new()
+                            } else {
+                                super::source::wrapped_mercator_overhangs(&raw)?
+                            };
+                            source_windows = super::source::merge_mercator_windows(raw, geographic);
+                            Some((source_windows.as_slice(), wrapped.as_slice()))
+                        } else {
+                            None
+                        };
+                        transform.visit_raw_tile_points(
+                            points,
+                            &grid,
+                            &buffer,
+                            windows,
+                            row_offset,
+                            |logical, shape| publish(logical, Some(shape), false),
+                        )?
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !fast {
+                    let source = super::source::SourceSnapshot::new(
+                        rows,
+                        &geometries.frame,
+                        target.clone(),
+                        row_offset,
+                    )?;
+                    if let Some(execution) = source.execution() {
+                        Python::attach(|py| drain_accuracy_warning(py, &execution))?;
+                    }
+                    source.visit_projected(
+                        row_offset..end,
+                        &grid,
+                        &buffer,
+                        tile.is_some(),
+                        clip,
+                        |logical, image| {
+                            let (shape, collapsed) = prepare_image(logical, image)?;
+                            publish(logical, shape, collapsed)
+                        },
+                    )?;
+                }
+            },
             TileSources::Coverage(source) => {
                 let source = &source.get().source;
                 source_row_offset(row_offset, source.len())?;
@@ -424,12 +509,7 @@ fn prepare_grid(
                         tile.is_some(),
                         clip,
                         |logical, image| {
-                            let (shape, collapsed) = image
-                                .prepare(&buffer, clip, raise_on_collapse)
-                                .map_err(|error| crate::error::BatchError::Row {
-                                    row: logical,
-                                    error,
-                                })?;
+                            let (shape, collapsed) = prepare_image(logical, image)?;
                             publish(logical, shape, collapsed)
                         },
                     )?;
@@ -498,7 +578,6 @@ fn map_encode_shape_error(logical: usize, error: &str) -> PyErr {
 
 fn encode_geometry_rows(
     geometries: &PyGeometryArray,
-    emit: bool,
 ) -> PyResult<(Vec<wire::Feature>, Vec<usize>)> {
     let mut features = Vec::new();
     let mut logical_rows = Vec::new();
@@ -515,20 +594,15 @@ fn encode_geometry_rows(
         let Some(geometry) = geometry else {
             continue;
         };
-        if emit {
-            let (kind, geometry) = wire::encode_geometry(&geometry)
-                .map_err(|error| GeometryError::new_err(format!("feature {logical}: {error}")))?;
-            features.push(wire::Feature {
-                id: None,
-                tags: Vec::new(),
-                kind: Some(kind),
-                geometry,
-            });
-            logical_rows.push(logical);
-        } else {
-            wire::validate_geometry(&geometry)
-                .map_err(|error| GeometryError::new_err(format!("feature {logical}: {error}")))?;
-        }
+        let (kind, geometry) = wire::encode_geometry(&geometry)
+            .map_err(|error| GeometryError::new_err(format!("feature {logical}: {error}")))?;
+        features.push(wire::Feature {
+            id: None,
+            tags: Vec::new(),
+            kind: Some(kind),
+            geometry,
+        });
+        logical_rows.push(logical);
     }
     Ok((features, logical_rows))
 }
@@ -540,7 +614,6 @@ fn encode_layer(
     properties: &Bound<'_, FeaturePropertyRows>,
     ids: &Bound<'_, PyAny>,
     extent: u32,
-    emit: bool,
 ) -> PyResult<wire::Layer> {
     if extent == 0 {
         return Err(GeometryError::new_err("MVT extent must be positive"));
@@ -550,9 +623,9 @@ fn encode_layer(
             "local MVT geometry must not have a CRS or epoch",
         ));
     }
-    let (features, logical_rows) = py.detach(|| encode_geometry_rows(geometries, emit))?;
+    let (features, logical_rows) = py.detach(|| encode_geometry_rows(geometries))?;
     let mut layer = wire::Layer {
-        name: Some(name.to_owned()),
+        name: None,
         features,
         keys: Vec::new(),
         values: Vec::new(),
@@ -626,27 +699,44 @@ fn encode_layer_py(
     ids: &Bound<'_, PyAny>,
     extent: u32,
 ) -> PyResult<Py<PyBytes>> {
-    let layer = encode_layer(py, name, geometries.get(), properties, ids, extent, true)?;
-    let tile = wire::Tile {
-        layers: vec![layer],
-    };
+    let layer = encode_layer(py, name, geometries.get(), properties, ids, extent)?;
+    encode_named_layer(py, name, &layer)
+}
+
+fn encode_named_layer(py: Python<'_>, name: &str, layer: &wire::Layer) -> PyResult<Py<PyBytes>> {
+    let tile = layer.named(name);
     PyBytes::new_with(py, tile.encoded_len(), |mut buffer| {
-        py.detach(|| tile.encode_raw(&mut buffer));
+        py.detach(|| tile.encode(&mut buffer));
         py.check_signals()
     })
     .map(Bound::unbind)
 }
 
-#[pyfunction(name = "_mvt_validate_layer")]
-fn validate_layer_py(
+/// Name-independent validated output of an immutable local feature snapshot.
+#[pyclass(
+    frozen,
+    immutable_type,
+    name = "_MVTLayerPayload",
+    module = "gometry._lib"
+)]
+struct MVTLayerPayload(wire::Layer);
+
+#[pymethods]
+impl MVTLayerPayload {
+    fn encode(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyBytes>> {
+        encode_named_layer(py, name, &self.0)
+    }
+}
+
+#[pyfunction(name = "_mvt_layer_payload")]
+fn layer_payload_py(
     py: Python<'_>,
     geometries: &Bound<'_, PyGeometryArray>,
     properties: &Bound<'_, FeaturePropertyRows>,
     ids: &Bound<'_, PyAny>,
     extent: u32,
-) -> PyResult<()> {
-    encode_layer(py, "", geometries.get(), properties, ids, extent, false)?;
-    Ok(())
+) -> PyResult<MVTLayerPayload> {
+    encode_layer(py, "", geometries.get(), properties, ids, extent).map(MVTLayerPayload)
 }
 
 #[pyfunction(name = "_mvt_decode_local")]
@@ -664,6 +754,10 @@ fn decode_local(
     let bytes = if let Some(bytes) = exact_backed_bytes(data) {
         OwnedBytes::Backed(bytes)
     } else {
+        reject_fixed_width_binary_array(
+            data,
+            "pass the original uncompressed MVT bytes as one byte buffer",
+        )?;
         OwnedBytes::Copied(copy_one_byte_buffer(data)?)
     };
     let bytes = bytes.as_slice();
@@ -770,10 +864,11 @@ fn decode_local(
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<MVTOriginalSource>()?;
     module.add_class::<MVTCoverageSource>()?;
+    module.add_class::<MVTLayerPayload>()?;
     pyo3_extra::add_functions!(
         module;
         encode_layer_py,
-        validate_layer_py,
+        layer_payload_py,
         decode_local,
         validate_inputs,
         prepare_grid,

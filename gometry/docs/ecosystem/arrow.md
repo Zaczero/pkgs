@@ -141,6 +141,24 @@ remain typed attributes. Sparse Python properties become rectangular columns
 on Arrow export: an absent key and an explicitly null value both become an
 Arrow null. The original feature snapshot retains that distinction.
 
+### Exact property values
+
+[Feature table export][gometry.Features.to_arrow] and
+[GeoParquet export][gometry.Features.to_geoparquet] infer signed 64-bit integers
+for untyped integer properties when they fit. Nonnegative values that require
+more range use unsigned 64-bit integers. Values that cannot share one integer
+type, or that would lose integer precision in a mixed floating-point column,
+raise `TypeError` naming the property. Use a typed Arrow column if you need a
+different representation, such as a decimal column. Extended-precision NumPy
+floats cannot be exported to Arrow automatically.
+
+NumPy temporal properties use Arrow Date32 for `datetime64[D]`, or timestamps
+and durations for `s`, `ms`, `us`, and `ns`. NumPy `NaT` exports as null. Inferred
+nonmissing NumPy temporal values at the same field must have the same kind and
+unit. Conversion rejects out-of-range dates and counts rather than wrapping.
+NumPy byte order is normalized at Arrow export when needed; the stored feature
+snapshot is unchanged.
+
 ## GeoParquet — durable columnar storage
 
 [`GeometryArray.to_geoparquet()`][gometry.GeometryArray.to_geoparquet] and

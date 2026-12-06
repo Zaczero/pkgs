@@ -218,7 +218,12 @@ PAGES: tuple[Page, ...] = (
                 'from_wkt',
             ),
         ),
-        (('Text & binary formats', '../ecosystem/text-formats.md'),),
+        (
+            (
+                'Choose an interchange format',
+                '../ecosystem/text-formats.md#choose-an-interchange-format',
+            ),
+        ),
     ),
     Page(
         'geometry',
@@ -256,7 +261,13 @@ PAGES: tuple[Page, ...] = (
         'Features & attributes',
         'Immutable geometry, property and ID snapshots, aligned selections, and exact Arrow values.',
         (section('Feature', 'Features', 'ArrowValue'),),
-        (('Arrow & storage', '../ecosystem/arrow.md'),),
+        (
+            ('Features & attributes', '../guide/features.md'),
+            (
+                'Choose an interchange format',
+                '../ecosystem/text-formats.md#choose-an-interchange-format',
+            ),
+        ),
     ),
     Page(
         'crs',

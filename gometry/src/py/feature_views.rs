@@ -14,7 +14,7 @@ use crate::geometry::storage::{RowSelection, row_selection_from_logical_rows};
 use crate::py::arrow::pyarrow_module;
 use crate::py::arrow_c::column::OwnedArrowColumn;
 use crate::py::feature_selection::select_feature_rows;
-use crate::py::feature_values::snapshot_feature_rows;
+use crate::py::feature_values::{snapshot_feature_rows, tuple_flags};
 use crate::py::row::{RowIndexOrSlice, parse_row_index_or_slice, slice_row_indices};
 
 fn available<T>(value: Option<&T>) -> PyResult<&T> {
@@ -44,6 +44,18 @@ fn expose(value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         };
     }
     Ok(value.clone().unbind())
+}
+
+/// Borrow a feature snapshot's private dictionary for an interchange boundary
+/// that publishes its own detached values. Foreign mappings remain unchanged.
+pub(crate) fn property_snapshot<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    if let Ok(view) = value.cast::<FeaturePropertyMapping>() {
+        return Ok(available(view.borrow().values.as_ref())?
+            .bind(value.py())
+            .clone()
+            .into_any());
+    }
+    Ok(value.clone())
 }
 
 fn thaw(value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -237,6 +249,9 @@ enum PropertyData {
     },
     Columns {
         columns: Py<PyDict>,
+        // Only Python tuples need value inference. This inventory shares the
+        // backing tuples across projections and selections.
+        summaries: Py<PyDict>,
         len: usize,
     },
     Mixed {
@@ -280,6 +295,19 @@ fn column_value(column: &Bound<'_, PyAny>, physical: usize) -> PyResult<Py<PyAny
         .import(py, "gometry._feature_values", "column_value")?
         .call1((value,))?
         .unbind())
+}
+
+fn set_snapshot_column<'py>(
+    output: &Bound<'py, PyDict>,
+    name: &Bound<'py, PyAny>,
+    column: Bound<'py, PyAny>,
+    classify: bool,
+) -> PyResult<()> {
+    if classify && let Ok(tuple) = column.cast_exact::<PyTuple>() {
+        output.set_item(name, (&column, tuple_flags(tuple)?))
+    } else {
+        output.set_item(name, column)
+    }
 }
 
 impl FeaturePropertyRows {
@@ -336,7 +364,7 @@ impl FeaturePropertyRows {
                 column.call_method1(pyo3::intern!(py, "setflags"), (false,))?;
             }
         }
-        Ok(Self::from_columns(columns, len))
+        Self::from_columns(columns, len, None)
     }
 
     pub(crate) fn from_tags(
@@ -417,8 +445,13 @@ impl FeaturePropertyRows {
                 pairs: Arc::clone(pairs),
                 nulls: nulls.clone(),
             },
-            PropertyData::Columns { columns, len } => PropertyData::Columns {
+            PropertyData::Columns {
+                columns,
+                summaries,
+                len,
+            } => PropertyData::Columns {
                 columns: columns.clone_ref(py),
+                summaries: summaries.clone_ref(py),
                 len: *len,
             },
             PropertyData::Mixed {
@@ -646,13 +679,19 @@ impl FeaturePropertyRows {
     }
 
     fn row(&self, py: Python<'_>, index: usize) -> PyResult<Py<PyAny>> {
+        expose(self.row_snapshot(py, index)?.bind(py))
+    }
+
+    /// Select a row in publication order, without wrapping the dictionary in a
+    /// read-only Python view. Consumers must not mutate this owned snapshot.
+    pub(crate) fn row_snapshot(&self, py: Python<'_>, index: usize) -> PyResult<Py<PyAny>> {
         let physical = self.selection.as_deref().physical(index);
         if self.is_null(py, index)? {
             return Ok(py.None());
         }
         if let PropertyData::Concat { parts, ends } = available(self.data.as_ref())? {
             let (part, local) = concat_part(parts.bind(py), ends, physical)?;
-            let row = part.row(py, local)?;
+            let row = part.row_snapshot(py, local)?;
             if row.bind(py).is_none() || self.projection.is_none() {
                 return Ok(row);
             }
@@ -669,7 +708,7 @@ impl FeaturePropertyRows {
                     values.set_item(&name, row.bind(py).get_item(&name)?)?;
                 }
             }
-            return expose(values.as_any());
+            return Ok(values.into_any().unbind());
         }
         if let PropertyData::Mixed {
             base, additions, ..
@@ -693,9 +732,9 @@ impl FeaturePropertyRows {
                         filtered.set_item(name, value)?;
                     }
                 }
-                return expose(filtered.as_any());
+                return Ok(filtered.into_any().unbind());
             }
-            return expose(values.as_any());
+            return Ok(values.into_any().unbind());
         }
         if let Some(projection) = &self.projection {
             let values = PyDict::new(py);
@@ -734,28 +773,24 @@ impl FeaturePropertyRows {
                 },
                 PropertyData::Mixed { .. } | PropertyData::Concat { .. } => unreachable!(),
             }
-            return expose(values.as_any());
+            return Ok(values.into_any().unbind());
         }
         match available(self.data.as_ref())? {
-            PropertyData::Rows(rows) => expose(&rows.bind(py).get_item(physical)?),
-            PropertyData::Broadcast { mapping, .. } => expose(
-                mapping
-                    .as_ref()
-                    .expect("non-null broadcast row")
-                    .bind(py)
-                    .as_any(),
-            ),
+            PropertyData::Rows(rows) => Ok(rows.bind(py).get_item(physical)?.unbind()),
+            PropertyData::Broadcast { mapping, .. } => Ok(mapping
+                .as_ref()
+                .map_or_else(|| py.None(), |mapping| mapping.clone_ref(py).into_any())),
             PropertyData::Tags { .. } => {
                 let values = PyDict::new(py);
                 self.append_tags(py, index, &values, None, None)?;
-                expose(values.as_any())
+                Ok(values.into_any().unbind())
             },
             PropertyData::Columns { columns, .. } => {
                 let values = PyDict::new(py);
                 for (name, column) in columns.bind(py).iter() {
                     values.set_item(name, column_value(&column, physical)?)?;
                 }
-                expose(values.as_any())
+                Ok(values.into_any().unbind())
             },
             PropertyData::Mixed { .. } | PropertyData::Concat { .. } => unreachable!(),
         }
@@ -976,15 +1011,32 @@ impl FeaturePropertyRows {
     }
 
     #[staticmethod]
-    fn from_columns(columns: &Bound<'_, PyDict>, len: usize) -> Self {
-        Self {
+    #[pyo3(signature = (columns, len, summaries=None))]
+    fn from_columns(
+        columns: &Bound<'_, PyDict>,
+        len: usize,
+        summaries: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let summaries = if let Some(known) = summaries {
+            known.clone()
+        } else {
+            let output = PyDict::new(columns.py());
+            for (name, column) in columns.iter() {
+                if let Ok(values) = column.cast_exact::<PyTuple>() {
+                    output.set_item(name, tuple_flags(values)?)?;
+                }
+            }
+            output
+        };
+        Ok(Self {
             data: Some(PropertyData::Columns {
                 columns: columns.clone().unbind(),
+                summaries: summaries.unbind(),
                 len,
             }),
             selection: RowSelection::Identity,
             projection: None,
-        }
+        })
     }
 
     #[staticmethod]
@@ -1060,7 +1112,7 @@ impl FeaturePropertyRows {
     #[pyo3(name = "_materialize")]
     fn materialize(&self, py: Python<'_>) -> PyResult<Self> {
         let len = self.__len__(py)?;
-        if let Some((columns, rows, groups, projection)) = self.mixed_snapshot(py, true)? {
+        if let Some((columns, rows, groups, projection)) = self.mixed_snapshot(py, true, false)? {
             let mut result = if let Some(columns) = columns {
                 Self::from_materialized_columns(py, columns.bind(py), len)?
             } else {
@@ -1081,7 +1133,7 @@ impl FeaturePropertyRows {
                 Ok(result)
             };
         }
-        if let Some(columns) = self.column_snapshot(py, true)? {
+        if let Some(columns) = self.column_snapshot(py, true, false)? {
             return Self::from_materialized_columns(py, columns.bind(py), len);
         }
         let mut result = self.compact(py)?;
@@ -1174,7 +1226,11 @@ impl FeaturePropertyRows {
             projection.set_item(name, py.None())?;
         }
         let data = match available(self.data.as_ref())? {
-            PropertyData::Columns { columns, len } => {
+            PropertyData::Columns {
+                columns,
+                summaries,
+                len,
+            } => {
                 let selected = PyDict::new(py);
                 for name in names.iter() {
                     let column = columns
@@ -1185,6 +1241,7 @@ impl FeaturePropertyRows {
                 }
                 PropertyData::Columns {
                     columns: selected.unbind(),
+                    summaries: summaries.clone_ref(py),
                     len: *len,
                 }
             },
@@ -1303,9 +1360,19 @@ impl FeaturePropertyRows {
             .transpose()
     }
 
-    #[pyo3(name = "_column_snapshot", signature = (*, detach = true))]
-    fn column_snapshot(&self, py: Python<'_>, detach: bool) -> PyResult<Option<Py<PyDict>>> {
-        let PropertyData::Columns { columns, len } = available(self.data.as_ref())? else {
+    #[pyo3(name = "_column_snapshot", signature = (*, detach = true, classify = false))]
+    fn column_snapshot(
+        &self,
+        py: Python<'_>,
+        detach: bool,
+        classify: bool,
+    ) -> PyResult<Option<Py<PyDict>>> {
+        let PropertyData::Columns {
+            columns,
+            summaries,
+            len,
+        } = available(self.data.as_ref())?
+        else {
             return Ok(None);
         };
         let selection = self.selection.as_deref();
@@ -1321,7 +1388,11 @@ impl FeaturePropertyRows {
                 .get_item(name)?
                 .ok_or_else(|| PyKeyError::new_err(name.clone().unbind()))?;
             if !detach && selection.is_identity() {
-                output.set_item(name, column)?;
+                if classify && let Some(flags) = summaries.bind(py).get_item(name)? {
+                    output.set_item(name, (column, flags))?;
+                } else {
+                    output.set_item(name, column)?;
+                }
                 continue;
             }
             if let Ok(column) = column.cast_exact::<OwnedArrowColumn>() {
@@ -1363,14 +1434,20 @@ impl FeaturePropertyRows {
                     isize::try_from(range.end)?,
                     1,
                 );
-                output.set_item(name, column.get_item(slice)?)?;
+                let slice = column.get_item(slice)?;
+                set_snapshot_column(&output, name, slice, classify)?;
                 continue;
             }
             if let Ok(values) = column.cast_exact::<PyTuple>() {
                 let selected = (0..logical_len)
                     .map(|index| values.get_item(selection.physical(index)))
                     .collect::<PyResult<Vec<_>>>()?;
-                output.set_item(name, PyTuple::new(py, selected)?)?;
+                set_snapshot_column(
+                    &output,
+                    name,
+                    PyTuple::new(py, selected)?.into_any(),
+                    classify,
+                )?;
             } else {
                 let rows = if let Some(rows) = &physical_rows {
                     rows.clone_ref(py)
@@ -1413,8 +1490,13 @@ impl FeaturePropertyRows {
         Ok(Some(output.unbind()))
     }
 
-    #[pyo3(name = "_mixed_snapshot", signature = (*, detach = true))]
-    fn mixed_snapshot(&self, py: Python<'_>, detach: bool) -> PyResult<Option<MixedSnapshot>> {
+    #[pyo3(name = "_mixed_snapshot", signature = (*, detach = true, classify = false))]
+    fn mixed_snapshot(
+        &self,
+        py: Python<'_>,
+        detach: bool,
+        classify: bool,
+    ) -> PyResult<Option<MixedSnapshot>> {
         let PropertyData::Mixed {
             base, additions, ..
         } = available(self.data.as_ref())?
@@ -1434,7 +1516,7 @@ impl FeaturePropertyRows {
                 groups.push(
                     selected
                         .project_admitted(py, &names)?
-                        .column_snapshot(py, detach)?
+                        .column_snapshot(py, detach, classify)?
                         .expect("column additions retain their column storage"),
                 );
             }
@@ -1449,7 +1531,7 @@ impl FeaturePropertyRows {
                 let names = base.unshadowed_column_names(py, &seen, projection)?;
                 (
                     base.project_admitted(py, &names)?
-                        .column_snapshot(py, detach)?,
+                        .column_snapshot(py, detach, classify)?,
                     None,
                 )
             },
@@ -1549,7 +1631,12 @@ impl FeaturePropertyRows {
                 visit.call(keys)?;
                 visit.call(values)
             },
-            Some(PropertyData::Columns { columns, .. }) => visit.call(columns),
+            Some(PropertyData::Columns {
+                columns, summaries, ..
+            }) => {
+                visit.call(summaries)?;
+                visit.call(columns)
+            },
             Some(PropertyData::Mixed {
                 base, additions, ..
             }) => {
@@ -1641,7 +1728,7 @@ impl FeaturePropertyColumn {
         let rows = available(self.rows.as_ref())?.bind(py).borrow();
         let columns = rows
             .project_admitted(py, &names)?
-            .column_snapshot(py, detach)?
+            .column_snapshot(py, detach, false)?
             .ok_or_else(|| {
                 pyo3::exceptions::PyTypeError::new_err("expected a typed feature column")
             })?;

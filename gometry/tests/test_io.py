@@ -106,7 +106,10 @@ def test_from_wkb_distinguishes_byte_buffers_from_object_row_arrays() -> None:
     assert gm.from_wkb(unsigned_bytes) == point
     assert gm.from_wkb(signed_bytes) == point
     assert gm.from_wkb(object_rows).to_wkt() == ['POINT (1 2)', None]
-    assert gm.from_wkb(fixed_bytes_rows).to_wkt() == ['POINT (1 2)']
+    # This particular payload survived S extraction, but the dtype cannot
+    # distinguish a trailing coordinate byte from padding in general.
+    with pytest.raises(TypeError, match='fixed-width NumPy S/V'):
+        gm.from_wkb(fixed_bytes_rows)
 
 
 def test_batch_wkt_wkb_plain_rows_share_explicit_frame() -> None:

@@ -5,7 +5,10 @@
 //! shape rather than each spelling out rust-numpy mechanics.
 
 use numpy::ndarray::{Array1, Array2, ArrayView1};
-use numpy::{Element, IntoPyArray as _, PyArray1, PyArrayDescr};
+use numpy::{
+    Element, IntoPyArray as _, PyArray1, PyArrayDescr, PyArrayDescrMethods as _, PyUntypedArray,
+    PyUntypedArrayMethods as _,
+};
 use pyo3::PyClass;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -42,6 +45,23 @@ pub(crate) fn is_numpy_ndarray(value: &Bound<'_, PyAny>) -> PyResult<bool> {
         .ok()
         .and_then(|name| name.to_str().ok())
         == Some("numpy"))
+}
+
+/// Reject fixed-width NumPy carriers at binary input boundaries, before any
+/// row extraction loses information. `S` conflates payload NULs with padding;
+/// `V` exposes storage width, not the original payload length.
+pub(crate) fn reject_fixed_width_binary_array(
+    value: &Bound<'_, PyAny>,
+    hint: &str,
+) -> PyResult<()> {
+    if let Ok(array) = value.cast::<PyUntypedArray>()
+        && matches!(array.dtype().kind(), b'S' | b'V')
+    {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "fixed-width NumPy S/V arrays are not supported for binary input: S strips trailing NUL bytes and V can include padding; {hint}"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn object_array(py: Python<'_>, values: Vec<Py<PyAny>>) -> PyResult<Py<PyAny>> {

@@ -16,6 +16,7 @@ use crate::py::metric::parse_metric;
 use crate::py::numpy::int64_array;
 use crate::py::sizeof::python_sizeof;
 use crate::py::space::PySpace;
+use crate::py::support::native_geometry_column;
 
 type SpatialIndexReduce = (
     Py<PyAny>,
@@ -124,8 +125,9 @@ impl PySpatialIndex {
     ///
     /// Parameters
     /// ----------
-    /// values : Geometry, GeometryArray, iterable, or None, default None
-    ///     Geometries to index. Iterable rows may be native geometries, WKB
+    /// values : Geometry, GeometryArray, Features, iterable, or None, default None
+    ///     Geometries to index. A ``Features`` collection supplies its geometry
+    ///     column and Space, not its properties or IDs. Iterable rows may be native geometries, WKB
     ///     buffers, GeoJSON mappings, or objects exposing
     ///     ``__geo_interface__``. ``None`` builds an empty mutable index for
     ///     later ``insert`` calls. Every indexed geometry must share the same
@@ -491,7 +493,7 @@ impl PySpatialIndex {
     ///
     /// Parameters
     /// ----------
-    /// geom : Geometry, GeometryArray, or iterable of Geometry or None
+    /// geom : Geometry, GeometryArray, Features, or iterable of Geometry or None
     ///     One query geometry or one query per sequence row. Missing rows
     ///     produce missing result groups (`None`); present rows with no matches
     ///     produce empty groups.
@@ -590,7 +592,7 @@ impl PySpatialIndex {
     ///
     /// Parameters
     /// ----------
-    /// queries : Geometry, GeometryArray, or iterable of Geometry or None
+    /// queries : Geometry, GeometryArray, Features, or iterable of Geometry or None
     ///     Left-side geometries to join against the indexed rows.
     /// predicate : str, default varies by call form
     ///     Spatial predicate each returned pair must satisfy. Topological forms
@@ -749,7 +751,7 @@ impl PySpatialIndex {
     ///
     /// Parameters
     /// ----------
-    /// geom : Geometry, GeometryArray, or iterable of Geometry or None
+    /// geom : Geometry, GeometryArray, Features, or iterable of Geometry or None
     ///     One query geometry or one query per sequence row. Missing rows
     ///     produce ``None`` groups; present rows with no candidates produce
     ///     empty groups.
@@ -857,7 +859,7 @@ impl PySpatialIndex {
     ///
     /// Parameters
     /// ----------
-    /// geom : Geometry, GeometryArray, or iterable of Geometry or None
+    /// geom : Geometry, GeometryArray, Features, or iterable of Geometry or None
     ///     One query geometry or one query per sequence row. Missing rows
     ///     produce ``None`` groups and retain their logical positions.
     /// k : int, default 1
@@ -971,7 +973,7 @@ impl PySpatialIndex {
 
     /// Insert one geometry or many geometries and return their stable handles.
     ///
-    /// A single `Geometry` returns one ``int`` handle. A `GeometryArray` or
+    /// A single `Geometry` returns one ``int`` handle. A `GeometryArray`, `Features`, or
     /// generic iterable of geometries returns a read-only `int64` ndarray of
     /// handles in input order. Batch inserts follow the same Space rules as
     /// scalar insert: the first inserted row fixes an empty index's Space,
@@ -982,10 +984,10 @@ impl PySpatialIndex {
     ///
     /// Parameters
     /// ----------
-    /// values : Geometry or GeometryArray or iterable of Geometry
+    /// values : Geometry, GeometryArray, Features, or iterable of Geometry
     ///     Values to append to the index; all must share its exact complete
     ///     Space, including the retained CRS label.
-    ///     Empty geometries and missing GeometryArray rows
+    ///     Empty geometries and missing rows
     ///     cannot be inserted.
     ///
     /// Returns
@@ -1021,7 +1023,8 @@ impl PySpatialIndex {
         }
         // Batch handles return a read-only int64 ndarray, matching every other
         // index id lane (query/candidates/nearest/join/self_join).
-        let handles = if let Some(array) = exact_geometry_array(values) {
+        let handles = if let Some(column) = native_geometry_column(values)? {
+            let array = column.array();
             py.detach(|| self.insert_array(array).map(index_ids))?
         } else {
             let items = geometry_items(values)?;

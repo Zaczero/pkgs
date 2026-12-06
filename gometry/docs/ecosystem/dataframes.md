@@ -191,6 +191,23 @@ For interactive maps, pass the aligned snapshot directly to `gm.explore(features
 Its selected properties and IDs travel with the geometry into lonboard; no
 separate attribute table is needed.
 
+## Exact feature property values
+
+[`Features.to_pandas()`][gometry.Features.to_pandas],
+[`Features.to_geopandas()`][gometry.Features.to_geopandas], and
+[`Features.to_polars()`][gometry.Features.to_polars] preserve integers that
+cannot be represented exactly as `float64`, including when the column also
+contains floats or missing values. If an exact native dtype is unavailable,
+the property column uses an object dtype. Polars uses an integer dtype when
+all values fit in a single supported integer type. Object columns can also
+retain NumPy temporal values or extended-precision floats without narrowing.
+
+When passing a pandas nullable column to `Features.from_columns`, `with_columns`,
+or `with_ids`, pandas `NA` and `NaT` become `None`. Float NaN remains a float
+for properties supplied through these constructors; nonfinite numeric feature
+IDs are not allowed. The Arrow and GeoParquet destinations have their own
+[exact property type limits](arrow.md#exact-property-values).
+
 ## Import behavior
 
 `import gometry` imports none of pandas, Polars, GeoPandas, PyArrow, or

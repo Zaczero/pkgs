@@ -11,6 +11,39 @@ that can hold it and **rejected** in formats that can't (rather than silently
 discarded); SRID is embedded only when you
 opt in.
 
+## Choose an interchange format
+
+- **WKT or WKB** for geometry text or bytes. Both preserve Z and M, but
+  neither carries feature properties or IDs. Export `Feature.geometry` or
+  `Features.geometries` and send attributes separately. Plain WKT and WKB
+  also omit CRS, model, and epoch; [EWKT](#wkt-and-ewkt) and
+  [EWKB](#wkb-and-ewkb) can carry an integer SRID, not a complete Space.
+- **GeoJSON** for geographic features with properties and IDs. Use
+  [`from_geojson(..., as_features=True)`][gometry.from_geojson] when reading
+  features. Output uses WGS 84 longitude and latitude, with straight
+  coordinate-space segments; it preserves supported Z, rejects M, and
+  omits the source CRS and epoch. Property values can be null, booleans,
+  integers, finite floats, Unicode strings, arrays, or objects with string
+  keys, recursively. Convert non-finite floats, decimals, bytes, temporal
+  values, or geometry-valued properties explicitly before writing. A bad
+  property value raises [`GeometryError`][gometry.GeometryError] on export
+  or [`ParseError`][gometry.ParseError] on input, with the feature row and
+  property name. See [GeoJSON](#geojson) for geometry constraints.
+- **GeoArrow** for geometry columns or [feature tables](arrow.md#feature-tables)
+  with typed properties and IDs. Native encoding uses coordinate columns
+  for supported homogeneous kinds and axes. With `encoding='auto'` (the
+  default), export falls back to GeoArrow WKB when the native layout cannot
+  represent the rows;
+  use `encoding='wkb'` when the peer explicitly expects it. Both encodings
+  carry CRS and planar or spherical edge metadata, and can carry Gometry's
+  epoch extension and Z/M. See [native layouts and WKB fallback](arrow.md#native-packed-layouts-vs-wkb-fallback).
+- **Mapbox Vector Tiles (MVT)** for rendering, not a lossless feature
+  archive. Preparation converts geometry to a tile's planar integer XY grid
+  and can drop clipped, collapsed, missing, or empty geometry. It discards
+  Z/M only with opt-in. The tile stores scalar attributes and optional
+  unsigned integer IDs; null attributes are omitted. Retain the tile address,
+  CRS, and epoch separately. See the [vector-tile guide](vector-tiles.md).
+
 ## Round-trip cheat sheet
 
 | Format | CRS | Curve model | Coordinate epoch | Z / M |
@@ -82,6 +115,16 @@ print('from EWKB crs:', gm.from_wkb(ewkb).crs)
     is exactly 4326 (a genuine SRID/CRS conflict still raises). Epoch and curve
     model do not ride either WKB flavour; supply a complete `space=` when
     restoring the source interpretation.
+
+### NumPy batches of WKB or EWKB
+
+Pass a list of the original `bytes` objects or build the batch with
+`numpy.asarray(payloads, dtype=object)`. [`from_wkb`][gometry.from_wkb] rejects
+fixed-width NumPy `S` and `V` arrays. Accessing an `S` row strips trailing
+NUL bytes, which may be part of a coordinate; a `V` row can include padding
+rather than preserving the original payload length. Casting an `S` array
+already created from the payloads cannot recover those lengths. Arrow binary
+columns are a separate interchange path and keep their explicit row widths.
 
 ### The database boundary
 
@@ -282,6 +325,22 @@ WGS84-family 3D frame.
 A `FeatureCollection` decodes to [`Features`][gometry.Features] with aligned
 geometries, properties and IDs. A single Feature decodes to [`Feature`][gometry.Feature],
 and a geometry document decodes to a geometry.
+
+### GeoJSON feature properties
+
+`Feature` and `Features` can store values that GeoJSON cannot represent.
+`__geo_interface__`, `to_geojson()` and [`from_geojson`][gometry.from_geojson]
+use the same property rules: null, booleans, Unicode strings, integers, finite
+floating-point numbers, and arrays or string-keyed objects of those values.
+The protocol mapping publishes nested arrays and objects as Python lists and
+dicts. Python's integer-to-decimal digit limit also applies to JSON text.
+
+Property errors name the zero-based feature index and property. Replace NaN or
+infinity with `None` if it means missing. Choose an explicit representation for
+other values before export: strings for exact decimals or ISO 8601 timestamps,
+a chosen text encoding for bytes, or a separately exported geometry mapping.
+No automatic conversion is applied to those values, and the source properties
+are not changed.
 
 !!! note "Uniform axes per coordinate sequence"
     RFC 7946 makes the third ordinate optional per *position*, but a gometry
