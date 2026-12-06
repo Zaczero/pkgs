@@ -18,7 +18,7 @@ from typing import (
 )
 
 import pytest
-from gres import INHERIT, Decoding, Executor, errors, scalar
+from gres import INHERIT, Decoding, Executor, errors, raw_sql, scalar
 
 if TYPE_CHECKING:
     from conftest import Postgres
@@ -92,6 +92,45 @@ def test_text_bindings(postgres: Postgres) -> None:
             assert batch.value.parameter_name == 'account'
             assert batch.value.dispatch_state == 'not_sent'
             assert await db.fetch_all('SELECT n FROM binds', row=scalar(int)) == [1]
+
+    asyncio.run(run())
+
+
+def test_unbound_raw_sql_reuses_call_time_bindings(postgres: Postgres) -> None:
+    read = raw_sql('SELECT $1::int AS value')
+    named = raw_sql('SELECT $value::int AS value')
+    insert = raw_sql('INSERT INTO raw_sql_bindings VALUES ($1)')
+
+    class Default(dict[str, int]):
+        def __missing__(self, _name: str) -> int:
+            return 99
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            assert await db.fetch_one(read, (7,), row=scalar(int)) == 7
+            assert await db.fetch_one(read, [8], row=scalar(int)) == 8
+            assert await db.fetch_one(named, {'value': 9}, row=scalar(int)) == 9
+            async with db.stream(read, (10,), row=scalar(int)) as rows:
+                assert [value async for value in rows] == [10]
+            async with db.stream_arrow(named, {'value': 11}) as arrow:
+                assert (await anext(arrow)).column(0).to_pylist() == [11]
+            async with db.prepare(read, row=scalar(int)) as prepared:
+                assert await prepared.fetch_one((12,)) == 12
+            await db.execute('CREATE TEMP TABLE raw_sql_bindings (value int)')
+            await db.execute(insert, (13,))
+            await db.execute_many(insert, [(14,), (15,)])
+            assert await db.fetch_all(
+                'SELECT value FROM raw_sql_bindings ORDER BY value', row=scalar(int)
+            ) == [13, 14, 15]
+
+            with pytest.raises(errors.EncodingError, match='does not reference'):
+                await db.fetch_one(read, (7, 8))
+            # Query binding normalizes custom mappings before consulting SQL slots.
+            with pytest.raises(errors.EncodingError) as missing:
+                await db.fetch_one(named, Default(other=1))
+            assert missing.value.parameter_name == 'value'
+            with pytest.raises(errors.EncodingError):
+                await db.fetch_one(read)
 
     asyncio.run(run())
 
@@ -188,6 +227,8 @@ def test_captured_queries(postgres: Postgres) -> None:
         with pytest.raises(TypeError, match='template'):
             combined.bind({'expr': 0})
         async with postgres.connect() as db:
+            with pytest.raises(TypeError, match='template'):
+                await db.fetch_one(combined, (0,))
             assert await db.fetch_one(combined, row=scalar(int)) == 42
             assert (
                 await db.fetch_one(
@@ -430,8 +471,6 @@ def test_eager_projection_yields_to_caller_loop(postgres: Postgres) -> None:
 def test_scalar_float_rejects_loss(
     postgres: Postgres, expression: str, source_type: type[object]
 ) -> None:
-    from gres import raw_sql
-
     async def run() -> None:
         async with postgres.connect() as db:
             with pytest.raises(errors.DecodingError, match='without loss') as caught:

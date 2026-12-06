@@ -244,8 +244,15 @@ def _parts(
     if sys.version_info >= (3, 14) and isinstance(sql, Template):
         sql = Query(sql)
     if isinstance(sql, Query):
-        query = sql if params is None else sql.bind(params)
-        return query._text, query._params, query._captured
+        if params is not None:
+            if type(sql) is Query and not sql._captured and not sql._params:
+                # The native binder already handles these containers as for text.
+                # Other containers still go through bind() to preserve its normalization.
+                kind = type(params)
+                if kind is tuple or kind is list or kind is dict:
+                    return sql._text, params, False
+            sql = sql.bind(params)
+        return sql._text, sql._params, sql._captured
     return sql, params, False
 
 
