@@ -782,6 +782,13 @@ impl Drop for PythonSignalTestGuard {
     }
 }
 
+/// Prepare the embedded interpreter for native tests: module search path,
+/// NumPy, and `gometry._lib` served from this test binary.
+///
+/// Production code imports `gometry._lib` by name. Registering the in-process
+/// module keeps those imports on the code under test instead of whichever
+/// extension the interpreter could find (a stale wheel, or one that cannot load
+/// into a sanitizer build).
 pub(crate) fn initialize_python() {
     Python::initialize();
     Python::attach(|py| {
@@ -805,6 +812,20 @@ pub(crate) fn initialize_python() {
                  Original Python error: {error}"
             )
         });
+        let modules = PyModule::import(py, "sys")
+            .and_then(|sys| sys.getattr("modules"))
+            .expect("read sys.modules in embedded Python");
+        if !modules
+            .contains("gometry._lib")
+            .expect("query sys.modules in embedded Python")
+        {
+            let native =
+                PyModule::new(py, "gometry._lib").expect("create in-process gometry._lib");
+            crate::lib(&native).expect("initialize in-process gometry._lib");
+            modules
+                .set_item("gometry._lib", native)
+                .expect("register in-process gometry._lib");
+        }
     });
 }
 
