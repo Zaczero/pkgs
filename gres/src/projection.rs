@@ -357,14 +357,20 @@ impl Projection {
         {
             Shape::Tuple(Arc::clone(&description.signature))
         } else {
-            Shape::Named {
-                factory,
-                keys: layout
-                    .names
-                    .iter()
-                    .map(|s| PyString::new(py, s).unbind())
-                    .collect(),
-            }
+            let keys = checks
+                .as_ref()
+                .and_then(|checks| checks.get().keys.as_ref())
+                .map_or_else(
+                    || {
+                        layout
+                            .names
+                            .iter()
+                            .map(|s| PyString::new(py, s).unbind())
+                            .collect()
+                    },
+                    |keys| keys.iter().map(|key| key.clone_ref(py)).collect(),
+                );
+            Shape::Named { factory, keys }
         };
         let decoders = decoders.unwrap_or_else(|| {
             let mut decoders = Vec::new();

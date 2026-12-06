@@ -506,6 +506,7 @@ class RowChecks:
         self,
         required: Sequence[int],
         outputs: Sequence[tuple[bool, tuple[bool, Sequence[type]] | None] | None],
+        keys: Sequence[str] | None = None,
     ) -> None: ...
 
 class Projection:

@@ -970,3 +970,50 @@ def test_dataclass_projection_uses_keyword_constructor(postgres: Postgres) -> No
                 await db.fetch_one('SELECT 1 AS id, NULL::int AS start', row=Record)
 
     asyncio.run(run())
+
+
+def test_named_projection_preserves_constructor_keywords(
+    postgres: Postgres, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typing import NamedTuple
+
+    class Location(NamedTuple):
+        id: int
+        label: str = 'default'
+
+    calls: list[tuple[str, ...]] = []
+    original = Location.__new__
+
+    def override(cls: type[Location], **columns: object) -> Location:
+        calls.append(tuple(columns))
+        value, label = columns['id'], columns['label']
+        assert isinstance(value, int) and isinstance(label, str)
+        return original(cls, value + 100, label)
+
+    class Custom:
+        def __new__(cls, **columns: object) -> dict[str, object]:
+            calls.append(tuple(columns))
+            return columns
+
+    def replace_after_first(cls: type[Location], **columns: object) -> Location:
+        value, label = columns['id'], columns['label']
+        assert isinstance(value, int) and isinstance(label, str)
+        monkeypatch.setattr(Location, '__new__', staticmethod(override))
+        return original(cls, value, label)
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            assert await db.fetch_one('SELECT 7 AS id', row=Location) == Location(7)
+            sql: LiteralString = "SELECT 'east' AS label, 7 AS id"
+            assert await db.fetch_one(sql, row=Location) == Location(7, 'east')
+            assert await db.fetch_one(sql, row=Custom) == {'label': 'east', 'id': 7}
+            monkeypatch.setattr(Location, '__new__', staticmethod(override))
+            assert await db.fetch_all(sql, row=Location) == [(107, 'east')]
+            monkeypatch.setattr(Location, '__new__', staticmethod(replace_after_first))
+            assert await db.fetch_all(
+                "SELECT n AS id, 'north' AS label FROM generate_series(1,2) AS n ORDER BY n",
+                row=Location,
+            ) == [(1, 'north'), (102, 'north')]
+        assert calls == [('label', 'id'), ('label', 'id'), ('id', 'label')]
+
+    asyncio.run(run())

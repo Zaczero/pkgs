@@ -1,7 +1,7 @@
 //! Runtime checks left after planning from the statement's resolved row codecs.
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
-use pyo3::types::PyType;
+use pyo3::types::{PyString, PyType};
 
 use crate::failure::Failure;
 
@@ -22,13 +22,24 @@ pub(crate) struct RowChecks {
     pub(super) required: Vec<usize>,
     /// Optional projected-value checks. An empty table permits the raw-only path.
     pub(super) outputs: Vec<Option<Column>>,
+    /// Constructor keys in SQL-column order, from the checked field declaration.
+    pub(super) keys: Option<Vec<Py<PyString>>>,
 }
 
 #[pymethods]
 impl RowChecks {
     #[new]
-    const fn new(required: Vec<usize>, outputs: Vec<Option<Column>>) -> Self {
-        Self { required, outputs }
+    #[pyo3(signature=(required, outputs, keys=None))]
+    const fn new(
+        required: Vec<usize>,
+        outputs: Vec<Option<Column>>,
+        keys: Option<Vec<Py<PyString>>>,
+    ) -> Self {
+        Self {
+            required,
+            outputs,
+            keys,
+        }
     }
 
     #[expect(clippy::same_name_method, reason = "PyO3 garbage collector slot")]

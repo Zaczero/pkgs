@@ -429,7 +429,7 @@ _ANY_FIELD = _Field(True)
 RowCheck = Callable[
     ['TypePlan | None', 'Decoding | None', 'Description'], RowChecks | None
 ]
-_RowFields = Callable[['Description'], tuple[_Field, ...]]
+_RowFields = Callable[['Description'], tuple[tuple[_Field, ...], list[str] | None]]
 
 
 def _field(annotation: Any) -> _Field:
@@ -490,7 +490,12 @@ def _named_fields(
     extra: _Field | None = None,
     positional: frozenset[str] = frozenset(),
 ) -> _RowFields:
-    def shape(desc: 'Description') -> tuple[_Field, ...]:
+    # Keep the class's own exact string objects. CPython can match these keys to
+    # constructor arguments by identity; interning arbitrary SQL aliases would
+    # keep them alive indefinitely on free-threaded builds.
+    declared = {name: name for name in fields if type(name) is str}
+
+    def shape(desc: 'Description') -> tuple[tuple[_Field, ...], list[str] | None]:
         names = desc.names
         result: list[_Field] = []
         for column in names:
@@ -510,7 +515,7 @@ def _named_fields(
                 f'{owner} requires columns the query does not return: '
                 + ', '.join(sorted(missing))
             )
-        return tuple(result)
+        return tuple(result), [declared.get(name, name) for name in names]
 
     return shape
 
@@ -538,7 +543,7 @@ def _constructor_fields(row: type) -> _RowFields:
         params = signature(row).parameters
     except (TypeError, ValueError):
         # An application can provide an opaque constructor, like any row factory.
-        return lambda _: ()
+        return lambda _: ((), None)
     hints = _hints(row)
     init_hints = _hints(row.__init__)
     fields: dict[str, _Field] = {}
@@ -575,25 +580,27 @@ def _row_fields(row: Any) -> _RowFields | None:
             return (
                 None
                 if element == _ANY_FIELD
-                else lambda desc: (element,) * len(desc.columns)
+                else lambda desc: ((element,) * len(desc.columns), None)
             )
         positions = tuple(_field(arg) for arg in args)
 
-        def fixed(desc: 'Description') -> tuple[_Field, ...]:
+        def fixed(desc: 'Description') -> tuple[tuple[_Field, ...], None]:
             count = len(desc.columns)
             if count != len(positions):
                 raise errors.QueryShapeError(
                     f'the row type has {len(positions)} fields, but the query returns '
                     f'{count} column{"" if count == 1 else "s"}'
                 )
-            return positions
+            return positions, None
 
         return fixed
     if origin is dict:
         args = get_args(row)
         value = _field(args[1]) if len(args) == 2 else _ANY_FIELD
         return (
-            None if value == _ANY_FIELD else lambda desc: (value,) * len(desc.columns)
+            None
+            if value == _ANY_FIELD
+            else lambda desc: ((value,) * len(desc.columns), None)
         )
     if is_typeddict(row):
         hints = _hints(row)
@@ -630,7 +637,8 @@ def _compile_columns(
 ) -> RowChecks | None:
     required: list[int] = []
     outputs: list[tuple[bool, tuple[bool, tuple[type, ...]] | None] | None] = []
-    for index, field in enumerate(shape(desc)):
+    fields, keys = shape(desc)
+    for index, field in enumerate(fields):
         if not field.nullable:
             required.append(index)
         output = None
@@ -682,7 +690,7 @@ def _compile_columns(
         outputs.append(output)
     if not any(output is not None for output in outputs):
         outputs.clear()
-    return RowChecks(required, outputs) if required or outputs else None
+    return RowChecks(required, outputs, keys) if required or outputs or keys else None
 
 
 # Descriptions identify the statement, not an execution. Catalog plans own their
