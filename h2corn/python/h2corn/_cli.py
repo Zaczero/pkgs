@@ -11,6 +11,7 @@ from typing import NoReturn, TypeAlias, cast
 from h2corn._config import (
     CONFIG_PATH_ENV_VAR,
     OPTION_GROUPS,
+    RENAMED_OPTIONS,
     Config,
     ConfigOption,
     RequestPolicy,
@@ -435,6 +436,14 @@ def parse_cli(
         parser = build_parser(base, config_path)
         parser.error(str(exc))
     parser = build_parser(base, config_path)
+    for token in sys.argv[1:] if argv is None else argv:
+        if token == '--':
+            break
+        flag = token.partition('=')[0]
+        if flag.startswith('--') and (
+            new := RENAMED_OPTIONS.get(flag[2:].replace('-', '_'))
+        ):
+            parser.error(f'{flag} was renamed to --{new.replace("_", "-")}')
     args = parser.parse_args(argv)
     if args.target is None and not (args.check_config or args.print_config):
         parser.error('target is required')

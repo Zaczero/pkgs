@@ -1042,6 +1042,37 @@ def test_config_rejects_unknown_mapping_keys() -> None:
         Config.from_mapping({'proxy': {'proxy_headers': True}})
 
 
+def test_renamed_options_name_their_replacement_everywhere(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(
+        ValueError, match=r'forwarded_allow_ips \(renamed to trusted_peers\)'
+    ):
+        Config.from_mapping({'forwarded_allow_ips': ['*']})
+    with pytest.raises(ValueError, match=r'H2CORN_PID \(renamed to H2CORN_PIDFILE\)'):
+        Config.from_env({'H2CORN_PID': 'h2corn.pid'})
+    # Checked before argparse, whose prefix matching would otherwise read --pid as --pidfile.
+    for argv, message in (
+        (
+            ['--forwarded-allow-ips', '*', 'app:app'],
+            '--forwarded-allow-ips was renamed to --trusted-peers',
+        ),
+        (['--pid=h2corn.pid', 'app:app'], '--pid was renamed to --pidfile'),
+    ):
+        with pytest.raises(SystemExit) as excinfo:
+            parse_cli(argv, {})
+        assert excinfo.value.code == 2
+        assert message in capsys.readouterr().err
+    # After `--`, a token is an argument rather than a flag.
+    assert parse_cli(['--', '--pid'], {})[1].target == '--pid'
+
+
+def test_trusted_peers_wildcard_cannot_be_narrowed() -> None:
+    assert Config(trusted_peers=('*',)).trusted_peers == ('*',)
+    with pytest.raises(ValueError, match=r"'\*' trusts every peer"):
+        Config(trusted_peers=('*', '127.0.0.1'))
+
+
 def test_config_option_schema_has_unique_external_names() -> None:
     options = config_options()
 

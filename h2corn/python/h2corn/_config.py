@@ -145,6 +145,38 @@ def _validate_trusted_peer(value: str) -> str:
     return value
 
 
+# Options renamed in h2corn 3.0 and 4.0. The old names are rejected, not aliased;
+# naming the replacement in the error turns a failed upgrade into its own fix.
+RENAMED_OPTIONS: Mapping[str, str] = {
+    'cert_reqs': 'client_cert_mode',
+    'forwarded_allow_ips': 'trusted_peers',
+    'h2_timeout_response_stall': 'timeout_h2_response_stall',
+    'h2_timeout_write': 'timeout_h2_write',
+    'max_concurrent_streams': 'h2_max_concurrent_streams',
+    'pid': 'pidfile',
+    'uds_permissions': 'unix_permissions',
+    'websocket_ping_timeout': 'timeout_websocket_ping',
+}
+
+
+def _unknown_names(
+    kind: str, names: Iterable[str], *, env_prefix: str = ''
+) -> ValueError:
+    """Reject unknown config keys or `H2CORN_*` variables, naming a renamed option's replacement."""
+    described: list[str] = []
+    for name in names:
+        new = RENAMED_OPTIONS.get(
+            name.removeprefix(env_prefix).lower() if env_prefix else name
+        )
+        if new is None:
+            described.append(name)
+        else:
+            described.append(
+                f'{name} (renamed to {env_prefix + new.upper() if env_prefix else new})'
+            )
+    return ValueError(f'unknown {kind}: {", ".join(described)}')
+
+
 def _invalid_bind_target(kind: str, value: str, detail: str) -> ValueError:
     return ValueError(f'invalid {kind} bind target {value!r}: {detail}')
 
@@ -169,7 +201,15 @@ def _normalize_header_tuple(value: _StringTupleValue) -> tuple[str, ...]:
 
 def _normalize_trusted_peers(value: _StringTupleValue) -> tuple[str, ...]:
     """Normalize a string or collection, then validate each proxy peer."""
-    return tuple(_validate_trusted_peer(entry) for entry in _normalize_str_tuple(value))
+    peers = tuple(
+        _validate_trusted_peer(entry) for entry in _normalize_str_tuple(value)
+    )
+    if '*' in peers and len(peers) > 1:
+        # '*' trusts every peer, so a narrower entry beside it restricts nothing.
+        raise ValueError(
+            "trusted_peers '*' trusts every peer and cannot be combined with other entries"
+        )
+    return peers
 
 
 _FORWARDED_FIELD_NAMES: tuple[ForwardedField, ...] = get_args(ForwardedField)
@@ -447,7 +487,7 @@ def _optional_positive_float(
         if not math.isfinite(value):
             raise ValueError(f'{name} must be a finite number of seconds')
         if value <= 0:
-            raise ValueError(f'{name} must be positive or None')
+            raise ValueError(f'{name} must be positive, or None ("none") to disable')
         return value
 
     return normalize
@@ -937,7 +977,7 @@ def env_values(env: Mapping[str, str] | None = None) -> dict[str, Any]:
         name for name in env if name.startswith('H2CORN_') and name not in known
     )
     if unknown:
-        raise ValueError(f'unknown environment variables: {", ".join(unknown)}')
+        raise _unknown_names('environment variables', unknown, env_prefix='H2CORN_')
     values = {
         option.name: option.metadata.env_parse(raw)
         for option in config_options()
@@ -1400,7 +1440,10 @@ class Config:
     )
     timeout_graceful_shutdown: float = _option(
         default=30.0,
-        doc='Maximum time for workers to finish in-flight requests on shutdown, in seconds. Use 0 to stop immediately.',
+        doc=(
+            'Maximum time for workers to finish in-flight requests on shutdown, in seconds. Use 0 to stop '
+            'immediately. Request cancellation and lifespan shutdown follow, so the whole stop takes longer.'
+        ),
         env_parse=float,
         converter=_non_negative_float('timeout_graceful_shutdown'),
         cli_type=float,
@@ -1769,7 +1812,7 @@ class Config:
         """
         option_map = {option.name: option for option in config_options()}
         if unknown := sorted(data.keys() - option_map.keys() - CONVENIENCE_KEYS):
-            raise ValueError(f'unknown config keys: {", ".join(unknown)}')
+            raise _unknown_names('config keys', unknown)
 
         values: dict[str, Any] = {}
         for key, value in data.items():
