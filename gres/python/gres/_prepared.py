@@ -44,6 +44,8 @@ class _Scope:
         bindings: BindingsByType,
         columns: ColumnBindings | None,
         check: RowCheck | None,
+        sql: Source | Query,
+        parameterized: bool,
     ) -> None:
         self.actor = actor
         self.backend = backend
@@ -52,6 +54,8 @@ class _Scope:
         self.bindings = bindings
         self.columns = columns
         self.check = check
+        self.sql: Source | Query = sql
+        self.parameterized = parameterized
 
     async def guard(
         self,
@@ -62,7 +66,7 @@ class _Scope:
     ) -> Any:
         stmt._check_open()
         actor = self.actor
-        with actor._observe(name):
+        with actor._observe(name, self.sql, parameterized=self.parameterized):
             async with actor._connection._use(
                 actor, INHERIT if timeout is ... else timeout
             ) as (_, backend):
@@ -161,7 +165,17 @@ async def prepare_query(
                 desc,
                 slots,
                 row_projection(row, desc, None, policy, check if builtin else None),
-                _Scope(actor, backend, row, policy, bindings, columns, check),
+                _Scope(
+                    actor,
+                    backend,
+                    row,
+                    policy,
+                    bindings,
+                    columns,
+                    check,
+                    sql,
+                    slots.parameterized,
+                ),
                 PgValue,
                 builtin,
             )

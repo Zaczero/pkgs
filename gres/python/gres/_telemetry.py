@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal
 
-from gres._lib import SessionHandle
+from opentelemetry.trace import SpanKind, StatusCode
+
+from gres._lib import SessionHandle, sql_summary
+from gres._query import Query, source_shape
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
+    from contextlib import AbstractContextManager
 
     from opentelemetry.metrics import Counter, Histogram, MeterProvider
-    from opentelemetry.trace import Tracer, TracerProvider
+    from opentelemetry.trace import Span, Tracer, TracerProvider
+
+    from gres._query import Source
 
 
 PoolPhase = Literal['wait', 'create', 'reset', 'close']
@@ -22,12 +28,61 @@ PoolPhase = Literal['wait', 'create', 'reset', 'close']
 _DURATION_BUCKETS = (0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0)
 
 
+# Bound both summary input and emitted query text. Captured interpolation markers
+# become `?` without rendering identifiers, inline literals, or child fragments.
+_QUERY_TEXT_CHARS = 4096
+_NO_OPERATION = nullcontext()
+
+
+class Observation:
+    """One recording span and/or measured first result on the caller's operation."""
+
+    __slots__ = ('_raw_shape', '_span', 'first_result')
+
+    def __init__(self, span: Span | None) -> None:
+        self._span = span
+        self._raw_shape: str | None = None
+        self.first_result: Callable[[], None] | None = None
+
+    def query(self, name: str, sql: Source | Query, text: bool) -> None:
+        span = self._span
+        if span is None:
+            return
+        source, runtime = source_shape(sql, _QUERY_TEXT_CHARS)
+        operation, target = sql_summary(source, not runtime)
+        if operation is not None:
+            summary = operation if target is None else f'{operation} {target}'
+            if name == 'execute_many':
+                summary = f'BATCH {summary}'
+            span.set_attribute('db.operation.name', operation)
+            span.set_attribute('db.query.summary', summary)
+            span.update_name(summary)
+        if text and name not in ('copy_from_rows', 'copy_from_arrow'):
+            if runtime:
+                self._raw_shape = source
+            elif source:
+                span.set_attribute(
+                    'db.query.text', source[:_QUERY_TEXT_CHARS].replace('\0', '?')
+                )
+
+    def parameterized(self) -> None:
+        """Publish trusted runtime SQL only after the binder confirms a server parameter."""
+        if (source := self._raw_shape) is not None and self._span is not None:
+            self._raw_shape = None
+            with suppress(Exception):
+                self._span.set_attribute('db.query.text', source[:_QUERY_TEXT_CHARS])
+
+
 class Telemetry:
     """Prepare borrowed instruments only on opening, never during resource construction."""
 
     def __init__(
-        self, traces: TracerProvider | None, metrics: MeterProvider | None
+        self,
+        traces: TracerProvider | None,
+        metrics: MeterProvider | None,
+        query_text: bool,
     ) -> None:
+        self.query_text = query_text
         self.traces = traces
         self.metrics = metrics
         self.tracer: Tracer | None = None
@@ -141,32 +196,68 @@ class Telemetry:
                         },
                     )
 
-    @contextmanager
-    def operation(self, name: str) -> Generator[Callable[[], None] | None, None, None]:
-        """Time the entire public operation. A failure reports its exception class and SQLSTATE; no statement, value or message crosses this boundary."""
-        from opentelemetry.trace import SpanKind, StatusCode
-
-        attrs = {**self._connection, 'gres.operation.name': name}
-        start = perf_counter()
+    def operation(
+        self,
+        name: str,
+        sql: Source | Query | None = None,
+        *,
+        parameterized: bool = False,
+    ) -> AbstractContextManager[Observation | None]:
+        """Allocate no Gres observation, attributes or context for a dropped span."""
         span = None
         if self.tracer is not None:
-            with suppress(Exception):
-                span = self.tracer.start_span(
-                    f'gres.{name}', kind=SpanKind.CLIENT, attributes=attrs
-                )
+            try:
+                candidate = self.tracer.start_span(name, kind=SpanKind.CLIENT)
+                if candidate.is_recording():
+                    span = candidate
+            except Exception:
+                pass
+        stream = name in ('stream', 'stream_arrow')
+        if (
+            span is None
+            and self.duration is None
+            and not (stream and self.first_result is not None)
+        ):
+            return _NO_OPERATION
+        return self._record(name, sql, span, stream, parameterized)
 
-        def delivered() -> None:
-            elapsed = perf_counter() - start
-            if self.first_result is not None:
-                with suppress(Exception):
-                    self.first_result.record(elapsed, attrs)
-            if span is not None:
-                with suppress(Exception):
-                    span.add_event('gres.stream.first_result')
+    @contextmanager
+    def _record(
+        self,
+        name: str,
+        sql: Source | Query | None,
+        span: Span | None,
+        stream: bool,
+        parameterized: bool,
+    ) -> Generator[Observation | None, None, None]:
+        start = perf_counter()
+        attrs = {**self._connection, 'gres.operation.name': name}
+        observation = None
+        if span is not None:
+            observation = Observation(span)
+            with suppress(Exception):
+                span.set_attributes(attrs)
+                if sql is not None:
+                    observation.query(name, sql, self.query_text)
+                    if parameterized:
+                        observation.parameterized()
+        if stream and (span is not None or self.first_result is not None):
+            if observation is None:
+                observation = Observation(None)
+
+            def delivered() -> None:
+                if self.first_result is not None:
+                    with suppress(Exception):
+                        self.first_result.record(perf_counter() - start, attrs)
+                if span is not None:
+                    with suppress(Exception):
+                        span.add_event('gres.stream.first_result')
+
+            observation.first_result = delivered
 
         outcome = 'success'
         try:
-            yield delivered if name in ('stream', 'stream_arrow') else None
+            yield observation
         except asyncio.CancelledError:
             outcome = 'cancelled'
             raise
@@ -183,7 +274,6 @@ class Telemetry:
                 attrs['db.response.status_code'] = sqlstate
             raise
         finally:
-            elapsed = perf_counter() - start
             attrs['gres.operation.outcome'] = outcome
             if span is not None:
                 with suppress(Exception):
@@ -194,4 +284,4 @@ class Telemetry:
                     span.end()
             if self.duration is not None:
                 with suppress(Exception):
-                    self.duration.record(elapsed, attrs)
+                    self.duration.record(perf_counter() - start, attrs)

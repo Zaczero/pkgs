@@ -6,7 +6,18 @@ import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
-from gres import Connection, Executor, Identifier, PgValue, Pool, errors, scalar
+from gres import (
+    Connection,
+    Executor,
+    Identifier,
+    Literal,
+    PgValue,
+    Pool,
+    Query,
+    errors,
+    raw_sql,
+    scalar,
+)
 
 if TYPE_CHECKING:
     from conftest import Postgres, RecordedMetrics
@@ -58,23 +69,33 @@ def test_operation_telemetry(postgres: Postgres) -> None:
                     with pytest.raises(asyncio.CancelledError):
                         await waiting
                 with pytest.raises(errors.ServerError):
-                    await pool.execute("SELECT 'private-error'::integer")
+                    await pool.execute('SELECT $1::integer', ('private-error',))
                 async with pool.stream_arrow('SELECT 1 WHERE false') as empty:
                     assert await anext(empty, None) is None
                 async with pool.stream_arrow('SELECT 1') as batches:
                     assert (await anext(batches)).num_rows == 1
                 async with postgres.connect() as plain:
                     await plain.execute('SELECT 1')
-        spans = [s for s in exporter.get_finished_spans() if s.name.startswith('gres.')]
+        spans = [
+            s
+            for s in exporter.get_finished_spans()
+            if s.instrumentation_scope and s.instrumentation_scope.name == 'gres'
+        ]
         assert [
             (s.name, (s.attributes or {})['gres.operation.outcome']) for s in spans
         ] == [
-            ('gres.fetch_one', 'cancelled'),
-            ('gres.stream', 'success'),
-            ('gres.execute', 'error'),
-            ('gres.stream_arrow', 'success'),
-            ('gres.stream_arrow', 'success'),
+            ('SELECT', 'cancelled'),
+            ('SELECT', 'success'),
+            ('SELECT', 'error'),
+            ('SELECT', 'success'),
+            ('SELECT', 'success'),
         ]
+        assert (spans[1].attributes or {})[
+            'db.query.text'
+        ] == 'SELECT $1::text AS private_column FROM generate_series(1,2)'
+        assert (spans[1].attributes or {})['gres.operation.name'] == 'stream'
+        assert (spans[1].attributes or {})['db.operation.name'] == 'SELECT'
+        assert (spans[1].attributes or {})['db.query.summary'] == 'SELECT'
         assert [[e.name for e in s.events] for s in spans] == [
             [],
             ['gres.stream.first_result'],
@@ -164,13 +185,9 @@ def test_operation_telemetry(postgres: Postgres) -> None:
         assert phases['create', 'success'] == 1
         assert phases['wait', 'success'] == phases['reset', 'success'] == 4
         assert phases['wait', 'cancelled'] == 1
-        exported = [s.to_json() for s in spans] + [data.to_json()]
-        assert all(
-            'private-' not in body
-            and 'private_column' not in body
-            and 'SELECT' not in body
-            for body in exported
-        )
+        assert all('private-' not in s.to_json() for s in spans)
+        assert 'db.query.text' not in data.to_json()
+        assert 'private_column' not in data.to_json()
         with parent_tracer.start_as_current_span('still-owned-by-application'):
             pass
         assert exporter.get_finished_spans()[-1].name == 'still-owned-by-application'
@@ -180,6 +197,142 @@ def test_operation_telemetry(postgres: Postgres) -> None:
     finally:
         metrics.shutdown()
         traces.shutdown()
+
+
+def test_query_span_source_boundaries(postgres: Postgres) -> None:
+    import pickle
+
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    exporter = InMemorySpanExporter()
+    traces = TracerProvider()
+    traces.add_span_processor(SimpleSpanProcessor(exporter))
+    try:
+
+        async def run() -> None:
+            async with (
+                postgres.connect(tracer_provider=traces) as db,
+                db.transaction() as tx,
+            ):
+                await tx.execute('CREATE TEMP TABLE visible(n int)')
+                await tx.execute_many('INSERT INTO visible VALUES ($1)', [(1,), (2,)])
+                query = Query('/* leading */ SELECT count(*) FROM visible')
+                assert await tx.fetch_one(query, row=scalar(int)) == 2
+                async with tx.prepare(
+                    'SELECT n FROM visible WHERE n = $1', row=scalar(int)
+                ) as prepared:
+                    assert await prepared.fetch_one((1,)) == 1
+                trusted = raw_sql("SELECT 'hidden-runtime'").bind(())
+                await tx.execute(pickle.loads(pickle.dumps(trusted)))  # ruff: ignore[suspicious-pickle-usage] - locally serialized fixture.
+                await tx.execute(raw_sql('SELECT $1::text', ('hidden-bind',)))
+                await tx.execute(
+                    Query('SELECT $1::text, $2, $3 FROM $4').bind((
+                        'hidden-bind',
+                        Literal('hidden-inline'),
+                        Query("'hidden-fragment'"),
+                        Identifier('visible'),
+                    ))
+                )
+                await tx.execute('WITH witness AS (SELECT 1) UPDATE visible SET n = n')
+            async with postgres.connect(
+                tracer_provider=traces, trace_query_text=False
+            ) as quiet:
+                await quiet.fetch_one('SELECT $1::int', (1,))
+
+        asyncio.run(run())
+    finally:
+        traces.shutdown()
+    spans = exporter.get_finished_spans()
+    assert [s.name for s in spans] == [
+        'CREATE',
+        'BATCH INSERT visible',
+        'SELECT visible',
+        'SELECT visible',
+        'SELECT',
+        'SELECT',
+        'SELECT',
+        'UPDATE',
+        'SELECT',
+    ]
+    assert [(s.attributes or {}).get('db.query.text') for s in spans] == [
+        'CREATE TEMP TABLE visible(n int)',
+        'INSERT INTO visible VALUES ($1)',
+        '/* leading */ SELECT count(*) FROM visible',
+        'SELECT n FROM visible WHERE n = $1',
+        None,
+        'SELECT $1::text',
+        'SELECT $1::text, $2, $3 FROM $4',
+        'WITH witness AS (SELECT 1) UPDATE visible SET n = n',
+        None,
+    ]
+    assert all('hidden-' not in s.to_json() for s in spans)
+
+
+def test_template_query_span_keeps_only_static_parts(postgres: Postgres) -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    templates = pytest.importorskip(
+        'string.templatelib', reason='native templates require CPython 3.14+'
+    )
+    Template, Interpolation = templates.Template, templates.Interpolation
+
+    exporter = InMemorySpanExporter()
+    traces = TracerProvider()
+    traces.add_span_processor(SimpleSpanProcessor(exporter))
+
+    async def run() -> None:
+        async with postgres.connect(tracer_provider=traces) as db:
+            await db.execute(
+                Template(
+                    'SELECT ',
+                    Interpolation('secret-bind', 'v'),
+                    '::text, ',
+                    Interpolation(Literal('secret-inline'), 'v'),
+                )
+            )
+
+    try:
+        asyncio.run(run())
+    finally:
+        traces.shutdown()
+    (span,) = exporter.get_finished_spans()
+    assert (span.attributes or {})['db.query.text'] == 'SELECT ?::text, ?'
+    assert 'secret-' not in span.to_json()
+
+
+def test_unsampled_operation_emits_no_query_details(
+    postgres: Postgres, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gres import _telemetry
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
+
+    calls: list[str] = []
+
+    def recorded(_sql: str, _static: bool) -> tuple[None, None]:
+        calls.append(_sql)
+        return None, None
+
+    monkeypatch.setattr(_telemetry, 'sql_summary', recorded)
+    traces = TracerProvider(sampler=ALWAYS_OFF)
+    try:
+
+        async def run() -> None:
+            async with postgres.connect(tracer_provider=traces) as db:
+                assert await db.fetch_one('SELECT $1::int', (1,), row=scalar(int)) == 1
+
+        asyncio.run(run())
+    finally:
+        traces.shutdown()
+    assert calls == []
 
 
 def test_session_traffic_metrics(

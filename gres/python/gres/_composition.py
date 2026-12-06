@@ -90,7 +90,7 @@ def _type_expression(value: Source | Identifier | Query) -> Query:
     if isinstance(value, str):
         return _TypeExpression(value)
     expression = object.__new__(_TypeExpression)
-    expression.__setstate__(('\0', (value,), True))
+    expression.__setstate__(('\0', (value,), True, False))
     return expression
 
 
@@ -110,7 +110,7 @@ class Literal(Query):
         if type is None and isinstance(value, PgValue):
             type = value.type
         atom = LiteralAtom(value, None if type is None else _type_expression(type))
-        self.__setstate__(('\0', (atom,), True))
+        self.__setstate__(('\0', (atom,), True, False))
 
 
 def insert(

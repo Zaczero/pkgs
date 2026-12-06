@@ -74,10 +74,12 @@ class Cursor:
 
     def executemany(self, statement: str, parameters: Sequence[Bindings]) -> None:
         async def run() -> int:
-            async with self.db._operation(INHERIT) as (actor, backend):
-                result = await execute_batch(
-                    actor, backend, raw_sql(statement), parameters
-                )
+            sql = raw_sql(statement)
+            with self.db._observe('execute_many', sql) as observation:
+                async with self.db._operation(INHERIT) as (actor, backend):
+                    result = await execute_batch(
+                        actor, backend, sql, parameters, observation=observation
+                    )
             return result.row_count if result.row_count is not None else -1
 
         self.close()

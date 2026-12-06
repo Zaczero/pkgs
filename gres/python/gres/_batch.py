@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from gres._executor import _SessionExecutor
     from gres._lib import SessionHandle
     from gres._query import Bindings, Query, Source
+    from gres._telemetry import Observation
 
 
 async def run_batch(
@@ -28,6 +29,7 @@ async def run_batch(
     adapters: Sequence[Binding] | None,
     prepare: bool | None,
     timeout: float | None,
+    observation: Observation | None,
 ) -> BatchResult:
     """Run a batch atomically, in its own transaction unless one is already open."""
     from gres._transaction import _Scope, implicit_transaction
@@ -39,7 +41,7 @@ async def run_batch(
     ):
         try:
             return await execute_batch(
-                owner, backend, sql, parameter_sets, adapters, prepare
+                owner, backend, sql, parameter_sets, adapters, prepare, observation
             )
         except BaseException as exc:
             # Statements already sent belong to the open transaction: it must roll back.
@@ -57,6 +59,7 @@ async def execute_batch(
     parameter_sets: Iterable[Bindings] | AsyncIterable[Bindings],
     adapters: Sequence[Binding] | None = None,
     prepare: bool | None = None,
+    observation: Observation | None = None,
 ) -> BatchResult:
     """Prepare on first input. Lazy producers advance only after each execution is acknowledged.
 
@@ -101,7 +104,7 @@ async def execute_batch(
             bound = None
             if prepared is None:
                 text, slots, checks, origins = await compile_batch(
-                    backend, sql, selected
+                    backend, sql, selected, observation
                 )
                 bound = slots.bind(params)
                 desc = await backend.describe(

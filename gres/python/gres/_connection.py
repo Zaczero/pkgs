@@ -201,6 +201,8 @@ class Connection(_SessionExecutor, _ListenSource):
         cleanup_timeout: Seconds to wait for cancellation and close to finish
             before reporting them as still pending.
         tracer_provider: OpenTelemetry tracer provider for operation spans.
+        trace_query_text: Record permitted SQL source text on recording spans. False
+            omits SQL text without disabling tracing or changing span summaries.
         meter_provider: OpenTelemetry meter provider for operation and pool
             metrics.
     """
@@ -277,6 +279,7 @@ class Connection(_SessionExecutor, _ListenSource):
         cleanup_timeout: float = 5.0,
         tracer_provider: 'TracerProvider | None' = None,
         meter_provider: 'MeterProvider | None' = None,
+        trace_query_text: bool = True,
     ) -> None:
         if not math.isfinite(cleanup_timeout) or cleanup_timeout < 0:
             raise errors.ConfigurationError(
@@ -285,7 +288,7 @@ class Connection(_SessionExecutor, _ListenSource):
         if tracer_provider is not None or meter_provider is not None:
             from gres._telemetry import Telemetry
 
-            self._signals = Telemetry(tracer_provider, meter_provider)
+            self._signals = Telemetry(tracer_provider, meter_provider, trace_query_text)
         self._dsn = dsn
         self._service = service
         self._servicefile = servicefile

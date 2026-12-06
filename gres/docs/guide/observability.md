@@ -21,7 +21,11 @@ pool = Pool(tracer_provider=TracerProvider(), meter_provider=MeterProvider())
 
 Gres never installs global providers or manages exporter lifecycles; resources without providers emit no telemetry.
 
-Operation spans and `db.client.operation.duration` record `db.system.name` (`postgresql`), `db.namespace` (database name), `gres.operation.name` (method name, e.g. `fetch_one`), and `server.address`/`server.port` for single-host configurations (omitted for multi-host). Failures add `error.type` (e.g. `gres.errors.UniqueViolation`) and, for server errors, `db.response.status_code` (SQLSTATE). SQL text, bound values, and server error messages are never recorded.
+Operation spans and `db.client.operation.duration` record `db.system.name` (`postgresql`), `db.namespace` (database name), `gres.operation.name` (method name, e.g. `fetch_one`), and `server.address`/`server.port` for single-host configurations (omitted for multi-host). Failures add `error.type` (e.g. `gres.errors.UniqueViolation`) and, for server errors, `db.response.status_code` (SQLSTATE). Bound values and server error messages are never recorded.
+
+Recording query spans add `db.operation.name` and use `db.query.summary` as their name when Gres can identify the SQL verb. The summary adds a simple static target when one can be identified, and prefixes repeated executions with `BATCH`. A dynamic identifier is never a summary target. The SDK makes its sampling decision before Gres builds query details; those details are not attached to metrics.
+
+By default, `db.query.text` includes up to 4,096 characters of source-authored SQL, including statements without parameters. Gres keeps `$1` and `$name` as written, represents template interpolation with `?`, and does not render bound values, `Identifier`, `Literal`, or nested query fragments in spans. SQL passed via `raw_sql()` (including SQLAlchemy statements) is recorded only when it binds at least one PostgreSQL parameter. Source SQL can still contain inline strings or comments; pass `trace_query_text=False` to `Connection` or `Pool` to omit the text without disabling span summaries.
 
 ## Metrics
 

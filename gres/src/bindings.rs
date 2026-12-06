@@ -184,6 +184,179 @@ fn block_comment(mut s: &[u8]) -> PyResult<&[u8]> {
     }
     Err(encoding("unterminated SQL block comment"))
 }
+/// Extract a low-cardinality operation and an optional confidently static bare relation.
+/// Never walk an unbounded input or copy a token that might be a runtime fragment.
+#[pyfunction]
+pub(crate) fn sql_summary(sql: &str, static_target: bool) -> (Option<&str>, Option<&str>) {
+    fn tokens(mut s: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+        let mut depth = 0_usize;
+        std::iter::from_fn(move || {
+            loop {
+                s = s.trim_ascii_start();
+                let (&b, rest) = s.split_first()?;
+                if let Some(comment) = s.strip_prefix(b"/*") {
+                    s = block_comment(comment).ok()?;
+                } else if let Some(comment) = s.strip_prefix(b"--") {
+                    s = comment
+                        .split_at(prefix(comment, |b| !matches!(b, b'\r' | b'\n')))
+                        .1;
+                } else if matches!(b, b'\'' | b'"') {
+                    // Either standard-conforming-strings mode can reach this shape. An
+                    // ambiguous escape is not grounds for finding a target beyond it.
+                    let end = quoted(rest, b, b == b'\'').ok()?;
+                    let (token, _) = s.split_at(s.len().wrapping_sub(end.len()));
+                    s = end;
+                    return Some((depth, token));
+                } else if b == b'$'
+                    && (rest.first() == Some(&b'$')
+                        || rest.get(prefix(rest, ident_char)) == Some(&b'$'))
+                {
+                    // A dollar-quoted body may contain SQL-looking text; stop rather than inspect it.
+                    s = &[];
+                    return None;
+                } else {
+                    let n = if ident_start(b) {
+                        prefix(rest, |c| ident_char(c) || c == b'$')
+                    } else {
+                        0
+                    };
+                    let (token, end) = s.split_at(n.wrapping_add(1));
+                    s = end;
+                    match b {
+                        b'(' => {
+                            let before = depth;
+                            depth = depth.saturating_add(1);
+                            return Some((before, token));
+                        },
+                        b')' => depth = depth.saturating_sub(1),
+                        _ => return Some((depth, token)),
+                    }
+                }
+            }
+        })
+    }
+    let bounded = sql.floor_char_boundary(4096);
+    let source = sql.split_at(bounded).0;
+    let mut scan =
+        tokens(source.as_bytes()).filter_map(|(depth, word)| (depth == 0).then_some(word));
+    let Some(mut word) = scan.next() else {
+        return (None, None);
+    };
+    let mut target_ok = static_target;
+    if word.eq_ignore_ascii_case(b"WITH") {
+        // A CTE is not a collection; don't confuse its alias with a static relation.
+        target_ok = false;
+        let Some(main) = scan.by_ref().take_while(|&w| w != b";").find(|w| {
+            [
+                b"SELECT".as_slice(),
+                b"INSERT",
+                b"UPDATE",
+                b"DELETE",
+                b"MERGE",
+            ]
+            .iter()
+            .any(|op| w.eq_ignore_ascii_case(op))
+        }) else {
+            return (None, None);
+        };
+        word = main;
+    }
+    let verbs = [
+        "SELECT",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "COPY",
+        "VALUES",
+        "TABLE",
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "TRUNCATE",
+        "COMMENT",
+        "GRANT",
+        "REVOKE",
+        "ANALYZE",
+        "VACUUM",
+        "EXPLAIN",
+        "CALL",
+        "DO",
+        "LISTEN",
+        "NOTIFY",
+        "UNLISTEN",
+        "SET",
+        "SHOW",
+        "RESET",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "RELEASE",
+        "DECLARE",
+        "FETCH",
+        "MOVE",
+        "CLOSE",
+        "LOCK",
+        "DISCARD",
+        "PREPARE",
+        "EXECUTE",
+        "DEALLOCATE",
+        "REFRESH",
+        "REINDEX",
+        "CHECKPOINT",
+    ];
+    let Some(verb) = verbs
+        .into_iter()
+        .find(|op| word.eq_ignore_ascii_case(op.as_bytes()))
+    else {
+        return (None, None);
+    };
+    let op = str::from_utf8(word).expect("ASCII operation");
+    if !target_ok {
+        return (Some(op), None);
+    }
+    let next = match verb {
+        "SELECT" | "DELETE" => scan
+            .by_ref()
+            .take_while(|&w| w != b";")
+            .find(|w| w.eq_ignore_ascii_case(b"FROM"))
+            .and_then(|_| scan.next()),
+        "INSERT" | "MERGE" => scan
+            .next()
+            .filter(|w| w.eq_ignore_ascii_case(b"INTO"))
+            .and_then(|_| scan.next()),
+        "UPDATE" | "COPY" | "TABLE" | "CALL" => scan.next(),
+        _ => None,
+    };
+    let Some(target) = next.filter(|w| {
+        w.len() <= 63
+            && w.first().is_some_and(u8::is_ascii_alphabetic)
+            && w.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+            && ![
+                b"ONLY".as_slice(),
+                b"SELECT",
+                b"LATERAL",
+                b"VALUES",
+                b"STDIN",
+                b"STDOUT",
+            ]
+            .iter()
+            .any(|kw| w.eq_ignore_ascii_case(kw))
+    }) else {
+        return (Some(op), None);
+    };
+    let following = scan.next();
+    if matches!(following, Some(b"." | b"(")) && matches!(verb, "SELECT" | "DELETE" | "TABLE") {
+        // A function or schema-qualified name is outside this conservative shorthand.
+        return (Some(op), None);
+    }
+    if following == Some(b".".as_slice()) {
+        return (Some(op), None);
+    }
+    (Some(op), str::from_utf8(target).ok())
+}
+
 /// Scan from the last binding boundary. A match borrows both its logical name and source span.
 struct Reference<'a> {
     before: &'a str,
@@ -477,6 +650,10 @@ impl BatchSlots {
             visit.call(value)?;
         }
         Ok(())
+    }
+    #[getter]
+    const fn parameterized(&self) -> bool {
+        !self.fixed.is_empty()
     }
     pub(crate) fn bind(&self, bundle: &Bound<'_, PyAny>) -> PyResult<Vec<Py<PyAny>>> {
         let py = bundle.py();

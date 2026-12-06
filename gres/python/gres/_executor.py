@@ -77,7 +77,7 @@ if TYPE_CHECKING:
     )
 
     from gres._connection import Connection
-    from gres._telemetry import Telemetry
+    from gres._telemetry import Observation, Telemetry
     from gres._transaction import Transaction, _Scope
 
 if sys.version_info >= (3, 13):
@@ -99,6 +99,12 @@ _N = TypeVar('_N', bound=_NamedRow)
 
 
 _NO_OBSERVATION = nullcontext()
+_FETCH_OPERATION = {
+    'all': 'fetch_all',
+    'one': 'fetch_one',
+    'optional': 'fetch_optional',
+    'cursor': 'execute',
+}
 
 
 IsolationLevel = Literal[
@@ -132,9 +138,18 @@ class Executor(SessionResource):
 
     _signals: 'Telemetry | None' = None
 
-    def _observe(self, name: str) -> AbstractContextManager[Callable[[], None] | None]:
+    def _observe(
+        self,
+        name: str,
+        sql: Source | Query | None = None,
+        *,
+        parameterized: bool = False,
+    ) -> AbstractContextManager['Observation | None']:
+        signals = self._signals
         return (
-            _NO_OBSERVATION if self._signals is None else self._signals.operation(name)
+            _NO_OBSERVATION
+            if signals is None
+            else signals.operation(name, sql, parameterized=parameterized)
         )
 
     @property
@@ -177,14 +192,14 @@ class Executor(SessionResource):
         timeout: float | InheritType | None = INHERIT,
     ) -> Command:
         """Execute trusted SQL and discard result rows; return the last command."""
-        with self._observe('execute'):
+        with self._observe('execute', sql) as observation:
             async with self._operation(timeout) as (actor, backend):
                 reset_after = actor._reset_after
                 if isinstance(sql, str) and params is None and '$' not in sql:
                     return Command(await backend.execute(sql, reset_after=reset_after))
                 selected = actor._connection._adapters.select(adapters)
                 text, bound, checks, origins = await compile_query(
-                    backend, sql, params, selected
+                    backend, sql, params, selected, observation
                 )
                 if not bound and checks is None:
                     return Command(await backend.execute(text, reset_after=reset_after))
@@ -259,11 +274,17 @@ class Executor(SessionResource):
         to be rolled back. Lazy producers advance only after the previous execution is
         acknowledged. `prepare` overrides automatic statement preparation for this batch.
         """
-        with self._observe('execute_many'):
+        with self._observe('execute_many', sql) as observation:
             expires = self._operation_deadline(timeout)
             async with self._borrow(expires) as actor:
                 return await run_batch(
-                    actor, sql, parameter_sets, adapters, prepare, remaining(expires)
+                    actor,
+                    sql,
+                    parameter_sets,
+                    adapters,
+                    prepare,
+                    remaining(expires),
+                    observation,
                 )
 
     async def copy_from_arrow(
@@ -286,7 +307,7 @@ class Executor(SessionResource):
         which fields to write; by default every field of the source is written. An
         empty source that advertises no schema writes nothing and reports `COPY 0`.
         """
-        with self._observe('copy_from_arrow'):
+        with self._observe('copy_from_arrow', 'COPY'):
             expires = self._operation_deadline(timeout)
             async with self._borrow(expires) as actor:
                 return await copy_from_arrow(
@@ -308,7 +329,7 @@ class Executor(SessionResource):
         Any other record, such as a NamedTuple, dataclass, attrs class, pydantic model or
         msgspec struct, supplies them by attribute name, so its field order does not matter.
         """
-        with self._observe('copy_from_rows'):
+        with self._observe('copy_from_rows', 'COPY'):
             expires = self._operation_deadline(timeout)
             async with self._borrow(expires) as actor:
                 return await copy_from_rows(
@@ -330,7 +351,7 @@ class Executor(SessionResource):
         timeout: float | InheritType | None = INHERIT,
     ) -> Command:
         """Feed buffers to one COPY FROM STDIN statement. The producer starts only after the server requests data."""
-        with self._observe('copy_in'):
+        with self._observe('copy_in', sql):
             if isinstance(chunks, (bytes, bytearray, memoryview)):
                 error = errors.EncodingError(
                     'chunks must be an iterable or async iterable of buffers; '
@@ -362,7 +383,7 @@ class Executor(SessionResource):
         [`stream`][gres.Executor.stream] for Python rows or
         [`stream_arrow`][gres.Executor.stream_arrow] for Arrow record batches.
         """
-        with self._observe('copy_out'):
+        with self._observe('copy_out', sql):
 
             async def start(
                 actor: _SessionExecutor, backend: SessionHandle
@@ -452,18 +473,17 @@ class Executor(SessionResource):
         timeout: float | InheritType | None = INHERIT,
     ) -> list[Any]:
         """Return every row in server order."""
-        with self._observe('fetch_all'):
-            return await self._fetch(
-                sql,
-                params,
-                row,
-                timeout,
-                decoding,
-                adapters,
-                column_adapters,
-                prepare=prepare,
-                mode='all',
-            )
+        return await self._fetch(
+            sql,
+            params,
+            row,
+            timeout,
+            decoding,
+            adapters,
+            column_adapters,
+            prepare=prepare,
+            mode='all',
+        )
 
     @overload
     async def fetch_one(
@@ -542,18 +562,17 @@ class Executor(SessionResource):
         timeout: float | InheritType | None = INHERIT,
     ) -> Any:
         """Return exactly one row after command completion, or raise `CardinalityError`."""
-        with self._observe('fetch_one'):
-            return await self._fetch(
-                sql,
-                params,
-                row,
-                timeout,
-                decoding,
-                adapters,
-                column_adapters,
-                prepare=prepare,
-                mode='one',
-            )
+        return await self._fetch(
+            sql,
+            params,
+            row,
+            timeout,
+            decoding,
+            adapters,
+            column_adapters,
+            prepare=prepare,
+            mode='one',
+        )
 
     @overload
     async def fetch_optional(
@@ -638,18 +657,17 @@ class Executor(SessionResource):
         cases apart, use `fetch_one` if a row is required, or keep the value in
         its row with e.g. `row=tuple[T | None]`.
         """
-        with self._observe('fetch_optional'):
-            return await self._fetch(
-                sql,
-                params,
-                row,
-                timeout,
-                decoding,
-                adapters,
-                column_adapters,
-                prepare=prepare,
-                mode='optional',
-            )
+        return await self._fetch(
+            sql,
+            params,
+            row,
+            timeout,
+            decoding,
+            adapters,
+            column_adapters,
+            prepare=prepare,
+            mode='optional',
+        )
 
     @overload
     def stream(
@@ -735,20 +753,18 @@ class Executor(SessionResource):
         timeout: float | InheritType | None = INHERIT,
     ) -> AsyncGenerator[AsyncIterator[Any], None]:
         """Iterate a query inside an async context. A positive `fetch_size` requests a resumable portal."""
-        with self._observe('stream') as first_result:
-            async with self._stream_rows(
-                sql,
-                params,
-                row=row,
-                prepare=prepare,
-                decoding=decoding,
-                adapters=adapters,
-                column_adapters=column_adapters,
-                fetch_size=fetch_size,
-                timeout=timeout,
-            ) as (_, rows):
-                rows.first_result = first_result
-                yield rows
+        async with self._stream_rows(
+            sql,
+            params,
+            row=row,
+            prepare=prepare,
+            decoding=decoding,
+            adapters=adapters,
+            column_adapters=column_adapters,
+            fetch_size=fetch_size,
+            timeout=timeout,
+        ) as (_, rows):
+            yield rows
 
     @asynccontextmanager
     async def _stream_rows(
@@ -765,32 +781,44 @@ class Executor(SessionResource):
         timeout: float | InheritType | None = INHERIT,
     ) -> AsyncGenerator[tuple[Description, Rows], None]:
         """Expose the admitted description and its incremental row reader under one session lease."""
-        count = fetch_count(fetch_size)
+        with self._observe('stream', sql) as observation:
+            count = fetch_count(fetch_size)
 
-        async def start(
-            actor: _SessionExecutor, backend: SessionHandle
-        ) -> tuple[Portal, tuple[Description, Projection]]:
-            desc, encoded, plan, factory, policy, check, _ = await actor._prepare_rows(
-                backend,
-                sql,
-                params,
-                row,
-                decoding,
-                adapters,
-                column_adapters,
-                prepare=prepare,
-            )
-            make = row_projection(factory, desc, plan, policy, check)
-            return await backend.stream(
-                desc, encoded, None if plan is None else plan.wire, count
-            ), (desc, make)
+            async def start(
+                actor: _SessionExecutor, backend: SessionHandle
+            ) -> tuple[Portal, tuple[Description, Projection]]:
+                (
+                    desc,
+                    encoded,
+                    plan,
+                    factory,
+                    policy,
+                    check,
+                    _,
+                ) = await actor._prepare_rows(
+                    backend,
+                    sql,
+                    params,
+                    row,
+                    decoding,
+                    adapters,
+                    column_adapters,
+                    prepare=prepare,
+                    observation=observation,
+                )
+                make = row_projection(factory, desc, plan, policy, check)
+                return await backend.stream(
+                    desc, encoded, None if plan is None else plan.wire, count
+                ), (desc, make)
 
-        async with open_stream(self, start, timeout) as (reader, (desc, make)):
-            rows = Rows(reader, make)
-            try:
-                yield desc, rows
-            finally:
-                rows._release()
+            async with open_stream(self, start, timeout) as (reader, (desc, make)):
+                rows = Rows(reader, make)
+                if observation is not None:
+                    rows.first_result = observation.first_result
+                try:
+                    yield desc, rows
+                finally:
+                    rows._release()
 
     async def fetch_arrow(
         self,
@@ -855,7 +883,7 @@ class Executor(SessionResource):
         replaces the whole result schema or, as a mapping, individual columns.
         """
         requested = requested_schema(schema)
-        with self._observe('stream_arrow') as first_result:
+        with self._observe('stream_arrow', sql) as observation:
             from arro3.core import RecordBatch, Schema
 
             if temporal not in ('standard', 'exact'):
@@ -880,7 +908,7 @@ class Executor(SessionResource):
             ]:
                 selected = actor._connection._adapters.select(adapters)
                 text, bound, checks, origins = await compile_query(
-                    backend, sql, params, selected
+                    backend, sql, params, selected, observation
                 )
                 desc = await backend.describe(
                     text,
@@ -940,7 +968,12 @@ class Executor(SessionResource):
                     conversion = finish(batch)
                     result = conversion.schema
                     source = Prefetched(batch, reader)
-                stream = ArrowStream(source, result, conversion, first_result)
+                stream = ArrowStream(
+                    source,
+                    result,
+                    conversion,
+                    None if observation is None else observation.first_result,
+                )
                 try:
                     yield stream
                 finally:
@@ -960,47 +993,56 @@ class Executor(SessionResource):
         mode: Literal['all', 'one', 'optional', 'cursor'],
     ) -> Any:
         """Keep the admitted schema and completion tag alongside rows for framework cursors."""
-        singular = mode in ('one', 'optional')
-        async with self._operation(timeout) as (actor, backend):
-            (
-                desc,
-                encoded,
-                plan,
-                factory,
-                policy,
-                check,
-                completed,
-            ) = await actor._prepare_rows(
-                backend,
-                sql,
-                params,
-                row,
-                decoding,
-                adapters,
-                column_adapters,
-                prepare=prepare,
-                allow_command=mode == 'cursor',
-                fetch_singular=singular,
-            )
-            if singular and completed is not None and check is None:
-                end = actor._connection._begin_conversion(actor, backend)
-                result = project_one(completed[1], desc, factory, policy, mode == 'one')
-                if end is not None:
-                    actor._check_conversion_deadline(end, backend)
-                return result
-            make = row_projection(factory, desc, plan, policy, check)
-            wire = None if plan is None else plan.wire
-            tag, values = (
-                completed
-                if completed is not None
-                else await backend.fetch(
-                    desc, encoded, wire, singular, reset_after=actor._reset_after
+        signals = self._signals
+        with (
+            _NO_OBSERVATION
+            if signals is None
+            else signals.operation(_FETCH_OPERATION[mode], sql)
+        ) as observation:
+            singular = mode in ('one', 'optional')
+            async with self._operation(timeout) as (actor, backend):
+                (
+                    desc,
+                    encoded,
+                    plan,
+                    factory,
+                    policy,
+                    check,
+                    completed,
+                ) = await actor._prepare_rows(
+                    backend,
+                    sql,
+                    params,
+                    row,
+                    decoding,
+                    adapters,
+                    column_adapters,
+                    prepare=prepare,
+                    allow_command=mode == 'cursor',
+                    fetch_singular=singular,
+                    observation=observation,
                 )
-            )
-            if singular:
-                return actor._single(backend, values, make, mode == 'one')
-            result = await actor._materialize(backend, values, make)
-            return (desc, tag, result) if mode == 'cursor' else result
+                if singular and completed is not None and check is None:
+                    end = actor._connection._begin_conversion(actor, backend)
+                    result = project_one(
+                        completed[1], desc, factory, policy, mode == 'one'
+                    )
+                    if end is not None:
+                        actor._check_conversion_deadline(end, backend)
+                    return result
+                make = row_projection(factory, desc, plan, policy, check)
+                wire = None if plan is None else plan.wire
+                tag, values = (
+                    completed
+                    if completed is not None
+                    else await backend.fetch(
+                        desc, encoded, wire, singular, reset_after=actor._reset_after
+                    )
+                )
+                if singular:
+                    return actor._single(backend, values, make, mode == 'one')
+                result = await actor._materialize(backend, values, make)
+                return (desc, tag, result) if mode == 'cursor' else result
 
 
 class _SessionExecutor(Executor):
@@ -1159,6 +1201,7 @@ class _SessionExecutor(Executor):
         prepare: bool | None = None,
         allow_command: bool = False,
         fetch_singular: bool | None = None,
+        observation: 'Observation | None' = None,
     ) -> tuple[
         Description,
         Sequence[object],
@@ -1178,7 +1221,7 @@ class _SessionExecutor(Executor):
         db = self._connection
         selected = db._adapters.select(adapters)
         text, bound, checks, origins = await compile_query(
-            backend, sql, params, selected
+            backend, sql, params, selected, observation
         )
         policy = db._decoding._with(decoding)
         named = not scalar and row is not tuple

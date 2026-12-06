@@ -102,6 +102,7 @@ class _ConnectionSettings(TypedDict, total=False):
     cleanup_timeout: float
     tracer_provider: TracerProvider | None
     meter_provider: MeterProvider | None
+    trace_query_text: bool
 
 
 @dataclass(frozen=True, slots=True)

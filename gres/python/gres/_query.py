@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
     from gres._adapters import BindingsByType, Transform
     from gres._lib import BatchSlots, Deferred, LiteralChecks, Origins, SessionHandle
+    from gres._telemetry import Observation
 
 if sys.version_info >= (3, 14):
     from string.templatelib import Template
@@ -48,8 +49,10 @@ class Query:
     _text: str
     _params: Bindings
     _captured: bool
+    _runtime_sql: bool
 
     def __init__(self, sql: Source, params: Bindings | None = None) -> None:
+        object.__setattr__(self, '_runtime_sql', False)
         if sys.version_info >= (3, 14) and isinstance(sql, Template):
             if any('\0' in part for part in sql.strings):
                 raise ValueError('SQL contains NUL')
@@ -93,7 +96,14 @@ class Query:
                 raise TypeError('cannot merge named bindings with positional bindings')
             if isinstance(self._params, Mapping):
                 params = dict(self._params) | dict(params)
-        return raw_sql(self._text, params)
+        return self._with_source(self._text, params, self._runtime_sql)
+
+    @staticmethod
+    def _with_source(text: str, params: Bindings | None, runtime: bool) -> Query:
+        query = Query(cast('LiteralString', text), params)
+        # The public dataclass is frozen; initialize provenance before publication.
+        object.__setattr__(query, '_runtime_sql', runtime)  # ruff: ignore[unnecessary-dunder-call]
+        return query
 
     def __bool__(self) -> bool:
         raise TypeError('SQL fragments have no Python truth value')
@@ -105,7 +115,7 @@ class Query:
         source = '<composed>' if self._captured else repr(self._text)
         return f'Query({source}, bindings={len(self._params)})'
 
-    def __getstate__(self) -> tuple[str, Bindings, bool]:
+    def __getstate__(self) -> tuple[str, Bindings, bool, bool]:
         # Keep native template identity during ordinary execution. At serialization the
         # target interpreter may predate templates, so normalize only structural values.
         memo: dict[int, Query] = {}
@@ -120,6 +130,7 @@ class Query:
                         child._text,
                         tuple(portable(v) for v in value.values),
                         True,
+                        False,
                     ))
                 return memo[key]
             return value
@@ -129,10 +140,11 @@ class Query:
             if isinstance(self._params, Mapping)
             else tuple(portable(v) for v in self._params)
         )
-        return self._text, params, self._captured
+        return self._text, params, self._captured, self._runtime_sql
 
-    def __setstate__(self, state: tuple[str, Bindings, bool]) -> None:
-        text, params, captured = state
+    def __setstate__(self, state: tuple[str, Bindings, bool, bool]) -> None:
+        text, params, captured, runtime = state
+        object.__setattr__(self, '_runtime_sql', runtime)
         object.__setattr__(self, '_captured', captured)
         object.__setattr__(self, '_text', text)
         object.__setattr__(
@@ -146,7 +158,7 @@ class Query:
 
 def captured_fragment(text: str, args: tuple[object, ...]) -> Query:
     fragment = object.__new__(Query)
-    fragment.__setstate__((text, args, True))
+    fragment.__setstate__((text, args, True, False))
     return fragment
 
 
@@ -163,7 +175,24 @@ def _check_container(params: object) -> None:
 
 def raw_sql(text: str, params: Bindings | None = None) -> Query:
     """Compose trusted runtime SQL. Bind values separately, exactly as for literal query text."""
-    return Query(cast('LiteralString', text), params)
+    return Query._with_source(text, params, True)
+
+
+def source_shape(sql: Source | Query, limit: int) -> tuple[str, bool]:
+    """Read only source text; telemetry never visits parameters or composed values."""
+    if isinstance(sql, Query):
+        return sql._text, sql._runtime_sql
+    if sys.version_info >= (3, 14) and isinstance(sql, Template):
+        # Do not join the whole template, including potentially large static parts.
+        parts = []
+        remaining = limit
+        for part in sql.strings:
+            parts.append(part[:remaining])
+            remaining -= len(part) + 1
+            if remaining <= 0:
+                break
+        return '\0'.join(parts), False
+    return str.__str__(sql), False  # ruff: ignore[unnecessary-dunder-call] - do not invoke a str subclass hook.
 
 
 async def compile_query(
@@ -171,6 +200,7 @@ async def compile_query(
     sql: Source | Query,
     params: Bindings | None,
     adapters: BindingsByType,
+    observation: Observation | None = None,
 ) -> tuple[str, list[object], LiteralChecks | None, Origins | None]:
     # Plain SQL does not need to be unpacked as a fragment or native template.
     source, bindings, captured = (
@@ -186,6 +216,8 @@ async def compile_query(
         captured,
         bool(adapters.by_name),
     )
+    if observation is not None and values:
+        observation.parameterized()
     if isinstance(text, str):
         return text, values, None, origins
     rendered, checks = await _render(backend, text, adapters)
@@ -221,7 +253,10 @@ async def compile_copy(
 
 
 async def compile_batch(
-    backend: SessionHandle, sql: Source | Query, adapters: BindingsByType
+    backend: SessionHandle,
+    sql: Source | Query,
+    adapters: BindingsByType,
+    observation: Observation | None = None,
 ) -> tuple[str, BatchSlots, LiteralChecks | None, Origins | None]:
     source, bindings, captured = _parts(sql, None)
     text, slots, origins = backend.batch_text(
@@ -234,6 +269,8 @@ async def compile_batch(
         captured,
         bool(adapters.by_name),
     )
+    if observation is not None and slots.parameterized:
+        observation.parameterized()
     rendered, checks = await _render(backend, text, adapters)
     return rendered, slots, checks, origins
 

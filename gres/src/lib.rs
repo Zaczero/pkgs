@@ -59,6 +59,7 @@ fn gres_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<listener::Notification>()?;
     m.add_class::<listener::Subscription>()?;
     m.add_class::<bindings::BatchSlots>()?;
+    m.add_function(wrap_pyfunction!(bindings::sql_summary, m)?)?;
     m.add_class::<batch::PackedGroup>()?;
     m.add_function(wrap_pyfunction!(batch::pack_group, m)?)?;
     m.add_function(wrap_pyfunction!(batch::row_count, m)?)?;

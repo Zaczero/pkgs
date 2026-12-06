@@ -39,6 +39,47 @@ def engine_for(
     )
 
 
+def test_query_spans_for_sqlalchemy_cursors(postgres: Postgres) -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+    from sqlalchemy import text
+
+    exporter = InMemorySpanExporter()
+    traces = TracerProvider()
+    traces.add_span_processor(SimpleSpanProcessor(exporter))
+
+    async def run() -> None:
+        engine = engine_for(postgres, connect_args={'tracer_provider': traces})
+        try:
+            async with engine.begin() as db:
+                await db.exec_driver_sql('CREATE TEMP TABLE visible_sa(n int)')
+                exporter.clear()
+                insert = text('INSERT INTO visible_sa VALUES (:n)')
+                await db.execute(insert, [{'n': 1}, {'n': 2}])
+                select = text('SELECT n FROM visible_sa WHERE n = :n')
+                assert (await db.execute(select, {'n': 1})).scalar_one() == 1
+                async with db.stream(select, {'n': 2}) as rows:
+                    assert (await rows.all())[0][0] == 2
+        finally:
+            await engine.dispose()
+
+    try:
+        asyncio.run(run())
+    finally:
+        traces.shutdown()
+    spans = exporter.get_finished_spans()
+    assert [s.name for s in spans] == ['BATCH INSERT', 'SELECT', 'SELECT']
+    assert [(s.attributes or {})['gres.operation.name'] for s in spans] == [
+        'execute_many',
+        'execute',
+        'stream',
+    ]
+    assert all('$1' in str((s.attributes or {})['db.query.text']) for s in spans)
+
+
 def test_buffered_results_and_pool_return(postgres: Postgres) -> None:
     async def run() -> None:
         engine = engine_for(postgres)
