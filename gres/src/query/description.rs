@@ -204,6 +204,15 @@ impl Description {
         ids.dedup();
         ids
     }
+    /// Only known built-in arrays need discovery. Their declarations cannot refer to
+    /// temporary types, so a clean pool scrub need not force another catalog dispatch.
+    #[getter]
+    fn builtin_array_dependencies(&self) -> bool {
+        self.params
+            .iter()
+            .chain(&self.layout.oids)
+            .all(|&oid| Codec::from_oid(oid).is_some() || crate::array::builtin_binary_null(oid))
+    }
 }
 
 /// Per-operation additions to the built-in binary codecs. Input formats belong to

@@ -800,6 +800,10 @@ class TypePlan:
                     retained = fields
                 elif not carriers and not set(unknown).intersection(oids):
                     retained = plan
+                elif not carriers and desc.builtin_array_dependencies:
+                    # The codecs are stable, not the encoding: e.g. a later array may
+                    # contain text representations and use the server's input function.
+                    retained = fields
             if retained is not None and key is not None:
                 session = _plans.get(backend)
                 if session is None:

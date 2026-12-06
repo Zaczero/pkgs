@@ -51,6 +51,43 @@ def test_null_array_parameters_need_no_catalog_plan(
     asyncio.run(run())
 
 
+def test_builtin_array_bindings_reuse_declarations_across_leases(
+    postgres: Postgres, recorded_metrics: RecordedMetrics
+) -> None:
+    async def run() -> None:
+        sql = 'SELECT ($1::bigint[])[1], ($2::text[])[1], ($3::float8[])[1]'
+
+        def lookups() -> dict[str, int | float]:
+            return recorded_metrics.counts(
+                'gres.type_cache.lookups', 'gres.cache.result'
+            )
+
+        async with postgres.pool(
+            max_size=1, meter_provider=recorded_metrics.provider
+        ) as pool:
+            for _ in range(3):
+                async with pool.connection() as conn:
+                    assert await conn.fetch_one(
+                        sql, ([7], ['é'], [1.5]), row=tuple
+                    ) == (7, 'é', 1.5)
+            warmed = lookups()
+            assert warmed.get('miss') == 3
+
+            async with pool.connection() as conn:
+                # Reuse declaration metadata, not the previous Bind's values or formats.
+                assert await conn.fetch_one(
+                    sql, (['8'], ['NULL'], ['2.5']), row=tuple
+                ) == (8, 'NULL', 2.5)
+                assert await conn.fetch_one(sql, ([None], [], [4.5]), row=tuple) == (
+                    None,
+                    None,
+                    4.5,
+                )
+            assert lookups() == warmed
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     ('value', 'expected'),
     [
