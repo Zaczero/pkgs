@@ -6,7 +6,9 @@ and Ruff fixes, prepares the DEV runtime, generates and formats stub docstrings,
 then runs all checks. `--prepare` prepares the runtime, regenerates and formats
 stub docstrings, and prints the runtime package root. `--no-fix` runs all checks
 without rewriting the checkout. `--contracts-only` runs the read-only public
-contract checks without applying fixes or preparing a stale runtime.
+contract checks without applying fixes or preparing a stale runtime. `--ci-docs`
+runs the source and docstring checks against an already installed wheel without
+building the site.
 """
 
 from __future__ import annotations
@@ -79,6 +81,29 @@ DOCS_CHECK = Check(
     prerequisites=(DOCS_BUILD.label,),
 )
 
+CI_DOC_CHECKS: tuple[Check, ...] = (
+    Check(
+        ('tools/stubs/_doc_coverage.py',),
+        CheckCategory.CONTRACT,
+        requires_runtime=True,
+    ),
+    Check(
+        ('tools/gates/_check_doc_integrity.py',),
+        CheckCategory.CONTRACT,
+        requires_runtime=True,
+    ),
+    Check(
+        ('tools/gates/_check_doc_model.py',),
+        CheckCategory.CONTRACT,
+        requires_runtime=True,
+    ),
+    Check(
+        ('tools/gates/_check_docstring_examples.py',),
+        CheckCategory.CONTRACT,
+        requires_runtime=True,
+    ),
+)
+
 CHECKS: tuple[Check, ...] = (
     Check(('ruff', 'check', '.'), CheckCategory.LOCAL),
     Check(('ruff', 'format', '--check', '.'), CheckCategory.LOCAL),
@@ -106,26 +131,7 @@ CHECKS: tuple[Check, ...] = (
         ('tools/gates/_check_typed_returns.py',),
         CheckCategory.LOCAL,
     ),
-    Check(
-        ('tools/stubs/_doc_coverage.py',),
-        CheckCategory.CONTRACT,
-        requires_runtime=True,
-    ),
-    Check(
-        ('tools/gates/_check_doc_integrity.py',),
-        CheckCategory.CONTRACT,
-        requires_runtime=True,
-    ),
-    Check(
-        ('tools/gates/_check_doc_model.py',),
-        CheckCategory.CONTRACT,
-        requires_runtime=True,
-    ),
-    Check(
-        ('tools/gates/_check_docstring_examples.py',),
-        CheckCategory.CONTRACT,
-        requires_runtime=True,
-    ),
+    *CI_DOC_CHECKS,
     Check(
         ('tools/gates/_check_doctest_types.py',),
         CheckCategory.CONTRACT,
@@ -315,10 +321,15 @@ def main() -> int:
         action='store_true',
         help='run read-only public contract checks without preparing a stale runtime',
     )
+    mode.add_argument(
+        '--ci-docs',
+        action='store_true',
+        help='check source and docstrings against an already installed wheel',
+    )
     options = parser.parse_args()
-    if options.prepare and options.contracts_only:
-        parser.error('--prepare cannot be combined with --contracts-only')
-    no_fix = options.no_fix or options.contracts_only
+    if options.contracts_only and (options.prepare or options.ci_docs):
+        parser.error('--contracts-only cannot be combined with --prepare or --ci-docs')
+    no_fix = options.no_fix or options.contracts_only or options.ci_docs
     prepare_only = options.prepare
     environment = os.environ.copy()
     runtime_failure: str | None = None
@@ -356,9 +367,13 @@ def main() -> int:
             file=sys.stderr,
         )
     selected_checks = (
-        check
-        for check in CHECKS
-        if not options.contracts_only or check.category is CheckCategory.CONTRACT
+        CI_DOC_CHECKS
+        if options.ci_docs
+        else tuple(
+            check
+            for check in CHECKS
+            if not options.contracts_only or check.category is CheckCategory.CONTRACT
+        )
     )
     failed_labels: set[str] = set()
     for check in selected_checks:

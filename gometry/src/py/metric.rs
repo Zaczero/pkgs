@@ -128,7 +128,7 @@ pub(crate) fn parse_metric(value: Option<&Bound<'_, PyAny>>) -> PyResult<MetricS
     if let Ok(name) = value.cast::<PyString>() {
         return match name.to_str()? {
             "cartesian" => Ok(MetricSelection::Cartesian),
-            _ => Err(pyo3::exceptions::PyValueError::new_err(
+            _ => Err(GeometryError::new_err(
                 "metric must be None, 'cartesian', or Sphere",
             )),
         };
@@ -143,9 +143,7 @@ pub(crate) fn parse_cartesian_metric(value: Option<&str>) -> PyResult<MetricSele
     match value {
         None => Ok(MetricSelection::Default),
         Some("cartesian") => Ok(MetricSelection::Cartesian),
-        Some(_) => Err(pyo3::exceptions::PyValueError::new_err(
-            "metric must be None or 'cartesian'",
-        )),
+        Some(_) => Err(GeometryError::new_err("metric must be None or 'cartesian'")),
     }
 }
 

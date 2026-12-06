@@ -1152,7 +1152,7 @@ def _restore_feature_v1(
 def _nullable_numpy_column(values: np.ma.MaskedArray) -> Iterable[Any]:
     """Keep masked cells out of snapshots; retain the dense path when no mask is set."""
     if values.ndim != 1:
-        raise ValueError('masked feature columns must be one-dimensional')
+        raise GeometryError('masked feature columns must be one-dimensional')
     mask = np.ma.getmask(values)
     if not isinstance(mask, np.ndarray) or not mask.any():
         return values.data

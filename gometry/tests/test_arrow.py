@@ -2632,12 +2632,20 @@ def test_from_arrow_accepts_table_and_record_batch_geometry_columns() -> None:
         arrow_geometries(pa.table({'id': pa.array([1, 2])}))
 
 
+def test_from_arrow_malformed_feature_metadata_is_format_tagged() -> None:
+    column = gm.points([1.0], [2.0]).to_arrow()
+    table = pa.table({'geometry': column}).replace_schema_metadata({b'geo': b'['})
+    with pytest.raises(gm.ParseError, match='invalid geometry schema metadata') as exc:
+        gm.from_arrow(table)
+    assert exc.value.format == 'geoarrow'
+
+
 def test_from_arrow_rejects_duplicate_geometry_column_names() -> None:
     """D08: more than one exact 'geometry' field is ambiguous, never silent first-pick."""
     a = gm.points([1.0], [2.0]).to_arrow()
     b = gm.points([9.0], [8.0]).to_arrow()
     table = pa.Table.from_arrays([a, b], names=['geometry', 'geometry'])
-    with pytest.raises(ValueError, match='unique column names'):
+    with pytest.raises(gm.GeometryError, match='unique column names'):
         arrow_geometries(table)
     # Positive: single geometry + differently named non-geometry still imports.
     ok = pa.Table.from_arrays(

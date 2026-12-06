@@ -60,7 +60,7 @@ def test_geojson_export_and_pickle_do_not_alias_snapshot() -> None:
 def test_cycles_are_rejected_with_property_path() -> None:
     cycle = []
     cycle.append(cycle)
-    with pytest.raises(ValueError, match=r'properties.*cyclic'):
+    with pytest.raises(gm.GeometryError, match=r'properties.*cyclic'):
         gm.Features(gm.GeometryArray([gm.Point(1, 2)]), properties={'cycle': cycle})
 
 
@@ -74,7 +74,7 @@ def test_cycles_crossing_a_mapping_provider_are_rejected() -> None:
             return parent
 
     parent = {'provider': MappingProvider()}
-    with pytest.raises(ValueError, match=r'properties.*cyclic'):
+    with pytest.raises(gm.GeometryError, match=r'properties.*cyclic'):
         gm.Features(gm.GeometryArray([gm.Point(1, 2)]), properties=parent)
 
 

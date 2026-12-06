@@ -7,7 +7,7 @@ use arrow_data::ArrayData;
 use arrow_data::transform::MutableArrayData;
 use arrow_schema::DataType;
 use pyo3::IntoPyObjectExt as _;
-use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
@@ -43,7 +43,7 @@ impl OwnedArrowColumn {
         for chunk in &chunks {
             length = length
                 .checked_add(chunk.len())
-                .ok_or_else(|| PyValueError::new_err("Arrow column length overflow"))?;
+                .ok_or_else(|| GeometryError::new_err("Arrow column length overflow"))?;
             ends.push(length);
         }
         Ok(Self {
@@ -455,7 +455,7 @@ fn arrow_column(py: Python<'_>, chunks: &Bound<'_, PyTuple>) -> PyResult<Py<Owne
         let chunk = chunk.get();
         if let Some(expected) = &data_type {
             if expected != chunk.data.data_type() {
-                return Err(PyValueError::new_err("Arrow chunk types do not match"));
+                return Err(GeometryError::new_err("Arrow chunk types do not match"));
             }
         } else {
             data_type = Some(chunk.data.data_type().clone());
@@ -463,7 +463,7 @@ fn arrow_column(py: Python<'_>, chunks: &Bound<'_, PyTuple>) -> PyResult<Py<Owne
         }
         arrays.push(chunk.data.clone());
     }
-    let schema = schema.ok_or_else(|| PyValueError::new_err("Arrow column requires a schema"))?;
+    let schema = schema.ok_or_else(|| GeometryError::new_err("Arrow column requires a schema"))?;
     Py::new(py, OwnedArrowColumn::from_chunks(schema, arrays)?)
 }
 

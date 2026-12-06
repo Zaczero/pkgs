@@ -362,8 +362,9 @@ def test_format_specs_match_shapely_semantics() -> None:
         format(gm.from_wkt('POINT Z (1.5 2.5 3.123)'), '.1f') == 'POINT Z (1.5 2.5 3.1)'
     )
     for bad in ('d', '>10', '.2,f', '.2x'):
-        with pytest.raises(ValueError, match=r'precision|format specifier'):
+        with pytest.raises(ValueError, match=r'precision|format specifier') as exc:
             format(ours, bad)
+        assert type(exc.value) is ValueError
 
 
 def test_bool_is_not_empty() -> None:

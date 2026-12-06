@@ -13,6 +13,7 @@ import numpy as np
 from gometry._lib import (
     ArrowValue,
     Geometry,
+    GeometryError,
 )
 
 
@@ -25,7 +26,7 @@ def temporal_as_py(
     if kind == 'date64':
         days, remainder = divmod(value, 86_400_000)
         if remainder:
-            raise ValueError('date value is not an exact number of days')
+            raise GeometryError('date value is not an exact number of days')
         return date(1970, 1, 1) + timedelta(days=days)
     if unit == 'ns':
         microseconds, remainder = divmod(value, 1000)
@@ -33,7 +34,7 @@ def temporal_as_py(
         microseconds = value * {'s': 1_000_000, 'ms': 1000, 'us': 1}[unit]
         remainder = 0
     if remainder:
-        raise ValueError('nanosecond value cannot be represented exactly in Python')
+        raise GeometryError('nanosecond value cannot be represented exactly in Python')
     if kind == 'duration':
         return timedelta(microseconds=microseconds)
     if kind == 'time':

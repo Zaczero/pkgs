@@ -20,9 +20,8 @@ use crate::py::functions::bulk_rows::{StreamedRow, stream_bulk};
 use crate::py::space::PySpace;
 use crate::py::{errors, support};
 use crate::{
-    CRSError, Coordinates, GeometryError, PyGeometry, PyGeometryArray, PyTypeError, PyValueError,
-    Shape, ShapeRow, Typed, Wgs84DefaultCrs, coordinate_epoch_option, is_wgs84_family_crs,
-    note_array_row,
+    CRSError, Coordinates, GeometryError, PyGeometry, PyGeometryArray, PyTypeError, Shape,
+    ShapeRow, Typed, Wgs84DefaultCrs, coordinate_epoch_option, is_wgs84_family_crs, note_array_row,
 };
 
 /// Decimal digits kept per ordinate; 5 is the classic default, 6 the
@@ -70,7 +69,7 @@ fn resolve_polyline_space(
             "chart" => GeometryModel::Chart,
             "spherical" => GeometryModel::Spherical,
             _ => {
-                return Err(PyValueError::new_err(
+                return Err(GeometryError::new_err(
                     "model must be 'planar', 'chart', or 'spherical'",
                 ));
             },

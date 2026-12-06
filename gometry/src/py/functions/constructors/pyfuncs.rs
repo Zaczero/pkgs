@@ -5,7 +5,7 @@ use crate::boundary::coordinates::checked_vector_len;
 use crate::boundary::input::reject_complex_array;
 use crate::geometry::space::{ModelConstraint, SpaceRequest, SpaceResolver};
 use crate::geometry::{GeometryKind, MOrdinate, Point, Shape, ZOrdinate};
-use crate::py::errors::geometry_type_err_with;
+use crate::py::errors::{GeometryError, geometry_type_err_with};
 use crate::py::functions::constructors::{
     Bound, CoordSeq, InvalidGeometryError, PyAny, PyAnyMethods as _, PyGeometry, PyGeometryArray,
     PyResult, Python, Space, Typed, broadcast_coordinate_group, broadcast_crs_coordinate_inputs,
@@ -557,9 +557,7 @@ pub(super) fn boxes(
 
 fn validate_box_unit(unit: Option<&str>) -> PyResult<()> {
     if unit.is_some_and(|unit| unit != "meters") {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "unit must be 'meters' or None",
-        ));
+        return Err(GeometryError::new_err("unit must be 'meters' or None"));
     }
     Ok(())
 }

@@ -24755,6 +24755,11 @@ class ArrowValue:
         -------
         object
             The converted value.
+
+        Raises
+        ------
+        GeometryError
+            If a temporal value cannot be represented exactly in Python.
         """
     def materialize(self) -> ArrowValue:
         """Detach this value from its parent Arrow storage.

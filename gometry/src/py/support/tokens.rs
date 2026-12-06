@@ -7,7 +7,7 @@ use crate::py::support::{
 };
 
 // Token enums accepted directly as Python argument types: extraction parses
-// the string and raises `ValueError` with the canonical message.
+// the string and raises `GeometryError` with the canonical message.
 crate::tokens::token_from_pyobject!(
     BufferCapStyle,
     BufferJoinStyle,

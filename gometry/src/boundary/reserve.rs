@@ -4,7 +4,7 @@
 //! iterables grow normally; receiver-sized inputs retain their cardinality
 //! checks. Provider exceptions propagate and native allocator exhaustion aborts.
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyIterator, PySequence, PyString};
 pub(crate) use pyo3_extra::iter::{
@@ -12,6 +12,7 @@ pub(crate) use pyo3_extra::iter::{
 };
 
 use crate::boundary::buffer_endian::{buffer_item_count, get_untyped_buffer};
+use crate::py::errors::GeometryError;
 
 /// Check pending Python signals often enough that a native loop over a Python
 /// iterator remains interruptible without paying for a signal check on every
@@ -77,7 +78,7 @@ pub(crate) fn collect_bool_mask(
                 .map_err(|_| PyTypeError::new_err("mask elements must be bool"))
         },
         |got| {
-            PyValueError::new_err(format!(
+            GeometryError::new_err(format!(
                 "mask length {got} does not match array length {expected_len}"
             ))
         },

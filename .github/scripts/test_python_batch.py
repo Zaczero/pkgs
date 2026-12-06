@@ -30,15 +30,24 @@ def runtime_environment(runtime: dict[str, Any]) -> dict[str, str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('check', choices=['test', 'types', 'audit'])
+    parser.add_argument('check', choices=['test', 'types', 'docs', 'audit'])
     args = parser.parse_args()
     batch = json.loads(os.environ['TEST_BATCH'])
     package = os.environ['PACKAGE']
     if args.check != 'test':
-        runtime = batch['typecheck'] if args.check == 'types' else batch['primary']
+        runtime = batch['primary'] if args.check == 'audit' else batch['typecheck']
         environment = runtime_environment(runtime)
         if args.check == 'audit':
             command = ['uv', 'audit', '--project', package, '--locked']
+        elif args.check == 'docs':
+            command = [
+                'uv',
+                'run',
+                '--no-sync',
+                'python',
+                'tools/check.py',
+                '--ci-docs',
+            ]
         else:
             python = subprocess.check_output(
                 [
@@ -66,7 +75,7 @@ def main() -> int:
             ]
         return subprocess.run(
             command,
-            cwd=package if args.check == 'types' else None,
+            cwd=package if args.check != 'audit' else None,
             env=environment,
             check=False,
         ).returncode

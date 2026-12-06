@@ -9,10 +9,11 @@ use numpy::{
     PyUntypedArrayMethods as _,
 };
 use pyo3::PyClass;
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyString, PyTuple, PyType};
+
+use crate::py::errors::GeometryError;
 
 pub(crate) fn numpy_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
     static NUMPY: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
@@ -174,7 +175,7 @@ pub(crate) fn float64_matrix(
     columns: usize,
 ) -> PyResult<Py<PyAny>> {
     let array = Array2::from_shape_vec((rows, columns), values)
-        .map_err(|_| PyValueError::new_err("matrix values do not match shape"))?
+        .map_err(|_| GeometryError::new_err("matrix values do not match shape"))?
         .try_into_pyarray(py)?;
     Ok(array.into_any().unbind())
 }

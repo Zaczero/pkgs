@@ -6,13 +6,13 @@ use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow_data::ArrayData;
 use arrow_schema::DataType;
 use pyo3::IntoPyObjectExt as _;
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 
 use super::admitted::{AdmittedArrowSchema, AdmittedDictionary};
 use super::column::OwnedArrowColumn;
 use super::values::{ArrowValue, arrow_error, export_schema};
+use crate::py::errors::GeometryError;
 
 pub(super) fn schema_to_python(
     py: Python<'_>,
@@ -34,7 +34,7 @@ pub(super) fn schema_to_python(
         AdmittedDictionary::Absent => py.None(),
         AdmittedDictionary::Captured(child) => schema_to_python(py, child)?,
         AdmittedDictionary::Unselected => {
-            return Err(PyValueError::new_err("incomplete Arrow dictionary schema"));
+            return Err(GeometryError::new_err("incomplete Arrow dictionary schema"));
         },
     };
     Ok(PyTuple::new(py, [
@@ -52,7 +52,7 @@ pub(super) fn schema_to_python(
 pub(super) fn schema_from_python(state: &Bound<'_, PyAny>) -> PyResult<AdmittedArrowSchema> {
     let state = state.cast::<PyTuple>()?;
     if state.len() != 6 {
-        return Err(PyValueError::new_err("invalid Arrow schema pickle"));
+        return Err(GeometryError::new_err("invalid Arrow schema pickle"));
     }
     let metadata = state
         .get_item(3)?
@@ -61,7 +61,7 @@ pub(super) fn schema_from_python(state: &Bound<'_, PyAny>) -> PyResult<AdmittedA
         .map(|pair| {
             let pair = pair.cast::<PyTuple>()?;
             if pair.len() != 2 {
-                return Err(PyValueError::new_err("invalid Arrow metadata pickle"));
+                return Err(GeometryError::new_err("invalid Arrow metadata pickle"));
             }
             Ok((
                 Box::<[u8]>::from(pair.get_item(0)?.cast::<PyBytes>()?.as_bytes()),
@@ -122,7 +122,7 @@ pub(super) fn data_to_python(py: Python<'_>, data: &ArrayData) -> PyResult<Py<Py
 fn data_from_python(state: &Bound<'_, PyAny>, schema: &AdmittedArrowSchema) -> PyResult<ArrayData> {
     let state = state.cast::<PyTuple>()?;
     if state.len() != 5 {
-        return Err(PyValueError::new_err("invalid Arrow array pickle"));
+        return Err(GeometryError::new_err("invalid Arrow array pickle"));
     }
     let nulls = state.get_item(2)?;
     let nulls = if nulls.is_none() {
@@ -130,7 +130,7 @@ fn data_from_python(state: &Bound<'_, PyAny>, schema: &AdmittedArrowSchema) -> P
     } else {
         let nulls = nulls.cast::<PyTuple>()?;
         if nulls.len() != 3 {
-            return Err(PyValueError::new_err("invalid Arrow null bitmap pickle"));
+            return Err(GeometryError::new_err("invalid Arrow null bitmap pickle"));
         }
         let bytes = nulls.get_item(0)?;
         let bytes = bytes.cast::<PyBytes>()?;
@@ -138,9 +138,9 @@ fn data_from_python(state: &Bound<'_, PyAny>, schema: &AdmittedArrowSchema) -> P
         let len: usize = nulls.get_item(2)?.extract()?;
         let end = offset
             .checked_add(len)
-            .ok_or_else(|| PyValueError::new_err("Arrow null bitmap length overflow"))?;
+            .ok_or_else(|| GeometryError::new_err("Arrow null bitmap length overflow"))?;
         if end > bytes.as_bytes().len().saturating_mul(8) {
-            return Err(PyValueError::new_err("Arrow null bitmap is truncated"));
+            return Err(GeometryError::new_err("Arrow null bitmap is truncated"));
         }
         Some(NullBuffer::new(BooleanBuffer::new(
             Buffer::from_slice_ref(bytes.as_bytes()),
@@ -163,11 +163,11 @@ fn data_from_python(state: &Bound<'_, PyAny>, schema: &AdmittedArrowSchema) -> P
         AdmittedDictionary::Absent => schema.children.iter().collect(),
         AdmittedDictionary::Captured(child) => vec![child],
         AdmittedDictionary::Unselected => {
-            return Err(PyValueError::new_err("incomplete Arrow dictionary schema"));
+            return Err(GeometryError::new_err("incomplete Arrow dictionary schema"));
         },
     };
     if child_states.len() != schemas.len() {
-        return Err(PyValueError::new_err(
+        return Err(GeometryError::new_err(
             "Arrow child count does not match schema",
         ));
     }
@@ -197,7 +197,7 @@ fn restore_arrow_value(
     let schema = Arc::new(schema_from_python(schema)?);
     let data = data_from_python(data, &schema)?;
     if data.len() != 1 || data.is_null(0) {
-        return Err(PyValueError::new_err(
+        return Err(GeometryError::new_err(
             "Arrow value pickle must contain one value",
         ));
     }
@@ -216,7 +216,7 @@ fn restore_arrow_column(
         .map(|data| data_from_python(&data, &schema))
         .collect::<PyResult<Vec<_>>>()?;
     if chunks.is_empty() {
-        return Err(PyValueError::new_err(
+        return Err(GeometryError::new_err(
             "Arrow column pickle must contain a chunk",
         ));
     }

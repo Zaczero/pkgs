@@ -1,6 +1,6 @@
 //! Admission of ordinary feature property values into owned snapshots.
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple,
@@ -31,7 +31,7 @@ fn snapshot(
     if let Ok(mapping) = value.cast_exact::<PyDict>() {
         let identity = value.as_ptr() as usize;
         if !active.insert(identity) {
-            return Err(PyValueError::new_err(format!(
+            return Err(GeometryError::new_err(format!(
                 "{path}: cyclic property value"
             )));
         }
@@ -71,7 +71,7 @@ fn snapshot(
     if let Some(elements) = elements {
         let identity = value.as_ptr() as usize;
         if !active.insert(identity) {
-            return Err(PyValueError::new_err(format!(
+            return Err(GeometryError::new_err(format!(
                 "{path}: cyclic property value"
             )));
         }
@@ -96,7 +96,7 @@ fn snapshot(
     {
         let identity = value.as_ptr() as usize;
         if !active.insert(identity) {
-            return Err(PyValueError::new_err(format!(
+            return Err(GeometryError::new_err(format!(
                 "{path}: cyclic property value"
             )));
         }
@@ -143,7 +143,7 @@ fn snapshot(
     if value.cast::<PyList>().is_ok() || value.cast::<PyTuple>().is_ok() {
         let identity = value.as_ptr() as usize;
         if !active.insert(identity) {
-            return Err(PyValueError::new_err(format!(
+            return Err(GeometryError::new_err(format!(
                 "{path}: cyclic property value"
             )));
         }

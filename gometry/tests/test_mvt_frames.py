@@ -153,6 +153,16 @@ def test_xyz_index_and_traversal_accept_equivalent_mercator_target(
         assert gm.from_mvt(payload, layer='sites').features.ids == (0,)
 
 
+def test_automatic_xyz_traversal_validates_zoom_and_clipping() -> None:
+    space = gm.Space(crs=3857, model='planar')
+    features = gm.Features([gm.Point(0, 0, space=space)])
+    sources = {'site': gm.MVTSource(features, clip=False)}
+    with pytest.raises(gm.GeometryError, match='zoom range'):
+        gm.mvt_tiles(sources, min_zoom=0, max_zoom=30)
+    with pytest.raises(gm.GeometryError, match='requires clip=True'):
+        gm.mvt_tiles(sources, min_zoom=0, max_zoom=0)
+
+
 def test_xyz_traversal_rejects_a_mercator_alias_with_an_epoch() -> None:
     space = gm.Space(crs='ESRI:102100', model='planar', epoch=2020.5)
     source = gm.MVTSource(

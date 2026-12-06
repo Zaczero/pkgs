@@ -10,13 +10,14 @@ use arrow_schema::ffi::Flags;
 use arrow_schema::{ArrowError, DataType, UnionMode};
 use pyo3::IntoPyObjectExt as _;
 use pyo3::basic::CompareOp;
-use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyTuple};
 
 use super::admitted::{AdmittedArrowSchema, AdmittedDictionary, MovedArrowShell};
 use super::{ArrowArray, ArrowSchema, array_capsule_name, capsule_pointer, schema_capsule_name};
 use crate::py::arrow::arrow_import_error;
+use crate::py::errors::GeometryError;
 use crate::py::support::gometry_lib_module;
 
 const _: () = {
@@ -27,7 +28,7 @@ const _: () = {
 };
 
 pub(super) fn arrow_error(error: &ArrowError) -> PyErr {
-    PyValueError::new_err(error.to_string())
+    GeometryError::new_err(error.to_string())
 }
 
 struct MetadataSchema {
@@ -293,6 +294,11 @@ impl ArrowValue {
     /// -------
     /// object
     ///     The converted value.
+    ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If a temporal value cannot be represented exactly in Python.
     fn as_py(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         if let Some((kind, value, timezone, unit)) =
             super::attribute_values::temporal_parts(&self.data, 0)
@@ -373,7 +379,7 @@ fn arrow_value(
         return Err(PyIndexError::new_err("Arrow value index out of range"));
     }
     if array.data.is_null(index) {
-        return Err(PyValueError::new_err(
+        return Err(GeometryError::new_err(
             "a null Arrow value has no typed view",
         ));
     }

@@ -248,7 +248,7 @@ def test_numpy_column_is_a_detached_typed_snapshot() -> None:
     restored = pickle.loads(pickle.dumps(rows[[1, 0]]))
     assert restored.column('value')[:] == (3, 2)
     assert restored._properties._column_snapshot()['time'].dtype == times.dtype
-    with pytest.raises(ValueError, match='one-dimensional'):
+    with pytest.raises(gm.GeometryError, match='one-dimensional'):
         gm.Features.from_columns([None], columns={'value': np.array([[1]])})
 
 

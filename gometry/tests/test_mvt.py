@@ -17,6 +17,38 @@ INDEPENDENT_TILE = bytes.fromhex(
 )
 
 
+@pytest.mark.parametrize(
+    ('options', 'message'),
+    [
+        ({'method': 'invalid'}, 'method'),
+        ({'on_collapse': 'invalid'}, 'on_collapse'),
+        ({'tolerance': -1}, 'tolerance'),
+    ],
+)
+def test_prepare_invalid_policy_raises_geometry_error(options, message) -> None:
+    tile = gm.Tile(x=0, y=0, zoom=0)
+    with pytest.raises(gm.GeometryError, match=message):
+        gm.mvt_prepare(gm.Features([]), tile=tile, **options)
+
+
+def test_prepare_invalid_property_string_raises_geometry_error() -> None:
+    point = gm.Point(0, 0, space=gm.Space(crs=4326, model='planar'))
+    features = gm.Features([point], properties=[{'name': '\ud800'}])
+    tile = gm.Tile(x=0, y=0, zoom=0)
+    with pytest.raises(gm.GeometryError, match=r'row 0.*string must be valid UTF-8'):
+        gm.mvt_prepare(features, tile=tile)
+
+
+def test_duplicate_mvt_layer_name_raises_geometry_error() -> None:
+    class DuplicateLayers(dict[str, gm.MVTLayer]):
+        def items(self):
+            return itertools.chain(super().items(), super().items())
+
+    layers = DuplicateLayers(places=gm.MVTLayer(gm.Features([])))
+    with pytest.raises(gm.GeometryError, match='duplicate layer name'):
+        gm.to_mvt(layers)
+
+
 def test_independent_mvt_tile_keeps_missing_and_zero_ids() -> None:
     layer = gm.from_mvt(INDEPENDENT_TILE, layer='stations')
     assert isinstance(layer, gm.MVTLayer)
@@ -227,7 +259,7 @@ def test_tile_and_preparation_frames_require_planar_space(
     space = gm.Space(crs=4326, model=model)
     with pytest.raises(ValueError, match='planar'):
         gm.TileBounds((0, 0, 1, 1), space=space)
-    with pytest.raises(ValueError, match='planar'):
+    with pytest.raises(gm.GeometryError, match='planar'):
         gm.MVTSource(gm.Features([]), target_space=space)
 
 

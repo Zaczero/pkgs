@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use pyo3::IntoPyObjectExt as _;
-use pyo3::exceptions::{PyKeyError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString, PyTuple};
 
@@ -121,7 +121,7 @@ impl MVTCoverageSource {
 /// Admit the query interpretation shared by independent and joint source indexes.
 fn validate_source_query(target: &Space, regions: &[[f64; 4]], periodic: bool) -> PyResult<()> {
     if periodic && target.epoch().is_some() {
-        return Err(PyValueError::new_err("source index has no periodic frame"));
+        return Err(GeometryError::new_err("source index has no periodic frame"));
     }
     if regions.iter().any(|[minx, miny, maxx, maxy]| {
         !minx.is_finite()
@@ -131,7 +131,7 @@ fn validate_source_query(target: &Space, regions: &[[f64; 4]], periodic: bool) -
             || minx > maxx
             || miny > maxy
     }) {
-        return Err(PyValueError::new_err("invalid source query bounds"));
+        return Err(GeometryError::new_err("invalid source query bounds"));
     }
     Ok(())
 }
@@ -180,7 +180,7 @@ impl<'a> Scalar<'a> {
         }
         if let Ok(value) = value.cast::<PyString>() {
             let value = value.to_str().map_err(|_| {
-                PyValueError::new_err(format!("{}: string must be valid UTF-8", path()))
+                GeometryError::new_err(format!("{}: string must be valid UTF-8", path()))
             })?;
             return Ok(Some(Self::String(Cow::Borrowed(value))));
         }
@@ -286,7 +286,7 @@ fn validate_inputs(
         feature_id(&ids.get_item(row)?, logical)?;
         properties.visit_values(py, row, |key, value| {
             let key = key.cast::<PyString>()?.to_str().map_err(|_| {
-                PyValueError::new_err(format!("row {logical}: property key must be valid UTF-8"))
+                GeometryError::new_err(format!("row {logical}: property key must be valid UTF-8"))
             })?;
             Scalar::from_python(value, || format!("row {logical}, field {key:?}"))?;
             Ok(())
@@ -652,7 +652,7 @@ fn encode_layer(
         }
         properties.visit_values(py, logical, |key, value| {
             let field = key.cast::<PyString>()?.to_str().map_err(|_| {
-                PyValueError::new_err(format!(
+                GeometryError::new_err(format!(
                     "layer {name:?}, row {logical}: property key must be valid UTF-8"
                 ))
             })?;

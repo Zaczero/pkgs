@@ -228,6 +228,19 @@ class MVTLayer:
         -------
         MVTLayer
             The immutable local layer.
+
+        Raises
+        ------
+        CRSError
+            If local geometry has a CRS or coordinate epoch.
+        GeometryError
+            If the extent, local coordinates, or UTF-8 property text is invalid.
+        GeometryTypeError
+            If the input contains an unsupported geometry kind.
+        TypeError
+            If the input or a property or ID has an unsupported type.
+        OverflowError
+            If an integer property does not fit in the MVT wire range.
         """
         if not isinstance(features, Features):
             raise TypeError('MVTLayer requires Features')
@@ -521,14 +534,14 @@ def _policy(
     if not isinstance(drop_zm, (bool, np.bool_)):
         raise TypeError('drop_zm must be boolean')
     if method not in ('vw', 'dp'):
-        raise ValueError("method must be 'vw' or 'dp'")
+        raise GeometryError("method must be 'vw' or 'dp'")
     if on_collapse not in ('omit', 'raise'):
-        raise ValueError("on_collapse must be 'omit' or 'raise'")
+        raise GeometryError("on_collapse must be 'omit' or 'raise'")
     if isinstance(tolerance, np.ndarray) and tolerance.ndim != 0:
         raise TypeError('tolerance must be a scalar')
     tolerance = float(cast('Any', tolerance))
     if not math.isfinite(tolerance) or tolerance < 0:
-        raise ValueError('tolerance must be finite and nonnegative')
+        raise GeometryError('tolerance must be finite and nonnegative')
     return _Policy(
         extent, buffer, tolerance, method, bool(clip), on_collapse, bool(drop_zm)
     )
@@ -648,7 +661,8 @@ class MVTSource:
             If source and target CRS metadata do not admit the requested
             coordinate operation.
         GeometryError
-            If an input geometry or declared coverage is invalid.
+            If preparation settings are invalid, the target Space is not
+            planar, or feature properties, geometry, or coverage are invalid.
         """
         if not isinstance(coverage, (bool, np.bool_)):
             raise TypeError('coverage must be boolean')
@@ -659,7 +673,7 @@ class MVTSource:
         if not isinstance(target_space, Space):
             raise TypeError('target_space must be a Space')
         if target_space.model != 'planar':
-            raise ValueError('tile preparation requires a planar target Space')
+            raise GeometryError('tile preparation requires a planar target Space')
         parts: list[Features] = []
         sources: list[_MVTOriginalSource] = []
         row_offset = 0
@@ -737,6 +751,13 @@ class MVTSource:
         -------
         MVTSource
             A source sharing the indexed snapshot with the new tile policy.
+
+        Raises
+        ------
+        GeometryError
+            If a replacement setting is out of range or has an invalid value.
+        TypeError
+            If an option is unsupported or has the wrong type.
         """
         allowed = {'extent', 'buffer', 'tolerance', 'method', 'clip', 'on_collapse'}
         if unsupported := options.keys() - allowed:
@@ -834,16 +855,15 @@ def mvt_prepare(
     TypeError
         For incompatible arguments, non-boolean flags, or unsupported
         property or ID types.
-    ValueError
-        If the simplification method, collapse policy, tolerance, or a
-        property string is invalid.
     OverflowError
         If an integer property does not fit in the MVT wire range.
     CRSError
         If the source and tile Spaces do not admit coordinate conversion.
     GeometryError
-        For out-of-range extent or buffer, unsupported input geometry, or
-        geometry that cannot be represented on the tile grid.
+        If a preparation setting or UTF-8 property string is invalid, or
+        geometry cannot be represented on the tile grid.
+    GeometryTypeError
+        If the input contains an unsupported geometry kind.
 
     Notes
     -----
@@ -1246,8 +1266,9 @@ def to_mvt(
     OverflowError
         If an integer property does not fit in the MVT wire range.
     GeometryError
-        If input cannot be represented on the tile grid. See
-        ``mvt_prepare`` for preparation errors.
+        If layer names repeat, property text is not valid UTF-8, or geometry
+        cannot be encoded on the tile grid. See ``mvt_prepare`` for preparation
+        errors.
     """
     layers: Mapping[str, MVTLayer | Features | MVTSource | Iterable[Features]]
     if not isinstance(values, Mapping):
@@ -1271,7 +1292,7 @@ def to_mvt(
         if not isinstance(name, str):
             raise TypeError('layers must map string names to feature inputs')
         if name in seen:
-            raise ValueError(f'duplicate layer name {name!r}')
+            raise GeometryError(f'duplicate layer name {name!r}')
         seen.add(name)
         if isinstance(value, MVTLayer):
             if tile is not None or frame is not None or options:
@@ -1392,6 +1413,16 @@ def mvt_tiles(
     -------
     generator of (Tile, bytes)
         Tile addresses and their uncompressed MVT data.
+
+    Raises
+    ------
+    GeometryError
+        If the automatic zoom range is invalid or any source disables clipping.
+    CRSError
+        If a source Space is incompatible with planar EPSG:3857 without an epoch.
+    TypeError
+        If layer or tile types are invalid, or explicit addresses and a zoom
+        range are combined.
     """
     if not isinstance(sources, Mapping):
         raise TypeError('sources must map layer names to MVTSource objects')
@@ -1424,9 +1455,9 @@ def mvt_tiles(
         raise TypeError('zoom must be an integer from 0 to 29')
     low, high = index(min_zoom), index(max_zoom)
     if not 0 <= low <= high <= 29:
-        raise ValueError('zoom range must be within 0 through 29')
+        raise GeometryError('zoom range must be within 0 through 29')
     if any(not source._policy.clip for _, source in layers):
-        raise ValueError('automatic tile traversal requires clip=True')
+        raise GeometryError('automatic tile traversal requires clip=True')
 
     def automatic() -> Generator[tuple[Tile, bytes] | None, None, None]:
         yield None

@@ -60,8 +60,12 @@ ALLOWED_BUILTIN_RAISES = frozenset({
     'NotImplementedError',
 })
 RAISES_VALUEERROR_EXEMPT: dict[str, str] = {
+    'Coordinates.__array__': 'NumPy requires ValueError when copy=False cannot be honored.',
+    'GeometryArray.__array__': 'NumPy requires ValueError when copy=False cannot be honored.',
+    'Geometry.__format__': 'Python formatting uses ValueError for unsupported format specifications.',
+    'GeometryExtensionArray.__setitem__': 'The pandas adapter follows NumPy assignment errors for read-only arrays and incompatible value counts.',
+    'GeometryExtensionArray.take': 'The pandas ExtensionArray take protocol uses ValueError for invalid fill indices.',
     'GeometryArray.index': 'list.index convention: a missing element is a plain ValueError',
-    'GeometryArray.fill_missing': 'pandas fillna row-alignment convention: length mismatch is a plain ValueError',
     'GeometryCollection.index': 'Sequence index lookup uses the list.index missing-value convention.',
     'CellArray.index': 'list.index convention: a missing element is a plain ValueError',
     'CircleArray.index': 'Sequence index lookup uses the list.index missing-value convention.',

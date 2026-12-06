@@ -6,7 +6,7 @@ import json
 import sys
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
-from gometry._arrow import _pyarrow
+from gometry._arrow import _geoarrow_parse_error, _pyarrow
 from gometry._feature_columns import (
     ExportColumn,
     arrow_property_column,
@@ -62,22 +62,24 @@ def _table_roles(
     id_column: Any,
 ) -> tuple[str, str | None, set[str]]:
     if len(set(names)) != len(names):
-        raise ValueError('Arrow feature tables require unique column names')
+        raise GeometryError('Arrow feature tables require unique column names')
     geo = None
     if b'geo' in metadata:
         try:
             geo = json.loads(metadata[b'geo'])
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError('invalid geometry schema metadata') from error
+            raise _geoarrow_parse_error('invalid geometry schema metadata') from error
         if not isinstance(geo, dict):
-            raise ValueError('invalid geometry schema metadata')
+            raise _geoarrow_parse_error('invalid geometry schema metadata')
     if geometry is not None and not isinstance(geometry, str):
         raise TypeError('geometry must be a column name or None')
     if geometry is None:
         primary = geo.get('primary_column') if geo is not None else None
         if primary is not None:
             if not isinstance(primary, str) or primary not in candidates:
-                raise ValueError('declared primary geometry column is invalid')
+                raise _geoarrow_parse_error(
+                    'declared primary geometry column is invalid'
+                )
             geometry = primary
         elif len(geoarrow_columns) == 1:
             geometry = geoarrow_columns[0]
@@ -88,24 +90,28 @@ def _table_roles(
         elif not candidates:
             raise TypeError('Arrow table has no geometry-like column')
         else:
-            raise ValueError(
+            raise GeometryError(
                 'select a geometry column when none or several are present'
             )
     elif geometry not in candidates and geometry not in geoarrow_columns:
-        raise ValueError(f'geometry column {geometry!r} is missing or unsupported')
+        raise GeometryError(f'geometry column {geometry!r} is missing or unsupported')
     if id_column is ...:
         encoded_id = metadata.get(b'gometry:feature_id')
         if encoded_id is not None:
             try:
                 id_column = encoded_id.decode('utf-8')
             except UnicodeDecodeError as error:
-                raise ValueError('invalid feature ID column metadata') from error
+                raise _geoarrow_parse_error(
+                    'invalid feature ID column metadata'
+                ) from error
         else:
             id_column = None
     if id_column is not None and not isinstance(id_column, str):
         raise TypeError('id_column must be a column name or None')
     if id_column is not None and (id_column not in names or id_column == geometry):
-        raise ValueError(f'feature ID column {id_column!r} is missing or is geometry')
+        raise GeometryError(
+            f'feature ID column {id_column!r} is missing or is geometry'
+        )
     declared = set(geo.get('columns', {})) if geo is not None else set()
     return geometry, id_column, declared
 
@@ -350,8 +356,8 @@ def from_arrow(
     CRSError
         If coordinate reference system or epoch metadata is invalid.
     GeometryError
-        If geometry data violates a geometry invariant, or ``interior`` is
-        invalid or selects a region for Planar geometry.
+        If feature column names or roles are invalid, geometry data violates
+        an invariant, or ``interior`` is invalid for the geometry model.
     ParseError
         If Arrow buffers, geometry metadata, or encoded geometry are malformed.
     TypeError
@@ -563,8 +569,10 @@ def from_arrow_batches(
         If the stream's coordinate reference system cannot be resolved or a
         batch conflicts with the retained reference frame.
     GeometryError
-        If a batch cannot be interpreted in the stream's Space or ``interior``
-        is neither ``None`` nor a supported ring-selection name.
+        If feature column names or roles are invalid, a batch cannot be
+        interpreted in the stream's Space, or ``interior`` is unsupported.
+    ParseError
+        If Arrow buffers, geometry metadata, or encoded geometry are malformed.
     """
     _validate_arrow_context(space, crs, epoch, model, interior)
     pyarrow = sys.modules.get('pyarrow')
@@ -742,12 +750,14 @@ def _feature_table(
         raise TypeError('id_column must be a column name or None')
     role_name = features._id_column if id_column is None else id_column
     if features._id_column is None and id_column is not None:
-        raise ValueError('features have no ID column to rename')
+        raise GeometryError('features have no ID column to rename')
 
     if geometry_name in columns:
-        raise ValueError(f'geometry column {geometry_name!r} conflicts with a property')
+        raise GeometryError(
+            f'geometry column {geometry_name!r} conflicts with a property'
+        )
     if role_name is not None and (role_name == geometry_name or role_name in columns):
-        raise ValueError(f'ID column {role_name!r} conflicts with another column')
+        raise GeometryError(f'ID column {role_name!r} conflicts with another column')
 
     source_geometry = features._geometry_column
     entries = [

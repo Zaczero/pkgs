@@ -2,6 +2,7 @@ use super::*;
 use crate::geometry::same_topological_coordinate;
 use crate::geometry::space::GeometryModel;
 use crate::geometry::types::ensure_coordseq_vertex_capacity;
+use crate::py::errors::GeometryError;
 
 /// The canonical `LINESTRING EMPTY`.
 pub(super) const fn empty_line_string() -> Shape {
@@ -511,7 +512,7 @@ pub(in crate::py::functions::constructors) fn build_box_shape(
         },
         GeometryModel::Chart => {
             if ccw.is_some() {
-                return Err(pyo3::exceptions::PyValueError::new_err(
+                return Err(GeometryError::new_err(
                     "ccw is a Planar box control; geographic bounds select a region",
                 ));
             }
@@ -547,7 +548,7 @@ pub(in crate::py::functions::constructors) fn build_box_shape(
         },
         GeometryModel::Spherical => {
             if ccw.is_some() {
-                return Err(pyo3::exceptions::PyValueError::new_err(
+                return Err(GeometryError::new_err(
                     "ccw is a Planar box control; geographic bounds select a region",
                 ));
             }
@@ -639,7 +640,7 @@ fn spherical_rectangle_quality(
     let tolerance =
         crate::geometry::spherical_rectangle_tolerance(bounds, frame, radius_bound, tolerance);
     if !tolerance.is_finite() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
+        return Err(GeometryError::new_err(
             "tolerance overflows the geographic distance scale",
         ));
     }

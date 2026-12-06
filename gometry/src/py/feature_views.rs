@@ -13,6 +13,7 @@ use crate::PyGeometryArray;
 use crate::geometry::storage::{RowSelection, row_selection_from_logical_rows};
 use crate::py::arrow::pyarrow_module;
 use crate::py::arrow_c::column::OwnedArrowColumn;
+use crate::py::errors::GeometryError;
 use crate::py::feature_selection::select_feature_rows;
 use crate::py::feature_values::{snapshot_feature_rows, tuple_flags};
 use crate::py::row::{RowIndexOrSlice, parse_row_index_or_slice, slice_row_indices};
@@ -1207,7 +1208,7 @@ impl FeaturePropertyRows {
         for name in names.iter() {
             let name = name.cast::<PyString>()?;
             if seen.contains(name)? {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                return Err(GeometryError::new_err(format!(
                     "duplicate property column {:?}",
                     name.to_string_lossy()
                 )));
@@ -1262,7 +1263,7 @@ impl FeaturePropertyRows {
         let added = additions.borrow();
         let len = self.__len__(py)?;
         if added.__len__(py)? != len {
-            return Err(pyo3::exceptions::PyValueError::new_err(
+            return Err(GeometryError::new_err(
                 "column rows do not match feature rows",
             ));
         }

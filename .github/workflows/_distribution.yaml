@@ -358,6 +358,10 @@ jobs:
         if: fromJson(env.TEST_BATCH).typecheck != null
         run: python3 .github/scripts/test_python_batch.py types
 
+      - name: Check Gometry documentation contracts
+        if: inputs.package == 'gometry' && fromJson(env.TEST_BATCH).typecheck != null
+        run: python3 .github/scripts/test_python_batch.py docs
+
       - name: Audit Python dependencies
         if: fromJson(env.TEST_BATCH).primary != null
         run: python3 .github/scripts/test_python_batch.py audit

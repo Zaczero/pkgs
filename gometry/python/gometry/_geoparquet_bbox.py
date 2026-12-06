@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from gometry._geoparquet_metadata import _metadata_error
+from gometry._lib import GeometryError
 
 _XY_FIELDS = ('xmin', 'ymin', 'xmax', 'ymax')
 _XYZ_FIELDS = ('xmin', 'ymin', 'zmin', 'xmax', 'ymax', 'zmax')
@@ -93,7 +94,7 @@ def query_rectangle(bbox: Any, space: Any) -> tuple[Any, tuple[float, ...]]:
         raise TypeError('bbox must contain four finite numbers')
     values = tuple(itertools.islice(bbox, 5))
     if len(values) != 4:
-        raise ValueError('bbox must contain four finite numbers')
+        raise GeometryError('bbox must contain four finite numbers')
     values = tuple(float(value) for value in values)
     return box(*values, space=space), values
 
