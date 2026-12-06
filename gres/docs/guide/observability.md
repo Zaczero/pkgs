@@ -29,7 +29,7 @@ Operation spans and `db.client.operation.duration` record `db.system.name` (`pos
 | --- | --- | --- |
 | `db.client.operation.duration` | Histogram, seconds | Public query and `COPY` operations (for streams, includes time held open by the consumer). |
 | `gres.stream.first_result.duration` | Histogram, seconds | Stream entry until the first converted row or Arrow batch is delivered. |
-| `gres.pool.phase.duration` | Histogram, seconds | Physical pool phase (`wait`, `create`, `reset`, or `close` via `gres.pool.phase`). `reset` counts resets awaited by a borrower; single-call queued resets are not recorded. |
+| `gres.pool.phase.duration` | Histogram, seconds | Physical pool phase (`wait`, `create`, `reset`, or `close` via `gres.pool.phase`). `reset` includes background cleanup after explicit leases; resets queued by direct single-operation calls are not recorded. |
 | `gres.cleanup.wait_timeouts` | Counter | Expired cleanup waits, by `gres.cleanup.action` (`connection`, `arrow_producer`, `pool`, `pool_startup`, `pool_connection`). |
 | `gres.wire.bytes` | Counter, bytes | PostgreSQL protocol bytes on session connections, by `network.io.direction`. |
 | `gres.wire.rows` | Counter | `DataRow` messages accepted on query and stream paths. |

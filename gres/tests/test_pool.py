@@ -479,6 +479,64 @@ def test_one_slot_reset_and_admission(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
+def test_failed_explicit_lease_reset_replaces_session(
+    postgres: Postgres, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def run() -> None:
+        paused = asyncio.Event()
+        disconnect = asyncio.Event()
+
+        async def forward(tag: bytes, body: bytes) -> tuple[bool, bool]:
+            if tag == b'C' and body == b'DISCARD SEQUENCES\0' and not paused.is_set():
+                paused.set()
+                await disconnect.wait()
+                return False, False
+            return True, True
+
+        async with (
+            postgres.intercept_port(forward) as port,
+            Pool(
+                host='127.0.0.1',
+                port=port,
+                sslmode='disable',
+                user='gres_test',
+                dbname='postgres',
+                password=postgres.password,
+                max_size=1,
+                max_waiters=1,
+            ) as pool,
+        ):
+            try:
+                async with pool.connection() as conn:
+                    old = await conn.fetch_one(
+                        'SELECT pg_backend_pid()', row=scalar(int)
+                    )
+                await asyncio.wait_for(paused.wait(), 2)
+                scrubbing = pool.stats
+                assert (scrubbing.idle, scrubbing.in_use, scrubbing.resetting) == (
+                    0,
+                    0,
+                    1,
+                )
+                with pytest.raises(errors.TimeoutError, match='checkout deadline'):
+                    async with pool.connection(timeout=0.01):
+                        pytest.fail('a scrubbed session was not available')
+                disconnect.set()
+                async with pool.connection(timeout=2) as conn:
+                    assert (
+                        await conn.fetch_one('SELECT pg_backend_pid()', row=scalar(int))
+                        != old
+                    )
+            finally:
+                disconnect.set()
+        assert pool.stats.pending_cleanup == 0
+
+    asyncio.run(run())
+    assert [r.getMessage() for r in caplog.records if r.name == 'gres.pool'] == [
+        'Retiring connection after pool reset failed (ConnectionError)'
+    ]
+
+
 def test_lost_worker_reset_before_next_query(postgres: Postgres) -> None:
     """A queued operation must not inherit the previous operation's dispatch state."""
 

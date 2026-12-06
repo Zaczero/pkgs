@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, nullcontext
+import logging
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Self, TypedDict, Unpack
 
@@ -38,6 +39,9 @@ if TYPE_CHECKING:
     from gres._decoding import Decoding
     from gres._lib import PoolSlot, SessionHandle
     from gres._telemetry import PoolPhase
+
+
+_LOG = logging.getLogger('gres.pool')
 
 
 class _ConnectionSettings(TypedDict, total=False):
@@ -464,10 +468,13 @@ class Pool(_ListenSource):
             await lease._close_after(primary)
             raise
         else:
-            await lease.aclose()
+            lease._check_loop()
+            await lease._observe_release(lease._start_release(defer_idle_reset=True))
 
-    def _release(self, lease: _Lease) -> asyncio.Task[None] | None:
-        """Return or retire the lease's session; None means it is already back in the pool."""
+    def _release(
+        self, lease: _Lease, *, defer_idle_reset: bool
+    ) -> tuple[asyncio.Task[None] | None, bool]:
+        """Return the physical cleanup task and whether this release needs to observe it."""
         slot = self._leases.pop(lease)
         self._connecting.discard(lease)
         reusable = not (
@@ -500,7 +507,15 @@ class Pool(_ListenSource):
             self._publish(lease)
             slot.release()
             self._maintain()
-            return None
+            return None, False
+
+        background = (
+            defer_idle_reset
+            and reusable
+            and session is not None
+            and not session.retiring
+            and not session.in_transaction
+        )
 
         async def cleanup() -> None:
             try:
@@ -508,14 +523,23 @@ class Pool(_ListenSource):
                     return
                 if reusable and not session.retiring:
                     unfinished = session.in_transaction
-                    with self._phase_time('reset'):
-                        try:
+                    try:
+                        with self._phase_time('reset'):
                             await session.reset()
-                        except errors.Error as failure:
-                            failure._connection_invalidated = True
-                            if unfinished:
-                                failure._transaction_outcome = 'rolled_back'
-                            raise
+                    except errors.Error as failure:
+                        if background and not unfinished:
+                            # The lease already returned successfully. The pool owns this
+                            # failure and retires the session before returning its slot.
+                            with suppress(Exception):
+                                _LOG.warning(
+                                    'Retiring connection after pool reset failed (%s)',
+                                    type(failure).__name__,
+                                )
+                            return
+                        failure._connection_invalidated = True
+                        if unfinished:
+                            failure._transaction_outcome = 'rolled_back'
+                        raise
                     report_observations(session, self._signals)
                     if not self._closed and not session.retiring:
                         self._publish(lease)
@@ -555,7 +579,9 @@ class Pool(_ListenSource):
         self._cleanups[lease] = (
             reusable and session is not None and not session.retiring
         )
-        return asyncio.create_task(cleanup(), name='gres pool connection cleanup')
+        return asyncio.create_task(
+            cleanup(), name='gres pool connection cleanup'
+        ), not background
 
     async def aclose(self) -> None:
         """Close the pool and its sessions; closing is terminal.
@@ -659,13 +685,17 @@ class _Lease(Connection):
         assert session is not None
         return session
 
-    def _start_release(self) -> asyncio.Task[None] | None:
-        """Begin returning the session once; None once the pool already holds it again."""
+    def _start_release(
+        self, *, defer_idle_reset: bool = False
+    ) -> asyncio.Task[None] | None:
+        """Begin returning the session once, retaining cleanup for drain and explicit close."""
         if not self._released:
             assert self._pool is not None
             self._released = True
-            self._release_task = self._pool._release(self)
+            task, observe = self._pool._release(self, defer_idle_reset=defer_idle_reset)
+            self._release_task = task
             self._pool = None
+            return task if observe else None
         return self._release_task
 
     async def _close_after(self, primary: BaseException) -> None:
@@ -677,7 +707,10 @@ class _Lease(Connection):
 
     async def aclose(self) -> None:
         self._check_loop()
-        if (cleanup := self._start_release()) is not None:
+        await self._observe_release(self._start_release())
+
+    async def _observe_release(self, cleanup: asyncio.Task[None] | None) -> None:
+        if cleanup is not None:
             await observe_cleanup(
                 cleanup, self._cleanup_timeout, 'pool_connection', self._signals
             )

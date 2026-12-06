@@ -59,7 +59,8 @@ Returning a session to the pool resets session settings, role, temporary objects
 
 - Gres retains its own [automatically prepared statements](queries.md#prepared-statements) unless the borrower ran DDL, `SET`, `DO`, `CALL`, or `PREPARE`, hit an error, or left an explicit statement open — in which case it runs [`DISCARD ALL`](https://www.postgresql.org/docs/current/sql-discard.html).
 - Returning a session with an unfinished raw `BEGIN` rolls it back and raises `InterfaceError`.
-- Single-operation pool calls queue reset after the result returns; if the next borrower waits for that reset, the wait counts against its `timeout` (and a lost session reports `dispatch_state == 'not_sent'`).
+- On successful exit from a `pool.connection()` block with an idle session, reset continues in the background. The session counts against `max_size` until it is clean. If every session is busy or resetting, checkout obeys the pool's waiter limit and the checkout timeout. A failed reset retires the session instead of raising at block exit.
+- Direct single-operation calls such as `pool.fetch_one()` can also return before reset finishes. If the next operation has already checked out that session, waiting for reset counts against its operation timeout; a lost session reports `dispatch_state == 'not_sent'`.
 - Gres cannot detect `PREPARE` inside a function or (before PostgreSQL 18) `search_path` modified via `set_config()`; run those on a dedicated connection or issue `DISCARD ALL` before release.
 
 ## Size the pool
