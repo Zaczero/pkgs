@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 from fractions import Fraction
@@ -14,9 +15,60 @@ from pgo_profile import integer_weights, merge
 from wheels import compilation_identity
 
 from bench.pgo.adapter import known_profile_diagnostic
+from bench.pgo.build import generator_overlay
 
 PACKAGE = Path(__file__).resolve().parents[1]
 CONFIG = {'target': 'x86_64-unknown-linux-gnu'}
+
+
+def test_generator_records_joined_worker_before_retirement(tmp_path, monkeypatch):
+    import runpy
+    from types import SimpleNamespace
+
+    import h2corn
+
+    package = tmp_path / 'package'
+    supervisor = package / 'python/h2corn/_supervisor.py'
+    supervisor.parent.mkdir(parents=True)
+    shutil.copyfile(PACKAGE / 'python/h2corn/_supervisor.py', supervisor)
+    helper_source = package / 'bench/pgo/worker.py'
+    helper_source.parent.mkdir(parents=True)
+    shutil.copyfile(PACKAGE / 'bench/pgo/worker.py', helper_source)
+    original = supervisor.read_bytes()
+    monkeypatch.setattr(h2corn, '__path__', [str(supervisor.parent), *h2corn.__path__])
+    monkeypatch.setenv('PGO_WORKER_OUTPUT', str(tmp_path))
+    monkeypatch.delitem(sys.modules, 'h2corn._pgo_collect', raising=False)
+    try:
+        with generator_overlay(package):
+            symbols = runpy.run_path(str(supervisor), run_name='_pgo_supervisor_test')
+            process = SimpleNamespace(pid=37, exitcode=None)
+            process.join = lambda: setattr(process, 'exitcode', 0)
+            worker = SimpleNamespace(process=process, forced_retirement_reap=False)
+            receipt = tmp_path / 'exit-37.json'
+            retired = []
+
+            def retire(sentinel, instance, *, replacement):
+                assert receipt.is_file()
+                retired.append((sentinel, instance, replacement))
+
+            state = SimpleNamespace(
+                workers={9: worker},
+                reload_cycle=SimpleNamespace(replacement=9),
+                retire_worker=retire,
+            )
+            symbols['_Supervisor'].handle_worker_event(
+                state, symbols['_WorkerEvent'].EXIT, 9
+            )
+            assert retired == [(9, worker, True)]
+            assert json.loads(receipt.read_bytes()) == {
+                'pid': 37,
+                'exitcode': 0,
+                'forced_retirement_reap': False,
+            }
+    finally:
+        sys.modules.pop('h2corn._pgo_collect', None)
+    assert supervisor.read_bytes() == original
+    assert not (supervisor.parent / '_pgo_collect.py').exists()
 
 
 @pytest.mark.parametrize(

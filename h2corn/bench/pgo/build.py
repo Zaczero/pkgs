@@ -23,10 +23,8 @@ def generator_overlay(package: Path):
             'def _worker_entry(\n',
         ),
         (
-            '        worker.process.join()\n        self.retire_worker(sentinel, worker)\n',
-            '        worker.process.join()\n'
-            '        observe_exit(worker)\n'
-            '        self.retire_worker(sentinel, worker)\n',
+            '        worker.process.join()\n',
+            '        worker.process.join()\n        observe_exit(worker)\n',
         ),
     )
     for old, new in replacements:
