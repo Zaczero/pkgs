@@ -763,7 +763,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn recovery_categories_do_not_conflate_types_values_and_computation() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let error: PyErr = Error::from(GeometryErrorKind::LineStringRequired).into();
             assert!(error.is_instance_of::<PyTypeError>(py));
@@ -798,7 +798,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn fixed_native_failures_keep_classification_after_annotations() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             for (error, expected_type, message) in [
                 (
@@ -831,7 +831,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn contextual_overflow_keeps_its_message() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let error: PyErr = Error::from(ResourceError::SizeOverflowContext(
                 "coordinate count overflow",
@@ -880,7 +880,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn output_refusals_have_distinct_codes_and_preserve_attributes() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let cases = [
                 (

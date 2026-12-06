@@ -199,7 +199,7 @@ impl CoordinateView {
 
     #[cfg(test)]
     pub(super) fn attach_test_python<T>(f: impl for<'py> FnOnce(Python<'py>) -> T) -> T {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(f)
     }
 

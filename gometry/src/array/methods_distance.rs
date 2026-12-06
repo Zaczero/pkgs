@@ -584,7 +584,7 @@ mod root_capture_tests {
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn geographic_xy_hull_and_mrr_skip_source_root_capture() {
         let _guard = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
-        Python::initialize();
+        crate::test_support::initialize_python();
         let frame = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
         let line = Shape::LineString(
             LineSeq::try_new(

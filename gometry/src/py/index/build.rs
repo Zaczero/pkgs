@@ -1130,7 +1130,7 @@ mod ownership_tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn cartesian_index_keeps_rows_with_cancelled_support() {
-        pyo3::Python::initialize();
+        crate::test_support::initialize_python();
         let shape = crate::io::parse_wkt("POLYGON ((0 0,2 0,2 2,0 2,0 0,0 2,2 2,2 0,0 0))")
             .expect("test WKT admits");
         let item = PyGeometry::with_frame(ShapeData::new(shape), Space::default());
@@ -1158,7 +1158,7 @@ mod ownership_tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn packed_index_and_source_share_the_persistent_row_arc() {
-        pyo3::Python::initialize();
+        crate::test_support::initialize_python();
         let source = long_lines();
         let index = packed_spatial_index(&source).unwrap().unwrap();
         let source_arc = match source.prepared_row(0, source.storage().row(0)).unwrap() {

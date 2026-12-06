@@ -930,7 +930,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn nearest_max_distance_rejects_nan_at_parser() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         parse_max_distance(Some(f64::NAN)).unwrap_err();
     }
 
@@ -944,7 +944,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn overflow_run_nearest_frontier_matches_exhaustive_distances() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|_py| {
             let mut index = spatial_index(Vec::new(), None).expect("empty index");
             for handle in 0..128 {

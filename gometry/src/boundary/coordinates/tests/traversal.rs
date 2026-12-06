@@ -318,9 +318,12 @@ fn packed_polygon_window_column_borrows_visible_span() {
     .unwrap();
     let array = packed_polygons(coords.clone(), vec![0, 5, 10, 15], vec![0, 1, 2, 3], 1..2);
     let view = array.coordinate_view();
-    let (_, allocations) = crate::test_support::allocation_count(|| view.column(CoordinateAxis::X));
-    assert_eq!(allocations, 0);
-    let CoordinateColumnRef::Borrowed(column) = view.column(CoordinateAxis::X) else {
+    // Measure the column lookup, not the embedded interpreter setup.
+    let x = CoordinateView::attach_test_python(|py| {
+        crate::test_support::assert_no_allocations(|| view.try_column(py, CoordinateAxis::X))
+    })
+    .unwrap();
+    let CoordinateColumnRef::Borrowed(column) = x else {
         panic!("expected borrowed X");
     };
     assert_eq!(column, &coords.xs()[5..10]);
@@ -379,9 +382,12 @@ fn packed_line_window_column_borrows_visible_span() {
     )
     .unwrap();
     let view = array.coordinate_view();
-    let (_, allocations) = crate::test_support::allocation_count(|| view.column(CoordinateAxis::X));
-    assert_eq!(allocations, 0);
-    let CoordinateColumnRef::Borrowed(xs) = view.column(CoordinateAxis::X) else {
+    // Measure the column lookup, not the embedded interpreter setup.
+    let x = CoordinateView::attach_test_python(|py| {
+        crate::test_support::assert_no_allocations(|| view.try_column(py, CoordinateAxis::X))
+    })
+    .unwrap();
+    let CoordinateColumnRef::Borrowed(xs) = x else {
         panic!("expected borrowed X");
     };
     assert_eq!(xs, &coords.xs()[2..7]);

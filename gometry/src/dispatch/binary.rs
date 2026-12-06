@@ -2023,7 +2023,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn metric_resolution_error_precedes_binary_kernel() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let frame = Space::planar(Frame::Crs("EPSG:4326".into()));
             let array = PyGeometryArray::from_shapes(

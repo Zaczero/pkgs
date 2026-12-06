@@ -219,7 +219,7 @@ fn native_resource_errors_preserve_their_python_exception_kind() {
         native.kind(),
         crate::error::ErrorKind::Resource(crate::error::ResourceError::Entropy)
     ));
-    pyo3::Python::initialize();
+    crate::test_support::initialize_python();
     pyo3::Python::attach(|py| {
         let error: pyo3::PyErr = grid_error.into();
         assert!(error.is_instance_of::<pyo3::exceptions::PyOSError>(py));

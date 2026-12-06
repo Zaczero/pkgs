@@ -29,9 +29,12 @@ fn packed_polygon_windows_with_unequal_prefixes_equal_without_buffering() {
     let right_view = right.coordinate_view();
     assert_eq!(left_view.len(), 10);
     assert_eq!(right_view.len(), 10);
-    let equal = crate::test_support::assert_no_allocations(|| {
-        left_view.equal_visible(&right_view, None, None)
-    });
+    let equal = CoordinateView::attach_test_python(|py| {
+        crate::test_support::assert_no_allocations(|| {
+            left_view.try_equal_visible(py, &right_view, None, None)
+        })
+    })
+    .unwrap();
     assert!(equal);
     let mut mismatched = right_points;
     mismatched[6] = pt(1.5, 0.5);

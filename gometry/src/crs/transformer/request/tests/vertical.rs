@@ -10,7 +10,7 @@ fn full_world_vertical_windows_match_independent_native_execution(
     #[case] kind: &str,
     #[case] width: i32,
 ) {
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         let (_owner, path) = fixtures(py, kind, false, false, 1.0 / 4096.0);
         let plan = TransformPlan::new("OGC:CRS84", "OGC:CRS84").unwrap();

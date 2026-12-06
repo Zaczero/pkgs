@@ -691,7 +691,7 @@ mod tests {
         use super::super::super::source_preparation::{NativePreparation, prepare_source};
         use super::super::super::{FieldDemand, SelectedRegionSource};
 
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let source = CString::new(include_str!(
                 "../../../../crs/transformer/request/grid_fixture.py"
@@ -866,7 +866,7 @@ mod tests {
         use pyo3::prelude::*;
         use pyo3::types::PyTuple;
 
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let code = CString::new(format!(
                 "{}\n{}",
@@ -1026,7 +1026,7 @@ mod tests {
         use pyo3::prelude::*;
         use pyo3::types::PyTuple;
 
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let code = CString::new(format!(
                 "{}\n{}",
@@ -1275,7 +1275,7 @@ mod tests {
         use pyo3::prelude::*;
         use pyo3::types::PyTuple;
 
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let code = CString::new(format!(
                 "{}\n{}",
@@ -1353,7 +1353,7 @@ mod tests {
         use super::super::super::source_preparation::{NativePreparation, prepare_source};
         use super::super::super::{FieldDemand, SelectedRegionSource};
 
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let code = CString::new(format!(
                 "{}\n{}",
@@ -1506,7 +1506,7 @@ mod tests {
         use pyo3::prelude::*;
         use pyo3::types::PyTuple;
 
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let code = CString::new(format!(
                 "{}\n{}",

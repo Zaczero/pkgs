@@ -579,7 +579,7 @@ mod tests {
         use crate::geometry::Point;
         use crate::geometry::space::Space;
 
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, "mixed_child");
             let target = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));

@@ -678,7 +678,7 @@ mod geographic_validity_admission_tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn out_of_domain_latitude_is_false_in_array_validity_without_raising() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         let invalid = parse_wkt("POLYGON ((0 0, 10 0, 10 100, 0 0))").unwrap();
         let valid = parse_wkt("POLYGON ((0 0, 10 0, 10 10, 0 0))").unwrap();
         let mut admission = DirectedRegionAdmission::default();

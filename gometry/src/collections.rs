@@ -545,7 +545,7 @@ mod row_id_sort_tests {
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn collection_entropy_failure_remains_retryable_and_maps_to_os_error() {
         use crate::error::{ErrorKind, ResourceError};
-        pyo3::Python::initialize();
+        crate::test_support::initialize_python();
         let state = std::sync::OnceLock::new();
         let error =
             super::collection_hash_state_with(&state, |_| Err(getrandom::Error::UNSUPPORTED))

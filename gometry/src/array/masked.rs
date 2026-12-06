@@ -116,7 +116,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn nullable_row_lists_publish_without_native_staging() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         let array = PyGeometryArray::from_shapes(
             vec![Shape::Point(Point::new_raw_xy(0.0, 0.0)); 3],
             Space::default(),
@@ -151,7 +151,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn dense_row_list_publishes_without_native_staging() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         let array = PyGeometryArray::from_shapes(
             vec![
                 Shape::Point(Point::new_raw_xy(0.0, 0.0)),

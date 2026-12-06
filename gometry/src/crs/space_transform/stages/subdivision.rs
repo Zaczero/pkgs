@@ -545,7 +545,7 @@ def missing():
         #[case] active: bool,
         #[case] inverse: bool,
     ) {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, path) = fixture_path(py, "bump");
             // Retain the real dynamic datum's epoch admission and the authored
@@ -675,7 +675,7 @@ def missing():
         #[case] same_map: bool,
     ) {
         let _guard = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let fixture = adaptive_fixture(py, build);
             fixture.operation.with_request(|held| {
@@ -750,7 +750,7 @@ def missing():
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn adaptive_missing_grid_law_cannot_be_replaced_by_one_successful_fallback() {
         let _guard = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let fixture = adaptive_fixture(py, "adaptive_missing");
             fixture
@@ -785,7 +785,7 @@ def missing():
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn adaptive_equal_candidate_maps_do_not_admit_an_uncovered_dispatcher_window() {
         let _guard = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let fixture = adaptive_fixture(py, "adaptive_no_fallback");
             fixture.operation.with_request(|held| {
@@ -821,7 +821,7 @@ def missing():
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn failed_first_grid_execution_lends_strata_without_a_successful_raw_output() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, "bump");
             let target = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
@@ -889,7 +889,7 @@ def missing():
     #[case::inverse(true)]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn fixed_grid_directional_covers_compose_a_nonlinear_tail(#[case] inverse: bool) {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, path) = fixture_path(py, "bump");
             let source = Space::planar(Frame::Crs(if inverse {
@@ -979,7 +979,7 @@ def missing():
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn fixed_grid_cover_keeps_nonlinear_preparation_and_publication_frames() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, path) = fixture_path(py, "bump");
             let source = Space::planar(Frame::Crs(format!(
@@ -1036,7 +1036,7 @@ def missing():
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn missing_grid_stencils_remain_unknown_instead_of_proved_empty() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, "missing");
             let target = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
@@ -1067,7 +1067,7 @@ def missing():
         #[case] field: &str,
         #[case] common: bool,
     ) {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, field);
             let target = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
@@ -1206,7 +1206,7 @@ def missing():
     fn adaptive_candidate_grid_prevents_whole_operation_absence() {
         let _guard = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
         crate::crs::clear_cache();
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let fixture = adaptive_fixture(py, "adaptive_shift");
             fixture
@@ -1232,7 +1232,7 @@ def missing():
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn held_grid_subdivision_finds_the_peak_missed_by_integer_stations() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, "bump");
             let target = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
@@ -1377,7 +1377,7 @@ def missing():
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn inverse_grid_boxes_retain_contained_native_iterations_and_stencil_kinks() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, datum) = fixture(py, "bump");
             let source = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
@@ -1423,7 +1423,7 @@ def missing():
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn whole_grid_image_keeps_the_small_selected_triangle_instead_of_its_complement() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, "triangle");
             let target = Space::new(
@@ -1474,7 +1474,7 @@ def missing():
     #[case::reverse("LINESTRING(0.5 0.25,-0.5 0.25)")]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn defined_child_grid_jump_does_not_publish_a_connecting_chord(#[case] input: &str) {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, "jump");
             let target = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
@@ -1533,7 +1533,7 @@ def missing():
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn continuous_child_boundary_keeps_one_connected_line_image() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, "continuous_child");
             let target = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
@@ -1572,7 +1572,7 @@ def missing():
     fn mixed_child_interfaces_join_the_continuous_side_and_split_only_the_jump(
         #[case] input: &str,
     ) {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, "mixed_child");
             let target = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
@@ -1711,7 +1711,7 @@ def missing():
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn exact_child_boundary_point_retains_the_actual_native_tie_result() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, "jump");
             let target = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
@@ -1740,7 +1740,7 @@ def missing():
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn child_grid_banks_keep_coincident_recipients_and_the_boundary_point_independent() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, "jump");
             let target = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
@@ -1797,7 +1797,7 @@ def missing():
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn child_grid_areal_cut_closes_each_selected_bank_without_filling_the_gap() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, "jump");
             let target = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
@@ -1851,7 +1851,7 @@ def missing():
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn mixed_child_areal_interfaces_remove_only_the_continuous_internal_wall() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, "mixed_child");
             let target = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
@@ -1908,7 +1908,7 @@ def missing():
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
     fn working_input_strata_survive_undefined_terminal_grid_coordinates() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, "jump");
             let target = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));
@@ -1960,7 +1960,7 @@ def missing():
         #[case] build: &str,
         #[case] continuous: bool,
     ) {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let (_owner, source) = fixture(py, build);
             let target = Space::planar(Frame::Crs(crs_arc_static("OGC:CRS84")));

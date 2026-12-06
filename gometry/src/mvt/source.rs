@@ -967,7 +967,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native CRS metadata")]
     fn target_index_prunes_fixed_projection_rows_and_retains_unknown_boxes() {
-        pyo3::Python::initialize();
+        crate::test_support::initialize_python();
         let shapes = [
             "POLYGON((450000 5000000,550000 5000000,550000 5100000,\
               450000 5100000,450000 5000000))",
@@ -1007,7 +1007,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CRS metadata")]
     fn target_index_keeps_nested_point_and_multipoint_collection_rows() {
-        pyo3::Python::initialize();
+        crate::test_support::initialize_python();
         let (source, target, transform) = utm_mercator_spaces();
         // The point's target image is hundreds of kilometres east of the
         // mixed row's line and polygon boxes.

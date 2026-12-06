@@ -316,7 +316,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn stream_memory_error_preserves_provider_detail() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let detail = "Arrow producer ran out of memory: π";
             let error = native_stream_memory_error(py, detail);

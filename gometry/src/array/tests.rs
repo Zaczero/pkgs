@@ -263,7 +263,7 @@ mod multipart_storage_tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn packed_coordinate_axes_publish_without_shape_or_vector_staging() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         let polygon = parse_wkt(
             "POLYGON ZM ((0 0 1 2, 4 0 1 2, 4 4 1 2, 0 0 1 2), \
              (1 1 3 4, 2 1 3 4, 2 2 3 4, 1 1 3 4))",

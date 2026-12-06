@@ -21,7 +21,7 @@ fn compact_bulk_publication_and_validation_use_the_cursor() {
     .unwrap();
 
     missing::reset_count_valid_bytes();
-    pyo3::Python::initialize();
+    crate::test_support::initialize_python();
     pyo3::Python::attach(|py| {
         drop(array.to_numpy(py).unwrap());
     });

@@ -1062,7 +1062,7 @@ mod fancy_index_tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn known_length_integer_indices_reserve_once() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let allocations = [2_usize, 128].map(|rows| {
                 let tuple = PyTuple::new(py, 0..rows).unwrap();
@@ -1124,7 +1124,7 @@ mod replacement_tests {
         let source_unchanged_frame = source.row_products.frame_cache(1);
         let source_owner = source.row_products.owner_weak();
         assert_eq!(source.row_products.owner_strong_count(), 1);
-        Python::initialize();
+        crate::test_support::initialize_python();
         let result = Python::attach(|py| {
             let replacement = Typed(PyGeometry::with_frame(
                 Shape::Point(Point::new_raw_xy(9.0, 9.0)),

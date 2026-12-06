@@ -21,7 +21,7 @@ pub(super) fn public_hausdorff_work(
     source_limit: u64,
     sample_limit: u64,
 ) -> PublicHausdorffWork {
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         let frame = Space::new_planar(Some(crs_arc(crs)), None).expect("geographic CRS");
         let source = crate::Typed(crate::PyGeometry::with_frame(source, frame.clone()))

@@ -134,7 +134,7 @@ unsafe extern "C" fn read(
 #[case::joint(true)]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
 fn native_reported_replacement_ends_visit_and_rebuilds_reader_facts(#[case] joint: bool) {
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         let (_first_owner, first) = fixtures(py, "tiled", false, false, 1.0 / 4096.0);
         let (_second_owner, second) = fixtures(py, "tiled", false, false, 2.0 / 4096.0);

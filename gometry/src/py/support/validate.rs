@@ -182,7 +182,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn row_note_formats_zero_and_maximum_rows() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             for row in [0, usize::MAX] {
                 let error = note_array_row(PyValueError::new_err("row failure"), row);
@@ -201,7 +201,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn failed_add_note_returns_the_original_exception() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let module = PyModule::from_code(
                 py,

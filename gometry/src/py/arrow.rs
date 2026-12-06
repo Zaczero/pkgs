@@ -1192,7 +1192,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn pyarrow_import_reclassifies_only_missing_root_module() {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| -> PyResult<()> {
             let locals = PyDict::new(py);
             py.run(

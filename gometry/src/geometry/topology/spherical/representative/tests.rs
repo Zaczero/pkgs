@@ -121,7 +121,7 @@ fn packed_normal_representatives_preserve_gathered_missing_rows_and_model() {
         gathered.storage(),
         GeometryArrayStorage::Packed(PackedStorage::Lines { .. })
     ));
-    pyo3::Python::initialize();
+    crate::test_support::initialize_python();
     let output = pyo3::Python::attach(|py| gathered.point_on_surface_unary_packed(py)).unwrap();
     assert_eq!(output.len(), 4);
     assert_eq!(output.frame.model(), GeometryModel::Spherical);

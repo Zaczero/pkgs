@@ -129,7 +129,7 @@ fn actual_nad27_candidates_separate_unreachability_empty_success_and_noop_seed(
     #[case] only_best: Option<bool>,
 ) {
     let _lock = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         let previous = crate::crs::runtime_state_snapshot().unwrap();
         let directory = py
@@ -314,7 +314,7 @@ fn cached_adaptive_root_without_a_scalar_name_lends_candidates_after_execution(
     #[case] readers_present: bool,
 ) {
     let _lock = crate::crs::RUNTIME_STATE_TEST_LOCK.lock().unwrap();
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         let previous = crate::crs::runtime_state_snapshot().unwrap();
         let directory = py

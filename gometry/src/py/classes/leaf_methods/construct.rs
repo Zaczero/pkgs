@@ -635,7 +635,7 @@ mod tests {
     fn full_classmethod_keeps_complete_space_without_coordinate_records(
         #[case] model: GeometryModel,
     ) {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let expected = Space::new(
                 crate::Frame::new(Some("EPSG:4326".into()), Some(2020.25)).unwrap(),
@@ -679,7 +679,7 @@ mod tests {
         ignore = "Miri cannot execute Python and source CRS provider FFI"
     )]
     fn full_geographic_values_reject_planar_relabelling(#[case] model: GeometryModel) {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let source = Bound::new(py, PySpace {
                 value: Space::new(crate::Frame::Crs("OGC:CRS84".into()), model).unwrap(),
@@ -717,7 +717,7 @@ mod tests {
     #[case::unreferenced(false)]
     #[case::geographic_crs(true)]
     fn full_classmethod_rejects_planar_spaces(#[case] referenced: bool) {
-        Python::initialize();
+        crate::test_support::initialize_python();
         Python::attach(|py| {
             let frame = if referenced {
                 crate::Frame::Crs("EPSG:4326".into())

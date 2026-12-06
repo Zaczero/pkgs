@@ -336,7 +336,7 @@ fn by_value_request_shares_xy_and_original_z_callbacks() {
 #[case::horizontal("hgridshift")]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
 fn selected_child_nodata_is_visible_inside_a_valid_outer_window(#[case] method: &str) {
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         let (_owner, path) = fixtures(py, "horizontal", true, false, 1.0 / 4096.0);
         let plan = TransformPlan::new("OGC:CRS84", "OGC:CRS84").unwrap();
@@ -411,7 +411,7 @@ fn selected_child_nodata_is_visible_inside_a_valid_outer_window(#[case] method: 
 #[case::horizontal("hgridshift")]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
 fn inverse_reselects_child_before_parent_interpolation_fails(#[case] method: &str) {
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         let (_owner, path) = fixtures(py, "horizontal", false, false, 1.0 / 4096.0);
         let plan = TransformPlan::new("OGC:CRS84", "OGC:CRS84").unwrap();
@@ -443,7 +443,7 @@ fn inverse_reselects_child_before_parent_interpolation_fails(#[case] method: &st
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
 fn selected_child_masks_parent_missing_support_and_cache_hits_keep_lookup_events() {
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         let (_owner, path) = fixtures(py, "horizontal", false, true, 1.0 / 4096.0);
         let plan = TransformPlan::new("OGC:CRS84", "OGC:CRS84").unwrap();
@@ -494,7 +494,7 @@ fn selected_child_masks_parent_missing_support_and_cache_hits_keep_lookup_events
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
 fn vertical_missing_nodes_preserve_valid_weight_renormalization() {
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         let (_owner, path) = fixtures(py, "vertical", true, false, 1.0 / 4096.0);
         let plan = TransformPlan::new("OGC:CRS84", "OGC:CRS84").unwrap();
@@ -544,7 +544,7 @@ fn vertical_missing_nodes_preserve_valid_weight_renormalization() {
 #[case::per_row_time(&[2015.0, 2020.0])]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
 fn compound_record_z_observations_do_not_become_horizontal_domain_evidence(#[case] epochs: &[f64]) {
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         let (_owner, path) = fixtures(py, "vertical", true, false, 1.0 / 4096.0);
         let plan = TransformPlan::new("OGC:CRS84", "OGC:CRS84").unwrap();
@@ -613,7 +613,7 @@ fn compound_record_z_observations_do_not_become_horizontal_domain_evidence(#[cas
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
 fn biquadratic_half_pixel_changes_support_without_becoming_inverse_iteration() {
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         let (_owner, path) = fixtures(py, "horizontal", false, false, 1.0 / 4096.0);
         let plan = TransformPlan::new("OGC:CRS84", "OGC:CRS84").unwrap();
@@ -660,7 +660,7 @@ fn biquadratic_half_pixel_changes_support_without_becoming_inverse_iteration() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
 fn native_relation_retains_affine_stack_omission_and_lookup_frame() {
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         let (_owner, path) = fixtures(py, "horizontal", false, false, 1.0 / 4096.0);
         let plan = TransformPlan::new("OGC:CRS84", "OGC:CRS84").unwrap();
@@ -800,7 +800,7 @@ fn resolved_axis_and_helmert_data_follow_actual_native_execution() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
 fn mixed_main_grid_fallback_does_not_change_later_selection_or_auxiliary_scope() {
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         let (_owner, path) = fixtures(py, "mixed", false, false, 1.0 / 4096.0);
         let plan = TransformPlan::new("OGC:CRS84", "OGC:CRS84").unwrap();
@@ -846,7 +846,7 @@ fn mixed_main_grid_fallback_does_not_change_later_selection_or_auxiliary_scope()
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ/CPython")]
 fn visitor_panic_releases_native_views_before_request_reuse() {
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         let (_owner, path) = fixtures(py, "horizontal", false, false, 1.0 / 4096.0);
         let plan = TransformPlan::new("OGC:CRS84", "OGC:CRS84").unwrap();
@@ -881,7 +881,7 @@ fn visitor_panic_releases_native_views_before_request_reuse() {
 fn same_named_grid_uses_the_execution_runtime_search_snapshot() {
     use crate::crs::runtime::{ConfigUpdate, configure_runtime};
 
-    Python::initialize();
+    crate::test_support::initialize_python();
     Python::attach(|py| {
         struct Restore(crate::crs::RuntimeConfig);
         impl Drop for Restore {

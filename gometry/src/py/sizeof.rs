@@ -43,7 +43,7 @@ mod tests {
             .expect("isize maximum plus one fits usize");
         let over_limit = checked_sizeof(0, python_limit_plus_one)
             .expect_err("Py_ssize_t overflow must be reported");
-        Python::initialize();
+        crate::test_support::initialize_python();
         assert!(Python::attach(
             |py| over_limit.is_instance_of::<PyOverflowError>(py)
         ));
