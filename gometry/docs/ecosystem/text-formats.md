@@ -471,8 +471,7 @@ with its rounded center and radius.
 
 ### Stored-format compatibility
 
-New releases retain support for reading released pickle formats.
-Older releases need not read pickles written by newer ones.
+Treat pickles as specific to the gometry release that wrote them.
 
 The durable state includes coordinate dimensions, CRS definitions, coordinate
 epochs, missing rows, group offsets, and spatial-index handles, including removed

@@ -2,7 +2,7 @@
 description: gometry runtime, platform, optional-integration, and semantic-versioning compatibility matrix.
 ---
 
-# Compatibility & deprecation policy
+# Compatibility
 
 gometry supports CPython 3.11–3.15 and free-threaded CPython 3.14t and 3.15t.
 NumPy is required; system GEOS, GDAL, and PROJ installations are not.
@@ -51,13 +51,9 @@ For protocol-level details, see [Ecosystem & interoperability](../ecosystem/inde
 
 - Patch releases fix bugs and documentation without intentionally breaking the
   documented public contract.
-- Minor releases may add public APIs and may deprecate APIs with warnings before
-  removal.
+- Minor releases may add public APIs.
 - Incompatible public removals wait for the next major release unless the API is
   security-sensitive or demonstrably unusable as documented.
-
-The normal deprecation window is at least one minor release with a runtime
-warning. A warning names the replacement when one exists.
 
 ## Numeric parsing guarantees
 

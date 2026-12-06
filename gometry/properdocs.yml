@@ -233,7 +233,7 @@ nav:
     - Support: about/support.md
     - Engine and concurrency: about/internals.md
     - Security & untrusted input: about/security.md
-    - Compatibility & deprecation policy: about/compatibility.md
+    - Compatibility: about/compatibility.md
     - License & notices: about/license.md
 
 watch:
