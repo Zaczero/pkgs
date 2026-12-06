@@ -508,6 +508,32 @@ impl Description {
         }
         Ok(())
     }
+    /// Try the built-in path without running user conversions. A rejected row goes
+    /// back through ordinary admission, which discovers carriers across the whole row
+    /// before extracting values (and so owns same-row failure precedence).
+    pub(crate) fn extract_group_params<'py>(
+        &self,
+        values: impl ExactSizeIterator<Item = Bound<'py, PyAny>>,
+        out: &mut Vec<Option<Value<pyo3::pybacked::PyBackedBytes>>>,
+    ) -> bool {
+        if self.params.len() != values.len() {
+            return false;
+        }
+        out.clear();
+        for (value, &oid) in values.zip(&self.params) {
+            if value.is_none() {
+                out.push(None);
+            } else if let Ok(Some(value)) = Value::extract_group(
+                &value,
+                Codec::from_oid(oid).expect("group admits built-in OIDs"),
+            ) {
+                out.push(Some(value));
+            } else {
+                return false;
+            }
+        }
+        true
+    }
     pub(crate) fn bind_group_row(
         &self,
         params: &[Option<Value<pyo3::pybacked::PyBackedBytes>>],

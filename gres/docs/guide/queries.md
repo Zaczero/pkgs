@@ -199,7 +199,7 @@ Retry only these server errors directly; for transport or commit failures, see [
 `execute_many(sql, parameter_sets)` runs one statement per parameter set, discards rows, and returns a `BatchResult` (`commands`, summed `row_count`).
 
 - **Atomic:** outside a transaction it runs in its own transaction and commits only if every set succeeds; inside one it joins that transaction.
-- **Pipelining vs. streaming:** pass a sequence (`list`/`tuple`) for pipelined groups of inserts, updates, or deletes; pass an iterator or async generator when producing the next item depends on the previous execution completing.
+- **Pipelining vs. streaming:** pass a `list` or `tuple` for pipelined groups of inserts, updates, deletes, or merges that do not return rows. For example, plain `dict` and `list` values bound to JSONB can share a group. Inputs that need application adapters or catalog-directed conversion run one execution at a time. Pass an iterator or async generator when producing the next item depends on the previous execution completing.
 - **Mid-batch failures:** a producer or encoder error after earlier sets ran marks the enclosing scope rollback-only even if caught. Normal exit then raises `TransactionLostError` with the rollback disposition and the original failure as its cause. Wrap the batch in a nested `transaction()` to roll back only the savepoint. See [Retry safety](errors.md#retry-safety) for the batch index and dispatch fields.
 - Cancellation can interrupt a pipelined group after more than one execution ran; rollbacks do not revert sequences. Empty input sends nothing and reports `commands=0`.
 

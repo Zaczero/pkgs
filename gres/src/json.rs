@@ -90,16 +90,11 @@ pub(crate) fn with_document<T>(
     value: &Bound<'_, PyAny>,
     mut consume: impl FnMut(Cow<'_, str>) -> T,
 ) -> PyResult<T> {
-    fn utf8(bytes: &[u8]) -> PyResult<Cow<'_, str>> {
-        str::from_utf8(bytes)
-            .map(Cow::Borrowed)
-            .map_err(|_| encoding("JSON bytes must be UTF-8 text"))
-    }
     if let Ok(text) = value.cast_exact::<PyString>() {
         return Ok(consume(Cow::Borrowed(text.to_str()?)));
     }
     if let Ok(bytes) = value.cast_exact::<PyBytes>() {
-        return Ok(consume(utf8(bytes.as_bytes())?));
+        return Ok(consume(Cow::Borrowed(source_bytes(bytes.as_bytes())?)));
     }
     if let Some(text) = with_explicit(value, &mut consume)? {
         return Ok(text);
@@ -109,9 +104,14 @@ pub(crate) fn with_document<T>(
     }
     // UTF-8 JSON source, as serializers such as orjson return it.
     if value.is_instance_of::<PyBytes>() || value.is_instance_of::<PyByteArray>() {
-        return Ok(consume(utf8(&crate::bytea::snapshot(value)?)?));
+        return Ok(consume(Cow::Borrowed(source_bytes(
+            &crate::bytea::snapshot(value)?,
+        )?)));
     }
     Ok(consume(Cow::Owned(encode(value.clone())?)))
+}
+fn source_bytes(bytes: &[u8]) -> PyResult<&str> {
+    str::from_utf8(bytes).map_err(|_| encoding("JSON bytes must be UTF-8 text"))
 }
 fn string(out: &mut String, value: &Bound<'_, PyString>) -> PyResult<()> {
     static QUOTE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -130,9 +130,25 @@ fn string(out: &mut String, value: &Bound<'_, PyString>) -> PyResult<()> {
     );
     Ok(())
 }
+/// Plain sources and exact built-in trees can be encoded ahead of the server receipt.
+/// Defer explicit carriers and Python-defined values, including those nested in a tree.
+pub(crate) fn group_document(value: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    if let Ok(text) = value.cast_exact::<PyString>() {
+        return text.to_str().map(|text| Some(text.to_owned()));
+    }
+    if let Ok(bytes) = value.cast_exact::<PyBytes>() {
+        return source_bytes(bytes.as_bytes()).map(|text| Some(text.to_owned()));
+    }
+    encode_tree::<true>(value.clone())
+}
+
 /// Keep only ancestor iterators, not a parallel copy of the tree. The active set distinguishes
 /// cycles from an ordinary repeated child. Iteration and Decimal conversion run on the caller.
 pub(crate) fn encode(root: Bound<'_, PyAny>) -> PyResult<String> {
+    encode_tree::<false>(root).map(|text| text.expect("ordinary JSON encoding never defers"))
+}
+
+fn encode_tree<const GROUP: bool>(root: Bound<'_, PyAny>) -> PyResult<Option<String>> {
     struct Frame<'py> {
         owner: Bound<'py, PyAny>,
         iter: Bound<'py, PyIterator>,
@@ -146,6 +162,18 @@ pub(crate) fn encode(root: Bound<'_, PyAny>) -> PyResult<String> {
     let mut out = String::new();
     loop {
         if let Some(value) = current.take() {
+            if GROUP
+                && !(value.is_none()
+                    || value.is_exact_instance_of::<PyBool>()
+                    || value.is_exact_instance_of::<PyString>()
+                    || value.is_exact_instance_of::<PyInt>()
+                    || value.is_exact_instance_of::<PyFloat>()
+                    || value.is_exact_instance_of::<PyDict>()
+                    || value.is_exact_instance_of::<PyList>()
+                    || value.is_exact_instance_of::<PyTuple>())
+            {
+                return Ok(None);
+            }
             if value.is_none() {
                 out.push_str("null");
             } else if let Ok(v) = value.cast::<PyBool>() {
@@ -207,7 +235,7 @@ pub(crate) fn encode(root: Bound<'_, PyAny>) -> PyResult<String> {
             }
         }
         let Some(frame) = stack.last_mut() else {
-            return Ok(out);
+            return Ok(Some(out));
         };
         if let Some(item) = frame.iter.next().transpose()? {
             if !std::mem::take(&mut frame.first) {
@@ -216,6 +244,9 @@ pub(crate) fn encode(root: Bound<'_, PyAny>) -> PyResult<String> {
             if frame.object {
                 let pair = item.cast::<PyTuple>()?;
                 let key = pair.get_borrowed_item(0)?;
+                if GROUP && !key.is_exact_instance_of::<PyString>() {
+                    return Ok(None);
+                }
                 let key = key
                     .cast::<PyString>()
                     .map_err(|_| encoding("JSON object keys must be strings"))?;

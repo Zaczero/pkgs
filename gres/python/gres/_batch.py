@@ -116,7 +116,7 @@ async def execute_batch(
                 prepared = desc, slots
                 groupable = (
                     materialized is not None
-                    and checks is None
+                    # Catalog-directed bindings can run Python or consult the backend.
                     and not selected.by_name
                     and backend.in_transaction
                     and desc.direct_dml(text)

@@ -131,6 +131,59 @@ impl Value<PyBackedBytes> {
             numpy_item(value).map_or_else(|| Err(err), |item| Self::extract_native(&item, codec))
         })
     }
+    /// Extract only forms that don't invoke application code. Anything else goes through
+    /// ordinary extraction after the preceding rows are acknowledged.
+    pub(crate) fn extract_group(value: &Bound<'_, PyAny>, codec: Codec) -> PyResult<Option<Self>> {
+        use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString};
+        if codec.json_document() {
+            return crate::json::group_document(value).map(|text| text.map(Self::Text));
+        }
+        // Exact strings select PostgreSQL's native text input (or are rejected as
+        // ambiguous for bytea). Other carriers depend on the codec's extraction path.
+        let eligible = value.is_exact_instance_of::<PyString>()
+            || match codec {
+                Codec::Integer(_)
+                | Codec::Text
+                | Codec::Bool
+                | Codec::Float4
+                | Codec::Float8
+                | Codec::Bytea
+                | Codec::Numeric
+                | Codec::Xml
+                | Codec::Search(_)
+                | Codec::Json(_) => {
+                    value.is_exact_instance_of::<PyInt>()
+                        || value.is_exact_instance_of::<PyBool>()
+                        || value.is_exact_instance_of::<PyFloat>()
+                        || value.is_exact_instance_of::<PyBytes>()
+                },
+                Codec::Mac(_) => value.is_exact_instance_of::<PyBytes>(),
+                Codec::Uuid => value
+                    .cast_exact::<PyBytes>()
+                    .is_ok_and(|b| b.as_bytes().len() == 16),
+                // These codecs can inspect Python attributes, call conversion methods, or
+                // consume protocols. Keep non-text carriers on the ordinary path.
+                Codec::Array(_)
+                | Codec::Time(_)
+                | Codec::Network(_)
+                | Codec::Bits
+                | Codec::Timestamp(_)
+                | Codec::Date
+                | Codec::Interval
+                | Codec::Tid
+                | Codec::Geometry(_)
+                | Codec::Vector(_)
+                | Codec::Hstore
+                | Codec::Dense(_)
+                | Codec::Sparse
+                | Codec::BoundingBox(_) => false,
+            };
+        if eligible {
+            Self::extract_native(value, Some(codec)).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
     fn extract_native(value: &Bound<'_, PyAny>, codec: Option<Codec>) -> PyResult<Self> {
         use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyString};
         if codec.is_some_and(Codec::json_document) {

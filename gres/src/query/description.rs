@@ -94,24 +94,17 @@ impl Description {
     pub(super) fn label_parameter(&self, index: usize, error: &Bound<'_, PyAny>) -> PyResult<()> {
         crate::bindings::Origins::key(self.origins.as_ref().map(Py::get), index).label(error)
     }
-    /// No result stream, backend witness or catalog codec may intervene between grouped executions.
+    /// A group needs NoData and a statement already admitted on its execution backend.
+    /// A tracked, cached, released, inferred or literal target may need revalidation.
+    /// Unknown types need a catalog plan; built-in codecs admit individual values during packing.
     #[getter]
     fn groupable(&self) -> bool {
         matches!(self.target, Target::Attached | Target::Prepared(_, None))
             && self.signature.shape == ResultShape::Command
-            && self.params.iter().all(|&oid| {
-                matches!(
-                    Codec::from_oid(oid),
-                    Some(
-                        Codec::Integer(_)
-                            | Codec::Text
-                            | Codec::Bool
-                            | Codec::Float4
-                            | Codec::Float8
-                            | Codec::Bytea
-                    )
-                )
-            })
+            && self
+                .params
+                .iter()
+                .all(|&oid| Codec::from_oid(oid).is_some())
     }
     /// PostgreSQL has already parsed one command without a row description. A direct
     /// DML keyword lets its first execution join the group. WITH, leading comments

@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Literal
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Literal, LiteralString
 
 import pytest
 from gres import (
+    Adapter,
     BatchResult,
     Connection,
     Executor,
     Identifier,
+    Json,
+    PgValue,
     Query,
     Transaction,
     errors,
@@ -258,6 +262,145 @@ def test_materialized_batch_order_counts_and_failure_boundary(
                 assert await tx.fetch_one(
                     'SELECT last_value FROM effects', row=tuple
                 ) == (155,)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('lead', ['', 'WITH witness AS (SELECT 1) '])
+@pytest.mark.parametrize('prepare', [False, True])
+def test_materialized_json_batch_uses_bounded_syncs(
+    postgres: Postgres, lead: LiteralString, prepare: bool
+) -> None:
+    async def run() -> None:
+        ready = 0
+
+        async def count_ready(tag: bytes, _: bytes) -> tuple[bool, bool]:
+            nonlocal ready
+            ready += tag == b'Z'
+            return True, True
+
+        async with postgres.intercept(count_ready) as db, db.transaction() as tx:
+            await tx.execute(
+                'CREATE TEMP TABLE documents (id int, doc jsonb, source json,'
+                ' path jsonpath, day date)'
+            )
+            insert = f'{lead}INSERT INTO documents VALUES ($1, $2, $3, $4, $5)'
+            before = ready
+            assert await tx.execute_many(
+                insert,
+                [
+                    (i, {'key': [i, None, 'é']}, b'{"key":true}', '$.key', '2026-03-01')
+                    if i % 2
+                    else (i, None, None, None, None)
+                    for i in range(1_000)
+                ],
+                prepare=prepare,
+            ) == BatchResult(1_000, 1_000)
+            # Count protocol boundaries, not timing or how TCP happens to split a write.
+            assert ready - before <= 4
+            assert await tx.fetch_one(
+                'SELECT count(*), count(doc), count(source), count(path), count(day)'
+                ' FROM documents',
+                row=tuple,
+            ) == (1_000, 500, 500, 500, 500)
+            assert await tx.fetch_one(
+                'SELECT doc, source, path::text, day::text FROM documents WHERE id = 5',
+                row=tuple,
+            ) == ({'key': [5, None, 'é']}, {'key': True}, '$."key"', '2026-03-01')
+
+    asyncio.run(run())
+
+
+def test_materialized_json_batch_reports_first_failure(postgres: Postgres) -> None:
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute(
+                'CREATE TEMP TABLE documents (id int PRIMARY KEY, doc jsonb)'
+            )
+            insert = 'INSERT INTO documents VALUES ($id, $doc)'
+            rows = [{'id': i, 'doc': {'n': i}} for i in range(10)]
+            malformed = {'id': 12, 'doc': {'n': float('nan')}}
+            with pytest.raises(errors.UniqueViolation) as duplicate:
+                await db.execute_many(insert, [*rows, rows[3], malformed])
+            assert duplicate.value.batch_index == 10
+            assert duplicate.value.transaction_outcome == 'rolled_back'
+            with pytest.raises(
+                errors.EncodingError,
+                match=r'parameter_sets\[10\]: \$doc: .*must be finite',
+            ) as invalid:
+                await db.execute_many(insert, [*rows, malformed, rows[3]])
+            assert invalid.value.batch_index == 10
+            assert invalid.value.parameter_name == 'doc'
+            assert invalid.value.python_type is dict
+            assert invalid.value.phase == 'encode'
+            assert invalid.value.dispatch_state == 'possibly_sent'
+            assert invalid.value.transaction_outcome == 'rolled_back'
+            # Carrier admission inspects the whole row before JSON is extracted.
+            carrier = PgValue('null', type=Identifier('pg_catalog', 'jsonb'))
+            with pytest.raises(errors.EncodingError, match='parameter requires') as raw:
+                await db.execute_many(
+                    'INSERT INTO documents(doc, id) VALUES ($1, $2)',
+                    [({'n': 1}, 1), (malformed['doc'], carrier)],
+                )
+            assert raw.value.batch_index == 1
+            assert raw.value.parameter_position == 2
+            assert await db.fetch_all('SELECT * FROM documents') == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('adapter', [False, True])
+def test_materialized_json_batch_keeps_callbacks_on_caller_after_receipt(
+    postgres: Postgres, adapter: bool
+) -> None:
+    calls: list[int] = []
+    marker = ContextVar('batch_marker', default=False)
+
+    async def run() -> None:
+        caller = asyncio.current_task()
+        marker.set(True)
+
+        def observe(value: int) -> dict[str, int]:
+            assert asyncio.current_task() is caller
+            assert marker.get()
+            calls.append(value)
+            return {'n': value}
+
+        class Document(Json[int]):
+            def __getattribute__(self, name: str) -> object:
+                if name == 'value':
+                    return observe(self.number())
+                return super().__getattribute__(name)
+
+            def number(self) -> int:
+                return super().value
+
+        adapters = (
+            [Adapter(Identifier('pg_catalog', 'jsonb'), int, encode=observe)]
+            if adapter
+            else None
+        )
+        async with postgres.connect() as db:
+            await db.execute(
+                'CREATE TEMP TABLE documents (id int PRIMARY KEY, doc jsonb)'
+            )
+            insert = 'INSERT INTO documents VALUES ($1, $2)'
+            first = (1, 1 if adapter else {'n': 1})
+            unseen = (2, 2 if adapter else Document(2))
+            with pytest.raises(errors.UniqueViolation) as duplicate:
+                await db.execute_many(
+                    insert, [first, (1, None), unseen], adapters=adapters
+                )
+            assert duplicate.value.batch_index == 1
+            assert calls == ([1] if adapter else [])
+            calls.clear()
+            assert await db.execute_many(
+                insert, [first, unseen, (3, None)], adapters=adapters
+            ) == BatchResult(3, 3)
+            assert calls == ([1, 2] if adapter else [2])
+            assert await db.fetch_all(
+                'SELECT doc FROM documents ORDER BY id', row=tuple
+            ) == [({'n': 1},), ({'n': 2},), (None,)]
 
     asyncio.run(run())
 

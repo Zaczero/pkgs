@@ -4,7 +4,7 @@ use postgres_protocol::message::frontend as fe;
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::PyBaseException;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use tokio::io::AsyncWriteExt as _;
 
 use crate::bindings::BatchSlots;
@@ -63,7 +63,7 @@ impl PackedGroup {
     }
 }
 /// Pack ordinary materialized values on the caller task. Yield between small CPU slices,
-/// but do not send any bytes until the whole group is ready. A non-primitive row returns
+/// but do not send any bytes until the whole group is ready. A row outside native admission returns
 /// to the normal descriptor-directed path after all preceding executions are acknowledged.
 #[pyfunction]
 #[pyo3(signature=(description,slots,sets,start,max_value_bytes,first=None))]
@@ -107,14 +107,6 @@ pub(crate) async fn pack_group(
         pending: pending.map(|err| Python::attach(|py| err.into_value(py))),
     }))
 }
-fn primitive(value: &Bound<'_, PyAny>) -> bool {
-    value.is_none()
-        || value.is_exact_instance_of::<PyInt>()
-        || value.is_exact_instance_of::<PyString>()
-        || value.is_exact_instance_of::<PyBool>()
-        || value.is_exact_instance_of::<PyFloat>()
-        || value.is_exact_instance_of::<PyBytes>()
-}
 enum Turn {
     Done(Option<PyErr>),
     Yield,
@@ -141,16 +133,11 @@ impl Group {
             .wrapping_add(self.count)
             .wrapping_add(usize::from(first.is_some()))..sets.len()?;
         loop {
-            let mut extract = |values: Vec<Py<PyAny>>| -> PyResult<bool> {
-                if !values.iter().all(|v| primitive(v.bind(py))) {
-                    return Ok(false);
-                }
-                desc.extract_params(
+            let mut extract = |values: Vec<Py<PyAny>>| {
+                Ok(desc.extract_group_params(
                     values.into_iter().map(|v| v.into_bound(py)),
-                    None,
                     &mut params,
-                )?;
-                Ok(true)
+                ))
             };
             let extracted = if let Some(values) = first.take() {
                 extract(values)
@@ -161,11 +148,7 @@ impl Group {
                     && let Ok(tuple) = row.cast_exact::<PyTuple>()
                     && tuple.len() == n
                 {
-                    if !tuple.iter_borrowed().all(|v| primitive(&v)) {
-                        break;
-                    }
-                    desc.extract_params(tuple.iter().take(n), None, &mut params)
-                        .map(|()| true)
+                    Ok(desc.extract_group_params(tuple.iter().take(n), &mut params))
                 } else {
                     if !(row.is_exact_instance_of::<PyTuple>()
                         || row.is_exact_instance_of::<PyList>()
