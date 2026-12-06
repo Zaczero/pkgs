@@ -181,7 +181,13 @@ class Codec(Generic[_T]):
 
     def _bytes(self, value: _T) -> bytes:
         assert self.encode is not None
-        return snapshot(self.encode(value))
+        encoded = self.encode(value)
+        try:
+            return snapshot(encoded)
+        except (TypeError, ValueError, BufferError) as exc:
+            raise errors.EncodingError(
+                'codec encoder must return a readable one-byte buffer'
+            ) from exc
 
     def _read(self, payload: bytes) -> _T:
         assert self.decode is not None
@@ -199,9 +205,16 @@ class WireBinding:
     def binary(self) -> bool:
         return self.codec.format == 'binary'
 
+    @property
+    def tuple_axes(self) -> bool:
+        declared = self.codec.python_type
+        return not (issubclass(tuple, declared) or issubclass(declared, tuple))
+
     def parameter(self, value: object, limit: int | None) -> tuple[object, bool]:
         if self.element is not None and not self.binary:
-            return self.element.encode_text(value, self.codec._bytes, limit=limit)
+            return self.element.encode_text(
+                value, self.codec._bytes, limit=limit, tuple_axes=self.tuple_axes
+            )
         return self.encoder(limit)(value), False
 
     def literal_encoder(self) -> Callable[[object], tuple[str, bool]]:
@@ -210,7 +223,11 @@ class WireBinding:
                 f'{self.codec.type._sql()} requires a text encoder for SQL literals'
             )
         if self.element is not None:
-            return partial(self.element.encode_text, convert=self.codec._bytes)
+            return partial(
+                self.element.encode_text,
+                convert=self.codec._bytes,
+                tuple_axes=self.tuple_axes,
+            )
 
         def encode(value: object) -> tuple[str, bool]:
             payload = self.codec._bytes(value)
@@ -224,7 +241,10 @@ class WireBinding:
     def encoder(self, limit: int | None) -> Callable[[object], bytes]:
         if self.element is None:
             return self.codec._bytes
-        return partial(self.element.wire_codec(limit).encode, convert=self.codec._bytes)
+        return partial(
+            self.element.wire_codec(limit, tuple_axes=self.tuple_axes).encode,
+            convert=self.codec._bytes,
+        )
 
     def decoder(self, exact: bool) -> Callable[[bytes], object]:
         if self.element is None:
@@ -274,6 +294,7 @@ class FieldBinding:
     whole: Transform | None
     leaf: Transform | None
     wire: WireBinding | None
+    output_type: type | None = None
 
     def input(self, entry: Entry) -> Transform | None:
         if self.leaf is None:
@@ -315,31 +336,34 @@ async def check_column_types(
     catalog: dict[int, Entry],
 ) -> None:
     """A different qualified identity must be a domain over the reported type, not a lookalike."""
-    unresolved = {
-        b.type.parts
-        for i, b in columns.items()
-        if b.type.parts != catalog[oids[i]].parts
-    }
+    unresolved: dict[int, Binding] = {}
+    for i, binding in columns.items():
+        entry = catalog[oids[i]]
+        parts = binding.type.parts
+        if parts not in (entry.parts, entry.temporary_alias):
+            unresolved[i] = binding
     if not unresolved:
         return
     # Parameterize the names. Only generated parameter positions enter the query text.
-    names = sorted(unresolved)
+    names = sorted({binding.type.parts for binding in unresolved.values()})
     pairs = ','.join(
         f'(${i * 2 + 1}::pg_catalog.text,${i * 2 + 2}::pg_catalog.text)'
         for i in range(len(names))
     )
     rows = await backend.catalog(
-        f'SELECT n.nspname,t.typname,t.typtype,pg_catalog.pg_basetype(t.oid)::pg_catalog.oid FROM (VALUES {pairs}) AS q(ns,typ) JOIN pg_catalog.pg_namespace n ON n.nspname::pg_catalog.text=q.ns JOIN pg_catalog.pg_type t ON t.typnamespace=n.oid AND t.typname::pg_catalog.text=q.typ',
+        f'SELECT q.ns,q.typ,t.typtype,pg_catalog.pg_basetype(t.oid)::pg_catalog.oid '
+        f'FROM (VALUES {pairs}) AS q(ns,typ) '
+        "JOIN pg_catalog.pg_namespace n ON CASE WHEN q.ns='pg_temp' "
+        'THEN n.oid=pg_catalog.pg_my_temp_schema() ELSE n.nspname::pg_catalog.text=q.ns END '
+        'JOIN pg_catalog.pg_type t ON t.typnamespace=n.oid AND t.typname::pg_catalog.text=q.typ',
         [part for qualified in names for part in qualified],
     )
     identities: dict[tuple[str, str], tuple[str | None, int]] = {}
     for ns, name, kind, base in rows:
         assert ns is not None and name is not None and base is not None
         identities[ns, name] = (kind, int(base))
-    for i, binding in columns.items():
+    for i, binding in unresolved.items():
         parts = binding.type.parts
-        if parts == catalog[oids[i]].parts:
-            continue
         found = identities.get((parts[0], parts[1]))
         if found is None:
             raise errors.UnsupportedTypeError(
@@ -359,17 +383,23 @@ class BindingsByType:
         if len(self.by_name) != len(bindings):
             raise ValueError('duplicate binding for a PostgreSQL type')
 
+    def get(self, target: Entry | ArrayElement) -> Binding | None:
+        """Use the declared identity, or the alias reported by this backend."""
+        binding = self.by_name.get(target.parts)
+        if binding is None and (alias := target.temporary_alias) is not None:
+            return self.by_name.get(alias)
+        return binding
+
     def field(
         self, entry: Entry, *, output: bool, override: Binding | None = None
     ) -> FieldBinding | None:
         whole = leaf = None
+        output_type: type | None = None
         element = entry.element
         for target in (entry, element):
             if target is None:
                 break
-            b = (override if target is entry else None) or self.by_name.get(
-                target.parts
-            )
+            b = (override if target is entry else None) or self.get(target)
             if b is None:
                 continue
             if isinstance(b, CompositeBinding):
@@ -406,14 +436,19 @@ class BindingsByType:
                         whole,
                         None,
                         WireBinding(b, element if target is element else None),
+                        output_type,
                     )
                 hook = b.decode if output else b.encode
             if target is entry:
                 whole = hook
+                if output:
+                    output_type = (
+                        b.enum if isinstance(b, EnumBinding) else b.python_type
+                    )
             else:
                 leaf = hook
         return (
-            FieldBinding(whole, leaf, None)
+            FieldBinding(whole, leaf, None, output_type)
             if whole is not None or leaf is not None
             else None
         )

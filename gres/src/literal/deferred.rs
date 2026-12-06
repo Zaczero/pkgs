@@ -151,13 +151,13 @@ impl Deferred {
         let mut rest = self.text.as_str();
         let mut previous = 0;
         let mut array_nulls = false;
-        for (at, index, value) in &self.values {
+        for (ordinal, (at, index, value)) in self.values.iter().enumerate() {
             let (before, after) = rest.split_at(at.wrapping_sub(previous));
             out.push_str(before);
             let ty = targets.get(*index).expect("admitted type index");
             rest = after;
             previous = *at;
-            'value: {
+            let mut write_value = || -> PyResult<()> {
                 let lowered;
                 let value = if let Input::Native(v) = value
                     && let Some(map) = transforms
@@ -177,12 +177,12 @@ impl Deferred {
                             ));
                         }
                         super::quoted(py, &mut out, text)?;
-                        break 'value;
+                        return Ok(());
                     },
                 };
                 if value.is_none() {
                     super::write(&mut out, value, true)?;
-                    break 'value;
+                    return Ok(());
                 }
                 if let Some(encoders) = encoders
                     && let Some(encode) = encoders.get_item(ty.declared)?
@@ -191,15 +191,15 @@ impl Deferred {
                     let (text, nulls): (pyo3::pybacked::PyBackedStr, bool) = converted.extract()?;
                     super::quoted(py, &mut out, &text)?;
                     array_nulls |= nulls;
-                    break 'value;
+                    return Ok(());
                 }
                 if simple(value) {
                     super::write(&mut out, value, true)?;
-                    break 'value;
+                    return Ok(());
                 }
                 if let Some(element) = targets.arrays.get(&ty.base) {
                     array_nulls |= super::arrays::write(&mut out, value, element)?;
-                    break 'value;
+                    return Ok(());
                 }
                 match targets
                     .destinations
@@ -294,7 +294,13 @@ impl Deferred {
                         ));
                     },
                 }
-            }
+                Ok(())
+            };
+            write_value().map_err(|e| {
+                crate::failure::label_input(e, py, |_| {
+                    Ok(format!("deferred Literal {}", ordinal.wrapping_add(1)))
+                })
+            })?;
             if let Destination::Embedding(name) = self.types.get(*index).expect("admitted index").0
             {
                 out.push_str("::");

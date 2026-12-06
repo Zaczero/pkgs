@@ -66,9 +66,16 @@ class Reader(SessionResource, AsyncIterator[_T]):
             and asyncio.get_running_loop().time() >= self.expires
         ):
             self.db._retire()
-            raise errors.TimeoutError(
-                'result stream deadline expired', sent=True, invalidated=True
+            # This deadline has ended delivery. Closing still abandons a pending
+            # read, but must not report the same failure a second time.
+            self.expires = None
+            self.done = True
+            message = (
+                'listener wait deadline expired; set listen(..., timeout=seconds) or timeout=None'
+                if self.resumable
+                else 'result stream deadline expired'
             )
+            raise errors.TimeoutError(message, sent=True, invalidated=True)
 
     def check_readable(self) -> None:
         self.db._check_loop()

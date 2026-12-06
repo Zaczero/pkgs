@@ -454,6 +454,7 @@ def test_startup_settings_and_decoding_baseline(postgres: Postgres) -> None:
 
     async def run() -> None:
         settings = {
+            'application_name': 'startup-setting',
             'TimeZone': 'Europe/Paris',
             'DateStyle': 'ISO, DMY',
             'extra_float_digits': '2',
@@ -466,14 +467,20 @@ def test_startup_settings_and_decoding_baseline(postgres: Postgres) -> None:
             password=postgres.password,
             sslrootcert=postgres.cert,
             max_size=1,
-            options='-c TimeZone=UTC -c DateStyle=SQL,MDY -c extra_float_digits=0',
+            application_name='connection-keyword',
+            options='-c application_name=option -c TimeZone=UTC -c DateStyle=SQL,MDY -c extra_float_digits=0',
             server_settings=settings,
         ) as pool:
-            sql = "SELECT current_setting('TimeZone'), current_setting('DateStyle'), current_setting('extra_float_digits'), pg_backend_pid()"
+            sql = "SELECT current_setting('TimeZone'), current_setting('DateStyle'), current_setting('extra_float_digits'), current_setting('application_name'), pg_backend_pid()"
             async with pool.connection() as lease:
                 initial = await lease.fetch_one(sql, row=tuple)
-                assert initial[:3] == ('Europe/Paris', 'ISO, DMY', '2')
-                await lease.execute("SET TimeZone='UTC'")
+                assert initial[:4] == (
+                    'Europe/Paris',
+                    'ISO, DMY',
+                    '2',
+                    'startup-setting',
+                )
+                await lease.execute("SET TimeZone='UTC'; SET application_name='lease'")
             assert await pool.fetch_one(sql, row=tuple) == initial
         for options, expected in [
             ('-c DateStyle=SQL', 'DateStyle'),

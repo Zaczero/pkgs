@@ -201,6 +201,9 @@ impl Observation {
     pub(crate) fn in_transaction(&self) -> bool {
         self.status.load(Ordering::Acquire) != b'I'
     }
+    pub(crate) fn transaction_failed(&self) -> bool {
+        self.status.load(Ordering::Acquire) == b'E'
+    }
     pub(crate) fn begin_observation(&self) {
         self.finish.store(0, Ordering::Release);
     }

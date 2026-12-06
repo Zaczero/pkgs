@@ -11,6 +11,7 @@ Gres uses PostgreSQL's native `$1` placeholders and libpq's connection settings,
 - **Opening is explicit.** `Connection(...)` and `Pool(...)` perform no I/O. Enter them with `async with`, or call `await db.open()` and later `await db.aclose()`.
 - **Cardinality is checked.** `fetch_one` raises `CardinalityError` unless the statement returns exactly one row. `fetch_optional` returns `None` for no rows and raises for more than one. Neither silently drops extra rows.
 - **Rows are dictionaries by default.** Pass `row=tuple`, `row=scalar()`, or a callable such as a dataclass to choose another shape.
+- **A checked-out connection or transaction owns a pool slot.** Inside its block, run queries through that connection or transaction. Calling the pool again requests another slot and can time out even when no other task is using the pool.
 - **An omitted `timeout` inherits `operation_timeout`; `None` disables the deadline.** A wrapper that forwards a timeout should default it to [`gres.INHERIT`](api/queries.md#gres.INHERIT).
 - **Statements are prepared automatically** and reused per session. Pass `prepare=False` to a call, or `auto_prepare=False` to the connection or pool, for fresh type inference.
 - **Nothing is retried.** A failed statement is never replayed; see [Errors and retries](guide/errors.md).
@@ -21,14 +22,25 @@ Where Gres's default Python types differ from asyncpg or Psycopg 3:
 
 | PostgreSQL type | Gres | Note |
 | --- | --- | --- |
-| `interval` | `gres.Interval` | Months, days, and microseconds stay separate. `to_timedelta()` converts when there are no months. A `timedelta` parameter is accepted. |
+| `interval` | `gres.Interval` | Months, days, and microseconds stay separate. `to_timedelta()` converts when there are no months. A `timedelta` parameter binds as elapsed microseconds, as `Interval.from_timedelta()` builds it; asyncpg sends its days as calendar days, which differ from 24 hours across a daylight-saving change. |
 | `inet` | `ipaddress.IPv4Interface` or `IPv6Interface` | The prefix length is preserved, including `/32` and `/128`. |
 | `uuid` | `uuid.UUID` | A UUID `str` or the 16 `bytes` of `UUID.bytes` also binds. |
 | `numeric` | `decimal.Decimal` | `Decimal`, `int`, `float`, and `str` parameters bind; a `float` takes its shortest decimal form, matching PostgreSQL's own cast. |
 | `json`, `jsonb` | Decoded Python value | Dictionaries, lists, and numbers bind directly without codec registration. A `str` is JSON text, so existing `json.dumps(...)` arguments keep working. `Json(None)` binds JSON `null` rather than SQL `NULL`. |
 | range types | `gres.Range` | `lower`, `upper`, `bounds`, and `is_empty`. |
+| `point` | `gres.PgPoint` | `.x` and `.y`; unpacks as `x, y` like asyncpg's `Point`, but is not a `tuple`. A `(x, y)` tuple parameter is accepted. |
+| `box` | `gres.PgBox` | `.lower` and `.upper`, and unpacks in that order: asyncpg's `Box` unpacks as `high, low`. |
+| `line`, `lseg` | `gres.PgLine`, `gres.PgLineSegment` | Unpack as `a, b, c` and `start, end` (asyncpg: `A, B, C` and `p1, p2`). |
+| `circle` | `gres.PgCircle` | `.center` and `.radius`, or `case PgCircle(center, radius):`. It does not unpack, so each name keeps its own type. |
+| `path`, `polygon` | `gres.PgPath`, `gres.PgPolygon` | Sequences of `PgPoint` like asyncpg's; `closed` replaces `is_closed`. |
 
 [Types and adapters](guide/types.md) covers every type and the `Decoding` options that select other representations.
+
+### pgvector-python and Shapely values
+
+When moving pgvector-python values to Gres, pass `gres.HalfVector(v.to_numpy())` for `halfvec` and `gres.SparseVector(v.indices(), v.values(), dimensions=v.dimensions())` for `sparsevec`, where `v` is the pgvector-python value. The sparse indices remain zero-based. See [vector types and parameters](guide/types.md#pgvector).
+
+For a Shapely geometry `shape`, bind `gres.EwkbGeometry(shapely.to_wkb(shape, include_srid=True))` to a PostGIS `geometry` parameter. `include_srid=True` carries the SRID already on `shape`; it does not assign a coordinate reference system or transform coordinates. For raw WKB or EWKB bytes, wrap the bytes directly. Use `gres.EwkbGeography` instead for `geography`, with coordinates and SRID appropriate to that type. See [exact EWKB transport](guide/spatial.md#exact-ewkb-transport).
 
 ## From asyncpg
 

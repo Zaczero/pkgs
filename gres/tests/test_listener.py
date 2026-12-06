@@ -166,3 +166,21 @@ def test_listener_survives_abandoned_wait(postgres: Postgres) -> None:
             assert pid == await db.fetch_one('SELECT pg_backend_pid()', row=scalar(int))
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('check_message', [False, True])
+def test_listener_wait_deadline_reported_once(
+    postgres: Postgres, check_message: bool
+) -> None:
+    async def run() -> None:
+        async with postgres.pool(max_size=1) as pool:
+            async with pool.listen('idle', timeout=0.1) as events:
+                hint = r'listener wait deadline expired.*listen\(.*timeout='
+                with pytest.raises(
+                    errors.TimeoutError, match=hint if check_message else None
+                ) as expired:
+                    await anext(events)
+                assert expired.value.connection_invalidated
+            assert await pool.fetch_one('SELECT 1', row=scalar(int)) == 1
+
+    asyncio.run(run())

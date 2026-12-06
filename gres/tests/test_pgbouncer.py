@@ -676,3 +676,67 @@ def test_unnamed_command_after_server_type_error(
                 await admin.execute('DROP TABLE type_retry_witness')
 
     asyncio.run(run())
+
+
+def test_temporary_array_binding_is_not_retained_after_backend_switch(
+    proxy: tuple[Postgres, bool],
+) -> None:
+    from enum import Enum
+
+    from gres import EnumBinding
+
+    class Mood(Enum):
+        BUSY = 42
+
+    endpoint, tracked = proxy
+    binding = EnumBinding(
+        Identifier('pg_temp', 'array_binding_mood'), Mood, labels={Mood.BUSY: 'short'}
+    )
+    pid = 'SELECT pg_backend_pid()'
+    select = 'SELECT $1::public.array_binding_domain::text'
+
+    def connect() -> Connection:
+        return Connection(
+            host='127.0.0.1',
+            port=endpoint.port,
+            user='gres_test',
+            dbname='postgres',
+            password=endpoint.password,
+            sslmode='disable',
+            pool_mode='transaction',
+            auto_prepare=tracked or None,
+            adapters=(binding,),
+        )
+
+    async def run() -> None:
+        async with connect() as db, connect() as spare, connect() as holder:
+            # Keep the second backend occupied through DDL and a later read-only
+            # transaction, so the first backend's catalog can outlive that read.
+            async with db.transaction() as tx:
+                own = await tx.fetch_one(pid, row=scalar(int))
+                await spare.execute('BEGIN')
+                other = await spare.fetch_one(pid, row=scalar(int))
+                await tx.execute(
+                    "CREATE TYPE pg_temp.array_binding_mood AS ENUM ('short'); "
+                    'CREATE DOMAIN public.array_binding_domain AS pg_temp.array_binding_mood[]'
+                )
+            assert own != other
+            async with db.transaction() as tx:
+                assert await tx.fetch_one(pid, row=scalar(int)) == own
+                assert (
+                    await tx.fetch_one(select, ([Mood.BUSY],), row=scalar(str))
+                    == '{short}'
+                )
+            async with holder.transaction() as locked:
+                assert await locked.fetch_one(pid, row=scalar(int)) == own
+                await spare.execute('ROLLBACK')
+                async with db.transaction() as tx:
+                    assert await tx.fetch_one(pid, row=scalar(int)) == other
+                    # The declared domain is visible in both backends. Its array
+                    # element must now be unbound because it belongs to the first.
+                    assert (
+                        await tx.fetch_one(select, (['short'],), row=scalar(str))
+                        == '{short}'
+                    )
+
+    asyncio.run(run())

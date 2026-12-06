@@ -1,5 +1,5 @@
 //! PostgreSQL wall-clock times. The last microsecond count denotes 24:00, not midnight.
-use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyDelta, PyDeltaAccess as _, PyDict, PyTime, PyTimeAccess as _, PyTzInfo, PyTzInfoAccess as _,
@@ -199,24 +199,19 @@ impl PgTime {
             self.microsecond(),
             self.offset,
         );
-        if let Some(changes) = changes {
-            for (k, v) in changes.iter() {
-                match k.extract::<&str>()? {
-                    "hour" => h = v.extract()?,
-                    "minute" => m = v.extract()?,
-                    "second" => s = v.extract()?,
-                    "microsecond" => us = v.extract()?,
-                    "utc_offset" => {
-                        offset = if v.is_none() {
-                            None
-                        } else {
-                            Some(offset_seconds(v.cast::<PyDelta>()?)?)
-                        }
-                    },
-                    _ => return Err(PyTypeError::new_err("unknown PgTime field")),
+        crate::value_protocol::replace_fields!("PgTime", changes, {
+            "hour" => h,
+            "minute" => m,
+            "second" => s,
+            "microsecond" => us,
+            "utc_offset" => offset via |v: &Bound<'_, PyAny>| -> PyResult<_> {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    Ok(Some(offset_seconds(v.cast::<PyDelta>()?)?))
                 }
-            }
-        }
+            },
+        });
         Self::components(h, m, s, us, offset)
     }
 }

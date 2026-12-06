@@ -176,16 +176,11 @@ impl PgDate {
     #[pyo3(signature=(**changes))]
     fn __replace__(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let (mut y, mut m, mut d) = self.components();
-        if let Some(changes) = changes {
-            for (k, v) in changes.iter() {
-                match k.extract::<&str>()? {
-                    "year" => y = v.extract()?,
-                    "month" => m = v.extract()?,
-                    "day" => d = v.extract()?,
-                    _ => return Err(PyTypeError::new_err("unknown PgDate field")),
-                }
-            }
-        }
+        crate::value_protocol::replace_fields!("PgDate", changes, {
+            "year" => y,
+            "month" => m,
+            "day" => d,
+        });
         Self::new(y, m, d)
     }
 }

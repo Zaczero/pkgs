@@ -20,6 +20,19 @@ from gres._pgvalue import PgValue
 from gres._spatial import SpatialParameter
 
 
+def spatial_binding_hint(value: object, family: str) -> str | None:
+    """Help unadapted WKB and Shapely inputs without inspecting successful binds."""
+    carrier = 'EwkbGeography' if family == 'geography' else 'EwkbGeometry'
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f'wrap WKB or EWKB bytes in gres.{carrier}(wkb) before binding'
+    if any(
+        cls.__module__ == 'shapely.geometry.base' and cls.__name__ == 'BaseGeometry'
+        for cls in type(value).__mro__
+    ):
+        return f'pass gres.{carrier}(shapely.to_wkb(value, include_srid=True))'
+    return None
+
+
 def fixed_srid(modifier: int) -> int | None:
     """Return the positive database SRID in an admitted PostGIS type modifier, not an EPSG code."""
     # liblwgeom's TYPMOD_GET_SRID: a signed 21-bit field above the type and Z/M bits.
@@ -398,7 +411,10 @@ class SpatialPlan:
             srid = value.srid
             value = value.value
         if not isinstance(value, self.gm.Geometry):
-            raise errors.EncodingError(f'expected a Gometry {family} value')
+            message = f'expected a Gometry {family} value'
+            if hint := spatial_binding_hint(value, family):
+                message += f'; {hint}'
+            raise errors.EncodingError(message)
         model_value = cast('Any', value)
         geography = family == 'geography'
         if model_value.space.model != ('spherical' if geography else 'planar'):

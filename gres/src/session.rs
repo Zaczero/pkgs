@@ -120,12 +120,12 @@ impl Session {
                     },
                     b'K' if (8..=260).contains(&len) => key = Some(data),
                     b'E' if may_retry => {
-                        rejected = Some(Failure::server(&data)?);
+                        rejected = Some(Failure::startup_error(&data)?);
                         policy = tls;
                         break;
                     },
                     b'E' => {
-                        let error = Failure::server(&data)?;
+                        let error = Failure::startup_error(&data)?;
                         if matches!(&error,Failure::Server{code,..} if code=="28000")
                             && let Some(info) = auth.into_discovery()
                         {

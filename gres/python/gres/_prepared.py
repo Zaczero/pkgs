@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from gres._executor import _SessionExecutor
     from gres._lib import Description, Projection, RowBatch, SessionHandle
     from gres._query import Bindings, Query, Source
+    from gres._rows import RowCheck
 
 
 async def _closed() -> Any:  # pyright: ignore[reportUnusedFunction] - invoked by the native PreparedStatement after context exit.
@@ -42,6 +43,7 @@ class _Scope:
         policy: Decoding,
         bindings: BindingsByType,
         columns: ColumnBindings | None,
+        check: RowCheck | None,
     ) -> None:
         self.actor = actor
         self.backend = backend
@@ -49,6 +51,7 @@ class _Scope:
         self.policy = policy
         self.bindings = bindings
         self.columns = columns
+        self.check = check
 
     async def guard(
         self,
@@ -98,7 +101,11 @@ class _Scope:
             row_output=not discard,
             overrides=None if discard else self.columns,
         )
-        make = None if discard else row_projection(self.row, desc, plan, self.policy)
+        make = (
+            None
+            if discard
+            else row_projection(self.row, desc, plan, self.policy, self.check)
+        )
         tag, batch = await self.backend.fetch(
             desc, encoded, None if plan is None else plan.wire, singular, discard
         )
@@ -143,17 +150,20 @@ async def prepare_query(
             cleanup = backend, desc
             if scalar:
                 desc.require_scalar()
-            if check is not None:
-                check(desc, not bindings.by_name and not columns)
             policy = db._decoding._with(decoding)
+            builtin = not (desc.unknown or bindings.by_name or columns)
+            if not builtin and isinstance(row, _Scalar):
+                policy = row._decoding(policy)
+            if check is not None and not builtin:
+                check(None, None, desc)
             statement = prepared_statement(
                 backend,
                 desc,
                 slots,
-                row_projection(row, desc, None, policy),
-                _Scope(actor, backend, row, policy, bindings, columns),
+                row_projection(row, desc, None, policy, check if builtin else None),
+                _Scope(actor, backend, row, policy, bindings, columns, check),
                 PgValue,
-                not (desc.unknown or bindings.by_name or columns),
+                builtin,
             )
         yield statement
     except BaseException as exc:

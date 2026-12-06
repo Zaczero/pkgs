@@ -52,7 +52,10 @@ async def finish_transaction(
                 failure._connection_invalidated = True
                 raise failure
     except errors.Error as exc:
-        exc._transaction_outcome = receipt.outcome or 'unknown'
+        observed = receipt.outcome
+        if observed is None and (rollback or exc.dispatch_state == 'not_sent'):
+            observed = 'rolled_back' if db._closed else None
+        exc._transaction_outcome = observed or 'unknown'
         if (
             not rollback
             and receipt.outcome is None
@@ -62,6 +65,7 @@ async def finish_transaction(
             unknown = errors.CommitOutcomeUnknownError('COMMIT was not acknowledged')
             unknown._transaction_outcome = exc.transaction_outcome
             unknown._dispatch_state = exc.dispatch_state
+            unknown._sqlstate = exc.sqlstate
             unknown._connection_invalidated = exc.connection_invalidated
             raise unknown from exc
         raise
@@ -72,6 +76,7 @@ async def finish_transaction(
         loss._transaction_outcome = 'rolled_back'
         loss._dispatch_state = 'possibly_sent'
         loss._connection_invalidated = False
+        loss._transaction_aborted = True
         raise loss
     return tag
 
@@ -84,6 +89,7 @@ class _Scope(_SessionExecutor):
     _control_timeout: InheritType | None = INHERIT
     _nested = False
     _budget: float | None = None
+    _lost_outcome: Outcome | None = None
 
     def __init__(self, parent: Executor, start: str) -> None:
         self._signals = parent._signals
@@ -91,7 +97,7 @@ class _Scope(_SessionExecutor):
         self._parent: _SessionExecutor | None = None
         self._context: AbstractAsyncContextManager[Self] | None = None
         self._start = start
-        self._rollback_only = False
+        self._batch_failure: BaseException | None = None
         self._receipt: Completion | None = None
         self._result: Outcome | None = None
         self._timer: asyncio.TimerHandle | None = None
@@ -123,11 +129,21 @@ class _Scope(_SessionExecutor):
             self._expires is not None
             and asyncio.get_running_loop().time() >= self._expires
         ):
-            raise errors.TimeoutError(
-                'transaction deadline expired',
-                sent=sent,
-                invalidated=self._connection._closed,
+            db = self._connection
+            if db._phase is None and db._owner is self:
+                db._expire()
+            failure = errors.TimeoutError(
+                'transaction deadline expired', sent=sent, invalidated=db._closed
             )
+            failure._transaction_outcome = self._lost_outcome
+            raise failure
+
+    def _record_loss(self, outcome: Outcome) -> None:
+        # Loss of the session ends all still-active savepoints as well as the root.
+        scope: _Scope | None = self
+        while scope is not None:
+            scope._lost_outcome = outcome
+            scope = scope._parent if isinstance(scope._parent, _Scope) else None
 
     def _release(self, result: Outcome) -> None:
         self._result = result
@@ -148,7 +164,11 @@ class _Scope(_SessionExecutor):
             else end
         )
         self._invalidate(result)
-        raise errors.InterfaceError('raw SQL changed the managed transaction')
+        failure = errors.InterfaceError('raw SQL changed the managed transaction')
+        failure._dispatch_state = 'possibly_sent'
+        failure._connection_invalidated = True
+        failure._transaction_outcome = self.outcome
+        raise failure
 
     def _invalidate(self, result: Outcome = 'unknown') -> None:
         scope = self._connection._owner
@@ -235,15 +255,21 @@ class _Scope(_SessionExecutor):
             )
         backend = db._backend
         if backend is None or db._closed:
-            self._release('unknown')
+            self._release(self._lost_outcome or 'unknown')
             self._check_expiry()
             loss = errors.TransactionLostError('transaction lost before completion')
             loss._dispatch_state = 'not_sent'
             loss._connection_invalidated = True
+            loss._transaction_outcome = self.outcome
             raise loss
         nested = self._nested
+        aborted = False
         try:
             if nested:
+                # RELEASE cannot succeed in a failed subtransaction. Recover only this
+                # savepoint; a caught statement failure must not discard its parent.
+                aborted = not rollback and backend.transaction_failed
+                rollback = rollback or aborted
                 async with db._use(self, INHERIT, control=True, cleanup=rollback):
                     self._receipt = Completion(savepoint=True)
                     sql = f'RELEASE SAVEPOINT {_SAVEPOINT}'
@@ -269,8 +295,25 @@ class _Scope(_SessionExecutor):
             ):
                 self._release(observed)
                 raise
+            # A definitive tag wins, even if the following synchronization failed.
+            # Otherwise only rule out commit when the evidence excludes dispatch.
+            if observed is None:
+                observed = self._lost_outcome
+                if observed is None and (
+                    rollback
+                    or (
+                        isinstance(exc, errors.Error)
+                        and exc.dispatch_state == 'not_sent'
+                    )
+                ):
+                    observed = 'rolled_back'
             self._release(observed or 'unknown')
-            self._connection._retire()
+            if db._owner is not None and observed == 'rolled_back':
+                db._owner._record_loss('rolled_back')
+            db._retire()
+            if isinstance(exc, errors.Error):
+                exc._transaction_outcome = self.outcome
+                exc._connection_invalidated = True
             raise
         if nested:
             if tag != 'RELEASE' or not backend.in_transaction:
@@ -278,6 +321,15 @@ class _Scope(_SessionExecutor):
             # ROLLBACK TO is not the end of the parent transaction.
             backend.watch_transaction()
             self._release('rolled_back' if rollback else 'released')
+            if aborted:
+                loss = errors.TransactionLostError(
+                    'PostgreSQL aborted the savepoint; scope rolled back'
+                )
+                loss._transaction_outcome = 'rolled_back'
+                loss._dispatch_state = 'possibly_sent'
+                loss._connection_invalidated = False
+                loss._transaction_aborted = True
+                raise loss
         else:
             self._release('rolled_back' if tag == 'ROLLBACK' else 'committed')
 
@@ -285,6 +337,7 @@ class _Scope(_SessionExecutor):
         """Roll back now; the context exit then does nothing. Repeating a rollback is a no-op."""
         if self._result != 'rolled_back':
             await self._finish(True)
+            self._batch_failure = None
 
     async def __aexit__(
         self,
@@ -299,20 +352,48 @@ class _Scope(_SessionExecutor):
     async def _exit(self, exc: BaseException | None) -> None:
         if self._result is not None:
             return
+        batch = self._batch_failure
         try:
-            await self._finish(exc is not None or self._rollback_only)
-            if exc is None and self._rollback_only:
-                raise errors.TransactionLostError('incomplete batch: scope rolled back')
+            await self._finish(exc is not None or batch is not None)
+            if batch is not None:
+                self._batch_failure = None
+            if exc is None and batch is not None:
+                loss = errors.TransactionLostError(
+                    'incomplete batch: scope rolled back'
+                )
+                loss._transaction_outcome = 'rolled_back'
+                loss._dispatch_state = 'possibly_sent'
+                loss._connection_invalidated = self._connection._closed
+                loss._transaction_aborted = True
+                if isinstance(batch, errors.Error):
+                    loss._batch_index = batch.batch_index
+                    loss._sqlstate = batch.sqlstate
+                raise loss from batch
         except BaseException as cleanup:
             if self._result is None and self._connection._owner is not None:
                 # The lexical owner is leaving with a child or statement still active.
                 # There is no longer a caller who can safely finish this transaction.
                 self._invalidate()
+                if isinstance(cleanup, errors.Error):
+                    cleanup._dispatch_state = 'not_sent'
+                    cleanup._connection_invalidated = True
+                    cleanup._transaction_outcome = self.outcome
+            if batch is not None:
+                self._batch_failure = None
             if exc is None:
                 raise
             if isinstance(cleanup, asyncio.CancelledError):
                 raise
             exc.add_note(f'transaction cleanup: {cleanup}')
+        if (
+            exc is not None
+            and isinstance(exc, errors.Error)
+            and exc.transaction_outcome is None
+        ):
+            # A failure from another completed scope keeps its own disposition.
+            exc._transaction_outcome = self.outcome
+            if self._connection._closed:
+                exc._connection_invalidated = True
 
 
 def implicit_transaction(

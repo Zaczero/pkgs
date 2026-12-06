@@ -29,15 +29,23 @@ async def transfer(
     """Start one COPY under an already-owned operation; call the source only after CopyInResponse."""
     sink = await backend.copy_in(sql, checks)
     source = iterate(chunks)
+    index = 0
     while True:
         try:
             chunk = await anext(source)
             if isinstance(chunk, (bytes, EncodedBatch)):
                 payload = chunk
-            elif type(chunk) is memoryview:
-                payload = chunk.tobytes()
             else:
-                payload = memoryview(chunk).tobytes()
+                try:
+                    payload = memoryview(chunk).tobytes()
+                except (TypeError, ValueError, BufferError) as exc:
+                    error = errors.EncodingError(
+                        f'chunks[{index}] must provide a readable bytes-like buffer'
+                    )
+                    error._dispatch_state = 'possibly_sent'
+                    error._connection_invalidated = False
+                    error._phase = 'encode'
+                    raise error from exc
         except StopAsyncIteration:
             break
         except asyncio.CancelledError:
@@ -60,4 +68,5 @@ async def transfer(
             await sink.write_batch(payload)
         else:
             await sink.write(payload)
+        index += 1
     return Command(await sink.finish(False))

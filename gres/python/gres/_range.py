@@ -4,16 +4,29 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Generic, Literal, Self, SupportsIndex, TypeAlias, TypeVar, overload
+from typing import (
+    Any,
+    Generic,
+    Literal,
+    Self,
+    SupportsIndex,
+    TypeAlias,
+    TypeVar,
+    overload,
+)
 
 _T_co = TypeVar('_T_co', covariant=True)
+_T = TypeVar('_T')
 _Bounds: TypeAlias = Literal['()', '(]', '[)', '[]']
+_KEEP: Any = object()
+"""Marks a `__replace__` argument as omitted; `None` is a meaningful unbounded endpoint."""
 
 
 @dataclass(frozen=True, slots=True, init=False, match_args=False)
 class Range(Generic[_T_co]):
     """A pair of optional endpoints. `None` means unbounded; only `Range.empty()` is empty."""
 
+    __match_args__ = ('lower', 'upper')
     lower: _T_co | None
     upper: _T_co | None
     bounds: _Bounds
@@ -49,6 +62,28 @@ class Range(Generic[_T_co]):
     def __bool__(self) -> bool:
         return not self.is_empty
 
+    def __replace__(
+        self: Range[_T],
+        /,
+        *,
+        lower: _T | None = _KEEP,
+        upper: _T | None = _KEEP,
+        bounds: _Bounds = _KEEP,
+    ) -> Range[_T]:
+        """Return a copy with new endpoints or bounds, normalized as the constructor does.
+
+        The empty range has no endpoints or bounds, so changing one raises `ValueError`.
+        """
+        if self.is_empty:
+            if lower is _KEEP and upper is _KEEP and bounds is _KEEP:
+                return self
+            raise ValueError('the empty range has no endpoints or bounds to replace')
+        return Range(
+            self.lower if lower is _KEEP else lower,
+            self.upper if upper is _KEEP else upper,
+            bounds=self.bounds if bounds is _KEEP else bounds,
+        )
+
     def __repr__(self) -> str:
         if self.is_empty:
             return 'Range.empty()'
@@ -83,3 +118,9 @@ class MultiRange(Sequence[Range[_T_co]]):
 
     def __repr__(self) -> str:
         return f'MultiRange({self._ranges!r})'
+
+    def __replace__(
+        self: MultiRange[_T], /, *, ranges: Iterable[Range[_T]] = _KEEP
+    ) -> MultiRange[_T]:
+        """Return a copy holding `ranges`, validated as the constructor does."""
+        return self if ranges is _KEEP else MultiRange(ranges)

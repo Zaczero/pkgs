@@ -8,6 +8,7 @@ use catalog_vector::{Kind as VectorKind, Vector};
 use hstore::Hstore;
 pub(crate) mod mac;
 pub(crate) mod network;
+mod output;
 use bits::BitString;
 use network::{Network, NetworkKind};
 mod text;
@@ -330,6 +331,36 @@ pub(crate) const fn registered_object(oid: u32) -> bool {
 
 impl Codec {
     const PG_LSN: u32 = 3220;
+    /// Whether a Python tuple is a scalar input to this codec. Classify every new codec
+    /// alongside its scalar input contract, before array planning chooses its axes.
+    pub(crate) const fn accepts_tuple(self) -> bool {
+        match self {
+            Self::Json(_) => self.json_document(),
+            // Bounds and dense/catalog vectors accept their component sequences.
+            Self::BoundingBox(_) | Self::Dense(_) | Self::Vector(_) | Self::Tid => true,
+            Self::Array(_)
+            | Self::Bool
+            | Self::Integer(_)
+            | Self::Numeric
+            | Self::Float4
+            | Self::Float8
+            | Self::Text
+            | Self::Xml
+            | Self::Search(_)
+            | Self::Bytea
+            | Self::Mac(_)
+            | Self::Time(_)
+            | Self::Network(_)
+            | Self::Bits
+            | Self::Timestamp(_)
+            | Self::Date
+            | Self::Interval
+            | Self::Uuid
+            | Self::Geometry(_)
+            | Self::Hstore
+            | Self::Sparse => false,
+        }
+    }
     /// Whether a `str` is already this codec's wire payload. For every other type a `str` is
     /// the PostgreSQL text form: a parameter sends it in text format for the server's input
     /// function, and a binary-only destination parses it with `encode_text_form`.

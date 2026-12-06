@@ -100,7 +100,7 @@ impl Date {
         }
     }
 }
-fn infinity(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+pub(crate) fn infinity(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
     static TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
     TYPE.import(py, "gres._temporal", "Infinity")
 }

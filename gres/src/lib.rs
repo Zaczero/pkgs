@@ -93,6 +93,7 @@ fn gres_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(prepared::prepared_statement, m)?)?;
     m.add_class::<projection::RowBatch>()?;
     m.add_class::<projection::Projection>()?;
+    m.add_class::<projection::RowChecks>()?;
     m.add_class::<copy::CopyOutput>()?;
     m.add_class::<copy::CopyInput>()?;
     m.add_class::<copy::CopyTarget>()?;
@@ -102,6 +103,8 @@ fn gres_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<completion::Completion>()?;
     m.add_class::<pgvector::SparseVector>()?;
     geometric::register(m)?;
+    pyo3::types::PySequence::register::<geometric::PgPath>(m.py())?;
+    pyo3::types::PySequence::register::<geometric::PgPolygon>(m.py())?;
     m.add_class::<pgvector::Vector>()?;
     m.add_class::<pgvector::HalfVector>()?;
     pyo3::types::PySequence::register::<pgvector::Vector>(m.py())?;

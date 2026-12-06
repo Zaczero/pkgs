@@ -477,6 +477,8 @@ class Pool(_ListenSource):
             or lease._owner
             or lease._producer
         )
+        if not reusable:
+            lease._record_idle_loss()
         lease._closed = True
         session = lease._backend
         # The session worker accepted the reset of a clean one-operation lease; it resets the
@@ -507,7 +509,13 @@ class Pool(_ListenSource):
                 if reusable and not session.retiring:
                     unfinished = session.in_transaction
                     with self._phase_time('reset'):
-                        await session.reset()
+                        try:
+                            await session.reset()
+                        except errors.Error as failure:
+                            failure._connection_invalidated = True
+                            if unfinished:
+                                failure._transaction_outcome = 'rolled_back'
+                            raise
                     report_observations(session, self._signals)
                     if not self._closed and not session.retiring:
                         self._publish(lease)
@@ -516,6 +524,8 @@ class Pool(_ListenSource):
                             'session returned to the pool with an unfinished raw transaction; rolled back'
                         )
                         error._transaction_outcome = 'rolled_back'
+                        error._dispatch_state = 'possibly_sent'
+                        error._connection_invalidated = False
                         raise error
                     return
             finally:

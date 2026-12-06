@@ -41,10 +41,12 @@ async def run_batch(
             return await execute_batch(
                 owner, backend, sql, parameter_sets, adapters, prepare
             )
-        except BaseException:
+        except BaseException as exc:
             # Statements already sent belong to the open transaction: it must roll back.
             if backend.possibly_sent and isinstance(owner, _Scope):
-                owner._rollback_only = True
+                owner._batch_failure = exc
+                if isinstance(exc, errors.Error):
+                    exc._transaction_aborted = True
             raise
 
 
@@ -76,6 +78,7 @@ async def execute_batch(
     )
     source = iterate(parameter_sets)
     groupable = False
+    index: int | None = None
     try:
         while True:
             if materialized is None:
@@ -93,6 +96,7 @@ async def execute_batch(
                     sent=backend.possibly_sent,
                     invalidated=backend.retiring,
                 )
+            index = count
             db._phase = 'wire'
             bound = None
             if prepared is None:
@@ -122,6 +126,7 @@ async def execute_batch(
             if groupable and materialized is not None:
                 # The caller may yield while encoding, but the worker has no bytes to send yet.
                 db._begin_conversion(actor, backend)
+                index = None  # The native group supplies a relative index on identified failures.
                 group = await pack_group(
                     desc, slots, materialized, count, db._max_value_bytes, bound
                 )
@@ -139,6 +144,7 @@ async def execute_batch(
                     assert total is not None
                     total += changed
                     continue
+                index = count
             if bound is None:
                 bound = slots.bind(params)
             plan, values = await TypePlan.prepare(
@@ -171,6 +177,7 @@ async def execute_batch(
             count += 1
             n = Command(tag).row_count
             total = None if total is None or n is None else total + n
+            index = None
         if end is not None and loop.time() >= end:
             raise errors.TimeoutError(
                 'batch deadline expired during input',
@@ -178,10 +185,22 @@ async def execute_batch(
                 invalidated=backend.retiring,
             )
     except errors.Error as exc:
+        if exc.batch_index is not None and index is None:
+            exc._batch_index = count + exc.batch_index
+        elif (
+            index is not None
+            and not exc.connection_invalidated
+            and not isinstance(exc, errors.TimeoutError)
+        ):
+            exc._batch_index = index
+        if exc.batch_index is not None and exc.phase in {'bind', 'encode'}:
+            exc.args = (f'parameter_sets[{exc.batch_index}]: {exc}',)
         if backend.possibly_sent:
             exc._dispatch_state = 'possibly_sent'
         elif exc.dispatch_state is None:
             # Input and encoding run in the conversion phase before any target is sent.
             exc._dispatch_state = 'not_sent'
+        if exc.connection_invalidated is None:
+            exc._connection_invalidated = backend.retiring
         raise
     return BatchResult(count, total)

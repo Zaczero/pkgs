@@ -34,6 +34,7 @@ __all__ = [
     'ReadOnlySqlTransaction',
     'SerializationFailure',
     'ServerError',
+    'SessionTerminatedError',
     'TimeoutError',
     'TransactionLostError',
     'UniqueViolation',
@@ -48,6 +49,9 @@ class Error(Exception):
     known about the failed call's effect.
     """
 
+    _sqlstate: str | None = None
+    _batch_index: int | None = None
+    _transaction_aborted: bool | None = None
     _phase: Literal['bind', 'describe', 'encode', 'decode'] | None = None
     _parameter_position: int | None = None
     _parameter_name: str | None = None
@@ -60,6 +64,25 @@ class Error(Exception):
     _transaction_outcome: (
         Literal['committed', 'rolled_back', 'released', 'unknown'] | None
     ) = None
+
+    @property
+    def sqlstate(self) -> str | None:
+        """Five-character PostgreSQL condition code, when a server response is known."""
+        return self._sqlstate
+
+    @property
+    def batch_index(self) -> int | None:
+        """Zero-based failed input of `execute_many()`, when known."""
+        return self._batch_index
+
+    @property
+    def transaction_aborted(self) -> bool | None:
+        """Whether the managed scope required rollback when the operation failed.
+
+        `None` when no active scope state is known. A subsequent rollback is
+        reported separately by `transaction_outcome`.
+        """
+        return self._transaction_aborted
 
     @property
     def phase(self) -> Literal['bind', 'describe', 'encode', 'decode'] | None:
@@ -82,12 +105,12 @@ class Error(Exception):
 
     @property
     def column_index(self) -> int | None:
-        """Zero-based result column for a local conversion failure."""
+        """Zero-based column for a local conversion failure, when known."""
         return self._column_index
 
     @property
     def column_name(self) -> str | None:
-        """Result column label, or the column reported by PostgreSQL."""
+        """Input or result column label, or the column reported by PostgreSQL."""
         return self._column_name
 
     @property
@@ -121,9 +144,10 @@ class Error(Exception):
     def transaction_outcome(
         self,
     ) -> Literal['committed', 'rolled_back', 'released', 'unknown'] | None:
-        """How a managed transaction ended when its commit, rollback or release failed.
+        """Disposition of a transaction or savepoint ended by this failure.
 
-        `None` for other errors.
+        `None` if the failure has not ended a scope. `'unknown'` means it ended
+        without enough evidence to settle its disposition.
         """
         return self._transaction_outcome
 
@@ -147,21 +171,18 @@ class PoolBusyError(Error):
 class ServerError(Error):
     """PostgreSQL rejected the operation; `sqlstate` identifies the condition."""
 
-    _sqlstate: str | None = None
     _severity: str | None = None
     _message: str | None = None
     _detail: str | None = None
     _hint: str | None = None
     _position: int | None = None
+    _internal_position: int | None = None
+    _internal_query: str | None = None
+    _context: str | None = None
     _schema_name: str | None = None
     _table_name: str | None = None
     _datatype_name: str | None = None
     _constraint_name: str | None = None
-
-    @property
-    def sqlstate(self) -> str | None:
-        """Five-character PostgreSQL condition code."""
-        return self._sqlstate
 
     @property
     def severity(self) -> str | None:
@@ -187,6 +208,21 @@ class ServerError(Error):
     def position(self) -> int | None:
         """One-based character position in the statement reported by PostgreSQL."""
         return self._position
+
+    @property
+    def internal_position(self) -> int | None:
+        """One-based character position in the PostgreSQL internal query, if supplied."""
+        return self._internal_position
+
+    @property
+    def internal_query(self) -> str | None:
+        """SQL text of a failed internally generated statement, if supplied."""
+        return self._internal_query
+
+    @property
+    def context(self) -> str | None:
+        """PostgreSQL error context, such as a COPY line or procedure stack, if supplied."""
+        return self._context
 
     @property
     def schema_name(self) -> str | None:
@@ -275,6 +311,10 @@ class ReadOnlySqlTransaction(InternalError):  # ruff: ignore[error-suffix-on-exc
 
 class ConnectionError(Error, builtins.ConnectionError):
     """The physical session could not be established or retained."""
+
+
+class SessionTerminatedError(ConnectionError, ServerError):
+    """PostgreSQL reported a fatal error on an established session."""
 
 
 class TransactionLostError(ConnectionError):

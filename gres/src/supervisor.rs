@@ -841,7 +841,7 @@ impl SessionHandle {
             Python::attach(|py| Err(err.into_bound(py).into()))
         })
     }
-    #[pyo3(signature=(sql, values, named, scalar, singular, origins, auto, reset_after, /))]
+    #[pyo3(signature=(sql, values, named, scalar, singular, origins, auto, reset_after, check, /))]
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "independent flags of a private Python binding"
@@ -856,6 +856,7 @@ impl SessionHandle {
         origins: Option<Py<crate::bindings::Origins>>,
         auto: Option<bool>,
         reset_after: bool,
+        check: Option<Py<PyAny>>,
     ) -> PyResult<(query::Description, Option<query::Rows>)> {
         if sql.as_bytes().contains(&0) {
             return Err(Failure::Input("SQL contains NUL").python(false, false));
@@ -866,6 +867,16 @@ impl SessionHandle {
             self.cached_description(&sql, mode)
         } else {
             None
+        };
+        // A typed row form is checked before anything is sent: here against a warm
+        // signature, otherwise on the description the worker returns unexecuted.
+        let checked = match (&check, &cached) {
+            (None, _) => query::fetch::Checked::Unconstrained,
+            (Some(check), Some(desc)) => {
+                Python::attach(|py| accept_row_shape(py, check, desc))?;
+                query::fetch::Checked::Accepted(Arc::clone(&desc.signature))
+            },
+            (Some(_), None) => query::fetch::Checked::Pending,
         };
         let params = Python::attach(|py| {
             let values = values.bind(py);
@@ -897,6 +908,7 @@ impl SessionHandle {
             origins,
             params,
             cached,
+            checked,
         };
         self.submit(|reply| Request::Fetch(fetch, reset_after, reply), true)
             .await
@@ -1006,6 +1018,10 @@ impl SessionHandle {
     fn in_transaction(&self) -> bool {
         self.observation.in_transaction()
     }
+    #[getter]
+    fn transaction_failed(&self) -> bool {
+        self.observation.transaction_failed()
+    }
     /// The current transaction ran `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `COPY`, so
     /// its own uncommitted writes may differ from catalog rows this session read before.
     #[getter]
@@ -1114,6 +1130,20 @@ impl SessionHandle {
         )
         .await
     }
+    /// Hands one request to the session worker and awaits its reply.
+    ///
+    /// A warm one-row call crosses two schedulers here: caller to worker, and the
+    /// reply back through the loop's selector pump. Those two handoffs, not an extra
+    /// PostgreSQL round trip, are most of the remaining 11–13 µs gap to asyncpg's
+    /// ordinary fetch (#420). Measured and rejected:
+    /// - a caller-owned selector I/O lane (#421): an isolated scalar fell from 55.8 to
+    ///   39.4 µs, but 13–16k more instructions per call on the event-loop thread cost
+    ///   33–47% of saturated throughput and raised p99 by 45–100% from four sessions;
+    /// - a portable `call_soon_threadsafe` reply bridge: 19–25 µs slower per call;
+    /// - running plaintext loopback sessions on the caller by default: about 3 µs
+    ///   faster on a shared core, 3.6 µs slower with a separate worker core, and
+    ///   about 30k instructions moved onto the caller.
+    /// The worker-runtime alternatives (#370) are recorded at the runtime owner.
     async fn submit<T>(
         &self,
         build: impl FnOnce(Response<T>) -> Request,
@@ -1158,6 +1188,17 @@ impl SessionHandle {
 }
 fn unavailable(sent: bool) -> PyErr {
     Failure::Interface("connection unavailable").python(sent, true)
+}
+/// Run a caller's row check on a warm signature. The check reads only the signature and
+/// remembers the ones it accepted, so a view without the hit's execution target suffices.
+/// It labels its own refusal as not sent.
+fn accept_row_shape(py: Python<'_>, check: &Py<PyAny>, hit: &query::Description) -> PyResult<()> {
+    let view = query::Description {
+        origins: None,
+        signature: Arc::clone(&hit.signature),
+        target: query::Target::Attached,
+    };
+    check.call1(py, (Py::new(py, view)?,)).map(drop)
 }
 pub(crate) async fn request<T, Q>(
     requests: &mpsc::Sender<Q>,

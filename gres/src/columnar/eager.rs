@@ -21,6 +21,12 @@ macro_rules! primitive_columns {
         /// Concrete arrays avoid a downcast on each projected cell.
         pub(crate) enum Finished { $($variant(arrow_array::$array)),+ }
         impl Finished {
+            pub(crate) fn has_nulls(&self) -> bool {
+                match self { $(Self::$variant(array) => array.null_count() != 0,)+ }
+            }
+            pub(crate) fn is_null(&self, row: usize) -> bool {
+                match self { $(Self::$variant(array) => array.is_null(row),)+ }
+            }
             pub(crate) fn value<'py>(&self, py: Python<'py>, row: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
                 use pyo3::IntoPyObjectExt as _;
                 match self {

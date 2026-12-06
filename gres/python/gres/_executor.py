@@ -17,11 +17,13 @@ from contextlib import (
     asynccontextmanager,
     nullcontext,
 )
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
     Protocol,
+    cast,
     overload,
 )
 
@@ -55,7 +57,14 @@ from gres._lib import (
 from gres._prepared import prepare_query
 from gres._query import Bindings, Query, Source, compile_copy, compile_query
 from gres._resource import SessionResource
-from gres._rows import _Scalar, project_one, row_check, row_factory, row_projection
+from gres._rows import (
+    RowCheck,
+    _Scalar,
+    project_one,
+    row_check,
+    row_factory,
+    row_projection,
+)
 from gres._stream import Rows, fetch_count, open_stream
 from gres._type_plan import TypePlan
 
@@ -321,6 +330,15 @@ class Executor(SessionResource):
     ) -> Command:
         """Feed buffers to one COPY FROM STDIN statement. The producer starts only after the server requests data."""
         with self._observe('copy_in'):
+            if isinstance(chunks, (bytes, bytearray, memoryview)):
+                error = errors.EncodingError(
+                    'chunks must be an iterable or async iterable of buffers; '
+                    'wrap a single buffer in a list or tuple'
+                )
+                error._dispatch_state = 'not_sent'
+                error._connection_invalidated = False
+                error._phase = 'encode'
+                raise error
             async with self._operation(timeout) as (actor, backend):
                 text, checks = await compile_copy(
                     backend, sql, params, actor._connection._adapters.select(adapters)
@@ -606,7 +624,13 @@ class Executor(SessionResource):
         column_adapters: ColumnBindings | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> Any:
-        """Return the only row, or `None` when the query returns no rows. Multiple rows raise `CardinalityError`."""
+        """Return the only row, or `None` when the query returns no rows.
+
+        Multiple rows raise `CardinalityError`. With `row=scalar(T | None)`,
+        a row whose column decodes to `None` also returns `None`. To tell the
+        cases apart, use `fetch_one` if a row is required, or keep the value in
+        its row with e.g. `row=tuple[T | None]`.
+        """
         with self._observe('fetch_optional'):
             return await self._fetch(
                 sql,
@@ -739,7 +763,7 @@ class Executor(SessionResource):
         async def start(
             actor: _SessionExecutor, backend: SessionHandle
         ) -> tuple[Portal, tuple[Description, Projection]]:
-            desc, encoded, plan, factory, policy, _ = await actor._prepare_rows(
+            desc, encoded, plan, factory, policy, check, _ = await actor._prepare_rows(
                 backend,
                 sql,
                 params,
@@ -749,7 +773,7 @@ class Executor(SessionResource):
                 column_adapters,
                 prepare=prepare,
             )
-            make = row_projection(factory, desc, plan, policy)
+            make = row_projection(factory, desc, plan, policy, check)
             return await backend.stream(
                 desc, encoded, None if plan is None else plan.wire, count
             ), (desc, make)
@@ -893,7 +917,15 @@ class Executor(SessionResource):
         """Keep the admitted schema and completion tag alongside rows for framework cursors."""
         singular = mode in ('one', 'optional')
         async with self._operation(timeout) as (actor, backend):
-            desc, encoded, plan, factory, policy, completed = await actor._prepare_rows(
+            (
+                desc,
+                encoded,
+                plan,
+                factory,
+                policy,
+                check,
+                completed,
+            ) = await actor._prepare_rows(
                 backend,
                 sql,
                 params,
@@ -905,13 +937,13 @@ class Executor(SessionResource):
                 allow_command=mode == 'cursor',
                 fetch_singular=singular,
             )
-            if singular and completed is not None:
+            if singular and completed is not None and check is None:
                 end = actor._connection._begin_conversion(actor, backend)
                 result = project_one(completed[1], desc, factory, policy, mode == 'one')
                 if end is not None:
                     actor._check_conversion_deadline(end, backend)
                 return result
-            make = row_projection(factory, desc, plan, policy)
+            make = row_projection(factory, desc, plan, policy, check)
             wire = None if plan is None else plan.wire
             tag, values = (
                 completed
@@ -1088,6 +1120,7 @@ class _SessionExecutor(Executor):
         TypePlan | None,
         Any,
         Decoding,
+        RowCheck | None,
         tuple[str, RowBatch] | None,
     ]:
         if row is dict or row is tuple:
@@ -1112,6 +1145,8 @@ class _SessionExecutor(Executor):
             and not column_adapters
             and checks is None
         ):
+            # The native fetch runs `check` before executing a warm statement and executes
+            # only a signature it accepted; otherwise it returns the description unexecuted.
             desc, completed = await backend.fetch_described(
                 text,
                 bound,
@@ -1121,6 +1156,7 @@ class _SessionExecutor(Executor):
                 origins,
                 prepare,
                 self._reset_after,
+                None if check is None else partial(check, None, policy),
             )
         else:
             desc = await backend.describe(
@@ -1131,18 +1167,10 @@ class _SessionExecutor(Executor):
                 origins,
                 prepare,
             )
-        if check is not None:
-            try:
-                check(desc, not selected.by_name and not column_adapters)
-            except errors.Error as mismatch:
-                # The single-round-trip path has already run the statement.
-                mismatch._dispatch_state = (
-                    'not_sent' if completed is None else 'possibly_sent'
-                )
-                raise
         if completed is None:
             if scalar:
                 desc.require_scalar()
+                policy = cast('_Scalar[Any]', row)._decoding(policy)
             plan, values = await TypePlan.prepare(
                 backend,
                 desc,
@@ -1155,4 +1183,4 @@ class _SessionExecutor(Executor):
             )
         else:
             plan, values = None, bound
-        return desc, values, plan, row, policy, completed
+        return desc, values, plan, row, policy, check, completed

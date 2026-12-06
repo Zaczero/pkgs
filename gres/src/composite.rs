@@ -2,12 +2,13 @@
 pub(crate) mod text;
 use bytes::{BufMut as _, BytesMut};
 use pyo3::class::gc::{PyTraverseError, PyVisit};
+use pyo3::exceptions::{PyAttributeError, PyKeyError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple, PyType};
 
 use crate::catalog::Entry;
-use crate::failure::Failure;
+use crate::failure::{Failure, label_input};
 use crate::rows::Fields;
 use crate::rows::field::{FieldCodec, remaining};
 
@@ -159,15 +160,21 @@ impl RecordCodec {
                 continue;
             }
             if !self.binary {
-                text::quoted(&mut out, f.codec.text(&v, &mut field_text)?, self.limit)?;
+                let text = f
+                    .codec
+                    .text(&v, &mut field_text)
+                    .map_err(|e| f.label(py, e))?;
+                text::quoted(&mut out, text, self.limit).map_err(|e| f.label(py, e))?;
                 continue;
             }
             let at = out.len();
             out.put_i32(0);
             let start = out.len();
             let available = remaining(self.limit, start)?;
-            f.codec.binary(&v, &mut out, &mut scratch, available)?;
-            let n = field_length(out.len().wrapping_sub(start))?;
+            f.codec
+                .binary(&v, &mut out, &mut scratch, available)
+                .map_err(|e| f.label(py, e))?;
+            let n = field_length(out.len().wrapping_sub(start)).map_err(|e| f.label(py, e))?;
             out.get_mut(at..start)
                 .expect("reserved length")
                 .copy_from_slice(&n.to_be_bytes());
@@ -196,7 +203,9 @@ impl RecordCodec {
                     v
                 } else {
                     buf.clear();
-                    f.codec.binary(&v, &mut buf, &mut scratch, self.limit)?;
+                    f.codec
+                        .binary(&v, &mut buf, &mut scratch, self.limit)
+                        .map_err(|e| f.label(py, e))?;
                     PyBytes::new(py, &buf).into_any()
                 },
             );
@@ -224,7 +233,10 @@ impl RecordCodec {
                 continue;
             }
             let v = if let Some(finish) = &f.finish {
-                finish.bind(plan.py()).call1((plan, v))?
+                finish
+                    .bind(plan.py())
+                    .call1((plan, v))
+                    .map_err(|e| f.label(plan.py(), e))?
             } else {
                 v
             };
@@ -258,18 +270,45 @@ impl RecordCodec {
     }
 }
 impl Attribute {
+    fn label(&self, py: Python<'_>, err: PyErr) -> PyErr {
+        label_input(err, py, |_| {
+            Ok(format!("composite field {}", self.name.bind(py).repr()?))
+        })
+    }
     fn input<'py>(&self, value: &Bound<'py, PyAny>, mapping: bool) -> PyResult<Bound<'py, PyAny>> {
         let py = value.py();
         let key = self.name.bind(py);
         let v = if mapping {
-            value.get_item(key)?
+            value.get_item(key).map_err(|e| {
+                if e.is_instance_of::<PyKeyError>(py) {
+                    self.label(
+                        py,
+                        Failure::Encoding("expected a mapping key for the field")
+                            .python(false, false),
+                    )
+                } else {
+                    e
+                }
+            })?
         } else {
-            value.getattr(key)?
+            value.getattr(key).map_err(|e| {
+                if e.is_instance_of::<PyAttributeError>(py) {
+                    self.label(
+                        py,
+                        Failure::Encoding(
+                            "expected a named attribute, or a mapping with the field as a key",
+                        )
+                        .python(false, false),
+                    )
+                } else {
+                    e
+                }
+            })?
         };
         if let Some(adapt) = &self.adapt
             && !v.is_none()
         {
-            adapt.bind(py).call1((v,))
+            adapt.bind(py).call1((v,)).map_err(|e| self.label(py, e))
         } else {
             Ok(v)
         }

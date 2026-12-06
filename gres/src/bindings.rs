@@ -95,6 +95,11 @@ impl Key<'_> {
 fn encoding(msg: &'static str) -> PyErr {
     Failure::Encoding(msg).python(false, false)
 }
+fn binding_error(py: Python<'_>, msg: &'static str) -> PyResult<PyErr> {
+    let err = encoding(msg);
+    err.value(py).setattr("_phase", "bind")?;
+    Ok(err)
+}
 /// Name the first supplied positional value that no placeholder reads.
 fn unreferenced(py: Python<'_>, index: usize) -> PyResult<PyErr> {
     let err = encoding("supplied but the SQL does not reference it");
@@ -479,22 +484,30 @@ impl BatchSlots {
         if bundle.is_instance_of::<PyString>()
             || bundle.is_instance_of::<PyBytes>()
             || bundle.is_instance_of::<PyByteArray>()
+            || crate::value_protocol::is_sequence_value(bundle)
             || !(named || bundle.is_instance_of::<PySequence>())
         {
-            return Err(encoding(
-                "expected a mapping or non-text sequence for each parameter set",
-            ));
+            return Err(binding_error(
+                py,
+                "params must be a mapping or a non-text sequence of values",
+            )?);
         }
         if self.captured && !bundle.is_empty()? {
-            return Err(encoding(
-                "captured SQL has no externally rebindable parameters",
-            ));
+            return Err(binding_error(
+                py,
+                "params must be empty: captured SQL has no externally rebindable parameters",
+            )?);
         }
         let mut values: Vec<_> = self.fixed.iter().map(|v| v.clone_ref(py)).collect();
         if !self.live.is_empty() && self.named != named {
-            return Err(encoding(
-                "parameter container does not match SQL placeholder style",
-            ));
+            return Err(binding_error(
+                py,
+                if self.named {
+                    "params must be a mapping for named placeholders"
+                } else {
+                    "params must be a non-text sequence for numbered placeholders"
+                },
+            )?);
         }
         if !self.captured && !self.named {
             let supplied = bundle.len()?;
@@ -599,6 +612,7 @@ pub(crate) fn bind_text<'py>(
             || p.is_instance_of::<PyBytes>()
             || p.is_instance_of::<PyByteArray>()
             || p.is_instance_of::<pyo3::types::PyMemoryView>()
+            || crate::value_protocol::is_sequence_value(p)
             || !(named || p.is_instance_of::<PySequence>()))
     {
         return Err(pyo3::exceptions::PyTypeError::new_err(
@@ -673,9 +687,14 @@ pub(crate) fn bind_text<'py>(
             && (token.style == Style::Named) != (sequence.is_none() && is_mapping(b))
             && !(live && b.is_empty()?)
         {
-            return Err(encoding(
-                "parameter container does not match SQL placeholder style",
-            ));
+            return Err(binding_error(
+                query.py(),
+                if token.style == Style::Named {
+                    "params must be a mapping for named placeholders"
+                } else {
+                    "params must be a non-text sequence for numbered placeholders"
+                },
+            )?);
         }
         frame.style = Some(token.style);
         let slots = if frame.owner == 0 {
@@ -716,6 +735,8 @@ pub(crate) fn bind_text<'py>(
         let value = value.unwrap_or_else(|| py.None().into_bound(py));
         let mut pending = None;
         let value = if value.is_exact_instance(literal_atom) {
+            let label =
+                |err| crate::failure::label_input(err, py, |_| Ok("Literal.value".to_owned()));
             let payload = value.getattr(intern!(py, "value"))?;
             let target = value.getattr(intern!(py, "destination"))?;
             if target.is_none() {
@@ -735,7 +756,7 @@ pub(crate) fn bind_text<'py>(
                     rendered.push_str(") ");
                     continue;
                 }
-                literal::write(&mut rendered, &payload, false)?;
+                literal::write(&mut rendered, &payload, false).map_err(label)?;
                 continue;
             }
             rendered.push_str(" (");
@@ -743,14 +764,14 @@ pub(crate) fn bind_text<'py>(
             if literal::simple(&payload)
                 && (!adapt_literals || frame.type_only || payload.is_none())
             {
-                literal::write(&mut rendered, &payload, true)?;
+                literal::write(&mut rendered, &payload, true).map_err(label)?;
             } else if frame.type_only {
                 return Err(Failure::Shape(
                     "a type modifier cannot require deferred literal encoding",
                 )
                 .python(false, false));
             } else {
-                pending = Some((at, literal::Input::admit(payload)?));
+                pending = Some((at, literal::Input::admit(payload).map_err(label)?));
             }
             rendered.push_str(")::");
             target

@@ -1,5 +1,6 @@
 //! Immutable, native-endian dense vectors. Exported buffers retain the frozen owner, not the query or the source iterable.
 use std::ffi::{CStr, c_int};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use half::f16;
@@ -174,10 +175,19 @@ macro_rules! dense {
     ($name:ident,$ty:ty,$doc:literal) => {
         #[doc=$doc]
         #[derive(Clone, PartialEq)]
-        #[pyclass(frozen, eq, sequence, module = "gres")]
+        #[pyclass(frozen, eq, hash, sequence, module = "gres")]
         pub(crate) struct $name {
             pub(super) data: Arc<[$ty]>,
             len: isize,
+        }
+        /// Hashes agree with `==`, which compares components numerically (`0.0 == -0.0`).
+        impl Hash for $name {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.data.len().hash(state);
+                for value in self.data.iter() {
+                    crate::value_protocol::float_key(value.widen()).hash(state);
+                }
+            }
         }
         impl $name {
             pub(super) fn from_data(data: Arc<[$ty]>) -> Self {

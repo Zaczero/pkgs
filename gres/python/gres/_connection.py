@@ -173,7 +173,8 @@ class Connection(_SessionExecutor, _ListenSource):
         options: Server command-line options for the session (`PGOPTIONS`).
         client_encoding: Must resolve to `UTF8` (`PGCLIENTENCODING`).
         server_settings: Session parameters set at startup. They override
-            `options` and are restored when a pooled session is reset.
+            `options` and are restored when a pooled session is reset. An
+            `application_name` entry also overrides the resolved connection name.
         pool_mode: `'session'` for a direct connection or a session pooler;
             `'transaction'` behind a transaction pooler such as PgBouncer with
             `pool_mode = transaction`, which may run each transaction on a
@@ -650,8 +651,14 @@ class Connection(_SessionExecutor, _ListenSource):
             actor = owner
         if isinstance(actor, _Scope):
             actor._check_expiry()
-            if actor._rollback_only and not cleanup:
-                raise errors.InterfaceError('incomplete batch: scope requires rollback')
+            if actor._batch_failure is not None and not cleanup:
+                failure = errors.InterfaceError(
+                    'incomplete batch: scope requires rollback'
+                )
+                failure._dispatch_state = 'not_sent'
+                failure._connection_invalidated = self._closed
+                failure._transaction_aborted = True
+                raise failure
         backend = self._backend
         if self._closed:
             raise errors.InterfaceError('connection is closed')
@@ -714,7 +721,15 @@ class Connection(_SessionExecutor, _ListenSource):
                 if exc.connection_invalidated:
                     self._closed = True
                     if isinstance(actor, _Scope):
+                        if exc.sqlstate == '25P03':
+                            actor._record_loss('rolled_back')
+                        if not control:
+                            exc._transaction_outcome = actor._lost_outcome or 'unknown'
                         actor._check_expiry(sent=backend.possibly_sent)
+                elif not control and isinstance(actor, _Scope):
+                    exc._transaction_aborted = (
+                        actor._batch_failure is not None or backend.transaction_failed
+                    )
                 raise
             finally:
                 report_observations(backend, self._signals)
@@ -764,7 +779,13 @@ class Connection(_SessionExecutor, _ListenSource):
         except (TimeoutError, asyncio.CancelledError):
             return False
 
+    def _record_idle_loss(self) -> None:
+        if not self._closed and self._phase is None and self._owner is not None:
+            # No wire exchange is in flight: the managed scope cannot have committed.
+            self._owner._record_loss('rolled_back')
+
     def _retire(self) -> None:
+        self._record_idle_loss()
         self._closed = True
         if self._backend is not None:
             self._backend.retire()
@@ -778,6 +799,7 @@ class Connection(_SessionExecutor, _ListenSource):
     async def aclose(self) -> None:
         """Close the session and wait for it to end; closing is terminal."""
         self._check_loop()
+        self._record_idle_loss()
         self._closed = True
         backend = self._backend or self._retiring_startup
         lease = self._producer

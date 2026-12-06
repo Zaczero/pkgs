@@ -125,7 +125,7 @@ class _BatchEncoder:
                 try:
                     if self.spatial is not None:
                         part = self.spatial.convert(part)
-                    encoded = self.encoder.encode(*part.__arrow_c_array__())
+                    encoded = self.encoder.encode(*part.__arrow_c_array__(), start)
                 except errors.Error as exc:
                     # These are driver conversions after CopyInResponse, not preflight failures.
                     exc._dispatch_state = 'possibly_sent'
@@ -401,7 +401,16 @@ async def _batch_encoder(
         records = await Records.discover(backend, dest.catalog, native, inputs=roots)
         for oid in roots:
             if True not in records.formats(dest.catalog[oid], native, output=False):
-                raise errors.EncodingError('record has no native binary COPY input')
+                index = dest.oids.index(oid)
+                name = dest.columns[index]
+                error = errors.EncodingError(
+                    f'column {name!r} requires a destination with native binary COPY input'
+                )
+                error._column_index = index
+                error._column_name = name
+                error._dispatch_state = 'not_sent'
+                error._connection_invalidated = False
+                raise error
         shapes = records.arrow_types(set(dest.catalog))
     elif dest.catalog:
         shapes = RecordTypes(list(dest.catalog), dest.catalog, {})

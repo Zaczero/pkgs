@@ -94,7 +94,7 @@ pub(super) fn write(
     value: &Bound<'_, PyAny>,
     element: &ArrayElement,
 ) -> PyResult<bool> {
-    let input = ArrayInput::admit(value)?;
+    let input = ArrayInput::admit(value, element.tuple_axes)?;
     let mut writer = crate::array::write::TextWriter::new(&input, element.wire.delimiter, None)?;
     let mut scratch = String::new();
     input.visit(|v| {

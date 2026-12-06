@@ -1,7 +1,7 @@
 //! Calendar months, calendar days and elapsed microseconds are independent PostgreSQL interval fields.
 use std::fmt;
 
-use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDelta, PyDeltaAccess as _, PyDict};
 
@@ -56,21 +56,7 @@ impl Interval {
             return Ok(Some(*i.get()));
         }
         if let Ok(d) = v.cast::<PyDelta>() {
-            let secs = i128::from(d.get_days())
-                .wrapping_mul(86_400)
-                .wrapping_add(i128::from(d.get_seconds()));
-            let us = secs
-                .wrapping_mul(1_000_000)
-                .wrapping_add(i128::from(d.get_microseconds()));
-            return Ok(Some(Self::parts(
-                0,
-                0,
-                i64::try_from(us).map_err(|_| {
-                    PyOverflowError::new_err(
-                        "elapsed timedelta exceeds PostgreSQL's int64 microsecond field",
-                    )
-                })?,
-            )));
+            return Self::elapsed(d).map(Some);
         }
         if allow_infinity && v.is_instance(super::infinity(v.py())?)? {
             return Ok(Some(if v.getattr("value")?.extract::<i8>()? < 0 {
@@ -80,6 +66,22 @@ impl Interval {
             }));
         }
         Ok(None)
+    }
+    /// A `timedelta` is elapsed time, so it travels as microseconds with no calendar days:
+    /// PostgreSQL's `'1 day'` and `'24 hours'` differ across a daylight-saving change.
+    fn elapsed(d: &Bound<'_, PyDelta>) -> PyResult<Self> {
+        let secs = i128::from(d.get_days())
+            .wrapping_mul(86_400)
+            .wrapping_add(i128::from(d.get_seconds()));
+        let us = secs
+            .wrapping_mul(1_000_000)
+            .wrapping_add(i128::from(d.get_microseconds()));
+        let us = i64::try_from(us).map_err(|_| {
+            PyOverflowError::new_err(
+                "elapsed timedelta exceeds PostgreSQL's int64 microsecond field",
+            )
+        })?;
+        Ok(Self::parts(0, 0, us))
     }
     pub(crate) fn project(self, py: Python<'_>, exact: bool) -> PyResult<Bound<'_, PyAny>> {
         match self.sign() {
@@ -116,6 +118,10 @@ impl Interval {
             self.months, self.days, self.microseconds
         )
     }
+    #[classattr]
+    const fn __match_args__() -> (&'static str, &'static str, &'static str) {
+        ("months", "days", "microseconds")
+    }
     fn __getnewargs_ex__<'py>(
         &self,
         py: Python<'py>,
@@ -128,18 +134,25 @@ impl Interval {
     }
     #[pyo3(signature=(**changes))]
     fn __replace__(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
-        let mut v = *self;
-        if let Some(changes) = changes {
-            for (k, n) in changes.iter() {
-                match k.extract::<&str>()? {
-                    "months" => v.months = n.extract()?,
-                    "days" => v.days = n.extract()?,
-                    "microseconds" => v.microseconds = n.extract()?,
-                    _ => return Err(PyTypeError::new_err("unknown Interval field")),
-                }
-            }
-        }
-        Self::new(v.months, v.days, v.microseconds)
+        let Self {
+            mut months,
+            mut days,
+            mut microseconds,
+        } = *self;
+        crate::value_protocol::replace_fields!("Interval", changes, {
+            "months" => months,
+            "days" => days,
+            "microseconds" => microseconds,
+        });
+        Self::new(months, days, microseconds)
+    }
+    /// Construct from a `datetime.timedelta`, as a bound `timedelta` parameter is sent: elapsed
+    /// microseconds with `months` and `days` zero. `to_timedelta()` converts back.
+    ///
+    /// Raises `OverflowError` beyond PostgreSQL's signed 64-bit microsecond field.
+    #[staticmethod]
+    fn from_timedelta(value: &Bound<'_, PyDelta>) -> PyResult<Self> {
+        Self::elapsed(value)
     }
     /// Convert to an elapsed duration, counting each day as 24 hours.
     ///

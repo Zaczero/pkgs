@@ -62,7 +62,12 @@ pub(crate) fn write(out: &mut String, value: &Bound<'_, PyAny>, typed: bool) -> 
     } else if let Ok(boolean) = value.cast::<PyBool>() {
         out.push_str(if boolean.is_true() { "TRUE" } else { "FALSE" });
     } else if let Ok(text) = value.cast::<PyString>() {
-        quoted(value.py(), out, text.to_str()?)?;
+        quoted(
+            value.py(),
+            out,
+            text.to_str()
+                .map_err(|_| encoding("text literal requires UTF-8 without unpaired surrogates"))?,
+        )?;
     } else if value.is_instance_of::<PyInt>() {
         // Call the built-in implementation, including for int subclasses. No user formatting hook.
         let decimal = value

@@ -34,7 +34,9 @@ class _ListenSource(Executor):
         Queue overflow (`buffer_bytes` exceeded) raises `NotificationOverflowError`;
         overflow or connection loss ends delivery without reconnecting. `timeout`
         limits the subscription lifetime in seconds; `None` (default) sets no
-        deadline and does not inherit `operation_timeout`.
+        deadline and does not inherit `operation_timeout`. Expiry ends delivery
+        and retires the session. A `TimeoutError` already reported by a read is
+        not raised again at context exit.
         """
         return open_listener(self, (channel, *channels), buffer_bytes, timeout)
 
@@ -45,7 +47,19 @@ async def open_listener(
 ) -> AsyncGenerator[AsyncIterator[Notification], None]:
     if type(budget) is not int or budget <= 0:
         raise ValueError('buffer_bytes must be a positive integer')
-    quoted = {name: Identifier(name)._sql() for name in names}
+    quoted: dict[str, str] = {}
+    for index, name in enumerate(names):
+        try:
+            quoted[name] = Identifier(name)._sql()
+            str.encode(name, 'utf-8')
+        except TypeError as exc:
+            parameter = 'channel' if index == 0 else f'channels[{index - 1}]'
+            raise TypeError(f'{parameter} must be a string') from exc
+        except ValueError as exc:
+            parameter = 'channel' if index == 0 else f'channels[{index - 1}]'
+            raise ValueError(
+                f'{parameter} must be nonempty UTF-8 text without NUL'
+            ) from exc
 
     async def start(
         actor: _SessionExecutor, backend: SessionHandle
@@ -64,10 +78,12 @@ async def open_listener(
         )
         limit = state[0][0]
         assert limit is not None
-        if any(len(name.encode('utf-8')) > int(limit) for name in quoted):
-            raise ValueError(
-                f'notification channel exceeds the server limit of {limit} UTF-8 bytes'
-            )
+        for index, name in enumerate(names):
+            if len(str.encode(name, 'utf-8')) > int(limit):
+                parameter = 'channel' if index == 0 else f'channels[{index - 1}]'
+                raise ValueError(
+                    f'notification {parameter} exceeds the server limit of {limit} UTF-8 bytes'
+                )
         existing = {channel for _, channel in state}
         register = ';'.join('LISTEN ' + name for name in quoted.values())
         unregister = ';'.join(

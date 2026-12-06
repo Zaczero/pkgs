@@ -7,16 +7,43 @@ use pyo3::PyResult;
 use super::ArrayInput;
 use crate::rows::field::remaining;
 
-pub(super) fn binary_header(input: &ArrayInput<'_>, oid: u32) -> BytesMut {
-    let mut out = BytesMut::new();
-    out.put_i32(i32::try_from(input.dimensions.len()).expect("admitted rank"));
+// A fixed-width hint is optional: if its upper bound does not fit, the
+// general sizing pass can still admit an array with nullable elements.
+pub(super) fn fixed_payload_capacity(input: &ArrayInput<'_>, width: usize) -> Option<usize> {
+    let payload = input.count.checked_mul(width)?;
+    binary_size(input, input.count, payload).map(|_| payload)
+}
+fn binary_size(input: &ArrayInput<'_>, count: usize, payload: usize) -> Option<usize> {
+    let overhead = 12_usize.wrapping_add(input.wire_axes().0.len().wrapping_mul(8));
+    overhead
+        .checked_add(count.checked_mul(4)?)?
+        .checked_add(payload)
+        .filter(|&n| i32::try_from(n).is_ok())
+}
+pub(super) fn binary_header(
+    input: &ArrayInput<'_>,
+    oid: u32,
+    limit: Option<u32>,
+    payload_size: Option<usize>,
+    binary_only: bool,
+) -> PyResult<BytesMut> {
+    let (dimensions, bounds) = input.wire_axes();
+    // Don't charge binary framing when an adapter can choose a text parameter.
+    let count = if binary_only { input.count } else { 0 };
+    let total = binary_size(input, count, payload_size.unwrap_or_default())
+        .ok_or_else(|| super::input_error("array exceeds PostgreSQL wire length"))?;
+    if binary_only {
+        remaining(limit, total)?;
+    }
+    let mut out = BytesMut::with_capacity(total);
+    out.put_i32(i32::try_from(dimensions.len()).expect("admitted rank"));
     out.put_i32(0);
     out.put_u32(oid);
-    for (&n, &lo) in input.dimensions.iter().zip(&input.bounds) {
+    for (&n, &lo) in dimensions.iter().zip(bounds) {
         out.put_i32(n);
         out.put_i32(lo);
     }
-    out
+    Ok(out)
 }
 pub(super) fn finish_binary(out: &mut BytesMut, nulls: bool) {
     if nulls {

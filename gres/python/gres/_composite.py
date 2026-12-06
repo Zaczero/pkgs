@@ -36,7 +36,12 @@ class StagedInput:
         encode = element.wire_codec(limit).encode
         convert = compose_input(adapt, self.capture)
         return StagedInput(
-            partial(element.map_values, carrier=Array, convert=convert),
+            partial(
+                element.map_values,
+                carrier=Array,
+                convert=convert,
+                tuple_axes=adapt is None,
+            ),
             lambda plan, cells: encode(cells, partial(self.finish, plan)),
         )
 
@@ -53,9 +58,13 @@ class TextRecordInput:
         element: ArrayElement,
         encode: Callable[[object], bytes] | None,
         adapt: Transform | None,
+        *,
+        tuple_axes: bool | None = None,
     ) -> Callable[[object], bytes]:
         def payload(value: object) -> bytes:
-            text, nulls = element.encode_text(value, encode, adapt, self.limit)
+            text, nulls = element.encode_text(
+                value, encode, adapt, self.limit, tuple_axes=tuple_axes
+            )
             self.requires_array_nulls |= nulls
             return text.encode()
 
@@ -307,7 +316,7 @@ class Records:
         """Produce PostgreSQL record input text; the outer SQL encoder owns literal quoting."""
         if False not in self.formats(entry, bindings, output=False):
             raise errors.EncodingError(
-                'record literal requires text encoders for its attributes'
+                f'Literal for {Identifier(*entry.parts)._sql()} requires text encoders for its attributes'
             )
         text = TextRecordInput()
         encode = self.encoder(entry, bindings, binary=False, text=text)
@@ -398,7 +407,7 @@ class Records:
                 Callable[[SpatialPlan, object], bytes] | None,
             ]
         ] = []
-        binding = override or bindings.by_name.get(self.types[oid].parts)
+        binding = override or bindings.get(self.types[oid])
         composite = binding if isinstance(binding, CompositeBinding) else None
         mapping: Mapping[str, str] = (
             composite.fields if composite and composite.fields else {}
@@ -428,7 +437,12 @@ class Records:
                 elif text is not None and field.wire.element is not None:
                     hook = compose_input(
                         hook,
-                        text.array(field.wire.element, field.wire.codec._bytes, None),
+                        text.array(
+                            field.wire.element,
+                            field.wire.codec._bytes,
+                            None,
+                            tuple_axes=field.wire.tuple_axes,
+                        ),
                     )
                 else:
                     hook = compose_input(hook, field.wire.encoder(self.max_value_bytes))

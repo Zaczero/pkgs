@@ -468,6 +468,7 @@ impl CopyEncoder {
         &self,
         schema: &Bound<'py, PyCapsule>,
         array: &Bound<'py, PyCapsule>,
+        row_offset: usize,
     ) -> PyResult<EncodedBatch> {
         let (_, arr) = take_column(schema, array)?;
         let batch = arr
@@ -489,7 +490,11 @@ impl CopyEncoder {
             .collect::<PyResult<Vec<_>>>()?;
         let cols = planned
             .into_iter()
-            .map(|(i, plan)| plan.bind(batch.column(i)))
+            .zip(&sources)
+            .map(|((i, plan), field)| {
+                plan.bind(batch.column(i))
+                    .map_err(|e| label_column(e, field, None))
+            })
             .collect::<PyResult<Vec<_>>>()?;
         let arity = i16::try_from(cols.len())
             .map_err(|_| error("COPY row exceeds wire column count"))?
@@ -521,7 +526,7 @@ impl CopyEncoder {
                 } else {
                     written
                 };
-                written.map_err(|e| label_column(e, source, Some(i)))?;
+                written.map_err(|e| label_column(e, source, Some(row_offset.wrapping_add(i))))?;
                 out.remaining = None;
             }
         }
@@ -572,9 +577,9 @@ impl CopyEncoder {
                             .keys()
                             .any(|k| k.starts_with("gres.domain."))
                         {
-                            return Err(error(
-                                "Arrow domain identity differs from COPY destination",
-                            ));
+                            return Err(label(error(
+                                "Arrow domain identity must match the COPY destination",
+                            )));
                         }
                         ColumnPlan::admit(
                             field,

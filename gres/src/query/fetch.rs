@@ -25,6 +25,31 @@ pub(crate) struct Fetch {
     /// A statement-cache hit the caller already read; the worker revalidates it instead of
     /// looking the SQL up again.
     pub(crate) cached: Option<Description>,
+    /// What the caller's typed row form has accepted. A row type that cannot fit the result
+    /// must be refused before the statement runs, so only an accepted signature executes.
+    pub(crate) checked: Checked,
+}
+
+/// The result signature a caller's row check has accepted before dispatch.
+pub(crate) enum Checked {
+    /// No row type constrains the result.
+    Unconstrained,
+    /// The row check accepted this signature; a statement that no longer matches it, such as
+    /// a stale cache hit described again, returns to the caller to be checked first.
+    Accepted(Arc<Signature>),
+    /// The row check has seen no description yet; describe without executing.
+    Pending,
+}
+impl Checked {
+    fn admits(&self, desc: &Description) -> bool {
+        match self {
+            Self::Unconstrained => true,
+            Self::Accepted(signature) => {
+                Arc::ptr_eq(signature, &desc.signature) || signature.matches(&desc.signature)
+            },
+            Self::Pending => false,
+        }
+    }
 }
 
 /// Parameter values converted on the caller's thread, where Python objects are readable.
@@ -197,6 +222,12 @@ impl Fetch {
                 return Ok((desc, None));
             },
         };
+        // Placed after the conversion guard: converted values either bind to the signature
+        // they were converted for, which the check accepted, or fail above; never twice.
+        if !self.checked.admits(&desc) {
+            boundary.release(wire).await?;
+            return Ok((desc, None));
+        }
         let mut buf = BytesMut::new();
         let codecs = match desc.encode_bind(
             desc.target.bind_name(),

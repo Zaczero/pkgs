@@ -172,9 +172,11 @@ def test_native_row_and_parameter_container_dispatch(postgres: Postgres) -> None
                 encoder.push(row)
                 assert encoder.take() is not None
             encoder = RowEncoder([('number', entry, None, None, None)], PgValue, None)
-            with pytest.raises(KeyError) as missing:
+            with pytest.raises(
+                errors.EncodingError, match=r"COPY row 1: column 'number'.*mapping key"
+            ) as missing:
                 encoder.push({})
-            assert missing.value.args == ('number',)
+            assert missing.value.column_name == 'number'
 
     asyncio.run(run())
 

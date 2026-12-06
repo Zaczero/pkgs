@@ -141,6 +141,30 @@ impl Description {
     fn require_scalar(&self) -> PyResult<()> {
         self.scalar_shape().map_err(|e| e.python(false, false))
     }
+    /// Native classes for a projected column after resolving catalog wire codecs.
+    fn row_classes<'py>(
+        &self,
+        py: Python<'py>,
+        index: usize,
+        plan: Option<&WirePlan>,
+        exact: bool,
+        json: Vec<Bound<'py, PyType>>,
+    ) -> PyResult<Vec<Bound<'py, PyType>>> {
+        self.layout
+            .oids
+            .get(index)
+            .and_then(|&oid| plan.map_or_else(|| Codec::from_oid(oid), |p| p.codec(oid)))
+            .map_or_else(
+                || Ok(Vec::new()),
+                |codec| {
+                    if codec.json_document() && !json.is_empty() {
+                        Ok(json)
+                    } else {
+                        codec.python_classes(py, exact)
+                    }
+                },
+            )
+    }
     /// PostgreSQL result type modifiers, in projection order; negative means unspecified.
     #[getter]
     fn column_modifiers(&self) -> Vec<i32> {

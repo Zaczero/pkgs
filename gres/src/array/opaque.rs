@@ -25,7 +25,7 @@ impl<'a> Writer<'a> {
         }
         Ok(if binary {
             {
-                let out = binary_header(input, element.wire.declared);
+                let out = binary_header(input, element.wire.declared, limit, None, true)?;
                 remaining(limit, out.len())?;
                 Self::Binary(out, limit)
             }
@@ -80,7 +80,8 @@ pub(super) fn encode<'py>(
     binary_only: bool,
     limit: Option<u32>,
 ) -> PyResult<(Bound<'py, PyAny>, bool, bool)> {
-    let input = ArrayInput::admit(value)?;
+    let input = ArrayInput::admit(value, element.tuple_axes)?;
+    input.visit(|_| Ok(()))?;
     let mut writer = if binary_only {
         Some(Writer::new(&input, element, true, limit)?)
     } else {

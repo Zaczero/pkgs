@@ -6,7 +6,16 @@ import asyncio
 from typing import TYPE_CHECKING, Literal
 
 import pytest
-from gres import BatchResult, Executor, Identifier, Query, errors, scalar
+from gres import (
+    BatchResult,
+    Connection,
+    Executor,
+    Identifier,
+    Query,
+    Transaction,
+    errors,
+    scalar,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -98,7 +107,7 @@ def test_repeated_commands(postgres: Postgres) -> None:
                 assert missing.value.parameter_name == 'n'
                 assert missing.value.phase == 'bind'
                 assert str(missing.value) == (
-                    '$n: the SQL references it but no value was supplied'
+                    'parameter_sets[0]: $n: the SQL references it but no value was supplied'
                 )
                 assert missing.value.dispatch_state == 'not_sent'
                 nested = tx.transaction()
@@ -460,7 +469,7 @@ def test_scope_expiry(postgres: Postgres, idle: bool) -> None:
 
             with pytest.raises(errors.TimeoutError):
                 await expire()
-            assert tx.outcome == 'unknown'
+            assert tx.outcome == ('rolled_back' if idle else 'unknown')
 
     asyncio.run(run())
 
@@ -480,7 +489,7 @@ def test_no_commit_before_dispatch(postgres: Postgres) -> None:
 
             with pytest.raises(errors.TransactionLostError, match='before completion'):
                 await lose_session()
-            assert tx.outcome == 'unknown'
+            assert tx.outcome == 'rolled_back'
             assert (
                 await other.fetch_one('SELECT count(*) FROM closing', row=scalar(int))
                 == 0
@@ -674,5 +683,239 @@ def test_execute_many_is_atomic_on_every_handle(postgres: Postgres) -> None:
                 ) == [1, 2, 5]
             finally:
                 await pool.execute('DROP TABLE batch')
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('nested', [False, True])
+def test_local_partial_batch_outcome(postgres: Postgres, nested: bool) -> None:
+    def inputs() -> Iterator[tuple[object, ...]]:
+        yield (1,)
+        yield (1.5,)
+
+    async def reject(tx: Transaction) -> None:
+        async def batch() -> None:
+            async with tx:
+                with pytest.raises(errors.EncodingError) as failed:
+                    await tx.execute_many(
+                        'INSERT INTO outcome_batch VALUES ($1)', inputs()
+                    )
+                assert failed.value.dispatch_state == 'possibly_sent'
+                assert failed.value.connection_invalidated is False
+                assert failed.value.transaction_outcome is None
+
+        with pytest.raises(errors.TransactionLostError) as lost:
+            await batch()
+        assert tx.outcome == 'rolled_back'
+        assert lost.value.transaction_outcome == 'rolled_back'
+        assert lost.value.dispatch_state == 'possibly_sent'
+        assert lost.value.connection_invalidated is False
+        assert isinstance(lost.value.__cause__, errors.EncodingError)
+        assert lost.value.batch_index == 1
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute('CREATE TEMP TABLE outcome_batch(n int)')
+            outer = db.transaction()
+            if nested:
+                async with outer:
+                    await outer.execute('INSERT INTO outcome_batch VALUES (10)')
+                    await reject(outer.transaction())
+                assert outer.outcome == 'committed'
+            else:
+                await reject(outer)
+            assert await db.fetch_all(
+                'SELECT n FROM outcome_batch', row=scalar(int)
+            ) == ([10] if nested else [])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('local', [False, True])
+def test_group_failure_index_and_implicit_rollback(
+    postgres: Postgres, local: bool
+) -> None:
+    async def run() -> None:
+        async with postgres.pool(max_size=1) as pool:
+            async with pool.connection() as db:
+                await db.execute('CREATE TEMP TABLE grouped_outcome(n int PRIMARY KEY)')
+                pid = await db.fetch_one('SELECT pg_backend_pid()', row=scalar(int))
+                inputs = [(1,), (2,), (1.5 if local else 1,), (3,)]
+                error = errors.EncodingError if local else errors.UniqueViolation
+                with pytest.raises(error) as failed:
+                    await db.execute_many(
+                        'INSERT INTO grouped_outcome VALUES ($1)', inputs
+                    )
+                assert failed.value.dispatch_state == 'possibly_sent'
+                assert failed.value.connection_invalidated is False
+                assert failed.value.transaction_outcome == 'rolled_back'
+                assert failed.value.batch_index == 2
+                assert await db.fetch_all('SELECT n FROM grouped_outcome') == []
+            assert (
+                await pool.fetch_one('SELECT pg_backend_pid()', row=scalar(int)) == pid
+            )
+
+    asyncio.run(run())
+
+
+def test_idle_scope_deadline_before_dispatch(postgres: Postgres) -> None:
+    async def run() -> None:
+        async with postgres.connect() as db:
+            tx = db.transaction(timeout=0.15)
+
+            async def expire() -> None:
+                async with tx:
+                    await asyncio.sleep(0.25)
+
+            with pytest.raises(errors.TimeoutError) as failure:
+                await expire()
+            assert tx.outcome == 'rolled_back'
+            assert failure.value.transaction_outcome == 'rolled_back'
+            assert failure.value.dispatch_state == 'not_sent'
+            assert failure.value.connection_invalidated is True
+            with pytest.raises(errors.InterfaceError, match='closed'):
+                await db.execute('SELECT 1')
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('managed', [False, True])
+def test_server_idle_termination(postgres: Postgres, managed: bool) -> None:
+    async def run() -> None:
+        async with postgres.connect() as monitor, postgres.connect() as db:
+            pid = await db.fetch_one('SELECT pg_backend_pid()', row=scalar(int))
+
+            async def terminated() -> None:
+                async with asyncio.timeout(5):
+                    while await monitor.fetch_one(  # ruff: ignore[async-busy-wait] - PostgreSQL exposes no backend-exit event.
+                        'SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid = $1)',
+                        (pid,),
+                        row=scalar(bool),
+                    ):
+                        await asyncio.sleep(0.02)
+
+            tx = db.transaction()
+
+            async def idle() -> None:
+                if managed:
+                    async with tx:
+                        await tx.execute(
+                            "SET LOCAL idle_in_transaction_session_timeout = '75ms'"
+                        )
+                        await terminated()
+                else:
+                    await db.execute("SET idle_session_timeout = '75ms'")
+                    await terminated()
+                    await db.execute('SELECT 1')
+
+            with pytest.raises(errors.ServerError) as failure:
+                await idle()
+            assert failure.value.sqlstate == ('25P03' if managed else '57P05')
+            assert failure.value.dispatch_state == 'not_sent'
+            assert failure.value.connection_invalidated is True
+            assert failure.value.transaction_outcome == (
+                'rolled_back' if managed else None
+            )
+            assert tx.outcome == ('rolled_back' if managed else None)
+            with pytest.raises(errors.InterfaceError, match='closed'):
+                await db.execute('SELECT 1')
+
+    asyncio.run(run())
+
+
+def test_copy_server_error_and_scope_disposition(postgres: Postgres) -> None:
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute('CREATE TEMP TABLE copy_outcome(n int PRIMARY KEY)')
+            tx = db.transaction()
+
+            async def fail() -> None:
+                async with tx:
+                    await tx.copy_in('COPY copy_outcome FROM STDIN', [b'1\n1\n'])
+
+            with pytest.raises(errors.UniqueViolation) as failure:
+                await fail()
+            assert failure.value.sqlstate == '23505'
+            assert failure.value.dispatch_state == 'possibly_sent'
+            assert failure.value.connection_invalidated is False
+            assert failure.value.transaction_outcome == 'rolled_back'
+            assert failure.value.transaction_aborted is True
+            assert tx.outcome == 'rolled_back'
+            assert await db.fetch_all('SELECT n FROM copy_outcome') == []
+
+    asyncio.run(run())
+
+
+def test_idle_fatal_arrives_during_commit(postgres: Postgres) -> None:
+    async def run() -> None:
+        fatal = asyncio.Event()
+        commit = asyncio.Event()
+
+        def requests(_size: int) -> None:
+            if fatal.is_set():
+                commit.set()
+
+        async def forward(tag: bytes, body: bytes) -> tuple[bool, bool]:
+            if tag == b'E' and b'C25P03\0' in body:
+                fatal.set()
+                await asyncio.wait_for(commit.wait(), 5)
+                return True, False
+            return True, True
+
+        async with (
+            postgres.intercept_port(forward, count_request_bytes=requests) as port,
+            Connection(
+                host='127.0.0.1',
+                port=port,
+                sslmode='disable',
+                user='gres_test',
+                dbname='postgres',
+                password=postgres.password,
+            ) as db,
+        ):
+            tx = db.transaction()
+
+            async def fail() -> None:
+                async with tx:
+                    await tx.execute(
+                        "SET LOCAL idle_in_transaction_session_timeout = '75ms'"
+                    )
+                    await asyncio.wait_for(fatal.wait(), 5)
+
+            with pytest.raises(errors.ServerError) as failure:
+                await fail()
+            assert commit.is_set()
+            assert failure.value.sqlstate == '25P03'
+            assert failure.value.dispatch_state == 'not_sent'
+            assert failure.value.connection_invalidated is True
+            assert failure.value.transaction_outcome == 'rolled_back'
+            assert tx.outcome == 'rolled_back'
+
+    asyncio.run(run())
+
+
+def test_caught_savepoint_error_rolls_back_without_discarding_parent(
+    postgres: Postgres,
+) -> None:
+    async def run() -> None:
+        async with postgres.connect() as db:
+            async with db.transaction() as parent:
+                nested = parent.transaction()
+
+                async def failed() -> None:
+                    async with nested:
+                        with pytest.raises(errors.DataError) as statement:
+                            await nested.execute('SELECT 1/0')
+                        assert statement.value.sqlstate == '22012'
+                        assert statement.value.transaction_aborted is True
+                        assert statement.value.transaction_outcome is None
+
+                with pytest.raises(errors.TransactionLostError) as lost:
+                    await failed()
+                assert lost.value.connection_invalidated is False
+                assert lost.value.transaction_outcome == 'rolled_back'
+                assert nested.outcome == 'rolled_back'
+                assert await parent.fetch_one('SELECT 1', row=scalar(int)) == 1
+            assert parent.outcome == 'committed'
 
     asyncio.run(run())

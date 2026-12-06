@@ -40,7 +40,7 @@ async with db.stream_arrow('SELECT station, at, value FROM reading') as stream:
     frame = pl.concat([pl.DataFrame(batch) async for batch in stream])
 ```
 
-`stream_arrow` yields owning `arro3.core.RecordBatch` instances without constructing Python rows.
+`stream_arrow` yields owning `arro3.core.RecordBatch` instances without constructing Python rows. Give projected columns unique SQL aliases before using a name-keyed consumer such as PyArrow's `to_pydict()`: a record batch can hold two fields named `id`, but a dictionary can hold only one `id` key. For example, project `orders.id AS order_id, customers.id AS customer_id`.
 
 - `stream.schema` is available immediately on context entry, even for empty results. Delivered batches outlive the connection.
 - `fetch_size` controls portal row fetches, not byte size.

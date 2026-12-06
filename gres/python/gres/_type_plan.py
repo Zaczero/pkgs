@@ -12,6 +12,7 @@ from gres._adapters import (
     Binding,
     BindingsByType,
     ColumnBindings,
+    CompositeBinding,
     FieldBinding,
     Transform,
     check_column_types,
@@ -24,13 +25,15 @@ from gres._composite import Records, StagedInput
 from gres._identifier import Identifier
 from gres._lib import ArrayCodec, ArrayElement, Description, SessionHandle, WirePlan
 from gres._pgvalue import PgValue
-from gres._postgis import SpatialInputs, SpatialPlan
+from gres._postgis import SpatialInputs, SpatialPlan, spatial_binding_hint
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from gres._arrow_schema import ArrowResult
-    from gres._lib import Entry
+    from gres._decoding import Decoding
+    from gres._lib import Entry, RowChecks
+    from gres._rows import RowCheck
 
 _PlanKey: TypeAlias = tuple[
     int, int, bool, bool, bool, bool, frozenset[int] | None, bool, int | None
@@ -146,11 +149,63 @@ class TypePlan:
         self.records = records
         self.bindings = bindings
         self.wire = wire
+        self.row_checks: dict[tuple[RowCheck, Decoding], RowChecks | None] = {}
         self._decoders: dict[
             tuple[bool, bool, object, bool], list[Callable[[object], object] | None]
         ] = {}
         # Arrow output by (temporal, geoarrow) for streams without a caller schema.
         self.arrow: dict[tuple[str, bool], ArrowResult] = {}
+
+    def row_classes(
+        self,
+        desc: Description,
+        index: int,
+        oid: int,
+        policy: Decoding,
+    ) -> tuple[bool, tuple[type, ...]]:
+        """Return exact classes, a nominal application carrier, or no known class."""
+        from gres._json import json_classes
+        from gres._lib import EwkbGeography, EwkbGeometry
+        from gres._range import MultiRange, Range
+
+        array = Array if policy.arrays == 'exact' else list
+        if field := self.outputs.get(index):
+            if field.whole is not None:
+                cls = field.output_type
+                return False, () if cls is None or cls is object else (cls,)
+            if field.wire is not None:
+                cls = field.wire.codec.python_type
+                if field.wire.element is not None:
+                    return True, (array,)
+                return False, () if cls is object else (cls,)
+        if (
+            self.records
+            and (entry := self.records.types.get(oid))
+            and oid in self.record_outputs
+        ):
+            if entry.element is not None:
+                return True, (array,)
+            if edge := entry.range_child:
+                return True, (MultiRange if edge[1] else Range,)
+            binding = self.columns.get(index) or self.bindings.get(entry)
+            if isinstance(binding, CompositeBinding):
+                cls = binding.factory
+                return False, (cls,) if isinstance(cls, type) else ()
+            return True, (dict,)
+        if oid in self.arrays or oid in self.text_arrays:
+            return True, (array,)
+        if oid in self.opaque:
+            return True, (PgValue,)
+        if oid in self.json_oids:
+            return True, json_classes(policy.json == 'document')
+        if self.spatial and (family := self.spatial.families.get(oid)) is not None:
+            if policy.geometry == 'exact':
+                return True, (EwkbGeography if family == 'geography' else EwkbGeometry,)
+            assert self.spatial.gm is not None
+            return False, (self.spatial.gm.Geometry,)
+        return True, tuple(
+            desc.row_classes(index, self.wire, policy.temporal == 'exact', ())
+        )
 
     def decoders(
         self,
@@ -574,20 +629,41 @@ class TypePlan:
                 else {}
             )
             if namespace is not None:
-                spatial = await SpatialPlan.prepare(
-                    backend,
-                    families,
-                    namespace,
-                    desc,
-                    params,
-                    exact,
-                    arrays,
-                    writers,
-                    readers,
-                    nested_output=nested_namespace is not None,
-                    geo_columns=geo_columns,
-                    requirements=requirements,
-                )
+                try:
+                    spatial = await SpatialPlan.prepare(
+                        backend,
+                        families,
+                        namespace,
+                        desc,
+                        params,
+                        exact,
+                        arrays,
+                        writers,
+                        readers,
+                        nested_output=nested_namespace is not None,
+                        geo_columns=geo_columns,
+                        requirements=requirements,
+                    )
+                except errors.UnsupportedTypeError as exc:
+                    # No Gometry codec was available. A recognized unadapted input
+                    # has the same migration path whether or not Gometry is installed.
+                    for i, (oid, value) in enumerate(zip(oids, params, strict=True)):
+                        if (
+                            i not in carriers
+                            and oid not in writers
+                            and oid not in arrays
+                            and (family := families.get(oid)) is not None
+                            and (hint := spatial_binding_hint(value, family))
+                            is not None
+                        ):
+                            raise _input_error(
+                                desc,
+                                i,
+                                original[i],
+                                Identifier(*catalog[oid].parts)._sql(),
+                                errors.EncodingError(hint),
+                            ) from exc
+                    raise
             needs_array_nulls = False
             if (
                 spatial is not None

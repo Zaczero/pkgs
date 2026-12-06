@@ -3,6 +3,8 @@ use std::io;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::PyType;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Failure {
@@ -61,6 +63,9 @@ pub(crate) enum Failure {
 pub(crate) struct ServerDiagnostics {
     fields: Vec<(&'static str, String)>,
     position: Option<std::num::NonZeroUsize>,
+    internal_position: Option<std::num::NonZeroUsize>,
+    batch_index: Option<usize>,
+    fatal: bool,
 }
 
 /// PostgreSQL condition names take precedence over their two-character SQLSTATE class.
@@ -88,7 +93,19 @@ fn server_exception(code: &str) -> &'static str {
     }
 }
 impl Failure {
-    pub(crate) fn server(mut body: &[u8]) -> Result<Self, Self> {
+    /// Recoverable errors are drained through ReadyForQuery; FATAL never sends one.
+    pub(crate) fn server(body: &[u8]) -> Result<Self, Self> {
+        let error = Self::parse_server(body, true)?;
+        if error.retires() {
+            Err(error)
+        } else {
+            Ok(error)
+        }
+    }
+    pub(crate) fn startup_error(body: &[u8]) -> Result<Self, Self> {
+        Self::parse_server(body, false)
+    }
+    fn parse_server(mut body: &[u8], established: bool) -> Result<Self, Self> {
         let mut diagnostics = ServerDiagnostics::default();
         let mut severity = None;
         let mut message = None;
@@ -107,16 +124,22 @@ impl Failure {
                 b'C' => code = Some(text.to_owned()),
                 b'S' if severity.is_none() => severity = Some(text),
                 b'V' => severity = Some(text),
-                b'P' => {
-                    diagnostics.position = Some(
-                        text.parse()
-                            .map_err(|_| Self::Protocol("invalid server error position"))?,
-                    );
+                b'P' | b'p' => {
+                    let position = text
+                        .parse()
+                        .map_err(|_| Self::Protocol("invalid server error position"))?;
+                    if tag == b'P' {
+                        diagnostics.position = Some(position);
+                    } else {
+                        diagnostics.internal_position = Some(position);
+                    }
                 },
                 _ => {
                     let name = match tag {
                         b'D' => "_detail",
                         b'H' => "_hint",
+                        b'W' => "_context",
+                        b'q' => "_internal_query",
                         b's' => "_schema_name",
                         b't' => "_table_name",
                         b'c' => "_column_name",
@@ -136,6 +159,7 @@ impl Failure {
             return Err(Self::Protocol("invalid server error terminator"));
         }
         if let Some(severity) = severity {
+            diagnostics.fatal = established && matches!(severity, "FATAL" | "PANIC");
             diagnostics.fields.push(("_severity", severity.to_owned()));
         }
         Ok(Self::Server {
@@ -143,6 +167,13 @@ impl Failure {
             message: message.ok_or(Self::Protocol("missing server message"))?,
             code: code.ok_or(Self::Protocol("missing SQLSTATE"))?,
         })
+    }
+    /// The number of preceding CommandComplete frames identifies a rejected batch item.
+    pub(crate) fn at_batch_index(mut self, index: usize) -> Self {
+        if let Self::Server { diagnostics, .. } = &mut self {
+            diagnostics.batch_index = Some(index);
+        }
+        self
     }
     /// Label only recoverable conversion errors. Protocol corruption still retires the session.
     pub(crate) fn at_column(self, index: usize) -> Self {
@@ -166,11 +197,13 @@ impl Failure {
         matches!(self, Self::Decoding(_) | Self::ColumnDecoding { .. })
     }
     pub(crate) const fn retires(&self) -> bool {
+        if let Self::Server { diagnostics, .. } = self {
+            return diagnostics.fatal;
+        }
         !matches!(
             self,
             Self::PoolBusy
                 | Self::Shape(_)
-                | Self::Server { .. }
                 | Self::ParameterEncoding { .. }
                 | Self::Encoding(_)
                 | Self::ColumnDecoding { .. }
@@ -192,7 +225,16 @@ impl Failure {
             Self::Decoding(_) | Self::ColumnDecoding { .. } => ("DecodingError", None),
             Self::Unsupported(_) | Self::MissingType => ("UnsupportedTypeError", None),
             Self::Shape(_) | Self::CopyStream(_) => ("QueryShapeError", None),
-            Self::Server { code, .. } => (server_exception(code), Some(code.as_str())),
+            Self::Server {
+                code, diagnostics, ..
+            } => (
+                if diagnostics.fatal {
+                    "SessionTerminatedError"
+                } else {
+                    server_exception(code)
+                },
+                Some(code.as_str()),
+            ),
         };
         Python::attach(|py| -> PyResult<PyErr> {
             let class = py.import("gres.errors")?.getattr(kind)?;
@@ -203,6 +245,10 @@ impl Failure {
             } else {
                 class.call1((self.to_string(),))?
             };
+            // These FATAL responses originate while waiting for the next command,
+            // even if the client admitted that command before reading the frame.
+            let idle_timeout = matches!(code, Some("25P03" | "57P05")) && self.retires();
+            let sent = sent && !idle_timeout;
             error.setattr(
                 "_dispatch_state",
                 if sent { "possibly_sent" } else { "not_sent" },
@@ -235,12 +281,38 @@ impl Failure {
                 for (name, value) in &diagnostics.fields {
                     error.setattr(*name, value)?;
                 }
+                if let Some(index) = diagnostics.batch_index {
+                    error.setattr("_batch_index", index)?;
+                }
                 if let Some(position) = diagnostics.position {
                     error.setattr("_position", position.get())?;
+                }
+                if let Some(position) = diagnostics.internal_position {
+                    error.setattr("_internal_position", position.get())?;
                 }
             }
             Ok(PyErr::from_value(error))
         })
         .unwrap_or_else(|err| PyRuntimeError::new_err(err.to_string()))
     }
+}
+
+/// Annotate a driver error at an input boundary; keep provider exceptions unchanged.
+#[cold]
+pub(crate) fn label_input(
+    err: PyErr,
+    py: Python<'_>,
+    label: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<String>,
+) -> PyErr {
+    static DRIVER: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    let update = || -> PyResult<()> {
+        let error = err.value(py);
+        if error.is_instance(DRIVER.import(py, "gres.errors", "Error")?)? {
+            let prefix = label(error)?;
+            let message = error.str()?;
+            error.setattr("args", (format!("{prefix}: {message}"),))?;
+        }
+        Ok(())
+    };
+    update().err().unwrap_or(err)
 }

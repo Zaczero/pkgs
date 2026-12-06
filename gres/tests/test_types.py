@@ -801,6 +801,167 @@ def test_enum_binding_scope_and_members(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
+def test_temporary_enum_binding(postgres: Postgres) -> None:
+    from enum import Enum
+
+    from gres import EnumBinding, Identifier, Literal
+
+    class Mood(Enum):
+        BUSY = 42
+
+    name = Identifier('pg_temp', 'Mood.With"Quote')
+    binding = EnumBinding(name, Mood, labels={Mood.BUSY: 'short'})
+    target = 'pg_temp."Mood.With""Quote"'
+
+    async def run() -> None:
+        async with postgres.connect(adapters=(binding,)) as db:
+            # Fill the session catalog before the temporary namespace even exists.
+            assert await db.fetch_one('SELECT 1', row=tuple) == (1,)
+            await db.execute(f"CREATE TYPE {target} AS ENUM ('short')")
+            assert await db.fetch_one(
+                f"SELECT 'short'::{target}, ARRAY['short'::{target}, NULL]", row=tuple
+            ) == (Mood.BUSY, [Mood.BUSY, None])
+            async with db.prepare(f'SELECT $1::{target}', row=scalar(Mood)) as query:
+                assert await query.fetch_one((Mood.BUSY,)) is Mood.BUSY
+            assert (
+                await db.fetch_one(
+                    'SELECT $m', {'m': Literal(Mood.BUSY, type=name)}, row=scalar(Mood)
+                )
+                is Mood.BUSY
+            )
+            await db.execute(f'CREATE TEMP TABLE temp_enum_copy (m {target}[])')
+            await db.copy_from_rows('temp_enum_copy', [([Mood.BUSY],)], columns=['m'])
+            assert await db.fetch_one('SELECT m FROM temp_enum_copy', row=tuple) == (
+                [Mood.BUSY],
+            )
+
+    asyncio.run(run())
+
+
+def test_temporary_composite_binding(postgres: Postgres) -> None:
+    from dataclasses import dataclass
+
+    from gres import CompositeBinding, Identifier
+
+    @dataclass(frozen=True)
+    class Item:
+        title: str
+
+    binding = CompositeBinding(
+        Identifier('pg_temp', 'temp_binding_item'), Item, fields={'label': 'title'}
+    )
+
+    async def run() -> None:
+        async with postgres.connect(adapters=(binding,)) as db:
+            await db.execute(
+                'CREATE TYPE pg_temp.temp_binding_item AS (label text); '
+                'CREATE DOMAIN pg_temp.temp_binding_item_domain AS pg_temp.temp_binding_item'
+            )
+            expected = Item('draft')
+            assert await db.fetch_one(
+                "SELECT ROW('draft')::pg_temp.temp_binding_item", row=tuple
+            ) == (expected,)
+            assert await db.fetch_one(
+                'SELECT ARRAY[$1::pg_temp.temp_binding_item_domain]',
+                (expected,),
+                row=tuple,
+            ) == ([expected],)
+
+    asyncio.run(run())
+
+
+def test_temporary_column_binding(postgres: Postgres) -> None:
+    from gres import Adapter, Identifier
+
+    binding = Adapter(
+        Identifier('pg_temp', 'Temp Qty'), str, decode=lambda value: f'qty:{value}'
+    )
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute(
+                'CREATE DOMAIN pg_temp."Temp Qty" AS integer; '
+                'CREATE TEMP TABLE temp_binding_quantities (n pg_temp."Temp Qty")'
+            )
+            await db.execute('INSERT INTO temp_binding_quantities VALUES (8)')
+            assert await db.fetch_one(
+                'SELECT n FROM temp_binding_quantities',
+                row=tuple,
+                column_adapters={0: binding},
+            ) == ('qty:8',)
+            assert await db.fetch_one(
+                'SELECT 9 AS n', row=tuple, column_adapters={'n': binding}
+            ) == ('qty:9',)
+
+    asyncio.run(run())
+
+
+def test_temporary_binding_pool_lease(postgres: Postgres) -> None:
+    from enum import Enum
+
+    from gres import EnumBinding, Identifier, Query
+
+    class Mood(Enum):
+        BUSY = 42
+        DONE = 43
+
+    binding = EnumBinding(
+        Identifier('pg_temp', 'lease_mood'),
+        Mood,
+        labels={Mood.BUSY: 'short', Mood.DONE: 'done'},
+    )
+    sql = 'SELECT $1::pg_temp.lease_mood'
+
+    async def run() -> None:
+        async with postgres.pool(max_size=2, adapters=(binding,)) as pool:
+            async with pool.connection() as first, pool.connection() as second:
+                await first.execute("CREATE TYPE pg_temp.lease_mood AS ENUM ('short')")
+                await second.execute("CREATE TYPE pg_temp.lease_mood AS ENUM ('done')")
+                assert await first.fetch_one(sql, (Mood.BUSY,), row=tuple) == (
+                    Mood.BUSY,
+                )
+                assert await second.fetch_one(sql, (Mood.DONE,), row=tuple) == (
+                    Mood.DONE,
+                )
+                other_schema = await second.fetch_one(
+                    'SELECT nspname::text FROM pg_catalog.pg_namespace WHERE oid = pg_catalog.pg_my_temp_schema()',
+                    row=scalar(str),
+                )
+                assert await first.fetch_one(
+                    Query(
+                        "SELECT 'done'::$foreign",
+                        {'foreign': Identifier(other_schema, 'lease_mood')},
+                    ),
+                    row=tuple,
+                ) == ('done',)
+                await first.execute('DISCARD TEMP')
+                assert (
+                    await first.fetch_one(
+                        "SELECT pg_catalog.to_regtype('pg_temp.lease_mood') IS NULL",
+                        row=scalar(bool),
+                    )
+                    is True
+                )
+                await first.execute("CREATE TYPE pg_temp.lease_mood AS ENUM ('done')")
+                assert await first.fetch_one(sql, (Mood.DONE,), row=tuple) == (
+                    Mood.DONE,
+                )
+            async with pool.connection() as reused:
+                assert (
+                    await reused.fetch_one(
+                        "SELECT pg_catalog.to_regtype('pg_temp.lease_mood') IS NULL",
+                        row=scalar(bool),
+                    )
+                    is True
+                )
+                await reused.execute("CREATE TYPE pg_temp.lease_mood AS ENUM ('short')")
+                assert await reused.fetch_one(sql, (Mood.BUSY,), row=tuple) == (
+                    Mood.BUSY,
+                )
+
+    asyncio.run(run())
+
+
 def test_text_only_array_admission(postgres: Postgres) -> None:
     from gres import Identifier, PgValue
 
@@ -1451,6 +1612,182 @@ def test_data_library_values_and_sequences_bind(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
+def test_value_types_share_one_protocol() -> None:
+    """Immutable values hash consistently with ==, match positionally and replace through their
+    constructor; same-typed fixed fields unpack and point sequences behave as sequences.
+    """
+    from collections.abc import Sequence
+    from datetime import timedelta
+    from typing import cast
+
+    from gres import (
+        HalfVector,
+        Interval,
+        MultiRange,
+        PgBox,
+        PgCircle,
+        PgLine,
+        PgLineSegment,
+        PgPath,
+        PgPoint,
+        PgPolygon,
+        Range,
+        SparseVector,
+        Vector,
+    )
+
+    def replace(value: Any, /, **changes: Any) -> Any:
+        # The protocol copy.replace() (3.13+) calls; exercised the same way on every supported Python.
+        return value.__replace__(**changes)
+
+    # Hashing agrees with float equality, where 0.0 == -0.0.
+    for a, b in [
+        (PgPoint(0.0, 1), PgPoint(-0.0, 1)),
+        (PgLine(1, -0.0, 0), PgLine(1, 0.0, 0)),
+        (PgCircle((0.0, 0), 1), PgCircle((-0.0, 0), 1)),
+        (PgBox((0, 0), (1, 1)), PgBox((1, 1), (0, 0))),
+        (PgPath([(0.0, 0)], closed=True), PgPath([(-0.0, 0)], closed=True)),
+        (PgPolygon([(0, 0), (1, 0)]), PgPolygon([(0, 0), (1, 0)])),
+        (Vector([0.0, 1]), Vector([-0.0, 1])),
+        (HalfVector([0.0]), HalfVector([-0.0])),
+        (
+            SparseVector({1: 2.0}, dimensions=3),
+            SparseVector({1: 2.0, 0: 0.0}, dimensions=3),
+        ),
+    ]:
+        assert a == b
+        assert hash(a) == hash(b)
+        assert len({a, b}) == 1
+    assert PgPath([(0, 0)]) != PgPath([(0, 0)], closed=True)
+    assert Vector([1.0]) != Vector([1.0, 0.0])
+
+    # Fixed fields of one type unpack in __match_args__ order; a circle mixes types and matches.
+    x, y = PgPoint(1, 2.5)
+    assert (x, y) == (1.0, 2.5)
+    assert tuple(PgLine(1, 2, 3)) == (1.0, 2.0, 3.0)
+    start, end = PgLineSegment((0, 1), (2, 3))
+    assert (start, end) == (PgPoint(0, 1), PgPoint(2, 3))
+    (x0, y0), (x1, y1) = PgBox((2, 0), (0, 3))
+    assert (x0, y0, x1, y1) == (0.0, 0.0, 2.0, 3.0)
+    with pytest.raises(TypeError):
+        iter(cast('Any', PgCircle((0, 0), 1)))  # A circle does not unpack.
+    assert not isinstance(PgPoint(0, 0), tuple)
+
+    match PgCircle((1, 2), 3):
+        case PgCircle(PgPoint(1.0, cy), radius):
+            assert (cy, radius) == (2.0, 3.0)
+        case _:
+            pytest.fail('circle did not match positionally')
+    match PgPath([(0, 0), (1, 1)], closed=True):
+        case PgPath(points, True):
+            assert points == (PgPoint(0, 0), PgPoint(1, 1))
+        case _:
+            pytest.fail('path did not match positionally')
+    match Interval(months=1, days=2, microseconds=3):
+        case Interval(months, days, microseconds):
+            assert (months, days, microseconds) == (1, 2, 3)
+    match Range(1, 5):
+        case Range(lower, upper):
+            assert (lower, upper) == (1, 5)
+
+    # Paths and polygons are sequences of PgPoint; slices are plain tuples of points.
+    path = PgPath([(0, 0), (1, 1), (2, 0), (1, 1)], closed=True)
+    polygon = PgPolygon(path)
+    for shape in (path, polygon):
+        assert isinstance(shape, Sequence)
+        assert len(shape) == 4
+        assert shape[0] == PgPoint(0, 0)
+        assert shape[-1] == PgPoint(1, 1)
+        assert shape[1:3] == (PgPoint(1, 1), PgPoint(2, 0))
+        assert shape[::-2] == (PgPoint(1, 1), PgPoint(1, 1))
+        assert next(reversed(shape)) == PgPoint(1, 1)
+        assert PgPoint(2, 0) in shape
+        assert (2, 0) not in shape  # pyright: ignore[reportOperatorIssue] - only a PgPoint equals a vertex.
+        assert shape.count(PgPoint(1, 1)) == 2
+        assert shape.index(PgPoint(1, 1), 2) == 3
+        with pytest.raises(ValueError, match='point is not in'):
+            shape.index(PgPoint(9, 9))
+        with pytest.raises(IndexError, match='index out of range'):
+            shape[4]
+        with pytest.raises(IndexError, match='index out of range'):
+            shape[-5]
+
+    # copy.replace runs the constructor's rules again and names an unknown keyword.
+    assert replace(PgPoint(1, 2), y=5) == PgPoint(1, 5)
+    assert replace(PgBox((0, 0), (2, 2)), lower=(3, 3)) == PgBox((2, 2), (3, 3))
+    assert replace(PgLineSegment((0, 0), (1, 1)), end=PgPoint(2, 2)).end == PgPoint(
+        2, 2
+    )
+    assert replace(path, closed=False).closed is False
+    assert replace(polygon, points=[(5, 5)]) == PgPolygon([(5, 5)])
+    with pytest.raises(ValueError, match='within 1e-6 of zero'):
+        replace(PgLine(1, 0, 0), a=0)
+    with pytest.raises(ValueError, match='negative'):
+        replace(PgCircle((0, 0), 1), radius=-1)
+    with pytest.raises(ValueError, match='at least one point'):
+        replace(path, points=[])
+    with pytest.raises(
+        TypeError,
+        match=r"^PgPath\.__replace__\(\) got an unexpected keyword argument 'is_closed'$",
+    ):
+        replace(path, is_closed=True)  # asyncpg's spelling is rejected by name.
+    with pytest.raises(
+        TypeError,
+        match=r"^Interval\.__replace__\(\) got an unexpected keyword argument 'weeks'$",
+    ):
+        replace(Interval(days=1), weeks=1)  # Unknown fields are rejected by name.
+    assert replace(Range(1, 5), upper=6) == Range(1, 6)
+    assert replace(Range(1, None, bounds='[]'), upper=3) == Range(1, 3, bounds='[)')
+    empty = Range.empty()
+    assert replace(empty) is empty
+    with pytest.raises(ValueError, match='empty range'):
+        replace(empty, lower=1)
+    assert replace(MultiRange([Range(1, 2)]), ranges=[Range(3, 4)]) == MultiRange([
+        Range(3, 4)
+    ])
+
+    # A timedelta is elapsed time: from_timedelta and to_timedelta are inverses.
+    elapsed = timedelta(days=1, seconds=5, microseconds=7)
+    assert Interval.from_timedelta(elapsed) == Interval(microseconds=86_405_000_007)
+    assert Interval.from_timedelta(elapsed).to_timedelta() == elapsed
+    with pytest.raises(OverflowError):
+        Interval.from_timedelta(timedelta.max)
+
+
+def test_sequence_values_bind_as_one_value(postgres: Postgres) -> None:
+    """A vector, bit string, path or polygon is one parameter or field, never a parameter set or row."""
+    from datetime import timedelta
+
+    from gres import BitString, Interval, PgPath, PgPoint, PgPolygon, Vector
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            path = PgPath([(0, 0), (1, 1)], closed=True)
+            polygon = PgPolygon([(0, 0), (1, 0), (0, 1)])
+            assert await db.fetch_one(
+                'SELECT $1::path, $2::polygon, $3::interval',
+                (path, polygon, timedelta(days=1, microseconds=1)),
+                row=tuple,
+            ) == (
+                path,
+                polygon,
+                Interval.from_timedelta(timedelta(days=1, microseconds=1)),
+            )
+            for value in (path, polygon, Vector([1.0]), BitString('1')):
+                with pytest.raises(TypeError, match=r'write \(value,\)'):
+                    await db.fetch_one('SELECT $1', value)  # pyright: ignore[reportArgumentType] - a value is not a parameter set.
+            await db.execute('CREATE TEMP TABLE shapes (p path)')
+            with pytest.raises(errors.EncodingError, match='fills one COPY field'):
+                await db.copy_from_rows('shapes', [path], columns=['p'])  # pyright: ignore[reportArgumentType] - a value is not a row.
+            await db.copy_from_rows('shapes', [(path,)], columns=['p'])
+            assert (
+                await db.fetch_one('SELECT p FROM shapes', row=scalar(PgPath)) == path
+            )
+            assert PgPoint(1, 1) in path
+
+    asyncio.run(run())
+
+
 def test_value_reprs_and_patterns() -> None:
     from collections.abc import Sequence
     from datetime import timedelta
@@ -1856,5 +2193,33 @@ def test_postgresql_date_domain(postgres: Postgres) -> None:
             PgDate(1900, 2, 29)
         with pytest.raises(ValueError, match='PostgreSQL date'):
             last.__replace__(year=5874898)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('half', [True, False])
+def test_pgvector_python_migration_hint(postgres: Postgres, half: bool) -> None:
+    pgvector = pytest.importorskip('pgvector')
+    from gres import HalfVector, SparseVector
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await postgres.install_pgvector(db)
+            if half:
+                value = pgvector.HalfVector([1, 2])
+                fixed = HalfVector(value.to_numpy())
+                sql = 'SELECT $embedding::embedding.halfvec'
+                hint = r'gres\.HalfVector\(v\.to_numpy\(\)\)'
+            else:
+                value = pgvector.SparseVector({1: 2}, 3)
+                fixed = SparseVector(
+                    value.indices(), value.values(), dimensions=value.dimensions()
+                )
+                sql = 'SELECT $embedding::embedding.sparsevec'
+                hint = r'gres\.SparseVector\(v\.indices\(\), v\.values\(\), dimensions=v\.dimensions\(\)\)'
+            with pytest.raises(errors.EncodingError, match=hint) as rejected:
+                await db.fetch_one(sql, {'embedding': value})
+            assert rejected.value.parameter_name == 'embedding'
+            assert await db.fetch_one(sql, {'embedding': fixed}, row=scalar()) == fixed
 
     asyncio.run(run())

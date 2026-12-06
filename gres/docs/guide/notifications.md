@@ -30,7 +30,7 @@ asyncio.run(main())
 - Publish notifications with ordinary SQL: `await tx.execute('SELECT pg_notify($1, $2)', ('jobs', job_id))` (delivered when the sending transaction commits).
 - Listening requires `pool_mode='session'` (not [transaction pooling](pools.md#pgbouncer-transaction-pooling)).
 - `buffer_bytes` (default 1 MiB) bounds unread buffered notifications; overflow raises `NotificationOverflowError`.
-- `timeout` (default `None`) limits total subscription lifetime and does not inherit `operation_timeout` (which bounds only initial registration).
+- `timeout` (default `None`) limits total subscription lifetime and does not inherit `operation_timeout` (which bounds only initial registration). Expiry raises `gres.errors.TimeoutError` while reading or when leaving the context if a read has not already reported it. The session is retired, not reused.
 
 ## Keep a worker consistent
 

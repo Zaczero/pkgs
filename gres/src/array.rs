@@ -11,7 +11,8 @@ use pyo3::types::{PyList, PyString, PyTuple};
 
 use crate::failure::Failure;
 use crate::query::{self, Boundary, ResultMode, Statement};
-use crate::rows::field::{admit_size, remaining};
+use crate::rows::field::{admit_size, encode_python_binary, remaining};
+use crate::rows::{Codec, Integer};
 use crate::wire::Wire;
 /// A standalone CALL must be the first Execute in its implicit transaction. Parse a
 /// constant witness without executing a query. In an explicit transaction the backend
@@ -197,6 +198,9 @@ pub(crate) struct ArrayElement {
     pub(crate) wire: ElementType,
     pub(crate) modifier: i32,
     pub(crate) name: std::sync::Arc<(String, String)>,
+    pub(crate) own_temp_schema: bool,
+    /// Compiled native element shape, including record storage beneath domains.
+    pub(crate) tuple_axes: bool,
     #[pyo3(get)]
     pub(crate) kind: String,
     #[pyo3(get)]
@@ -217,18 +221,26 @@ impl ArrayElement {
         (*self.name).clone()
     }
     #[getter]
+    fn temporary_alias(&self) -> Option<(&'static str, &str)> {
+        self.own_temp_schema.then_some(("pg_temp", &self.name.1))
+    }
+    #[getter]
     fn opaque_name(&self) -> Option<(String, String)> {
         self.wire.codec().is_none().then(|| (*self.name).clone())
     }
     /// Capture transformed leaves once when native encoding or CRS discovery needs their values.
+    /// A leaf adapter must receive tuple values before deciding how to lower them.
+    #[pyo3(signature=(value,carrier,convert,*,tuple_axes=false))]
     fn map_values<'py>(
         &self,
         value: &Bound<'py, PyAny>,
         carrier: &Bound<'py, PyAny>,
         convert: &Bound<'py, PyAny>,
+        tuple_axes: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let input = ArrayInput::admit(value)?;
-        let mut values = Vec::new();
+        let input = ArrayInput::admit(value, tuple_axes && self.tuple_axes)?;
+        input.visit(|_| Ok(()))?;
+        let mut values = Vec::with_capacity(input.count);
         input.visit(|v| {
             values.push(if v.is_none() {
                 v.clone()
@@ -316,23 +328,31 @@ impl ArrayElement {
         result_array(py, &shape.dimensions, &shape.bounds, values, exact, carrier)
     }
     /// Frame callback-produced elements without interpreting a provider's binary representation.
-    #[pyo3(signature=(limit=None))]
-    const fn wire_codec(&self, limit: Option<u32>) -> ArrayCodec {
+    #[pyo3(signature=(limit=None,*,tuple_axes=None))]
+    const fn wire_codec(&self, limit: Option<u32>, tuple_axes: Option<bool>) -> ArrayCodec {
         ArrayCodec {
             element: self.wire,
+            tuple_axes: match tuple_axes {
+                Some(axes) => axes,
+                None => self.tuple_axes,
+            },
             limit,
             codec: crate::rows::Codec::Bytea,
         }
     }
-    #[pyo3(signature=(value,convert=None,adapt=None,limit=None))]
+    #[pyo3(signature=(value,convert=None,adapt=None,limit=None,*,tuple_axes=None))]
     fn encode_text<'py>(
         &self,
         value: &Bound<'py, PyAny>,
         convert: Option<&Bound<'py, PyAny>>,
         adapt: Option<&Bound<'py, PyAny>>,
         limit: Option<u32>,
+        tuple_axes: Option<bool>,
     ) -> PyResult<(String, bool)> {
-        let input = ArrayInput::admit(value)?;
+        let input = ArrayInput::admit(
+            value,
+            tuple_axes.unwrap_or(self.tuple_axes) && adapt.is_none(),
+        )?;
         let mut out = write::TextWriter::new(&input, self.wire.delimiter, limit)?;
         let mut scratch = String::new();
         input.visit(|v| {
@@ -368,6 +388,7 @@ impl ArrayElement {
     fn codec(&self, limit: Option<u32>) -> Option<ArrayCodec> {
         Some(ArrayCodec {
             element: self.wire,
+            tuple_axes: self.tuple_axes,
             limit,
             codec: self.wire.binary_codec()?,
         })
@@ -377,6 +398,7 @@ impl ArrayElement {
 #[pyclass(frozen, module = "gres._lib")]
 pub(crate) struct ArrayCodec {
     element: ElementType,
+    tuple_axes: bool,
     limit: Option<u32>,
     codec: crate::rows::Codec,
 }
@@ -392,15 +414,45 @@ impl ArrayCodec {
         adapt: Option<&Bound<'py, PyAny>>,
         defer_text: bool,
     ) -> PyResult<Option<Bound<'py, pyo3::types::PyBytes>>> {
-        let input = ArrayInput::admit(value)?;
-        let mut out = write::binary_header(&input, self.element.declared);
-        remaining(self.limit, out.len())?;
+        let input = ArrayInput::admit(value, self.tuple_axes && adapt.is_none())?;
+        let defer_text = defer_text && !self.codec.text_payload();
+        let native = adapt.is_none() && convert.is_none();
+        // A flat int4 axis has an exact cell count and a fixed maximum cell width.
+        // With no byte budget to check, validating range and shape in the writer
+        // avoids a second pass over Python objects. NULLs use only the length word.
+        let size = if native
+            && self.limit.is_none()
+            && input.dimensions.len() == 1
+            && matches!(self.codec, Codec::Integer(Integer::I32))
+        {
+            write::fixed_payload_capacity(&input, 4)
+        } else {
+            None
+        };
+        let size = if size.is_some() {
+            size
+        } else {
+            self.measure(&input, native)?
+        };
+        let binary_only = size.is_some() || !defer_text;
+        // A byte-limited native value can fall back to text with less framing.
+        // Avoid applying the binary budget to a prefix of that value.
+        if native && !binary_only && self.limit.is_some() {
+            let mut text = false;
+            input.visit(|v| {
+                text |= v.is_instance_of::<PyString>();
+                Ok(())
+            })?;
+            if text {
+                return Ok(None);
+            }
+        }
+        let mut out =
+            write::binary_header(&input, self.element.declared, self.limit, size, binary_only)?;
         let mut null = false;
         let mut deferred = false;
-        let defer_text = defer_text && !self.codec.text_payload();
         let mut scratch = Default::default();
         let visited = input.visit(|v| {
-            let available = remaining(self.limit, out.len().saturating_add(4))?;
             let lowered;
             let v = if let Some(f) = adapt
                 && !v.is_none()
@@ -414,6 +466,7 @@ impl ArrayCodec {
                 deferred = true;
                 return Err(input_error("array element is PostgreSQL text"));
             }
+            let available = remaining(self.limit, out.len().saturating_add(4))?;
             if let Some(convert) = convert
                 && !v.is_none()
             {
@@ -438,6 +491,42 @@ impl ArrayCodec {
         write::finish_binary(&mut out, null);
         Ok(Some(pyo3::types::PyBytes::new(value.py(), &out)))
     }
+    // Native int4 and text have sizes that can be obtained without detaching any
+    // Python objects. For converters and other variable-sized codecs, reserve the
+    // framing and encode once: sizing by running a converter twice is not safe.
+    fn measure(&self, input: &ArrayInput<'_>, native: bool) -> PyResult<Option<usize>> {
+        let mut size = Some(0_usize);
+        input.visit(|v| {
+            if v.is_none() || size.is_none() {
+                return Ok(());
+            }
+            let len = if native
+                && matches!(self.codec, Codec::Integer(Integer::I32))
+                && v.cast_exact::<pyo3::types::PyInt>().is_ok()
+            {
+                v.extract::<i32>()
+                    .map_err(|_| input_error("integer exceeds integer (int4) range"))?;
+                4
+            } else if native && matches!(self.codec, Codec::Text) {
+                let Ok(text) = v.cast_exact::<PyString>() else {
+                    size = None;
+                    return Ok(());
+                };
+                text.to_str()
+                    .map_err(|_| input_error("string contains an unpaired surrogate"))?
+                    .len()
+            } else {
+                size = None;
+                return Ok(());
+            };
+            size = Some(
+                size.and_then(|n| n.checked_add(len))
+                    .ok_or_else(|| input_error("array exceeds PostgreSQL wire length"))?,
+            );
+            Ok(())
+        })?;
+        Ok(size)
+    }
     fn element(
         &self,
         value: &Bound<'_, PyAny>,
@@ -449,12 +538,43 @@ impl ArrayCodec {
             out.put_i32(-1);
             return Ok(true);
         }
+        if matches!(self.codec, Codec::Integer(Integer::I32))
+            && let Ok(v) = value.cast_exact::<pyo3::types::PyInt>()
+        {
+            let n = v
+                .extract::<i32>()
+                .map_err(|_| input_error("integer exceeds integer (int4) range"))?;
+            admit_size(4, remaining).map_err(|e| e.python(false, false))?;
+            out.put_i32(4);
+            out.put_i32(n);
+            return Ok(false);
+        }
+        if matches!(self.codec, Codec::Text)
+            && let Ok(v) = value.cast_exact::<PyString>()
+        {
+            let b = v
+                .to_str()
+                .map_err(|_| input_error("string contains an unpaired surrogate"))?
+                .as_bytes();
+            admit_size(b.len(), remaining).map_err(|e| e.python(false, false))?;
+            out.put_i32(
+                i32::try_from(b.len())
+                    .map_err(|_| input_error("array element exceeds PostgreSQL wire length"))?,
+            );
+            out.extend_from_slice(b);
+            return Ok(false);
+        }
         let start = out.len();
         out.put_i32(0);
-        let v = crate::rows::Value::extract(value, Some(self.codec))?;
-        self.codec
-            .encode_binary(&v, out, remaining, scratch)
-            .map_err(|e| e.python(false, false))?;
+        encode_python_binary(self.codec, value, out, remaining, scratch, false).map_err(|err| {
+            if err.is_instance_of::<pyo3::exceptions::PyTypeError>(value.py()) {
+                let wrapped = input_error("value does not match the declared array element type");
+                wrapped.set_cause(value.py(), Some(err));
+                wrapped
+            } else {
+                err
+            }
+        })?;
         let end = start.wrapping_add(4);
         let size = i32::try_from(out.len().wrapping_sub(end))
             .map_err(|_| input_error("array element exceeds PostgreSQL wire length"))?;
@@ -477,7 +597,7 @@ impl ArrayCodec {
         value: &Bound<'_, PyAny>,
         explicit: &Bound<'_, pyo3::types::PyType>,
     ) -> PyResult<(bool, Vec<i32>)> {
-        let input = ArrayInput::admit(value)?;
+        let input = ArrayInput::admit(value, self.tuple_axes)?;
         let mut lookup = false;
         let mut ids = std::collections::BTreeSet::new();
         input.visit(|v| {

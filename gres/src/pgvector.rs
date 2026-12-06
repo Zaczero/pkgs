@@ -24,6 +24,16 @@ pub(crate) fn carrier_type(value: &Bound<'_, PyAny>) -> Option<&'static str> {
         None
     }
 }
+/// Identify a pgvector-python class on a failed bind, without importing pgvector or invoking a conversion.
+fn is_pgvector_python(value: &Bound<'_, PyAny>, module: &str, name: &str) -> bool {
+    let ty = value.get_type();
+    ty.module()
+        .is_ok_and(|found| found.to_str().is_ok_and(|found| found == module))
+        && ty
+            .name()
+            .is_ok_and(|found| found.to_str().is_ok_and(|found| found == name))
+}
+
 /// Component width belongs to the catalog-proven pgvector base type, not to its local OID.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Precision {
@@ -47,7 +57,16 @@ impl Precision {
     pub(crate) fn bind(self, v: &Bound<'_, PyAny>) -> PyResult<Dense> {
         match self {
             Self::Single => Vector::new(v).map(Dense::Single),
-            Self::Half => HalfVector::new(v).map(Dense::Half),
+            Self::Half => HalfVector::new(v).map(Dense::Half).map_err(|error| {
+                if is_pgvector_python(v, "pgvector.halfvec", "HalfVector") {
+                    Failure::Encoding(
+                        "for pgvector-python HalfVector v, pass gres.HalfVector(v.to_numpy())",
+                    )
+                    .python(false, false)
+                } else {
+                    error
+                }
+            }),
         }
     }
     /// Validate a complete binary envelope before exposing any component to the consumer.

@@ -1,19 +1,34 @@
 //! PostgreSQL's built-in two-dimensional geometric values. Their coordinates carry no reference system.
+//!
+//! Every value is frozen, compares and hashes by its fields (with `0.0 == -0.0`), matches
+//! positionally, and supports `copy.replace()` through its validating constructor. Values whose
+//! fields share one type also unpack (`x, y = point`, `lower, upper = box`); a circle mixes a
+//! point and a radius, so it matches instead of unpacking to imprecisely typed names. Paths and
+//! polygons are sequences of their points.
 mod text;
 mod wire;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyDict, PyIterator, PyTuple};
+
+use crate::value_protocol::{float_key, replace_fields, unpack};
 
 /// A PostgreSQL point: two float8 ordinates, without an SRID or an implicit transformation.
 #[derive(Clone, Copy, PartialEq)]
-#[pyclass(frozen, eq, get_all, module = "gres")]
+#[pyclass(frozen, eq, hash, get_all, module = "gres")]
 pub(crate) struct PgPoint {
     pub(crate) x: f64,
     pub(crate) y: f64,
+}
+impl Hash for PgPoint {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        float_key(self.x).hash(state);
+        float_key(self.y).hash(state);
+    }
 }
 #[pymethods]
 impl PgPoint {
@@ -31,6 +46,21 @@ impl PgPoint {
     #[classattr]
     const fn __match_args__() -> (&'static str, &'static str) {
         ("x", "y")
+    }
+    /// Unpack as `x, y`.
+    fn __iter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
+        let point = slf.get();
+        unpack(slf.py(), [point.x, point.y])
+    }
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "PyO3 borrows Python method receivers."
+    )]
+    #[pyo3(signature=(**changes))]
+    fn __replace__(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let Self { mut x, mut y } = *self;
+        replace_fields!("PgPoint", changes, { "x" => x, "y" => y });
+        Ok(Self::new(x, y))
     }
     const fn __copy__(slf: Py<Self>) -> Py<Self> {
         slf
@@ -51,6 +81,7 @@ impl PgPoint {
     }
 }
 impl PgPoint {
+    /// Admit a `PgPoint` or an `(x, y)` pair.
     fn from_python(v: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(point) = v.cast::<Self>() {
             return Ok(*point.get());
@@ -66,11 +97,18 @@ impl fmt::Display for PgPoint {
 }
 /// A PostgreSQL line: coefficients of Ax + By + C = 0, stored without rescaling.
 #[derive(Clone, Copy, PartialEq)]
-#[pyclass(frozen, eq, get_all, module = "gres")]
+#[pyclass(frozen, eq, hash, get_all, module = "gres")]
 pub(crate) struct PgLine {
     pub(crate) a: f64,
     pub(crate) b: f64,
     pub(crate) c: f64,
+}
+impl Hash for PgLine {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        float_key(self.a).hash(state);
+        float_key(self.b).hash(state);
+        float_key(self.c).hash(state);
+    }
 }
 impl PgLine {
     /// PostgreSQL uses FPzero (geo_decls.h) for both coefficients on text and binary input.
@@ -96,6 +134,21 @@ impl PgLine {
     const fn __match_args__() -> (&'static str, &'static str, &'static str) {
         ("a", "b", "c")
     }
+    /// Unpack as `a, b, c`.
+    fn __iter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
+        let line = slf.get();
+        unpack(slf.py(), [line.a, line.b, line.c])
+    }
+    #[pyo3(signature=(**changes))]
+    fn __replace__(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let Self {
+            mut a,
+            mut b,
+            mut c,
+        } = *self;
+        replace_fields!("PgLine", changes, { "a" => a, "b" => b, "c" => c });
+        Self::new(a, b, c)
+    }
     const fn __copy__(slf: Py<Self>) -> Py<Self> {
         slf
     }
@@ -111,8 +164,8 @@ impl PgLine {
     }
 }
 /// A PostgreSQL lseg: ordered endpoints. Coincident points still represent a segment.
-#[derive(Clone, Copy, PartialEq)]
-#[pyclass(frozen, eq, get_all, module = "gres")]
+#[derive(Clone, Copy, PartialEq, Hash)]
+#[pyclass(frozen, eq, hash, get_all, module = "gres")]
 pub(crate) struct PgLineSegment {
     pub(crate) start: PgPoint,
     pub(crate) end: PgPoint,
@@ -129,6 +182,20 @@ impl PgLineSegment {
     #[classattr]
     const fn __match_args__() -> (&'static str, &'static str) {
         ("start", "end")
+    }
+    /// Unpack as `start, end`.
+    fn __iter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
+        let segment = slf.get();
+        unpack(slf.py(), [segment.start, segment.end])
+    }
+    #[pyo3(signature=(**changes))]
+    fn __replace__(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let Self { mut start, mut end } = *self;
+        replace_fields!("PgLineSegment", changes, {
+            "start" => start via PgPoint::from_python,
+            "end" => end via PgPoint::from_python,
+        });
+        Ok(Self { start, end })
     }
     const fn __copy__(slf: Py<Self>) -> Py<Self> {
         slf
@@ -148,8 +215,8 @@ impl PgLineSegment {
     }
 }
 /// A PostgreSQL box: opposite corners, ordered independently on each axis with `NaN` above finite ordinates.
-#[derive(Clone, Copy, PartialEq)]
-#[pyclass(frozen, eq, get_all, module = "gres")]
+#[derive(Clone, Copy, PartialEq, Hash)]
+#[pyclass(frozen, eq, hash, get_all, module = "gres")]
 pub(crate) struct PgBox {
     pub(crate) lower: PgPoint,
     pub(crate) upper: PgPoint,
@@ -179,6 +246,24 @@ impl PgBox {
     const fn __match_args__() -> (&'static str, &'static str) {
         ("lower", "upper")
     }
+    /// Unpack as `lower, upper`.
+    fn __iter__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyIterator>> {
+        let corners = slf.get();
+        unpack(slf.py(), [corners.lower, corners.upper])
+    }
+    /// Replace corners, then order each axis again as the constructor does.
+    #[pyo3(signature=(**changes))]
+    fn __replace__(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let Self {
+            mut lower,
+            mut upper,
+        } = *self;
+        replace_fields!("PgBox", changes, {
+            "lower" => lower via PgPoint::from_python,
+            "upper" => upper via PgPoint::from_python,
+        });
+        Ok(Self::corners(lower, upper))
+    }
     const fn __copy__(slf: Py<Self>) -> Py<Self> {
         slf
     }
@@ -198,10 +283,24 @@ impl PgBox {
 }
 /// A PostgreSQL circle: center and nonnegative radius in the native coordinate units.
 #[derive(Clone, Copy, PartialEq)]
-#[pyclass(frozen, eq, get_all, module = "gres")]
+#[pyclass(frozen, eq, hash, get_all, module = "gres")]
 pub(crate) struct PgCircle {
     pub(crate) center: PgPoint,
     pub(crate) radius: f64,
+}
+impl Hash for PgCircle {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.center.hash(state);
+        float_key(self.radius).hash(state);
+    }
+}
+impl PgCircle {
+    fn checked(center: PgPoint, radius: f64) -> PyResult<Self> {
+        if radius < 0. {
+            return Err(PyValueError::new_err("circle radius cannot be negative"));
+        }
+        Ok(Self { center, radius })
+    }
 }
 #[pymethods]
 impl PgCircle {
@@ -216,6 +315,18 @@ impl PgCircle {
     const fn __match_args__() -> (&'static str, &'static str) {
         ("center", "radius")
     }
+    #[pyo3(signature=(**changes))]
+    fn __replace__(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let Self {
+            mut center,
+            mut radius,
+        } = *self;
+        replace_fields!("PgCircle", changes, {
+            "center" => center via PgPoint::from_python,
+            "radius" => radius,
+        });
+        Self::checked(center, radius)
+    }
     const fn __copy__(slf: Py<Self>) -> Py<Self> {
         slf
     }
@@ -227,13 +338,7 @@ impl PgCircle {
     }
     #[new]
     fn new(center: &Bound<'_, PyAny>, radius: f64) -> PyResult<Self> {
-        if radius < 0. {
-            return Err(PyValueError::new_err("circle radius cannot be negative"));
-        }
-        Ok(Self {
-            center: PgPoint::from_python(center)?,
-            radius,
-        })
+        Self::checked(PgPoint::from_python(center)?, radius)
     }
 }
 fn point_sequence(v: &Bound<'_, PyAny>) -> PyResult<Arc<[PgPoint]>> {
@@ -248,9 +353,86 @@ fn point_sequence(v: &Bound<'_, PyAny>) -> PyResult<Arc<[PgPoint]>> {
     }
     Ok(p)
 }
+/// The sequence protocol over a path's or polygon's stored vertices. A slice is a tuple of points:
+/// part of a closed path is not itself closed, and a run of polygon vertices is not a polygon.
+mod vertices {
+    use pyo3::exceptions::{PyIndexError, PyValueError};
+    use pyo3::prelude::*;
+    use pyo3::types::{PyIterator, PySlice, PyTuple};
+
+    use super::PgPoint;
+
+    pub(super) fn item<'py>(
+        py: Python<'py>,
+        points: &[PgPoint],
+        key: &Bound<'py, PyAny>,
+        kind: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let len = points.len().cast_signed();
+        if let Ok(slice) = key.cast::<PySlice>() {
+            let s = slice.indices(len)?;
+            let selected = std::iter::successors(Some(s.start), |&i| Some(i.wrapping_add(s.step)))
+                .take(s.slicelength)
+                .map(|i| {
+                    *points
+                        .get(i.cast_unsigned())
+                        .expect("normalized slice index")
+                });
+            return Ok(PyTuple::new(py, selected)?.into_any());
+        }
+        let i = key.extract::<isize>()?;
+        let index = if i < 0 { i.checked_add(len) } else { Some(i) };
+        let point = index
+            .and_then(|i| points.get(usize::try_from(i).ok()?))
+            .ok_or_else(|| PyIndexError::new_err(format!("{kind} index out of range")))?;
+        Ok(Bound::new(py, *point)?.into_any())
+    }
+    pub(super) fn iter<'py>(
+        py: Python<'py>,
+        points: &[PgPoint],
+    ) -> PyResult<Bound<'py, PyIterator>> {
+        PyTuple::new(py, points.iter().copied())?.try_iter()
+    }
+    /// Only a `PgPoint` can equal a stored vertex; an `(x, y)` tuple compares unequal, as with `==`.
+    fn point(value: &Bound<'_, PyAny>) -> Option<PgPoint> {
+        value.cast::<PgPoint>().ok().map(|p| *p.get())
+    }
+    pub(super) fn contains(points: &[PgPoint], value: &Bound<'_, PyAny>) -> bool {
+        point(value).is_some_and(|p| points.contains(&p))
+    }
+    pub(super) fn count(points: &[PgPoint], value: &Bound<'_, PyAny>) -> usize {
+        point(value).map_or(0, |p| points.iter().filter(|q| **q == p).count())
+    }
+    pub(super) fn index(
+        points: &[PgPoint],
+        value: &Bound<'_, PyAny>,
+        start: Option<&Bound<'_, PyAny>>,
+        stop: Option<&Bound<'_, PyAny>>,
+        kind: &str,
+    ) -> PyResult<usize> {
+        let bounds = value
+            .py()
+            .get_type::<PySlice>()
+            .call1((start, stop))?
+            .cast_into::<PySlice>()?
+            .indices(points.len().cast_signed())?;
+        let (start, stop) = (bounds.start.cast_unsigned(), bounds.stop.cast_unsigned());
+        point(value)
+            .and_then(|p| {
+                points
+                    .get(start..stop.max(start))?
+                    .iter()
+                    .position(|q| *q == p)
+            })
+            .map(|i| i.wrapping_add(start))
+            .ok_or_else(|| PyValueError::new_err(format!("point is not in {kind}")))
+    }
+}
 /// A PostgreSQL path: an ordered point sequence. Closed does not imply a repeated endpoint.
-#[derive(Clone, PartialEq)]
-#[pyclass(frozen, eq, module = "gres")]
+///
+/// A sequence of its points; a slice is a `tuple` of points, since part of a closed path is not closed.
+#[derive(Clone, PartialEq, Hash)]
+#[pyclass(frozen, eq, hash, sequence, module = "gres")]
 pub(crate) struct PgPath {
     pub(crate) points: Arc<[PgPoint]>,
     #[pyo3(get)]
@@ -264,6 +446,46 @@ impl PgPath {
             "PgPath([{points}], closed={})",
             if self.closed { "True" } else { "False" }
         )
+    }
+    #[classattr]
+    const fn __match_args__() -> (&'static str, &'static str) {
+        ("points", "closed")
+    }
+    fn __len__(&self) -> usize {
+        self.points.len()
+    }
+    fn __getitem__<'py>(&self, key: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        vertices::item(key.py(), &self.points, key, "path")
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        vertices::iter(py, &self.points)
+    }
+    fn __contains__(&self, value: &Bound<'_, PyAny>) -> bool {
+        vertices::contains(&self.points, value)
+    }
+    /// Count vertices equal to `value`; only a `PgPoint` can match.
+    #[pyo3(signature=(value,/))]
+    fn count(&self, value: &Bound<'_, PyAny>) -> usize {
+        vertices::count(&self.points, value)
+    }
+    /// Return the first matching vertex in the half-open slice; negative bounds count from the end.
+    #[pyo3(signature=(value,start=None,stop=None,/))]
+    fn index(
+        &self,
+        value: &Bound<'_, PyAny>,
+        start: Option<&Bound<'_, PyAny>>,
+        stop: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        vertices::index(&self.points, value, start, stop, "path")
+    }
+    #[pyo3(signature=(**changes))]
+    fn __replace__(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let (mut points, mut closed) = (Arc::clone(&self.points), self.closed);
+        replace_fields!("PgPath", changes, {
+            "points" => points via point_sequence,
+            "closed" => closed,
+        });
+        Ok(Self { points, closed })
     }
     const fn __copy__(slf: Py<Self>) -> Py<Self> {
         slf
@@ -312,8 +534,10 @@ impl PgPath {
     }
 }
 /// A PostgreSQL polygon's stored vertices, not an OGC topology or a normalized ring.
-#[derive(Clone, PartialEq)]
-#[pyclass(frozen, eq, module = "gres")]
+///
+/// A sequence of its vertices; a slice is a `tuple` of points, not a polygon.
+#[derive(Clone, PartialEq, Hash)]
+#[pyclass(frozen, eq, hash, sequence, module = "gres")]
 pub(crate) struct PgPolygon {
     pub(crate) points: Arc<[PgPoint]>,
 }
@@ -322,6 +546,43 @@ impl PgPolygon {
     fn __repr__(&self) -> String {
         let points = crate::value_protocol::items(self.points.iter().map(PgPoint::__repr__));
         format!("PgPolygon([{points}])")
+    }
+    #[classattr]
+    const fn __match_args__() -> (&'static str,) {
+        ("points",)
+    }
+    fn __len__(&self) -> usize {
+        self.points.len()
+    }
+    fn __getitem__<'py>(&self, key: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        vertices::item(key.py(), &self.points, key, "polygon")
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        vertices::iter(py, &self.points)
+    }
+    fn __contains__(&self, value: &Bound<'_, PyAny>) -> bool {
+        vertices::contains(&self.points, value)
+    }
+    /// Count vertices equal to `value`; only a `PgPoint` can match.
+    #[pyo3(signature=(value,/))]
+    fn count(&self, value: &Bound<'_, PyAny>) -> usize {
+        vertices::count(&self.points, value)
+    }
+    /// Return the first matching vertex in the half-open slice; negative bounds count from the end.
+    #[pyo3(signature=(value,start=None,stop=None,/))]
+    fn index(
+        &self,
+        value: &Bound<'_, PyAny>,
+        start: Option<&Bound<'_, PyAny>>,
+        stop: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        vertices::index(&self.points, value, start, stop, "polygon")
+    }
+    #[pyo3(signature=(**changes))]
+    fn __replace__(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        let mut points = Arc::clone(&self.points);
+        replace_fields!("PgPolygon", changes, { "points" => points via point_sequence });
+        Ok(Self { points })
     }
     const fn __copy__(slf: Py<Self>) -> Py<Self> {
         slf
@@ -381,6 +642,7 @@ macro_rules! families {($(($kind:ident,$ty:ident,$name:literal,$oid:literal)),+)
     impl Kind {
         pub(crate) const fn codec(oid:u32)->Option<crate::rows::Codec>{match oid{$($oid=>Some(crate::rows::Codec::Geometry(Self::$kind)),)+ _=>None}}
         pub(crate) const fn name(self)->&'static str{match self{$(Self::$kind=>$name),+}}
+        pub(crate) fn python_class(self,py:Python<'_>)->Bound<'_,pyo3::types::PyType>{match self{$(Self::$kind=>py.get_type::<$ty>()),+}}
         pub(crate) fn bind(self,v:&Bound<'_,PyAny>)->PyResult<Geometry>{match self{$(Self::$kind=>Ok(Geometry::$kind(v.cast::<$ty>()?.get().clone()))),+}}
     }
     impl Geometry{

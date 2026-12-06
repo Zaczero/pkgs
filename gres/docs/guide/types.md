@@ -18,7 +18,7 @@ Gres converts PostgreSQL values with native binary codecs. PostgreSQL selects ea
 | `bytea` | `bytes` | any byte buffer |
 | `uuid` | `uuid.UUID` | 16 `bytes` (`UUID.bytes`) |
 | `json`, `jsonb` | decoded `dict`, `list`, `str`, number, `bool`, or `None` | JSON text as `str` or UTF-8 `bytes`; `Json(value)` for a JSON string or `null` |
-| arrays | nested `list` | `tuple`, `set`, or NumPy array; `Array` for non-default bounds |
+| arrays | nested `list` | rectangular lists and tuples, NumPy arrays, or `Array` for explicit shape and bounds |
 | enums | label `str` | Python `Enum` with `EnumBinding` |
 | `date` | `datetime.date` | `PgDate` |
 | `timestamp` | naive `datetime.datetime` | `PgTimestamp` |
@@ -58,7 +58,9 @@ Gres binds and decodes `json` and `jsonb` identically:
 
 ## Arrays
 
-- Bind rectangular lists, tuples, sets, or NumPy arrays for 1-based arrays (`None` inside is a `NULL` element).
+- Bind a rectangular list or tuple for a 1-based array. You can mix lists and tuples across dimensions, up to six dimensions. `None` at a leaf is a SQL `NULL` element, not a null subarray. Rectangular shapes with a zero-length dimension become the PostgreSQL empty array with no axes. The same rules apply to literals and row-based COPY.
+- The described PostgreSQL element type determines how each leaf encodes. When the element encoder accepts tuples, inner tuples remain elements, not axes. Examples include named tuples for composites, JSON documents, `tid`, PostGIS `box2d` and `box3d`, and dense vectors. Use lists for axes or `Array` for explicit shape. Registered codecs use their declared Python type; leaf adapters receive inner tuples unchanged. Wrap a list-valued JSON element in `Json` or place it among the flat values of `Array`. Geometric value objects such as `PgPath` and `PgPolygon` are individual elements, not axes.
+- An outer NumPy array, `array.array`, `memoryview`, or another provider with a `tolist()` returning a list binds via that conversion. An outer `set` or `frozenset` binds in its iteration order; use lists or tuples when positions matter. These are top-level conversions, not additional nested axis types. Other sequences such as `range` are not array carriers; convert them to a tuple or construct an `Array`. Text and bytes are scalar values, not axes.
 - For custom lower bounds, pass flat values in element order to `Array`: `Array([11, None, 37, 42], dimensions=(2, 2), lower_bounds=(0, -3))` places `11` at `[0][-3]`.
 - Rows return nested lists; non-1 lower bounds raise `DecodingError` unless `Decoding(arrays='exact')` is set (returning `Array`; `Array.to_list()` drops bounds explicitly).
 - `Literal(array, type='integer[]')` formats SQL array constants using the element delimiter. Under `array_nulls=off`, arrays containing `None` are rejected before dispatch (bind as a parameter instead).
@@ -74,12 +76,14 @@ from gres import Connection, EnumBinding, Identifier, scalar
 
 
 class Phase(enum.Enum):
-    NEW = 'new'
-    DONE = 'done'
+    NEW = 1
+    DONE = 2
 
 
 async def main() -> None:
-    phase = EnumBinding(Identifier('pg_temp', 'phase'), Phase, labels='value')
+    phase = EnumBinding(
+        Identifier('pg_temp', 'phase'), Phase, labels={Phase.NEW: 'new', Phase.DONE: 'done'}
+    )
     async with Connection() as db:
         await db.execute("CREATE TYPE pg_temp.phase AS ENUM ('new', 'done')")
         label = await db.fetch_one(
@@ -91,6 +95,7 @@ async def main() -> None:
             row=scalar(Phase),
             adapters=(phase,),
         )
+        assert value is Phase.DONE
         print(value)  # Phase.DONE
 
 
@@ -101,6 +106,7 @@ asyncio.run(main())
 - Unbound named composites return `dict`s. `CompositeBinding(Identifier('app', 'line_item'), Item, fields={'label': 'title'})` constructs `Item` by keyword argument (mapping SQL attribute `label` to Python keyword `title`) and reads parameters/COPY fields by attribute name; pass `encode=` returning `{sql_attr: value}` to customize encoding.
 - A `NULL` composite returns `None`, distinct from a composite whose fields are all `NULL`. Domains over composites preserve the composite layout, including in arrays.
 - Pass bindings to `Connection(adapters=...)` or `Pool(adapters=...)`. Per-call `adapters=` replaces that set (`adapters=()` disables bindings for one call).
+- Binding identifiers have two exact name parts; `search_path` does not select a schema for them. `Identifier('pg_temp', name)` matches a type in that connection’s own temporary schema. With a session-mode pool, create and use the type on the same connection lease; returning the connection clears temporary types. Behind a [transaction pooler](pools.md#pgbouncer-transaction-pooling), a lease alone does not pin a backend.
 - Composite SQL constants work via `Literal(value, type=Identifier('app', 'line_item'))` when all fields have text encoders.
 
 ## Dates, times, and intervals
@@ -152,7 +158,9 @@ print(row['origin'])  # PgDate(-4712, 1, 1)
 
 PostgreSQL's built-in 2D types (`point`, `line`, `lseg`, `box`, `path`, `polygon`, `circle`) map to `PgPoint`, `PgLine`, `PgLineSegment`, `PgBox`, `PgPath`, `PgPolygon`, and `PgCircle` with float64 coordinates, no SRID, and no PostGIS/gometry dependency. For PostGIS types and `box2d`/`box3d`, see [PostGIS](spatial.md).
 
-- Fixed-size types support positional pattern matching (`case PgCircle(PgPoint(x, y), radius):`); variable-length types match attributes (`case PgPath(closed=True):`).
+- Every geometric value is immutable and hashable, matches positionally (`case PgCircle(PgPoint(x, y), radius):`, `case PgPath(points, closed=True):`), and supports `copy.replace()`, which applies the constructor's checks again.
+- Values whose fields share a type unpack in that order: `x, y = point`, `a, b, c = line`, `start, end = segment`, `lower, upper = box`. A circle mixes a point and a radius, so read `.center` and `.radius` or match it.
+- `PgPath` and `PgPolygon` are sequences of `PgPoint`; a slice is a `tuple` of points, because part of a closed path is not closed and a run of vertices is not a polygon. Only a `PgPoint` is found by `in`, `count()` and `index()`.
 - `PgBox` orders each axis independently (with `NaN` above finite ordinates). `PgPath` stays open unless `closed=True` even when endpoints repeat; paths and polygons require at least one point. `PgCircle` rejects negative radii; `PgLine` rejects `abs(a) <= 1e-6 and abs(b) <= 1e-6`.
 
 ## Extension types
@@ -164,7 +172,7 @@ PostgreSQL's built-in 2D types (`point`, `line`, `lseg`, `box`, `path`, `polygon
 ### pgvector
 
 - `vector`, `halfvec`, and `sparsevec` map to `Vector`, `HalfVector`, and `SparseVector`, discovered by catalog identity without NumPy or third-party packages.
-- `Vector` (`float32`) and `HalfVector` (`float16`) implement sequence and read-only buffer protocols, reject non-finite values and raw `bytes`/`bytearray`, and own their storage after connection close.
+- `Vector` (`float32`) and `HalfVector` (`float16`) implement sequence and read-only buffer protocols, reject non-finite values and raw `bytes`/`bytearray`, and own their storage after connection close. All three vector types are hashable, so they can key a dictionary or cache.
 - `SparseVector({0: 1.5, 999999: -2.0}, dimensions=1000000)` uses 0-based indices in Python and Arrow (PostgreSQL's text syntax is 1-based), sorts indices, drops zeros, rejects duplicates, and keeps empty vectors distinct from `NULL`.
 - `Literal(Vector(...))` resolves the installed extension type even outside `search_path`.
 

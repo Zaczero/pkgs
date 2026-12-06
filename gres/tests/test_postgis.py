@@ -1323,6 +1323,8 @@ def test_survey_composites_through_prepared_queries_and_sliced_copy(
 
 
 def test_extents_read_and_bind_as_bounds_tuples(postgres: Postgres) -> None:
+    from gres import Literal
+
     pa = pytest.importorskip('pyarrow')
 
     async def run() -> None:
@@ -1363,9 +1365,16 @@ def test_extents_read_and_bind_as_bounds_tuples(postgres: Postgres) -> None:
                 match=r'box2d parameter requires \(xmin, ymin, xmax, ymax\)',
             ):
                 await db.execute('SELECT $1::box2d', ((1, 2, 3, 4, 5, 6),))
+            box2 = (1, 2, 3, 4)
+            box3 = (1, 2, 3, 4, 5, 6)
             assert await db.fetch_one(
-                'SELECT $1::box2d[]', ([(1, 2, 3, 4), None],), row=scalar(object)
-            ) == [(1.0, 2.0, 3.0, 4.0), None]
+                'SELECT $1::box2d[], $2::box3d[]',
+                ([box2, None], [[box3, None], [None, box3]]),
+                row=tuple,
+            ) == ([box2, None], [[box3, None], [None, box3]])
+            assert await db.fetch_one(
+                'SELECT $boxes', {'boxes': Literal([box3], type='box3d[]')}, row=tuple
+            ) == ([box3],)
             async with db.stream_arrow(
                 'SELECT ST_Extent(g) AS e2, ST_3DExtent(g) AS e3 FROM pts '
                 'UNION ALL SELECT NULL, NULL'
@@ -1390,5 +1399,76 @@ def test_extents_read_and_bind_as_bounds_tuples(postgres: Postgres) -> None:
                 'ymax': 6.0,
                 'zmax': 7.0,
             }
+
+    asyncio.run(run())
+
+
+def test_exact_scalar_selects_postgis_carrier(postgres: Postgres) -> None:
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute(
+                'CREATE SCHEMA IF NOT EXISTS spatial; CREATE EXTENSION IF NOT EXISTS postgis SCHEMA spatial; SET search_path=pg_catalog,spatial'
+            )
+            sql = 'SELECT ST_Point(1,2,4326)'
+            geometry = await db.fetch_one(sql, row=scalar(EwkbGeometry))
+            geography = await db.fetch_one(
+                sql + '::geography', row=scalar(EwkbGeography | None)
+            )
+            assert type(geometry) is EwkbGeometry and geometry.srid == 4326
+            assert type(geography) is EwkbGeography and geography.srid == 4326
+            async with db.prepare(sql, row=scalar(EwkbGeometry)) as statement:
+                assert await statement.fetch_one() == geometry
+            async with db.stream(sql, row=scalar(EwkbGeometry)) as rows:
+                assert await anext(rows) == geometry
+
+    asyncio.run(run())
+
+
+def test_exact_scalar_rejects_other_postgis_family(postgres: Postgres) -> None:
+    async def run() -> None:
+        exact = Decoding(geometry='exact')
+        async with postgres.connect() as db:
+            await db.execute(
+                'CREATE SCHEMA IF NOT EXISTS spatial; CREATE EXTENSION IF NOT EXISTS postgis SCHEMA spatial; SET search_path=pg_catalog,spatial'
+            )
+            sql = 'SELECT ST_Point(1,2,4326)::geography'
+            with pytest.raises(errors.DecodingError, match=r'geography.*EwkbGeometry'):
+                await db.fetch_one(sql, row=scalar(EwkbGeometry), decoding=exact)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('provider', ['shapely', 'bytes'])
+@pytest.mark.parametrize('with_gometry', [True, False])
+def test_spatial_parameter_migration_hint(
+    postgres: Postgres,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    with_gometry: bool,
+) -> None:
+    if not with_gometry:
+        monkeypatch.setitem(sys.modules, 'gometry', None)
+    if provider == 'shapely':
+        shapely = pytest.importorskip('shapely')
+        value = shapely.set_srid(shapely.Point(1, 2), 4326)
+        ewkb = shapely.to_wkb(value, include_srid=True)
+        match = r'EwkbGeometry\(shapely\.to_wkb\(.*include_srid=True'
+    else:
+        value = ewkb = EwkbGeometry(struct.pack('<BIdd', 1, 1, 1, 2), srid=4326).ewkb
+        match = r'EwkbGeometry\(.*\)'
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute(
+                'CREATE SCHEMA IF NOT EXISTS spatial; CREATE EXTENSION IF NOT EXISTS postgis SCHEMA spatial; SET search_path=pg_catalog,spatial'
+            )
+            sql = 'SELECT ST_SRID($shape::geometry)'
+            with pytest.raises(errors.EncodingError, match=match) as rejected:
+                await db.fetch_one(sql, {'shape': value})
+            assert rejected.value.parameter_name == 'shape'
+            assert (
+                await db.fetch_one(sql, {'shape': EwkbGeometry(ewkb)}, row=scalar(int))
+                == 4326
+            )
 
     asyncio.run(run())

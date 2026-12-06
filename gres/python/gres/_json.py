@@ -73,6 +73,13 @@ def parse_json(
         raise errors.DecodingError('invalid or unrepresentable JSON document') from exc
 
 
+def json_classes(document: bool) -> tuple[type, ...]:
+    """Parsed JSON can also produce None from a non-NULL wire cell."""
+    return (
+        (JsonDocument,) if document else (dict, list, str, int, float, bool, type(None))
+    )
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class JsonDocument:
     """Unparsed JSON source text. JSONB preserves only the server's rendered form."""

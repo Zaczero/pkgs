@@ -1,5 +1,6 @@
 //! A sparse embedding owns sorted zero-based indices and finite nonzero float32 components.
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use bytes::BytesMut;
@@ -13,13 +14,23 @@ use crate::rows::field::admit_size;
 
 /// An immutable pgvector `sparsevec`: sorted zero-based indices, finite nonzero `float32` components, and a positive dimension count.
 #[derive(Clone, PartialEq)]
-#[pyclass(frozen, eq, module = "gres")]
+#[pyclass(frozen, eq, hash, module = "gres")]
 pub(crate) struct SparseVector {
     /// Total number of dimensions in the sparse vector.
     #[pyo3(get)]
     pub(crate) dimensions: i32,
     pub(crate) indices: Arc<[i32]>,
     pub(crate) values: Arc<[f32]>,
+}
+/// Stored components are finite and nonzero, so their bits agree with `==`.
+impl Hash for SparseVector {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.dimensions.hash(state);
+        self.indices.hash(state);
+        for value in self.values.iter() {
+            value.to_bits().hash(state);
+        }
+    }
 }
 impl SparseVector {
     pub(crate) fn normalize(
@@ -59,8 +70,12 @@ impl SparseVector {
     }
     pub(crate) fn bind(v: &Bound<'_, PyAny>) -> PyResult<Self> {
         v.cast::<Self>().map(|v| v.get().clone()).map_err(|_| {
-            Failure::Encoding("sparsevec requires SparseVector with explicit dimensions")
-                .python(false, false)
+            let message = if super::is_pgvector_python(v, "pgvector.sparsevec", "SparseVector") {
+                "for pgvector-python SparseVector v, pass gres.SparseVector(v.indices(), v.values(), dimensions=v.dimensions())"
+            } else {
+                "sparsevec requires SparseVector with explicit dimensions"
+            };
+            Failure::Encoding(message).python(false, false)
         })
     }
     pub(crate) fn emit(&self, put: impl FnMut(&[u8])) {

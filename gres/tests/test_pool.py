@@ -1095,3 +1095,19 @@ def test_failed_pool_open_can_retry(
                 await pool.open()
 
     asyncio.run(run())
+
+
+def test_pool_checkout_deadline_explains_nested_pool_operations(
+    postgres: Postgres,
+) -> None:
+    async def run() -> None:
+        async with postgres.pool(max_size=1) as pool, pool.connection() as conn:
+            with pytest.raises(
+                errors.TimeoutError,
+                match=r'pool checkout deadline expired.*checked-out connection',
+            ) as expired:
+                await pool.fetch_one('SELECT 1', timeout=0.05)
+            assert expired.value.dispatch_state == 'not_sent'
+            assert await conn.fetch_one('SELECT 1', row=scalar(int)) == 1
+
+    asyncio.run(run())

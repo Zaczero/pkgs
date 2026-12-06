@@ -1,6 +1,9 @@
 //! Construct final Python rows directly from native values on the consuming asyncio task.
+mod checks;
+
 use std::sync::Arc;
 
+pub(crate) use checks::RowChecks;
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyStopIteration, PyValueError};
 use pyo3::prelude::*;
@@ -64,6 +67,7 @@ impl RowBuffer {
             Box::new(CompactRows {
                 pages: b.finish().into(),
                 offset: 0,
+                required_nulls: false,
             })
         });
         RowBatch {
@@ -95,6 +99,8 @@ pub(crate) struct RowBatch {
 struct CompactRows {
     pages: std::collections::VecDeque<TypedPage>,
     offset: usize,
+    // Established at the first checked row of a compact page.
+    required_nulls: bool,
 }
 impl CompactRows {
     fn project<'py>(&mut self, py: Python<'py>, plan: &Projection) -> PyResult<Bound<'py, PyAny>> {
@@ -119,16 +125,37 @@ impl CompactRows {
                 )
             },
         };
+        self.advance(last);
+        value
+    }
+    fn advance(&mut self, last: bool) {
         if last {
             self.pages.pop_front();
             self.offset = 0;
         } else {
             self.offset = self.offset.wrapping_add(1);
         }
-        value
     }
 }
 impl RowBatch {
+    fn take_unchecked<'py>(
+        &mut self,
+        py: Python<'py>,
+        plan: &Projection,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if self.count == 0 {
+            return Err(PyStopIteration::new_err(()));
+        }
+        self.count = self.count.wrapping_sub(1);
+        if self.dense_remaining != 0 {
+            plan.build(py, self.next_dense())
+        } else {
+            self.compact
+                .as_mut()
+                .expect("remaining row belongs to a compact page")
+                .project(py, plan)
+        }
+    }
     fn next_dense(&mut self) -> &mut [Option<Value>] {
         if self.width != 0 && self.offset == self.active.len() {
             self.active = self.pages.next().expect("pages contain complete rows");
@@ -151,7 +178,8 @@ impl RowBatch {
             0 if !required => return Ok(py.None().into_bound(py)),
             0 => "expected exactly one row; received none",
             1 => return project(self),
-            _ => "expected at most one row; received multiple",
+            _ if required => "expected exactly one row; received at least 2",
+            _ => "expected zero or one row; received at least 2",
         };
         Err(PyErr::from_value(
             py.import("gres.errors")?
@@ -170,17 +198,15 @@ impl RowBatch {
         self.count
     }
     fn take_one<'py>(&mut self, py: Python<'py>, plan: &Projection) -> PyResult<Bound<'py, PyAny>> {
-        if self.count == 0 {
-            return Err(PyStopIteration::new_err(()));
-        }
-        self.count = self.count.wrapping_sub(1);
-        if self.dense_remaining != 0 {
-            plan.build(py, self.next_dense())
+        if let Some(checks) = &plan.checks {
+            let checks = checks.get();
+            if checks.outputs.is_empty() {
+                self.take_checked::<false>(py, plan, checks)
+            } else {
+                self.take_checked::<true>(py, plan, checks)
+            }
         } else {
-            self.compact
-                .as_mut()
-                .expect("remaining row belongs to a compact page")
-                .project(py, plan)
+            self.take_unchecked(py, plan)
         }
     }
     /// Project a one-use native row on the caller without exposing a temporary Python plan.
@@ -205,8 +231,9 @@ impl RowBatch {
                 json,
                 temporal_exact,
                 identity_type,
+                None,
             );
-            batch.take_one(py, &plan)
+            batch.take_unchecked(py, &plan)
         })
     }
     /// Resolve a completed singular fetch before invoking a factory. A SQL NULL row is
@@ -230,11 +257,19 @@ impl RowBatch {
         plan: &Projection,
         result: &Bound<'_, PyList>,
     ) -> PyResult<bool> {
+        if let Some(checks) = &plan.checks {
+            let checks = checks.get();
+            return if checks.outputs.is_empty() {
+                self.extend_checked::<false>(py, plan, checks, result)
+            } else {
+                self.extend_checked::<true>(py, plan, checks, result)
+            };
+        }
         let start = std::time::Instant::now();
         let mut stride = 1_usize;
         while self.count != 0 {
             for _ in 0..stride.min(self.count) {
-                result.append(self.take_one(py, plan)?)?;
+                result.append(self.take_unchecked(py, plan)?)?;
             }
             if start.elapsed() >= CONVERSION_SLICE {
                 break;
@@ -262,6 +297,7 @@ pub(crate) struct Projection {
     shape: Shape,
     decoders: Vec<Option<Py<PyAny>>>,
     temporal_exact: bool,
+    checks: Option<Py<RowChecks>>,
 }
 #[pymethods]
 impl Projection {
@@ -291,12 +327,12 @@ impl Projection {
         for decoder in self.decoders.iter().flatten() {
             visit.call(decoder)?;
         }
-        Ok(())
+        visit.call(&self.checks)
     }
     /// Build directly from the admitted descriptor. Never export names, OIDs or JSON
     /// column indices to Python just to pass those lists back to the native projector.
     #[new]
-    #[pyo3(signature=(description, factory, scalar, decoders, json, temporal_exact, identity_type=None))]
+    #[pyo3(signature=(description, factory, scalar, decoders, json, temporal_exact, identity_type=None, checks=None))]
     fn new(
         py: Python<'_>,
         description: &Description,
@@ -306,6 +342,7 @@ impl Projection {
         json: &Bound<'_, PyAny>,
         temporal_exact: bool,
         identity_type: Option<Py<PyType>>,
+        checks: Option<Py<RowChecks>>,
     ) -> Self {
         let layout = &description.layout;
         let shape = if scalar {
@@ -343,6 +380,7 @@ impl Projection {
             shape,
             decoders,
             temporal_exact,
+            checks,
         }
     }
 }
@@ -453,7 +491,8 @@ impl Projection {
                 }
                 let dict = PyDict::new(py);
                 for (key, cell) in keys.iter().zip(cells) {
-                    dict.set_item(key.bind(py), cell)?;
+                    let value = cell.into_pyobject(py)?;
+                    dict.set_item(key.bind(py), value)?;
                 }
                 if let Some(f) = factory {
                     f.bind(py).call((), Some(&dict))
@@ -482,6 +521,182 @@ impl Projection {
                     Ok(cell)
                 }
             },
+        }
+    }
+}
+
+/// A row with dynamic outputs passes a rule only to the cells that need one.
+struct CheckedCell<'a, V>(Cell<'a, V>, Option<&'a checks::Column>);
+
+impl<'py, V: ProjectCell> IntoPyObject<'py> for CheckedCell<'_, V> {
+    type Target = PyAny;
+    type Output = Bound<'py, PyAny>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        let Self(cell, check) = self;
+        let (plan, index) = (cell.plan, cell.index);
+        let value = cell.into_pyobject(py)?;
+        if let Some(check) = check {
+            plan.column_result(py, index, RowChecks::check(check, &value))?;
+        }
+        Ok(value)
+    }
+}
+
+impl RowBatch {
+    fn take_checked<'py, const OUTPUT: bool>(
+        &mut self,
+        py: Python<'py>,
+        plan: &Projection,
+        checks: &RowChecks,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if self.count == 0 {
+            return Err(PyStopIteration::new_err(()));
+        }
+        self.count = self.count.wrapping_sub(1);
+        if self.dense_remaining != 0 {
+            return plan.build_checked::<OUTPUT>(py, self.next_dense(), checks);
+        }
+        let compact = self
+            .compact
+            .as_mut()
+            .expect("remaining row belongs to a compact page");
+        let (value, last) = match compact
+            .pages
+            .front_mut()
+            .expect("count records every compact row")
+        {
+            TypedPage::Row(row) => (plan.build_checked::<OUTPUT>(py, row, checks), true),
+            TypedPage::Columns(len, columns) => {
+                let offset = compact.offset;
+                if offset == 0 {
+                    compact.required_nulls = checks
+                        .required
+                        .iter()
+                        .any(|&i| columns.get(i).is_some_and(Finished::has_nulls));
+                }
+                let value = if compact.required_nulls {
+                    plan.require_values(py, checks, |i| {
+                        columns.get(i).is_some_and(|c| c.is_null(offset))
+                    })
+                } else {
+                    Ok(())
+                };
+                (
+                    value.and_then(|()| {
+                        plan.build_compact_checked::<OUTPUT>(py, columns, offset, checks)
+                    }),
+                    offset.wrapping_add(1) == *len,
+                )
+            },
+        };
+        compact.advance(last);
+        value
+    }
+
+    fn extend_checked<const OUTPUT: bool>(
+        &mut self,
+        py: Python<'_>,
+        plan: &Projection,
+        checks: &RowChecks,
+        result: &Bound<'_, PyList>,
+    ) -> PyResult<bool> {
+        let start = std::time::Instant::now();
+        let mut stride = 1_usize;
+        while self.count != 0 {
+            for _ in 0..stride.min(self.count) {
+                result.append(self.take_checked::<OUTPUT>(py, plan, checks)?)?;
+            }
+            if start.elapsed() >= CONVERSION_SLICE {
+                break;
+            }
+            stride = stride.wrapping_mul(2).min(MAX_CLOCK_STRIDE);
+        }
+        Ok(self.count != 0)
+    }
+}
+
+impl Projection {
+    fn require_values(
+        &self,
+        py: Python<'_>,
+        checks: &RowChecks,
+        is_null: impl Fn(usize) -> bool,
+    ) -> PyResult<()> {
+        if let Some(index) = checks
+            .required
+            .iter()
+            .copied()
+            .find(|&index| is_null(index))
+        {
+            return self.column_result(py, index, Err(checks::null_field()));
+        }
+        Ok(())
+    }
+
+    fn build_checked<'py, const OUTPUT: bool>(
+        &self,
+        py: Python<'py>,
+        row: &mut [Option<Value>],
+        checks: &RowChecks,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.require_values(py, checks, |i| row.get(i).is_some_and(Option::is_none))?;
+        if !OUTPUT {
+            return self.build(py, row);
+        }
+        self.shape_row(
+            py,
+            row.iter_mut()
+                .zip(&checks.outputs)
+                .enumerate()
+                .map(|(index, (value, check))| {
+                    CheckedCell(
+                        Cell {
+                            plan: self,
+                            index,
+                            value: value.take(),
+                        },
+                        check.as_ref(),
+                    )
+                }),
+        )
+    }
+
+    fn build_compact_checked<'py, const OUTPUT: bool>(
+        &self,
+        py: Python<'py>,
+        columns: &[Finished],
+        row: usize,
+        checks: &RowChecks,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if OUTPUT {
+            self.shape_row(
+                py,
+                columns
+                    .iter()
+                    .zip(&checks.outputs)
+                    .enumerate()
+                    .map(|(index, (column, check))| {
+                        CheckedCell(
+                            Cell {
+                                plan: self,
+                                index,
+                                value: (column, row),
+                            },
+                            check.as_ref(),
+                        )
+                    }),
+            )
+        } else {
+            self.shape_row(
+                py,
+                columns.iter().enumerate().map(|(index, column)| Cell {
+                    plan: self,
+                    index,
+                    value: (column, row),
+                }),
+            )
         }
     }
 }

@@ -20,6 +20,12 @@ pub(crate) struct Network {
     pub(crate) prefix: u8,
 }
 impl NetworkKind {
+    pub(super) fn python_classes(self, py: Python<'_>) -> PyResult<Vec<Bound<'_, PyType>>> {
+        Ok(vec![
+            class(py, false, self)?.clone(),
+            class(py, true, self)?.clone(),
+        ])
+    }
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Inet => "inet",

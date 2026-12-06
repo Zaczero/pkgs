@@ -1,5 +1,5 @@
 //! Finite PostgreSQL timestamps. Normalize a zoned input before checking the database's range.
-use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyDateAccess as _, PyDateTime, PyDelta, PyDeltaAccess as _, PyDict, PyTimeAccess as _, PyType,
@@ -156,15 +156,10 @@ impl PgTimestamp {
     #[pyo3(signature=(**changes))]
     fn __replace__(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let (mut d, mut t) = (self.date(), self.time());
-        if let Some(changes) = changes {
-            for (k, v) in changes.iter() {
-                match k.extract::<&str>()? {
-                    "date" => d = *v.cast::<PgDate>()?.get(),
-                    "time" => t = *v.cast::<PgTime>()?.get(),
-                    _ => return Err(PyTypeError::new_err("unknown PgTimestamp field")),
-                }
-            }
-        }
+        crate::value_protocol::replace_fields!("PgTimestamp", changes, {
+            "date" => d via |v: &Bound<'_, PyAny>| -> PyResult<_> { Ok(*v.cast::<PgDate>()?.get()) },
+            "time" => t via |v: &Bound<'_, PyAny>| -> PyResult<_> { Ok(*v.cast::<PgTime>()?.get()) },
+        });
         Self::new(&d, &t)
     }
 }

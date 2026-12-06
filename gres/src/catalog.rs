@@ -11,7 +11,7 @@ pub(crate) use scalar::{Extension, Scalar};
 use crate::array::{ArrayElement, ElementType};
 use crate::failure::Failure;
 use crate::query;
-use crate::rows::bbox;
+use crate::rows::{Codec, bbox};
 use crate::wire::{TypeState, Wire};
 
 /// Base types supplied by the extensions whose native representation Gres understands.
@@ -72,6 +72,8 @@ pub(crate) struct Entry {
     pub(crate) oid: u32,
     #[pyo3(get)]
     pub(crate) parts: (String, String),
+    /// PostgreSQL assigns `pg_temp` only to the querying backend’s temporary schema.
+    own_temp_schema: bool,
     #[pyo3(get)]
     pub(crate) kind: String,
     #[pyo3(get)]
@@ -105,6 +107,10 @@ impl Entry {
 }
 #[pyo3::pymethods]
 impl Entry {
+    #[getter]
+    fn temporary_alias(&self) -> Option<(&'static str, &str)> {
+        self.own_temp_schema.then_some(("pg_temp", &self.parts.1))
+    }
     #[getter]
     pub(crate) fn scalar_oid(&self) -> Option<u32> {
         self.scalar.map(|s| s.oid)
@@ -242,7 +248,8 @@ impl Catalog {
                     dn.nspname, elem.typname, elem.typtype, COALESCE(elem.typreceive<>0 AND leaf.typreceive<>0,false), COALESCE(elem.typinput<>0,false), COALESCE(elem.typoutput<>0,false), COALESCE(elem.typsend<>0 AND leaf.typsend<>0,false),
                     CASE WHEN storage.typtype='c' THEN storage.oid WHEN leaf.typtype='c' THEN leaf.oid END,
                     CASE WHEN storage.typtype='e' THEN 'pg_catalog.text'::pg_catalog.regtype::pg_catalog.oid ELSE storage.oid END,
-                    COALESCE(r.rngsubtype,m.rngtypid), m.rngtypid IS NOT NULL
+                    COALESCE(r.rngsubtype,m.rngtypid), m.rngtypid IS NOT NULL,
+                    n.oid=pg_catalog.pg_my_temp_schema(), COALESCE(dn.oid=pg_catalog.pg_my_temp_schema(),false)
              FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
              JOIN pg_catalog.pg_type storage ON storage.oid=pg_catalog.pg_basetype(t.oid)
              LEFT JOIN pg_catalog.pg_type elem ON elem.oid=storage.typelem AND elem.typarray=storage.oid
@@ -297,7 +304,9 @@ impl Catalog {
                 Some(scalar),
                 child,
                 Some(multirange),
-            ]: [Option<String>; 26] = row
+                Some(own_temp_schema),
+                Some(element_own_temp_schema),
+            ]: [Option<String>; 28] = row
                 .try_into()
                 .map_err(|_| Failure::Protocol("wrong type catalog row width"))?
             else {
@@ -306,9 +315,14 @@ impl Catalog {
             let oid = oid
                 .parse()
                 .map_err(|_| Failure::Protocol("invalid type catalog OID"))?;
-            // Temporary types belong to one backend: a transaction pooler may serve the next
-            // transaction from another, and DISCARD TEMP or a pool reset drops them.
-            let temporary = schema.starts_with("pg_temp_") || schema.starts_with("pg_toast_temp_");
+            // The description also depends on the array element's namespace: a persistent
+            // domain can wrap a temporary array. DISCARD TEMP drops such dependents too, and
+            // a transaction pooler may serve the next transaction from another backend.
+            let is_temporary = |namespace: &str| {
+                namespace.starts_with("pg_temp_") || namespace.starts_with("pg_toast_temp_")
+            };
+            let temporary =
+                is_temporary(&schema) || domain_schema.as_deref().is_some_and(is_temporary);
             let storage = scalar
                 .parse()
                 .map_err(|_| Failure::Protocol("invalid scalar storage OID"))?;
@@ -346,6 +360,7 @@ impl Catalog {
             let entry = Entry {
                 oid,
                 parts: (schema, name),
+                own_temp_schema: own_temp_schema == "t",
                 kind,
                 io: TypeIo {
                     text_input: input == "t",
@@ -364,24 +379,28 @@ impl Catalog {
                 ) {
                     (None, None, None, None, None, None) => None,
                     (Some(e), Some(d), Some(base), Some(namespace), Some(name), Some(kind)) => {
+                        let wire = ElementType {
+                            spatial,
+                            extension,
+                            declared: e
+                                .parse()
+                                .map_err(|_| Failure::Protocol("invalid array element OID"))?,
+                            base: base.parse().map_err(|_| {
+                                Failure::Protocol("invalid array element base type")
+                            })?,
+                            delimiter: d
+                                .parse()
+                                .map_err(|_| Failure::Protocol("invalid array delimiter"))?,
+                        };
                         Some(ArrayElement {
-                            wire: ElementType {
-                                spatial,
-                                extension,
-                                declared: e
-                                    .parse()
-                                    .map_err(|_| Failure::Protocol("invalid array element OID"))?,
-                                base: base.parse().map_err(|_| {
-                                    Failure::Protocol("invalid array element base type")
-                                })?,
-                                delimiter: d
-                                    .parse()
-                                    .map_err(|_| Failure::Protocol("invalid array delimiter"))?,
-                            },
+                            wire,
                             modifier: modifier
                                 .parse()
                                 .map_err(|_| Failure::Protocol("invalid element type modifier"))?,
                             name: std::sync::Arc::new((namespace, name)),
+                            own_temp_schema: element_own_temp_schema == "t",
+                            tuple_axes: record.is_none()
+                                && !wire.codec().is_some_and(Codec::accepts_tuple),
                             kind,
                             io: TypeIo {
                                 text_input: elem_input == "t",

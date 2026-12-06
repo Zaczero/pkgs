@@ -9,6 +9,16 @@ use tokio::io::AsyncWriteExt as _;
 
 use crate::bindings::BatchSlots;
 use crate::failure::Failure;
+
+fn label_packing_error(error: &PyErr, py: Python<'_>, index: usize) -> PyResult<()> {
+    if error
+        .value(py)
+        .is_instance(&py.import("gres.errors")?.getattr("Error")?)?
+    {
+        error.value(py).setattr("_batch_index", index)?;
+    }
+    Ok(())
+}
 use crate::query::Description;
 use crate::wire::Wire;
 
@@ -179,6 +189,7 @@ impl Group {
                 Ok(false) => break,
                 Err(error) => {
                     bytes.truncate(start);
+                    label_packing_error(&error, py, self.count)?;
                     pending = Some(error);
                     break;
                 },
@@ -250,7 +261,11 @@ impl Group {
                                 )?));
                         completed = completed.wrapping_add(1);
                     },
-                    b'E' => error = Some(Failure::server(&reader.payload(len).await?)?),
+                    b'E' => {
+                        error = Some(
+                            Failure::server(&reader.payload(len).await?)?.at_batch_index(completed),
+                        );
+                    },
                     b'Z' if len == 1 => {
                         let status = reader.read_status(len).await?;
                         if let Some(err) = error {
