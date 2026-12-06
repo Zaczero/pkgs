@@ -2,6 +2,7 @@ import asyncio
 import importlib.metadata
 import os
 import socket
+import struct
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -1309,6 +1310,179 @@ async def test_http1_rejects_control_bytes_in_raw_chunked_trailer() -> None:
             # A malformed trailer arrives after request dispatch, so the
             # transport closes rather than fabricating a second response.
             assert await asyncio.wait_for(reader.read(), timeout=5) == b''
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+@pytest.mark.parametrize('watch', [False, True], ids=['no-receive', 'receive'])
+@pytest.mark.parametrize('framing', ['none', 'buffered', 'fixed', 'chunked'])
+@pytest.mark.parametrize('disconnect', ['fin', 'rst'])
+async def test_http1_disconnect_after_complete_request(
+    framing: str, watch: bool, disconnect: str
+) -> None:
+    ready = asyncio.Event()
+    cancelled = asyncio.Event()
+    disconnected = asyncio.Event()
+    admitted = asyncio.Event()
+    events = []
+
+    async def app(scope, receive, send):
+        async def watch_receive():
+            assert (await receive())['type'] == 'http.disconnect'
+            events.append('disconnect')
+            disconnected.set()
+
+        admitted.set()
+        if watch or framing != 'none':
+            await read_http_request_body(receive)
+        observer = asyncio.create_task(watch_receive()) if watch else None
+        try:
+            # Give the watcher a turn to enter receive() before closing the connection.
+            await asyncio.sleep(0)
+            ready.set()
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            events.append('cancelled')
+            raise
+        finally:
+            if observer is not None:
+                observer.cancel()
+                with suppress(asyncio.CancelledError):
+                    await observer
+            cancelled.set()
+
+    payload = b'payload'
+    head = (
+        b'GET' if framing == 'none' else b'POST'
+    ) + b' / HTTP/1.1\r\nHost: localhost\r\n'
+    if framing in ('buffered', 'fixed'):
+        head += b'Content-Length: 7\r\n'
+    elif framing == 'chunked':
+        head += b'Transfer-Encoding: chunked\r\n'
+        payload = b'7\r\npayload\r\n0\r\n\r\n'
+    head += b'\r\n'
+    if framing == 'buffered':
+        head += payload
+
+    async with running_server(
+        app, Config(port=0, lifespan='off', timeout_graceful_shutdown=0.1)
+    ) as server:
+        loop = asyncio.get_running_loop()
+        with socket.socket() as sock:
+            sock.setblocking(False)
+            async with asyncio.timeout(1):
+                await loop.sock_connect(sock, ('127.0.0.1', server_port(server)))
+                await loop.sock_sendall(sock, head)
+                if framing in ('fixed', 'chunked'):
+                    await admitted.wait()
+                    await loop.sock_sendall(sock, payload)
+                await ready.wait()
+            if disconnect == 'fin':
+                sock.shutdown(socket.SHUT_WR)
+            else:
+                linger = struct.pack('HH' if sys.platform == 'win32' else 'ii', 1, 0)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+        async with asyncio.timeout(1):
+            if watch:
+                await disconnected.wait()
+            await cancelled.wait()
+
+    assert events == (['disconnect', 'cancelled'] if watch else ['cancelled'])
+
+
+async def test_http1_fin_cancels_while_response_write_is_blocked() -> None:
+    cancelled = asyncio.Event()
+    body = b'x' * (16 * 1024 * 1024)
+
+    async def app(scope, receive, send):
+        try:
+            await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+            await send({'type': 'http.response.body', 'body': body, 'more_body': True})
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async with running_server(
+        app, Config(port=0, lifespan='off', timeout_graceful_shutdown=0.1)
+    ) as server:
+        loop = asyncio.get_running_loop()
+        with socket.socket() as sock:
+            # Keep the response larger than both TCP buffers. Seeing the status
+            # byte proves the write began; not reading further leaves it blocked.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            sock.setblocking(False)
+            async with asyncio.timeout(2):
+                await loop.sock_connect(sock, ('127.0.0.1', server_port(server)))
+                await loop.sock_sendall(
+                    sock, b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n'
+                )
+                assert await loop.sock_recv(sock, 1) == b'H'
+                sock.shutdown(socket.SHUT_WR)
+                await cancelled.wait()
+
+
+async def test_http1_does_not_treat_pipelined_bytes_as_disconnect() -> None:
+    first_started = asyncio.Event()
+    second_queued = asyncio.Event()
+
+    async def app(scope, receive, send):
+        path = scope['path']
+        if path == '/first':
+            first_started.set()
+            await second_queued.wait()
+            assert (await receive())['type'] == 'http.request'
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(receive(), timeout=0.05)
+        await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+        await send({'type': 'http.response.body', 'body': path.encode()})
+
+    async with running_server(app, Config(port=0, lifespan='off')) as server:
+        reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
+        try:
+            async with asyncio.timeout(5):
+                writer.write(b'GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                await writer.drain()
+                await first_started.wait()
+                writer.write(b'GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                await writer.drain()
+                second_queued.set()
+                assert (await read_http1_response(reader))[2] == b'/first'
+                assert (await read_http1_response(reader))[2] == b'/second'
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+@pytest.mark.skipif(
+    sys.platform == 'win32', reason='h2corn Unix listeners require Unix'
+)
+async def test_http1_unix_disconnect_after_complete_request(
+    unix_socket_dir: Path,
+) -> None:
+    ready = asyncio.Event()
+    disconnected = asyncio.Event()
+
+    async def app(scope, receive, send):
+        await read_http_request_body(receive)
+        ready.set()
+        assert (await receive())['type'] == 'http.disconnect'
+        disconnected.set()
+
+    path = unix_socket_dir / 'disconnect.sock'
+    config = Config(
+        bind=(f'unix:{path}',), lifespan='off', timeout_graceful_shutdown=0.1
+    )
+    async with running_server(app, config):
+        _, writer = await asyncio.open_unix_connection(path)
+        try:
+            async with asyncio.timeout(2):
+                writer.write(b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                await writer.drain()
+                await ready.wait()
+                writer.write_eof()
+                await disconnected.wait()
         finally:
             writer.close()
             await writer.wait_closed()

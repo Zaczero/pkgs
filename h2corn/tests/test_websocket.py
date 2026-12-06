@@ -896,6 +896,36 @@ async def test_websocket_rfc8441_echo_round_trip() -> None:
     assert echoed == 'echo:hello'
 
 
+async def test_http1_websocket_disconnect_before_accept() -> None:
+    ready = asyncio.Event()
+    disconnected = asyncio.Event()
+
+    async def app(scope, receive, send):
+        assert (await receive())['type'] == 'websocket.connect'
+        ready.set()
+        assert await receive() == {'type': 'websocket.disconnect', 'code': 1006}
+        disconnected.set()
+
+    async with running_server(
+        app, Config(port=0, lifespan='off', timeout_graceful_shutdown=0.1)
+    ) as server:
+        _, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
+        try:
+            async with asyncio.timeout(2):
+                writer.write(
+                    b'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n'
+                    b'Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
+                    b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'
+                )
+                await writer.drain()
+                await ready.wait()
+                writer.write_eof()
+                await disconnected.wait()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
 async def test_http1_websocket_upgrade_round_trip() -> None:
     from fastapi import FastAPI, WebSocket
 

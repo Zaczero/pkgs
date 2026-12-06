@@ -1,5 +1,7 @@
 mod buffered;
 
+use std::future::poll_fn;
+use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -91,27 +93,25 @@ pub(crate) async fn run_asgi_http_request<T>(
     admission: RequestAdmission,
     transport: &mut T,
     response_log: &mut ResponseLogState,
+    peer_lost: impl Future<Output = io::Error> + Send,
 ) -> Result<(), H2CornError>
 where
     T: HttpResponseTransport,
 {
     let send_state = transport.new_http_send_state();
-    let started = start_asgi_http_request(ctx, request_body, admission, send_state);
-    drive_http_request(started, transport, response_log).await
-}
-
-pub(crate) async fn drive_http_request<T, F>(
-    started: RunningHttpRequest<F>,
-    transport: &mut T,
-    response_log: &mut ResponseLogState,
-) -> Result<(), H2CornError>
-where
-    T: HttpResponseTransport,
-    F: Future<Output = Result<(), H2CornError>> + Send,
-{
-    let RunningHttpRequest { state, app_task } = started;
+    let RunningHttpRequest { state, app_task } =
+        start_asgi_http_request(ctx, request_body, admission, send_state);
     tokio::pin!(app_task);
-    drive_pinned_http_request(state, app_task.as_mut(), transport, response_log).await
+    // The response future owns the send buffer. On peer loss its drop
+    // resolves pending no-body/single-body receives before the app future
+    // goes out of scope and queues Python task cancellation.
+    let response = drive_pinned_http_request(state, app_task.as_mut(), transport, response_log);
+    tokio::pin!(response, peer_lost);
+    poll_fn(|cx| match response.as_mut().poll(cx) {
+        Poll::Ready(result) => Poll::Ready(result),
+        Poll::Pending => peer_lost.as_mut().poll(cx).map(|err| Err(err.into())),
+    })
+    .await
 }
 
 pub(crate) async fn drive_pinned_http_request<T, F>(
@@ -186,11 +186,20 @@ where
             break;
         }
 
-        tokio::select! {
-            maybe_event = send_buffer.wait_ready() => {
-                let Some(event) = maybe_event else {
-                    break;
-                };
+        // Completion owns draining every already-admitted send below.
+        // Looking at the app first avoids an extra buffer wait when the
+        // common single-body response and app return arrive together.
+        let next = {
+            let outbound = send_buffer.wait_ready();
+            tokio::pin!(outbound);
+            poll_fn(|cx| match app_task.as_mut().poll(cx) {
+                Poll::Ready(result) => Poll::Ready(Err(result)),
+                Poll::Pending => outbound.as_mut().poll(cx).map(Ok),
+            })
+            .await
+        };
+        match next {
+            Ok(Some(event)) => {
                 if let Err(err) =
                     apply_admitted_http_event(response, transport, actions, response_log, event)
                         .await
@@ -200,11 +209,18 @@ where
                         Poll::Ready(Err(app_error)) => app_error,
                         Poll::Ready(Ok(())) | Poll::Pending => err,
                     };
-                    return finalize_response(response, transport, actions, response_log, Err(error))
-                        .await;
+                    return finalize_response(
+                        response,
+                        transport,
+                        actions,
+                        response_log,
+                        Err(error),
+                    )
+                    .await;
                 }
-            }
-            app_result = app_task.as_mut() => {
+            },
+            Ok(None) => break,
+            Err(app_result) => {
                 return finish_response(
                     response,
                     send_buffer,
@@ -214,7 +230,7 @@ where
                     response_log,
                 )
                 .await;
-            }
+            },
         }
     }
 

@@ -2,13 +2,16 @@ mod http;
 mod parse;
 mod websocket;
 
+use std::future::poll_fn;
+use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncWriteExt as _, BufWriter};
+use tokio::io::{AsyncRead, AsyncWriteExt as _, BufWriter, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
 use crate::async_util::{linger_close, send_best_effort};
@@ -317,7 +320,7 @@ where
                     admission,
                     meta: *meta,
                     shutdown: context.shutdown,
-                    receive_signal: None,
+                    receive_signal: Some(Arc::new(crate::bridge::RequestInputShared::default())),
                 },
                 key,
                 reader,
@@ -455,6 +458,7 @@ where
                 admission,
                 &mut transport,
                 || 0,
+                watch_peer(reader, buffer),
             )
             .await?;
             return Ok(transport.persistence(persistence));
@@ -500,6 +504,7 @@ where
             admission,
             transport,
             move || read_body_bytes,
+            watch_peer(reader, buffer),
         )
         .await?;
         return Ok(transport.persistence(persistence));
@@ -523,6 +528,7 @@ where
                     .as_ref()
                     .map_or(0, RequestBodyCounter::load)
             },
+            std::future::pending(),
         ));
         // Start request ownership before polling a buffered body parser that
         // can reject synchronously. This is one poll, not a scheduler yield:
@@ -564,27 +570,29 @@ where
                     body_future.as_mut().await.map(|()| ((), ()))
                 }
                 body_result = body_future.as_mut() => {
-                    match body_result {
-                        Ok(()) => app_future.as_mut().await.map(|()| ((), ())),
-                        Err(err) => {
-                            // Closing the sole producer makes an application
-                            // already suspended in receive() observe
-                            // `http.disconnect`. Wait only until that event has
-                            // been queued to its loop, then dropping the app
-                            // future queues cancellation behind the resolution.
-                            // An app not awaiting receive is cancelled
-                            // immediately; no peer-controlled grace timer or
-                            // leaked connection task exists.
-                            drop(body_future);
-                            drop(tx);
-                            disconnect.wait_app_started().await;
-                            if let Some(pending) = disconnect.pending_resolution() {
-                                pending.wait().await;
-                            }
-                            drop(app_future);
-                            Err(err)
-                        }
+                    // The body parser has released its exclusive read borrow.
+                    drop(body_future);
+                    let err = match body_result {
+                        Ok(()) => tokio::select! {
+                            biased;
+                            result = app_future.as_mut() => {
+                                drop(app_future);
+                                return result.map(|()| transport.persistence(persistence));
+                            },
+                            err = watch_peer(reader, buffer) => err.into(),
+                        },
+                        Err(err) => err,
+                    };
+                    // Closing the sole producer queues `http.disconnect` for
+                    // a pending receive before dropping the app future queues
+                    // cancellation. An app not receiving needs no grace timer.
+                    drop(tx);
+                    disconnect.wait_app_started().await;
+                    if let Some(pending) = disconnect.pending_resolution() {
+                        pending.wait().await;
                     }
+                    drop(app_future);
+                    Err(err)
                 }
             },
         }
@@ -618,6 +626,38 @@ fn take_buffered_request_body(
         return Ok(None);
     }
     Ok(Some(buffer.split_to(len).freeze()))
+}
+
+/// Observe EOF or a transport error while no request body owns the reader.
+/// Read ahead at most one byte: once a subsequent request is waiting, leave
+/// it and the rest of the socket queue to the next parser (TCP backpressure).
+/// Short reads clear Tokio's cached readiness on epoll/kqueue, so a serial GET
+/// arms the existing read waker without another receive syscall.
+fn watch_peer<'a, R>(
+    reader: &'a mut R,
+    buffer: &'a mut BytesMut,
+) -> impl Future<Output = io::Error> + 'a
+where
+    R: AsyncRead + Unpin,
+{
+    poll_fn(|cx| {
+        if !buffer.is_empty() {
+            return Poll::Pending;
+        }
+        let mut next = [0];
+        let mut read = ReadBuf::new(&mut next);
+        match Pin::new(&mut *reader).poll_read(cx, &mut read) {
+            Poll::Ready(Ok(())) if read.filled().is_empty() => {
+                Poll::Ready(io::ErrorKind::UnexpectedEof.into())
+            },
+            Poll::Ready(Ok(())) => {
+                buffer.extend_from_slice(read.filled());
+                Poll::Pending
+            },
+            Poll::Ready(Err(error)) => Poll::Ready(error),
+            Poll::Pending => Poll::Pending,
+        }
+    })
 }
 
 async fn read_request_body<R>(

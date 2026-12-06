@@ -346,6 +346,7 @@ async fn handle_http_request(
         task.admission,
         &mut transport,
         move || body_bytes_read.as_ref().map_or(0, RequestBodyCounter::load),
+        std::future::pending(),
     )
     .await
 }

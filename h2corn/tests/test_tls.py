@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import socket
 import ssl
+import struct
 import subprocess
 import sys
 import textwrap
@@ -189,6 +191,66 @@ async def tls_h2_request(
         writer.close()
         with suppress(ConnectionResetError, ConnectionAbortedError, ssl.SSLError):
             await writer.wait_closed()
+
+
+@pytest.mark.parametrize('close_mode', ['fin', 'rst', 'close-notify'])
+async def test_tls_http1_disconnect_after_complete_request(
+    tmp_path: Path, close_mode: str
+) -> None:
+    ready = asyncio.Event()
+    disconnected = asyncio.Event()
+
+    async def app(scope, receive, send):
+        assert (await receive())['type'] == 'http.request'
+        ready.set()
+        assert (await receive())['type'] == 'http.disconnect'
+        disconnected.set()
+
+    cert, key = write_self_signed_cert(tmp_path)
+    server_config = Config(
+        port=0,
+        certfile=cert,
+        keyfile=key,
+        lifespan='off',
+        timeout_graceful_shutdown=0.1,
+    )
+    context = client_context(cert, alpn=['http/1.1'])
+    async with running_server(app, server_config) as server:
+        loop = asyncio.get_running_loop()
+        with socket.socket() as sock:
+            sock.setblocking(False)
+            incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+            tls = context.wrap_bio(incoming, outgoing, server_hostname='localhost')
+            async with asyncio.timeout(2):
+                await loop.sock_connect(sock, ('127.0.0.1', server_port(server)))
+                while True:
+                    try:
+                        tls.do_handshake()
+                    except ssl.SSLWantReadError:
+                        if data := outgoing.read():
+                            await loop.sock_sendall(sock, data)
+                        received = await loop.sock_recv(sock, 65536)
+                        assert received, 'TLS transport closed during handshake'
+                        incoming.write(received)
+                    else:
+                        tls.write(b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                        await loop.sock_sendall(sock, outgoing.read())
+                        break
+                await ready.wait()
+                if close_mode == 'close-notify':
+                    # Wait for the ASGI notice while TCP itself stays open.
+                    with suppress(ssl.SSLWantReadError):
+                        tls.unwrap()
+                    await loop.sock_sendall(sock, outgoing.read())
+                elif close_mode == 'fin':
+                    sock.shutdown(socket.SHUT_WR)
+                else:
+                    linger = struct.pack(
+                        'HH' if sys.platform == 'win32' else 'ii', 1, 0
+                    )
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+                    sock.close()
+                await disconnected.wait()
 
 
 async def test_tls_http2_alpn_round_trip(tmp_path: Path) -> None:

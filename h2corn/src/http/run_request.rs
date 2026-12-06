@@ -1,3 +1,5 @@
+use std::io;
+
 use crate::error::H2CornError;
 use crate::http::app::{HttpRequestBody, run_asgi_http_request};
 use crate::http::response::HttpResponseTransport;
@@ -10,6 +12,7 @@ pub(crate) async fn run_http_request<T, F>(
     admission: RequestAdmission,
     transport: &mut T,
     read_body_bytes: F,
+    peer_lost: impl Future<Output = io::Error> + Send,
 ) -> Result<(), H2CornError>
 where
     T: HttpResponseTransport,
@@ -22,6 +25,7 @@ where
         admission,
         transport,
         &mut access_log.response,
+        peer_lost,
     )
     .await
 }

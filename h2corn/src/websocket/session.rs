@@ -210,6 +210,11 @@ impl EncodedWebSocketFrame {
 pub(crate) trait WebSocketHandshakeTransport: HttpResponseTransport {
     fn accept_status(&self) -> HttpStatusCode;
 
+    /// A multiplexed transport handles peer loss at its connection owner.
+    fn watch_handshake_peer(&mut self) -> impl Future<Output = std::io::Error> + Send {
+        std::future::pending()
+    }
+
     async fn send_empty_response(&mut self, status: HttpStatusCode) -> Result<(), H2CornError>;
 
     async fn send_internal_error_response(&mut self) -> Result<(), H2CornError> {
@@ -360,12 +365,12 @@ where
     let keep_alive = config.websocket.keep_alive;
 
     let shutdown = context.shutdown.clone();
+    let receive_signal = context.receive_signal.clone();
     let mut running_app = start_websocket_app(context, inbound_byte_capacity);
 
-    let first =
-        match with_optional_timeout(timeout_handshake, receive_handshake_event(&mut running_app))
-            .await
-        {
+    let first = tokio::select! {
+        biased;
+        first = with_optional_timeout(timeout_handshake, receive_handshake_event(&mut running_app)) => match first {
             Ok(result) => match result {
                 Ok(first) => first,
                 Err(err) => {
@@ -381,7 +386,22 @@ where
                 )
                 .await;
             },
-        };
+        },
+        error = transport.watch_handshake_peer() => {
+            running_app.close_outbound();
+            running_app.recv_tx.disconnect(crate::bridge::WebSocketDisconnect {
+                code: close_code::ABNORMAL_CLOSURE,
+                reason: BytesStr::default(),
+            });
+            if let Some(signal) = &receive_signal
+                && let Some(pending) = signal.pending_resolution()
+            {
+                pending.wait().await;
+            }
+            running_app.task.abort();
+            return Err(error.into());
+        },
+    };
     match first {
         HandshakeEvent::Accept {
             subprotocol,
