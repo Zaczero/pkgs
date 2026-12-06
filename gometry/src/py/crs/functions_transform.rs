@@ -978,7 +978,7 @@ mod tests {
                     (expected_rows,)
                 );
                 assert!(
-                    !col.getattr("flags")
+                    col.getattr("flags")
                         .expect("column flags")
                         .getattr("writeable")
                         .expect("writable flag")

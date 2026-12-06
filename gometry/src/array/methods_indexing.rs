@@ -808,7 +808,7 @@ impl PyGeometryArray {
         })?;
         let values = crate::collect_py_iter(values, Ok)?;
         if positions.len() != values.len() {
-            return Err(GeometryError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "positions length {} does not match values length {}",
                 positions.len(),
                 values.len()

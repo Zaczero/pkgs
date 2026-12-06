@@ -819,8 +819,7 @@ pub(crate) fn initialize_python() {
             .contains("gometry._lib")
             .expect("query sys.modules in embedded Python")
         {
-            let native =
-                PyModule::new(py, "gometry._lib").expect("create in-process gometry._lib");
+            let native = PyModule::new(py, "gometry._lib").expect("create in-process gometry._lib");
             crate::lib(&native).expect("initialize in-process gometry._lib");
             modules
                 .set_item("gometry._lib", native)
