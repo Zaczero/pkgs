@@ -355,7 +355,13 @@ class Executor(SessionResource):
         adapters: Sequence[Binding] | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> AsyncGenerator[AsyncIterator[bytes], None]:
-        """Stream the bytes of a single COPY TO STDOUT statement within an async context."""
+        """Stream raw bytes from one COPY TO STDOUT statement within an async context.
+
+        Chunks may split rows. Binary output includes the PostgreSQL binary COPY
+        header, tuple framing, and trailer. For typed query results, use
+        [`stream`][gres.Executor.stream] for Python rows or
+        [`stream_arrow`][gres.Executor.stream_arrow] for Arrow record batches.
+        """
         with self._observe('copy_out'):
 
             async def start(

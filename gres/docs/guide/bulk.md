@@ -142,6 +142,11 @@ Gres buffers one source batch at a time; keep batch buffers immutable until the 
 
 ## COPY input and output
 
+Use [`stream`](#stream-query-results) to export typed Python rows from a `SELECT`,
+or [`stream_arrow`](#stream-arrow-record-batches) to export Arrow record batches.
+[`copy_out`][gres.Executor.copy_out] is for consumers that expect PostgreSQL's
+raw COPY format, such as a file or another database's `COPY FROM STDIN`.
+
 ```python
 # Partial: source and target are open connections, and station exists in both databases.
 async with source.copy_out('COPY station TO STDOUT (FORMAT binary)') as chunks:
@@ -149,7 +154,7 @@ async with source.copy_out('COPY station TO STDOUT (FORMAT binary)') as chunks:
 ```
 
 - `copy_in(sql, chunks)` feeds an iterable or async iterable of byte buffers to `COPY ... FROM STDIN` (pulled on demand; chunks may split rows or UTF-8 characters). A producer exception aborts the `COPY` and re-raises.
-- `copy_out(sql)` yields owning `bytes` chunks. Exiting early drains a bounded amount or discards the connection; pass `timeout=` only to bound the whole export.
+- `copy_out(sql)` yields owning `bytes` chunks that may split rows. In binary format, the stream includes the PostgreSQL binary COPY header, tuple framing, and trailer. Exiting early drains a bounded amount or discards the connection; pass `timeout=` only to bound the whole export.
 - `COPY` rejects bound parameters; substitute identifiers and constants with `Identifier`, `Query`, and `Literal` (e.g. `copy_out('COPY (SELECT $n::int) TO STDOUT', {'n': Literal(7)})`; `copy_in` accepts the same via `params=`).
 
 ### Export JSON with COPY
