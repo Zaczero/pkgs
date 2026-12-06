@@ -377,15 +377,15 @@ pub fn bad_manual_borrowed_wrapper<'py>(value: &Bound<'py, PyAny>) -> Bound<'py,
 }
 
 pub struct WriterState {
-    writer: PyResult<std::ptr::NonNull<ffi::PyBytesWriter>>,
+    writer: PyResult<std::ptr::NonNull<ffi::compat::PyBytesWriter>>,
 }
 
 pub fn bad_consumed_writer_from_state(state: WriterState) {
     let state = std::mem::ManuallyDrop::new(state);
     match unsafe { std::ptr::read(&state.writer) } {
         Ok(writer) => unsafe {
-            ffi::PyBytesWriter_Finish(writer.as_ptr());
-            ffi::PyBytesWriter_Discard(writer.as_ptr());
+            ffi::compat::PyBytesWriter_Finish(writer.as_ptr());
+            ffi::compat::PyBytesWriter_Discard(writer.as_ptr());
         },
         Err(_) => {},
     }
@@ -396,9 +396,9 @@ pub fn good_alternative_writer_from_state(state: WriterState, finish: bool) {
     match unsafe { std::ptr::read(&state.writer) } {
         Ok(writer) => unsafe {
             if finish {
-                ffi::PyBytesWriter_Finish(writer.as_ptr());
+                ffi::compat::PyBytesWriter_Finish(writer.as_ptr());
             } else {
-                ffi::PyBytesWriter_Discard(writer.as_ptr());
+                ffi::compat::PyBytesWriter_Discard(writer.as_ptr());
             }
         },
         Err(_) => {},
@@ -406,20 +406,20 @@ pub fn good_alternative_writer_from_state(state: WriterState, finish: bool) {
 }
 
 pub struct WriterPair {
-    first: std::cell::Cell<*mut ffi::PyBytesWriter>,
-    second: *mut ffi::PyBytesWriter,
+    first: std::cell::Cell<*mut ffi::compat::PyBytesWriter>,
+    second: *mut ffi::compat::PyBytesWriter,
 }
 
 impl WriterPair {
-    fn as_ptr(&self) -> *mut ffi::PyBytesWriter {
+    fn as_ptr(&self) -> *mut ffi::compat::PyBytesWriter {
         self.first.replace(self.second)
     }
 }
 
 pub fn good_distinct_writer_getter(pair: WriterPair) {
     unsafe {
-        ffi::PyBytesWriter_Finish(pair.as_ptr());
-        ffi::PyBytesWriter_Discard(pair.as_ptr());
+        ffi::compat::PyBytesWriter_Finish(pair.as_ptr());
+        ffi::compat::PyBytesWriter_Discard(pair.as_ptr());
     }
 }
 
