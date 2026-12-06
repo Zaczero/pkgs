@@ -9,7 +9,12 @@
 </p>
 
 <p align="center">
-  Built in Rust, with HTTP/2, HTTP/1.1, WebSockets, direct TLS, and gRPC.
+  Built in Rust. Ready for HTTP/2, HTTP/1.1, WebSockets, direct TLS, and gRPC.
+</p>
+
+<p align="center">
+  Up to <strong>36× the throughput</strong> of Uvicorn, Hypercorn, and Gunicorn.
+  <a href="https://h2corn.monicz.dev/benchmarks/">Explore the benchmarks</a>.
 </p>
 
 <p align="center">
@@ -49,7 +54,7 @@ pip install h2corn
 
 ## Quickstart
 
-Start an ASGI 3 application with `h2corn module:app`. To try it locally, install [FastAPI](https://fastapi.tiangolo.com/) (`pip install fastapi` or `uv add fastapi`) and save this as `hello.py`:
+Run any ASGI 3 callable with `h2corn module:app`, or save this [FastAPI](https://fastapi.tiangolo.com/) app (`pip install fastapi`):
 
 ```python
 # hello.py
@@ -67,13 +72,13 @@ async def index():
 h2corn hello:app
 ```
 
-Open <http://127.0.0.1:8000/> to see `{"message":"hello from h2corn"}`. Add `--reload` to restart the development server when files change.
+Listens on `127.0.0.1:8000` by default; add `--reload` for local development.
 
 For production, place h2corn behind a TLS-terminating reverse proxy over a private `h2c` upstream ([proxy recipes](https://h2corn.monicz.dev/guide/proxy/)) or [terminate TLS directly](https://h2corn.monicz.dev/guide/tls/). Moving from Uvicorn, Hypercorn, or Gunicorn? See [Migrating](https://h2corn.monicz.dev/migrating/).
 
 ## Benchmarks
 
-For an HTTP/1.1 text response from the same [Starlette](https://www.starlette.io/) app over loopback TCP, h2corn served a median of **116,913 requests/s** with one worker on standard `asyncio`: **10×** [Gunicorn](https://gunicorn.org/), **15×** [Uvicorn](https://www.uvicorn.org/), and **36×** [Hypercorn](https://hypercorn.readthedocs.io/).
+Serving the same [Starlette](https://www.starlette.io/) application on one worker, h2corn delivered **116,913 req/s** — **10×** [Gunicorn](https://gunicorn.org/), **15×** [Uvicorn](https://www.uvicorn.org/), and **36×** [Hypercorn](https://hypercorn.readthedocs.io/).
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="bench/results/plots/benchmark_http_1_get_1_worker-loopback-narrow-dark.svg">
@@ -82,7 +87,7 @@ For an HTTP/1.1 text response from the same [Starlette](https://www.starlette.io
   <img src="bench/results/plots/benchmark_http_1_get_1_worker-loopback.svg" alt="One-worker HTTP/1.1 text-response comparison: request rate, latency percentiles, and sampled deployment memory for h2corn, Gunicorn, Uvicorn, and Hypercorn.">
 </picture>
 
-See [Benchmarks](https://h2corn.monicz.dev/benchmarks/) for the test environment, how the results were measured, and the HTTP/2, streaming, WebSocket, and gRPC comparisons.
+See [Benchmarks](https://h2corn.monicz.dev/benchmarks/) for the full environment, methodology, HTTP/2, streaming, WebSockets, and gRPC comparisons.
 
 ## Support
 

@@ -599,9 +599,7 @@ def _public_copy(
         factor, peers = copy_gain
         copy_head = f'<strong>{factor} the binary COPY speed</strong> of {peers}'
         copy_note = f' ({factor} the speed of {peers})'
-    headline = (
-        f'In local PostgreSQL benchmarks, Gres delivered {pool_head} and {copy_head}.'
-    )
+    headline = f'Gres delivered {pool_head} and {copy_head}.'
 
     fetch = _typical(by_key['large-fetch'])['gres']
     growth = statistics.median(memory['gres'])

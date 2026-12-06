@@ -26,7 +26,7 @@
 
 ---
 
-- **Install one package** — self-contained wheels for geometry,
+- **One package for a specialist stack** — self-contained wheels for geometry,
   CRS transforms, [H3](https://h3geo.org/)/[S2](https://s2geometry.io/),
   geohash/tile keys, and spatial indexing — no system libraries to install
 - **Curves and measures stay distinct** — measure the paths retained by the
@@ -49,8 +49,8 @@
 - **Grids and indexes on one geometry type** — H3, S2, geohash, and XYZ tiles
   share a typed `CellArray`; spatial indexes keep bounding-box `candidates`
   separate from exact `query`
-- **Type-check geometry code** — stubs describe accepted input and result types,
-  and structured exceptions distinguish parse, CRS, and geometry errors
+- **Typed** — stubs, narrowed signatures, public cross-grid protocols, and a
+  structured exception hierarchy
 - **Apache-2.0 OR MIT** · [Python compatibility](https://gometry.monicz.dev/about/compatibility/)
 
 ## Installation
@@ -89,8 +89,7 @@ print(area_km2)  # 8217.7 km²
 print(planar_area)  # 1.0000 degree²
 ```
 
-Pass an array of points to test them all at once. `contains` returns one NumPy
-boolean per point:
+Arrays return NumPy ndarrays instead of Python-object lists:
 
 ```python
 import gometry as gm
@@ -103,7 +102,7 @@ print(type(mask).__name__, mask.tolist())  # ndarray [True, False]
 ## Benchmarks
 
 <!-- benchmark-takeaway:start -->
-For 1,000 bounding-box queries against 10,000 indexed polygons, **gometry was faster than Shapely** on the test host. The median paired Shapely-to-gometry time ratio was 1.83×.
+With 10,000 indexed polygons, **gometry answered candidate queries faster than Shapely**. For a batch of 1,000 bounding-box queries, the median paired Shapely/gometry time ratio was 1.83×.
 <!-- benchmark-takeaway:end -->
 
 <picture>
@@ -114,11 +113,9 @@ For 1,000 bounding-box queries against 10,000 indexed polygons, **gometry was fa
 These queries return bounding-box candidates, not exact predicate matches.
 [See the paired comparisons and uncertainty for this and other workloads](https://gometry.monicz.dev/benchmarks/).
 
-<a id="what-it-replaces"></a>
+## What it replaces
 
-## Familiar operations in gometry
-
-| If you use | For the corresponding operation, try |
+| Instead of | use |
 |---|---|
 | [Shapely](https://shapely.readthedocs.io/) geometry, predicates, overlays, constructive ops | `gm.Point/box/...`, `gm.contains(a, b)`, `geom.buffer(...)` |
 | [pyproj](https://pyproj4.github.io/pyproj/) transforms and CRS introspection | `geom.to_space(...)`, `gm.CRS(...)`, `gm.crs_*` |

@@ -309,15 +309,15 @@ def _render_curve(
 def _index_takeaway(peer, point):
     count = point['size']
     verdict = {
-        'faster': f'gometry was faster than {peer}',
-        'slower': f'{peer} was faster than gometry',
-        'similar': f'gometry and {peer} took similar amounts of time',
-        'inconclusive': 'the comparison was inconclusive',
+        'faster': f'gometry answered candidate queries faster than {peer}',
+        'slower': f'{peer} answered candidate queries faster than gometry',
+        'similar': f'gometry and {peer} had similar candidate-query times',
+        'inconclusive': 'the candidate-query comparison was inconclusive',
     }[point['status']]
     return (
-        f'For 1,000 bounding-box queries against {count:,} indexed polygons, '
-        f'**{verdict}** on the test host. The median paired {peer}-to-gometry '
-        f'time ratio was {point["ratio"]:.2f}\u00d7.'
+        f'With {count:,} indexed polygons, **{verdict}**. '
+        f'For a batch of 1,000 bounding-box queries, the median paired '
+        f'{peer}/gometry time ratio was {point["ratio"]:.2f}\u00d7.'
     )
 
 
@@ -341,11 +341,14 @@ def on_pre_build(config, **_kwargs):
     classifications = results['classifications']
     count = sum(classifications.values())
     faster = classifications.get('faster', 0)
+    config.extra['_benchmark_home'] = (
+        f'**gometry ran faster on {faster} of {count} measured workloads** on one Linux host.'
+    )
     config.extra['_benchmark_verdict'] = (
-        f'On the test host, gometry was faster in **{faster} of {count} comparisons** '
-        f'and slower in {classifications.get("slower", 0)}. '
-        f'{classifications.get("similar", 0)} were similar and '
-        f'{classifications.get("inconclusive", 0)} were inconclusive.'
+        f'**On this run ({count} workloads):** gometry faster: {faster}; '
+        f'slower: {classifications.get("slower", 0)}; '
+        f'similar: {classifications.get("similar", 0)}; '
+        f'inconclusive: {classifications.get("inconclusive", 0)}.'
     )
     cards = ['<div class="benchmark-scaling-grid" markdown="1">', '']
     for name, curve in sorted(
@@ -399,8 +402,8 @@ def on_pre_build(config, **_kwargs):
         status = last['status']
         verdict = f'gometry {status}' if status in {'faster', 'slower'} else status
         cards.extend((
-            f'At {size}, the median paired {competitor}-to-gometry '
-            f'time ratio was **{last["ratio"]:.2f}\u00d7** ({verdict}).',
+            f'At {size}, the paired {competitor}/gometry '
+            f'time ratio is **{last["ratio"]:.2f}\u00d7** ({verdict}).',
             '',
             '</div>',
             '',
@@ -410,6 +413,10 @@ def on_pre_build(config, **_kwargs):
 
 
 def on_page_markdown(markdown, page, config, **_kwargs):
+    if page.file.src_uri == 'index.md':
+        return markdown.replace(
+            '<!-- benchmark-home -->', config.extra['_benchmark_home']
+        )
     if page.file.src_uri == 'benchmarks.md':
         sections = config.extra['_benchmark_sections'] | {
             'verdict': config.extra['_benchmark_verdict'],
