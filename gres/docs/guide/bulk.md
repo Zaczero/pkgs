@@ -4,12 +4,13 @@ description: Stream PostgreSQL query results, read Apache Arrow record batches f
 
 # Streaming, Arrow and COPY
 
-Use streaming and `COPY` when results or loads shouldn't be materialized as Python lists; memory stays bounded by a batch or chunk.
+Use `fetch_arrow` to collect a query as an Arrow table. Use streaming or `COPY` to process large results or loads one batch at a time.
 
 | Task | Method |
 | --- | --- |
 | Read rows incrementally | [`stream`](#stream-query-results) |
-| Read columns for PyArrow, Polars, pandas, or DuckDB | [`stream_arrow`](#stream-arrow-record-batches) |
+| Collect a complete Arrow table | [`fetch_arrow`](#fetch-an-arrow-table) |
+| Read Arrow batches incrementally | [`stream_arrow`](#stream-arrow-record-batches) |
 | Load Python records | [`copy_from_rows`](#import-python-rows-with-binary-copy) |
 | Load Arrow, Polars, or pandas data | [`copy_from_arrow`](#import-arrow-batches-with-binary-copy) |
 | Transfer raw CSV, text, or binary `COPY` bytes | [`copy_in` and `copy_out`](#copy-input-and-output) |
@@ -28,6 +29,45 @@ async with db.stream('SELECT id, name FROM station ORDER BY id') as rows:
 - Pass `fetch_size=n` to use a resumable portal when you may break early and keep the transaction open.
 - Breaking early from `INSERT ... RETURNING` does not cancel the insert; wrap in `transaction()` when downstream success governs commit.
 - Passing `timeout=` bounds the entire stream (including consumer pauses); omitting it applies `operation_timeout` per read.
+
+## Fetch an Arrow table
+
+Call [`fetch_arrow`][gres.Executor.fetch_arrow] on a pool, connection, or transaction
+for an `arro3.core.Table`. The table can outlive the session and keeps the Arrow schema
+and batches without copying their buffers. Pass it to a consumer that understands
+Arrow, for example `pyarrow.table(table)` with PyArrow installed. See
+[`stream_arrow`](#stream-arrow-record-batches) for schema overrides and
+[GeoArrow](spatial.md#geoarrow-and-copy) for PostGIS columns.
+
+### Read a NumPy column
+
+Install NumPy alongside Gres and configure the connection using
+[PostgreSQL connection settings](connections.md). Arrow columns preserve SQL `NULL`.
+For numeric `column.to_numpy()`, choose a fill value in SQL (`COALESCE`) or fill the
+Arrow nulls before conversion (for example with PyArrow's `fill_null`); arro3 does
+not convert numeric columns containing nulls. This conversion copies values into
+a NumPy array and joins chunks. For an empty result, check `table.num_rows`
+before converting and create an empty array of the dtype you need.
+
+```python
+import asyncio
+
+from gres import Pool
+
+
+async def main():
+    async with Pool() as pool:
+        table = await pool.fetch_arrow(
+            """SELECT value, COALESCE(value, 0) AS filled
+               FROM (VALUES (1, 12::bigint), (2, NULL)) AS readings(id, value)
+               ORDER BY id"""
+        )
+    assert table.column('value').to_pylist() == [12, None]
+    assert table.column('filled').to_numpy().tolist() == [12, 0]
+
+
+asyncio.run(main())
+```
 
 ## Stream Arrow record batches
 

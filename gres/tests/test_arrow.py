@@ -6,7 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from arro3.core import DataType, RecordBatch
+from arro3.core import DataType, RecordBatch, Table
 from gres import EwkbGeometry
 
 if TYPE_CHECKING:
@@ -45,6 +45,32 @@ def test_native_arrow_columns(postgres: Postgres) -> None:
             'é',
             'é',
         ]
+
+    asyncio.run(run())
+
+
+def test_fetch_arrow_across_executors(postgres: Postgres) -> None:
+    async def run() -> None:
+        async with postgres.pool(max_size=1) as pool:
+            empty = await pool.fetch_arrow('SELECT true AS flag WHERE false')
+            assert empty.num_rows == 0
+            assert empty.schema.field(0).type == DataType.bool()
+            async with pool.connection() as db:
+                zero = await db.fetch_arrow('SELECT FROM generate_series(1,4)')
+                assert zero.num_columns == 0
+                assert zero.num_rows == 4
+                async with db.transaction() as tx:
+                    await tx.execute('CREATE TEMP TABLE fetched_arrow (value bigint)')
+                    await tx.execute('INSERT INTO fetched_arrow VALUES (42), (NULL)')
+                    nullable = await tx.fetch_arrow('SELECT value FROM fetched_arrow')
+                    many = await tx.fetch_arrow(
+                        'SELECT i::int AS i FROM generate_series(1,$1::int) i', (5000,)
+                    )
+            assert await pool.fetch_one('SELECT 1', row=tuple) == (1,)
+        assert isinstance(many, Table)
+        assert many.column('i').num_chunks > 1
+        assert many.column('i').to_pylist() == list(range(1, 5001))
+        assert nullable.column('value').to_pylist() == [42, None]
 
     asyncio.run(run())
 

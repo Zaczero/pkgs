@@ -69,6 +69,7 @@ from gres._stream import Rows, fetch_count, open_stream
 from gres._type_plan import TypePlan
 
 if TYPE_CHECKING:
+    from arro3.core import Table
     from arro3.core.types import (
         ArrowArrayExportable,
         ArrowSchemaExportable,
@@ -784,6 +785,44 @@ class Executor(SessionResource):
                 yield desc, rows
             finally:
                 rows._release()
+
+    async def fetch_arrow(
+        self,
+        sql: Source | Query,
+        params: Bindings | None = None,
+        *,
+        prepare: bool | None = None,
+        temporal: Literal['standard', 'exact'] = 'standard',
+        geometry: Literal['geoarrow', 'exact'] = 'geoarrow',
+        schema: 'ArrowSchemaExportable | Mapping[str, ArrowSchemaExportable] | None' = None,
+        adapters: Sequence[Binding] | None = None,
+        timeout: float | InheritType | None = INHERIT,
+    ) -> 'Table':
+        """Fetch all result rows as an owning `arro3.core.Table`.
+
+        The table keeps the [Arrow stream][gres.Executor.stream_arrow]'s schema
+        (even for an empty result) and batch buffers without joining chunks.
+        It remains valid after the connection closes. Use `stream_arrow` to
+        process results without retaining the whole table in memory.
+
+        An explicit `timeout` in seconds bounds the query through its final
+        batch; `INHERIT` applies `operation_timeout` to startup and each read,
+        and `None` disables the per-query deadline.
+        """
+        from arro3.core import Table
+
+        async with self.stream_arrow(
+            sql,
+            params,
+            prepare=prepare,
+            temporal=temporal,
+            geometry=geometry,
+            schema=schema,
+            adapters=adapters,
+            timeout=timeout,
+        ) as stream:
+            batches = [batch async for batch in stream]
+        return Table.from_batches(batches, schema=stream.schema)
 
     @asynccontextmanager
     async def stream_arrow(
