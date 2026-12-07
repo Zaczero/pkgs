@@ -24774,6 +24774,79 @@ class ArrowValue:
         self, requested_schema: PyArrowCapsule | None = None
     ) -> tuple[PyArrowCapsule, PyArrowCapsule]: ...
 
+@final
+class _MLTTopology:
+    @staticmethod
+    def mesh(
+        vertices: Iterable[Sequence[SupportsIndex]],
+        triangles: Iterable[Sequence[SupportsIndex]],
+        exponent: int,
+        relative_to_ground: bool,
+    ) -> _MLTTopology: ...
+    def __len__(self) -> int: ...
+    @property
+    def layout(self) -> Literal['plain', 'tessellated', 'mesh']: ...
+    @property
+    def z_axis(self) -> tuple[int, str] | None: ...
+    @property
+    def geometry_types(self) -> npt.NDArray[np.uint8]: ...
+    @property
+    def vertices(self) -> npt.NDArray[np.int32]: ...
+    @property
+    def triangles(self) -> npt.NDArray[np.uint32] | None: ...
+    @property
+    def triangle_offsets(self) -> npt.NDArray[np.uint32] | None: ...
+    @property
+    def geometry_offsets(self) -> npt.NDArray[np.uint32] | None: ...
+    @property
+    def part_offsets(self) -> npt.NDArray[np.uint32] | None: ...
+    @property
+    def ring_offsets(self) -> npt.NDArray[np.uint32] | None: ...
+    def geometries(self) -> GeometryArray[Geometry]: ...
+
+def _mlt_decode_local(
+    data: object, layers: list[str] | None = None, features: bool = False
+) -> list[dict[str, Any]]: ...
+def _mlt_validate_properties(rows: _FeaturePropertyRows, count: int) -> None: ...
+def _mlt_encode_layer(
+    name: str,
+    extent: int,
+    topology: _MLTTopology,
+    props: _FeaturePropertyRows,
+    numeric: dict[str, Any],
+    ids: Sequence[FeatureId],
+    measures: dict[str, Any],
+) -> bytes: ...
+def _mlt_encode_ordinates(
+    name: str,
+    geometries: GeometryArray[Geometry | None],
+    properties: _FeaturePropertyRows,
+    ids: Sequence[FeatureId],
+    extent: int,
+    z_axis: tuple[int, bool] | None,
+    m_name: str | None,
+) -> bytes: ...
+def _mlt_encode_local(
+    name: str,
+    geometries: GeometryArray[Geometry | None],
+    properties: _FeaturePropertyRows,
+    ids: Sequence[FeatureId],
+    extent: int,
+) -> bytes: ...
+def _mlt_prepare_xy_grid(
+    geometries: GeometryArray[Geometry | None],
+    target: Space,
+    bounds: tuple[float, float, float, float] | None,
+    tile: tuple[int, int, int] | None,
+    extent: int,
+    buffer: bytes,
+    clip: bool,
+    raise_on_collapse: bool,
+    tolerance: float,
+    douglas_peucker: bool,
+) -> tuple[GeometryArray[Geometry], list[int]]:
+    """Prepare ordinary XY features without allocating or validating Mapbox geometry commands."""
+
 def _mvt_encode_layer(
     name: str,
     geometries: GeometryArray[Geometry | None],
@@ -24842,7 +24915,7 @@ def _mvt_prepare_grid(
     row_offset: int = 0,
     target: Space | None = None,
 ) -> tuple[GeometryArray[Geometry], list[int]]: ...
-def _mvt_locate_grid(
+def _tile_locate_grid(
     geometries: GeometryArray[Geometry],
     bounds: tuple[float, float, float, float] | None,
     tile: tuple[int, int, int] | None,

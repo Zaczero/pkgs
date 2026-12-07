@@ -5,7 +5,8 @@
     slice_partition_dedup,
     trusted_len,
     try_trait_v2,
-    type_changing_struct_update
+    type_changing_struct_update,
+    vec_into_chunks
 )]
 
 macro_rules! writer_ordinate_policy {
@@ -72,8 +73,10 @@ pub(crate) use heap_size::HeapSize;
 mod pymethod_macros;
 mod io;
 mod measures;
+mod mlt;
 mod mvt;
 mod numeric;
+mod vector_tile;
 use numeric::{DwithinDistance, Finite, NonNegative, Positive};
 mod text;
 mod tokens;
@@ -272,7 +275,9 @@ fn lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
     py::feature_selection::register(m)?;
     py::feature_values::register(m)?;
     py::feature_views::register(m)?;
+    vector_tile::register(m)?;
     mvt::register(m)?;
+    mlt::register(m)?;
     py::arrow_c::values::register(m)?;
     py::crs::register(m)?;
     m.add_class::<py::metric::PySphere>()?;

@@ -152,6 +152,7 @@ pub(crate) enum ParseFormat {
     GeoArrow,
     GeoParquet,
     Mvt,
+    Mlt,
     H3,
     S2,
     Geohash,
@@ -164,13 +165,14 @@ pub(crate) enum ParseFormat {
 }
 
 impl ParseFormat {
-    pub(crate) const ALL: [Self; 15] = [
+    pub(crate) const ALL: [Self; 16] = [
         Self::Wkt,
         Self::Wkb,
         Self::GeoJson,
         Self::GeoArrow,
         Self::GeoParquet,
         Self::Mvt,
+        Self::Mlt,
         Self::H3,
         Self::S2,
         Self::Geohash,
@@ -190,6 +192,7 @@ impl ParseFormat {
             Self::GeoArrow => "geoarrow",
             Self::GeoParquet => "geoparquet",
             Self::Mvt => "mvt",
+            Self::Mlt => "mlt",
             Self::H3 => "h3",
             Self::S2 => "s2",
             Self::Geohash => "geohash",
@@ -210,6 +213,7 @@ impl ParseFormat {
             Self::GeoArrow => "GeoArrow",
             Self::GeoParquet => "GeoParquet",
             Self::Mvt => "MVT",
+            Self::Mlt => "MLT",
             Self::H3 => "H3",
             Self::S2 => "S2",
             Self::Geohash => "geohash",

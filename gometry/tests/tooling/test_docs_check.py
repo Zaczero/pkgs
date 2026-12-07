@@ -1406,8 +1406,13 @@ def test_griffe_canonicalizes_private_classes_to_public_paths(
     assert private_cell.canonical_path == 'gometry.Cell'
 
     mvt = pkg.members['_mvt']
-    for name in ('MVTLayer', 'MVTSource', 'TileBounds'):
+    for name in ('MVTLayer', 'MVTSource'):
         private = mvt.members[name]
+        assert isinstance(private, griffe.Alias)
+        assert private.canonical_path == f'gometry.{name}'
+
+    for module, name in [('_vector_tile', 'TileBounds'), ('_mlt', 'MLTLayer')]:
+        private = pkg.members[module].members[name]
         assert isinstance(private, griffe.Alias)
         assert private.canonical_path == f'gometry.{name}'
 

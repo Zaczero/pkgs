@@ -15,7 +15,13 @@ const identity = Bun.spawn(
     [
         "python",
         "-c",
-        "import json,sys;from pathlib import Path;sys.path.insert(0,'tools');from artifact_content import source_input_digests;print(json.dumps(source_input_digests(Path.cwd()),sort_keys=True))",
+        [
+            "import json,sys",
+            "from pathlib import Path",
+            "sys.path.insert(0,'tools')",
+            "from artifact_content import python_member_hashes,source_input_digests",
+            "print(json.dumps([source_input_digests(),python_member_hashes(Path('python/gometry'))],sort_keys=True))",
+        ].join(";"),
     ],
     { cwd: root, stdout: "pipe", stderr: "inherit" },
 );

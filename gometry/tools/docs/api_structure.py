@@ -336,14 +336,16 @@ PAGES: tuple[Page, ...] = (
     ),
     Page(
         'vector-tiles',
-        'Mapbox Vector Tiles',
+        'Vector tiles: MVT and MLT',
         'Prepare, encode and decode vector tiles, reuse indexed sources, and generate addressed tiles.',
         (
-            section('TileBounds', 'MVTLayer', 'MVTSource', title='Types'),
+            section('TileBounds', 'MVTLayer', 'MVTSource', 'MLTLayer', title='Types'),
             section(
                 'mvt_prepare',
                 'to_mvt',
                 'from_mvt',
+                'to_mlt',
+                'from_mlt',
                 'mvt_query_regions',
                 'mvt_tiles',
                 title='Functions',

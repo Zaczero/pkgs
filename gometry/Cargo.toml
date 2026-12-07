@@ -45,6 +45,7 @@ lexical-core = { version = "1.0.6", default-features = false, features = [
 ] }
 libc = { workspace = true, default-features = false }
 libm = { workspace = true, default-features = false }
+mlt-core = { version = "=0.25.0", default-features = false, features = ["unstable-v2"] }
 mimalloc.workspace = true
 numpy = { path = "../vendor/rust-numpy", version = "0.30.0", default-features = false }
 prost = { version = "0.14.4", default-features = false, features = ["derive", "std"] }

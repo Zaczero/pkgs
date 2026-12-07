@@ -192,10 +192,10 @@ from gometry._lib import (
 from gometry._lib import (
     __version__ as __version__,
 )
+from gometry._mlt import MLTLayer, from_mlt, to_mlt
 from gometry._mvt import (
     MVTLayer,
     MVTSource,
-    TileBounds,
     from_mvt,
     mvt_prepare,
     mvt_query_regions,
@@ -210,6 +210,7 @@ from gometry._types import (
     Features,
     PolygonizeResult,
 )
+from gometry._vector_tile import TileBounds
 from gometry._viz import explore
 
 # Public Python-defined types have the same canonical identity users import
@@ -290,6 +291,7 @@ __all__ = [  # ruff: ignore[unsorted-dunder-all] - public API order follows Pyth
     'InvalidGeometryError',
     'LineString',
     'ListArray',
+    'MLTLayer',
     'MVTLayer',
     'MVTSource',
     'MultiCurve',
@@ -364,6 +366,7 @@ __all__ = [  # ruff: ignore[unsorted-dunder-all] - public API order follows Pyth
     'from_geojson',
     'from_geopandas',
     'from_geoparquet',
+    'from_mlt',
     'from_mvt',
     'from_pandas',
     'from_polars',
@@ -422,6 +425,7 @@ __all__ = [  # ruff: ignore[unsorted-dunder-all] - public API order follows Pyth
     'tile_cover',
     'to_geojson',
     'to_geopandas',
+    'to_mlt',
     'to_mvt',
     'touches',
     'union',

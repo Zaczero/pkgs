@@ -23,7 +23,7 @@ use crate::geometry::{
 use crate::py::crs::drain_accuracy_warning;
 
 /// Preserve global logical-row identity across independently framed batches.
-pub(super) fn source_row_offset(offset: usize, additional: usize) -> crate::error::Result<usize> {
+pub(crate) fn source_row_offset(offset: usize, additional: usize) -> crate::error::Result<usize> {
     offset
         .checked_add(additional)
         .ok_or_else(|| crate::error::ResourceError::SizeOverflow.into())

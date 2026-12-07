@@ -1151,6 +1151,14 @@ def _nullable_numpy_column(values: np.ma.MaskedArray) -> Iterable[Any]:
     mask = np.ma.getmask(values)
     if not isinstance(mask, np.ndarray) or not mask.any():
         return values.data
+    # Numeric scalars box in bulk; never visit masked payloads through Python's
+    # scalar-normalization protocol. Other dtypes retain their lossless adapters.
+    if (
+        type(values) is np.ma.MaskedArray
+        and values.dtype.kind in 'biuf'
+        and values.dtype.itemsize <= 8
+    ):
+        return values.tolist()
     return (
         None if missing else value
         for value, missing in zip(values.data, mask, strict=True)
@@ -2700,6 +2708,7 @@ ParseFormat: TypeAlias = Literal[
     'geoarrow',
     'geoparquet',
     'mvt',
+    'mlt',
     'h3',
     's2',
     'geohash',
