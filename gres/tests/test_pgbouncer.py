@@ -720,23 +720,27 @@ def test_temporary_array_binding_is_not_retained_after_backend_switch(
                     "CREATE TYPE pg_temp.array_binding_mood AS ENUM ('short'); "
                     'CREATE DOMAIN public.array_binding_domain AS pg_temp.array_binding_mood[]'
                 )
-            assert own != other
-            async with db.transaction() as tx:
-                assert await tx.fetch_one(pid, row=scalar(int)) == own
-                assert (
-                    await tx.fetch_one(select, ([Mood.BUSY],), row=scalar(str))
-                    == '{short}'
-                )
-            async with holder.transaction() as locked:
-                assert await locked.fetch_one(pid, row=scalar(int)) == own
-                await spare.execute('ROLLBACK')
+            try:
+                assert own != other
                 async with db.transaction() as tx:
-                    assert await tx.fetch_one(pid, row=scalar(int)) == other
-                    # The declared domain is visible in both backends. Its array
-                    # element must now be unbound because it belongs to the first.
+                    assert await tx.fetch_one(pid, row=scalar(int)) == own
                     assert (
-                        await tx.fetch_one(select, (['short'],), row=scalar(str))
+                        await tx.fetch_one(select, ([Mood.BUSY],), row=scalar(str))
                         == '{short}'
                     )
+                async with holder.transaction() as locked:
+                    assert await locked.fetch_one(pid, row=scalar(int)) == own
+                    await spare.execute('ROLLBACK')
+                    async with db.transaction() as tx:
+                        assert await tx.fetch_one(pid, row=scalar(int)) == other
+                        # The declared domain is visible in both backends. Its array
+                        # element must now be unbound because it belongs to the first.
+                        assert (
+                            await tx.fetch_one(select, (['short'],), row=scalar(str))
+                            == '{short}'
+                        )
+            finally:
+                # The public domain is shared with the next proxy on this database.
+                await db.execute('DROP DOMAIN public.array_binding_domain')
 
     asyncio.run(run())
