@@ -1,3 +1,5 @@
+use core::fmt::NumBuffer;
+
 use pyo3::PyErr;
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::types::{PyBytesMethods as _, PyDict, PyFloat, PyList, PyString};
@@ -741,11 +743,10 @@ fn write_geojson_property_list<'py>(
 /// The wide path retains Python's configured decimal digit limit and bypasses
 /// any `int` subclass repr, as the standard JSON encoder did.
 pub(crate) fn write_json_integer(out: &mut String, value: &Bound<'_, PyInt>) -> PyResult<()> {
-    let mut buffer = std::fmt::NumBuffer::new();
     if let Ok(integer) = value.extract::<i64>() {
-        out.push_str(integer.format_into(&mut buffer));
+        out.push_str(integer.format_into(&mut NumBuffer::new()));
     } else if let Ok(integer) = value.extract::<u64>() {
-        out.push_str(integer.format_into(&mut std::fmt::NumBuffer::new()));
+        out.push_str(integer.format_into(&mut NumBuffer::new()));
     } else {
         let text = value
             .py()

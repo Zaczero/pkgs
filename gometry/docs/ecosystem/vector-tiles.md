@@ -55,7 +55,7 @@ nested map is rejected rather than quietly removing that key.
 
 **Cache compatibility.** The [experimental MLT v2 wire format](https://maplibre.org/maplibre-tile-spec/specification/v2/)
 can change without a new layer tag. This codec targets the `mlt-core`
-0.25.0 draft. Include the writer build in cache keys, keep caches
+0.25.1 draft. Include the writer build in cache keys, keep caches
 invalidatable and use readers you can update. Use MVT if a client supports
 MVT but has not been tested with this MLT draft.
 
