@@ -8,8 +8,10 @@ pub(crate) mod validation;
 
 pub(crate) use geometry_io::{
     _to_feature, _to_feature_collection, _unpickle_geometry_array_v2, _unpickle_geometry_v2,
-    _unpickle_packed_array_v2, apply_wire_convention_to_array, from_geojson, from_wkb, from_wkt,
-    import_context, reduce_geometry, reduce_geometry_array, unpickle_coordinates_v1,
+    _unpickle_packed_array_v2, apply_wire_convention_to_array, feature_collection_geojson,
+    feature_collection_geojson_frame, feature_collection_geojson_page, feature_geojson,
+    from_geojson, from_wkb, from_wkt, geojson_document_bytes, import_context, reduce_geometry,
+    reduce_geometry_array, unpickle_coordinates_v1,
 };
 pub(crate) use location_codes::{
     osm_shortlink_encode, osm_shortlink_location, pluscode_encode, pluscode_polygon,

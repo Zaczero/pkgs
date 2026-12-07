@@ -216,6 +216,7 @@ PAGES: tuple[Page, ...] = (
                 'from_polyline',
                 'from_wkb',
                 'from_wkt',
+                'to_geojson',
             ),
         ),
         (

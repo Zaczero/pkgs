@@ -23,6 +23,123 @@ def test_feature_to_geojson_and_geo_interface() -> None:
     assert json.loads(feature.to_geojson()) == feature.__geo_interface__
 
 
+def test_feature_writers_match_legacy_json_bytes() -> None:
+    # The former public path dumped this exact mapping. In particular geometry
+    # keys were sorted by its native materialization, unlike the scalar writer.
+    geometry = gm.GeometryCollection([
+        gm.Point(-0.0, 1e-5, z=1e16),
+        gm.from_wkt('POINT EMPTY'),
+        gm.LineString([(-1e-4, 1e-6), (0, 1)]),
+        gm.from_wkt('POLYGON ((0 0, 0 2, 2 2, 2 0, 0 0))'),
+        gm.from_wkt('MULTIPOINT ((1 0), (0 1))'),
+        gm.from_wkt('MULTILINESTRING ((0 0, 1 1))'),
+        gm.from_wkt('MULTIPOLYGON (((0 0, 0 2, 2 2, 2 0, 0 0)))'),
+    ])
+    properties = {
+        'z📍': [True, False, None, -(2**100), 2**64 - 1, 2**63, 2**64],
+        'a\x7f': {'z': 'é📍\t\b\f\r\n\x00"\\/', 'a': (-0.0, 1e-5, 1e-6, 1e-7)},
+        'scales': [5e-324, 1.7976931348623157e308, 1e23, 1e15, 1e16],
+    }
+    rows = gm.Features(
+        [geometry, None, gm.Point(1, 2)],
+        properties=[properties, {}, None],
+        ids=['a\ud800\x7f漢📍', 2**100, -0.0],
+    )[[2, 0, 1, 0]]
+    expected = json.dumps(
+        rows.__geo_interface__, allow_nan=False, separators=(',', ':')
+    )
+    assert rows.to_geojson() == expected
+    for feature in rows:
+        assert feature.to_geojson() == json.dumps(
+            feature.__geo_interface__, allow_nan=False, separators=(',', ':')
+        )
+    assert b''.join(
+        gm.to_geojson([rows[:1], rows[:0], rows[1:3], rows[3:]], stream=True)
+    ) == (expected.encode('ascii'))
+
+
+def test_geojson_document_bytes_match_text_and_stream() -> None:
+    point = gm.Point(1, 2)
+    feature = gm.Feature(point, properties={'name': 'Łódź📍'})
+    rows = gm.Features([point, None], properties=[feature.properties, {}])
+    for value in (point, feature, rows):
+        document = gm.to_geojson(value)
+        assert type(document) is bytes
+        assert document == value.to_geojson().encode('utf-8')
+        assert list(gm.to_geojson(value, stream=True)) == [document]
+    assert gm.to_geojson(iter([rows[:1], rows[1:]])) == gm.to_geojson(rows)
+
+
+def test_resident_collection_streams_before_a_late_feature_error() -> None:
+    rows = gm.Features([None] * 4096)
+    chunks = gm.to_geojson(rows, stream=True)
+    assert b''.join(chunks) == gm.to_geojson(rows)
+    bad = gm.Features([None] * 4096, properties=[{}] * 4095 + [{'bad': b'bytes'}])
+    chunks = gm.to_geojson(bad, stream=True)
+    assert next(chunks).endswith(b'[')
+    assert b'"type":"Feature"' in next(chunks)
+    with pytest.raises(gm.GeometryError, match=r"feature 4095 property 'bad'"):
+        list(chunks)
+    assert list(chunks) == []
+    # The caller chose one page: do not split it or expose part of it on error.
+    chunks = gm.to_geojson([bad], stream=True)
+    assert next(chunks).endswith(b'[')
+    with pytest.raises(gm.GeometryError, match=r"feature 4095 property 'bad'"):
+        next(chunks)
+
+
+def test_to_geojson_is_lazy_and_exhaustion_publishes_the_footer() -> None:
+    observed: list[int] = []
+    empty = gm.Features([])
+
+    def pages():
+        observed.append(0)
+        yield empty
+        observed.append(1)
+        yield gm.Features([gm.Point(1, 2)])
+        observed.append(2)
+        yield gm.Features([None])
+
+    chunks = gm.to_geojson(pages(), stream=True)
+    assert next(chunks) == b'{"type":"FeatureCollection","features":['
+    assert not observed
+    assert next(chunks).startswith(b'{"type":"Feature",')
+    assert observed == [0, 1]
+    assert next(chunks).startswith(b',{"type":"Feature",')
+    assert observed == [0, 1, 2]
+    assert list(chunks) == [b']}']
+    assert b''.join(gm.to_geojson([empty], stream=True)) == empty.to_geojson().encode(
+        'ascii'
+    )
+    assert b''.join(gm.to_geojson([], stream=True)) == empty.to_geojson().encode(
+        'ascii'
+    )
+
+
+def test_to_geojson_yields_no_part_of_the_failing_page() -> None:
+    good = gm.Features([gm.Point(1, 2), None])
+    bad = gm.Features([None, None], properties=[{}, {'payload': b'not JSON'}])
+    chunks = gm.to_geojson([good, bad], stream=True)
+    assert next(chunks).endswith(b'[')
+    assert next(chunks).count(b'"type":"Feature"') == 2
+    with pytest.raises(gm.GeometryError, match=r"feature 3 property 'payload'"):
+        next(chunks)
+    assert list(chunks) == []
+
+    invalid_pages = gm.to_geojson([good, object()], stream=True)  # type: ignore[list-item]
+    next(invalid_pages)
+    next(invalid_pages)
+    with pytest.raises(TypeError, match='pages must be Features'):
+        next(invalid_pages)
+
+    def failing_pages():
+        yield good
+        raise OSError('page source failed')
+
+    with pytest.raises(OSError, match='page source failed'):
+        list(gm.to_geojson(failing_pages(), stream=True))
+
+
 def test_feature_properties_do_not_alias_input() -> None:
     """Exact-dict properties must be distinct from the caller's mapping.
 

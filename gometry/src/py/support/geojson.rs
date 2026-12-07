@@ -1,6 +1,6 @@
 use pyo3::PyErr;
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
-use pyo3::types::{PyDict, PyFloat, PyList, PyString};
+use pyo3::types::{PyBytesMethods as _, PyDict, PyFloat, PyList, PyString};
 
 use crate::py::errors::parse_error;
 use crate::py::support::{
@@ -618,6 +618,199 @@ pub(crate) fn geojson_feature_properties<'py>(
         }
     }
     Ok(output.into_any())
+}
+
+/// Write an admitted snapshot in its publication order without copying its
+/// containers or publishing a temporary Python JSON object tree.
+pub(crate) fn write_geojson_feature_properties(
+    out: &mut String,
+    value: &Bound<'_, PyAny>,
+    row: usize,
+) -> PyResult<()> {
+    if value.is_none() {
+        out.push_str("null");
+        return Ok(());
+    }
+    let foreign;
+    let dict = if let Ok(dict) = value.cast_exact::<PyDict>() {
+        dict
+    } else {
+        foreign = mapping_as_dict(value)?.ok_or_else(|| {
+            GeometryError::new_err("feature properties must be a mapping or None")
+        })?;
+        &foreign
+    };
+    out.push('{');
+    for (index, (key, value)) in dict.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        if let Err(error) = write_geojson_property_entry(out, &key, &value, 1) {
+            return Err(located_property_error(&key, row, true, error)?);
+        }
+    }
+    out.push('}');
+    Ok(())
+}
+
+fn write_geojson_property_entry(
+    out: &mut String,
+    key: &Bound<'_, PyAny>,
+    value: &Bound<'_, PyAny>,
+    depth: usize,
+) -> Result<(), JsonValueError> {
+    let key = key
+        .cast::<PyString>()
+        .map_err(|_| JsonValueError::NonStringKey)?;
+    write_json_string(out, key.to_str()?);
+    out.push(':');
+    write_geojson_property_value(out, value, depth)
+}
+
+fn write_geojson_property_value(
+    out: &mut String,
+    value: &Bound<'_, PyAny>,
+    depth: usize,
+) -> Result<(), JsonValueError> {
+    if depth > crate::geometry::MAX_NESTING {
+        return Err(JsonValueError::FeatureDataNestingLimit);
+    }
+    if let Ok(dict) = value.cast_exact::<PyDict>() {
+        write_geojson_property_dict(out, dict, depth)?;
+    } else if let Ok(tuple) = value.cast::<PyTuple>() {
+        write_geojson_property_list(
+            out,
+            tuple.iter_borrowed().map(pyo3::Borrowed::to_owned),
+            depth,
+        )?;
+    } else if let Ok(list) = value.cast::<PyList>() {
+        write_geojson_property_list(out, list.iter(), depth)?;
+    } else if let Ok(text) = value.cast::<PyString>() {
+        write_json_string(out, text.to_str()?);
+    } else if let Ok(number) = value.cast::<PyFloat>() {
+        validate_finite_json_number(number.value())?;
+        crate::io::write_json_python_float(out, number.value());
+    } else if let Ok(boolean) = value.cast::<PyBool>() {
+        out.push_str(if boolean.is_true() { "true" } else { "false" });
+    } else if let Ok(integer) = value.cast::<PyInt>() {
+        write_json_integer(out, integer)?;
+    } else if value.is_none() {
+        out.push_str("null");
+    } else if let Some(dict) = mapping_as_dict(value)? {
+        write_geojson_property_dict(out, &dict, depth)?;
+    } else {
+        return Err(JsonValueError::UnsupportedType(
+            value.get_type().name()?.to_cow()?.into_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn write_geojson_property_dict(
+    out: &mut String,
+    dict: &Bound<'_, PyDict>,
+    depth: usize,
+) -> Result<(), JsonValueError> {
+    out.push('{');
+    for (index, (key, value)) in dict.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        write_geojson_property_entry(out, &key, &value, depth.wrapping_add(1))?;
+    }
+    out.push('}');
+    Ok(())
+}
+
+fn write_geojson_property_list<'py>(
+    out: &mut String,
+    items: impl Iterator<Item = Bound<'py, PyAny>>,
+    depth: usize,
+) -> Result<(), JsonValueError> {
+    out.push('[');
+    for (index, value) in items.enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        write_geojson_property_value(out, &value, depth.wrapping_add(1))?;
+    }
+    out.push(']');
+    Ok(())
+}
+
+/// The wide path retains Python's configured decimal digit limit and bypasses
+/// any `int` subclass repr, as the standard JSON encoder did.
+pub(crate) fn write_json_integer(out: &mut String, value: &Bound<'_, PyInt>) -> PyResult<()> {
+    let mut buffer = std::fmt::NumBuffer::new();
+    if let Ok(integer) = value.extract::<i64>() {
+        out.push_str(integer.format_into(&mut buffer));
+    } else if let Ok(integer) = value.extract::<u64>() {
+        out.push_str(integer.format_into(&mut std::fmt::NumBuffer::new()));
+    } else {
+        let text = value
+            .py()
+            .get_type::<PyInt>()
+            .call_method1("__repr__", (value,))?;
+        out.push_str(text.cast::<PyString>()?.to_str()?);
+    }
+    Ok(())
+}
+
+/// JSON strings historically used Python's ensure_ascii mode (including DEL).
+#[expect(
+    clippy::string_slice,
+    reason = "both offsets are from char_indices or the end of one of its characters"
+)]
+fn write_json_string(out: &mut String, text: &str) {
+    out.push('"');
+    let mut start = 0;
+    // Copy each ordinary ASCII run in bulk rather than pushing each byte.
+    for (index, ch) in text.char_indices() {
+        if (' '..='~').contains(&ch) && ch != '"' && ch != '\\' {
+            continue;
+        }
+        out.push_str(&text[start..index]);
+        for unit in ch.encode_utf16(&mut [0; 2]) {
+            write_json_code_unit(out, *unit);
+        }
+        start = index.wrapping_add(ch.len_utf8());
+    }
+    out.push_str(&text[start..]);
+    out.push('"');
+}
+
+fn write_json_code_unit(out: &mut String, unit: u16) {
+    use std::fmt::Write as _;
+    match unit {
+        0x22 => out.push_str(r#"\""#),
+        0x5C => out.push_str(r"\\"),
+        0x08 => out.push_str(r"\b"),
+        0x0C => out.push_str(r"\f"),
+        0x0A => out.push_str(r"\n"),
+        0x0D => out.push_str(r"\r"),
+        0x09 => out.push_str(r"\t"),
+        0x20..=0x7E => out.push(char::from(u8::try_from(unit).expect("ASCII code unit"))),
+        _ => write!(out, "\\u{unit:04x}").expect("writing to String cannot fail"),
+    }
+}
+
+/// Unlike properties, an ID can carry lone surrogates, which are escaped.
+pub(crate) fn write_json_id_string(out: &mut String, value: &Bound<'_, PyString>) -> PyResult<()> {
+    if let Ok(text) = value.to_str() {
+        write_json_string(out, text);
+    } else {
+        let bytes = value
+            .py()
+            .get_type::<PyString>()
+            .call_method1("encode", (value, "utf-16-le", "surrogatepass"))?;
+        let bytes = bytes.cast::<pyo3::types::PyBytes>()?;
+        out.push('"');
+        for &[low, high] in bytes.as_bytes().as_chunks::<2>().0 {
+            write_json_code_unit(out, u16::from_le_bytes([low, high]));
+        }
+        out.push('"');
+    }
+    Ok(())
 }
 
 #[cold]

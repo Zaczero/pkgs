@@ -25,7 +25,7 @@ import os
 import subprocess
 import sys
 import typing
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Generator, Hashable, Mapping, Sequence
 from pathlib import Path
 from types import EllipsisType
 
@@ -209,8 +209,8 @@ def _check_optional_adapter_hints(errors: list[str]) -> None:
             'from_geoparquet',
             {
                 'return': (
-                    'Features',
-                    gometry.Features,
+                    'Features | Generator[Features, None, None]',
+                    gometry.Features | Generator[gometry.Features, None, None],
                 ),
             },
         ),

@@ -577,6 +577,7 @@ def _check_require_row_types(
 def _check_geoparquet_binary_stream_types(
     binary_stream: io.BytesIO,
     arrow_file: pa.NativeFile,
+    stream: bool,
 ) -> None:
     assert_type(
         gm.from_geoparquet(binary_stream, bbox=(0.0, 0.0, 2.0, 3.0)),
@@ -589,6 +590,13 @@ def _check_geoparquet_binary_stream_types(
     assert_type(
         gm.from_geoparquet(binary_stream, bbox=np.array([0.0, 0.0, 2.0, 3.0])),
         gm.Features,
+    )
+    assert_type(
+        gm.from_geoparquet(arrow_file, stream=True), Generator[gm.Features, None, None]
+    )
+    assert_type(
+        gm.from_geoparquet(arrow_file, stream=stream),
+        gm.Features | Generator[gm.Features, None, None],
     )
     POINTS.to_geoparquet(binary_stream)
     POINTS.to_geoparquet(arrow_file)

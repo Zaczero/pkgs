@@ -983,6 +983,7 @@ def test_public_all_exports_every_curated_facade_symbol() -> None:
         'split',
         'symmetric_difference',
         'symmetric_difference_all',
+        'to_geojson',
         'to_geopandas',
         'to_mvt',
         'touches',

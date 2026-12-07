@@ -22,7 +22,6 @@ the single-feature record ``Feature``, and the structured result records
 from __future__ import annotations
 
 import itertools
-import json
 import math
 import operator
 import sys
@@ -1044,13 +1043,9 @@ class Feature(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             If a property value is not valid GeoJSON data. The error names
             the feature index and property.
         """
-        from gometry._lib import _to_feature
+        from gometry._lib import _feature_geojson
 
-        return json.dumps(
-            _to_feature(self),
-            allow_nan=False,
-            separators=(',', ':'),
-        )
+        return _feature_geojson(self)
 
     @property
     def __geo_interface__(self) -> GeoJsonFeature:
@@ -2023,13 +2018,9 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             If a property value is not valid GeoJSON data. The error names
             the feature index and property.
         """
-        from gometry._lib import _to_feature_collection
+        from gometry._lib import _feature_collection_geojson
 
-        return json.dumps(
-            _to_feature_collection(self),
-            allow_nan=False,
-            separators=(',', ':'),
-        )
+        return _feature_collection_geojson(self)
 
     def to_pandas(
         self,

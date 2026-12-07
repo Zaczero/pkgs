@@ -206,7 +206,18 @@ raise RuntimeError('type discovery executed the declaration module')
     assert '## `gometry._types.' not in rendered
     assert '**Source:**' not in rendered
     assert 'GeoJsonFeature: TypeAlias' not in rendered
-    assert 'descriptive labels are not additional import names.' in rendered
+    # Descriptive labels may appear in prose and links, not as package exports.
+    imports = [
+        line
+        for line in rendered.splitlines()
+        if line.startswith('from gometry import ')
+    ]
+    assert imports
+    for line in imports:
+        statement = ast.parse(line).body[0]
+        assert isinstance(statement, ast.ImportFrom)
+        for name in statement.names:
+            assert name.name in gm.__all__ and hasattr(gm, name.name)
     assert 'gometry_optional_peer_for_reference_test' not in sys.modules
 
     original_types = types_path.read_text(encoding='utf-8')

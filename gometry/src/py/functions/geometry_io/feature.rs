@@ -1,9 +1,12 @@
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use crate::geometry::space::Space;
 use crate::py::feature_views::{FeaturePropertyRows, property_snapshot};
-use crate::py::support::{feature_type, geojson_feature_properties};
+use crate::py::support::{
+    feature_type, geojson_feature_properties, write_geojson_feature_properties,
+    write_json_id_string, write_json_integer,
+};
 use crate::{
     GeometryError, InvalidGeometryError, PyTypeError, Shape, exact_geometry, exact_geometry_array,
     geometry_type_err, mapping_as_dict, require_geojson_crs,
@@ -24,10 +27,7 @@ fn properties_value<'py>(
     geojson_feature_properties(value, row, true)
 }
 
-fn set_feature_id(feature: &Bound<'_, PyDict>, value: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
-    let Some(value) = value.filter(|value| !value.is_none()) else {
-        return Ok(());
-    };
+fn validate_feature_id(value: &Bound<'_, PyAny>) -> PyResult<()> {
     let valid = !value.is_instance_of::<PyBool>()
         && (value.is_instance_of::<PyString>()
             || value.is_instance_of::<PyInt>()
@@ -39,7 +39,7 @@ fn set_feature_id(feature: &Bound<'_, PyDict>, value: Option<&Bound<'_, PyAny>>)
             "feature id must be a string or finite number",
         ));
     }
-    feature.set_item(pyo3::intern!(feature.py(), "id"), value)
+    Ok(())
 }
 
 fn require_geojson_shape(shape: &Shape, space: &Space) -> PyResult<()> {
@@ -68,7 +68,10 @@ fn feature_dict<'py>(
         feature.set_item(pyo3::intern!(py, "geometry"), py.None())?;
     }
     feature.set_item(pyo3::intern!(py, "properties"), properties)?;
-    set_feature_id(&feature, id)?;
+    if let Some(id) = id.filter(|value| !value.is_none()) {
+        validate_feature_id(id)?;
+        feature.set_item(pyo3::intern!(py, "id"), id)?;
+    }
     Ok(feature)
 }
 
@@ -101,7 +104,9 @@ fn serialize_feature_shapes(
 
 fn serialize_array_feature_shapes(
     py: Python<'_>,
-    array: crate::PyGeometryArray,
+    array: &crate::PyGeometryArray,
+    encode: fn(&Shape, crate::geometry::TopologyDomain) -> crate::error::Result<String>,
+    row_offset: usize,
 ) -> PyResult<Vec<Option<String>>> {
     let domain = array.geojson_output_domain()?;
     py.detach(move || {
@@ -113,8 +118,8 @@ fn serialize_array_feature_shapes(
                     let logical = row.logical();
                     Some(
                         row.row()
-                            .try_with_shape(|shape| crate::io::to_geojson_string(shape, domain))
-                            .map_err(|error| (logical, error))?,
+                            .try_with_shape(|shape| encode(shape, domain))
+                            .map_err(|error| (row_offset.wrapping_add(logical), error))?,
                     )
                 },
             };
@@ -219,7 +224,7 @@ enum FeatureGeometryRows {
 /// {'name': 'A'}
 #[expect(
     clippy::used_underscore_items,
-    reason = "private helper backing Feature.__geo_interface__ and Feature.to_geojson"
+    reason = "private helper backing Feature.__geo_interface__"
 )]
 #[pyfunction]
 #[pyo3(signature = (geom, *, properties = None, id = None))]
@@ -317,7 +322,7 @@ pub(crate) fn _to_feature(
 /// ('FeatureCollection', 1)
 #[expect(
     clippy::used_underscore_items,
-    reason = "private helper backing Features.__geo_interface__ and Features.to_geojson"
+    reason = "private helper backing Features.__geo_interface__"
 )]
 #[pyfunction]
 #[pyo3(signature = (values, *, properties = None, ids = None))]
@@ -413,7 +418,9 @@ fn to_feature_collection_impl(
     .into_iter();
     let ids = side_rows(ids, row_count, "ids", None)?;
     let geometry_texts = match geometry_rows {
-        FeatureGeometryRows::Array(array) => serialize_array_feature_shapes(py, array)?,
+        FeatureGeometryRows::Array(array) => {
+            serialize_array_feature_shapes(py, &array, crate::io::to_geojson_string, 0)?
+        },
         FeatureGeometryRows::Shapes(shapes) => serialize_feature_shapes(py, shapes)?,
     };
     let features = PyList::empty(py);
@@ -445,4 +452,149 @@ fn to_feature_collection_impl(
     collection.set_item(pyo3::intern!(py, "type"), "FeatureCollection")?;
     collection.set_item(pyo3::intern!(py, "features"), features)?;
     Ok(collection.unbind())
+}
+
+const FEATURE_COLLECTION_PREFIX: &str = r#"{"type":"FeatureCollection","features":["#;
+const FEATURE_COLLECTION_SUFFIX: &str = "]}";
+
+fn append_feature(
+    out: &mut String,
+    geometry: Option<&str>,
+    properties: &Bound<'_, PyAny>,
+    id: Option<&Bound<'_, PyAny>>,
+    row: usize,
+) -> PyResult<()> {
+    out.push_str(r#"{"type":"Feature","geometry":"#);
+    out.push_str(geometry.unwrap_or("null"));
+    out.push_str(r#","properties":"#);
+    write_geojson_feature_properties(out, properties, row)?;
+    if let Some(id) = id.filter(|value| !value.is_none()) {
+        validate_feature_id(id)?;
+        out.push_str(r#","id":"#);
+        if let Ok(text) = id.cast::<PyString>() {
+            write_json_id_string(out, text)?;
+        } else if let Ok(integer) = id.cast::<PyInt>() {
+            write_json_integer(out, integer)?;
+        } else {
+            crate::io::write_json_python_float(out, id.cast::<PyFloat>()?.value());
+        }
+    }
+    out.push('}');
+    Ok(())
+}
+
+#[pyfunction(name = "_feature_geojson")]
+pub(crate) fn feature_geojson(value: &Bound<'_, PyAny>) -> PyResult<String> {
+    let py = value.py();
+    let geometry = value.getattr("geometry")?;
+    let properties = property_snapshot(&value.getattr("_properties")?)?;
+    let id = value.getattr("id")?;
+    let geometry = if geometry.is_none() {
+        None
+    } else {
+        let geometry =
+            exact_geometry(&geometry).ok_or_else(|| geometry_type_err("expected Geometry"))?;
+        let shape = geometry.shape.shape();
+        require_geojson_shape(shape, &geometry.frame)?;
+        let domain = crate::io::geojson_domain_for_shape(shape, &geometry.frame)?;
+        Some(py.detach(|| crate::io::to_geojson_feature_geometry(shape, domain))?)
+    };
+    let mut out = String::new();
+    append_feature(&mut out, geometry.as_deref(), &properties, Some(&id), 0)?;
+    Ok(out)
+}
+
+#[pyfunction(name = "_feature_collection_geojson")]
+pub(crate) fn feature_collection_geojson(value: &Bound<'_, PyAny>) -> PyResult<String> {
+    write_feature_collection(value, None)
+}
+
+#[pyfunction(name = "_geojson_document_bytes")]
+pub(crate) fn geojson_document_bytes<'py>(
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let py = value.py();
+    let document = if let Some(geometry) = exact_geometry(value) {
+        geometry.to_geojson_impl(py)?
+    } else if value.is_instance(feature_type(py)?)? {
+        feature_geojson(value)?
+    } else {
+        write_feature_collection(value, None)?
+    };
+    PyBytes::from_slices(py, [document.as_bytes()])
+}
+
+#[pyfunction(name = "_feature_collection_geojson_page")]
+pub(crate) fn feature_collection_geojson_page<'py>(
+    value: &Bound<'py, PyAny>,
+    row_offset: usize,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let page = write_feature_collection(value, Some(row_offset))?;
+    PyBytes::from_slices(value.py(), [page.as_bytes()])
+}
+
+// A row offset selects stream framing; without one, write a complete document.
+fn write_feature_collection(
+    value: &Bound<'_, PyAny>,
+    row_offset: Option<usize>,
+) -> PyResult<String> {
+    let py = value.py();
+    let geometries = value.getattr("geometries")?;
+    let properties = value
+        .getattr("_properties")?
+        .cast_into::<FeaturePropertyRows>()?;
+    let ids = value.getattr("ids")?;
+    let array = exact_geometry_array(&geometries)
+        .ok_or_else(|| geometry_type_err("expected GeometryArray"))?;
+    require_geojson_crs(array.crs_str())?;
+    array.geojson_output_domain()?;
+    if array.has_m() {
+        return Err(InvalidGeometryError::new_err(crate::io::GEOJSON_M_ERROR));
+    }
+    let start = row_offset.unwrap_or(0);
+    start
+        .checked_add(array.len())
+        .ok_or_else(|| crate::error::Error::from(crate::error::ResourceError::SizeOverflow))?;
+    let ids = side_rows(Some(&ids), array.len(), "ids", None)?;
+    let geometry_texts =
+        serialize_array_feature_shapes(py, array, crate::io::to_geojson_feature_geometry, start)?;
+    let mut out = String::with_capacity(
+        array
+            .len()
+            .checked_mul(96)
+            .filter(|bytes| isize::try_from(*bytes).is_ok())
+            .unwrap_or_default(),
+    );
+    if row_offset.is_none() {
+        out.push_str(FEATURE_COLLECTION_PREFIX);
+    }
+    let properties = properties.borrow();
+    for (row, (geometry, id)) in geometry_texts.into_iter().zip(ids).enumerate() {
+        crate::check_python_signals(py, row)?;
+        if start != 0 || row != 0 {
+            out.push(',');
+        }
+        let property = properties.row_snapshot(py, row)?;
+        append_feature(
+            &mut out,
+            geometry.as_deref(),
+            property.bind(py),
+            id.as_ref().map(|id| id.bind(py)),
+            start.wrapping_add(row),
+        )?;
+    }
+    if row_offset.is_none() {
+        out.push_str(FEATURE_COLLECTION_SUFFIX);
+    }
+    Ok(out)
+}
+
+#[pyfunction(name = "_feature_collection_geojson_frame")]
+pub(crate) fn feature_collection_geojson_frame(
+    py: Python<'_>,
+) -> PyResult<(Bound<'_, PyBytes>, Bound<'_, PyBytes>)> {
+    Ok((
+        PyBytes::from_slices(py, [FEATURE_COLLECTION_PREFIX.as_bytes()])?,
+        PyBytes::from_slices(py, [FEATURE_COLLECTION_SUFFIX.as_bytes()])?,
+    ))
 }

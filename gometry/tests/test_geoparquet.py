@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+from contextlib import closing
 
 import gometry as gm
 import pytest
@@ -526,6 +527,45 @@ def _write_geo_table(
     pq.write_table(table, parquet_path)
 
 
+@pytest.mark.parametrize('stream', [False, True])
+def test_geoparquet_metadata_finalized_at_close(
+    parquet_path: str, stream: bool
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    geo = {
+        'version': '1.1.0',
+        'primary_column': 'point',
+        'columns': {
+            'point': {'encoding': 'WKB', 'geometry_types': ['Point'], 'epoch': 2020.5}
+        },
+    }
+    table = pa.table({
+        'point': [gm.Point(1, 2).to_wkb()],
+        'fid': [37],
+        'observed': pa.array([0], type=pa.timestamp('ms', tz='Europe/Warsaw')),
+    })
+    with pq.ParquetWriter(parquet_path, table.schema) as writer:
+        writer.write_table(table)
+        writer.add_key_value_metadata({
+            'geo': json.dumps(geo),
+            'gometry:feature_id': 'fid',
+        })
+    if stream:
+        with closing(gm.from_geoparquet(parquet_path, stream=True)) as pages:
+            (features,) = pages
+    else:
+        features = gm.from_geoparquet(parquet_path)
+    assert features.geometries.crs == gm.CRS('OGC:CRS84')
+    assert features.geometries.epoch == 2020.5
+    assert list(features.ids) == [37]
+    assert (
+        features.to_arrow().schema.field('observed').type
+        == table.schema.field('observed').type
+    )
+
+
 def test_geoparquet_absent_and_null_crs_are_distinct(parquet_path: str) -> None:
     base = {'encoding': 'WKB', 'geometry_types': ['Point']}
     _write_geo_table(parquet_path, base)
@@ -535,6 +575,87 @@ def test_geoparquet_absent_and_null_crs_are_distinct(parquet_path: str) -> None:
     _write_geo_table(parquet_path, {**base, 'crs': None})
     unframed = _read_geometry(parquet_path)
     assert unframed.crs is None
+
+
+def test_paged_selection_preserves_id_order_and_empty_schema(parquet_path: str) -> None:
+    import pyarrow.compute as pc
+
+    points = gm.points([0, 1, 2, 3], [0, 0, 0, 0], space=gm.Space(crs=4326))
+    rows = gm.Features.from_columns(
+        points,
+        columns={'name': ['a', 'b', 'c', 'd'], 'include': [False, True, True, True]},
+        ids=[11, 12, 13, 14],
+    )
+    rows.to_geoparquet(parquet_path, row_group_size=2)
+    for predicate in ([('include', '=', True)], pc.field('include')):
+        with closing(
+            gm.from_geoparquet(
+                parquet_path,
+                stream=True,
+                batch_size=1,
+                columns=['name'],
+                filters=predicate,
+                row_groups=[1, 0, 1],
+                bbox=(0, -1, 2, 1),
+            )
+        ) as source:
+            pages = list(source)
+        assert [i for page in pages for i in page.ids] == [13, 12, 13]
+        assert [name for page in pages for name in page.column('name')] == [
+            'c',
+            'b',
+            'c',
+        ]
+        assert all(len(page) == 1 for page in pages)
+    with closing(
+        gm.from_geoparquet(parquet_path, stream=True, row_groups=[])
+    ) as source:
+        (empty,) = source
+    expected = gm.from_geoparquet(parquet_path, row_groups=[])
+    assert len(empty) == 0
+    assert empty.geometries.space == expected.geometries.space
+    assert empty.to_arrow().schema.equals(
+        expected.to_arrow().schema, check_metadata=True
+    )
+
+
+def test_paged_unknown_crs_is_resolved_before_publishing_missing_rows() -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    geo = {
+        'version': '1.1.0',
+        'primary_column': 'geometry',
+        'columns': {
+            'geometry': {'encoding': 'WKB', 'geometry_types': ['Point'], 'crs': None}
+        },
+    }
+    point = gm.Point(1, 2, space=gm.Space(crs=4326)).to_wkb(srid='auto')
+    table = pa.table({'geometry': [None, point, None]}).replace_schema_metadata({
+        b'geo': json.dumps(geo).encode()
+    })
+    with io.BytesIO() as file:
+        pq.write_table(table, file, row_group_size=1)
+        eager = gm.from_geoparquet(file)
+        with closing(gm.from_geoparquet(file, stream=True, batch_size=1)) as pages:
+            result = list(pages)
+        assert len(result) == 3
+        assert all(page.geometries.space == eager.geometries.space for page in result)
+        assert [page.geometries[0] for page in result] == list(eager.geometries)
+        assert not file.closed
+        conflicting = gm.Point(1, 2, space=gm.Space(crs=3857)).to_wkb(srid='auto')
+        file.seek(0)
+        file.truncate()
+        pq.write_table(
+            pa.table({'geometry': [point, conflicting]}).replace_schema_metadata(
+                table.schema.metadata
+            ),
+            file,
+        )
+        with closing(gm.from_geoparquet(file, stream=True, batch_size=1)) as pages:
+            assert len(next(pages)) == 1
+            with pytest.raises(gm.CRSMismatchError):
+                next(pages)
 
 
 def test_geoparquet_column_frame_retains_absent_and_null_declarations() -> None:

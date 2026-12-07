@@ -80,7 +80,8 @@ pub(crate) use geojson::{
     normalize_format_column, parse_geojson_geometry_value, parse_geojson_slice, parse_geojson_text,
     py_to_geojson_data_value, py_to_geojson_json_value, py_to_json_value,
     py_to_json_value_classified, require_geojson_crs, validate_finite_json_number,
-    validate_geojson_json_value,
+    validate_geojson_json_value, write_geojson_feature_properties, write_json_id_string,
+    write_json_integer,
 };
 pub(crate) use io_encoders::box_polygon;
 pub(crate) use linref::{

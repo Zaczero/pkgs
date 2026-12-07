@@ -38,6 +38,7 @@ del _ensure_supported_cpu
 
 from gometry._feature_arrow import from_arrow, from_arrow_batches
 from gometry._from_pandas import from_pandas
+from gometry._geojson import to_geojson
 from gometry._geopandas import from_geopandas, to_geopandas
 from gometry._geoparquet import from_geoparquet
 from gometry._lib import (
@@ -419,6 +420,7 @@ __all__ = [  # ruff: ignore[unsorted-dunder-all] - public API order follows Pyth
     'tile_bounding_cell',
     'tile_cells',
     'tile_cover',
+    'to_geojson',
     'to_geopandas',
     'to_mvt',
     'touches',

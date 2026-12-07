@@ -326,6 +326,61 @@ A `FeatureCollection` decodes to [`Features`][gometry.Features] with aligned
 geometries, properties and IDs. A single Feature decodes to [`Feature`][gometry.Feature],
 and a geometry document decodes to a geometry.
 
+### Stream a GeoJSON FeatureCollection
+
+[`to_geojson`][gometry.to_geojson] returns a complete UTF-8 `bytes` document.
+For a large collection, pass an iterable of [`Features`][gometry.Features]
+pages and set `stream=True`. The iterator writes one collection header and
+footer, not a separate document per page. It encodes each nonempty page only
+when requested. If you already have one large `Features` collection, `stream=True` also
+encodes it in groups of rows without building a second, document-sized byte
+buffer. One very large feature can still produce a large chunk. Explicit
+pages let you control the boundaries yourself.
+
+```python exec="on" source="block" result="text"
+from tempfile import TemporaryFile
+
+import gometry as gm
+
+pages = (gm.Features([gm.Point(lon, 52.0)]) for lon in (21.0, 22.0))
+with TemporaryFile(mode="w+b") as output:
+    output.writelines(gm.to_geojson(pages, stream=True))
+    output.seek(0)
+    print(len(gm.from_geojson(output.read(), as_features=True)))
+```
+
+The same chunks can feed a compressor or an HTTP response that accepts a
+synchronous byte iterator. On failure, discard the incomplete file. A
+response that has already sent bytes cannot replace them with a JSON error.
+For a Python text string, use [`Features.to_geojson`][gometry.Features.to_geojson].
+
+### Read newline-delimited features in pages
+
+When each line is a **complete GeoJSON Feature**, read the file in binary mode
+and pass a page of lines directly to [`from_geojson`][gometry.from_geojson].
+There is no need to decode UTF-8 or construct Python dictionaries first.
+Consume each page before requesting the next; memory depends on the size of
+its records, not just how many lines you choose.
+
+```python exec="on" source="block" result="text"
+from io import BytesIO
+from itertools import islice
+
+import gometry as gm
+
+# Two complete Feature records, as they would appear in a binary file.
+with BytesIO(b'{"type":"Feature","id":1,"geometry":null,"properties":{}}\n'
+             b'{"type":"Feature","id":2,"geometry":null,"properties":{}}\n') as source:
+    while lines := list(islice(source, 1_000)):
+        features = gm.from_geojson(lines, as_features=True)
+        print(list(features.ids))
+```
+
+This is a different format from one `FeatureCollection` document. A newline
+in a pretty-printed collection is **not** a record boundary, and chunks from
+a file or an HTTP body may split a JSON value or a UTF-8 character. Supply
+the complete document to `from_geojson` in that case.
+
 ### GeoJSON feature properties
 
 `Feature` and `Features` can store values that GeoJSON cannot represent.

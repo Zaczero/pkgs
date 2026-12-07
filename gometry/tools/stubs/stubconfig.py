@@ -34,9 +34,12 @@ SRC = ROOT / 'src'
 # export name are the invocation's first two arguments.
 GEOMETRY_LEAF = MacroExport(macro='geometry_leaf', rust=0, python=1)
 
-# (empty since gm.index was folded into the SpatialIndex constructor — the
-# 2026-07 form review resolved the index name collision at the source.)
-KNOWN_DIVERGENCES: dict[str, str] = {}
+KNOWN_DIVERGENCES: dict[str, str] = {
+    'to_geojson': (
+        'The module writer delivers UTF-8 bytes for a document or paged source; '
+        'instance methods return text and do not accept a stream option.'
+    ),
+}
 
 UNINSPECTABLE_ALLOWLIST: dict[str, str] = {
     'AccuracyWarning': (

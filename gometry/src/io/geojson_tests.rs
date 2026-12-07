@@ -55,7 +55,7 @@ fn mixed_ring_axes_polygon() -> Polygon {
 #[test]
 fn coordinate_free_full_is_not_an_empty_geojson_polygon() {
     let full = Shape::Polygon(Polygon::full());
-    let error = to_geojson_string_with_limit(
+    let error = to_geojson_string_with_limit::<false>(
         &full,
         crate::geometry::TopologyDomain::Cartesian,
         usize::MAX,
@@ -66,7 +66,7 @@ fn coordinate_free_full_is_not_an_empty_geojson_polygon() {
         ErrorKind::Geometry(GeometryErrorKind::UnsupportedFullEncoding { format: "GeoJSON" })
     ));
     let empty = Shape::typed_empty(GeometryKind::Polygon, CoordinateAxes::XY);
-    let encoded = to_geojson_string_with_limit(
+    let encoded = to_geojson_string_with_limit::<false>(
         &empty,
         crate::geometry::TopologyDomain::Cartesian,
         usize::MAX,
@@ -106,7 +106,7 @@ fn geojson_coordinate_rows_follow_retained_side_and_keep_z_records() {
     .unwrap();
     let polygon = Polygon::surface(SurfaceRing::new(shell, SurfaceSide::Right), Vec::new());
     let mut encoded = String::new();
-    super::write_geojson_polygon(&mut encoded, &polygon).unwrap();
+    super::write_geojson_polygon::<false, _>(&mut encoded, &polygon).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&encoded).unwrap(),
         json!([[[0.0, 0.0, 3.0], [0.0, 2.0, 13.0], [2.0, 0.0, 7.0], [
@@ -143,9 +143,12 @@ fn checked_writer_runs_when_geojson_upper_bound_exceeds_fitting_lower_bound() {
             .is_some_and(|upper_bound| upper_bound > limit)
     );
 
-    let error =
-        to_geojson_string_with_limit(&shape, crate::geometry::TopologyDomain::Cartesian, limit)
-            .expect_err("GeoJSON position exceeds the output limit");
+    let error = to_geojson_string_with_limit::<false>(
+        &shape,
+        crate::geometry::TopologyDomain::Cartesian,
+        limit,
+    )
+    .expect_err("GeoJSON position exceeds the output limit");
     assert!(matches!(
         error.kind(),
         ErrorKind::Resource(ResourceError::SizeOverflow)
@@ -157,7 +160,7 @@ fn checked_geojson_accepts_exact_byte_limit_and_rejects_one_byte_less() {
     let shape = Shape::Point(Point::new_raw_xy(1.5, 2.5));
     let expected = r#"{"type":"Point","coordinates":[1.5,2.5]}"#;
     assert_eq!(
-        to_geojson_string_with_limit(
+        to_geojson_string_with_limit::<false>(
             &shape,
             crate::geometry::TopologyDomain::Cartesian,
             expected.len(),
@@ -165,7 +168,7 @@ fn checked_geojson_accepts_exact_byte_limit_and_rejects_one_byte_less() {
         .expect("exact output width fits"),
         expected
     );
-    let error = to_geojson_string_with_limit(
+    let error = to_geojson_string_with_limit::<false>(
         &shape,
         crate::geometry::TopologyDomain::Cartesian,
         expected.len() - 1,
@@ -182,7 +185,7 @@ fn checked_geojson_charges_leading_comma_with_the_complete_position() {
     let expected = "[,[-0.0,2.5,3.5]";
     let mut too_small = super::CheckedGeoJson::with_capacity_hint(0, expected.len() - 1);
     too_small.text.push_str("[").expect("prefix fits");
-    let error = super::GeoJsonSink::position(&mut too_small, -0.0, 2.5, Some(3.5), true)
+    let error = super::GeoJsonSink::<false>::position(&mut too_small, -0.0, 2.5, Some(3.5), true)
         .expect_err("incomplete position does not fit");
     assert!(matches!(
         error.kind(),
@@ -192,7 +195,7 @@ fn checked_geojson_charges_leading_comma_with_the_complete_position() {
 
     let mut exact = super::CheckedGeoJson::with_capacity_hint(0, expected.len());
     exact.text.push_str("[").expect("prefix fits");
-    super::GeoJsonSink::position(&mut exact, -0.0, 2.5, Some(3.5), true)
+    super::GeoJsonSink::<false>::position(&mut exact, -0.0, 2.5, Some(3.5), true)
         .expect("complete comma and position fit");
     assert_eq!(exact.text.as_str(), expected);
 }
@@ -243,7 +246,7 @@ fn checked_geojson_writer_runs_when_upper_bound_exceeds_fitting_lower_bound() {
             .is_some_and(|upper_bound| upper_bound > small_limit)
     );
     assert_eq!(
-        to_geojson_string_with_limit(
+        to_geojson_string_with_limit::<false>(
             &small_shape,
             crate::geometry::TopologyDomain::Cartesian,
             small_limit,
@@ -269,9 +272,12 @@ fn checked_geojson_writer_runs_when_upper_bound_exceeds_fitting_lower_bound() {
             .is_some_and(|upper_bound| upper_bound > limit)
     );
 
-    let error =
-        to_geojson_string_with_limit(&shape, crate::geometry::TopologyDomain::Cartesian, limit)
-            .expect_err("GeoJSON position exceeds the output limit");
+    let error = to_geojson_string_with_limit::<false>(
+        &shape,
+        crate::geometry::TopologyDomain::Cartesian,
+        limit,
+    )
+    .expect_err("GeoJSON position exceeds the output limit");
     assert!(matches!(
         error.kind(),
         ErrorKind::Resource(ResourceError::SizeOverflow)

@@ -26,13 +26,13 @@ use crate::io::{
 pub(crate) const GEOJSON_M_ERROR: &str =
     "GeoJSON cannot represent M; drop it with with_coordinates(m=None) (or force_2d()).";
 
-trait GeoJsonSink {
+trait GeoJsonSink<const FEATURE: bool> {
     fn push_str(&mut self, value: &str) -> Result<()>;
     fn push(&mut self, value: char) -> Result<()>;
     fn position(&mut self, x: f64, y: f64, z: Option<f64>, comma_before: bool) -> Result<()>;
 }
 
-impl GeoJsonSink for String {
+impl<const FEATURE: bool> GeoJsonSink<FEATURE> for String {
     fn push_str(&mut self, value: &str) -> Result<()> {
         self.push_str(value);
         Ok(())
@@ -44,7 +44,7 @@ impl GeoJsonSink for String {
     }
 
     fn position(&mut self, x: f64, y: f64, z: Option<f64>, comma_before: bool) -> Result<()> {
-        write_geojson_position_values(self, x, y, z, comma_before);
+        write_geojson_position_values::<FEATURE>(self, x, y, z, comma_before);
         Ok(())
     }
 }
@@ -63,7 +63,7 @@ impl CheckedGeoJson {
     }
 }
 
-impl GeoJsonSink for CheckedGeoJson {
+impl<const FEATURE: bool> GeoJsonSink<FEATURE> for CheckedGeoJson {
     fn push_str(&mut self, value: &str) -> Result<()> {
         self.text.push_str(value)
     }
@@ -74,7 +74,7 @@ impl GeoJsonSink for CheckedGeoJson {
 
     fn position(&mut self, x: f64, y: f64, z: Option<f64>, comma_before: bool) -> Result<()> {
         self.position.clear();
-        write_geojson_position_values(&mut self.position, x, y, z, comma_before);
+        write_geojson_position_values::<FEATURE>(&mut self.position, x, y, z, comma_before);
         // The leading list separator and position share one checked append.
         self.text.push_str(&self.position)
     }
@@ -91,7 +91,7 @@ impl GeoJsonSink for CheckedGeoJson {
 /// are oriented to the RFC's right-hand convention without changing their
 /// planar filled region.
 pub(crate) fn to_geojson_string(shape: &Shape, domain: TopologyDomain) -> Result<String> {
-    to_geojson_string_with_limit(shape, domain, isize::MAX.unsigned_abs())
+    to_geojson_string_with_limit::<false>(shape, domain, isize::MAX.unsigned_abs())
 }
 
 pub(crate) fn geojson_domain_for_space(space: &Space) -> Result<TopologyDomain> {
@@ -118,7 +118,13 @@ pub(crate) fn to_geojson_string_for_space(shape: &Shape, space: &Space) -> Resul
     to_geojson_string(shape, geojson_domain_for_shape(shape, space)?)
 }
 
-fn to_geojson_string_with_limit(
+/// Encode the geometry member of a Feature, whose wire spelling predates this
+/// direct writer: mapping materialization sorted keys and Python spelled floats.
+pub(crate) fn to_geojson_feature_geometry(shape: &Shape, domain: TopologyDomain) -> Result<String> {
+    to_geojson_string_with_limit::<true>(shape, domain, isize::MAX.unsigned_abs())
+}
+
+fn to_geojson_string_with_limit<const FEATURE: bool>(
     shape: &Shape,
     domain: TopologyDomain,
     limit: usize,
@@ -161,11 +167,11 @@ fn to_geojson_string_with_limit(
     {
         let mut out = String::new();
         out.reserve(capacity);
-        write_geojson_to_impl(&mut out, &prepared)?;
+        write_geojson_to_impl::<FEATURE, _>(&mut out, &prepared)?;
         Ok(out)
     } else {
         let mut out = CheckedGeoJson::with_capacity_hint(capacity.min(limit), limit);
-        write_geojson_to_impl(&mut out, &prepared)?;
+        write_geojson_to_impl::<FEATURE, _>(&mut out, &prepared)?;
         let CheckedGeoJson { text, .. } = out;
         Ok(text.into_string())
     }
@@ -280,75 +286,69 @@ fn validate_geojson_domain(shape: &Shape) -> Result<()> {
     Ok(())
 }
 
-fn write_geojson_to_impl<S: GeoJsonSink>(out: &mut S, shape: &Shape) -> Result<()> {
-    // `type` is emitted FIRST, matching RFC 7946's examples and every mainstream
-    // producer (shapely, GDAL); key order is cosmetic to a parser but conventional
-    // for humans and lenient consumers.
+fn write_geojson_to_impl<const FEATURE: bool, S: GeoJsonSink<FEATURE>>(
+    out: &mut S,
+    shape: &Shape,
+) -> Result<()> {
+    let kind = shape.geometry_type();
+    let member = if matches!(
+        shape,
+        Shape::GeometryCollection(_) | Shape::Empty(GeometryKind::GeometryCollection, _)
+    ) {
+        "geometries"
+    } else {
+        "coordinates"
+    };
+    if FEATURE {
+        out.push_str(r#"{""#)?;
+    } else {
+        out.push_str(r#"{"type":""#)?;
+        out.push_str(kind)?;
+        out.push_str(r#"",""#)?;
+    }
+    out.push_str(member)?;
+    out.push_str(r#"":"#)?;
     match shape {
-        Shape::Point(point) => {
-            out.push_str(r#"{"type":"Point","coordinates":"#)?;
-            out.position(point.x, point.y, point.z(), false)?;
-            out.push('}')?;
-            Ok(())
-        },
-        Shape::MultiPoint(points) => {
-            out.push_str(r#"{"type":"MultiPoint","coordinates":"#)?;
-            write_geojson_positions(out, points)?;
-            out.push('}')?;
-            Ok(())
-        },
-        Shape::LineString(points) => {
-            out.push_str(r#"{"type":"LineString","coordinates":"#)?;
-            write_geojson_positions(out, points)?;
-            out.push('}')?;
-            Ok(())
-        },
+        Shape::Point(point) => out.position(point.x, point.y, point.z(), false)?,
+        Shape::MultiPoint(points) => write_geojson_positions(out, points)?,
+        Shape::LineString(points) => write_geojson_positions(out, points)?,
         Shape::MultiLineString(lines) => {
-            out.push_str(r#"{"type":"MultiLineString","coordinates":"#)?;
             write_geojson_lines(out, lines.iter().map(LineSeq::as_coords))?;
-            out.push('}')?;
-            Ok(())
         },
-        Shape::Polygon(polygon) => {
-            out.push_str(r#"{"type":"Polygon","coordinates":"#)?;
-            write_geojson_polygon(out, polygon)?;
-            out.push('}')?;
-            Ok(())
-        },
-        Shape::MultiPolygon(polygons) => {
-            out.push_str(r#"{"type":"MultiPolygon","coordinates":"#)?;
-            write_geojson_polygons(out, polygons)?;
-            out.push('}')?;
-            Ok(())
-        },
+        Shape::Polygon(polygon) => write_geojson_polygon(out, polygon)?,
+        Shape::MultiPolygon(polygons) => write_geojson_polygons(out, polygons)?,
         Shape::GeometryCollection(geometries) => {
-            out.push_str(r#"{"type":"GeometryCollection","geometries":["#)?;
+            out.push('[')?;
             for (idx, geometry) in geometries.iter().enumerate() {
                 if idx > 0 {
                     out.push(',')?;
                 }
                 write_geojson_to_impl(out, geometry)?;
             }
-            out.push_str("]}")?;
-            Ok(())
+            out.push(']')?;
         },
-        // GeoJSON has no dimensional-empty form; every typed empty flattens
-        // to its kind with an empty coordinates/geometries member.
-        Shape::Empty(GeometryKind::GeometryCollection, _) => {
-            out.push_str(r#"{"type":"GeometryCollection","geometries":[]}"#)
+        // Dimensional empties have already been rejected at admission.
+        Shape::Empty(..) => out.push_str("[]")?,
+        Shape::Extended(extended) => {
+            return Err(GeometryErrorKind::curve_or_surface(
+                "GeoJSON",
+                extended.kind(),
+            ));
         },
-        Shape::Empty(kind, _) => {
-            out.push_str(r#"{"type":""#)?;
-            out.push_str(kind.geometry_type())?;
-            out.push_str(r#"","coordinates":[]}"#)
-        },
-        crate::geometry::Shape::Extended(extended) => Err(
-            crate::geometry::GeometryErrorKind::curve_or_surface("GeoJSON", extended.kind()),
-        ),
     }
+    if FEATURE {
+        out.push_str(r#","type":""#)?;
+        out.push_str(kind)?;
+        out.push('"')?;
+    }
+    out.push('}')
 }
 
-fn write_geojson_positions<S: GeoJsonSink, C: Coordinates + ?Sized>(
+fn write_geojson_positions<
+    const FEATURE: bool,
+    S: GeoJsonSink<FEATURE>,
+    C: Coordinates + ?Sized,
+>(
     out: &mut S,
     points: &C,
 ) -> Result<()> {
@@ -371,7 +371,10 @@ fn write_geojson_positions<S: GeoJsonSink, C: Coordinates + ?Sized>(
     out.push(']')
 }
 
-fn write_geojson_lines<'a, S: GeoJsonSink, I>(out: &mut S, lines: I) -> Result<()>
+fn write_geojson_lines<'a, const FEATURE: bool, S: GeoJsonSink<FEATURE>, I>(
+    out: &mut S,
+    lines: I,
+) -> Result<()>
 where
     I: IntoIterator<Item = &'a CoordSeq>,
 {
@@ -385,7 +388,10 @@ where
     out.push(']')
 }
 
-fn write_geojson_polygon<S: GeoJsonSink>(out: &mut S, polygon: &Polygon) -> Result<()> {
+fn write_geojson_polygon<const FEATURE: bool, S: GeoJsonSink<FEATURE>>(
+    out: &mut S,
+    polygon: &Polygon,
+) -> Result<()> {
     out.push('[')?;
     for (index, ring) in polygon.rings().enumerate() {
         if index > 0 {
@@ -404,7 +410,10 @@ fn write_geojson_polygon<S: GeoJsonSink>(out: &mut S, polygon: &Polygon) -> Resu
     out.push(']')
 }
 
-fn write_geojson_polygons<S: GeoJsonSink>(out: &mut S, polygons: &[Polygon]) -> Result<()> {
+fn write_geojson_polygons<const FEATURE: bool, S: GeoJsonSink<FEATURE>>(
+    out: &mut S,
+    polygons: &[Polygon],
+) -> Result<()> {
     out.push('[')?;
     for (idx, polygon) in polygons.iter().enumerate() {
         if idx > 0 {
@@ -415,7 +424,7 @@ fn write_geojson_polygons<S: GeoJsonSink>(out: &mut S, polygons: &[Polygon]) -> 
     out.push(']')
 }
 
-fn write_geojson_number(out: &mut String, value: f64) {
+fn write_geojson_number<const FEATURE: bool>(out: &mut String, value: f64) {
     // The shortest formatter canonicalizes both zero spellings to ``0``, which
     // drops the sign bit. Spell it with a fraction: readers that infer number
     // types parse bare ``-0`` as an integer zero and lose the sign again.
@@ -423,11 +432,47 @@ fn write_geojson_number(out: &mut String, value: f64) {
         out.push_str("-0.0");
         return;
     }
-    let mut buffer = zmij::Buffer::new();
-    out.push_str(buffer.format_finite(value));
+    if FEATURE {
+        write_json_python_float(out, value);
+    } else {
+        let mut buffer = zmij::Buffer::new();
+        out.push_str(buffer.format_finite(value));
+    }
 }
 
-fn write_geojson_position_values(
+/// Python's shortest float spelling differs from zmij's in the fixed/scientific
+/// cutoff (-4 vs -5) and the minimum two exponent digits. The underlying
+/// nearest shortest decimal and positive exponent sign are unchanged.
+pub(crate) fn write_json_python_float(out: &mut String, value: f64) {
+    let mut buffer = zmij::Buffer::new();
+    let text = buffer.format_finite(value);
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    if let Some(significand) = unsigned.strip_prefix("0.0000")
+        && let Some((first, rest)) = significand.as_bytes().split_first()
+        && *first != b'0'
+    {
+        if value.is_sign_negative() {
+            out.push('-');
+        }
+        out.push(char::from(*first));
+        if !rest.is_empty() {
+            out.push('.');
+            // The formatter emits only ASCII decimal digits here.
+            out.push_str(std::str::from_utf8(rest).expect("decimal digits are ASCII"));
+        }
+        out.push_str("e-05");
+    } else if let Some((mantissa, exponent)) = text.split_once("e-")
+        && exponent.len() == 1
+    {
+        out.push_str(mantissa);
+        out.push_str("e-0");
+        out.push_str(exponent);
+    } else {
+        out.push_str(text);
+    }
+}
+
+fn write_geojson_position_values<const FEATURE: bool>(
     out: &mut String,
     x: f64,
     y: f64,
@@ -438,12 +483,12 @@ fn write_geojson_position_values(
         out.push(',');
     }
     out.push('[');
-    write_geojson_number(out, x);
+    write_geojson_number::<FEATURE>(out, x);
     out.push(',');
-    write_geojson_number(out, y);
+    write_geojson_number::<FEATURE>(out, y);
     if let Some(z) = z {
         out.push(',');
-        write_geojson_number(out, z);
+        write_geojson_number::<FEATURE>(out, z);
     }
     out.push(']');
 }

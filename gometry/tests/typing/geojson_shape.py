@@ -1,5 +1,6 @@
 """GeoJSON return types follow the input's semantic shape."""
 
+from collections.abc import Iterator
 from typing import assert_type
 
 import gometry as gm
@@ -36,3 +37,9 @@ def serialized_column(rows: pa.StringArray) -> None:
         gm.from_geojson(rows, space=gm.Space(crs=4326)),
         gm.GeometryArray[gm.Geometry | None] | gm.Features,
     )
+
+
+def encoded_document(rows: gm.Features, stream: bool) -> None:
+    assert_type(gm.to_geojson(gm.Point(1, 2)), bytes)
+    assert_type(gm.to_geojson(rows, stream=True), Iterator[bytes])
+    assert_type(gm.to_geojson(iter([rows]), stream=stream), bytes | Iterator[bytes])

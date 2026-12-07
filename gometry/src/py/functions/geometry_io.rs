@@ -9,7 +9,11 @@ mod from;
 mod geojson;
 mod pickle;
 
-pub(crate) use feature::{_to_feature, _to_feature_collection};
+pub(crate) use feature::{
+    _to_feature, _to_feature_collection, feature_collection_geojson,
+    feature_collection_geojson_frame, feature_collection_geojson_page, feature_geojson,
+    geojson_document_bytes,
+};
 pub(crate) use from::{apply_wire_convention_to_array, from_wkb, from_wkt, import_context};
 pub(crate) use geojson::from_geojson;
 pub(crate) use pickle::{

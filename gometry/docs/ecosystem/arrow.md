@@ -196,6 +196,80 @@ in `gometry:feature_id` schema metadata. `columns=` selects properties while
 retaining the active geometry and ID role. Pass `id_column=None` when reading
 to treat that column as an ordinary property instead.
 
+### Read GeoParquet in pages
+
+Use `from_geoparquet(..., stream=True)` when the selected rows need not all
+fit in memory. Pass the pages directly to `to_geojson(..., stream=True)` to
+write one FeatureCollection without assembling the whole document. Close the
+reader if the destination fails or you stop early. An open file you supplied
+remains yours. The example uses WGS 84 point coordinates with Planar edges;
+the GeoJSON writer does not reproject other frames.
+
+```python exec="on" source="block" result="text"
+from contextlib import closing
+from io import BytesIO
+from tempfile import TemporaryFile
+
+import gometry as gm
+
+source = BytesIO()
+gm.Features([gm.Point(21, 52, space=gm.Space(crs=4326))]).to_geoparquet(source)
+with closing(gm.from_geoparquet(source, stream=True)) as pages, TemporaryFile() as output:
+    output.writelines(gm.to_geojson(pages, stream=True))
+    print(output.tell() > 0)
+```
+
+`batch_size` limits input rows per page, not bytes. A single geometry, property
+or Parquet dictionary can still be large. Row groups retain their requested
+order and repetitions, and a bbox filter still tests exact intersection. An
+opaque Arrow filter expression may require reading unselected columns; select
+explicit fields in a Parquet predicate list when possible. A selection with
+no matches produces one empty `Features` page with its schema and Space.
+
+### Write typed point pages to one GeoParquet file
+
+If your producer already declares its columns and coordinate system, you can
+append one page at a time with PyArrow's `ParquetWriter`. Declare nullable
+columns before the first page: a column that starts with nulls may contain
+text later. This example writes planar EPSG:4326 points as plain WKB, without
+promising a whole-file bounding box or a covering index. It does not transform
+coordinates. Do not reuse the declaration for pages in a different Space.
+
+```python exec="on" source="block" result="text"
+import json
+from tempfile import TemporaryFile
+
+import gometry as gm
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+space = gm.Space(crs=4326)
+geo = {"version": "1.1.0", "primary_column": "location", "columns": {
+    "location": {"encoding": "WKB", "geometry_types": ["Point"],
+                 "crs": gm.CRS(4326).to_projjson(as_dict=True)}
+}}
+schema = pa.schema([("location", pa.binary()), ("mobile", pa.string())],
+                   metadata={b"geo": json.dumps(geo).encode("utf-8")})
+
+# Each item is one page from the producer: XY columns and aligned attributes.
+pages = [([21.0], [52.0], [None]), ([22.0], [52.5], ["example contact"])]
+with TemporaryFile() as output:
+    with pq.ParquetWriter(output, schema) as writer:
+        for x, y, mobile in pages:
+            points = gm.points(x, y, space=space)
+            wkb = points.to_arrow(encoding="wkb").storage
+            writer.write_batch(pa.RecordBatch.from_arrays(
+                [wkb, pa.array(mobile, type=pa.string())], schema=schema))
+    output.seek(0)
+    restored = gm.from_geoparquet(output)
+    print(list(restored.column("mobile")))
+```
+
+This recipe fixes the geometry kind and attribute types; it is not schema
+inference for arbitrary pages. A source error can leave a partial output.
+For an existing local destination, write a temporary file in the same
+directory and replace the destination only after the writer closes successfully.
+
 ### Encodings
 
 The default is WKB with GeoParquet 1.1 metadata.
