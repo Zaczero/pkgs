@@ -2,8 +2,10 @@
 
     pyo3stubs <command> [--config tools/stubconfig.py]
 
-``--config`` points at a Python file exposing either a ``config()`` callable or
-a ``CONFIG`` attribute returning a :class:`~pyo3stubs.config.StubConfig`.
+``--config`` points at a ``pyproject.toml`` or a Python file exposing either a
+``config()`` callable or a ``CONFIG`` attribute returning a
+:class:`~pyo3stubs.config.StubConfig`. When omitted, ``pyproject.toml`` is
+discovered upward from the current working directory.
 The ``reference`` command does not need a config shim.
 
 Commands are the gate names (see :mod:`pyo3stubs.gates`), plus ``gen-docs``,
@@ -25,12 +27,25 @@ from pyo3stubs.config import StubConfig
 from pyo3stubs.gates import GATES, Result, Status, gate, gate_names, run_all
 
 
-def load_config(path: str | Path) -> StubConfig:
-    """Import the project's config shim and return its :class:`StubConfig`."""
+def find_pyproject(start: Path | None = None) -> Path:
+    """Return the nearest ``pyproject.toml`` at or above ``start``."""
+    origin = (start or Path.cwd()).resolve()
+    for directory in (origin, *origin.parents):
+        candidate = directory / 'pyproject.toml'
+        if candidate.is_file():
+            return candidate
+    raise SystemExit(f'no pyproject.toml found at or above {origin}')
+
+
+def load_config(path: str | Path | None = None) -> StubConfig:
+    """Load a :class:`StubConfig` from ``pyproject.toml`` or a Python shim."""
+    target = find_pyproject() if path is None else Path(path)
+    if target.is_dir() or target.suffix == '.toml':
+        return StubConfig.from_pyproject(target)
     module_name = f'_pyo3stubs_config_{uuid.uuid4().hex}'
-    spec = importlib.util.spec_from_file_location(module_name, path)
+    spec = importlib.util.spec_from_file_location(module_name, target)
     if spec is None or spec.loader is None:
-        raise SystemExit(f'cannot import stub config from {str(path)!r}')
+        raise SystemExit(f'cannot import stub config from {str(target)!r}')
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     spec.loader.exec_module(module)
@@ -38,7 +53,7 @@ def load_config(path: str | Path) -> StubConfig:
     cfg = factory() if callable(factory) else getattr(module, 'CONFIG', None)
     if not isinstance(cfg, StubConfig):
         raise SystemExit(
-            f'{path}: must define `config() -> StubConfig` or `CONFIG: StubConfig`'
+            f'{target}: must define `config() -> StubConfig` or `CONFIG: StubConfig`'
         )
     return cfg
 
@@ -79,45 +94,26 @@ def _gen_docs(cfg: StubConfig, config_path: str) -> int:
     return status
 
 
-_INIT_CONFIG_TEMPLATE = '''\
-"""pyo3stubs configuration for {package}."""
-
-from pathlib import Path
-
-from pyo3stubs import StubConfig
-
-ROOT = Path(__file__).resolve().parent.parent
-
-
-def config() -> StubConfig:
-    return StubConfig(
-        module='{package}._lib',
-        stub_path=ROOT / 'python' / '{package}' / '_lib.pyi',
-        src_root=ROOT / 'src',
-    )
-'''
-
 _INIT_TEST_TEMPLATE = '''\
 """pyo3stubs gates for {package} (one test per gate)."""
 
-from pyo3stubs.testing import gate_test
+import pytest
 
-test_pyo3stubs_gate = gate_test('tools/stubconfig.py')
+gate_test = pytest.importorskip('pyo3stubs.testing').gate_test
+
+test_pyo3stubs_gate = gate_test()
 '''
 
 
 def _init(package: str) -> int:
-    """Scaffold ``tools/stubconfig.py`` + ``tests/test_stubs.py`` in cwd."""
-    for path, template in (
-        (Path('tools/stubconfig.py'), _INIT_CONFIG_TEMPLATE),
-        (Path('tests/test_stubs.py'), _INIT_TEST_TEMPLATE),
-    ):
-        path.parent.mkdir(exist_ok=True)
-        if path.exists():
-            print(f'{path} already exists; skipping')
-            continue
-        path.write_text(template.format(package=package))
-        print(f'wrote {path}')
+    """Scaffold ``tests/test_stubs.py`` in cwd (derives config from pyproject.toml)."""
+    path = Path('tests/test_stubs.py')
+    path.parent.mkdir(exist_ok=True)
+    if path.exists():
+        print(f'{path} already exists; skipping')
+        return 0
+    path.write_text(_INIT_TEST_TEMPLATE.format(package=package))
+    print(f'wrote {path}')
     return 0
 
 
@@ -141,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=['gen-docs', 'check-all', 'init', 'reference', *gate_names()],
         help='a gate name, or gen-docs / check-all / init / reference',
     )
-    parser.add_argument('--config', help='path to the StubConfig shim')
+    parser.add_argument('--config', help='path to pyproject.toml or StubConfig shim')
     parser.add_argument('--package', help='init: the package name to scaffold for')
     args = parser.parse_args(argv)
 
@@ -156,20 +152,19 @@ def main(argv: list[str] | None = None) -> int:
 
         sys.stdout.write(render_reference())
         return 0
-    if not args.config:
-        parser.error(f'{args.command} requires --config <path>')
-    cfg = load_config(args.config)
+    config_path = str(args.config) if args.config else str(find_pyproject())
+    cfg = load_config(config_path)
 
     if args.command == 'gen-docs':
-        return _gen_docs(cfg, args.config)
+        return _gen_docs(cfg, config_path)
     if args.command == 'check-all':
         started = time.perf_counter()
         status = 0
         for result in run_all(cfg):
-            status |= _report(result, args.config)
+            status |= _report(result, config_path)
         print(f'check-all: {len(GATES)} gates in {time.perf_counter() - started:.1f}s')
         return status
-    return _report(gate(args.command).run(cfg), args.config, timed=True)
+    return _report(gate(args.command).run(cfg), config_path, timed=True)
 
 
 if __name__ == '__main__':

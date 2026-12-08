@@ -94,5 +94,13 @@ pythonPlatform = "All"
 pythonVersion = "3.11"
 strict = ["python/blurhash_rs"]
 
+[tool.pyo3stubs.text-signature-default-aliases."ComponentArg::DEFAULT_X"]
+value = 4
+reason = "ComponentArg extracts arbitrary Python integers to raise ValueError out of range"
+
+[tool.pyo3stubs.text-signature-default-aliases."ComponentArg::DEFAULT_Y"]
+value = 3
+reason = "ComponentArg extracts arbitrary Python integers to raise ValueError out of range"
+
 [tool.ruff]
 extend = "../ruff.toml"

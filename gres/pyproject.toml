@@ -42,11 +42,16 @@ docs = [
   "mkdocs-material>=9.7.7", "mkdocstrings[python]>=0.27", "properdocs>=1.6",
   "ruff>=0.11",
 ]
-dev = [
+# Native parser dependencies in dev do not have free-threaded builds.
+freethreaded = [
   { include-group = "docs" },
   "gres[postgis,sqlalchemy]", "gres[kerberos]; sys_platform == 'win32'",
   "opentelemetry-sdk>=1.30,<2", "alembic>=1.17,<2", "tzdata",
   "pytest>=9.1", "pytest-timeout>=2.4", "pytest-xdist[psutil]>=3.8",
+]
+dev = [
+  { include-group = "freethreaded" },
+  "pyo3stubs",
 ]
 
 [tool.uv]
@@ -62,6 +67,7 @@ cache-keys = [
 
 [tool.uv.sources]
 gometry = { path = "../gometry" }
+pyo3stubs = { path = "../pyo3stubs", editable = true }
 
 [tool.ci.pgo]
 builds = ["cp315-manylinux_x86_64", "cp315-manylinux_aarch64"]
@@ -92,6 +98,19 @@ reportUnknownArgumentType = "none"
 reportUnknownLambdaType = "none"
 reportUnknownMemberType = "none"
 reportUnknownVariableType = "none"
+
+[tool.pyo3stubs]
+# gres._lib is an internal native bridge; public API docstrings live in the
+# Python wrapper modules and docs site rather than on every internal helper.
+disabled-gates = ["doc-contract", "doc-structure", "gen-docs-sync"]
+
+[tool.pyo3stubs.leak-allowlist]
+Batch = "Internal Arrow PyCapsule buffer owner, never exposed as a constructible type"
+Indices = "Internal memoryview buffer owner backing SparseVector.indices"
+
+[tool.pyo3stubs.text-signature-default-aliases."inherit()"]
+literal = "..."
+reason = "inherit() returns Python Ellipsis to inherit the session timeout"
 
 [tool.ruff]
 extend = "../ruff.toml"

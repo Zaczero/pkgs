@@ -1,13 +1,93 @@
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Generic, Literal, SupportsIndex, TypeAlias, TypeVar, overload
+from typing import (
+    Any,
+    Generic,
+    Literal,
+    Self,
+    SupportsIndex,
+    TypeAlias,
+    TypeVar,
+    final,
+    overload,
+)
 
 from gres._authentication import AuthOptions
 from gres._buffer import Buffer
 from gres._command import Command
 from gres._deadline import InheritType
 from gres._query import Bindings
+
+__all__ = [
+    'ArrayCodec',
+    'ArrayElement',
+    'ArrowLayout',
+    'ArrowPortal',
+    'BatchSlots',
+    'BitString',
+    'Completion',
+    'Continuation',
+    'CopyEncoder',
+    'CopyInput',
+    'CopyOutput',
+    'CopyTarget',
+    'CredentialReply',
+    'Deferred',
+    'Description',
+    'EncodedBatch',
+    'Entry',
+    'EwkbGeography',
+    'EwkbGeometry',
+    'HalfVector',
+    'Interval',
+    'LiteralChecks',
+    'LiteralTargets',
+    'Notification',
+    'Origins',
+    'PackedGroup',
+    'Parameters',
+    'PgBox',
+    'PgCircle',
+    'PgDate',
+    'PgLine',
+    'PgLineSegment',
+    'PgPath',
+    'PgPoint',
+    'PgPolygon',
+    'PgTime',
+    'PgTimestamp',
+    'PoolGate',
+    'PoolSlot',
+    'Portal',
+    'PreparedStatement',
+    'Projection',
+    'RangeCodec',
+    'RecordCodec',
+    'RecordTypes',
+    'Route',
+    'RowBatch',
+    'RowChecks',
+    'RowEncoder',
+    'SessionHandle',
+    'SparseVector',
+    'Subscription',
+    'TcpOptions',
+    'Tls',
+    'TypeIo',
+    'Vector',
+    'WirePlan',
+    'array_dimensions',
+    'array_to_list',
+    'null_column',
+    'pack_group',
+    'parent_selection',
+    'point_column',
+    'prepared_statement',
+    'registered_object',
+    'row_count',
+    'sql_summary',
+]
 
 def point_column(
     schema: object, array: object
@@ -16,31 +96,37 @@ def parent_selection(
     schema: object, array: object
 ) -> tuple[tuple[Any, Any], tuple[Any, Any]] | None: ...
 def array_dimensions(
-    count: int, dimensions: Sequence[int] | None, lower_bounds: Sequence[int] | None
+    count: int,
+    dimensions: Sequence[int] | None = None,
+    lower_bounds: Sequence[int] | None = None,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]: ...
 def array_to_list(
     values: tuple[object, ...], dimensions: Sequence[int]
 ) -> list[object]: ...
 
+@final
 class PgPoint:
     """A PostgreSQL point: two float8 ordinates, without an SRID or an implicit transformation."""
 
     __match_args__ = ('x', 'y')
-    def __init__(self, x: float, y: float) -> None: ...
+    def __new__(cls, x: float, y: float) -> Self: ...
     @property
     def x(self) -> float: ...
     @property
     def y(self) -> float: ...
     def __iter__(self) -> Iterator[float]: ...
     def __replace__(self, /, *, x: float = ..., y: float = ...) -> PgPoint: ...
+    def __copy__(self, /) -> Self: ...
+    def __deepcopy__(self, /, _memo: Any) -> Self: ...
 
 _PointLike: TypeAlias = PgPoint | tuple[float, float]
 
+@final
 class PgLine:
     """A PostgreSQL line: coefficients of Ax + By + C = 0, stored without rescaling."""
 
     __match_args__ = ('a', 'b', 'c')
-    def __init__(self, a: float, b: float, c: float) -> None: ...
+    def __new__(cls, a: float, b: float, c: float) -> Self: ...
     @property
     def a(self) -> float: ...
     @property
@@ -51,12 +137,15 @@ class PgLine:
     def __replace__(
         self, /, *, a: float = ..., b: float = ..., c: float = ...
     ) -> PgLine: ...
+    def __copy__(self, /) -> Self: ...
+    def __deepcopy__(self, /, _memo: Any) -> Self: ...
 
+@final
 class PgLineSegment:
     """A PostgreSQL lseg: ordered endpoints. Coincident points still represent a segment."""
 
     __match_args__ = ('start', 'end')
-    def __init__(self, start: _PointLike, end: _PointLike) -> None: ...
+    def __new__(cls, start: _PointLike, end: _PointLike) -> Self: ...
     @property
     def start(self) -> PgPoint: ...
     @property
@@ -65,12 +154,15 @@ class PgLineSegment:
     def __replace__(
         self, /, *, start: _PointLike = ..., end: _PointLike = ...
     ) -> PgLineSegment: ...
+    def __copy__(self, /) -> Self: ...
+    def __deepcopy__(self, /, _memo: Any) -> Self: ...
 
+@final
 class PgBox:
     """A PostgreSQL box: opposite corners, ordered independently on each axis with `NaN` above finite ordinates."""
 
     __match_args__ = ('lower', 'upper')
-    def __init__(self, lower: _PointLike, upper: _PointLike) -> None: ...
+    def __new__(cls, lower: _PointLike, upper: _PointLike) -> Self: ...
     @property
     def lower(self) -> PgPoint: ...
     @property
@@ -79,7 +171,10 @@ class PgBox:
     def __replace__(
         self, /, *, lower: _PointLike = ..., upper: _PointLike = ...
     ) -> PgBox: ...
+    def __copy__(self, /) -> Self: ...
+    def __deepcopy__(self, /, _memo: Any) -> Self: ...
 
+@final
 class PgPath(Sequence[PgPoint]):
     """A PostgreSQL path: an ordered point sequence. Closed does not imply a repeated endpoint.
 
@@ -87,9 +182,7 @@ class PgPath(Sequence[PgPoint]):
     """
 
     __match_args__ = ('points', 'closed')
-    def __init__(
-        self, points: Iterable[_PointLike], *, closed: bool = False
-    ) -> None: ...
+    def __new__(cls, points: Iterable[_PointLike], *, closed: bool = False) -> Self: ...
     @property
     def points(self) -> tuple[PgPoint, ...]: ...
     @property
@@ -102,7 +195,13 @@ class PgPath(Sequence[PgPoint]):
     def __replace__(
         self, /, *, points: Iterable[_PointLike] = ..., closed: bool = ...
     ) -> PgPath: ...
+    def __copy__(self, /) -> Self: ...
+    def __deepcopy__(self, /, _memo: Any) -> Self: ...
+    def index(
+        self, value: Any, start: int | None = None, stop: int | None = None, /
+    ) -> int: ...
 
+@final
 class PgPolygon(Sequence[PgPoint]):
     """A PostgreSQL polygon's stored vertices, not an OGC topology or a normalized ring.
 
@@ -110,7 +209,7 @@ class PgPolygon(Sequence[PgPoint]):
     """
 
     __match_args__ = ('points',)
-    def __init__(self, points: Iterable[_PointLike]) -> None: ...
+    def __new__(cls, points: Iterable[_PointLike]) -> Self: ...
     @property
     def points(self) -> tuple[PgPoint, ...]: ...
     def __len__(self) -> int: ...
@@ -119,12 +218,18 @@ class PgPolygon(Sequence[PgPoint]):
     @overload
     def __getitem__(self, index: slice, /) -> tuple[PgPoint, ...]: ...
     def __replace__(self, /, *, points: Iterable[_PointLike] = ...) -> PgPolygon: ...
+    def __copy__(self, /) -> Self: ...
+    def __deepcopy__(self, /, _memo: Any) -> Self: ...
+    def index(
+        self, value: Any, start: int | None = None, stop: int | None = None, /
+    ) -> int: ...
 
+@final
 class PgCircle:
     """A PostgreSQL circle: center and nonnegative radius in the native coordinate units."""
 
     __match_args__ = ('center', 'radius')
-    def __init__(self, center: _PointLike, radius: float) -> None: ...
+    def __new__(cls, center: _PointLike, radius: float) -> Self: ...
     @property
     def center(self) -> PgPoint: ...
     @property
@@ -132,7 +237,10 @@ class PgCircle:
     def __replace__(
         self, /, *, center: _PointLike = ..., radius: float = ...
     ) -> PgCircle: ...
+    def __copy__(self, /) -> Self: ...
+    def __deepcopy__(self, /, _memo: Any) -> Self: ...
 
+@final
 class Vector(Sequence[float], Buffer):
     """An immutable pgvector `vector` of finite `float32` components.
 
@@ -140,14 +248,20 @@ class Vector(Sequence[float], Buffer):
     (at `float32` precision) and raw `bytes`/`bytearray` inputs.
     """
 
-    def __init__(self, values: Iterable[float] | Buffer) -> None: ...
+    def __new__(cls, values: Iterable[float] | Buffer) -> Self: ...
     def __len__(self) -> int: ...
     @overload
     def __getitem__(self, index: SupportsIndex, /) -> float: ...
     @overload
     def __getitem__(self, index: slice, /) -> Vector: ...
     def __buffer__(self, flags: int, /) -> memoryview: ...
+    def __copy__(self, /) -> Self: ...
+    def __deepcopy__(self, /, _memo: Any) -> Self: ...
+    def index(
+        self, value: Any, start: int | None = None, stop: int | None = None, /
+    ) -> int: ...
 
+@final
 class HalfVector(Sequence[float], Buffer):
     """An immutable pgvector `halfvec` of finite `float16` components.
 
@@ -155,27 +269,35 @@ class HalfVector(Sequence[float], Buffer):
     (at `float16` precision) and raw `bytes`/`bytearray` inputs.
     """
 
-    def __init__(self, values: Iterable[float] | Buffer) -> None: ...
+    def __new__(cls, values: Iterable[float] | Buffer) -> Self: ...
     def __len__(self) -> int: ...
     @overload
     def __getitem__(self, index: SupportsIndex, /) -> float: ...
     @overload
     def __getitem__(self, index: slice, /) -> HalfVector: ...
     def __buffer__(self, flags: int, /) -> memoryview: ...
+    def __copy__(self, /) -> Self: ...
+    def __deepcopy__(self, /, _memo: Any) -> Self: ...
+    def index(
+        self, value: Any, start: int | None = None, stop: int | None = None, /
+    ) -> int: ...
 
+@final
 class SparseVector:
     """An immutable pgvector `sparsevec`: sorted zero-based indices, finite nonzero `float32` components, and a positive dimension count."""
 
     @overload
-    def __init__(self, indices: Mapping[int, float], *, dimensions: int) -> None: ...
+    def __new__(
+        cls, indices: Mapping[int, float], values: None = None, *, dimensions: int
+    ) -> Self: ...
     @overload
-    def __init__(
-        self,
+    def __new__(
+        cls,
         indices: Iterable[int] | Buffer,
         values: Iterable[float] | Buffer,
         *,
         dimensions: int,
-    ) -> None: ...
+    ) -> Self: ...
     @property
     def dimensions(self) -> int:
         """Total number of dimensions in the sparse vector."""
@@ -185,14 +307,17 @@ class SparseVector:
     @property
     def values(self) -> memoryview:
         """Read-only `memoryview` of finite nonzero `float32` components."""
+    def __copy__(self, /) -> Self: ...
+    def __deepcopy__(self, /, _memo: Any) -> Self: ...
 
+@final
 class BitString(Sequence[bool]):
     """An immutable PostgreSQL `bit` or `varbit` value. Equality and hashing include the bit length."""
 
     @overload
-    def __init__(self, value: str, /) -> None: ...
+    def __new__(cls, value: str, /) -> Self: ...
     @overload
-    def __init__(self, value: Buffer, /, *, bit_length: int | None = None) -> None: ...
+    def __new__(cls, value: Buffer, /, *, bit_length: int | None = None) -> Self: ...
     @property
     def data(self) -> bytes:
         """Packed bytes, most-significant bit first, with unused trailing bits zeroed."""
@@ -205,14 +330,21 @@ class BitString(Sequence[bool]):
     @overload
     def __getitem__(self, index: slice, /) -> BitString: ...
     def __bytes__(self) -> bytes: ...
+    def __copy__(self, /) -> Self: ...
+    def __deepcopy__(self, /, _memo: Any) -> Self: ...
+    def __getnewargs_ex__(self, /) -> tuple[tuple[Any, ...], dict[str, Any]]: ...
+    def index(
+        self, value: Any, start: int | None = None, stop: int | None = None, /
+    ) -> int: ...
 
+@final
 class Interval:
     """A finite PostgreSQL interval of months, days, and microseconds, with no normalization between them."""
 
     __match_args__ = ('months', 'days', 'microseconds')
-    def __init__(
-        self, *, months: int = 0, days: int = 0, microseconds: int = 0
-    ) -> None: ...
+    def __new__(
+        cls, *, months: int = 0, days: int = 0, microseconds: int = 0
+    ) -> Self: ...
     @property
     def months(self) -> int: ...
     @property
@@ -223,7 +355,7 @@ class Interval:
         self, /, *, months: int = ..., days: int = ..., microseconds: int = ...
     ) -> Interval: ...
     @staticmethod
-    def from_timedelta(value: timedelta, /) -> Interval:
+    def from_timedelta(value: timedelta) -> Interval:
         """Construct from a `datetime.timedelta`, as a bound `timedelta` parameter is sent: elapsed
         microseconds with `months` and `days` zero. `to_timedelta()` converts back.
 
@@ -234,12 +366,14 @@ class Interval:
 
         Months have no fixed length, so an interval with `months != 0` raises `ValueError`.
         """
+    def __getnewargs_ex__(self, /) -> tuple[tuple[Any, ...], dict[str, Any]]: ...
 
+@final
 class PgDate:
     """A finite PostgreSQL date, independent of Python's year limits."""
 
     __match_args__ = ('year', 'month', 'day')
-    def __init__(self, year: int, month: int, day: int) -> None: ...
+    def __new__(cls, year: int, month: int, day: int) -> Self: ...
     @property
     def year(self) -> int: ...
     @property
@@ -255,19 +389,20 @@ class PgDate:
         self, /, *, year: int = ..., month: int = ..., day: int = ...
     ) -> PgDate: ...
 
+@final
 class PgTime:
     """A PostgreSQL `time` or `timetz`: a clock reading, including `24:00:00`, with an optional UTC offset."""
 
     __match_args__ = ('hour', 'minute', 'second', 'microsecond')
-    def __init__(
-        self,
+    def __new__(
+        cls,
         hour: int = 0,
         minute: int = 0,
         second: int = 0,
         microsecond: int = 0,
         *,
         utc_offset: timedelta | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     @property
     def hour(self) -> int: ...
     @property
@@ -293,12 +428,14 @@ class PgTime:
         microsecond: int = ...,
         utc_offset: timedelta | None = ...,
     ) -> PgTime: ...
+    def __getnewargs_ex__(self, /) -> tuple[tuple[Any, ...], dict[str, Any]]: ...
 
+@final
 class PgTimestamp:
     """A finite PostgreSQL `timestamp` or `timestamptz` outside or inside Python's `datetime` range."""
 
     __match_args__ = ('date', 'time')
-    def __init__(self, date: PgDate, time: PgTime) -> None: ...
+    def __new__(cls, date: PgDate, time: PgTime) -> Self: ...
     @property
     def date(self) -> PgDate: ...
     @property
@@ -312,6 +449,7 @@ class PgTimestamp:
         self, /, *, date: PgDate = ..., time: PgTime = ...
     ) -> PgTimestamp: ...
 
+@final
 class TypeIo:
     @property
     def binary_output(self) -> bool: ...
@@ -322,6 +460,7 @@ class TypeIo:
     @property
     def binary_input(self) -> bool: ...
 
+@final
 class Entry:
     @property
     def modifier(self) -> int: ...
@@ -350,9 +489,10 @@ class Entry:
     @property
     def scalar_oid(self) -> int | None: ...
 
+@final
 class RangeCodec:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         storage: Entry | None,
         range_type: type,
         multirange_type: type | None = None,
@@ -361,15 +501,16 @@ class RangeCodec:
         finalize: Callable[..., bytes] | None = None,
         binary: bool = True,
         limit: int | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     def capture(self, value: object) -> tuple[object, ...]: ...
     def finish(self, plan: object, cells: tuple[object, ...]) -> bytes: ...
     def encode(self, value: object) -> bytes: ...
     def decode(self, payload: bytes) -> object: ...
 
+@final
 class RecordCodec:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         fields: Sequence[
             tuple[
                 str,
@@ -384,12 +525,13 @@ class RecordCodec:
         binary: bool = True,
         temporal_exact: bool = False,
         limit: int | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     def capture(self, value: object) -> tuple[object, ...]: ...
     def finish(self, plan: object, cells: tuple[object, ...]) -> bytes: ...
     def encode(self, value: object) -> bytes: ...
     def decode(self, payload: bytes) -> object: ...
 
+@final
 class ArrayElement:
     @property
     def scalar_oid(self) -> int | None: ...
@@ -442,6 +584,7 @@ class ArrayElement:
     ) -> tuple[str, bool]: ...
     def codec(self, limit: int | None = None) -> ArrayCodec | None: ...
 
+@final
 class ArrayCodec:
     def spatial_inputs(
         self, value: object, explicit: type
@@ -470,6 +613,7 @@ class ArrayCodec:
         temporal_exact: bool = False,
     ) -> object: ...
 
+@final
 class Description:
     def label_parameter(self, index: int, error: Exception) -> None: ...
     @property
@@ -501,17 +645,19 @@ class Description:
 
 _Decoders: TypeAlias = Sequence[Callable[[object], object] | None]
 
+@final
 class RowChecks:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         required: Sequence[int],
         outputs: Sequence[tuple[bool, tuple[bool, Sequence[type]] | None] | None],
         keys: Sequence[str] | None = None,
-    ) -> None: ...
+    ) -> Self: ...
 
+@final
 class Projection:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         description: Description,
         factory: Callable[..., object] | None,
         scalar: bool,
@@ -520,14 +666,16 @@ class Projection:
         temporal_exact: bool,
         identity_type: type | None = None,
         checks: RowChecks | None = None,
-    ) -> None: ...
+    ) -> Self: ...
 
 _R = TypeVar('_R')
 
+@final
 class Continuation:
     @property
     def awaitable(self) -> Awaitable[Any]: ...
 
+@final
 class PreparedStatement(Generic[_R]):
     """A fixed-signature PostgreSQL query owned by its `prepare()` context and physical session."""
 
@@ -569,6 +717,8 @@ class PreparedStatement(Generic[_R]):
     ) -> Any: ...
     def _check_open(self) -> None: ...
     def _close(self) -> None: ...
+    @classmethod
+    def __class_getitem__(cls, key: Any) -> Any: ...
 
 def prepared_statement(
     backend: SessionHandle,
@@ -580,6 +730,7 @@ def prepared_statement(
     builtin: bool,
 ) -> PreparedStatement[Any]: ...
 
+@final
 class RowBatch:
     def project_one(
         self,
@@ -598,9 +749,10 @@ class RowBatch:
 
 def null_column(field: object, length: int) -> tuple[Any, Any]: ...
 
+@final
 class WirePlan:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         spatial: dict[int, str],
         opaque: dict[int, tuple[str, str]],
         raw_inputs: dict[int, bool],
@@ -608,71 +760,84 @@ class WirePlan:
         raw_outputs: dict[int, bool],
         scalars: dict[int, Entry],
         array_nulls: bool,
-    ) -> None: ...
+    ) -> Self: ...
 
+@final
 class RecordTypes:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         roots: list[int],
         entries: dict[int, Entry],
         layouts: dict[int, list[tuple[str, int, int]]],
-    ) -> None: ...
+    ) -> Self: ...
 
+@final
 class ArrowLayout:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         desc: Description,
         plan: WirePlan | None = None,
         records: RecordTypes | None = None,
         temporal_exact: bool = False,
-    ) -> None: ...
+    ) -> Self: ...
     def with_storage(self, requested: object) -> ArrowLayout: ...
     def __arrow_c_schema__(self) -> Any: ...
 
+@final
 class _ArrowBatch:
     def __arrow_c_array__(self, requested_schema: object = None) -> tuple[Any, Any]: ...
 
+@final
 class ArrowPortal:
     async def read(self) -> _ArrowBatch | None: ...
     async def close(self) -> None: ...
 
+@final
 class Portal:
     async def read(self) -> RowBatch | None: ...
     async def close(self) -> None: ...
 
+@final
 class Notification:
     """A committed notification as delivered by PostgreSQL. The PID identifies the sending backend."""
 
     __match_args__ = ('channel', 'payload', 'pid')
-    def __init__(self, channel: str, payload: str, pid: int) -> None: ...
+    def __new__(cls, channel: str, payload: str, pid: int) -> Self: ...
     @property
     def channel(self) -> str: ...
     @property
     def payload(self) -> str: ...
     @property
     def pid(self) -> int: ...
+    def __copy__(self, /) -> Self: ...
+    def __deepcopy__(self, /, _memo: Any) -> Self: ...
 
+@final
 class Subscription:
     async def read(self) -> Notification: ...
     async def close(self) -> None: ...
 
+@final
 class CopyOutput:
     async def read(self) -> bytes | None: ...
     async def close(self) -> None: ...
 
+@final
 class CopyTarget:
-    def __init__(self, parts: Sequence[str], columns: Sequence[str]) -> None: ...
+    def __new__(cls, parts: Sequence[str], columns: Sequence[str]) -> Self: ...
     @property
     def describe_sql(self) -> str: ...
     @property
     def copy_sql(self) -> str: ...
     def indices(self, names: Sequence[str]) -> list[int]: ...
 
+@final
 class EncodedBatch: ...
 
+@final
 class RowEncoder:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         columns: Sequence[
             tuple[
                 str,
@@ -684,46 +849,54 @@ class RowEncoder:
         ],
         carrier: type,
         max_value_bytes: int | None,
-    ) -> None: ...
+    ) -> Self: ...
     def push(self, row: object) -> bool: ...
     def next_block(self, source: Iterator[object]) -> EncodedBatch | None: ...
     def take(self) -> EncodedBatch | None: ...
 
+@final
 class CopyEncoder:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         target: CopyTarget,
         oids: Sequence[int],
         records: RecordTypes | None = None,
         max_value_bytes: int | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     def check_schema(self, schema: object) -> None: ...
     def encode(
         self, schema: object, array: object, row_offset: int
     ) -> EncodedBatch: ...
 
+@final
 class CopyInput:
     async def write_batch(self, batch: EncodedBatch) -> None: ...
     async def write(self, data: bytes) -> None: ...
     async def finish(self, abort: bool) -> str: ...
 
+@final
 class Completion:
-    def __init__(self, *, savepoint: bool = False) -> None: ...
+    def __new__(cls, *, savepoint: bool = False) -> Self: ...
     @property
     def outcome(self) -> Literal['committed', 'rolled_back', 'released'] | None: ...
 
+@final
 class PoolSlot:
     def release(self) -> None: ...
 
+@final
 class PoolGate:
-    def __init__(self, size: int, limit: int) -> None: ...
+    def __new__(cls, size: int, limit: int) -> Self: ...
     @property
     def waiters(self) -> int: ...
     def try_acquire(self) -> PoolSlot | None: ...
     async def acquire(self) -> PoolSlot: ...
     def close(self) -> None: ...
 
+@final
 class LiteralTargets: ...
+
+@final
 class PackedGroup: ...
 
 async def pack_group(
@@ -738,15 +911,19 @@ def row_count(tag: str) -> int | None: ...
 def sql_summary(sql: str, static_target: bool) -> tuple[str | None, str | None]: ...
 def registered_object(oid: int) -> bool: ...
 
+@final
 class Origins: ...
 
+@final
 class BatchSlots:
     @property
     def parameterized(self) -> bool: ...
     def bind(self, bundle: object) -> list[object]: ...
 
+@final
 class LiteralChecks: ...
 
+@final
 class Deferred:
     def inputs(self, targets: LiteralTargets) -> list[Entry]: ...
     def render(
@@ -756,6 +933,7 @@ class Deferred:
         transforms: dict[int, Callable[[object], object]] | None = None,
     ) -> tuple[str, LiteralChecks]: ...
 
+@final
 class CredentialReply:
     @property
     def abandoned(self) -> bool: ...
@@ -763,9 +941,10 @@ class CredentialReply:
     def failed(self, cause: BaseException) -> None: ...
     def cancelled(self) -> None: ...
 
+@final
 class Tls:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         mode: str,
         roots: Path | None,
         identity: tuple[Path, Path] | None,
@@ -775,11 +954,12 @@ class Tls:
         sni: bool,
         version: str | None,
         crl: Path | None,
-    ) -> None: ...
+    ) -> Self: ...
 
+@final
 class Parameters:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         user: str,
         database: str,
         app: str,
@@ -787,23 +967,26 @@ class Parameters:
         encoding: str,
         settings: dict[str, str],
         protocol: tuple[int, int],
-    ) -> None: ...
+    ) -> Self: ...
 
+@final
 class TcpOptions:
-    def __init__(
-        self, enabled: bool, idle: int, interval: int, count: int, user_timeout: int
-    ) -> None: ...
+    def __new__(
+        cls, enabled: bool, idle: int, interval: int, count: int, user_timeout: int
+    ) -> Self: ...
 
+@final
 class Route:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         endpoints: Sequence[tuple[str, str | None, int]],
         attrs: str,
         random: bool,
         connect_timeout: float | None,
         tcp: TcpOptions,
-    ) -> None: ...
+    ) -> Self: ...
 
+@final
 class SessionHandle:
     @property
     def metadata_generation(self) -> int: ...
@@ -952,6 +1135,7 @@ class SessionHandle:
     async def settle(self) -> bool: ...
     async def closed(self) -> None: ...
 
+@final
 class EwkbGeometry:
     """A PostGIS `geometry` value as stored, in extended well-known binary (EWKB).
 
@@ -964,24 +1148,26 @@ class EwkbGeometry:
 
     Every PostGIS geometry kind is accepted, including curves and polyhedral
     surfaces.
-
-    Args:
-        wkb: EWKB or ISO WKB bytes, any byte buffer, or another carrier.
-        srid: SRID to record when `wkb` has none or has SRID 0.
-
-    Raises:
-        ValueError: The bytes are not a well-formed PostGIS value, nested
-            parts carry different SRIDs, or `srid` conflicts with a nonzero
-            SRID already in `wkb`.
     """
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         wkb: Buffer | EwkbGeometry | EwkbGeography,
         /,
         *,
         srid: int | None = None,
-    ) -> None: ...
+    ) -> Self:
+        """Construct a PostGIS `geometry` carrier from EWKB or ISO WKB bytes.
+
+        Args:
+            wkb: EWKB or ISO WKB bytes, any byte buffer, or another carrier.
+            srid: SRID to record when `wkb` has none or has SRID 0.
+
+        Raises:
+            ValueError: The bytes are not a well-formed PostGIS value, nested
+                parts carry different SRIDs, or `srid` conflicts with a nonzero
+                SRID already in `wkb`.
+        """
     @property
     def ewkb(self) -> bytes:
         """The EWKB bytes, including the SRID when it is nonzero."""
@@ -999,6 +1185,7 @@ class EwkbGeometry:
         """Whether coordinates carry an M ordinate."""
     def __buffer__(self, flags: int, /) -> memoryview: ...
 
+@final
 class EwkbGeography:
     """A PostGIS `geography` value as stored, in extended well-known binary (EWKB).
 
@@ -1011,24 +1198,26 @@ class EwkbGeography:
 
     Kinds that PostGIS geography does not support, such as curves, are
     rejected.
-
-    Args:
-        wkb: EWKB or ISO WKB bytes, any byte buffer, or another carrier.
-        srid: SRID to record when `wkb` has none or has SRID 0.
-
-    Raises:
-        ValueError: The bytes are not a well-formed PostGIS value, nested
-            parts carry different SRIDs, or `srid` conflicts with a nonzero
-            SRID already in `wkb`.
     """
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         wkb: Buffer | EwkbGeometry | EwkbGeography,
         /,
         *,
         srid: int | None = None,
-    ) -> None: ...
+    ) -> Self:
+        """Construct a PostGIS `geography` carrier from EWKB or ISO WKB bytes.
+
+        Args:
+            wkb: EWKB or ISO WKB bytes, any byte buffer, or another carrier.
+            srid: SRID to record when `wkb` has none or has SRID 0.
+
+        Raises:
+            ValueError: The bytes are not a well-formed PostGIS value, nested
+                parts carry different SRIDs, or `srid` conflicts with a nonzero
+                SRID already in `wkb`.
+        """
     @property
     def ewkb(self) -> bytes:
         """The EWKB bytes, including the SRID when it is nonzero."""

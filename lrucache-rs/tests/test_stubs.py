@@ -1,25 +1,7 @@
 """pyo3stubs gates for lrucache_rs (one test per gate)."""
 
-import importlib.util
-import sysconfig
-
 import pytest
 
-if (
-    sysconfig.get_config_var('Py_GIL_DISABLED')
-    or importlib.util.find_spec('pyo3stubs') is None
-):
+gate_test = pytest.importorskip('pyo3stubs.testing').gate_test
 
-    @pytest.mark.skip(
-        reason=(
-            'pyo3stubs gates require pyo3stubs (unavailable on free-threaded '
-            'CPython and minimal wheel-test environments)'
-        )
-    )
-    def test_pyo3stubs_gate() -> None:
-        pass
-
-else:
-    from pyo3stubs.testing import gate_test
-
-    test_pyo3stubs_gate = gate_test('tools/stubconfig.py')
+test_pyo3stubs_gate = gate_test()

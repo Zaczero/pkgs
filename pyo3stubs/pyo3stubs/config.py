@@ -8,11 +8,31 @@ for each gate.
 
 from __future__ import annotations
 
+import ast
+import tomllib
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from pathlib import Path
+from typing import Literal, cast
 
-if TYPE_CHECKING:
-    from pathlib import Path
+#: Supported keys inside ``[tool.pyo3stubs]`` in ``pyproject.toml``.
+VALID_PYPROJECT_KEYS: frozenset[str] = frozenset({
+    'constructor-doc-macros',
+    'disabled-gates',
+    'doc-structure-allowlist',
+    'docstring-style',
+    'extra-ignored-type-names',
+    'leak-allowlist',
+    'module',
+    'mypy-args',
+    'mypy-config',
+    'src-root',
+    'stub-path',
+    'stubtest-allowlist',
+    'text-signature-default-aliases',
+    'typecheck-targets',
+    'uninspectable-allowlist',
+})
+
 
 #: Name -> why it is exempt. Every allowlist and every registered divergence
 #: carries a reason, so a stale entry can be read and dropped rather than
@@ -288,3 +308,214 @@ class StubConfig:
             problems.append(f'disabled_gates: no such gate(s): {", ".join(unknown)}')
         if problems:
             raise ValueError('StubConfig: ' + '; '.join(problems))
+
+    @classmethod
+    def from_pyproject(cls, path: Path) -> StubConfig:
+        """Build a :class:`StubConfig` from a package's ``pyproject.toml``.
+
+        Derives ``module``, ``stub_path``, and ``src_root`` from
+        ``[tool.maturin]`` and ``docstring_style`` from
+        ``[tool.ruff.lint.pydocstyle]``, applying any static overrides declared
+        under ``[tool.pyo3stubs]``.
+        """
+        pyproject_path = path / 'pyproject.toml' if path.is_dir() else path
+        if not pyproject_path.is_file():
+            raise ValueError(f'{pyproject_path}: pyproject.toml not found')
+        root = pyproject_path.parent.resolve()
+        data = tomllib.loads(pyproject_path.read_text(encoding='utf-8'))
+        tool = data.get('tool', {})
+        raw_table = tool.get('pyo3stubs', {})
+        if not isinstance(raw_table, dict):
+            raise TypeError(f'{pyproject_path}: [tool.pyo3stubs] must be a table')
+        raw = cast('dict[str, object]', raw_table)
+        unknown = sorted(key for key in raw if key not in VALID_PYPROJECT_KEYS)
+        if unknown:
+            raise ValueError(
+                f'{pyproject_path}: unknown [tool.pyo3stubs] keys: {", ".join(unknown)}'
+            )
+
+        maturin_table = tool.get('maturin', {})
+        maturin = (
+            cast('dict[str, object]', maturin_table)
+            if isinstance(maturin_table, dict)
+            else {}
+        )
+        module: object = raw.get('module') or maturin.get('module-name')
+        if not isinstance(module, str) or not module.strip():
+            raise ValueError(
+                f'{pyproject_path}: expected [tool.pyo3stubs].module or '
+                '[tool.maturin].module-name'
+            )
+
+        if 'stub-path' in raw:
+            stub_path = root / _require_str(
+                pyproject_path, 'stub-path', raw['stub-path']
+            )
+        else:
+            python_source = maturin.get('python-source', '.')
+            if not isinstance(python_source, str) or not python_source.strip():
+                raise ValueError(
+                    f'{pyproject_path}: invalid [tool.maturin].python-source'
+                )
+            stub_path = (
+                root / python_source / Path(*module.split('.')).with_suffix('.pyi')
+            )
+
+        src_root = (
+            root / _require_str(pyproject_path, 'src-root', raw['src-root'])
+            if 'src-root' in raw
+            else root / 'src'
+        )
+
+        docstring_style: Literal['numpy', 'google'] | None
+        if 'docstring-style' in raw:
+            style = _require_str(
+                pyproject_path, 'docstring-style', raw['docstring-style']
+            )
+            if style == 'numpy':
+                docstring_style = 'numpy'
+            elif style == 'google':
+                docstring_style = 'google'
+            else:
+                raise ValueError(
+                    f'{pyproject_path}: docstring-style must be "numpy" or "google"'
+                )
+        else:
+            convention = (
+                tool
+                .get('ruff', {})
+                .get('lint', {})
+                .get('pydocstyle', {})
+                .get('convention')
+            )
+            if convention == 'numpy':
+                docstring_style = 'numpy'
+            elif convention == 'google':
+                docstring_style = 'google'
+            else:
+                docstring_style = None
+
+        aliases: dict[str, TextSignatureDefault] = {}
+        if 'text-signature-default-aliases' in raw:
+            raw_aliases_obj = raw['text-signature-default-aliases']
+            if not isinstance(raw_aliases_obj, dict):
+                raise TypeError(
+                    f'{pyproject_path}: text-signature-default-aliases must be a table'
+                )
+            raw_aliases = cast('dict[object, object]', raw_aliases_obj)
+            for expr, entry in raw_aliases.items():
+                entry_dict = (
+                    cast('dict[object, object]', entry)
+                    if isinstance(entry, dict)
+                    else None
+                )
+                entry_keys: set[object] = (
+                    set(entry_dict) if entry_dict is not None else set()
+                )
+                if (
+                    not isinstance(expr, str)
+                    or entry_dict is None
+                    or entry_keys not in ({'value', 'reason'}, {'literal', 'reason'})
+                    or not isinstance(entry_dict['reason'], str)
+                ):
+                    raise ValueError(
+                        f'{pyproject_path}: text-signature-default-aliases.{expr!r} '
+                        'must define string "reason" and exactly one of "value" or "literal"'
+                    )
+                if 'literal' in entry_dict:
+                    raw_literal = entry_dict['literal']
+                    if not isinstance(raw_literal, str) or not raw_literal.strip():
+                        raise ValueError(
+                            f'{pyproject_path}: text-signature-default-aliases.{expr!r}.literal '
+                            'must be a non-empty Python literal string'
+                        )
+                    try:
+                        alias_value: object = ast.literal_eval(raw_literal)
+                    except (SyntaxError, ValueError) as exc:
+                        raise ValueError(
+                            f'{pyproject_path}: invalid literal {raw_literal!r} for '
+                            f'text-signature-default-aliases.{expr!r}'
+                        ) from exc
+                else:
+                    alias_value = entry_dict['value']
+                aliases[expr] = TextSignatureDefault(
+                    value=alias_value, reason=entry_dict['reason']
+                )
+
+        return cls(
+            module=module,
+            stub_path=stub_path,
+            src_root=src_root,
+            leak_allowlist=_require_reasons(pyproject_path, 'leak-allowlist', raw),
+            stubtest_allowlist=(
+                root
+                / _require_str(
+                    pyproject_path, 'stubtest-allowlist', raw['stubtest-allowlist']
+                )
+                if 'stubtest-allowlist' in raw
+                else None
+            ),
+            mypy_config=(
+                root / _require_str(pyproject_path, 'mypy-config', raw['mypy-config'])
+                if 'mypy-config' in raw
+                else None
+            ),
+            mypy_args=tuple(_require_str_list(pyproject_path, 'mypy-args', raw)),
+            typecheck_targets=tuple(
+                root / item
+                for item in _require_str_list(pyproject_path, 'typecheck-targets', raw)
+            ),
+            uninspectable_allowlist=_require_reasons(
+                pyproject_path, 'uninspectable-allowlist', raw
+            ),
+            doc_structure_allowlist=_require_reasons(
+                pyproject_path, 'doc-structure-allowlist', raw
+            ),
+            docstring_style=docstring_style,
+            extra_ignored_type_names=frozenset(
+                _require_str_list(pyproject_path, 'extra-ignored-type-names', raw)
+            ),
+            constructor_doc_macros=frozenset(
+                _require_str_list(pyproject_path, 'constructor-doc-macros', raw)
+            ),
+            text_signature_default_aliases=aliases,
+            disabled_gates=frozenset(
+                _require_str_list(pyproject_path, 'disabled-gates', raw)
+            ),
+        )
+
+
+def _require_str(source: Path, key: str, value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'{source}: [tool.pyo3stubs].{key} must be a non-empty string')
+    return value
+
+
+def _require_str_list(source: Path, key: str, raw: dict[str, object]) -> list[str]:
+    value = raw.get(key, [])
+    if not isinstance(value, list):
+        raise TypeError(f'{source}: [tool.pyo3stubs].{key} must be a list of strings')
+    items: list[str] = []
+    for item in cast('list[object]', value):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(
+                f'{source}: [tool.pyo3stubs].{key} must be a list of strings'
+            )
+        items.append(item)
+    return items
+
+
+def _require_reasons(source: Path, key: str, raw: dict[str, object]) -> Reasons:
+    value = raw.get(key, {})
+    if not isinstance(value, dict):
+        raise TypeError(
+            f'{source}: [tool.pyo3stubs].{key} must map names to non-empty reason strings'
+        )
+    reasons: Reasons = {}
+    for k, v in cast('dict[object, object]', value).items():
+        if not isinstance(k, str) or not isinstance(v, str) or not v.strip():
+            raise ValueError(
+                f'{source}: [tool.pyo3stubs].{key} must map names to non-empty reason strings'
+            )
+        reasons[k] = v
+    return reasons

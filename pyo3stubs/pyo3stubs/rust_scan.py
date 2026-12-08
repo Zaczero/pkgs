@@ -253,6 +253,30 @@ def pyclass_names(cfg: StubConfig) -> dict[str, str]:
     return names
 
 
+def exception_exports(cfg: StubConfig) -> tuple[PyClassExport, ...]:
+    """Every native exception declared via ``create_exception!`` in Rust."""
+    exports: list[PyClassExport] = []
+    for source in iter_sources(cfg):
+        for item in source.walk():
+            if item.kind != 'macro_invocation' or item.name != 'create_exception':
+                continue
+            tree = _first(item.node, 'token_tree')
+            if tree is None:
+                continue
+            args = [unquote(key) for key, _ in _token_tree_params(tree)]
+            if len(args) >= 2 and args[1]:
+                exports.append(PyClassExport(args[1], args[1], source, item))
+    return tuple(exports)
+
+
+def exception_names(cfg: StubConfig) -> dict[str, str]:
+    """Exported ``create_exception!`` name -> defining path, relative to ``src_root``."""
+    names: dict[str, str] = {}
+    for export in exception_exports(cfg):
+        names.setdefault(export.python, export.source.rel)
+    return names
+
+
 def rust_class_map(cfg: StubConfig) -> dict[str, str]:
     """Rust struct/enum identifier -> exported Python class name."""
     mapping: dict[str, str] = {}

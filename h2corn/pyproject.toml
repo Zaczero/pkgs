@@ -153,6 +153,12 @@ pythonPlatform = "All"
 pythonVersion = "3.11"
 strict = ["python/h2corn"]
 
+[tool.pyo3stubs]
+typecheck-targets = ["python/h2corn"]
+
+[tool.pyo3stubs.uninspectable-allowlist]
+SendAfterCloseError = "PyO3 create_exception! subclass of OSError has no inspectable __text_signature__"
+
 [tool.ruff]
 extend = "../ruff.toml"
 
