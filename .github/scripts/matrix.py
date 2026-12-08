@@ -49,7 +49,13 @@ from package_version import (
     package_info,
     write_outputs,
 )
-from route_packages import reverse_uv_consumers, rust_packages, submodule_consumers
+from route_packages import (
+    ROOT_RUST_PATHS,
+    reverse_uv_consumers,
+    route_paths,
+    rust_packages,
+    submodule_consumers,
+)
 
 VERSION_RE = re.compile(
     r"""
@@ -602,7 +608,100 @@ def has_kani_proofs(package: str) -> bool:
     )
 
 
-def run_nightly() -> None:
+CODEQL_LANGUAGES = ('actions', 'javascript-typescript', 'python', 'rust')
+_JS_TS_SUFFIXES = ('.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts')
+_JS_TS_NAMES = frozenset({'package.json', 'bun.lock', 'tsconfig.json'})
+_CODEQL_GLOBAL_PATHS = frozenset({
+    '.github/codeql.yaml',
+    '.github/workflows/nightly.yaml',
+})
+_NIGHTLY_SUITE_SCRIPTS = {
+    '.github/scripts/test_asan.sh': 'asan',
+    '.github/scripts/sweep_types.py': 'typing',
+    '.github/scripts/check_rust.py': 'kani',
+}
+_NON_NIGHTLY_WORKFLOWS = frozenset({
+    '.github/workflows/ci.yaml',
+    '.github/workflows/release.yaml',
+    '.github/workflows/_distribution.yaml',
+    '.github/workflows/_test.yaml',
+})
+
+
+def codeql_languages_for_paths(paths: Sequence[str]) -> list[str]:
+    """Select CodeQL languages impacted by changed repository paths."""
+    selected: set[str] = set()
+    for raw in paths:
+        path = raw.strip()
+        if not path:
+            continue
+        if path in _CODEQL_GLOBAL_PATHS:
+            return list(CODEQL_LANGUAGES)
+        if path.startswith(('.github/workflows/', '.github/actions/')):
+            selected.add('actions')
+        if path.endswith(_JS_TS_SUFFIXES) or Path(path).name in _JS_TS_NAMES:
+            selected.add('javascript-typescript')
+        if (
+            path.endswith(('.py', '.pyi', '/pyproject.toml'))
+            or path == 'pyproject.toml'
+            or path.startswith('.github/codeql/python/')
+        ):
+            selected.add('python')
+        if (
+            path.endswith(('.rs', '/Cargo.toml'))
+            or path in ROOT_RUST_PATHS | {'clippy.toml'}
+            or path.startswith(('.cargo/', '.github/codeql/rust/', 'vendor/'))
+        ):
+            selected.add('rust')
+    return [lang for lang in CODEQL_LANGUAGES if lang in selected]
+
+
+def select_nightly_targets(
+    all_packages: Sequence[str],
+    changed_paths: Sequence[str] | None,
+) -> tuple[list[str], set[str], set[str], set[str]]:
+    """Return (codeql_languages, asan_pkgs, kani_pkgs, typing_pkgs) for nightly."""
+    all_set = set(all_packages)
+    if changed_paths is None:
+        return list(CODEQL_LANGUAGES), all_set, all_set, all_set
+
+    normalized = [raw.strip() for raw in changed_paths if raw.strip()]
+    if not normalized:
+        return [], set(), set(), set()
+
+    codeql_languages = codeql_languages_for_paths(normalized)
+    asan_selected: set[str] = set()
+    kani_selected: set[str] = set()
+    typing_selected: set[str] = set()
+    general_paths: list[str] = []
+
+    for path in normalized:
+        if path == '.github/codeql.yaml' or path.startswith('.github/codeql/'):
+            continue
+        if path in _NON_NIGHTLY_WORKFLOWS:
+            continue
+        suite = _NIGHTLY_SUITE_SCRIPTS.get(path)
+        if suite == 'asan':
+            asan_selected.update(all_set)
+            continue
+        if suite == 'kani':
+            kani_selected.update(all_set)
+            continue
+        if suite == 'typing':
+            typing_selected.update(all_set)
+            continue
+        general_paths.append(path)
+
+    if general_paths:
+        routed = set(route_paths(general_paths, test_packages=all_set))
+        asan_selected.update(routed)
+        kani_selected.update(routed)
+        typing_selected.update(routed)
+
+    return codeql_languages, asan_selected, kani_selected, typing_selected
+
+
+def run_nightly(changed_paths_file: Path | None = None) -> None:
     catalog = load_uv_catalog()
     test_packages = list_packages('test')
     crates = {pkg: crate for pkg, crate in rust_packages().items() if '/' not in pkg}
@@ -612,6 +711,14 @@ def run_nightly() -> None:
         if package_filter not in all_packages:
             fail(f'unknown package {package_filter!r}')
         all_packages = [package_filter]
+    changed_paths = (
+        changed_paths_file.read_text().splitlines()
+        if changed_paths_file is not None
+        else None
+    )
+    codeql_languages, asan_selected, kani_selected, typing_selected = (
+        select_nightly_targets(all_packages, changed_paths)
+    )
     primary = max(available_stable_cpython_minors(catalog, freethreaded=False))
     submodules = submodule_consumers()
     asan_packages = []
@@ -619,29 +726,37 @@ def run_nightly() -> None:
     for package in all_packages:
         if package not in crates:
             continue
-        info = package_info(package)
-        asan = info['asan']
-        asan_packages.append({
-            'package': package,
-            'crate': crates[package],
-            'type': info['type'],
-            'import-name': info['import-name'],
-            'submodules': package in submodules,
-            'primary-python': str(primary),
-            'rust-toolchain': rust_toolchain_channel(package),
-            'asan-jobs': '' if asan['jobs'] is None else str(asan['jobs']),
-            'asan-swap-mib': asan['swap-mib'],
-        })
-        if has_kani_proofs(package):
+        if package in asan_selected:
+            info = package_info(package)
+            asan = info['asan']
+            asan_packages.append({
+                'package': package,
+                'crate': crates[package],
+                'type': info['type'],
+                'import-name': info['import-name'],
+                'submodules': package in submodules,
+                'primary-python': str(primary),
+                'rust-toolchain': rust_toolchain_channel(package),
+                'asan-jobs': '' if asan['jobs'] is None else str(asan['jobs']),
+                'asan-swap-mib': asan['swap-mib'],
+            })
+        if package in kani_selected and has_kani_proofs(package):
             kani_checks.append({'package': package, 'crate': crates[package]})
-    python_packages = [p for p in all_packages if p in test_packages]
+    typing_packages = [
+        p for p in all_packages if p in test_packages and p in typing_selected
+    ]
+    audit_python_packages = [p for p in all_packages if p in test_packages]
     write_outputs({
+        'codeql-languages': json.dumps(codeql_languages, separators=(',', ':')),
         'asan-packages': json.dumps(asan_packages, separators=(',', ':')),
         'kani-checks': json.dumps(kani_checks, separators=(',', ':')),
         'kani-submodules': json.dumps(
             any(item['package'] in submodules for item in kani_checks)
         ),
-        'python-packages': json.dumps(python_packages, separators=(',', ':')),
+        'typing-packages': json.dumps(typing_packages, separators=(',', ':')),
+        'audit-python-packages': json.dumps(
+            audit_python_packages, separators=(',', ':')
+        ),
         'primary-python': str(primary),
         'rust-toolchain': rust_toolchain_channel('.'),
     })
@@ -654,9 +769,15 @@ def main() -> None:
         action='store_true',
         help='Emit full-monorepo plan for the nightly assurance workflow.',
     )
+    parser.add_argument(
+        '--changed-paths',
+        type=Path,
+        default=None,
+        help='Optional newline-separated changed paths file to scope --nightly runs.',
+    )
     args = parser.parse_args()
     if args.nightly:
-        run_nightly()
+        run_nightly(args.changed_paths)
         return
     selection = json.load(sys.stdin)
     catalog = load_uv_catalog()

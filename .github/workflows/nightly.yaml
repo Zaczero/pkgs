@@ -38,11 +38,17 @@ jobs:
     name: Plan
     runs-on: ubuntu-26.04
 
+    permissions:
+      contents: read
+      actions: read
+
     outputs:
+      codeql-languages: ${{ steps.matrix.outputs.codeql-languages }}
       asan-packages: ${{ steps.matrix.outputs.asan-packages }}
       kani-checks: ${{ steps.matrix.outputs.kani-checks }}
       kani-submodules: ${{ steps.matrix.outputs.kani-submodules }}
-      python-packages: ${{ steps.matrix.outputs.python-packages }}
+      typing-packages: ${{ steps.matrix.outputs.typing-packages }}
+      audit-python-packages: ${{ steps.matrix.outputs.audit-python-packages }}
       primary-python: ${{ steps.matrix.outputs.primary-python }}
       rust-toolchain: ${{ steps.matrix.outputs.rust-toolchain }}
 
@@ -58,12 +64,45 @@ jobs:
       - id: matrix
         env:
           PACKAGE_FILTER: ${{ inputs.package || '' }}
-        run: python3 .github/scripts/matrix.py --nightly
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          args=(--nightly)
+          changed_file="$(mktemp)"
+          trap 'rm -f "$changed_file"' EXIT
+
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            last_sha="$(gh api \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yaml/runs?event=schedule&branch=main&status=success&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // ""' || true)"
+
+            if [[ -n "$last_sha" && "$last_sha" == "$GITHUB_SHA" ]]; then
+              echo "No commits on main since last green scheduled nightly ($last_sha); running audit only." >> "$GITHUB_STEP_SUMMARY"
+              args+=(--changed-paths "$changed_file")
+            elif [[ -n "$last_sha" ]]; then
+              if git cat-file -e "$last_sha^{commit}" 2>/dev/null \
+                  || git fetch --no-tags --depth=1 origin "$last_sha" 2>/dev/null; then
+                git diff --name-only --no-renames "$last_sha" HEAD > "$changed_file"
+                echo "Scoped nightly to $(wc -l < "$changed_file") changed paths since $last_sha." >> "$GITHUB_STEP_SUMMARY"
+                args+=(--changed-paths "$changed_file")
+              else
+                echo "Could not fetch previous green nightly commit $last_sha; running full monorepo." >> "$GITHUB_STEP_SUMMARY"
+              fi
+            else
+              echo "No prior green scheduled nightly run found; running full monorepo." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          python3 .github/scripts/matrix.py "${args[@]}"
 
   codeql:
     name: CodeQL (${{ matrix.language }})
     needs: plan
-    if: github.event_name == 'schedule' || inputs.scope == 'all' || inputs.scope == 'codeql'
+    if: >-
+      (github.event_name == 'schedule' || inputs.scope == 'all' || inputs.scope == 'codeql')
+      && needs.plan.outputs.codeql-languages != ''
+      && needs.plan.outputs.codeql-languages != '[]'
     runs-on: ubuntu-26.04
 
     permissions:
@@ -73,7 +112,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [actions, javascript-typescript, python, rust]
+        language: ${{ fromJson(needs.plan.outputs.codeql-languages) }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -290,12 +329,12 @@ jobs:
     needs: plan
     if: >-
       (github.event_name == 'schedule' || inputs.scope == 'all' || inputs.scope == 'typing')
-      && needs.plan.outputs.python-packages != ''
-      && needs.plan.outputs.python-packages != '[]'
+      && needs.plan.outputs.typing-packages != ''
+      && needs.plan.outputs.typing-packages != '[]'
     runs-on: ubuntu-26.04
 
     env:
-      PYTHON_PACKAGES: ${{ needs.plan.outputs.python-packages }}
+      PYTHON_PACKAGES: ${{ needs.plan.outputs.typing-packages }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -321,7 +360,7 @@ jobs:
     runs-on: ubuntu-26.04
 
     env:
-      PYTHON_PACKAGES: ${{ needs.plan.outputs.python-packages }}
+      PYTHON_PACKAGES: ${{ needs.plan.outputs.audit-python-packages }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
