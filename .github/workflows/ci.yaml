@@ -37,131 +37,38 @@ jobs:
       contents: read
 
     outputs:
-      release-package: ${{ steps.release.outputs.package }}
-      plans: ${{ steps.matrix.outputs.plans }}
-      packages: ${{ steps.matrix.outputs.packages }}
-      providers: ${{ steps.matrix.outputs.providers }}
-      consumers: ${{ steps.matrix.outputs.consumers }}
-      rust-checks: ${{ steps.matrix.outputs.rust-checks }}
-      rust-submodules: ${{ steps.matrix.outputs.rust-submodules }}
-      primary-python: ${{ steps.matrix.outputs.primary-python }}
-      rust-toolchain: ${{ steps.matrix.outputs.rust-toolchain }}
-      lint-python: ${{ steps.detect.outputs.lint-python }}
-      lint-rust: ${{ steps.detect.outputs.lint-rust }}
-      check-tooling: ${{ steps.detect.outputs.check-tooling }}
+      release-package: ${{ steps.plan.outputs.release-package }}
+      plans: ${{ steps.plan.outputs.plans }}
+      packages: ${{ steps.plan.outputs.packages }}
+      providers: ${{ steps.plan.outputs.providers }}
+      consumers: ${{ steps.plan.outputs.consumers }}
+      rust-checks: ${{ steps.plan.outputs.rust-checks }}
+      rust-submodules: ${{ steps.plan.outputs.rust-submodules }}
+      primary-python: ${{ steps.plan.outputs.primary-python }}
+      rust-toolchain: ${{ steps.plan.outputs.rust-toolchain }}
+      lint-python: ${{ steps.plan.outputs.lint-python }}
+      lint-rust: ${{ steps.plan.outputs.lint-rust }}
+      check-tooling: ${{ steps.plan.outputs.check-tooling }}
 
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       PUSH_BEFORE_SHA: ${{ github.event.before }}
       EVENT_NAME: ${{ github.event_name }}
       DISPATCH_PACKAGE: ${{ inputs.package }}
+      FULL_WHEEL_MATRIX: ${{ inputs.full-wheel-matrix == true }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
           persist-credentials: false
 
-      - id: detect
-        run: |
-          set -u
-
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            tag="${GITHUB_REF#refs/tags/}"
-            changed="${tag%/*}"
-            test_all=true
-            lint_rust=false
-            if [[ -f "$changed/Cargo.toml" ]]; then
-              lint_rust=true
-            fi
-          else
-            lint_rust=true
-            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-              test_all=true
-              changed="$DISPATCH_PACKAGE"
-              if [[ -n "$changed" ]]; then
-                python3 .github/scripts/package_version.py info "$changed" >/dev/null
-                lint_rust=false
-                if [[ -f "$changed/Cargo.toml" ]]; then
-                  lint_rust=true
-                fi
-              fi
-            elif [ "$EVENT_NAME" = "pull_request" ]; then
-              base="$BASE_SHA"
-              test_all=false
-            else
-              base="$PUSH_BEFORE_SHA"
-              test_all=false
-              if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
-                test_all=true
-                changed=""
-              fi
-            fi
-
-            test_packages="$(PYTHONPATH=.github/scripts python3 -c '
-          from package_version import ci_package_sort_key, list_packages
-          from route_packages import rust_packages
-          print(*sorted(set(list_packages("test")) | rust_packages().keys(),
-                        key=ci_package_sort_key), sep="\n")
-          ')"
-
-            if ! $test_all && [[ -n "$base" && ! "$base" =~ ^0+$ ]] \
-                && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-              git fetch --no-tags --depth=1 origin "$base" || test_all=true
-            fi
-
-            if ! $test_all && {
-              [[ "$base" =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null
-            }; then
-              test_all=true
-              changed=""
-            elif ! $test_all; then
-              selection="$(
-                git diff --name-only --no-renames "$base" HEAD |
-                  python3 .github/scripts/route_packages.py
-              )"
-            fi
-
-            if $test_all && [[ -z "$changed" ]]; then
-              changed="$test_packages"
-            fi
-          fi
-
-          if $test_all; then
-            selection="$(jq -R -s -c '
-              split("\n") | map(select(length > 0) | {package: .})
-            ' <<< "$changed")"
-            {
-              echo "lint-python=true"
-              echo "lint-rust=$lint_rust"
-              echo "check-tooling=true"
-            } >> "$GITHUB_OUTPUT"
-          fi
-          echo "selection=$selection" >> "$GITHUB_OUTPUT"
-
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        if: steps.detect.outputs.selection != '[]' || steps.detect.outputs.lint-rust == 'true'
         with:
           enable-cache: false
 
-      - id: matrix
-        if: steps.detect.outputs.selection != '[]' || steps.detect.outputs.lint-rust == 'true'
-        env:
-          SELECTION: ${{ steps.detect.outputs.selection }}
-          FULL_WHEEL_MATRIX: ${{ inputs.full-wheel-matrix == true }}
-        run: |
-          set -u
-          python3 .github/scripts/matrix.py <<< "$SELECTION"
-
-      - id: release
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          set -u
-
-          tag="${GITHUB_REF#refs/tags/}"
-          package="${tag%/*}"
-          version="${tag#*/}"
-          python3 .github/scripts/package_version.py check "$package" "$version"
-          echo "package=$package" >> "$GITHUB_OUTPUT"
+      - id: plan
+        run: python3 .github/scripts/plan.py ci
 
   lint-python:
     name: Ruff
@@ -226,8 +133,12 @@ jobs:
       - name: Type-check shared Python tooling
         run: uv tool run pyright==1.1.414
 
+      - name: Test CI planning scripts
+        run: uv run --no-project --with pytest --with pyyaml pytest -c /dev/null .github/scripts/test_ci_scripts.py
+
       - name: Validate docs frontmatter and navigation
         run: |
+          set -euo pipefail
           for config in */properdocs.yml; do
             docs="${config%/*}/docs"
             uv run --no-project --with pyyaml python3 tools/docs/check_frontmatter.py "$docs"
@@ -286,7 +197,7 @@ jobs:
 
       - name: Check crate targets and doctests
         run: |
-          set -u
+          set -euo pipefail
           PYO3_PYTHON="$(command -v python)"
           export PYO3_PYTHON
           python .github/scripts/check_rust.py clippy

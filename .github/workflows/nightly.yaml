@@ -66,35 +66,7 @@ jobs:
           PACKAGE_FILTER: ${{ inputs.package || '' }}
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          args=(--nightly)
-          changed_file="$(mktemp)"
-          trap 'rm -f "$changed_file"' EXIT
-
-          if [[ "$EVENT_NAME" == "schedule" ]]; then
-            last_sha="$(gh api \
-              "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yaml/runs?event=schedule&branch=main&status=success&per_page=1" \
-              --jq '.workflow_runs[0].head_sha // ""' || true)"
-
-            if [[ -n "$last_sha" && "$last_sha" == "$GITHUB_SHA" ]]; then
-              echo "No commits on main since last green scheduled nightly ($last_sha); running audit only." >> "$GITHUB_STEP_SUMMARY"
-              args+=(--changed-paths "$changed_file")
-            elif [[ -n "$last_sha" ]]; then
-              if git cat-file -e "$last_sha^{commit}" 2>/dev/null \
-                  || git fetch --no-tags --depth=1 origin "$last_sha" 2>/dev/null; then
-                git diff --name-only --no-renames "$last_sha" HEAD > "$changed_file"
-                echo "Scoped nightly to $(wc -l < "$changed_file") changed paths since $last_sha." >> "$GITHUB_STEP_SUMMARY"
-                args+=(--changed-paths "$changed_file")
-              else
-                echo "Could not fetch previous green nightly commit $last_sha; running full monorepo." >> "$GITHUB_STEP_SUMMARY"
-              fi
-            else
-              echo "No prior green scheduled nightly run found; running full monorepo." >> "$GITHUB_STEP_SUMMARY"
-            fi
-          fi
-
-          python3 .github/scripts/matrix.py "${args[@]}"
+        run: python3 .github/scripts/plan.py nightly
 
   codeql:
     name: CodeQL (${{ matrix.language }})
@@ -221,7 +193,7 @@ jobs:
         env:
           RUSTC_WRAPPER: ""
         run: |
-          set -u
+          set -euo pipefail
           PYO3_PYTHON="$(command -v python)"
           export PYO3_PYTHON
           python .github/scripts/check_rust.py kani
@@ -251,7 +223,7 @@ jobs:
       PYTHONMALLOC: malloc
       RUST_BACKTRACE: "1"
       # Embedded CPython retains process-lifetime allocations after tests finish.
-      ASAN_OPTIONS: ${{ matrix.target.type == 'rust' && 'detect_leaks=1' || 'detect_leaks=0' }}
+      ASAN_OPTIONS: ${{ matrix.target.needs-python && 'detect_leaks=0' || 'detect_leaks=1' }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -261,7 +233,7 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python
-        if: matrix.target.type != 'rust'
+        if: matrix.target.needs-python
         with:
           python-version: ${{ matrix.target.primary-python }}
           check-latest: true
@@ -295,6 +267,7 @@ jobs:
 
       - name: Package prerequisites
         run: |
+          set -euo pipefail
           for hook in before_build before_test; do
             if [ -f "$PACKAGE/tools/ci_$hook.sh" ]; then
               bash "$PACKAGE/tools/ci_$hook.sh" --from-source
@@ -313,7 +286,15 @@ jobs:
         run: bash .github/scripts/test_asan.sh --phase wheel
 
       - name: Test instrumented Rust
-        run: bash .github/scripts/test_asan.sh --phase rust
+        env:
+          NEEDS_PYTHON: ${{ matrix.target.needs-python }}
+        run: |
+          set -euo pipefail
+          if [ "$PACKAGE_TYPE" = rust ] && [ "$NEEDS_PYTHON" = true ]; then
+            PYO3_PYTHON="$(command -v python)"
+            export PYO3_PYTHON
+          fi
+          bash .github/scripts/test_asan.sh --phase rust
 
       - name: Test instrumented Python
         if: matrix.target.type != 'rust'
@@ -383,10 +364,13 @@ jobs:
           set -euo pipefail
           failed=0
           for package in $(jq -r '.[]' <<< "$PYTHON_PACKAGES"); do
+            echo "::group::uv audit ($package)"
             if [[ -f "$package/uv.lock" ]]; then
-              echo "::group::uv audit ($package)"
               uv audit --project "$package" --locked || failed=1
-              echo "::endgroup::"
+            else
+              uv audit --project "$package" || failed=1
+              rm -f "$package/uv.lock"
             fi
+            echo "::endgroup::"
           done
           exit "$failed"

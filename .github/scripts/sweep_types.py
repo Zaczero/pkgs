@@ -15,42 +15,15 @@ import sys
 import tempfile
 from pathlib import Path
 
-from package_version import list_packages, load_toml, package_info
-
-TY_VERSION = '1.3.0'
-PYREFLY_VERSION = '1.5.2'
-
-
-def source_root(package: str) -> Path:
-    path = Path(package)
-    pyproject = load_toml(path / 'pyproject.toml')
-    maturin_src = pyproject.get('tool', {}).get('maturin', {}).get('python-source')
-    if isinstance(maturin_src, str) and maturin_src:
-        return path / maturin_src
-    if (path / 'python').is_dir():
-        return path / 'python'
-    return path
-
-
-def local_uv_dependencies(package: str) -> list[tuple[str, Path]]:
-    """Return (uv_package_name, source_root) for local sibling path dependencies."""
-    pyproject = load_toml(Path(package) / 'pyproject.toml')
-    sources = pyproject.get('tool', {}).get('uv', {}).get('sources', {})
-    if not isinstance(sources, dict):
-        return []
-    repo = Path.cwd()
-    deps: list[tuple[str, Path]] = []
-    for name, source in sources.items():
-        if not isinstance(source, dict) or not isinstance(source.get('path'), str):
-            continue
-        resolved = (Path(package) / source['path']).resolve()
-        try:
-            rel = resolved.relative_to(repo)
-        except ValueError:
-            continue
-        if rel.parts and (repo / rel.parts[0] / 'pyproject.toml').is_file():
-            deps.append((name, source_root(rel.parts[0])))
-    return deps
+from ci_lib import (
+    PYREFLY_VERSION,
+    TY_VERSION,
+    consumer_probe_source,
+    list_packages,
+    local_uv_dependencies,
+    package_info,
+    python_source_root,
+)
 
 
 def check_targets(package: str, root: Path, import_name: str) -> list[str]:
@@ -83,7 +56,7 @@ def run_checker(command: list[str]) -> subprocess.CompletedProcess[str]:
 
 def main() -> int:
     raw = os.environ.get('PYTHON_PACKAGES')
-    packages = json.loads(raw) if raw else list_packages('test')
+    packages = json.loads(raw) if raw else list_packages('python')
     summary_rows: list[str] = [
         '## Nightly Typing Sweep',
         '',
@@ -99,10 +72,10 @@ def main() -> int:
         for package in packages:
             info = package_info(package)
             import_name = str(info['import-name'])
-            root = source_root(package)
+            root = python_source_root(package)
             targets = check_targets(package, root, import_name)
             local_deps = local_uv_dependencies(package)
-            search_roots = [root, *(dep_root for _, dep_root in local_deps)]
+            search_roots = [root, *(dep_root for _, _, dep_root in local_deps)]
 
             venv_dir = scratch / f'venv-{package}'
             env = {**os.environ, 'UV_PROJECT_ENVIRONMENT': str(venv_dir)}
@@ -119,7 +92,7 @@ def main() -> int:
             ]
             if typecheck_py := info.get('typecheck-python'):
                 sync_cmd.extend(['--python', str(typecheck_py)])
-            for dep_name, _ in local_deps:
+            for dep_name, _, _ in local_deps:
                 sync_cmd.extend(['--no-install-package', dep_name])
             sync = subprocess.run(
                 sync_cmd,
@@ -132,9 +105,7 @@ def main() -> int:
             has_venv = sync.returncode == 0 and python_exe.is_file()
 
             probe = scratch / f'consumer_{import_name}.py'
-            probe.write_text(
-                f'from {import_name} import *\nimport {import_name} as _pkg\n_ = _pkg\n'
-            )
+            probe.write_text(consumer_probe_source(import_name), encoding='utf-8')
 
             ty_base = [
                 'uv',

@@ -1,27 +1,13 @@
 #!/usr/bin/env python3
-"""Resolve monorepo CI test/build matrix from package metadata and uv.
+"""Unified CI and nightly planning CLI for the monorepo.
 
-Policy (internal monorepo defaults — keep cost proportional to risk):
+Subcommands:
+    python3 .github/scripts/plan.py ci
+    python3 .github/scripts/plan.py nightly [--changed-paths FILE]
 
-* Linux tests every supported stable CPython minor (GIL).
-* macOS and Windows test the newest supported stable minor only (GIL).
-* Free-threaded pytest: the newest supported minor on Linux for every Python
-  package; native packages test every shippable ABI on Linux and the newest
-  supported minor on macOS and Windows.
-* Build runners: pure Python → ubuntu only; native → multi-arch including
-  Windows ARM.
-* Non-tag push/PR runs use fast Linux x64 validation builds (primary, primary
-  free-threaded, and typecheck runtime when distinct) plus any wheels required
-  by selected sibling consumers. A package tag or ``FULL_WHEEL_MATRIX=true``
-  builds and tests the full multi-OS/multi-ABI release matrix.
-* Development dependencies are installed for every cell. Packages whose native
-  tooling lacks free-threaded builds supply a compatible ``freethreaded`` group.
-
-Usage (from repo root):
-
-    python3 .github/scripts/route_packages.py < changed-paths.txt |
-        python3 .github/scripts/matrix.py
-    python3 .github/scripts/matrix.py --nightly
+Resolves git diffs, validates release tags, routes impacted packages,
+lazily queries the uv Python catalog and Rust nightly channel, and emits
+lean per-leg workflow matrices in a single GITHUB_OUTPUT write.
 """
 
 from __future__ import annotations
@@ -31,7 +17,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 import tomllib
 import urllib.request
 from dataclasses import dataclass
@@ -43,19 +28,22 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-from package_version import (
+from ci_lib import (
+    CODEQL_LANGUAGES,
     ci_package_sort_key,
+    classify_paths,
+    codeql_languages_for_paths,
+    fail,
     list_packages,
     package_info,
-    write_outputs,
-)
-from route_packages import (
-    ROOT_RUST_PATHS,
+    package_path,
     reverse_uv_consumers,
     route_paths,
     rust_packages,
     submodule_consumers,
+    write_outputs,
 )
+from package_version import require_release_package
 
 VERSION_RE = re.compile(
     r"""
@@ -87,6 +75,18 @@ NATIVE_BUILD_RUNNERS = {
     MACOS_TEST_RUNNER: 'macos-arm64',
 }
 PURE_BUILD_RUNNERS = [LINUX_TEST_RUNNER]
+
+_NIGHTLY_SUITE_SCRIPTS = {
+    '.github/scripts/test_asan.sh': 'asan',
+    '.github/scripts/sweep_types.py': 'typing',
+    '.github/scripts/check_rust.py': 'kani',
+}
+_NON_NIGHTLY_WORKFLOWS = frozenset({
+    '.github/workflows/ci.yaml',
+    '.github/workflows/release.yaml',
+    '.github/workflows/_distribution.yaml',
+    '.github/workflows/_test.yaml',
+})
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -122,10 +122,6 @@ class ParsedVersion:
         return self.pre is not None
 
 
-def fail(message: str) -> None:
-    raise SystemExit(message)
-
-
 def parse_version(text: str) -> ParsedVersion | None:
     match = VERSION_RE.fullmatch(text.strip())
     if match is None:
@@ -140,14 +136,12 @@ def parse_version(text: str) -> ParsedVersion | None:
 
 def parse_minor(text: str) -> Minor | None:
     parsed = parse_version(text)
-    if parsed is None:
-        return None
-    return parsed.as_minor
+    return None if parsed is None else parsed.as_minor
 
 
 def read_declared_minors(path: Path) -> list[Minor]:
     minors: list[Minor] = []
-    for raw in path.read_text().splitlines():
+    for raw in path.read_text(encoding='utf-8').splitlines():
         line = raw.strip()
         if not line or line.startswith('#'):
             continue
@@ -169,9 +163,7 @@ def requires_python_floor(requires_python: str) -> Minor | None:
 
 def satisfies_requires_python(requires_python: str, minor: Minor) -> bool:
     floor = requires_python_floor(requires_python)
-    if floor is None:
-        return True
-    return minor >= floor
+    return True if floor is None else minor >= floor
 
 
 def load_uv_catalog() -> list[dict[str, Any]]:
@@ -204,19 +196,6 @@ def cpython_entries(catalog: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def entry_version(entry: dict[str, Any]) -> ParsedVersion | None:
-    return parse_version(str(entry['version']))
-
-
-def is_freethreaded(entry: dict[str, Any]) -> bool:
-    return entry.get('variant') == 'freethreaded'
-
-
-def is_default_variant(entry: dict[str, Any]) -> bool:
-    variant = entry.get('variant')
-    return variant in (None, '', 'default')
-
-
 def available_stable_cpython_minors(
     catalog: Sequence[dict[str, Any]],
     *,
@@ -225,13 +204,14 @@ def available_stable_cpython_minors(
 ) -> set[Minor]:
     minors: set[Minor] = set()
     for entry in cpython_entries(catalog):
-        if freethreaded != is_freethreaded(entry):
+        is_ft = entry.get('variant') == 'freethreaded'
+        if freethreaded != is_ft:
             continue
-        if not freethreaded and not is_default_variant(entry):
+        if not freethreaded and entry.get('variant') not in (None, '', 'default'):
             continue
         if os_name is not None and entry.get('os') != os_name:
             continue
-        parsed = entry_version(entry)
+        parsed = parse_version(str(entry['version']))
         if parsed is None or parsed.is_prerelease:
             continue
         minors.add(parsed.as_minor)
@@ -262,7 +242,7 @@ def resolve_rust_channel(channel: str) -> str:
 def rust_toolchain_channel(package: str) -> str:
     package_file = Path(package) / 'rust-toolchain.toml'
     path = package_file if package_file.is_file() else Path('rust-toolchain.toml')
-    channel = tomllib.loads(path.read_text())['toolchain']['channel']
+    channel = tomllib.loads(path.read_text(encoding='utf-8'))['toolchain']['channel']
     return resolve_rust_channel(channel)
 
 
@@ -339,15 +319,37 @@ def resolve_matrix(
 ) -> dict[str, Any]:
     info = package_info(package)
     if info['type'] == 'rust':
+        primary_python = ''
+        if info['needs-python']:
+            catalog_entries = (
+                list(catalog) if catalog is not None else load_uv_catalog()
+            )
+            primary_python = str(
+                max(
+                    available_stable_cpython_minors(catalog_entries, freethreaded=False)
+                )
+            )
         return {
-            'type': 'rust',
-            'crate': info['crate'],
-            'submodules': package in submodule_consumers(),
+            'meta': {
+                'type': 'rust',
+                'import-name': '',
+                'publishable': False,
+                'crate': info['crate'],
+                'submodules': package in submodule_consumers(),
+                'needs-python': info['needs-python'],
+                'primary-python': primary_python,
+                'provider-only': False,
+                'rust-toolchain': rust_toolchain_channel(package),
+                'wheel-test-command': '',
+                'test-tools': [],
+                'docs-check': [],
+                'wheel-provider': '',
+            },
             'rust-test-runners': [LINUX_TEST_RUNNER, 'ubuntu-26.04-arm'],
-            'rust-toolchain': rust_toolchain_channel(package),
+            'builds': [],
         }
-    catalog_entries = list(catalog) if catalog is not None else load_uv_catalog()
 
+    catalog_entries = list(catalog) if catalog is not None else load_uv_catalog()
     declared = read_declared_minors(versions_file_for(package))
     requires_python = info.get('requires-python', '')
 
@@ -428,6 +430,7 @@ def resolve_matrix(
         fail(
             f'{package}: typecheck-python must select a supported standard Linux runtime'
         )
+
     optimized = list(
         dict.fromkeys(
             optimized_abi(info, version)
@@ -438,18 +441,21 @@ def resolve_matrix(
         )
     )
     sdist_abi = optimized_abi(info, str(primary))
-    builds: dict[str, dict[str, Any]] = {}
+    builds: list[dict[str, Any]] = []
     for runner in NATIVE_BUILD_RUNNERS if has_rust else PURE_BUILD_RUNNERS:
         for abi in [*optimized, 'abi3t'] if has_rust else optimized:
             selector = {'optimized': '*', 'abi3t': 'cp315t-*'}.get(abi, f'{abi}-*')
-            builds[f'{NATIVE_BUILD_RUNNERS[runner]}, {abi}'] = {
+            builds.append({
+                'name': f'{NATIVE_BUILD_RUNNERS[runner]}, {abi}',
                 'runner': runner,
                 'abi': abi,
                 'cibw-build': selector,
                 'sdist': has_rust and runner == LINUX_TEST_RUNNER and abi == sdist_abi,
                 'pgo-build': '',
                 'release-swap-mib': info['release-swap-mib'].get(runner, 0),
-            }
+                'tests': [],
+            })
+
     if pgo := info.get('pgo'):
         pgo_builds = pgo['builds'] if 'builds' in pgo else [pgo['build']]
         for pgo_build in pgo_builds:
@@ -462,7 +468,7 @@ def resolve_matrix(
                 fail(f'{package}: PGO wheel platform is not qualified: {platform}')
             (owner,) = (
                 cell
-                for cell in builds.values()
+                for cell in builds
                 if cell['runner'] == pgo_runner
                 and cell['abi'] != 'abi3t'
                 and fnmatchcase(pgo_build, cell['cibw-build'])
@@ -471,41 +477,40 @@ def resolve_matrix(
                 fail(f'{package}: two PGO wheels assigned to the same build')
             owner['pgo-build'] = pgo_build
 
-    for cell in builds.values():
+    for cell in builds:
         tests = [
             test
             for test in test_matrix
             if cell['abi'] == optimized_abi(info, str(test['python-version']))
             and (not has_rust or test['os'] == cell['runner'])
         ]
-        batches = {}
+        batches: list[dict[str, Any]] = []
         for runner in dict.fromkeys(test['os'] for test in tests):
             runtimes = [test for test in tests if test['os'] == runner]
             batch_size = info['test-batch-size'] or len(runtimes)
             for start in range(0, len(runtimes), batch_size):
                 batch = runtimes[start : start + batch_size]
                 versions = ', '.join(str(test['python-version']) for test in batch)
-                batches[f'{versions}, {NATIVE_BUILD_RUNNERS[runner]}'] = {
+                batches.append({
+                    'name': f'{versions}, {NATIVE_BUILD_RUNNERS[runner]}',
                     'os': runner,
                     'runtimes': batch,
                     'primary': next((test for test in batch if test['primary']), None),
                     'typecheck': next(
                         (test for test in batch if test['typecheck']), None
                     ),
-                }
+                })
         cell['tests'] = batches
-        cell['test-batches'] = list(batches)
 
-    plan = {
+    meta: dict[str, Any] = {
         'type': info['type'],
         'import-name': info['import-name'],
         'publishable': info['publishable'],
         'crate': info.get('crate', ''),
         'submodules': package in submodule_consumers(),
+        'needs-python': True,
         'primary-python': str(primary),
         'provider-only': False,
-        'builds': builds,
-        'build-targets': list(builds),
         'rust-toolchain': (
             rust_toolchain_channel(package)
             if has_rust or 'rust' in info['test-tools']
@@ -514,35 +519,36 @@ def resolve_matrix(
         'wheel-test-command': info.get('wheel-test-command', ''),
         'test-tools': info['test-tools'],
         'docs-check': info['docs-check'],
+        'wheel-provider': '',
     }
     if freethreaded_exclusion is not None:
-        plan['freethreaded-test-exclusion'] = freethreaded_exclusion
-    return plan
+        meta['freethreaded-test-exclusion'] = freethreaded_exclusion
+    return {'meta': meta, 'builds': builds}
 
 
 def validation_builds(
     info: dict[str, Any],
     plan: dict[str, Any],
     required_by_target: dict[str, list[str]],
-) -> dict[str, dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Keep fast Linux x64 validation wheels/tests plus any consumer-required wheels."""
     has_rust = bool(info.get('crate'))
-    primary = plan['primary-python']
+    primary = plan['meta']['primary-python']
     allowed: set[str] = {primary, f'{primary}t'}
     if info['typecheck-python']:
         allowed.add(info['typecheck-python'])
-    builds = {}
-    for name, cell in plan['builds'].items():
-        runner, abi = cell['runner'], cell['abi']
+    builds: list[dict[str, Any]] = []
+    for cell in plan['builds']:
+        name, runner, abi = cell['name'], cell['runner'], cell['abi']
         extra_runtimes = required_by_target.get(name, [])
         if abi == 'abi3t' and not extra_runtimes:
             continue
         if runner != LINUX_TEST_RUNNER and not extra_runtimes:
             continue
-        filtered_batches: dict[str, Any] = {}
+        filtered_batches: list[dict[str, Any]] = []
         kept_runtimes: dict[str, None] = {}
         if runner == LINUX_TEST_RUNNER:
-            for batch in cell['tests'].values():
+            for batch in cell['tests']:
                 if batch['os'] != LINUX_TEST_RUNNER:
                     continue
                 runtimes = [
@@ -553,48 +559,43 @@ def validation_builds(
                 if not runtimes:
                     continue
                 versions = ', '.join(str(test['python-version']) for test in runtimes)
-                key = f'{versions}, {NATIVE_BUILD_RUNNERS[runner]}'
-                filtered_batches[key] = {
+                filtered_batches.append({
                     **batch,
+                    'name': f'{versions}, {NATIVE_BUILD_RUNNERS[runner]}',
                     'runtimes': runtimes,
                     'primary': next((t for t in runtimes if t['primary']), None),
                     'typecheck': next((t for t in runtimes if t['typecheck']), None),
-                }
+                })
                 for test in runtimes:
                     kept_runtimes[str(test['python-version'])] = None
         for runtime in extra_runtimes:
             kept_runtimes[runtime] = None
         if not kept_runtimes:
             continue
-        updated = {
-            **cell,
-            'tests': filtered_batches,
-            'test-batches': list(filtered_batches),
-        }
+        updated = {**cell, 'tests': filtered_batches}
         if has_rust:
             updated['cibw-build'] = ' '.join(
                 f'{cpython_abi(v)}-*' for v in kept_runtimes
             )
-        builds[name] = updated
+        builds.append(updated)
     return builds
 
 
 def provider_builds(
     plan: dict[str, Any], required_by_target: dict[str, list[str]]
-) -> dict[str, dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Build only the wheels an unchanged provider must supply to downstream consumers."""
-    builds = {}
-    for name, cell in plan['builds'].items():
-        req_runtimes = required_by_target.get(name, [])
+    builds: list[dict[str, Any]] = []
+    for cell in plan['builds']:
+        req_runtimes = required_by_target.get(cell['name'], [])
         if not req_runtimes:
             continue
-        builds[name] = {
+        builds.append({
             **cell,
             'cibw-build': ' '.join(f'{cpython_abi(v)}-*' for v in req_runtimes),
             'sdist': False,
-            'tests': {},
-            'test-batches': [],
-        }
+            'tests': [],
+        })
     return builds
 
 
@@ -603,57 +604,248 @@ def has_kani_proofs(package: str) -> bool:
     if not src_dir.is_dir():
         return False
     return any(
-        re.search(r'#\s*\[\s*kani\s*::\s*proof\b', source.read_text())
+        re.search(r'#\s*\[\s*kani\s*::\s*proof\b', source.read_text(encoding='utf-8'))
         for source in src_dir.rglob('*.rs')
     )
 
 
-CODEQL_LANGUAGES = ('actions', 'javascript-typescript', 'python', 'rust')
-_JS_TS_SUFFIXES = ('.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts')
-_JS_TS_NAMES = frozenset({'package.json', 'bun.lock', 'tsconfig.json'})
-_CODEQL_GLOBAL_PATHS = frozenset({
-    '.github/codeql.yaml',
-    '.github/workflows/nightly.yaml',
-})
-_NIGHTLY_SUITE_SCRIPTS = {
-    '.github/scripts/test_asan.sh': 'asan',
-    '.github/scripts/sweep_types.py': 'typing',
-    '.github/scripts/check_rust.py': 'kani',
-}
-_NON_NIGHTLY_WORKFLOWS = frozenset({
-    '.github/workflows/ci.yaml',
-    '.github/workflows/release.yaml',
-    '.github/workflows/_distribution.yaml',
-    '.github/workflows/_test.yaml',
-})
+def _git_commit_exists(rev: str) -> bool:
+    return (
+        subprocess.run(
+            ['git', 'cat-file', '-e', f'{rev}^{{commit}}'],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )
 
 
-def codeql_languages_for_paths(paths: Sequence[str]) -> list[str]:
-    """Select CodeQL languages impacted by changed repository paths."""
-    selected: set[str] = set()
-    for raw in paths:
-        path = raw.strip()
-        if not path:
+def _ensure_commit(sha: str) -> bool:
+    if not sha or re.fullmatch(r'0+', sha):
+        return False
+    if _git_commit_exists(sha):
+        return True
+    fetch = subprocess.run(
+        ['git', 'fetch', '--no-tags', '--depth=1', 'origin', sha],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return fetch.returncode == 0 and _git_commit_exists(sha)
+
+
+def _git_changed_paths(base: str, head: str = 'HEAD') -> list[str]:
+    result = subprocess.run(
+        ['git', 'diff', '--name-only', '--no-renames', base, head],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return [line for line in result.stdout.splitlines() if line.strip()]
+
+
+def _append_summary(line: str) -> None:
+    summary_path = os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary_path:
+        with Path(summary_path).open('a', encoding='utf-8') as stream:
+            stream.write(f'{line}\n')
+
+
+def plan_ci(
+    *,
+    selected_packages: Sequence[str],
+    ref: str,
+    full_wheel_matrix: bool,
+    lint_python: bool,
+    lint_rust: bool,
+    check_tooling: bool,
+    release_package: str = '',
+    catalog: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build the full CI workflow plan for a resolved set of packages."""
+    test_packages = set(list_packages('test'))
+    crates = rust_packages()
+    selected = {pkg for pkg in selected_packages if pkg in test_packages}
+
+    # Local Python tooling can still be installed from source. Native sibling
+    # wheels must come from the same run as the consumer, including on tags.
+    siblings: dict[str, str] = {}
+    for dependency, consumers in reverse_uv_consumers(sorted(selected)).items():
+        if dependency not in crates:
             continue
-        if path in _CODEQL_GLOBAL_PATHS:
-            return list(CODEQL_LANGUAGES)
-        if path.startswith(('.github/workflows/', '.github/actions/')):
-            selected.add('actions')
-        if path.endswith(_JS_TS_SUFFIXES) or Path(path).name in _JS_TS_NAMES:
-            selected.add('javascript-typescript')
+        for consumer in consumers:
+            if consumer in siblings:
+                fail(
+                    f'{consumer}: wheel test workflow needs multiple sibling artifacts'
+                )
+            siblings[consumer] = dependency
+    providers = set(siblings.values())
+    if providers & siblings.keys():
+        fail('nested native wheel providers require another artifact dependency stage')
+
+    all_targets = sorted(selected | providers)
+    infos = {p: package_info(p) for p in all_targets}
+    checks = [
+        {'package': p, 'crate': crates[p]}
+        for p in sorted(selected, key=ci_package_sort_key)
+        if p in crates
+    ]
+    needs_python = bool(checks) or any(infos[p]['needs-python'] for p in all_targets)
+    catalog_entries = (
+        list(catalog)
+        if catalog is not None
+        else (load_uv_catalog() if needs_python else [])
+    )
+    plans = {p: resolve_matrix(p, catalog=catalog_entries) for p in all_targets}
+
+    # Filter non-provider selected packages first so providers only build wheels
+    # actually consumed by the kept consumer test batches.
+    for package in sorted(selected - providers):
+        plan = plans[package]
         if (
-            path.endswith(('.py', '.pyi', '/pyproject.toml'))
-            or path == 'pyproject.toml'
-            or path.startswith('.github/codeql/python/')
+            plan['meta']['type'] != 'rust'
+            and not full_wheel_matrix
+            and not ref.startswith(f'refs/tags/{package}/')
         ):
-            selected.add('python')
-        if (
-            path.endswith(('.rs', '/Cargo.toml'))
-            or path in ROOT_RUST_PATHS | {'clippy.toml'}
-            or path.startswith(('.cargo/', '.github/codeql/rust/', 'vendor/'))
+            plan['builds'] = validation_builds(infos[package], plan, {})
+
+    required_by_provider: dict[str, dict[str, list[str]]] = {
+        provider: {} for provider in providers
+    }
+    for consumer, provider in siblings.items():
+        plans[consumer]['meta']['wheel-provider'] = provider
+        provider_info = infos[provider]
+        provider_targets = {cell['name'] for cell in plans[provider]['builds']}
+        for build in plans[consumer]['builds']:
+            for batch in build['tests']:
+                abis = list(
+                    dict.fromkeys(
+                        optimized_abi(provider_info, test['python-version'])
+                        for test in batch['runtimes']
+                    )
+                )
+                for test in batch['runtimes']:
+                    version = str(test['python-version'])
+                    abi = optimized_abi(provider_info, version)
+                    target = f'{NATIVE_BUILD_RUNNERS[batch["os"]]}, {abi}'
+                    if target not in provider_targets:
+                        fail(f'{consumer}: no {provider} wheel producer for {target}')
+                    target_runtimes = required_by_provider[provider].setdefault(
+                        target, []
+                    )
+                    if version not in target_runtimes:
+                        target_runtimes.append(version)
+                # download-artifact accepts minimatch brace patterns. Do not mix in
+                # stable-ABI wheels: they are also compatible on the newest CPythons.
+                batch['provider-abis'] = (
+                    abis[0] if len(abis) == 1 else '{' + ','.join(abis) + '}'
+                )
+
+    for package in sorted(providers):
+        plan = plans[package]
+        if package not in selected:
+            plan['meta']['provider-only'] = True
+            plan['builds'] = provider_builds(plan, required_by_provider[package])
+        elif (
+            plan['meta']['type'] != 'rust'
+            and not full_wheel_matrix
+            and not ref.startswith(f'refs/tags/{package}/')
         ):
-            selected.add('rust')
-    return [lang for lang in CODEQL_LANGUAGES if lang in selected]
+            plan['builds'] = validation_builds(
+                infos[package], plan, required_by_provider[package]
+            )
+
+    primary = (
+        str(max(available_stable_cpython_minors(catalog_entries, freethreaded=False)))
+        if catalog_entries
+        else ''
+    )
+    rust_toolchain = rust_toolchain_channel('.') if checks or lint_rust else ''
+    return {
+        'release-package': release_package,
+        'plans': json.dumps(plans, separators=(',', ':')),
+        'packages': json.dumps(
+            sorted(selected - providers - siblings.keys(), key=ci_package_sort_key)
+        ),
+        'providers': json.dumps(sorted(providers)),
+        'consumers': json.dumps(sorted(siblings)),
+        'rust-checks': json.dumps(checks, separators=(',', ':')),
+        'rust-submodules': json.dumps(
+            any(item['package'] in submodule_consumers() for item in checks)
+        ),
+        'primary-python': primary,
+        'rust-toolchain': rust_toolchain,
+        'lint-python': lint_python,
+        'lint-rust': lint_rust,
+        'check-tooling': check_tooling,
+    }
+
+
+def _resolve_ci_selection() -> tuple[list[str], bool, bool, bool, str]:
+    """Resolve (selected_packages, lint_python, lint_rust, check_tooling, release_pkg)."""
+    ref = os.environ.get('GITHUB_REF', '')
+    event_name = os.environ.get('EVENT_NAME', '')
+    all_test = list_packages('test')
+
+    if ref.startswith('refs/tags/'):
+        tag = ref.removeprefix('refs/tags/')
+        if '/' not in tag:
+            fail(f'expected <package>/<version> tag, got {tag!r}')
+        package, version = tag.split('/', maxsplit=1)
+        require_release_package(package)
+        info = package_info(package)
+        if info['version'] != version:
+            fail(
+                f'version mismatch for {package}: '
+                f'expected {version}, got {info["version"]}'
+            )
+        lint_rust = (Path(package) / 'Cargo.toml').is_file()
+        return [package], True, lint_rust, True, package
+
+    if event_name == 'workflow_dispatch':
+        dispatch_pkg = os.environ.get('DISPATCH_PACKAGE', '').strip()
+        if dispatch_pkg:
+            package_path(dispatch_pkg)
+            lint_rust = (Path(dispatch_pkg) / 'Cargo.toml').is_file()
+            return [dispatch_pkg], True, lint_rust, True, ''
+        return all_test, True, True, True, ''
+
+    changed: list[str] | None = None
+    if event_name == 'pull_request':
+        if _git_commit_exists('HEAD^2') and _git_commit_exists('HEAD^1'):
+            changed = _git_changed_paths('HEAD^1', 'HEAD')
+        else:
+            base = os.environ.get('BASE_SHA', '').strip()
+            if _ensure_commit(base):
+                changed = _git_changed_paths(base, 'HEAD')
+    else:
+        base = os.environ.get('PUSH_BEFORE_SHA', '').strip()
+        if _ensure_commit(base):
+            changed = _git_changed_paths(base, 'HEAD')
+
+    if changed is None:
+        return all_test, True, True, True, ''
+
+    flags = classify_paths(changed)
+    selected = route_paths(changed)
+    return selected, flags['python'], flags['rust'], flags['tooling'], ''
+
+
+def run_ci() -> None:
+    selected, lint_python, lint_rust, check_tooling, release_package = (
+        _resolve_ci_selection()
+    )
+    outputs = plan_ci(
+        selected_packages=selected,
+        ref=os.environ.get('GITHUB_REF', ''),
+        full_wheel_matrix=os.environ.get('FULL_WHEEL_MATRIX') == 'true',
+        lint_python=lint_python,
+        lint_rust=lint_rust,
+        check_tooling=check_tooling,
+        release_package=release_package,
+    )
+    write_outputs(outputs)
 
 
 def select_nightly_targets(
@@ -701,25 +893,86 @@ def select_nightly_targets(
     return codeql_languages, asan_selected, kani_selected, typing_selected
 
 
-def run_nightly(changed_paths_file: Path | None = None) -> None:
-    catalog = load_uv_catalog()
-    test_packages = list_packages('test')
+def _resolve_nightly_changed_paths(explicit_file: Path | None) -> list[str] | None:
+    if explicit_file is not None:
+        return explicit_file.read_text(encoding='utf-8').splitlines()
+    if os.environ.get('EVENT_NAME') != 'schedule':
+        return None
+    repo = os.environ.get('GITHUB_REPOSITORY', '')
+    head_sha = os.environ.get('GITHUB_SHA', '')
+    if not repo or not head_sha:
+        return None
+    query = subprocess.run(
+        [
+            'gh',
+            'api',
+            f'repos/{repo}/actions/workflows/nightly.yaml/runs'
+            '?event=schedule&branch=main&status=success&per_page=1',
+            '--jq',
+            '.workflow_runs[0].head_sha // ""',
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    last_sha = query.stdout.strip() if query.returncode == 0 else ''
+    if not last_sha:
+        _append_summary(
+            'No prior green scheduled nightly run found; running full monorepo.'
+        )
+        return None
+    if last_sha == head_sha:
+        _append_summary(
+            f'No commits on main since last green scheduled nightly ({last_sha}); running audit only.'
+        )
+        return []
+    if _ensure_commit(last_sha):
+        paths = _git_changed_paths(last_sha, 'HEAD')
+        _append_summary(
+            f'Scoped nightly to {len(paths)} changed paths since {last_sha}.'
+        )
+        return paths
+    _append_summary(
+        f'Could not fetch previous green nightly commit {last_sha}; running full monorepo.'
+    )
+    return None
+
+
+def plan_nightly(
+    *,
+    changed_paths: Sequence[str] | None,
+    package_filter: str = '',
+    catalog: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    python_all = set(list_packages('python'))
     crates = {pkg: crate for pkg, crate in rust_packages().items() if '/' not in pkg}
-    all_packages = sorted(set(test_packages) | crates.keys(), key=ci_package_sort_key)
-    package_filter = os.environ.get('PACKAGE_FILTER', '').strip()
+    all_packages = sorted(python_all | crates.keys(), key=ci_package_sort_key)
     if package_filter:
         if package_filter not in all_packages:
             fail(f'unknown package {package_filter!r}')
         all_packages = [package_filter]
-    changed_paths = (
-        changed_paths_file.read_text().splitlines()
-        if changed_paths_file is not None
-        else None
-    )
+
     codeql_languages, asan_selected, kani_selected, typing_selected = (
         select_nightly_targets(all_packages, changed_paths)
     )
-    primary = max(available_stable_cpython_minors(catalog, freethreaded=False))
+    audit_python_packages = [p for p in all_packages if p in python_all]
+    typing_packages = [
+        p for p in all_packages if p in python_all and p in typing_selected
+    ]
+
+    needs_rust_or_python = bool(
+        codeql_languages or asan_selected or kani_selected or typing_packages
+    )
+    catalog_entries = (
+        list(catalog)
+        if catalog is not None
+        else (load_uv_catalog() if needs_rust_or_python else [])
+    )
+    primary = (
+        str(max(available_stable_cpython_minors(catalog_entries, freethreaded=False)))
+        if catalog_entries
+        else ''
+    )
     submodules = submodule_consumers()
     asan_packages = []
     kani_checks = []
@@ -733,20 +986,23 @@ def run_nightly(changed_paths_file: Path | None = None) -> None:
                 'package': package,
                 'crate': crates[package],
                 'type': info['type'],
+                'needs-python': info['needs-python'],
                 'import-name': info['import-name'],
                 'submodules': package in submodules,
-                'primary-python': str(primary),
+                'primary-python': primary,
                 'rust-toolchain': rust_toolchain_channel(package),
                 'asan-jobs': '' if asan['jobs'] is None else str(asan['jobs']),
                 'asan-swap-mib': asan['swap-mib'],
             })
         if package in kani_selected and has_kani_proofs(package):
             kani_checks.append({'package': package, 'crate': crates[package]})
-    typing_packages = [
-        p for p in all_packages if p in test_packages and p in typing_selected
-    ]
-    audit_python_packages = [p for p in all_packages if p in test_packages]
-    write_outputs({
+
+    rust_toolchain = (
+        rust_toolchain_channel('.')
+        if ('rust' in codeql_languages or asan_packages or kani_checks)
+        else ''
+    )
+    return {
         'codeql-languages': json.dumps(codeql_languages, separators=(',', ':')),
         'asan-packages': json.dumps(asan_packages, separators=(',', ':')),
         'kani-checks': json.dumps(kani_checks, separators=(',', ':')),
@@ -757,132 +1013,41 @@ def run_nightly(changed_paths_file: Path | None = None) -> None:
         'audit-python-packages': json.dumps(
             audit_python_packages, separators=(',', ':')
         ),
-        'primary-python': str(primary),
-        'rust-toolchain': rust_toolchain_channel('.'),
-    })
+        'primary-python': primary,
+        'rust-toolchain': rust_toolchain,
+    }
+
+
+def run_nightly(changed_paths_file: Path | None) -> None:
+    changed_paths = _resolve_nightly_changed_paths(changed_paths_file)
+    outputs = plan_nightly(
+        changed_paths=changed_paths,
+        package_filter=os.environ.get('PACKAGE_FILTER', '').strip(),
+    )
+    write_outputs(outputs)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        '--nightly',
-        action='store_true',
-        help='Emit full-monorepo plan for the nightly assurance workflow.',
+    subparsers = parser.add_subparsers(dest='command', required=True)
+
+    subparsers.add_parser('ci', help='Emit push/PR/tag/dispatch CI workflow plan.')
+
+    nightly_parser = subparsers.add_parser(
+        'nightly', help='Emit nightly assurance workflow plan.'
     )
-    parser.add_argument(
+    nightly_parser.add_argument(
         '--changed-paths',
         type=Path,
         default=None,
-        help='Optional newline-separated changed paths file to scope --nightly runs.',
+        help='Optional newline-separated changed paths file to scope nightly runs.',
     )
+
     args = parser.parse_args()
-    if args.nightly:
+    if args.command == 'ci':
+        run_ci()
+    else:
         run_nightly(args.changed_paths)
-        return
-    selection = json.load(sys.stdin)
-    catalog = load_uv_catalog()
-    test_packages = set(list_packages('test'))
-    crates = rust_packages()
-    selected = {
-        item['package'] for item in selection if item['package'] in test_packages
-    }
-    # Local Python tooling can still be installed from source. Native sibling
-    # wheels must come from the same run as the consumer, including on tags.
-    siblings: dict[str, str] = {}
-    for dependency, consumers in reverse_uv_consumers(sorted(selected)).items():
-        if dependency not in crates:
-            continue
-        for consumer in consumers:
-            if consumer in siblings:
-                fail(
-                    f'{consumer}: wheel test workflow needs multiple sibling artifacts'
-                )
-            siblings[consumer] = dependency
-    providers = set(siblings.values())
-    if providers & siblings.keys():
-        fail('nested native wheel providers require another artifact dependency stage')
-    infos = {p: package_info(p) for p in sorted(selected | providers)}
-    plans = {
-        p: resolve_matrix(p, catalog=catalog) for p in sorted(selected | providers)
-    }
-    ref = os.environ.get('GITHUB_REF', '')
-    full_wheel_matrix = os.environ.get('FULL_WHEEL_MATRIX') == 'true'
-    # Filter non-provider selected packages first so providers only build wheels
-    # actually consumed by the kept consumer test batches.
-    for package in sorted(selected - providers):
-        plan = plans[package]
-        if (
-            plan['type'] != 'rust'
-            and not full_wheel_matrix
-            and not ref.startswith(f'refs/tags/{package}/')
-        ):
-            plan['builds'] = validation_builds(infos[package], plan, {})
-            plan['build-targets'] = list(plan['builds'])
-    required_by_provider: dict[str, dict[str, list[str]]] = {
-        provider: {} for provider in providers
-    }
-    for consumer, provider in siblings.items():
-        plans[consumer]['wheel-provider'] = provider
-        provider_info = infos[provider]
-        for build in plans[consumer]['builds'].values():
-            for batch in build['tests'].values():
-                abis = list(
-                    dict.fromkeys(
-                        optimized_abi(provider_info, test['python-version'])
-                        for test in batch['runtimes']
-                    )
-                )
-                for test in batch['runtimes']:
-                    version = str(test['python-version'])
-                    abi = optimized_abi(provider_info, version)
-                    target = f'{NATIVE_BUILD_RUNNERS[batch["os"]]}, {abi}'
-                    if target not in plans[provider]['builds']:
-                        fail(f'{consumer}: no {provider} wheel producer for {target}')
-                    target_runtimes = required_by_provider[provider].setdefault(
-                        target, []
-                    )
-                    if version not in target_runtimes:
-                        target_runtimes.append(version)
-                # download-artifact accepts minimatch brace patterns. Do not mix in
-                # stable-ABI wheels: they are also compatible on the newest CPythons.
-                batch['provider-abis'] = (
-                    abis[0] if len(abis) == 1 else '{' + ','.join(abis) + '}'
-                )
-    for package in sorted(providers):
-        plan = plans[package]
-        if package not in selected:
-            plan['provider-only'] = True
-            plan['builds'] = provider_builds(plan, required_by_provider[package])
-            plan['build-targets'] = list(plan['builds'])
-        elif (
-            plan['type'] != 'rust'
-            and not full_wheel_matrix
-            and not ref.startswith(f'refs/tags/{package}/')
-        ):
-            plan['builds'] = validation_builds(
-                infos[package], plan, required_by_provider[package]
-            )
-            plan['build-targets'] = list(plan['builds'])
-    checks = [
-        {'package': item['package'], 'crate': crates[item['package']]}
-        for item in selection
-        if item['package'] in crates and item['package'] in test_packages
-    ]
-    primary = max(available_stable_cpython_minors(catalog, freethreaded=False))
-    write_outputs({
-        'plans': json.dumps(plans, separators=(',', ':')),
-        'packages': json.dumps(
-            sorted(selected - providers - siblings.keys(), key=ci_package_sort_key)
-        ),
-        'providers': json.dumps(sorted(providers)),
-        'consumers': json.dumps(sorted(siblings)),
-        'rust-checks': json.dumps(checks, separators=(',', ':')),
-        'rust-submodules': json.dumps(
-            any(item['package'] in submodule_consumers() for item in checks)
-        ),
-        'primary-python': str(primary),
-        'rust-toolchain': rust_toolchain_channel('.'),
-    })
 
 
 if __name__ == '__main__':

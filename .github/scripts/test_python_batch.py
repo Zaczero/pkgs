@@ -11,8 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-PYRIGHT_VERSION = '1.1.414'
-TY_VERSION = '1.3.0'
+from ci_lib import PYRIGHT_VERSION, TY_VERSION, consumer_probe_source
 
 
 def runtime_environment(runtime: dict[str, Any]) -> dict[str, str]:
@@ -66,9 +65,7 @@ def check_installed_types(
         return pyright
     with tempfile.TemporaryDirectory(prefix='ty-consumer-') as scratch:
         probe = Path(scratch) / 'consumer.py'
-        probe.write_text(
-            f'from {import_name} import *\nimport {import_name} as _pkg\n_ = _pkg\n'
-        )
+        probe.write_text(consumer_probe_source(import_name), encoding='utf-8')
         return subprocess.run(
             [
                 'uv',
@@ -85,12 +82,63 @@ def check_installed_types(
         ).returncode
 
 
+def smoke_stable_abi_wheel(package_name: str, python_version: str = '3.15') -> int:
+    """Smoke-test a built stable-ABI wheel on standard CPython."""
+    workspace = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+    runner_temp = Path(os.environ['RUNNER_TEMP']).resolve()
+    wheel = subprocess.check_output(
+        [
+            'uv',
+            'run',
+            '--no-project',
+            '--python',
+            python_version,
+            '--with',
+            'packaging',
+            'python',
+            '.github/scripts/install_wheel.py',
+            '--select-only',
+            package_name,
+            'dist',
+        ],
+        text=True,
+    ).strip()
+    command = (
+        os
+        .environ['WHEEL_TEST_COMMAND']
+        .replace('{package}', str(workspace / package_name))
+        .replace('{project}', str(workspace))
+    )
+    env = {**os.environ, 'RESOLVED_WHEEL_TEST_COMMAND': command}
+    return subprocess.run(
+        [
+            'uv',
+            'run',
+            '--no-project',
+            '--isolated',
+            '--directory',
+            str(runner_temp),
+            '--python',
+            python_version,
+            '--with',
+            wheel,
+            'python',
+            '-c',
+            'import os, subprocess; subprocess.run(os.environ["RESOLVED_WHEEL_TEST_COMMAND"], shell=True, check=True)',
+        ],
+        env=env,
+        check=False,
+    ).returncode
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('check', choices=['test', 'types', 'docs', 'audit'])
+    parser.add_argument('check', choices=['test', 'types', 'docs', 'audit', 'smoke'])
     args = parser.parse_args()
-    batch = json.loads(os.environ['TEST_BATCH'])
     package = os.environ['PACKAGE']
+    if args.check == 'smoke':
+        return smoke_stable_abi_wheel(package)
+    batch = json.loads(os.environ['TEST_BATCH'])
     if args.check != 'test':
         runtime = batch['primary'] if args.check == 'audit' else batch['typecheck']
         environment = runtime_environment(runtime)

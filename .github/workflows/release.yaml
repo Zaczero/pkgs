@@ -60,7 +60,7 @@ jobs:
       - name: Check existing tag
         id: tag
         run: |
-          set -u
+          set -euo pipefail
 
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
             git worktree add --detach /tmp/release-tag "$TAG"
@@ -96,7 +96,7 @@ jobs:
       - name: Commit and tag release
         if: steps.tag.outputs.exists == 'false'
         run: |
-          set -u
+          set -euo pipefail
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -113,7 +113,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -u
+          set -euo pipefail
 
           # GITHUB_TOKEN pushes do not trigger push workflows.
           gh workflow run ci.yaml --ref "$TAG"

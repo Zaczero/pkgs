@@ -15,10 +15,10 @@ permissions:
 
 env:
   PACKAGE: ${{ inputs.package }}
-  PACKAGE_TYPE: ${{ fromJson(inputs.plan).type }}
-  IMPORT_NAME: ${{ fromJson(inputs.plan).import-name }}
-  CARGO_PACKAGE: ${{ fromJson(inputs.plan).crate }}
-  RUSTUP_TOOLCHAIN: ${{ fromJson(inputs.plan).rust-toolchain }}
+  PACKAGE_TYPE: ${{ fromJson(inputs.plan).meta.type }}
+  IMPORT_NAME: ${{ fromJson(inputs.plan).meta.import-name }}
+  CARGO_PACKAGE: ${{ fromJson(inputs.plan).meta.crate }}
+  RUSTUP_TOOLCHAIN: ${{ fromJson(inputs.plan).meta.rust-toolchain }}
   PYTHONDEVMODE: "1"
   RUST_BACKTRACE: "1"
 
@@ -28,7 +28,7 @@ defaults:
 
 jobs:
   rust:
-    if: fromJson(inputs.plan).type == 'rust'
+    if: fromJson(inputs.plan).meta.type == 'rust'
     strategy:
       fail-fast: false
       matrix:
@@ -38,12 +38,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: ${{ fromJson(inputs.plan).submodules }}
+          submodules: ${{ fromJson(inputs.plan).meta.submodules }}
           persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: fromJson(inputs.plan).meta.needs-python
+        with:
+          python-version: ${{ fromJson(inputs.plan).meta.primary-python }}
+          check-latest: true
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
-          toolchain: ${{ fromJson(inputs.plan).rust-toolchain }}
+          toolchain: ${{ fromJson(inputs.plan).meta.rust-toolchain }}
           cache: false
 
       - uses: ./.github/actions/compiler-cache # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
@@ -54,6 +60,7 @@ jobs:
 
       - name: Package prerequisites
         run: |
+          set -euo pipefail
           for hook in before_build before_test; do
             if [ -f "$PACKAGE/tools/ci_$hook.sh" ]; then
               bash "$PACKAGE/tools/ci_$hook.sh"
@@ -61,7 +68,15 @@ jobs:
           done
 
       - name: Test Rust debug and release
-        run: bash .github/scripts/test_rust.sh
+        env:
+          NEEDS_PYTHON: ${{ fromJson(inputs.plan).meta.needs-python }}
+        run: |
+          set -euo pipefail
+          if [ "$NEEDS_PYTHON" = true ]; then
+            PYO3_PYTHON="$(command -v python)"
+            export PYO3_PYTHON
+          fi
+          bash .github/scripts/test_rust.sh
 
       - uses: ./.github/actions/test-diagnostics # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
         if: failure() || cancelled()
@@ -70,7 +85,7 @@ jobs:
 
   development:
     name: Development
-    if: fromJson(inputs.plan).type == 'python-rust' && !fromJson(inputs.plan).provider-only
+    if: fromJson(inputs.plan).meta.type == 'python-rust' && !fromJson(inputs.plan).meta.provider-only
     runs-on: ubuntu-26.04
     env:
       MATURIN_PEP517_ARGS: --profile dev --locked --compression-method stored
@@ -78,13 +93,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: ${{ fromJson(inputs.plan).submodules }}
+          submodules: ${{ fromJson(inputs.plan).meta.submodules }}
           persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python
         with:
-          python-version: ${{ fromJson(inputs.plan).primary-python }}
+          python-version: ${{ fromJson(inputs.plan).meta.primary-python }}
           check-latest: true
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -95,7 +110,7 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
-          toolchain: ${{ fromJson(inputs.plan).rust-toolchain }}
+          toolchain: ${{ fromJson(inputs.plan).meta.rust-toolchain }}
           cache: false
 
       - uses: ./.github/actions/compiler-cache # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
@@ -106,6 +121,7 @@ jobs:
 
       - name: Package prerequisites
         run: |
+          set -euo pipefail
           for hook in before_build before_test; do
             if [ -f "$PACKAGE/tools/ci_$hook.sh" ]; then
               bash "$PACKAGE/tools/ci_$hook.sh" --from-source
@@ -114,6 +130,7 @@ jobs:
 
       - name: Test development extension
         run: |
+          set -euo pipefail
           uv sync --project "$PACKAGE" --no-default-groups --group dev --no-install-project
           python="$(uv run --project "$PACKAGE" --no-sync python -c 'import sys; print(sys.executable)')"
           uv build --python "$python" --wheel --out-dir "$RUNNER_TEMP/development-wheel" "$PACKAGE"
@@ -122,6 +139,7 @@ jobs:
 
       - name: Test embedded Rust against the Python test installation
         run: |
+          set -euo pipefail
           python="$(uv run --project "$PACKAGE" --no-sync python -c 'import sys; print(sys.executable)')"
           PYO3_PYTHON="$python"
           PYTHONPATH="$("$python" -c 'import os, site; print(os.pathsep.join(site.getsitepackages()))')"
@@ -136,7 +154,7 @@ jobs:
 
   prepare-distributions:
     name: Metadata
-    if: fromJson(inputs.plan).type != 'rust'
+    if: fromJson(inputs.plan).meta.type != 'rust'
     runs-on: ubuntu-26.04
 
     steps:
@@ -145,21 +163,22 @@ jobs:
           persist-credentials: false
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        if: fromJson(inputs.plan).crate != ''
+        if: fromJson(inputs.plan).meta.crate != ''
         with:
-          toolchain: ${{ fromJson(inputs.plan).rust-toolchain }}
+          toolchain: ${{ fromJson(inputs.plan).meta.rust-toolchain }}
           cache: false
 
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        if: fromJson(inputs.plan).crate != ''
+        if: fromJson(inputs.plan).meta.crate != ''
         with:
           tool: cargo-about@0.9.2
 
       - name: Render distribution metadata
         env:
           REF_NAME: ${{ github.ref_name }}
-          PUBLISHABLE: ${{ fromJson(inputs.plan).publishable }}
+          PUBLISHABLE: ${{ fromJson(inputs.plan).meta.publishable }}
         run: |
+          set -euo pipefail
           python3 .github/scripts/render_pypi_readme.py "$PACKAGE" "$REF_NAME"
           if [ "$PUBLISHABLE" = true ]; then
             python3 .github/scripts/gen_licenses.py "$PACKAGE"
@@ -176,13 +195,14 @@ jobs:
 
   wheels:
     needs: prepare-distributions
-    if: fromJson(inputs.plan).type != 'rust'
+    name: ${{ matrix.target.name }}
+    if: fromJson(inputs.plan).meta.type != 'rust'
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJson(inputs.plan).build-targets }}
+        target: ${{ fromJson(inputs.plan).builds }}
     uses: ./.github/workflows/_distribution.yaml # zizmor: ignore[self-repository] -- same-revision workflow
     with:
       package: ${{ inputs.package }}
-      plan: ${{ inputs.plan }}
-      build: ${{ toJson(fromJson(inputs.plan).builds[matrix.target]) }}
+      meta: ${{ toJson(fromJson(inputs.plan).meta) }}
+      build: ${{ toJson(matrix.target) }}

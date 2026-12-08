@@ -31,8 +31,16 @@ def select_wheel(package: Path, directory: Path) -> Path:
 
 
 def main() -> None:
-    package, directory = map(Path, sys.argv[1:])
+    args = sys.argv[1:]
+    select_only = False
+    if args[:1] == ['--select-only']:
+        select_only = True
+        args = args[1:]
+    package, directory = map(Path, args)
     wheel = select_wheel(package, directory)
+    if select_only:
+        print(wheel)
+        return
     subprocess.run(
         ['uv', 'pip', 'install', '--python', sys.executable, '--no-deps', str(wheel)],
         check=True,

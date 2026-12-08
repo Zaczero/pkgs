@@ -7,10 +7,11 @@ import argparse
 import os
 import sys
 import tarfile
-import tomllib
 import zipfile
 from email import message_from_bytes
 from pathlib import Path, PurePosixPath
+
+from ci_lib import package_source_roots
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -38,40 +39,6 @@ def check_no_bytecode(files: set[str]) -> None:
         raise ValueError(f'distribution contains Python bytecode: {sample}')
 
 
-def _package_source_roots(package_dir: Path) -> list[Path]:
-    pyproject_path = package_dir / 'pyproject.toml'
-    if not pyproject_path.is_file():
-        return []
-    pyproject = tomllib.loads(pyproject_path.read_text(encoding='utf-8'))
-    project = pyproject.get('project', {})
-    maturin = pyproject.get('tool', {}).get('maturin', {})
-    if 'module-name' in maturin:
-        source_root = package_dir / maturin.get('python-source', '.')
-        import_name = str(maturin['module-name']).split('.', maxsplit=1)[0]
-        candidate = source_root / import_name
-        return [candidate] if candidate.is_dir() else []
-
-    hatch_packages = (
-        pyproject
-        .get('tool', {})
-        .get('hatch', {})
-        .get('build', {})
-        .get('targets', {})
-        .get('wheel', {})
-        .get('packages')
-    )
-    if isinstance(hatch_packages, list) and hatch_packages:
-        return [
-            package_dir / item
-            for item in hatch_packages
-            if isinstance(item, str) and (package_dir / item).is_dir()
-        ]
-
-    name = str(project.get('name', package_dir.name)).replace('-', '_')
-    candidate = package_dir / name
-    return [candidate] if candidate.is_dir() else []
-
-
 def _resolve_package_dir(metadata: bytes, explicit_package: Path | None) -> Path | None:
     if explicit_package is not None:
         return explicit_package.resolve()
@@ -92,7 +59,7 @@ def _resolve_package_dir(metadata: bytes, explicit_package: Path | None) -> Path
 def _expected_source_typing_files(package_dir: Path) -> tuple[set[str], set[str]]:
     py_typed: set[str] = set()
     stubs: set[str] = set()
-    for root in _package_source_roots(package_dir):
+    for root in package_source_roots(package_dir):
         base = root.parent
         for path in sorted(root.rglob('*')):
             if not path.is_file() or '__pycache__' in path.parts:
