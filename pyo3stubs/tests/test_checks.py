@@ -1021,6 +1021,38 @@ def test_validity_rejects_a_shadowed_overload_whatever_the_config(
     assert any('will never be matched' in e for e in errors), errors
 
 
+@pytest.mark.usefixtures('mypy_provider')
+def test_validity_checks_only_targets_not_enclosing_package_siblings(tmp_path):
+    """Resolving ``pkg._lib.pyi`` via ``MYPYPATH`` loads ``pkg/__init__.py``,
+    which must not leak diagnostics from sibling ``.py`` modules unless those
+    modules are explicitly listed in ``typecheck_targets``.
+    """
+    from pyo3stubs.oracle import collect_validity_errors
+
+    package = tmp_path / 'pkg'
+    package.mkdir()
+    (package / '__init__.py').write_text('from pkg._helper import broken as broken\n')
+    (package / '_helper.py').write_text(
+        'def broken() -> int:\n    return "not-an-int"\n'
+    )
+    stub = package / '_lib.pyi'
+    stub.write_text('def ok(value: int) -> int: ...\n')
+
+    base = make_config(tmp_path, module='pkg._lib', stub_path=stub)
+    assert collect_validity_errors(base) == []
+
+    # Opting the whole package into typecheck_targets still checks the siblings.
+    package_wide = make_config(
+        tmp_path, module='pkg._lib', stub_path=stub, typecheck_targets=(package,)
+    )
+    assert any('_helper.py' in e for e in collect_validity_errors(package_wide))
+
+    # Errors in the stub itself are still reported under --follow-imports=silent.
+    stub.write_text('def bad() -> MissingType: ...\n')
+    stub_errors = collect_validity_errors(base)
+    assert any('_lib.pyi' in e and 'MissingType' in e for e in stub_errors), stub_errors
+
+
 @pytest.mark.usefixtures('rust_parser')
 def test_doc_contract_rejects_an_ellipsis_body_as_prose(tmp_path, pristine_stub):
     """A stub body containing `...` does not provide author prose.
