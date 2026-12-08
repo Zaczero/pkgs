@@ -15,7 +15,6 @@ import re
 import shutil
 import subprocess
 import sys
-from collections import Counter
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
@@ -28,8 +27,13 @@ API_SITE = SITE / 'api'
 _TOOLS_ROOT = ROOT / 'tools'
 if str(_TOOLS_ROOT) not in sys.path:
     sys.path.insert(0, str(_TOOLS_ROOT))
+_SHARED_DOCS = ROOT.parent / 'tools' / 'docs'
+if str(_SHARED_DOCS) not in sys.path:
+    sys.path.insert(0, str(_SHARED_DOCS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from api_structure import generated_api_nav_paths
+from check_discovery import collect_discovery_errors
+from check_site import collect_site_errors, parse_html
 from public_inventory import load_public_symbols
 from site_contracts import collect_errors as collect_site_contract_errors
 
@@ -40,7 +44,6 @@ _SEE_ALSO = re.compile(
 _SEE_ALSO_ENTRY = re.compile(r'<(?:p|li)\b[^>]*>(.*?)</(?:p|li)>', re.DOTALL)
 _PRIVATE_NAME = re.compile(r'(?<![\w.])_[A-Za-z]\w*')
 _TAG = re.compile(r'<[^>]+>')
-_LITERAL_FENCE = re.compile(r'<p[^>]*>\s*`{3}')
 _UNRESOLVED_GOMETRY_TYPE = re.compile(
     r'<span\b[^>]*title="gometry\.(?:(?:_lib|_types)\.)?'
     r'(?P<name>[A-Za-z_]\w*)"[^>]*>'
@@ -313,19 +316,6 @@ def rendered_call_forms(source: str) -> dict[str, tuple[RenderedSignature, ...]]
     return {subject: tuple(signatures) for subject, signatures in grouped.items()}
 
 
-class _Ids(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.values: list[str] = []
-
-    def handle_starttag(
-        self,
-        _tag: str,
-        attrs: list[tuple[str, str | None]],
-    ) -> None:
-        self.values.extend(value for name, value in attrs if name == 'id' and value)
-
-
 class _Hrefs(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
@@ -357,23 +347,17 @@ def collect_errors(site: Path = SITE) -> list[str]:
     errors: list[str] = []
     pages: dict[Path, str] = {}
     canonical_pages: dict[str, Path] = {}
+    parsed_pages = {}
     for path in sorted(site.rglob('*.html')):
         source = path.read_text(encoding='utf-8', errors='replace')
         pages[path] = source
         relative = path.relative_to(site)
-
-        ids = _Ids()
-        ids.feed(source)
+        parsed = parse_html(source)
+        parsed_pages[relative.as_posix()] = parsed
         canonical_pages.update({
-            ident: relative for ident in ids.values if ident.startswith('gometry.')
+            ident: relative for ident in parsed.ids if ident.startswith('gometry.')
         })
-        duplicates = sorted(
-            ident for ident, count in Counter(ids.values).items() if count > 1
-        )
-        if duplicates:
-            errors.append(f'{relative}: duplicate HTML ids: {duplicates[:5]}')
-        if _LITERAL_FENCE.search(source):
-            errors.append(f'{relative}: a Markdown fence rendered as prose')
+    errors.extend(collect_site_errors(site, rendered=parsed_pages))
 
     expected_pages: set[Path] = set()
     for source_path in generated_api_nav_paths():
@@ -473,9 +457,6 @@ def collect_errors(site: Path = SITE) -> list[str]:
                             f'{relative}: See Also link {href!r} does not target '
                             'a public API symbol'
                         )
-
-    sys.path.insert(0, str(ROOT.parent / 'tools' / 'docs'))
-    from check_discovery import collect_discovery_errors
 
     errors.extend(collect_discovery_errors(site, 'https://gometry.monicz.dev/'))
 

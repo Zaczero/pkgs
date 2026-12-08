@@ -12,54 +12,22 @@ import tomllib
 from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parents[2]
 SITE = ROOT / 'site'
 EXAMPLES = ROOT / 'examples'
 DOCS = ROOT / 'docs'
 sys.path.insert(0, str(ROOT))
+_SHARED_DOCS = ROOT.parent / 'tools' / 'docs'
+if str(_SHARED_DOCS) not in sys.path:
+    sys.path.insert(0, str(_SHARED_DOCS))
 
-
-class _Anchors(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.ids: list[str] = []
-        self.hrefs: list[str] = []
-        self.link_hrefs: list[str] = []
-        self.sections: dict[str, list[str]] = {}
-        self._section: tuple[str | None, list[str]] | None = None
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}:
-            self._finish_section()
-            self._section = (None, [])
-        for name, value in attrs:
-            if name == 'id' and value is not None:
-                self.ids.append(value)
-                if self._section is not None and self._section[0] is None:
-                    self._section = (value, self._section[1])
-            elif name == 'href' and value is not None:
-                self.hrefs.append(value)
-                if tag == 'a':
-                    self.link_hrefs.append(value)
-
-    def handle_data(self, data: str) -> None:
-        if self._section is not None:
-            self._section[1].append(data)
-
-    def _finish_section(self) -> None:
-        if self._section is None:
-            return
-        identifier, parts = self._section
-        if identifier is not None:
-            text = ' '.join(''.join(parts).split())
-            self.sections.setdefault(identifier, []).append(text)
-        self._section = None
-
-    def close(self) -> None:
-        self._finish_section()
-        super().close()
+from check_site import PageAnchors as _Anchors  # ruff: ignore[module-import-not-at-top-of-file]
+from check_site import (  # ruff: ignore[module-import-not-at-top-of-file]
+    collect_site_errors,
+    load_site,
+)
 
 
 class _BenchmarkImages(HTMLParser):
@@ -115,52 +83,7 @@ def check_rendered_anchors(rendered: dict[str, _Anchors] | None = None) -> None:
     every local non-fragment `<a>` link so broken internal relative links fail
     here even without running an external checker.
     """
-    rendered = _rendered_site() if rendered is None else rendered
-    site_root = SITE.resolve()
-    missing: list[str] = []
-    for relative, parser in tuple(rendered.items()):
-        page = SITE / relative
-        duplicates = sorted(
-            identifier for identifier, count in Counter(parser.ids).items() if count > 1
-        )
-        if duplicates:
-            missing.append(f'{page}: duplicate rendered IDs: {duplicates}')
-        base_url = f'https://h2corn.invalid/{Path(relative).parent.as_posix()}/'
-        link_href_set = set(parser.link_hrefs)
-        for href in parser.hrefs:
-            if not href:
-                continue
-            resolved = urljoin(base_url, href)
-            target_url = urlparse(resolved)
-            if target_url.scheme not in {'http', 'https'}:
-                continue
-            if target_url.netloc != 'h2corn.invalid':
-                continue
-            is_anchor_link = href in link_href_set
-            if not target_url.fragment and not is_anchor_link:
-                continue
-            target = SITE / unquote(target_url.path).lstrip('/')
-            if target.is_dir() or (not target.exists() and not target.suffix):
-                target /= 'index.html'
-            resolved_target = target.resolve()
-            if not resolved_target.is_relative_to(site_root):
-                missing.append(f'{page}: {href} (target escapes site root)')
-                continue
-            if not target.exists():
-                missing.append(f'{page}: {href} (target is missing)')
-                continue
-            if not target_url.fragment:
-                continue
-            target_relative = target.relative_to(SITE).as_posix()
-            target_parser = rendered.get(target_relative)
-            if target_parser is None:
-                target_parser = _Anchors()
-                target_parser.feed(target.read_text(encoding='utf-8'))
-                target_parser.close()
-                rendered[target_relative] = target_parser
-            fragment = unquote(target_url.fragment)
-            if fragment not in target_parser.ids:
-                missing.append(f'{page}: {href} (fragment is missing)')
+    missing = collect_site_errors(SITE, rendered=rendered)
     if missing:
         raise AssertionError(
             'rendered local links/anchors are broken:\n' + '\n'.join(missing)
@@ -168,15 +91,7 @@ def check_rendered_anchors(rendered: dict[str, _Anchors] | None = None) -> None:
 
 
 def _rendered_site() -> dict[str, _Anchors]:
-    rendered: dict[str, _Anchors] = {}
-    for path in sorted(SITE.rglob('*.html')):
-        parser = _Anchors()
-        parser.feed(path.read_text(encoding='utf-8'))
-        parser.close()
-        rendered[path.relative_to(SITE).as_posix()] = parser
-    if not rendered:
-        raise RuntimeError(f'no rendered HTML pages found below {SITE}')
-    return rendered
+    return load_site(SITE)
 
 
 def check_configuration(

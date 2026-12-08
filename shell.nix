@@ -81,6 +81,13 @@ let
       uv run --no-sync properdocs build --strict --clean "$@"
       if [ -f tools/docs/check.py ]; then
         uv run --no-sync python tools/docs/check.py
+      elif [ -f ../tools/docs/check_site.py ]; then
+        site_url=$(sed -n 's/^site_url:[[:space:]]*//p' properdocs.yml | head -n1)
+        if [ -n "$site_url" ]; then
+          uv run --no-sync python ../tools/docs/check_site.py site --site-url "$site_url"
+        else
+          uv run --no-sync python ../tools/docs/check_site.py site
+        fi
       fi
     '')
 
