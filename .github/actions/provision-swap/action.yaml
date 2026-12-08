@@ -1,0 +1,90 @@
+name: Provision runner swap
+description: Top up disposable GitHub-hosted Linux runner swap while preserving a disk reserve.
+
+inputs:
+  target-mib:
+    description: Desired total swap capacity in MiB.
+    required: true
+  reserve-mib:
+    description: Minimum free disk space in MiB to keep under RUNNER_TEMP.
+    required: false
+    default: "12288"
+  required:
+    description: Fail the step when free disk above reserve cannot supply additional swap.
+    required: false
+    default: "false"
+  prefix:
+    description: Filename prefix for the temporary swap file.
+    required: false
+    default: ci-swap
+
+runs:
+  using: composite
+  steps:
+    - name: Provision swap
+      shell: bash
+      env:
+        RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        TARGET_MIB: ${{ inputs.target-mib }}
+        RESERVE_MIB: ${{ inputs.reserve-mib }}
+        REQUIRED: ${{ inputs.required }}
+        PREFIX: ${{ inputs.prefix }}
+      run: |
+        set -euo pipefail
+        if [[ "$RUNNER_ENVIRONMENT/$RUNNER_OS" != "github-hosted/Linux" ]]; then
+          echo "::error::Expected a disposable GitHub-hosted Linux runner"
+          exit 1
+        fi
+        [[ "$TARGET_MIB" =~ ^[0-9]+$ && "$RESERVE_MIB" =~ ^[0-9]+$ ]]
+        if ((TARGET_MIB <= 0)); then
+          exit 0
+        fi
+
+        read -r free_kib total_kib <<< "$(awk '
+          $1 == "SwapFree:" { free = $2 }
+          $1 == "SwapTotal:" { total = $2 }
+          END { print free + 0, total + 0 }
+        ' /proc/meminfo)"
+        [[ "$free_kib" =~ ^[0-9]+$ && "$total_kib" =~ ^[0-9]+$ ]]
+        requested_mib=$((TARGET_MIB - free_kib / 1024))
+        if ((requested_mib <= 0)); then
+          printf 'Existing free swap (%s KiB) already meets target (%s MiB)\n' "$free_kib" "$TARGET_MIB"
+          exit 0
+        fi
+
+        disk_kib=$(df -Pk -- "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')
+        [[ "$disk_kib" =~ ^[0-9]+$ ]]
+        available_mib=$((disk_kib / 1024 - RESERVE_MIB))
+        printf 'Swap requested: %s MiB; disk available above %s MiB reserve: %s MiB\n' \
+          "$requested_mib" "$RESERVE_MIB" "$available_mib"
+        if ((available_mib <= 0)); then
+          if [[ "$REQUIRED" == true ]]; then
+            echo "::error::No disk for additional swap above the ${RESERVE_MIB} MiB reserve"
+            exit 1
+          fi
+          echo "::notice::Skipping additional swap to preserve the ${RESERVE_MIB} MiB disk reserve"
+          exit 0
+        fi
+        add_mib=$((requested_mib < available_mib ? requested_mib : available_mib))
+
+        # This private file belongs to the disposable job VM, whose teardown releases it.
+        swap_file=$(mktemp -- "$RUNNER_TEMP/${PREFIX}.XXXXXXXX")
+        trap 'rm -f -- "$swap_file"' EXIT
+        dd if=/dev/zero of="$swap_file" bs=1M count="$add_mib" conv=fsync status=none
+        mkswap -- "$swap_file"
+        if ! sudo -n swapon -- "$swap_file"; then
+          echo '::error::Cannot activate the job-owned swap file'
+          exit 1
+        fi
+        trap - EXIT
+
+        active_total_kib=$(awk '$1 == "SwapTotal:" { print $2 }' /proc/meminfo)
+        [[ "$active_total_kib" =~ ^[0-9]+$ ]]
+        added_kib=$((active_total_kib - total_kib))
+        if ((added_kib <= 0 || added_kib < (add_mib - 1) * 1024)); then
+          echo '::error::The kernel did not register the requested swap capacity'
+          exit 1
+        fi
+        printf 'Activated %s KiB extra swap from a %s MiB file\n' "$added_kib" "$add_mib"
+        swapon --show
+        free -h

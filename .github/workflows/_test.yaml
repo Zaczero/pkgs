@@ -70,7 +70,7 @@ jobs:
 
   development:
     name: Development
-    if: fromJson(inputs.plan).type == 'python-rust'
+    if: fromJson(inputs.plan).type == 'python-rust' && !fromJson(inputs.plan).provider-only
     runs-on: ubuntu-26.04
     env:
       MATURIN_PEP517_ARGS: --profile dev --locked --compression-method stored
@@ -133,121 +133,6 @@ jobs:
         if: failure() || cancelled()
         with:
           name: diagnostics-${{ inputs.package }}-development
-
-  test-address-sanitizer:
-    name: ASan
-    if: fromJson(inputs.plan).crate != ''
-    runs-on: ubuntu-26.04
-    env:
-      PYTHONMALLOC: malloc
-      # Embedded CPython retains process-lifetime allocations after tests finish.
-      ASAN_OPTIONS: ${{ fromJson(inputs.plan).type == 'rust' && 'detect_leaks=1' || 'detect_leaks=0' }}
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: ${{ fromJson(inputs.plan).submodules }}
-          persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        id: python
-        if: fromJson(inputs.plan).type != 'rust'
-        with:
-          python-version: ${{ fromJson(inputs.plan).primary-python }}
-          check-latest: true
-
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        if: fromJson(inputs.plan).type != 'rust'
-        with:
-          enable-cache: false
-          working-directory: ${{ inputs.package }}
-          python-version: ${{ steps.python.outputs.python-path }}
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          toolchain: ${{ fromJson(inputs.plan).rust-toolchain }}
-          components: rust-src
-          cache: false
-
-      - uses: ./.github/actions/compiler-cache # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
-
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: nextest
-
-      - name: Prepare Clang and AddressSanitizer runtime
-        run: |
-          if command -v clang >/dev/null && [ -f "$(clang -print-file-name=libclang_rt.asan-x86_64.so)" ]; then
-            exit 0
-          fi
-          sudo apt-get update
-          sudo apt-get install --yes clang
-
-      - name: Package prerequisites
-        run: |
-          for hook in before_build before_test; do
-            if [ -f "$PACKAGE/tools/ci_$hook.sh" ]; then
-              bash "$PACKAGE/tools/ci_$hook.sh" --from-source
-            fi
-          done
-
-      - name: Provision swap for the Gometry ASan job
-        if: inputs.package == 'gometry'
-        env:
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          set -euo pipefail
-          if [[ "$RUNNER_ENVIRONMENT/$RUNNER_OS/$RUNNER_ARCH" != github-hosted/Linux/X64 ]]; then
-            echo '::error::Expected a disposable GitHub-hosted Linux X64 runner'
-            exit 1
-          fi
-
-          # Keep existing swap and reserve disk for instrumented build artifacts.
-          target_mib=$((12 * 1024))
-          reserve_mib=$((12 * 1024))
-          total_kib=$(awk '$1 == "SwapTotal:" { print $2 }' /proc/meminfo)
-          [[ "$total_kib" =~ ^[0-9]+$ ]]
-          requested_mib=$((target_mib - total_kib / 1024))
-          if ((requested_mib <= 0)); then
-            printf 'Existing swap: %s KiB; no extra swap needed\n' "$total_kib"
-            exit 0
-          fi
-          disk_kib=$(df -Pk -- "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')
-          [[ "$disk_kib" =~ ^[0-9]+$ ]]
-          available_mib=$((disk_kib / 1024 - reserve_mib))
-          printf 'ASan swap requested: %s MiB; disk available above reserve: %s MiB\n' \
-            "$requested_mib" "$available_mib"
-          if ((available_mib <= 0)); then
-            echo '::notice::Skipping additional ASan swap to preserve the 12 GiB disk reserve'
-            exit 0
-          fi
-          add_mib=$((requested_mib < available_mib ? requested_mib : available_mib))
-
-          # The disposable runner owns the active file until teardown.
-          swap_file=$(mktemp -- "$RUNNER_TEMP/gometry-asan-swap.XXXXXXXX")
-          trap 'rm -f -- "$swap_file"' EXIT
-          dd if=/dev/zero of="$swap_file" bs=1M count="$add_mib" conv=fsync status=none
-          mkswap -- "$swap_file"
-          sudo -n swapon -- "$swap_file"
-          trap - EXIT
-          swapon --show
-          free -h
-
-      - name: Build and install ASan wheel
-        if: fromJson(inputs.plan).type != 'rust'
-        run: bash .github/scripts/test_asan.sh --phase wheel
-
-      - name: Test instrumented Rust
-        run: bash .github/scripts/test_asan.sh --phase rust
-
-      - name: Test instrumented Python
-        if: fromJson(inputs.plan).type != 'rust'
-        run: bash .github/scripts/test_asan.sh --phase python
-
-      - uses: ./.github/actions/test-diagnostics # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
-        if: failure() || cancelled()
-        with:
-          name: diagnostics-${{ inputs.package }}-asan
 
   prepare-distributions:
     name: Metadata

@@ -84,10 +84,42 @@ def require_release_package(package: str) -> None:
         fail(f'{package!r} is not a release package')
 
 
+VALID_CI_KEYS = frozenset({
+    'asan',
+    'docs-check',
+    'freethreaded-test-exclusion',
+    'pgo',
+    'release-swap-mib',
+    'split-wheel-abis',
+    'test-batch-size',
+    'test-tools',
+    'typecheck-python',
+})
+
+
+def _parse_asan_config(package: str, raw: Any) -> dict[str, int | None]:
+    if raw is None:
+        return {'jobs': None, 'swap-mib': 0}
+    if not isinstance(raw, dict):
+        fail(f'{package}: ci.asan must be a table')
+    unknown = set(raw) - {'jobs', 'swap-mib'}
+    if unknown:
+        fail(f'{package}: unknown ci.asan keys: {", ".join(sorted(unknown))}')
+    jobs = raw.get('jobs')
+    if jobs is not None and (type(jobs) is not int or jobs < 1):
+        fail(f'{package}: ci.asan.jobs must be a positive integer')
+    swap_mib = raw.get('swap-mib', 0)
+    if type(swap_mib) is not int or swap_mib < 0:
+        fail(f'{package}: ci.asan.swap-mib must be a non-negative integer')
+    return {'jobs': jobs, 'swap-mib': swap_mib}
+
+
 def package_info(package: str) -> dict[str, Any]:
     path = package_path(package)
     if not (path / 'pyproject.toml').is_file():
         cargo = load_toml(path / 'Cargo.toml')['package']
+        ci = cargo.get('metadata', {}).get('ci', {})
+        asan = _parse_asan_config(package, ci.get('asan'))
         return {
             'import-name': '',
             'publishable': False,
@@ -98,6 +130,10 @@ def package_info(package: str) -> dict[str, Any]:
             'version': cargo['version'],
             'version-path': (path / 'Cargo.toml').as_posix(),
             'crate': cargo['name'],
+            'split-wheel-abis': False,
+            'asan': asan,
+            'release-swap-mib': {},
+            'docs-check': [],
         }
     pyproject = load_toml(path / 'pyproject.toml')
     project = pyproject['project']
@@ -109,6 +145,9 @@ def package_info(package: str) -> dict[str, Any]:
     publishable = package in list_packages('release')
     cargo_toml = path / 'Cargo.toml'
     ci = pyproject.get('tool', {}).get('ci', {})
+    unknown_ci = set(ci) - VALID_CI_KEYS
+    if unknown_ci:
+        fail(f'{package}: unknown [tool.ci] keys: {", ".join(sorted(unknown_ci))}')
     test_tools = ci.get('test-tools', [])
     if not isinstance(test_tools, list) or any(tool != 'rust' for tool in test_tools):
         fail(f'{package}: test-tools must be a list of supported tools: rust')
@@ -122,6 +161,27 @@ def package_info(package: str) -> dict[str, Any]:
         not isinstance(typecheck_python, str) or not typecheck_python.strip()
     ):
         fail(f'{package}: typecheck-python must name a Python minor version')
+    split_wheel_abis = ci.get('split-wheel-abis', False)
+    if type(split_wheel_abis) is not bool:
+        fail(f'{package}: split-wheel-abis must be a boolean')
+    asan = _parse_asan_config(package, ci.get('asan'))
+    release_swap_mib = ci.get('release-swap-mib', {})
+    if not isinstance(release_swap_mib, dict) or any(
+        not isinstance(runner, str)
+        or not runner.strip()
+        or type(mib) is not int
+        or mib < 0
+        for runner, mib in release_swap_mib.items()
+    ):
+        fail(
+            f'{package}: release-swap-mib must map runner labels to '
+            f'non-negative MiB integers'
+        )
+    docs_check = ci.get('docs-check', [])
+    if not isinstance(docs_check, list) or any(
+        not isinstance(part, str) or not part for part in docs_check
+    ):
+        fail(f'{package}: docs-check must be a list of non-empty command tokens')
     common = {
         'publishable': publishable,
         'package': package,
@@ -130,6 +190,10 @@ def package_info(package: str) -> dict[str, Any]:
         'test-tools': test_tools,
         'test-batch-size': test_batch_size,
         'typecheck-python': typecheck_python,
+        'split-wheel-abis': split_wheel_abis,
+        'asan': asan,
+        'release-swap-mib': release_swap_mib,
+        'docs-check': docs_check,
     }
     exclusion = ci.get('freethreaded-test-exclusion')
     if exclusion is not None:

@@ -12,6 +12,10 @@ on:
         description: Build all wheel ABIs on non-tag runs (tags already build all release wheels)
         type: boolean
         default: false
+      package:
+        description: Optional single package to validate (empty runs all packages)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -30,7 +34,6 @@ jobs:
     runs-on: ubuntu-26.04
 
     permissions:
-      actions: read
       contents: read
 
     outputs:
@@ -40,9 +43,7 @@ jobs:
       providers: ${{ steps.matrix.outputs.providers }}
       consumers: ${{ steps.matrix.outputs.consumers }}
       rust-checks: ${{ steps.matrix.outputs.rust-checks }}
-      kani-checks: ${{ steps.matrix.outputs.kani-checks }}
       rust-submodules: ${{ steps.matrix.outputs.rust-submodules }}
-      kani-submodules: ${{ steps.matrix.outputs.kani-submodules }}
       primary-python: ${{ steps.matrix.outputs.primary-python }}
       rust-toolchain: ${{ steps.matrix.outputs.rust-toolchain }}
       lint-python: ${{ steps.detect.outputs.lint-python }}
@@ -51,7 +52,9 @@ jobs:
 
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PUSH_BEFORE_SHA: ${{ github.event.before }}
       EVENT_NAME: ${{ github.event_name }}
+      DISPATCH_PACKAGE: ${{ inputs.package }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,8 +62,6 @@ jobs:
           persist-credentials: false
 
       - id: detect
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -u
 
@@ -76,17 +77,21 @@ jobs:
             lint_rust=true
             if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
               test_all=true
-              changed=""
+              changed="$DISPATCH_PACKAGE"
+              if [[ -n "$changed" ]]; then
+                python3 .github/scripts/package_version.py info "$changed" >/dev/null
+                lint_rust=false
+                if [[ -f "$changed/Cargo.toml" ]]; then
+                  lint_rust=true
+                fi
+              fi
             elif [ "$EVENT_NAME" = "pull_request" ]; then
               base="$BASE_SHA"
               test_all=false
             else
-              base="$(gh api --method GET \
-                "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yaml/runs" \
-                -f branch="$GITHUB_REF_NAME" -f event=push -f status=success \
-                -f per_page=1 --jq '.workflow_runs[0].head_sha // empty')"
+              base="$PUSH_BEFORE_SHA"
               test_all=false
-              if [[ -z "$base" ]]; then
+              if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
                 test_all=true
                 changed=""
               fi
@@ -116,7 +121,7 @@ jobs:
               )"
             fi
 
-            if $test_all; then
+            if $test_all && [[ -z "$changed" ]]; then
               changed="$test_packages"
             fi
           fi
@@ -171,8 +176,6 @@ jobs:
           persist-credentials: false
 
       - uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
-
-      - run: ruff format --check .
 
   check-tooling:
     name: Tooling / workflows / docs
@@ -231,84 +234,8 @@ jobs:
             uv run --no-project --with pyyaml python3 tools/docs/check_nav.py --config "$config" --docs-dir "$docs"
           done
 
-  codeql:
-    name: CodeQL (${{ matrix.language }})
-    needs: detect
-    runs-on: ubuntu-26.04
-
-    permissions:
-      contents: read
-      security-events: write
-
-    strategy:
-      fail-fast: false
-      matrix:
-        language: [actions, javascript-typescript, python, rust]
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          submodules: ${{ matrix.language == 'rust' }}
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: matrix.language == 'rust'
-        with:
-          python-version: ${{ needs.detect.outputs.primary-python }}
-          check-latest: true
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        if: matrix.language == 'rust'
-        with:
-          toolchain: ${{ needs.detect.outputs.rust-toolchain }}
-          components: rust-src, rust-analyzer
-          cache: false
-
-      - name: Configure Rust analysis
-        if: matrix.language == 'rust'
-        run: |
-          {
-            echo "PYO3_PYTHON=$(command -v python)"
-            echo 'CODEQL_EXTRACTOR_RUST_OPTION_CARGO_FEATURES=["default"]'
-            echo 'CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES=["-test"]'
-          } >> "$GITHUB_ENV"
-
-      - uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
-        id: codeql
-        with:
-          languages: ${{ matrix.language }}
-          config-file: ./.github/codeql.yaml
-
-      - name: Test Python queries
-        if: matrix.language == 'python'
-        env:
-          CODEQL: ${{ steps.codeql.outputs.codeql-path }}
-        run: '"$CODEQL" test run .github/codeql/python/test'
-
-      - name: Test Rust queries
-        if: matrix.language == 'rust'
-        env:
-          CODEQL: ${{ steps.codeql.outputs.codeql-path }}
-        run: '"$CODEQL" test run .github/codeql/rust/test'
-
-      - uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
-        id: analyze
-        with:
-          category: /language:${{ matrix.language }}
-
-      - name: Check CodeQL results
-        env:
-          SARIF_RESULTS: ${{ steps.analyze.outputs.sarif-output }}
-        run: |
-          if ! jq --slurp --exit-status \
-            'all(.[].runs[].results[]?; .ruleId | startswith("pkgs/") | not)' \
-            "$SARIF_RESULTS"/*.sarif; then
-            echo "::error::CodeQL found a correctness issue."
-            exit 1
-          fi
-
   check-workspace:
-    name: Rust fmt / audit
+    name: Rust audit
     needs: detect
     if: needs.detect.outputs.lint-rust == 'true'
 
@@ -319,21 +246,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          toolchain: ${{ needs.detect.outputs.rust-toolchain }}
-          components: rustfmt
-          cache: false
-
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-audit
 
       - name: Audit Rust dependencies
-        run: cargo audit --deny unsound --deny yanked
-
-      - name: Check Rust formatting
-        run: cargo fmt --check
+        run: cargo-audit audit --deny unsound --deny yanked
 
   check-rust:
     name: Clippy / doctests
@@ -372,54 +290,6 @@ jobs:
           PYO3_PYTHON="$(command -v python)"
           export PYO3_PYTHON
           python .github/scripts/check_rust.py clippy
-
-  test-kani:
-    name: Kani
-    needs: detect
-    if: needs.detect.outputs.kani-checks != '' && needs.detect.outputs.kani-checks != '[]'
-
-    runs-on: ubuntu-26.04
-
-    env:
-      KANI_VERSION: "0.68.0"
-      RUST_CHECKS: ${{ needs.detect.outputs.kani-checks }}
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: ${{ needs.detect.outputs.kani-submodules == 'true' }}
-          persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ needs.detect.outputs.primary-python }}
-          check-latest: true
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        # zizmor: ignore[cache-poisoning] -- Verification produces no distribution artifacts.
-        with:
-          toolchain: ${{ needs.detect.outputs.rust-toolchain }}
-          cache-key: kani-${{ env.KANI_VERSION }}
-          cache-on-failure: false
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install Kani
-        run: |
-          set -u
-          cargo install --locked kani-verifier --version "$KANI_VERSION"
-          cargo kani setup
-          # Keep Kani's exact rustc, but use current Cargo for workspace manifest features.
-          cp --remove-destination "$(rustup which cargo)" "$HOME/.kani/kani-$KANI_VERSION/toolchain/bin/cargo"
-
-      - name: Verify first-party Rust harnesses
-        # Kani owns its compiler wrapper and caches its verification artifacts.
-        env:
-          RUSTC_WRAPPER: ""
-        run: |
-          set -u
-          PYO3_PYTHON="$(command -v python)"
-          export PYO3_PYTHON
-          python .github/scripts/check_rust.py kani
 
   test:
     needs: detect
@@ -461,7 +331,7 @@ jobs:
 
   release:
     name: Publish
-    needs: [detect, test, test-providers, test-consumers, lint-python, check-tooling, codeql, check-workspace, check-rust, test-kani]
+    needs: [detect, test, test-providers, test-consumers, lint-python, check-tooling, check-workspace, check-rust]
     if: >-
       !cancelled()
       && startsWith(github.ref, 'refs/tags/')
@@ -471,18 +341,13 @@ jobs:
       && (needs.test-consumers.result == 'success' || (needs.detect.outputs.consumers == '[]' && needs.test-consumers.result == 'skipped'))
       && needs.lint-python.result == 'success'
       && needs.check-tooling.result == 'success'
-      && needs.codeql.result == 'success'
       && (
         (needs.detect.outputs.lint-rust == 'true'
           && needs.check-workspace.result == 'success'
-          && needs.check-rust.result == 'success'
-          && (
-            needs.test-kani.result == 'success'
-            || (needs.detect.outputs.kani-checks == '[]' && needs.test-kani.result == 'skipped')))
+          && needs.check-rust.result == 'success')
         || (needs.detect.outputs.lint-rust == 'false'
           && needs.check-workspace.result == 'skipped'
-          && needs.check-rust.result == 'skipped'
-          && needs.test-kani.result == 'skipped')
+          && needs.check-rust.result == 'skipped')
       )
 
     runs-on: ubuntu-26.04

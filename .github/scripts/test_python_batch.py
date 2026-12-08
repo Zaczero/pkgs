@@ -7,10 +7,12 @@ import argparse
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 PYRIGHT_VERSION = '1.1.414'
+TY_VERSION = '1.3.0'
 
 
 def runtime_environment(runtime: dict[str, Any]) -> dict[str, str]:
@@ -28,6 +30,61 @@ def runtime_environment(runtime: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def check_installed_types(
+    package: str, import_name: str, environment: dict[str, str]
+) -> int:
+    python = subprocess.check_output(
+        [
+            'uv',
+            'run',
+            '--project',
+            package,
+            '--no-sync',
+            'python',
+            '-c',
+            'import sys; print(sys.executable)',
+        ],
+        env=environment,
+        text=True,
+    ).strip()
+    pyright = subprocess.run(
+        [
+            'uv',
+            'tool',
+            'run',
+            f'pyright=={PYRIGHT_VERSION}',
+            '--project',
+            'pyproject.toml',
+            '--pythonpath',
+            python,
+        ],
+        cwd=package,
+        env=environment,
+        check=False,
+    ).returncode
+    if pyright != 0:
+        return pyright
+    with tempfile.TemporaryDirectory(prefix='ty-consumer-') as scratch:
+        probe = Path(scratch) / 'consumer.py'
+        probe.write_text(
+            f'from {import_name} import *\nimport {import_name} as _pkg\n_ = _pkg\n'
+        )
+        return subprocess.run(
+            [
+                'uv',
+                'tool',
+                'run',
+                f'ty=={TY_VERSION}',
+                'check',
+                '--python',
+                python,
+                str(probe),
+            ],
+            env=environment,
+            check=False,
+        ).returncode
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('check', choices=['test', 'types', 'docs', 'audit'])
@@ -37,42 +94,17 @@ def main() -> int:
     if args.check != 'test':
         runtime = batch['primary'] if args.check == 'audit' else batch['typecheck']
         environment = runtime_environment(runtime)
+        if args.check == 'types':
+            return check_installed_types(
+                package, os.environ['IMPORT_NAME'], environment
+            )
         if args.check == 'audit':
             command = ['uv', 'audit', '--project', package, '--locked']
-        elif args.check == 'docs':
-            command = [
-                'uv',
-                'run',
-                '--no-sync',
-                'python',
-                'tools/check.py',
-                '--ci-docs',
-            ]
         else:
-            python = subprocess.check_output(
-                [
-                    'uv',
-                    'run',
-                    '--project',
-                    package,
-                    '--no-sync',
-                    'python',
-                    '-c',
-                    'import sys; print(sys.executable)',
-                ],
-                env=environment,
-                text=True,
-            ).strip()
-            command = [
-                'uv',
-                'tool',
-                'run',
-                f'pyright=={PYRIGHT_VERSION}',
-                '--project',
-                'pyproject.toml',
-                '--pythonpath',
-                python,
-            ]
+            docs_cmd = json.loads(os.environ['DOCS_CHECK_COMMAND'])
+            if not isinstance(docs_cmd, list) or not docs_cmd:
+                raise SystemExit(f'{package}: empty DOCS_CHECK_COMMAND')
+            command = ['uv', 'run', '--no-sync', *map(str, docs_cmd)]
         return subprocess.run(
             command,
             cwd=package if args.check != 'audit' else None,

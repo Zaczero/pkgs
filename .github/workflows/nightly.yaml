@@ -1,0 +1,353 @@
+name: Nightly
+
+on:
+  schedule:
+    # Quietest historical CI/commit window (01:00-04:00 UTC).
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Assurance suite to run
+        type: choice
+        default: all
+        options:
+          - all
+          - codeql
+          - kani
+          - asan
+          - typing
+          - audit
+      package:
+        description: Optional single package filter (applies to asan, kani, typing, audit)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-26.04
+
+    outputs:
+      asan-packages: ${{ steps.matrix.outputs.asan-packages }}
+      kani-checks: ${{ steps.matrix.outputs.kani-checks }}
+      kani-submodules: ${{ steps.matrix.outputs.kani-submodules }}
+      python-packages: ${{ steps.matrix.outputs.python-packages }}
+      primary-python: ${{ steps.matrix.outputs.primary-python }}
+      rust-toolchain: ${{ steps.matrix.outputs.rust-toolchain }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - id: matrix
+        env:
+          PACKAGE_FILTER: ${{ inputs.package || '' }}
+        run: python3 .github/scripts/matrix.py --nightly
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    needs: plan
+    if: github.event_name == 'schedule' || inputs.scope == 'all' || inputs.scope == 'codeql'
+    runs-on: ubuntu-26.04
+
+    permissions:
+      contents: read
+      security-events: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, javascript-typescript, python, rust]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: ${{ matrix.language == 'rust' }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.language == 'rust'
+        with:
+          python-version: ${{ needs.plan.outputs.primary-python }}
+          check-latest: true
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        if: matrix.language == 'rust'
+        with:
+          toolchain: ${{ needs.plan.outputs.rust-toolchain }}
+          components: rust-src, rust-analyzer
+          cache: false
+
+      - name: Configure Rust analysis
+        if: matrix.language == 'rust'
+        run: |
+          {
+            echo "PYO3_PYTHON=$(command -v python)"
+            echo 'CODEQL_EXTRACTOR_RUST_OPTION_CARGO_FEATURES=["default"]'
+            echo 'CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES=["-test"]'
+          } >> "$GITHUB_ENV"
+
+      - uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        id: codeql
+        with:
+          languages: ${{ matrix.language }}
+          config-file: ./.github/codeql.yaml
+
+      - name: Test Python queries
+        if: matrix.language == 'python'
+        env:
+          CODEQL: ${{ steps.codeql.outputs.codeql-path }}
+        run: '"$CODEQL" test run .github/codeql/python/test'
+
+      - name: Test Rust queries
+        if: matrix.language == 'rust'
+        env:
+          CODEQL: ${{ steps.codeql.outputs.codeql-path }}
+        run: '"$CODEQL" test run .github/codeql/rust/test'
+
+      - uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        id: analyze
+        with:
+          category: /language:${{ matrix.language }}
+
+      - name: Check CodeQL results
+        env:
+          SARIF_RESULTS: ${{ steps.analyze.outputs.sarif-output }}
+        run: |
+          if ! jq --slurp --exit-status \
+            'all(.[].runs[].results[]?; .ruleId | startswith("pkgs/") | not)' \
+            "$SARIF_RESULTS"/*.sarif; then
+            echo "::error::CodeQL found a correctness issue."
+            exit 1
+          fi
+
+  kani:
+    name: Kani
+    needs: plan
+    if: >-
+      (github.event_name == 'schedule' || inputs.scope == 'all' || inputs.scope == 'kani')
+      && needs.plan.outputs.kani-checks != ''
+      && needs.plan.outputs.kani-checks != '[]'
+    runs-on: ubuntu-26.04
+
+    env:
+      KANI_VERSION: "0.68.0"
+      RUST_CHECKS: ${{ needs.plan.outputs.kani-checks }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: ${{ needs.plan.outputs.kani-submodules == 'true' }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ needs.plan.outputs.primary-python }}
+          check-latest: true
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        # zizmor: ignore[cache-poisoning] -- Verification produces no distribution artifacts.
+        with:
+          toolchain: ${{ needs.plan.outputs.rust-toolchain }}
+          cache-key: kani-${{ env.KANI_VERSION }}
+          cache-on-failure: false
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install Kani
+        run: |
+          set -u
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+          # Keep Kani's exact rustc, but use current Cargo for workspace manifest features.
+          cp --remove-destination "$(rustup which cargo)" "$HOME/.kani/kani-$KANI_VERSION/toolchain/bin/cargo"
+
+      - name: Verify first-party Rust harnesses
+        # Kani owns its compiler wrapper and caches its verification artifacts.
+        env:
+          RUSTC_WRAPPER: ""
+        run: |
+          set -u
+          PYO3_PYTHON="$(command -v python)"
+          export PYO3_PYTHON
+          python .github/scripts/check_rust.py kani
+
+  asan:
+    name: ASan (${{ matrix.target.package }})
+    needs: plan
+    if: >-
+      (github.event_name == 'schedule' || inputs.scope == 'all' || inputs.scope == 'asan')
+      && needs.plan.outputs.asan-packages != ''
+      && needs.plan.outputs.asan-packages != '[]'
+    runs-on: ubuntu-26.04
+
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.plan.outputs.asan-packages) }}
+
+    env:
+      PACKAGE: ${{ matrix.target.package }}
+      PACKAGE_TYPE: ${{ matrix.target.type }}
+      IMPORT_NAME: ${{ matrix.target.import-name }}
+      CARGO_PACKAGE: ${{ matrix.target.crate }}
+      RUSTUP_TOOLCHAIN: ${{ matrix.target.rust-toolchain }}
+      ASAN_JOBS: ${{ matrix.target.asan-jobs }}
+      PYTHONDEVMODE: "1"
+      PYTHONMALLOC: malloc
+      RUST_BACKTRACE: "1"
+      # Embedded CPython retains process-lifetime allocations after tests finish.
+      ASAN_OPTIONS: ${{ matrix.target.type == 'rust' && 'detect_leaks=1' || 'detect_leaks=0' }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: ${{ matrix.target.submodules }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        if: matrix.target.type != 'rust'
+        with:
+          python-version: ${{ matrix.target.primary-python }}
+          check-latest: true
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: matrix.target.type != 'rust'
+        with:
+          enable-cache: false
+          working-directory: ${{ matrix.target.package }}
+          python-version: ${{ steps.python.outputs.python-path }}
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: ${{ matrix.target.rust-toolchain }}
+          components: rust-src
+          cache: false
+
+      - uses: ./.github/actions/compiler-cache # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: nextest
+
+      - name: Prepare Clang and AddressSanitizer runtime
+        run: |
+          if command -v clang >/dev/null && [ -f "$(clang -print-file-name=libclang_rt.asan-x86_64.so)" ]; then
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install --yes clang
+
+      - name: Package prerequisites
+        run: |
+          for hook in before_build before_test; do
+            if [ -f "$PACKAGE/tools/ci_$hook.sh" ]; then
+              bash "$PACKAGE/tools/ci_$hook.sh" --from-source
+            fi
+          done
+
+      - name: Provision swap
+        if: matrix.target.asan-swap-mib > 0
+        uses: ./.github/actions/provision-swap # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
+        with:
+          target-mib: ${{ matrix.target.asan-swap-mib }}
+          prefix: ${{ matrix.target.package }}-asan-swap
+
+      - name: Build and install ASan wheel
+        if: matrix.target.type != 'rust'
+        run: bash .github/scripts/test_asan.sh --phase wheel
+
+      - name: Test instrumented Rust
+        run: bash .github/scripts/test_asan.sh --phase rust
+
+      - name: Test instrumented Python
+        if: matrix.target.type != 'rust'
+        run: bash .github/scripts/test_asan.sh --phase python
+
+      - uses: ./.github/actions/test-diagnostics # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
+        if: failure() || cancelled()
+        with:
+          name: diagnostics-nightly-${{ matrix.target.package }}-asan
+
+  typing:
+    name: Typing sweep
+    needs: plan
+    if: >-
+      (github.event_name == 'schedule' || inputs.scope == 'all' || inputs.scope == 'typing')
+      && needs.plan.outputs.python-packages != ''
+      && needs.plan.outputs.python-packages != '[]'
+    runs-on: ubuntu-26.04
+
+    env:
+      PYTHON_PACKAGES: ${{ needs.plan.outputs.python-packages }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ needs.plan.outputs.primary-python }}
+          check-latest: true
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - name: Sweep ty and pyrefly
+        run: python3 .github/scripts/sweep_types.py
+
+  audit:
+    name: Dependency audit
+    needs: plan
+    if: github.event_name == 'schedule' || inputs.scope == 'all' || inputs.scope == 'audit'
+    runs-on: ubuntu-26.04
+
+    env:
+      PYTHON_PACKAGES: ${{ needs.plan.outputs.python-packages }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-audit
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - name: Audit Rust dependencies
+        run: cargo-audit audit --deny unsound --deny yanked
+
+      - name: Audit Python dependencies
+        run: |
+          set -euo pipefail
+          failed=0
+          for package in $(jq -r '.[]' <<< "$PYTHON_PACKAGES"); do
+            if [[ -f "$package/uv.lock" ]]; then
+              echo "::group::uv audit ($package)"
+              uv audit --project "$package" --locked || failed=1
+              echo "::endgroup::"
+            fi
+          done
+          exit "$failed"

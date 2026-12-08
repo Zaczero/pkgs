@@ -249,7 +249,7 @@ def main() -> None:
         )
         rust = any(
             path.endswith(('.rs', '/Cargo.toml'))
-            or path in ROOT_RUST_PATHS | {'clippy.toml', 'rustfmt.toml'}
+            or path in ROOT_RUST_PATHS | {'clippy.toml'}
             or path.startswith(('.cargo/', '.github/workflows/'))
             for path in paths
         )

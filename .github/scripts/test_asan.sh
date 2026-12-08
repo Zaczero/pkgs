@@ -20,11 +20,12 @@ esac
 # Keep native global registration compatible with LLVM's sanitizer runtime.
 export CC=clang CXX=clang++
 
-if [[ "$CARGO_PACKAGE" == gometry ]]; then
+if [[ -n "${ASAN_JOBS:-}" ]]; then
+  [[ "$ASAN_JOBS" =~ ^[1-9][0-9]*$ ]]
   # Leave headroom for the hosted runner during instrumented builds and tests.
-  export CARGO_BUILD_JOBS=2 NEXTEST_TEST_THREADS=2
+  export CARGO_BUILD_JOBS="$ASAN_JOBS" NEXTEST_TEST_THREADS="$ASAN_JOBS"
   # Bound the number of copies of the instrumented extension and allocator.
-  export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-n 2"
+  export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-n $ASAN_JOBS"
 fi
 
 build_args=(--locked --target x86_64-unknown-linux-gnu -Zbuild-std
