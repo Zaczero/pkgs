@@ -2682,14 +2682,42 @@ class _SupportsToJson(Protocol):
     def to_json(self) -> str: ...
 
 
+_CrsDirectInput: TypeAlias = (
+    str
+    | SupportsIndex
+    | tuple[str, str | SupportsIndex]
+    | list[str | SupportsIndex]
+    | Mapping[str, Any]
+    | SupportsToWkt
+    | _SupportsToAuthority
+    | _SupportsToEpsg
+    | _SupportsToJson
+)
+
+
+class _SupportsDirectCrsHolder(Protocol):
+    @property
+    def crs(self) -> _CrsDirectInput | None: ...
+
+
+class _SupportsDirectSrsHolder(Protocol):
+    @property
+    def srs(self) -> _CrsDirectInput | None: ...
+
+
+_CrsNestedInput: TypeAlias = (
+    _CrsDirectInput | _SupportsDirectCrsHolder | _SupportsDirectSrsHolder
+)
+
+
 class _SupportsCrsHolder(Protocol):
     @property
-    def crs(self) -> CrsInput | None: ...
+    def crs(self) -> _CrsNestedInput | None: ...
 
 
 class _SupportsSrsHolder(Protocol):
     @property
-    def srs(self) -> CrsInput | None: ...
+    def srs(self) -> _CrsNestedInput | None: ...
 
 
 #: A float lane: any iterable of floats, or a PEP-3118 buffer exporter
@@ -2725,19 +2753,7 @@ ParseFormat: TypeAlias = Literal[
 #: ``(authority, code)`` pair, a PROJJSON/CF mapping, or a CRS-like object
 #: exposing a supported conversion or holder protocol (including ``gometry.CRS``
 #: and ``pyproj.CRS``).
-CrsInput: TypeAlias = (
-    str
-    | SupportsIndex
-    | tuple[str, str | SupportsIndex]
-    | list[str | SupportsIndex]
-    | Mapping[str, Any]
-    | SupportsToWkt
-    | _SupportsToAuthority
-    | _SupportsToEpsg
-    | _SupportsToJson
-    | _SupportsCrsHolder
-    | _SupportsSrsHolder
-)
+CrsInput: TypeAlias = _CrsNestedInput | _SupportsCrsHolder | _SupportsSrsHolder
 
 # ---------------------------------------------------------------------------
 # Structured return shapes (GeoJSON + CRS metadata TypedDict catalog).

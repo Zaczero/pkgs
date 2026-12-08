@@ -1505,11 +1505,16 @@ if TYPE_CHECKING:
         @property
         def srs(self) -> int: ...
 
+    class _NestedCrsHolder:
+        @property
+        def crs(self) -> _SrsHolder: ...
+
     reveal_type(gm.CRS(_CrsAuthority()))
     reveal_type(gm.CRS(_CrsEpsg()))
     reveal_type(gm.CRS(_CrsJson()))
     reveal_type(gm.CRS(_CrsHolder()))
     reveal_type(gm.CRS(_SrsHolder()))
+    reveal_type(gm.CRS(_NestedCrsHolder()))
     hashable_geometry_array: Hashable = POINTS
     pandas_series = POINTS.to_pandas()
     assert_type(pandas_series, pd.Series)
