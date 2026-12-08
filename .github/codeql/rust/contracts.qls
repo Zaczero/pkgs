@@ -1,11 +1,16 @@
 - description: CPython and PyO3 correctness contracts
+- query: ArrowCaptureSuspension.ql
 - query: BorrowedReferenceOwned.ql
 - query: BorrowedReferenceStolen.ql
 - query: ConsumedPythonWriter.ql
+- query: H2cornBridgeReentrancy.ql
+- query: H2cornHotPathAttach.ql
 - query: IncompleteRustDependencies.ql
 - query: NewReferenceBorrowed.ql
+- query: PendingPythonError.ql
 - query: PythonCallWhileDetached.ql
 - query: PythonEffectDuringTraversal.ql
 - query: PythonErrorAsAbsence.ql
 - query: PythonErrorAsBoolean.ql
 - query: PythonStorageAdopted.ql
+- query: UnadoptedProjHandle.ql

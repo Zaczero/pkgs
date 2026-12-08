@@ -1,0 +1,1 @@
+| test.rs:578:13:578:63 | ...::resolve(...) | This pump-only event-loop operation is reachable from $@ while an application task is active. | test.rs:582:13:584:13 | fn __call__ | this ASGI bridge call |

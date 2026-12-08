@@ -1,0 +1,2 @@
+| test.rs:533:5:533:20 | py.detach(...) | This Python suspension or dispatch runs inside $@, violating Arrow foreign-buffer quiescence. | test.rs:536:1:539:1 | fn bad_arrow_capture_detaches | this Arrow capture entrypoint |
+| test.rs:544:13:544:23 | obj.call0() | This Python suspension or dispatch runs inside $@, violating Arrow foreign-buffer quiescence. | test.rs:541:1:546:1 | fn bad_arrow_capture_dispatches | this Arrow capture entrypoint |

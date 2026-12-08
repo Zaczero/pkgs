@@ -1,0 +1,2 @@
+| test.rs:645:16:645:38 | ...::proj_create(...) | This $@ returns a raw PJ handle that never flows to a matching RAII owner or destructor. | test.rs:645:16:645:38 | ...::proj_create(...) | PROJ allocation |
+| test.rs:650:5:650:43 | ...::proj_list_destroy(...) | This PJ_OBJ_LIST adoption/destroyer consumes a PJ handle returned by $@. | test.rs:649:15:649:37 | ...::proj_create(...) | PROJ allocation |

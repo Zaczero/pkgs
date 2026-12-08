@@ -18,13 +18,17 @@ predicate requiresAttachment(Function function) {
   or
   function instanceof StealingFunction
   or
+  function instanceof ErrorSetterFunction
+  or
+  function instanceof ErrorOnNegativeFunction
+  or
   function.(CPythonFunction).getApiName() =
     [
       "Py_INCREF", "Py_DECREF", "Py_XINCREF", "Py_XDECREF", "Py_IncRef", "Py_DecRef",
-      "PyObject_GetBuffer", "PyBuffer_Release", "PyObject_SetAttr", "PyObject_SetItem",
-      "PyErr_Clear", "PyErr_Fetch", "PyErr_Restore", "PyErr_SetObject", "PyErr_SetString",
-      "PyDict_GetItemRef", "PyDict_SetItem", "PyDict_Next", "PyIter_NextItem",
-      "PyCapsule_GetPointer", "PyCapsule_GetContext", "PyCapsule_IsValid"
+      "Py_REFCNT", "PyBuffer_Release", "PyObject_CheckBuffer", "PyIndex_Check",
+      "PyType_GetSlot", "PyType_IsSubtype", "PyInterpreterState_Get",
+      "PyErr_Clear", "PyErr_Fetch", "PyErr_Restore", "PyDict_GetItemRef", "PyDict_Next",
+      "PyIter_NextItem", "PyCapsule_GetPointer", "PyCapsule_GetContext", "PyCapsule_IsValid"
     ]
 }
 

@@ -1,0 +1,5 @@
+| test.rs:171:14:171:79 | ...::PyDict_SetItem(...) | This $@ can set a pending Python exception on negative return, but no reachable path fetches or clears it. | test.rs:171:14:171:79 | ...::PyDict_SetItem(...) | CPython error-producing call |
+| test.rs:474:9:474:69 | ...::PyErr_SetString(...) | This $@ leaves a pending Python exception on a normal return path without fetching or clearing it. | test.rs:474:9:474:69 | ...::PyErr_SetString(...) | CPython error-producing call |
+| test.rs:481:9:481:69 | ...::PyErr_SetString(...) | This $@ leaves a pending Python exception on a normal return path without fetching or clearing it. | test.rs:481:9:481:69 | ...::PyErr_SetString(...) | CPython error-producing call |
+| test.rs:482:20:482:37 | ...::PyList_New(...) | This CPython call runs while the exception set by $@ may still be pending. | test.rs:481:9:481:69 | ...::PyErr_SetString(...) | CPython error-producing call |
+| test.rs:492:17:492:77 | ...::PyObject_GetBuffer(...) | This $@ can set a pending Python exception on negative return, but no reachable path fetches or clears it. | test.rs:492:17:492:77 | ...::PyObject_GetBuffer(...) | CPython error-producing call |

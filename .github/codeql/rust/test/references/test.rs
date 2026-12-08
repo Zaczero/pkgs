@@ -440,3 +440,225 @@ pub fn good_binary_number_factory<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bo
         )
     }
 }
+
+// --- Expanded CPython model regressions ---
+
+pub fn bad_context_copy_current_as_absence(py: Python<'_>) -> Option<Bound<'_, PyAny>> {
+    let ptr = unsafe { ffi::PyContext_CopyCurrent() };
+    unsafe { Bound::from_owned_ptr_or_opt(py, ptr) }
+}
+
+pub fn good_import_get_module_optional<'py>(
+    py: Python<'py>,
+    name: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let ptr = unsafe { ffi::PyImport_GetModule(name.as_ptr()) };
+    match unsafe { Bound::from_owned_ptr_or_opt(py, ptr) } {
+        Some(module) => Ok(Some(module)),
+        None => match pyo3::PyErr::take(py) {
+            Some(err) => Err(err),
+            None => Ok(None),
+        },
+    }
+}
+
+pub fn bad_detached_type_get_slot(py: Python<'_>, ty: *mut ffi::PyTypeObject) -> usize {
+    let addr = ty as usize;
+    py.detach(|| unsafe { ffi::PyType_GetSlot(addr as *mut ffi::PyTypeObject, ffi::Py_nb_float) as usize })
+}
+
+// --- PendingPythonError fixtures ---
+
+pub fn bad_pending_error_returns_ok(_py: Python<'_>) -> PyResult<()> {
+    unsafe {
+        ffi::PyErr_SetString(ffi::PyExc_ValueError, c"boom".as_ptr());
+    }
+    Ok(())
+}
+
+pub fn bad_pending_error_subsequent_call(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    unsafe {
+        ffi::PyErr_SetString(ffi::PyExc_ValueError, c"boom".as_ptr());
+        let list = ffi::PyList_New(0);
+        if list.is_null() {
+            return Err(pyo3::PyErr::fetch(py));
+        }
+        Ok(Bound::from_owned_ptr(py, list))
+    }
+}
+
+pub fn bad_unchecked_get_buffer(value: &Bound<'_, PyAny>) -> PyResult<()> {
+    let mut view = std::mem::MaybeUninit::<ffi::Py_buffer>::uninit();
+    if unsafe { ffi::PyObject_GetBuffer(value.as_ptr(), view.as_mut_ptr(), 0) } < 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err("missing fetch"));
+    }
+    unsafe { ffi::PyBuffer_Release(view.as_mut_ptr()) };
+    Ok(())
+}
+
+pub fn good_pending_error_with_occurred_then_fetch(py: Python<'_>) -> pyo3::PyErr {
+    unsafe {
+        ffi::PyErr_SetString(ffi::PyExc_ValueError, c"boom".as_ptr());
+    }
+    debug_assert!(pyo3::PyErr::occurred(py));
+    pyo3::PyErr::fetch(py)
+}
+
+pub fn good_checked_get_buffer(value: &Bound<'_, PyAny>) -> PyResult<()> {
+    let mut view = std::mem::MaybeUninit::<ffi::Py_buffer>::uninit();
+    if unsafe { ffi::PyObject_GetBuffer(value.as_ptr(), view.as_mut_ptr(), 0) } < 0 {
+        return Err(pyo3::PyErr::fetch(value.py()));
+    }
+    unsafe { ffi::PyBuffer_Release(view.as_mut_ptr()) };
+    Ok(())
+}
+
+pub unsafe extern "C" fn good_extern_c_sets_error() -> *mut ffi::PyObject {
+    unsafe {
+        ffi::PyErr_SetString(ffi::PyExc_ValueError, c"c-abi".as_ptr());
+    }
+    std::ptr::null_mut()
+}
+
+// --- ArrowCaptureSuspension fixtures ---
+
+pub struct ForeignArrowBuffer;
+impl ForeignArrowBuffer {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+fn helper_detach(py: Python<'_>) {
+    py.detach(|| {});
+}
+
+pub fn bad_arrow_capture_detaches(py: Python<'_>) {
+    let _buf = ForeignArrowBuffer::new();
+    helper_detach(py);
+}
+
+pub fn bad_arrow_capture_dispatches(obj: &Bound<'_, PyAny>) -> PyResult<()> {
+    use pyo3::types::PyAnyMethods;
+    let _buf = ForeignArrowBuffer::new();
+    let _ = obj.call0()?;
+    Ok(())
+}
+
+pub fn good_arrow_capture_native(values: &[u8]) -> Vec<u8> {
+    let _buf = ForeignArrowBuffer::new();
+    values.to_vec()
+}
+
+// --- H2cornBridgeReentrancy & H2cornHotPathAttach fixtures ---
+
+pub mod pyloop {
+    pub mod future {
+        pub struct RustFuture;
+        impl RustFuture {
+            pub fn resolve() {}
+        }
+    }
+    pub mod pump {
+        pub struct Pump;
+        impl Pump {
+            pub fn run() {
+                super::future::RustFuture::resolve();
+            }
+        }
+    }
+}
+
+pub mod bridge {
+    pub mod http {
+        pub struct PyHttpSend;
+        pub struct PyHttpReceive;
+
+        fn helper_resolves_future() {
+            super::super::pyloop::future::RustFuture::resolve();
+        }
+
+        impl PyHttpSend {
+            pub fn __call__(&self) {
+                helper_resolves_future();
+            }
+        }
+
+        impl PyHttpReceive {
+            pub fn __call__(&self) {}
+        }
+    }
+}
+
+pub mod server {
+    use pyo3::Python;
+
+    fn handle_hot_request() {
+        Python::attach(|_| {});
+    }
+
+    fn format_failure() {
+        Python::attach(|_| {});
+    }
+
+    fn shutdown_future() {
+        Python::attach(|_| {});
+    }
+
+    pub fn serve_listeners() {
+        handle_hot_request();
+        format_failure();
+        shutdown_future();
+    }
+}
+
+// --- UnadoptedProjHandle fixtures ---
+
+pub mod proj_sys {
+    pub enum PJ {}
+    pub enum PJ_OBJ_LIST {}
+    pub fn proj_create() -> *mut PJ {
+        std::ptr::null_mut()
+    }
+    pub fn proj_destroy(_raw: *mut PJ) {}
+    pub fn proj_list_destroy(_raw: *mut PJ_OBJ_LIST) {}
+    pub fn proj_get_crs_info_list_from_database() -> *mut *mut u8 {
+        std::ptr::null_mut()
+    }
+}
+
+pub struct OwnedPj(*mut proj_sys::PJ);
+impl OwnedPj {
+    pub fn try_from_owned(raw: *mut proj_sys::PJ) -> Option<Self> {
+        if raw.is_null() { None } else { Some(Self(raw)) }
+    }
+}
+
+pub struct OwnedCrsInfoList(std::ptr::NonNull<*mut u8>);
+impl OwnedCrsInfoList {
+    pub fn from_owned(raw: std::ptr::NonNull<*mut u8>, _len: i32) -> Self {
+        Self(raw)
+    }
+}
+
+pub fn bad_unadopted_proj_create() {
+    let _raw = proj_sys::proj_create();
+}
+
+pub fn bad_mismatched_proj_destroy() {
+    let raw = proj_sys::proj_create();
+    proj_sys::proj_list_destroy(raw.cast());
+}
+
+pub fn good_adopted_proj_create() -> Option<OwnedPj> {
+    let raw = proj_sys::proj_create();
+    OwnedPj::try_from_owned(raw)
+}
+
+pub fn good_adopted_proj_nonnull_let_else() -> Option<OwnedCrsInfoList> {
+    let raw = proj_sys::proj_get_crs_info_list_from_database();
+    let Some(ptr) = std::ptr::NonNull::new(raw) else {
+        return None;
+    };
+    Some(OwnedCrsInfoList::from_owned(ptr, 0))
+}

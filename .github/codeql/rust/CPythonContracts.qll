@@ -39,14 +39,15 @@ class NewReferenceFunction extends CPythonFunction {
         "Py_NewRef", "Py_XNewRef", "PyBool_FromLong", "PyByteArray_FromObject",
         "PyByteArray_FromStringAndSize", "PyBytes_FromObject", "PyBytes_FromString",
         "PyBytes_FromStringAndSize", "PyBytesWriter_Finish", "PyUnicodeWriter_Finish",
-        "PyLongWriter_Finish", "PyCapsule_New", "PyComplex_FromDoubles", "PyDict_New",
-        "PyDict_Copy", "PyDict_Items", "PyDict_Keys", "PyDict_Values", "PyErr_GetRaisedException",
-        "PyFloat_FromDouble", "PyFrozenSet_New", "PyDictProxy_New", "PyMemoryView_FromObject",
-        "PyOS_FSPath", "PyMapping_Keys", "PyMapping_Values", "PyMapping_Items",
-        "PyImport_AddModuleRef", "PyImport_Import", "PyImport_ImportModule", "PyList_New",
-        "PyList_AsTuple", "PyList_GetItemRef", "PyList_GetSlice", "PyLong_FromInt32",
-        "PyLong_FromLong", "PyLong_FromLongLong", "PyLong_FromSsize_t", "PyLong_FromUInt32",
-        "PyLong_FromUnsignedLong", "PyLong_FromUnsignedLongLong", "PyLong_FromSize_t",
+        "PyLongWriter_Finish", "PyCapsule_New", "PyComplex_FromDoubles", "PyContext_CopyCurrent",
+        "PyDict_New", "PyDict_Copy", "PyDict_Items", "PyDict_Keys", "PyDict_Values",
+        "PyErr_GetRaisedException", "PyFloat_FromDouble", "PyFrozenSet_New", "PyDictProxy_New",
+        "PyMemoryView_FromObject", "PyOS_FSPath", "PyMapping_Keys", "PyMapping_Values",
+        "PyMapping_Items", "PyImport_AddModuleRef", "PyImport_GetModule", "PyImport_Import",
+        "PyImport_ImportModule", "PyList_New", "PyList_AsTuple", "PyList_GetItemRef",
+        "PyList_GetSlice", "PyLong_FromInt32", "PyLong_FromLong", "PyLong_FromLongLong",
+        "PyLong_FromSsize_t", "PyLong_FromUInt32", "PyLong_FromUnsignedLong",
+        "PyLong_FromUnsignedLongLong", "PyLong_FromSize_t",
         "PyModule_New", "PyModule_NewObject", "PyNumber_Index", "PyNumber_Long",
         "PyNumber_Absolute", "PyNumber_Divmod", "PyNumber_Add", "PyNumber_Subtract",
         "PyNumber_Multiply", "PyNumber_MatrixMultiply", "PyNumber_TrueDivide",
@@ -141,9 +142,10 @@ class ErrorOnNullFunction extends NewReferenceFunction {
       [
         "PyByteArray_FromObject", "PyByteArray_FromStringAndSize", "PyBytes_FromObject",
         "PyBytes_FromString", "PyBytes_FromStringAndSize", "PyCapsule_New", "PyComplex_FromDoubles",
-        "PyBytesWriter_Finish", "PyUnicodeWriter_Finish", "PyLongWriter_Finish", "PyDict_New",
-        "PyDict_Copy", "PyDict_Items", "PyDict_Keys", "PyDict_Values", "PyFloat_FromDouble",
-        "PyImport_Import", "PyImport_ImportModule", "PyList_New", "PyList_AsTuple",
+        "PyContext_CopyCurrent", "PyBytesWriter_Finish", "PyUnicodeWriter_Finish",
+        "PyLongWriter_Finish", "PyDict_New", "PyDict_Copy", "PyDict_Items", "PyDict_Keys",
+        "PyDict_Values", "PyFloat_FromDouble", "PyImport_Import", "PyImport_ImportModule",
+        "PyList_New", "PyList_AsTuple",
         "PyList_GetItemRef", "PyList_GetSlice", "PyNumber_Index", "PyNumber_Long", "PyObject_Call",
         "PyObject_CallNoArgs", "PyObject_CallOneArg", "PyObject_GetAttr", "PyObject_GetAttrString",
         "PyObject_GetItem", "PyObject_GetIter", "PyObject_Repr", "PyObject_RichCompare",
@@ -153,6 +155,38 @@ class ErrorOnNullFunction extends NewReferenceFunction {
         "PyTuple_GetSlice", "PyTuple_New", "PyUnicode_FromString", "PyUnicode_FromStringAndSize"
       ]
   }
+}
+
+/** CPython APIs that unconditionally set a pending thread-local Python exception. */
+class ErrorSetterFunction extends CPythonFunction {
+  ErrorSetterFunction() {
+    this.getApiName() =
+      [
+        "PyErr_SetString", "PyErr_SetObject", "PyErr_SetNone", "PyErr_Format", "PyErr_NoMemory",
+        "PyErr_SetFromErrno", "PyErr_SetFromErrnoWithFilename",
+        "PyErr_SetFromErrnoWithFilenameObject"
+      ]
+  }
+}
+
+/** Status-returning CPython APIs that set a pending exception when returning a negative value. */
+class ErrorOnNegativeFunction extends CPythonFunction {
+  ErrorOnNegativeFunction() {
+    this.getApiName() =
+      [
+        "PyObject_GetBuffer", "PyBuffer_FillInfo", "PyBuffer_ToContiguous", "PyType_Freeze",
+        "PyInterpreterState_GetID", "PyObject_SetAttr", "PyObject_SetItem", "PyDict_SetItem"
+      ]
+  }
+}
+
+/** A call that consumes or clears CPython's thread-local pending exception. */
+predicate consumesPendingError(Call call) {
+  resolvedFunction(call).getCanonicalPath() =
+    ["<pyo3::err::PyErr>::fetch", "<pyo3::err::PyErr>::take"]
+  or
+  resolvedFunction(call).(CPythonFunction).getApiName() =
+    ["PyErr_Fetch", "PyErr_Clear", "PyErr_GetRaisedException", "PyErr_WriteUnraisable", "PyErr_Print", "PyErr_PrintEx"]
 }
 
 /**
