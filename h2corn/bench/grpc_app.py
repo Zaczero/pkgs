@@ -201,12 +201,15 @@ def connect_app(work: Work) -> Any:
         service(), read_max_bytes=MESSAGE_LIMIT, compressions=()
     )
 
+    async def asgi_rpc(scope: Any, receive: Any, send: Any) -> None:
+        await rpc(scope, receive, send)
+
     @asynccontextmanager
     async def lifespan(_app: Any) -> AsyncGenerator[None]:
-        async with LifespanManager(rpc):
+        async with LifespanManager(asgi_rpc):
             yield
 
-    return Starlette(lifespan=lifespan, routes=[Mount(rpc.path, rpc)])
+    return Starlette(lifespan=lifespan, routes=[Mount(rpc.path, asgi_rpc)])
 
 
 async def grpcio_server(

@@ -3,7 +3,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyType};
-use wkb::{ByteOrder, HeaderError, Kind, PREFIX_LEN, Prefix, TypeWord, WITH_SRID_LEN};
+use wkb::{BodyLayout, ByteOrder, HeaderError, Kind, PREFIX_LEN, Prefix, TypeWord, WITH_SRID_LEN};
 type Check<T> = Result<T, &'static str>;
 struct Cursor<'a>(&'a [u8]);
 impl Cursor<'_> {
@@ -140,13 +140,13 @@ impl Walk<'_> {
                 (true, true) => size_of::<[f64; 4]>(),
                 _ => size_of::<[f64; 3]>(),
             };
-            match kind {
-                Kind::Point => input.points(1, stride)?,
-                Kind::LineString | Kind::CircularString => {
+            match kind.body_layout() {
+                BodyLayout::Point => input.points(1, stride)?,
+                BodyLayout::PointRun => {
                     let n = input.word(order)?;
                     input.points(n, stride)?;
                 },
-                Kind::Polygon | Kind::Triangle => {
+                BodyLayout::RingList => {
                     let mut rings = Cursor(input.0);
                     let count = rings.word(order)?;
                     if LIMITED {
@@ -161,19 +161,10 @@ impl Walk<'_> {
                         input.points(n, stride)?;
                     }
                 },
-                Kind::Curve | Kind::Surface => {
+                BodyLayout::Abstract => {
                     unreachable!("abstract WKB types were rejected at admission")
                 },
-                Kind::MultiPoint
-                | Kind::MultiLineString
-                | Kind::MultiPolygon
-                | Kind::GeometryCollection
-                | Kind::CompoundCurve
-                | Kind::CurvePolygon
-                | Kind::MultiCurve
-                | Kind::MultiSurface
-                | Kind::PolyhedralSurface
-                | Kind::Tin => {
+                BodyLayout::Collection => {
                     let n = input.word(order)?;
                     if n != 0 {
                         pending.push((kind, n));
@@ -191,31 +182,7 @@ impl Walk<'_> {
             };
             *n = n.wrapping_sub(1);
             current = input.header()?;
-            let valid = match *parent {
-                Kind::MultiPoint => current.kind == Kind::Point,
-                Kind::MultiLineString => current.kind == Kind::LineString,
-                Kind::MultiPolygon | Kind::PolyhedralSurface => current.kind == Kind::Polygon,
-                Kind::GeometryCollection => true,
-                Kind::CompoundCurve => {
-                    matches!(current.kind, Kind::LineString | Kind::CircularString)
-                },
-                Kind::CurvePolygon | Kind::MultiCurve => matches!(
-                    current.kind,
-                    Kind::LineString | Kind::CircularString | Kind::CompoundCurve
-                ),
-                Kind::MultiSurface => {
-                    matches!(current.kind, Kind::Polygon | Kind::CurvePolygon)
-                },
-                Kind::Tin => current.kind == Kind::Triangle,
-                Kind::Point
-                | Kind::LineString
-                | Kind::Polygon
-                | Kind::CircularString
-                | Kind::Curve
-                | Kind::Surface
-                | Kind::Triangle => false,
-            };
-            if !valid {
+            if !parent.allows_child(current.kind) {
                 return Err("invalid member type for WKB collection");
             }
         }
@@ -254,12 +221,10 @@ impl Record {
                 }..,
             )
             .expect("admitted header");
-        let mut out = Vec::with_capacity(suffix.len().wrapping_add(WITH_SRID_LEN));
-        h.prefix.write(&mut out, Some(id));
-        out.extend_from_slice(suffix);
+        let header = h.prefix.encode(Some(id));
         h.id = Some(id);
         Ok(Self {
-            data: PyBytes::new(py, &out).unbind(),
+            data: PyBytes::from_slices(py, [header.as_slice(), suffix])?.unbind(),
             header: h,
         })
     }

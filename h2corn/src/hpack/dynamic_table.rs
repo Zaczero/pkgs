@@ -42,13 +42,13 @@ impl DynamicBuffer {
         self.evict_to_fit(0);
     }
 
-    pub(super) fn insert<F>(&mut self, size: usize, entry: F)
+    pub(super) fn insert<F>(&mut self, size: usize, entry: F) -> Option<&HpackField>
     where
         F: FnOnce() -> HpackField,
     {
         if size > self.max_size {
             self.clear();
-            return;
+            return None;
         }
         self.evict_to_fit(size);
         let entry = entry();
@@ -58,6 +58,7 @@ impl DynamicBuffer {
             .checked_add(size)
             .expect("eviction admitted the entry size");
         self.entries.push_back(entry);
+        self.entries.back()
     }
 
     pub(super) fn clear(&mut self) {

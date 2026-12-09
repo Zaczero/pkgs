@@ -51,13 +51,13 @@ class Query:
     _captured: bool
     _runtime_sql: bool
 
-    @overload
-    def __init__(self, sql: LiteralString, params: Bindings | None = None) -> None: ...
     if sys.version_info >= (3, 14):
         @overload
+        def __init__(self, sql: LiteralString, params: Bindings | None = None) -> None: ...
+        @overload
         def __init__(self, sql: Template, params: None = None) -> None: ...
-    @overload
-    def __init__(self, sql: Source, params: None = None) -> None: ...
+        @overload
+        def __init__(self, sql: Source, params: None = None) -> None: ...
 
     def __init__(self, sql: Source, params: Bindings | None = None) -> None:
         object.__setattr__(self, '_runtime_sql', False)

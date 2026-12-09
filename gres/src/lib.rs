@@ -42,20 +42,6 @@ mod wire;
 
 #[pymodule(name = "_lib")]
 fn gres_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // Legacy CPython subinterpreters can reach module execution despite the import
-    // machinery's default isolation checks. Only the main interpreter (ID 0) may
-    // initialize PyO3's static class and object caches or start Python callbacks.
-    // SAFETY: module execution has an attached thread state and its interpreter is live.
-    let interpreter =
-        unsafe { pyo3::ffi::PyInterpreterState_GetID(pyo3::ffi::PyInterpreterState_Get()) };
-    if interpreter < 0 {
-        return Err(PyErr::fetch(m.py()));
-    }
-    if interpreter != 0 {
-        return Err(pyo3::exceptions::PyImportError::new_err(
-            "Gres requires the main Python interpreter; subinterpreters are not supported",
-        ));
-    }
     m.add_class::<listener::Notification>()?;
     m.add_class::<listener::Subscription>()?;
     m.add_class::<bindings::BatchSlots>()?;

@@ -6,7 +6,7 @@ use http::Method;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString};
+use pyo3::types::{PyBytes, PyDict, PyList, PyMappingProxy, PyString};
 use pyo3_extra::{cached_bytes, cached_string, dict};
 
 use crate::ascii;
@@ -59,7 +59,10 @@ fn decode_path(raw_path: &str) -> Cow<'_, str> {
         return Cow::Borrowed(raw_path);
     };
     out.extend_from_slice(uncopied);
-    String::from_utf8(out).map_or(Cow::Borrowed(raw_path), Cow::Owned)
+    match String::from_utf8(out) {
+        Ok(decoded) => Cow::Owned(decoded),
+        Err(err) => Cow::Owned(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+    }
 }
 
 pub(crate) fn build_http_scope<'py>(
@@ -157,17 +160,8 @@ fn build_base_scope<'py, const IS_HTTP: bool>(
     }))
 }
 
-/// Cache one dict per known shape and hand the same object to every scope.
-///
-/// Rebuilding the ASGI version dict per request cost a measured 599
-/// instructions — 1.75 % of this server's per-request work — to produce a value
-/// identical every time.
-///
-/// The trade is that a mutation would be seen by every later scope, so this is
-/// only for what an application reads and never writes. That rules out the
-/// `extensions` mapping itself, where an application may add its own
-/// namespaced key — but not the per-extension *parameter* dicts inside it,
-/// which are server-published capability metadata that nothing writes to.
+/// Cache a template dict once so per-request scopes can shallow-copy it
+/// without rebuilding interned keys/values from scratch.
 fn cached_dict<'py>(
     py: Python<'py>,
     cell: &'static PyOnceLock<Py<PyDict>>,
@@ -179,11 +173,17 @@ fn cached_dict<'py>(
         .clone())
 }
 
-/// Shared empty dict for parameterless ASGI extensions (read-only capability
-/// metadata; the outer `scope["extensions"]` dict remains per-request).
-fn empty_extension_params(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
-    static EMPTY: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
-    cached_dict(py, &EMPTY, || Ok(PyDict::new(py)))
+/// Shared read-only mapping for parameterless ASGI extensions (enforced at
+/// runtime via `mappingproxy`; the outer `scope["extensions"]` dict stays
+/// per-request so applications may add namespaced keys).
+fn empty_extension_params(py: Python<'_>) -> PyResult<Bound<'_, PyMappingProxy>> {
+    static EMPTY: PyOnceLock<Py<PyMappingProxy>> = PyOnceLock::new();
+    Ok(EMPTY
+        .get_or_try_init(py, || -> PyResult<Py<PyMappingProxy>> {
+            Ok(PyMappingProxy::try_new(py, &PyDict::new(py))?.unbind())
+        })?
+        .bind(py)
+        .clone())
 }
 
 fn http_scope_extensions<'py>(
@@ -191,8 +191,9 @@ fn http_scope_extensions<'py>(
     ctx: &RequestContext,
 ) -> PyResult<Bound<'py, PyDict>> {
     // Outer dict is per-request (apps may add namespaced keys); inner param
-    // dicts are shared. Early hints are HTTP/2-only (RFC 8297); zerocopysend
-    // is Unix-only.
+    // mappings are shared read-only proxies. Early hints are advertised on
+    // HTTP/2 only (h2corn policy; RFC 8297 permits refraining on HTTP/1.1 for
+    // compatibility); zerocopysend is Unix-only.
     let empty = empty_extension_params(py)?;
     Ok(dict!(py, {
         "http.response.pathsend" => &empty,
@@ -231,7 +232,8 @@ fn asgi_scope_dict(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
             "version" => "3.0",
             "spec_version" => "2.5",
         }))
-    })
+    })?
+    .copy()
 }
 
 pub(crate) fn headers_to_python<'py>(
@@ -389,7 +391,9 @@ mod tests {
 
     use bytes::Bytes;
     use http::Method;
-    use pyo3::types::{PyAnyMethods as _, PyBytesMethods as _, PyDict, PyDictMethods as _};
+    use pyo3::types::{
+        PyAnyMethods as _, PyBytesMethods as _, PyDict, PyDictMethods as _, PyMappingProxy,
+    };
     use pyo3::{PyResult, Python};
 
     use super::{build_http_scope, build_websocket_scope, decode_path};
@@ -584,22 +588,21 @@ mod tests {
             let pathsend_one = extensions_one
                 .get_item("http.response.pathsend")?
                 .expect("pathsend extension exists")
-                .cast_into::<PyDict>()?;
+                .cast_into::<PyMappingProxy>()?;
             let pathsend_two = extensions_two
                 .get_item("http.response.pathsend")?
                 .expect("pathsend extension exists")
-                .cast_into::<PyDict>()?;
+                .cast_into::<PyMappingProxy>()?;
 
-            // `asgi` is constant metadata and is deliberately one shared
-            // object; `extensions` stays per-request, because an application
-            // may write its own keys there.
-            assert!(asgi_one.is(&asgi_two));
+            // `asgi` and `extensions` are isolated per request so mutating one
+            // scope never leaks into subsequent requests.
+            assert!(!asgi_one.is(&asgi_two));
             assert!(!extensions_one.is(&extensions_two));
-            // A parameterless extension's params are one shared dict. Nothing
-            // writes to capability metadata, so rebuilding it per request paid
-            // for isolation nobody used.
+            // Parameterless extension metadata is a shared read-only mappingproxy.
             assert!(pathsend_one.is(&pathsend_two));
+            assert!(pathsend_one.set_item("mutated", true).is_err());
 
+            asgi_one.set_item("version", "mutated")?;
             extensions_one.set_item("application.private", true)?;
 
             assert_eq!(
@@ -639,16 +642,16 @@ mod tests {
             let response_one = extensions_one
                 .get_item("websocket.http.response")?
                 .expect("HTTP response extension exists")
-                .cast_into::<PyDict>()?;
+                .cast_into::<PyMappingProxy>()?;
             let response_two = extensions_two
                 .get_item("websocket.http.response")?
                 .expect("HTTP response extension exists")
-                .cast_into::<PyDict>()?;
+                .cast_into::<PyMappingProxy>()?;
 
             assert!(!extensions_one.is(&extensions_two));
-            // Shared, like the HTTP side: these carry no parameters and nothing
-            // writes to them.
+            // Shared read-only mappingproxy, like the HTTP side.
             assert!(response_one.is(&response_two));
+            assert!(response_one.set_item("mutated", true).is_err());
             extensions_one.set_item("application.private", true)?;
             assert!(extensions_two.get_item("application.private")?.is_none());
             Ok(())
@@ -697,6 +700,11 @@ mod tests {
         assert_eq!(
             decode_path("/demo%2Fok"),
             Cow::<'_, str>::Owned("/demo/ok".to_owned())
+        );
+        // Valid percent-decoding must survive an unrelated invalid UTF-8 escape.
+        assert_eq!(
+            decode_path("/a%20b/%FF"),
+            Cow::<'_, str>::Owned("/a b/\u{FFFD}".to_owned())
         );
     }
 }

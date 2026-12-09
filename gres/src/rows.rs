@@ -853,16 +853,46 @@ impl<'a> Fields<'a> {
         self.0 = rest;
         Ok(Some(value))
     }
+    /// Classify a signed DataRow field length against remaining frame bytes and optional
+    /// `max_value_bytes` limit. Shared by resident-frame and streaming DataRow readers.
+    pub(crate) fn admit_field_len(
+        size: i32,
+        remaining: u64,
+        limit: Option<u32>,
+        malformed: &'static str,
+    ) -> Result<FieldLen, Failure> {
+        if size == -1 {
+            return Ok(FieldLen::Null);
+        }
+        let bytes = u32::try_from(size).map_err(|_| Failure::Protocol(malformed))?;
+        if u64::from(bytes) > remaining {
+            return Err(Failure::Protocol(malformed));
+        }
+        if limit.is_some_and(|max| bytes > max) {
+            return Ok(FieldLen::ExceedsLimit);
+        }
+        Ok(FieldLen::Bytes(bytes))
+    }
     /// Enforce the same per-field budget as the incremental reader on a complete DataRow.
     pub(crate) fn check_value_sizes(mut self, limit: u32) -> Result<(), Failure> {
         for index in 0..self.count()? {
-            if self
-                .value()?
-                .is_some_and(|value| value.len() > limit as usize)
-            {
-                return Err(
-                    Failure::Decoding("result field exceeds max_value_bytes").at_column(index)
-                );
+            let size = i32::from_be_bytes(self.take()?);
+            match Self::admit_field_len(
+                size,
+                self.0.len() as u64,
+                Some(limit),
+                "invalid field length",
+            )? {
+                FieldLen::Null => {},
+                FieldLen::Bytes(bytes) => {
+                    let (_, rest) = self.0.split_at(bytes as usize);
+                    self.0 = rest;
+                },
+                FieldLen::ExceedsLimit => {
+                    return Err(
+                        Failure::Decoding("result field exceeds max_value_bytes").at_column(index),
+                    );
+                },
             }
         }
         self.finish()
@@ -881,6 +911,13 @@ impl<'a> Fields<'a> {
         }
     }
 }
+/// Outcome of admitting a single signed DataRow field length word.
+pub(crate) enum FieldLen {
+    Null,
+    Bytes(u32),
+    ExceedsLimit,
+}
+
 /// One result layout, in projection order. Name uniqueness is required only for named rows.
 #[derive(Default)]
 pub(crate) struct Layout {

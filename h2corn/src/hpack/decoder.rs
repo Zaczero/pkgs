@@ -122,10 +122,15 @@ impl Decoder {
                 let entry = self.decode_literal::<6>(src)?;
                 // Insert before any semantic callback so table state tracks
                 // successfully decoded bytes regardless of message validity.
-                self.table.insert(entry.table_size(), || {
-                    // Table lifetime must not pin a larger input header block.
-                    HpackField::copy_from_slices(entry.name(), entry.value())
-                });
+                // When retained by the table, deliver a cheap clone of the
+                // compact table copy so the request does not pin the input slab.
+                let entry = self
+                    .table
+                    .insert(entry.table_size(), || {
+                        HpackField::copy_from_slices(entry.name(), entry.value())
+                    })
+                    .cloned()
+                    .unwrap_or(entry);
                 Ok(Some(entry))
             },
             Representation::LiteralWithoutIndexing | Representation::LiteralNeverIndexed => {

@@ -1,5 +1,5 @@
-from collections.abc import Awaitable, Callable
-from typing import final
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Never, Self, final
 
 from h2corn._config import Config
 from h2corn._lifespan import PreparedApplication
@@ -25,6 +25,8 @@ class _PreparedTls:
     Built while the process can still read the key files; workers reuse the
     same value after privilege drop and never reopen the paths.
     """
+
+    def __new__(cls, _nonconstructible: Never, /) -> Self: ...
 
 def duration_fits_monotonic_clock(seconds: float) -> bool:
     """Check whether a duration can be added to the current monotonic time.
@@ -81,7 +83,7 @@ def emit_banner(config: Config, tls: _PreparedTls) -> None:
 
 def serve_fds(
     prepared_application: PreparedApplication,
-    fds: list[int],
+    fds: Sequence[int],
     config: Config,
     shutdown_trigger: Awaitable[str],
     retire_trigger: Callable[[], None] | None = None,

@@ -26,8 +26,8 @@ Headers = Iterable[HeaderPair]
 ScopeHeaders = list[HeaderPair]
 #: Mutable lifespan namespace shallow-copied into each request scope.
 State = dict[str, Any]
-# Runtime value is a plain shared dict (avoiding read-only view indirection on
-# every lookup); `Mapping` lets type checkers reject accidental mutation.
+# Runtime value for parameterless extensions is a shared read-only mappingproxy,
+# matching the static `Mapping` contract.
 #: Read-only server metadata mapping for an advertised ASGI extension.
 ExtensionParameters = Mapping[str, Any]
 
@@ -66,7 +66,8 @@ HTTPExtensions = TypedDict(
         # capability the server was not built with.
         'http.response.zerocopysend': NotRequired[ExtensionParameters],
         'http.response.trailers': NotRequired[ExtensionParameters],
-        # HTTP/2 only -- RFC 8297 interim responses are not offered on HTTP/1.
+        # Advertised on HTTP/2 only by h2corn policy (RFC 8297 permits
+        # refraining from sending 103 over HTTP/1.1 for compatibility).
         'http.response.early_hint': NotRequired[ExtensionParameters],
         'tls': NotRequired[TLSExtension],
     },

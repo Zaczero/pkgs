@@ -1540,11 +1540,13 @@ pub(crate) fn try_send_or_await<'py, T: Send + 'static>(
     }
 }
 
-/// Resolve a Python awaitable from an asynchronous send that reports whether
-/// the event was enqueued.
+/// Resolve a Python awaitable from an asynchronous send whose commit point is
+/// admission into the transport channel (accepted for write, not peer receipt).
 ///
-/// Cancellation aborts the waiter; an aborted send never enqueues, so the
-/// message is consistently "not sent".
+/// Cancelling the Python awaitable before `deliver` completes aborts the
+/// waiter before admission, so the event is not enqueued. Once `deliver` has
+/// enqueued the event, a racing Python cancellation cannot retract that
+/// committed admission.
 fn await_send_result<F>(py: Python<'_>, shard: Shard, deliver: F) -> PyResult<Bound<'_, PyAny>>
 where
     F: Future<Output = bool> + Send + 'static,

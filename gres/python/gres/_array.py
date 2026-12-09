@@ -10,6 +10,7 @@ from gres._lib import array_dimensions, array_to_list
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
+_T = TypeVar('_T')
 _T_co = TypeVar('_T_co', covariant=True)
 _Nested: TypeAlias = '_T_co | list[_Nested[_T_co]]'
 
@@ -35,6 +36,6 @@ class Array(Generic[_T_co]):
         object.__setattr__(self, 'dimensions', shape)
         object.__setattr__(self, 'lower_bounds', bounds)
 
-    def to_list(self) -> list[_Nested[_T_co]]:
+    def to_list(self: Array[_T]) -> list[_Nested[_T]]:
         """Return nested lists in storage order, deliberately discarding lower bounds."""
-        return cast('list[_Nested[_T_co]]', array_to_list(self.values, self.dimensions))
+        return cast('list[_Nested[_T]]', array_to_list(self.values, self.dimensions))

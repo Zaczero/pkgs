@@ -5,6 +5,7 @@ from typing import (
     Any,
     Generic,
     Literal,
+    Never,
     Self,
     SupportsIndex,
     TypeAlias,
@@ -533,6 +534,7 @@ class RecordCodec:
 
 @final
 class ArrayElement:
+    def __new__(cls, _nonconstructible: Never, /) -> Self: ...
     @property
     def scalar_oid(self) -> int | None: ...
     @property
@@ -679,6 +681,7 @@ class Continuation:
 class PreparedStatement(Generic[_R]):
     """A fixed-signature PostgreSQL query owned by its `prepare()` context and physical session."""
 
+    def __new__(cls, _nonconstructible: Never, /) -> Self: ...
     async def fetch_one(
         self,
         params: Bindings | None = None,
@@ -732,6 +735,7 @@ def prepared_statement(
 
 @final
 class RowBatch:
+    def __new__(cls, _nonconstructible: Never, /) -> Self: ...
     def project_one(
         self,
         description: Description,
@@ -789,11 +793,13 @@ class _ArrowBatch:
 
 @final
 class ArrowPortal:
+    def __new__(cls, _nonconstructible: Never, /) -> Self: ...
     async def read(self) -> _ArrowBatch | None: ...
     async def close(self) -> None: ...
 
 @final
 class Portal:
+    def __new__(cls, _nonconstructible: Never, /) -> Self: ...
     async def read(self) -> RowBatch | None: ...
     async def close(self) -> None: ...
 

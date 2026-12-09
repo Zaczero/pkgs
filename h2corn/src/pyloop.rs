@@ -25,7 +25,6 @@ use std::collections::VecDeque;
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, OnceLock, Weak};
@@ -34,7 +33,6 @@ use std::thread::{Builder as ThreadBuilder, JoinHandle};
 
 use parking_lot::Mutex;
 use pyo3::exceptions::PyRuntimeError;
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyCFunction, PyDict, PyString, PyTuple, PyWeakrefReference};
@@ -406,14 +404,27 @@ impl ShardHandle {
         // The pump doubles as the doorbell reader callback. On Windows there
         // is no fd to watch (Proactor has no `add_reader`); rings go through
         // `call_soon_threadsafe` instead.
+        // Register inside a fresh empty `contextvars.Context` so the reader
+        // callback never inherits the setup caller's context variables.
         #[cfg(unix)]
-        shard.event_loop.bind(py).call_method1(
-            pyo3::intern!(py, "add_reader"),
-            (
-                shard.doorbell.reader_fd(),
-                shard.pump.get(py).expect("pump was initialized").bind(py),
-            ),
-        )?;
+        {
+            let empty_context = py
+                .import(pyo3::intern!(py, "contextvars"))?
+                .getattr(pyo3::intern!(py, "Context"))?
+                .call0()?;
+            let add_reader = shard
+                .event_loop
+                .bind(py)
+                .getattr(pyo3::intern!(py, "add_reader"))?;
+            empty_context.call_method1(
+                pyo3::intern!(py, "run"),
+                (
+                    add_reader,
+                    shard.doorbell.reader_fd(),
+                    shard.pump.get(py).expect("pump was initialized").bind(py),
+                ),
+            )?;
+        }
         Ok(shard)
     }
 
@@ -473,48 +484,35 @@ impl ShardHandle {
 
         let py_true = PyBool::new(py, true);
         if factory_is_none && stock_create_task {
-            let mut args: [*mut ffi::PyObject; 5] = [
-                ptr::null_mut(),
-                coroutine.as_ptr(),
-                self.event_loop.as_ptr(),
-                self.task_name.as_ptr(),
-                py_true.as_ptr(),
+            let kwnames = self.task_kwnames.bind(py);
+            let all_kwvalues = [
+                self.event_loop.bind_borrowed(py),
+                self.task_name.as_any().bind_borrowed(py),
+                py_true.as_any().as_borrowed(),
             ];
-            // SAFETY: `args[0]` is writable scratch for `PY_VECTORCALL_ARGUMENTS_OFFSET`,
-            // `args[1]` is the single positional argument `coroutine`, and the
-            // remaining elements match `self.task_kwnames` (2 or 3 entries).
-            // Every borrowed pointer stays alive for the duration of the call.
-            let result = unsafe {
-                ffi::PyObject_Vectorcall(
-                    self.task_type.as_ptr(),
-                    args.as_mut_ptr().add(1),
-                    1 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                    self.task_kwnames.as_ptr(),
-                )
-            };
-            // SAFETY: `PyObject_Vectorcall` returns a new reference or null with an error set.
-            unsafe { Bound::from_owned_ptr_or_err(py, result) }
+            let kwvalues = all_kwvalues
+                .get(..kwnames.len())
+                .expect("task_kwnames has at most 3 entries");
+            self.task_type.bind(py).call_vectorcall_kw(
+                &[coroutine.as_borrowed()],
+                kwnames,
+                kwvalues,
+            )
         } else {
-            let mut args: [*mut ffi::PyObject; 4] = [
-                self.event_loop.as_ptr(),
-                coroutine.as_ptr(),
-                self.task_name.as_ptr(),
-                py_true.as_ptr(),
+            let kwnames = self.create_task_kwnames.bind(py);
+            let all_kwvalues = [
+                self.task_name.as_any().bind_borrowed(py),
+                py_true.as_any().as_borrowed(),
             ];
-            // SAFETY: `args[0]` is the receiver `event_loop`, which the method
-            // vectorcall may temporarily overwrite, `args[1]` is `coroutine`,
-            // and the remaining elements match `self.create_task_kwnames` (1 or 2 entries).
-            // Every borrowed pointer stays alive for the duration of the call.
-            let result = unsafe {
-                ffi::PyObject_VectorcallMethod(
-                    pyo3::intern!(py, "create_task").as_ptr(),
-                    args.as_mut_ptr(),
-                    2 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                    self.create_task_kwnames.as_ptr(),
-                )
-            };
-            // SAFETY: `PyObject_VectorcallMethod` returns a new reference or null with an error set.
-            unsafe { Bound::from_owned_ptr_or_err(py, result) }
+            let kwvalues = all_kwvalues
+                .get(..kwnames.len())
+                .expect("create_task_kwnames has at most 2 entries");
+            self.event_loop.bind(py).call_method_vectorcall_kw(
+                pyo3::intern!(py, "create_task"),
+                &[coroutine.as_borrowed()],
+                kwnames,
+                kwvalues,
+            )
         }
     }
 

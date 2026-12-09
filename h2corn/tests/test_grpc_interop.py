@@ -4,7 +4,7 @@ import asyncio
 import sysconfig
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -72,7 +72,6 @@ if TYPE_CHECKING:
     from connectrpc.request import RequestContext
     from grpc import ChannelCredentials
     from starlette.requests import Request
-    from starlette.types import ASGIApp
 
 pytestmark = pytest.mark.asyncio
 
@@ -190,9 +189,13 @@ def _app(
     lifecycle: list[tuple[str, asyncio.AbstractEventLoop, bool | None]] | None = None,
 ) -> Starlette:
     rpc = NotebookServiceASGIApplication(service)
+
+    async def asgi_rpc(scope: Any, receive: Any, send: Any) -> None:
+        await rpc(scope, receive, send)
+
     routes = [
         Route('/healthz', _health),
-        Mount(rpc.path, cast('ASGIApp', rpc)),
+        Mount(rpc.path, asgi_rpc),
     ]
 
     if lifecycle is None:
@@ -203,7 +206,7 @@ def _app(
         loop = asyncio.get_running_loop()
         lifecycle.append(('starlette_startup', loop, None))
         try:
-            async with LifespanManager(rpc):
+            async with LifespanManager(asgi_rpc):
                 yield
         finally:
             lifecycle.append(('starlette_shutdown', loop, None))

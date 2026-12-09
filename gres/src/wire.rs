@@ -389,18 +389,20 @@ impl Wire {
             if let Some(data) = &mut data {
                 data.extend_from_slice(&size.to_be_bytes());
             }
-            if size == -1 {
-                continue;
-            }
-            let bytes = u32::try_from(size).map_err(|_| bad())?;
-            if u64::from(bytes) > left {
-                return Err(bad());
-            }
-            if bytes > limit {
-                self.skip(left).await?;
-                return Err(Failure::Decoding("result field exceeds max_value_bytes")
-                    .at_column(usize::from(index)));
-            }
+            let bytes = match crate::rows::Fields::admit_field_len(
+                size,
+                left,
+                Some(limit),
+                "malformed PostgreSQL DataRow",
+            )? {
+                crate::rows::FieldLen::Null => continue,
+                crate::rows::FieldLen::Bytes(bytes) => bytes,
+                crate::rows::FieldLen::ExceedsLimit => {
+                    self.skip(left).await?;
+                    return Err(Failure::Decoding("result field exceeds max_value_bytes")
+                        .at_column(usize::from(index)));
+                },
+            };
             left = left.wrapping_sub(u64::from(bytes));
             if let Some(data) = &mut data {
                 self.append(u64::from(bytes), data).await?;

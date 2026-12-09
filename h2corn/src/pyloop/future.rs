@@ -7,12 +7,11 @@
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{mem, ptr};
+use std::mem;
 
 use parking_lot::Mutex;
 use pyo3::exceptions::asyncio::{CancelledError, InvalidStateError};
 use pyo3::exceptions::{PyBaseException, PyRuntimeError, PyStopIteration, PyTypeError};
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::PyOnceLock;
@@ -297,26 +296,14 @@ impl RustFuture {
         let kwnames = CONTEXT_KWNAMES.get_or_try_init(py, || {
             Ok::<_, PyErr>(PyTuple::new(py, [pyo3::intern!(py, "context")])?.unbind())
         })?;
-        let mut args: [*mut ffi::PyObject; 4] = [
-            ptr::null_mut(),
-            callback.as_ptr(),
-            future.as_ptr(),
-            context.as_ptr(),
-        ];
-        // SAFETY: `args[0]` is writable scratch for `PY_VECTORCALL_ARGUMENTS_OFFSET`,
-        // `args[1..3]` are positional `(callback, future)`, and `args[3]` is the
-        // keyword value matching `kwnames = ("context",)`. Every borrowed
-        // pointer stays alive for the duration of the call.
-        let result = unsafe {
-            ffi::PyObject_Vectorcall(
-                call_soon.as_ptr(),
-                args.as_mut_ptr().add(1),
-                2 | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
-                kwnames.as_ptr(),
+        call_soon
+            .bind(py)
+            .call_vectorcall_kw(
+                &[callback.bind_borrowed(py), future.as_borrowed()],
+                kwnames.bind(py),
+                &[context.bind_borrowed(py)],
             )
-        };
-        // SAFETY: `PyObject_Vectorcall` returns a new reference or null with an error set.
-        unsafe { Bound::from_owned_ptr_or_err(py, result) }.map(drop)
+            .map(drop)
     }
 }
 
