@@ -16,7 +16,7 @@ from jinja2 import (
 )
 
 import jinja2_htmlmin
-from jinja2_htmlmin import _restore_placeholders, minify_loader
+from jinja2_htmlmin import _restore_placeholders_checked, minify_loader
 
 
 def render_template(source: str, **context: object) -> str:
@@ -110,11 +110,13 @@ def test_entity_decoded_current_placeholder_collision_is_preserved(monkeypatch):
 def test_placeholder_index_is_not_limited_to_five_digits():
     lookup = [''] * 100_001
     lookup[100_000] = '{{ value }}'
+    prefix = 'j2h12345678`'
+    encoded = '<p>' + ''.join(f'{prefix}{i}z' for i in range(len(lookup))) + '</p>'
 
     assert (
-        _restore_placeholders(
-            '<p>j2h12345678`100000z</p>',
-            'j2h12345678`',
+        _restore_placeholders_checked(
+            encoded,
+            prefix,
             lookup,
         )
         == '<p>{{ value }}</p>'
