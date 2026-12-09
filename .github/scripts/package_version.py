@@ -172,6 +172,14 @@ def command_check_api(args: argparse.Namespace) -> None:
         ):
             continue
         if (
+            isinstance(change, griffe.ObjectRemovedBreakage)
+            and change.obj.name == '__init__'
+            and isinstance(change.obj.parent, griffe.Class)
+        ):
+            new_parent = new.get_member(change.obj.parent.path.removeprefix(f'{new.name}.'))
+            if isinstance(new_parent, griffe.Class) and '__new__' in new_parent.members:
+                continue
+        if (
             isinstance(change, griffe.ParameterChangedDefaultBreakage)
             and isinstance(change.old_value, griffe.Parameter)
             and isinstance(change.new_value, griffe.Parameter)
