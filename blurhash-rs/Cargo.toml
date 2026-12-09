@@ -1,6 +1,6 @@
 [package]
 name = "blurhash_rs"
-version = "3.0.2"
+version = "3.0.3"
 edition.workspace = true
 license = "Apache-2.0 OR MIT"
 publish.workspace = true
