@@ -5,7 +5,6 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use pyo3::exceptions::{PyModuleNotFoundError, PyOverflowError, PyTypeError};
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyModule, PyTuple};
@@ -150,16 +149,7 @@ enum PyArrowInputKind {
 /// Looking there avoids importing an optional dependency merely to inspect a
 /// foreign Arrow-C provider.
 fn loaded_pyarrow_module(py: Python<'_>) -> PyResult<Option<Bound<'_, PyModule>>> {
-    let name = pyo3::intern!(py, "pyarrow");
-    // SAFETY: the name is live and the interpreter attached. The API returns a
-    // new reference, or NULL for either absence or a pending Python error.
-    let module =
-        unsafe { Bound::from_owned_ptr_or_opt(py, ffi::PyImport_GetModule(name.as_ptr())) };
-    match module {
-        Some(module) if module.is_none() => Ok(None),
-        Some(module) => Ok(Some(module.cast_into()?)),
-        None => PyErr::take(py).map_or(Ok(None), Err),
-    }
+    PyModule::get_loaded(py, pyo3::intern!(py, "pyarrow"))
 }
 
 fn pyarrow_input_kind(

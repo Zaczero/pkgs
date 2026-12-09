@@ -167,10 +167,14 @@ def _compare(
         ]
     if any(token.startswith('**') for token, _ in rust):
         # Rust **kwargs hides the exposed keyword names, but the Python syntax
-        # of their manual presentation must still match fixed leading params
-        # (positional-only markers, positional names, and fixed defaults).
-        kw_index = next(i for i, (token, _) in enumerate(rust) if token.startswith('**'))
-        rust_fixed = rust[:kw_index]
+        # of their manual presentation must still match fixed leading params up
+        # to the first variadic marker (*args or **kwargs).
+        var_index = next(
+            i
+            for i, (token, _) in enumerate(rust)
+            if token.startswith('**') or (token.startswith('*') and token != '*')
+        )
+        rust_fixed = rust[:var_index]
         if rust_fixed and rust_fixed[-1][0] == '*':
             rust_fixed = rust_fixed[:-1]
         text_fixed = text[: len(rust_fixed)]

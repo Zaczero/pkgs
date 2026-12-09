@@ -342,6 +342,59 @@ fn encode_layer_py(
     encode_named_layer(py, name, &layer)
 }
 
+#[pyfunction(name = "_mvt_encode_layers")]
+fn encode_layers_py(py: Python<'_>, layers: &Bound<'_, PyAny>) -> PyResult<Py<PyBytes>> {
+    let mut encoded: Vec<(String, std::sync::Arc<wire::Layer>)> = Vec::new();
+    for item in layers.try_iter()? {
+        let item = item?;
+        let entry = item.cast::<pyo3::types::PyTuple>()?;
+        match entry.len() {
+            2 => {
+                let name: String = entry.get_item(0)?.extract()?;
+                let payload_obj = entry.get_item(1)?;
+                let payload = payload_obj.cast::<MVTLayerPayload>()?.get();
+                encoded.push((name, std::sync::Arc::clone(&payload.0)));
+            },
+            5 => {
+                let name: String = entry.get_item(0)?.extract()?;
+                let geometries = entry.get_item(1)?.cast::<PyGeometryArray>()?.clone();
+                let properties = entry.get_item(2)?.cast::<FeaturePropertyRows>()?.clone();
+                let ids = entry.get_item(3)?;
+                let extent: u32 = entry.get_item(4)?.extract()?;
+                let layer = encode_layer(py, &name, geometries.get(), &properties, &ids, extent)?;
+                encoded.push((name, std::sync::Arc::new(layer)));
+            },
+            _ => {
+                return Err(PyTypeError::new_err(
+                    "each MVT layer spec must be (name, payload) or (name, geometries, properties, ids, extent)",
+                ));
+            },
+        }
+    }
+    let mut total_len = 0_usize;
+    for (name, layer) in &encoded {
+        let len = layer.named(name).encoded_len();
+        total_len = total_len
+            .checked_add(len)
+            .ok_or_else(|| PyOverflowError::new_err("MVT tile length overflows"))?;
+    }
+    PyBytes::new_with(py, total_len, |buffer| {
+        py.detach(|| {
+            let mut rest = &mut buffer[..];
+            for (name, layer) in &encoded {
+                let tile = layer.named(name);
+                let len = tile.encoded_len();
+                let (head, tail) = rest.split_at_mut(len);
+                let mut dst = head;
+                tile.encode(&mut dst);
+                rest = tail;
+            }
+        });
+        py.check_signals()
+    })
+    .map(Bound::unbind)
+}
+
 fn encode_named_layer(py: Python<'_>, name: &str, layer: &wire::Layer) -> PyResult<Py<PyBytes>> {
     let tile = layer.named(name);
     PyBytes::new_with(py, tile.encoded_len(), |mut buffer| {
@@ -358,7 +411,7 @@ fn encode_named_layer(py: Python<'_>, name: &str, layer: &wire::Layer) -> PyResu
     name = "_MVTLayerPayload",
     module = "gometry._lib"
 )]
-struct MVTLayerPayload(wire::Layer);
+struct MVTLayerPayload(std::sync::Arc<wire::Layer>);
 
 #[pymethods]
 impl MVTLayerPayload {
@@ -375,7 +428,8 @@ fn layer_payload_py(
     ids: &Bound<'_, PyAny>,
     extent: u32,
 ) -> PyResult<MVTLayerPayload> {
-    encode_layer(py, "", geometries.get(), properties, ids, extent).map(MVTLayerPayload)
+    encode_layer(py, "", geometries.get(), properties, ids, extent)
+        .map(|layer| MVTLayerPayload(std::sync::Arc::new(layer)))
 }
 
 #[pyfunction(name = "_mvt_decode_local")]
@@ -505,6 +559,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     pyo3_extra::add_functions!(
         module;
         encode_layer_py,
+        encode_layers_py,
         layer_payload_py,
         decode_local,
         validate_inputs,

@@ -31,7 +31,7 @@ from gometry._lib import (
     Tile,
     _FeaturePropertyRows,
     _mvt_decode_local,
-    _mvt_encode_layer,
+    _mvt_encode_layers,
     _mvt_layer_payload,
     _mvt_prepare_grid,
     _mvt_validate_inputs,
@@ -1082,7 +1082,16 @@ def to_mvt(
         )
     if options and any(isinstance(value, MVTSource) for value in layers.values()):
         raise TypeError('source layers do not accept common preparation settings')
-    parts = []
+    specs: list[
+        tuple[str, _MVTLayerPayload]
+        | tuple[
+            str,
+            GeometryArray[Geometry | None],
+            _FeaturePropertyRows,
+            Sequence[Any],
+            int,
+        ]
+    ] = []
     seen = set()
     for name, value in layers.items():
         if not isinstance(name, str):
@@ -1107,11 +1116,11 @@ def to_mvt(
         else:
             raise TypeError('choose exactly one tile or frame')
         if type(value) is MVTLayer and value._payload is not None:
-            parts.append(value._payload.encode(name))
+            specs.append((name, value._payload))
             continue
         features = value.features
-        parts.append(
-            _mvt_encode_layer(
+        specs.append(
+            (
                 name,
                 features.geometries,
                 features._properties,
@@ -1119,7 +1128,7 @@ def to_mvt(
                 value.extent,
             )
         )
-    return b''.join(parts)
+    return _mvt_encode_layers(specs)
 
 
 def _tile_block_regions(

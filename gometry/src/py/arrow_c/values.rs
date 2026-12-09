@@ -14,8 +14,8 @@ use pyo3::exceptions::{PyIndexError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyTuple};
 
-use super::admitted::{AdmittedArrowSchema, AdmittedDictionary, MovedArrowShell};
-use super::{ArrowArray, ArrowSchema, array_capsule_name, capsule_pointer, schema_capsule_name};
+use super::admitted::{AdmittedArrowSchema, AdmittedDictionary};
+use super::{ArrowArray, ArrowSchema, array_capsule_name, schema_capsule_name};
 use crate::py::arrow::arrow_import_error;
 use crate::py::errors::GeometryError;
 use crate::py::support::gometry_lib_module;
@@ -419,15 +419,11 @@ impl OwnedArrowArray {
     }
 }
 
-#[pyfunction(name = "_snapshot_arrow_array")]
-pub(crate) fn snapshot_arrow_array(
+pub(crate) fn snapshot_arrow_array_data_from_callable(
     py: Python<'_>,
-    value: &Bound<'_, PyAny>,
-) -> PyResult<Py<OwnedArrowArray>> {
-    if let Ok(owned) = value.cast::<OwnedArrowArray>() {
-        return Ok(owned.clone().unbind());
-    }
-    let capsules = value.call_method1(pyo3::intern!(py, "__arrow_c_array__"), (py.None(),))?;
+    export_array: &Bound<'_, PyAny>,
+) -> PyResult<(Arc<AdmittedArrowSchema>, ArrayData)> {
+    let capsules = export_array.call1((py.None(),))?;
     let capsules = capsules.cast::<PyTuple>()?;
     if capsules.len() != 2 {
         return Err(PyTypeError::new_err(
@@ -436,13 +432,10 @@ pub(crate) fn snapshot_arrow_array(
     }
     let schema_capsule = capsules.get_item(0)?;
     let array_capsule = capsules.get_item(1)?;
-    let schema = capsule_pointer::<ArrowSchema>(&schema_capsule, schema_capsule_name())?;
-    let array = capsule_pointer::<ArrowArray>(&array_capsule, array_capsule_name())?;
-    // SAFETY: named live capsules transfer each shell exactly once. The guards
-    // remain attached and non-Send until all foreign buffers have been copied.
-    let schema = unsafe { MovedArrowShell::take(schema) }?;
-    // SAFETY: the array capsule is live and has not been consumed.
-    let array = unsafe { MovedArrowShell::take(array) }?;
+    let schema =
+        super::admitted::take_arrow_capsule::<ArrowSchema>(&schema_capsule, schema_capsule_name())?;
+    let array =
+        super::admitted::take_arrow_capsule::<ArrowArray>(&array_capsule, array_capsule_name())?;
     // SAFETY: the moved shell pins the complete schema during owned capture.
     let admitted = unsafe { AdmittedArrowSchema::capture_values(&schema) }?;
     let data_type = DataType::try_from(&export_schema(&admitted, false)?)
@@ -452,10 +445,20 @@ pub(crate) fn snapshot_arrow_array(
         .map_err(arrow_import_error)?;
     drop(array);
     drop(schema);
-    Py::new(py, OwnedArrowArray {
-        schema: Arc::new(admitted),
-        data,
-    })
+    Ok((Arc::new(admitted), data))
+}
+
+#[pyfunction(name = "_snapshot_arrow_array")]
+pub(crate) fn snapshot_arrow_array(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<Py<OwnedArrowArray>> {
+    if let Ok(owned) = value.cast::<OwnedArrowArray>() {
+        return Ok(owned.clone().unbind());
+    }
+    let export_array = value.getattr(pyo3::intern!(py, "__arrow_c_array__"))?;
+    let (schema, data) = snapshot_arrow_array_data_from_callable(py, &export_array)?;
+    Py::new(py, OwnedArrowArray { schema, data })
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -471,6 +474,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::py::arrow_c::MovedArrowShell;
 
     fn schema(format: &str, name: &str) -> AdmittedArrowSchema {
         AdmittedArrowSchema {

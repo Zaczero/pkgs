@@ -26,6 +26,28 @@ pub(crate) fn to_wkb(shape: &Shape, crs: Option<&str>, include_srid: bool) -> Re
     to_wkb_with_srid_selection(shape, crs, selection, None)
 }
 
+/// Resolved WKB/EWKB preflight result (exact byte length and optional SRID) so
+/// callers can allocate the exact destination buffer (for example `PyBytes`)
+/// before serializing into it without an intermediate `Vec<u8>`.
+pub(crate) fn preflight_wkb_with_srid_selection(
+    shape: &Shape,
+    crs: Option<&str>,
+    selection: SridSelection,
+    namespace: Option<&DestinationCrs>,
+) -> Result<(Option<u32>, usize)> {
+    let srid = resolve_output_srid(crs, selection, namespace, "EWKB")?;
+    let preflight = preflight_wkb(shape, srid.is_some(), 0)?;
+    Ok((srid, preflight.length))
+}
+
+/// Serialize a shape previously validated by `preflight_wkb_with_srid_selection`
+/// directly into an exact-sized output slice.
+pub(crate) fn write_wkb_into_slice_prechecked(shape: &Shape, srid: Option<u32>, out: &mut [u8]) {
+    let mut sink = SliceSink { rest: out };
+    WkbShape::classify(shape).write(&mut sink, srid);
+    debug_assert!(sink.rest.is_empty());
+}
+
 pub(crate) fn to_wkb_with_srid_selection(
     shape: &Shape,
     crs: Option<&str>,
@@ -53,13 +75,37 @@ pub(crate) fn write_wkb_to_srid(out: &mut Vec<u8>, shape: &Shape, srid: Option<u
     Ok(())
 }
 
+trait WkbSink {
+    fn extend_bytes(&mut self, bytes: &[u8]);
+}
+
+impl WkbSink for Vec<u8> {
+    #[inline]
+    fn extend_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+struct SliceSink<'a> {
+    rest: &'a mut [u8],
+}
+
+impl WkbSink for SliceSink<'_> {
+    #[inline]
+    fn extend_bytes(&mut self, bytes: &[u8]) {
+        let (head, tail) = std::mem::take(&mut self.rest).split_at_mut(bytes.len());
+        head.copy_from_slice(bytes);
+        self.rest = tail;
+    }
+}
+
 struct WkbPreflight<'a> {
     geometry: WkbShape<'a>,
     length: usize,
 }
 
 impl WkbPreflight<'_> {
-    fn write(self, out: &mut Vec<u8>, srid: Option<u32>) {
+    fn write<S: WkbSink>(self, out: &mut S, srid: Option<u32>) {
         self.geometry.write(out, srid);
     }
 }
@@ -78,7 +124,7 @@ fn preflight_wkb(shape: &Shape, srid: bool, existing_len: usize) -> Result<WkbPr
     Ok(WkbPreflight { geometry, length })
 }
 
-fn write_xy_columns(out: &mut Vec<u8>, xs: &[f64], ys: &[f64]) {
+fn write_xy_columns<S: WkbSink>(out: &mut S, xs: &[f64], ys: &[f64]) {
     let mut buf = [[0_u8; 16]; 64];
     let (x_chunks, x_rem) = xs.as_chunks::<64>();
     let (y_chunks, y_rem) = ys.as_chunks::<64>();
@@ -88,18 +134,18 @@ fn write_xy_columns(out: &mut Vec<u8>, xs: &[f64], ys: &[f64]) {
             lo.copy_from_slice(&x.to_le_bytes());
             hi.copy_from_slice(&y.to_le_bytes());
         }
-        out.extend_from_slice(buf.as_flattened());
+        out.extend_bytes(buf.as_flattened());
     }
     for (&x, &y) in std::iter::zip(x_rem, y_rem) {
         let mut slot = [0_u8; 16];
         let (lo, hi) = slot.split_at_mut(8);
         lo.copy_from_slice(&x.to_le_bytes());
         hi.copy_from_slice(&y.to_le_bytes());
-        out.extend_from_slice(&slot);
+        out.extend_bytes(&slot);
     }
 }
 
-fn write_xyz_columns(out: &mut Vec<u8>, xs: &[f64], ys: &[f64], third: &[f64]) {
+fn write_xyz_columns<S: WkbSink>(out: &mut S, xs: &[f64], ys: &[f64], third: &[f64]) {
     let mut buf = [[0_u8; 24]; 32];
     let (x_chunks, x_rem) = xs.as_chunks::<32>();
     let (y_chunks, y_rem) = ys.as_chunks::<32>();
@@ -114,7 +160,7 @@ fn write_xyz_columns(out: &mut Vec<u8>, xs: &[f64], ys: &[f64], third: &[f64]) {
             mid.copy_from_slice(&y.to_le_bytes());
             hi.copy_from_slice(&t.to_le_bytes());
         }
-        out.extend_from_slice(buf.as_flattened());
+        out.extend_bytes(buf.as_flattened());
     }
     for ((&x, &y), &t) in std::iter::zip(std::iter::zip(x_rem, y_rem), t_rem) {
         let mut slot = [0_u8; 24];
@@ -123,11 +169,11 @@ fn write_xyz_columns(out: &mut Vec<u8>, xs: &[f64], ys: &[f64], third: &[f64]) {
         lo.copy_from_slice(&x.to_le_bytes());
         mid.copy_from_slice(&y.to_le_bytes());
         hi.copy_from_slice(&t.to_le_bytes());
-        out.extend_from_slice(&slot);
+        out.extend_bytes(&slot);
     }
 }
 
-fn write_xyzm_columns(out: &mut Vec<u8>, xs: &[f64], ys: &[f64], zs: &[f64], ms: &[f64]) {
+fn write_xyzm_columns<S: WkbSink>(out: &mut S, xs: &[f64], ys: &[f64], zs: &[f64], ms: &[f64]) {
     let mut buf = [[0_u8; 32]; 32];
     let (x_chunks, x_rem) = xs.as_chunks::<32>();
     let (y_chunks, y_rem) = ys.as_chunks::<32>();
@@ -149,7 +195,7 @@ fn write_xyzm_columns(out: &mut Vec<u8>, xs: &[f64], ys: &[f64], zs: &[f64], ms:
             z_dst.copy_from_slice(&z.to_le_bytes());
             m_dst.copy_from_slice(&m.to_le_bytes());
         }
-        out.extend_from_slice(buf.as_flattened());
+        out.extend_bytes(buf.as_flattened());
     }
     for (((&x, &y), &z), &m) in
         std::iter::zip(std::iter::zip(std::iter::zip(x_rem, y_rem), z_rem), m_rem)
@@ -162,12 +208,12 @@ fn write_xyzm_columns(out: &mut Vec<u8>, xs: &[f64], ys: &[f64], zs: &[f64], ms:
         y_dst.copy_from_slice(&y.to_le_bytes());
         z_dst.copy_from_slice(&z.to_le_bytes());
         m_dst.copy_from_slice(&m.to_le_bytes());
-        out.extend_from_slice(&slot);
+        out.extend_bytes(&slot);
     }
 }
 
-fn write_columns(
-    out: &mut Vec<u8>,
+fn write_columns<S: WkbSink>(
+    out: &mut S,
     xs: &[f64],
     ys: &[f64],
     zs: Option<&[f64]>,
@@ -177,22 +223,12 @@ fn write_columns(
     debug_assert_eq!(ys.len(), count);
     debug_assert!(zs.is_none_or(|z| z.len() == count));
     debug_assert!(ms.is_none_or(|m| m.len() == count));
-    let dimension = match (zs.is_some(), ms.is_some()) {
-        (false, false) => 2,
-        (true, false) | (false, true) => 3,
-        (true, true) => 4,
-    };
-    // Preflight has already checked and reserved the complete output.
-    let byte_len = count.wrapping_mul(dimension).wrapping_mul(size_of::<f64>());
-    let expected_end = out.len().wrapping_add(byte_len);
-    debug_assert!(out.capacity().saturating_sub(out.len()) >= byte_len);
     match (zs, ms) {
         (None, None) => write_xy_columns(out, xs, ys),
         (Some(zs), None) => write_xyz_columns(out, xs, ys, zs),
         (None, Some(ms)) => write_xyz_columns(out, xs, ys, ms),
         (Some(zs), Some(ms)) => write_xyzm_columns(out, xs, ys, zs, ms),
     }
-    debug_assert_eq!(out.len(), expected_end);
 }
 
 /// One geometry's complete WKB classification. Size calculation and writing
@@ -378,7 +414,7 @@ impl<'a> WkbShape<'a> {
         Ok(WkbWidth::Exact(header).checked_add(self.body.encoded_len(self.axes, memo)?))
     }
 
-    fn write(self, out: &mut Vec<u8>, srid: Option<u32>) {
+    fn write<S: WkbSink>(self, out: &mut S, srid: Option<u32>) {
         write_wkb_header(out, self.kind, self.axes, srid);
         self.body.write(out, self.axes);
     }
@@ -458,7 +494,7 @@ impl WkbBody<'_> {
         }
     }
 
-    fn write(self, out: &mut Vec<u8>, axes: CoordinateAxes) {
+    fn write<S: WkbSink>(self, out: &mut S, axes: CoordinateAxes) {
         match self {
             Self::Point(point) => {
                 write_point(out, point, axes);
@@ -472,7 +508,7 @@ impl WkbBody<'_> {
                     match member {
                         MultiMember::Empty => {
                             for _ in 0..wkb_dimension(axes) {
-                                out.extend_from_slice(&f64::NAN.to_le_bytes());
+                                out.extend_bytes(&f64::NAN.to_le_bytes());
                             }
                         },
                         MultiMember::Value(index) => {
@@ -519,7 +555,7 @@ impl WkbBody<'_> {
                 // header's axes declare (2 for XY, 3 for Z/M, 4 for ZM) —
                 // symmetric with the reader's `wkb_point_is_empty`.
                 for _ in 0..wkb_dimension(axes) {
-                    out.extend_from_slice(&f64::NAN.to_le_bytes());
+                    out.extend_bytes(&f64::NAN.to_le_bytes());
                 }
             },
             Self::EmptyMultiPoint
@@ -609,27 +645,28 @@ fn wkb_polygon_body_len(polygon: &Polygon, axes: CoordinateAxes) -> Result<WkbWi
     })
 }
 
-fn write_count(out: &mut Vec<u8>, count: usize) {
+fn write_count<S: WkbSink>(out: &mut S, count: usize) {
     write_u32(
         out,
         u32::try_from(count).expect("WKB count was checked during preflight"),
     );
 }
 
-fn write_wkb_header(
-    out: &mut Vec<u8>,
+fn write_wkb_header<S: WkbSink>(
+    out: &mut S,
     kind: GeometryKind,
     axes: CoordinateAxes,
     srid: Option<u32>,
 ) {
-    ::wkb::Prefix {
+    let header = ::wkb::Prefix {
         order: ::wkb::ByteOrder::LittleEndian,
         ty: ::wkb::TypeWord::new(wire_kind(kind), axes.has_z(), axes.has_m(), srid.is_some()),
     }
-    .write(out, srid);
+    .encode(srid);
+    out.extend_bytes(header.as_slice());
 }
 
-fn write_wkb_polygon(out: &mut Vec<u8>, polygon: &Polygon, axes: CoordinateAxes) {
+fn write_wkb_polygon<S: WkbSink>(out: &mut S, polygon: &Polygon, axes: CoordinateAxes) {
     write_count(out, polygon.rings().len());
     for (index, ring) in polygon.rings().enumerate() {
         if polygon.ring_interior(index) == Some(SurfaceSide::Right) {
@@ -644,8 +681,8 @@ fn write_wkb_polygon(out: &mut Vec<u8>, polygon: &Polygon, axes: CoordinateAxes)
 }
 
 /// Write one counted coordinate run after the WKB sizing preflight.
-fn write_wkb_sequence<C: Coordinates + ?Sized>(
-    out: &mut Vec<u8>,
+fn write_wkb_sequence<S: WkbSink, C: Coordinates + ?Sized>(
+    out: &mut S,
     points: &C,
     axes: CoordinateAxes,
 ) {
@@ -661,19 +698,19 @@ fn write_wkb_sequence<C: Coordinates + ?Sized>(
 }
 
 /// Write one vertex under axes already proven to match the point.
-fn write_point(out: &mut Vec<u8>, point: Point, axes: CoordinateAxes) {
-    out.extend_from_slice(&point.x.to_le_bytes());
-    out.extend_from_slice(&point.y.to_le_bytes());
+fn write_point<S: WkbSink>(out: &mut S, point: Point, axes: CoordinateAxes) {
+    out.extend_bytes(&point.x.to_le_bytes());
+    out.extend_bytes(&point.y.to_le_bytes());
     if axes.has_z() {
-        out.extend_from_slice(&point.z().expect("WKB Z axis was preflighted").to_le_bytes());
+        out.extend_bytes(&point.z().expect("WKB Z axis was preflighted").to_le_bytes());
     }
     if axes.has_m() {
-        out.extend_from_slice(&point.m().expect("WKB M axis was preflighted").to_le_bytes());
+        out.extend_bytes(&point.m().expect("WKB M axis was preflighted").to_le_bytes());
     }
 }
 
-fn write_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
+fn write_u32<S: WkbSink>(out: &mut S, value: u32) {
+    out.extend_bytes(&value.to_le_bytes());
 }
 
 fn checked_len(value: usize) -> Result<u32> {

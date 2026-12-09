@@ -28,7 +28,6 @@ pub(crate) fn numpy_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
 pub(crate) fn parse_numpy_dtype<'py>(
     dtype: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyArrayDescr>> {
-    debug_assert!(!dtype.is_none());
     PyArrayDescr::new(dtype.py(), dtype)
 }
 
@@ -54,6 +53,9 @@ pub(crate) fn reject_fixed_width_binary_array(
     value: &Bound<'_, PyAny>,
     hint: &str,
 ) -> PyResult<()> {
+    if PyModule::get_loaded(value.py(), pyo3::intern!(value.py(), "numpy"))?.is_none() {
+        return Ok(());
+    }
     if let Ok(array) = value.cast::<PyUntypedArray>()
         && matches!(array.dtype().kind(), b'S' | b'V')
     {
@@ -105,6 +107,9 @@ pub(crate) fn require_aligned_numpy<'py, T: Element>(
 pub(crate) fn reject_masked_array(value: &Bound<'_, PyAny>) -> PyResult<()> {
     static MASKED_ARRAY: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
+    if PyModule::get_loaded(value.py(), pyo3::intern!(value.py(), "numpy"))?.is_none() {
+        return Ok(());
+    }
     // Fast path: an exact `numpy.ndarray` is never a `MaskedArray` subclass,
     // avoiding both refcount traffic and importing `numpy.ma`.
     if value.cast_exact::<numpy::PyUntypedArray>().is_ok()
@@ -149,10 +154,7 @@ pub(crate) fn requested_dtype<'py>(
     py: Python<'py>,
     dtype: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyArrayDescr>>> {
-    dtype
-        .filter(|value| !value.is_none())
-        .map(|value| PyArrayDescr::new(py, value))
-        .transpose()
+    dtype.map_or_else(|| Ok(None), |value| PyArrayDescr::from_object_opt(py, value))
 }
 
 pub(crate) fn optional_float64_array(

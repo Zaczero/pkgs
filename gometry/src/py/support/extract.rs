@@ -12,7 +12,7 @@ use crate::py::support::{
     Bound, GeoJsonDecodeContext, GeometryInput, InvalidGeometryError, Py, PyAny, PyAnyMethods as _,
     PyErr, PyGeometry, PyGeometryArray, PyResult, PyTypeError, Python, Space, Value,
     classify_input, coerce_geometry, exact_geometry, float_values_at_most, float_values_exact,
-    is_mapping_like, is_py_bytes_or_bytearray, note_array_row, parse_geojson_geometry_value,
+    is_mapping_like, is_py_bytes_or_bytearray, note_array_row,
 };
 
 pub(crate) fn point_xy(shape: &Shape) -> PyResult<(f64, f64)> {
@@ -230,13 +230,14 @@ pub(crate) fn own_geometry_item(
             },
         ));
     }
-    if is_mapping_like(item)?
-        || item
-            .getattr_opt(pyo3::intern!(item.py(), "__geo_interface__"))?
-            .is_some()
-    {
-        return Ok(OwnedGeometryItem::GeoJson(parse_geojson_geometry_value(
+    if is_mapping_like(item)? {
+        return Ok(OwnedGeometryItem::GeoJson(super::geojson::parse_geojson_geometry_mapping(
             item,
+        )?));
+    }
+    if let Some(interface) = item.getattr_opt(pyo3::intern!(item.py(), "__geo_interface__"))? {
+        return Ok(OwnedGeometryItem::GeoJson(super::geojson::parse_geojson_geometry_mapping(
+            &interface,
         )?));
     }
     // Preserve the existing type error for strings and unsupported values.

@@ -936,8 +936,8 @@ pub(crate) use geojson::{
     parse_geojson_str_streaming,
 };
 pub(crate) use wkb::{
-    parse_wkb, parse_wkb_with_namespace, to_wkb, to_wkb_with_srid_selection, wkb_len,
-    write_wkb_to_srid,
+    parse_wkb, parse_wkb_with_namespace, preflight_wkb_with_srid_selection, to_wkb, wkb_len,
+    write_wkb_into_slice_prechecked, write_wkb_to_srid,
 };
 pub(crate) use wkt::{
     WktNumberFormat, classify_wkt_type_token, parse_wkt, to_wkt_display, to_wkt_preview,

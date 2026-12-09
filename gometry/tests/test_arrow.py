@@ -4202,3 +4202,47 @@ def test_geoarrow_xy_closed_2d_polygon_unaffected() -> None:
     arr = arrow_geometries(_geoarrow_polygon_array(closed_2d, axes='xy'))
     assert arr.to_wkt() == ['POLYGON ((0 0, 1 0, 0 1, 0 0))']
     assert pickle.loads(pickle.dumps(arr)).to_wkt() == arr.to_wkt()
+
+
+def test_from_wkb_accepts_arrow_stream_and_preserves_batch_srid_rules() -> None:
+    class _StreamOnly:
+        __slots__ = ('_obj',)
+
+        def __init__(self, obj: object) -> None:
+            self._obj = obj
+
+        def __arrow_c_stream__(self, requested_schema=None):
+            return self._obj.__arrow_c_stream__(requested_schema)
+
+    p1 = gm.Point(1, 2, space=gm.Space(crs=4326)).to_wkb(srid='auto')
+    p2 = gm.Point(3, 4, space=gm.Space(crs=4326)).to_wkb(srid='auto')
+    chunked = pa.chunked_array([
+        pa.array([p1, None], type=pa.binary()),
+        pa.array([p2], type=pa.binary()),
+    ])
+    # Direct ChunkedArray and stream-only Arrow C wrapper take the same typed lane.
+    for source in (chunked, _StreamOnly(chunked)):
+        arr = gm.from_wkb(source)
+        assert arr.to_wkt() == ['POINT (1 2)', None, 'POINT (3 4)']
+        assert arr.crs == gm.CRS(4326)
+
+    # Cross-batch SRID conflicts must still fail on the shared SridFrameAdmission.
+    p_other = gm.Point(5, 6, space=gm.Space(crs=3857)).to_wkb(srid='auto')
+    mixed = pa.chunked_array([
+        pa.array([p1], type=pa.binary()),
+        pa.array([p_other], type=pa.binary()),
+    ])
+    with pytest.raises(gm.CRSError):
+        gm.from_wkb(_StreamOnly(mixed))
+
+    # Non-binary Arrow stream is rejected before decoding.
+    non_binary = pa.chunked_array([pa.array(['POINT (1 2)'], type=pa.string())])
+    with pytest.raises(TypeError, match='binary WKB'):
+        gm.from_wkb(_StreamOnly(non_binary))
+
+    # GeoArrow extension stream is rejected instead of silently discarding metadata.
+    geo_stream = _StreamOnly(
+        pa.chunked_array([gm.GeometryArray([gm.Point(1, 2)]).to_arrow(encoding='wkb')])
+    )
+    with pytest.raises(TypeError, match='from_arrow'):
+        gm.from_wkb(geo_stream)

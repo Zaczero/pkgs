@@ -847,3 +847,41 @@ def test_mixed_multipolygon_ring_axes_reject_all_geojson_readers() -> None:
             lambda data=data: gm.from_geojson(data, crs=None, as_features=True),
             '$.geometry.coordinates[0][1]',
         )
+
+
+def test_geo_interface_property_is_read_once_across_entry_points() -> None:
+    """__geo_interface__ descriptors must be evaluated once per admission."""
+
+    class OneShotPoint:
+        def __init__(self, x: float) -> None:
+            self.x = x
+            self.reads = 0
+
+        @property
+        def __geo_interface__(self) -> dict[str, object]:
+            self.reads += 1
+            if self.reads > 1:
+                raise AssertionError('__geo_interface__ was read more than once')
+            return {'type': 'Point', 'coordinates': [self.x, 2.0]}
+
+    p1 = OneShotPoint(1.0)
+    assert gm.from_geojson(p1).to_wkt() == 'POINT (1 2)'
+    assert p1.reads == 1
+
+    p2 = OneShotPoint(2.0)
+    assert gm.GeometryArray([p2]).to_wkt() == ['POINT (2 2)']
+    assert p2.reads == 1
+
+    p3 = OneShotPoint(3.0)
+    idx = gm.SpatialIndex([p3])
+    assert idx[0].to_wkt() == 'POINT (3 2)'
+    assert p3.reads == 1
+
+    p4 = OneShotPoint(4.0)
+    assert gm.require(p4, axes='XY').to_wkt() == 'POINT (4 2)'
+    assert p4.reads == 1
+
+    p5 = OneShotPoint(1.0)
+    with pytest.raises(TypeError, match='foreign geometry'):
+        gm.intersects(gm.Point(1.0, 2.0), p5)
+    assert p5.reads <= 1

@@ -15,7 +15,9 @@ use crate::geometry::space::{
     GeometryModel, SmallerRegionAdmission, WireConvention, admit_postgis_geography_shape,
 };
 use crate::geometry::{GeometryKind, Shape};
-use crate::py::arrow_c::values::snapshot_arrow_array;
+use crate::py::arrow_c::AdmittedArrowSchema;
+use crate::py::arrow_c::table::ArrowStream;
+use crate::py::arrow_c::values::{OwnedArrowArray, snapshot_arrow_array_data_from_callable};
 use crate::py::functions::bulk_rows::{
     SridBulkImport, StreamedSridRow, batch_bulk_srid, stream_bulk_srid,
 };
@@ -544,12 +546,35 @@ pub(crate) fn from_wkb(
     let namespace = parse_srid_namespace(srids)?;
     let collect_namespace_srids = namespace.is_some();
     reject_fixed_width_binary_array(data, "use dtype=object or a list of the original WKB bytes")?;
-    if data.hasattr(pyo3::intern!(py, "__arrow_c_array__"))? && !crate::is_one_byte_buffer(data)? {
-        let column = snapshot_arrow_array(py, data)?;
+    if let Ok(owned) = data.cast::<OwnedArrowArray>() {
+        let column = owned.clone().unbind();
         let array = py
             .detach(|| decode_binary_wkb(column.get().plain_wkb_storage()?, &context, namespace))?;
         let array = apply_wire_convention_to_array(py, array, context.model, context.convention)?;
         return Ok(array.into_pyobject(py)?.unbind().into());
+    }
+    if !crate::is_one_byte_buffer(data)? {
+        if let Some(export_array) = data.getattr_opt(pyo3::intern!(py, "__arrow_c_array__"))? {
+            let (schema, storage) = snapshot_arrow_array_data_from_callable(py, &export_array)?;
+            validate_plain_wkb_schema(&schema, storage.data_type())?;
+            let storage = DetachedArrayData(storage);
+            let model = context.model;
+            let convention = context.convention;
+            let array = py.detach(move || {
+                let storage = storage;
+                decode_binary_wkb(storage.as_data(), &context, namespace)
+            })?;
+            let array =
+                apply_wire_convention_to_array(py, array, model, convention)?;
+            return Ok(array.into_pyobject(py)?.unbind().into());
+        }
+        if let Some(export_stream) = data.getattr_opt(pyo3::intern!(py, "__arrow_c_stream__"))? {
+            let array =
+                decode_binary_wkb_stream(py, &export_stream, &context, namespace)?;
+            let array =
+                apply_wire_convention_to_array(py, array, context.model, context.convention)?;
+            return Ok(array.into_pyobject(py)?.unbind().into());
+        }
     }
     let WireImportContext {
         crs: fallback,
@@ -669,77 +694,153 @@ pub(crate) fn from_wkb(
 }
 
 /// Consume owned binary buffers on the detached path; attach only for a newly used local SRID.
+struct DetachedArrayData(ArrayData);
+
+impl DetachedArrayData {
+    const fn as_data(&self) -> &ArrayData {
+        &self.0
+    }
+}
+
+// SAFETY: `ArrayData` is `Send + Sync` (checked below) and owns pure Arrow
+// buffers with no Python object references.
+unsafe impl pyo3::marker::Ungil for DetachedArrayData {}
+
+const _: fn() = || {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ArrayData>();
+};
+
+fn validate_plain_wkb_schema(
+    schema: &AdmittedArrowSchema,
+    data_type: &DataType,
+) -> PyResult<()> {
+    if schema.extension_name()?.is_some() {
+        return Err(PyTypeError::new_err(
+            "from_wkb expects a plain binary column; use from_arrow for GeoArrow extension metadata",
+        ));
+    }
+    if !matches!(
+        data_type,
+        DataType::Binary
+            | DataType::BinaryView
+            | DataType::LargeBinary
+            | DataType::FixedSizeBinary(_)
+    ) {
+        return Err(PyTypeError::new_err("expected a binary WKB column"));
+    }
+    Ok(())
+}
+
+struct WkbArrowDecoder {
+    local: bool,
+    frame: SridFrameAdmission,
+    storage: crate::array::StreamingShapes,
+    row_offset: usize,
+}
+
+impl WkbArrowDecoder {
+    fn new(context: &WireImportContext, namespace: Option<InputNamespace>, capacity: usize) -> Self {
+        let local = namespace.is_some();
+        let frame = SridFrameAdmission::with_convention(
+            context.crs.clone(),
+            None,
+            namespace,
+            context.convention,
+        );
+        Self {
+            local,
+            frame,
+            storage: crate::array::StreamingShapes::with_capacity(0, capacity),
+            row_offset: 0,
+        }
+    }
+
+    fn push_rows<'a>(&mut self, rows: impl ExactSizeIterator<Item = Option<&'a [u8]>>) -> PyResult<()> {
+        for data in rows {
+            let row_index = self.row_offset;
+            self.row_offset = self.row_offset.wrapping_add(1);
+            let Some(bytes) = data else {
+                self.storage.try_push_missing()?;
+                continue;
+            };
+            let mut admit = || -> PyResult<()> {
+                let parsed = if self.local {
+                    io::parse_wkb_with_namespace(bytes)?
+                } else {
+                    io::parse_wkb(bytes)?
+                };
+                self.frame.admit_parsed_srids(
+                    parsed.srid,
+                    parsed.namespace_srids.as_deref(),
+                    row_index,
+                    "WKB import",
+                    "EWKB SRID",
+                )?;
+                Ok(self.storage.try_push(parsed.shape)?)
+            };
+            admit().map_err(|err| crate::note_array_row(err, row_index))?;
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "every other Arrow type is equally not a WKB column"
+    )]
+    fn push_batch(&mut self, native: &ArrayData) -> PyResult<()> {
+        match native.data_type() {
+            DataType::Binary => self.push_rows(BinaryArray::from(native.clone()).iter()),
+            DataType::BinaryView => self.push_rows(BinaryViewArray::from(native.clone()).iter()),
+            DataType::LargeBinary => self.push_rows(LargeBinaryArray::from(native.clone()).iter()),
+            DataType::FixedSizeBinary(_) => {
+                self.push_rows(FixedSizeBinaryArray::from(native.clone()).iter())
+            },
+            _ => Err(PyTypeError::new_err("expected a binary WKB column")),
+        }
+    }
+
+    fn finish(self, context: &WireImportContext) -> PyResult<PyGeometryArray> {
+        let crs = self.frame.finish()?;
+        guard_epoch_frame(context.epoch, crs.as_ref())?;
+        Ok(self.storage.finish(Space::new_planar(crs, context.epoch)?)?)
+    }
+}
+
+fn decode_binary_wkb_stream(
+    py: Python<'_>,
+    export_stream: &Bound<'_, PyAny>,
+    context: &WireImportContext,
+    namespace: Option<InputNamespace>,
+) -> PyResult<PyGeometryArray> {
+    let mut stream = ArrowStream::open_from_callable(py, export_stream)?;
+    validate_plain_wkb_schema(stream.schema(), stream.data_type())?;
+    let mut decoder = WkbArrowDecoder::new(context, namespace, 0);
+    let mut batch_index = 0_usize;
+    loop {
+        crate::check_python_signals(py, batch_index)?;
+        let Some(batch) = stream.next(py)? else {
+            break;
+        };
+        let batch = DetachedArrayData(batch);
+        py.detach(|| {
+            let batch = &batch;
+            decoder.push_batch(batch.as_data())
+        })?;
+        batch_index = batch_index.wrapping_add(1);
+    }
+    decoder.finish(context)
+}
+
 /// Decode a plain Arrow binary column of WKB values, in any of Arrow's four binary layouts.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "every other Arrow type is equally not a WKB column"
-)]
 fn decode_binary_wkb(
     native: &ArrayData,
     context: &WireImportContext,
     namespace: Option<InputNamespace>,
 ) -> PyResult<PyGeometryArray> {
-    match native.data_type() {
-        DataType::Binary => {
-            decode_wkb_column(BinaryArray::from(native.clone()).iter(), context, namespace)
-        },
-        DataType::BinaryView => decode_wkb_column(
-            BinaryViewArray::from(native.clone()).iter(),
-            context,
-            namespace,
-        ),
-        DataType::LargeBinary => decode_wkb_column(
-            LargeBinaryArray::from(native.clone()).iter(),
-            context,
-            namespace,
-        ),
-        DataType::FixedSizeBinary(_) => decode_wkb_column(
-            FixedSizeBinaryArray::from(native.clone()).iter(),
-            context,
-            namespace,
-        ),
-        _ => Err(PyTypeError::new_err("expected a binary WKB column")),
-    }
-}
-
-fn decode_wkb_column<'a>(
-    rows: impl ExactSizeIterator<Item = Option<&'a [u8]>>,
-    context: &WireImportContext,
-    namespace: Option<InputNamespace>,
-) -> PyResult<PyGeometryArray> {
-    let local = namespace.is_some();
-    let mut frame = SridFrameAdmission::with_convention(
-        context.crs.clone(),
-        None,
-        namespace,
-        context.convention,
-    );
-    let mut storage = crate::array::StreamingShapes::with_capacity(0, rows.len());
-    for (index, data) in rows.enumerate() {
-        let Some(bytes) = data else {
-            storage.try_push_missing()?;
-            continue;
-        };
-        let mut admit = || -> PyResult<()> {
-            let parsed = if local {
-                io::parse_wkb_with_namespace(bytes)?
-            } else {
-                io::parse_wkb(bytes)?
-            };
-            frame.admit_parsed_srids(
-                parsed.srid,
-                parsed.namespace_srids.as_deref(),
-                index,
-                "WKB import",
-                "EWKB SRID",
-            )?;
-            Ok(storage.try_push(parsed.shape)?)
-        };
-        admit().map_err(|err| crate::note_array_row(err, index))?;
-    }
-    let crs = frame.finish()?;
-    guard_epoch_frame(context.epoch, crs.as_ref())?;
-    Ok(storage.finish(Space::new_planar(crs, context.epoch)?)?)
+    let mut decoder = WkbArrowDecoder::new(context, namespace, native.len());
+    decoder.push_batch(native)?;
+    decoder.finish(context)
 }
 
 fn parse_wkt_stream_row(text: &PyBackedStr) -> crate::error::Result<StreamedSridRow> {

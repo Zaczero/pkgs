@@ -79,17 +79,17 @@ where
 {
     let py = index.py();
     let array = index.cast::<PyUntypedArray>()?;
-    // SAFETY: `array` is a verified NumPy array and the target is a built-in dtype.
-    let ptr = unsafe {
-        numpy::PY_ARRAY_API.PyArray_CastToType(
-            py,
-            array.as_array_ptr(),
-            T::get_dtype(py).into_dtype_ptr(),
-            0,
-        )
-    };
-    // SAFETY: the C API returns a new reference or null; the helper handles both cases.
-    unsafe { Bound::from_owned_ptr_or_err(py, ptr).map(|array| array.cast_into_unchecked()) }
+    let target = T::get_dtype(py);
+    if array.dtype().is_equiv_to(&target)
+        && array.dtype().is_native_byteorder().unwrap_or(true)
+        && let Ok(typed) = array.cast::<PyArrayDyn<T>>()
+    {
+        return Ok(typed.clone());
+    }
+    let cast = array.cast_to_type(target)?;
+    cast.cast_into::<PyArrayDyn<T>>().map_err(|_| {
+        PyTypeError::new_err("NumPy cast did not produce the expected typed array")
+    })
 }
 
 pub(crate) fn numpy_integer_fancy_index<T>(

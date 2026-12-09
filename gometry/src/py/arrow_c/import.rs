@@ -3,12 +3,13 @@ use std::ptr;
 use libc::ENOMEM;
 use pyo3::exceptions::{PyOSError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyString, PyTuple};
+use pyo3::types::{PyString, PyTuple};
 
 use crate::check_python_signals;
 use crate::py::arrow::{ArrowSourceContext, NativeArrowAccumulator, arrow_import_error};
 use crate::py::arrow_c::{
     ArrowArrayStream, ArrowReleaseGuard, ArrowSchema, MovedArrowShell, NativeArrowClassification,
+    admitted,
     admit_and_classify_raw_schema, empty_array, ffi, native_arrow_batch_from_capsules,
     native_arrow_batch_from_raw_array, stream_capsule_name,
 };
@@ -23,8 +24,10 @@ pub(crate) fn geometries_from_arrow_c(
 ) -> PyResult<Option<Py<PyAny>>> {
     // Pure C export has only its exported schema; do not inspect wrapper
     // objects or globals to invent field/type conflicts.
-    if value.hasattr("__arrow_c_array__")? {
-        let capsules = value.call_method1("__arrow_c_array__", (py.None(),))?;
+    if let Some(export_array) =
+        value.getattr_opt(pyo3::intern!(py, "__arrow_c_array__"))?
+    {
+        let capsules = export_array.call1((py.None(),))?;
         let tuple = capsules.cast::<PyTuple>()?;
         if tuple.len() != 2 {
             return Err(PyTypeError::new_err(
@@ -42,12 +45,12 @@ pub(crate) fn geometries_from_arrow_c(
         )
         .map(Some);
     }
-    if value.hasattr("__arrow_c_stream__")? {
-        let capsule = value.call_method1("__arrow_c_stream__", (py.None(),))?;
-        let stream = capsule_pointer::<ArrowArrayStream>(&capsule, stream_capsule_name())?;
-        // SAFETY: `capsule_pointer` checked the stream capsule name, and the
-        // capsule keeps its stream alive while it is borrowed here.
-        return unsafe { import_stream(py, stream, context, namespace) };
+    if let Some(export_stream) =
+        value.getattr_opt(pyo3::intern!(py, "__arrow_c_stream__"))?
+    {
+        let capsule = export_stream.call1((py.None(),))?;
+        let stream = admitted::take_arrow_capsule::<ArrowArrayStream>(&capsule, stream_capsule_name())?;
+        return import_moved_stream(py, stream, context, namespace);
     }
     Ok(None)
 }
@@ -71,11 +74,12 @@ pub(crate) fn geometries_from_native_capsules_classified(
         .unbind())
 }
 
+#[cfg(test)]
 pub(crate) fn capsule_pointer<T>(
     capsule: &Bound<'_, PyAny>,
     name: *const std::ffi::c_char,
 ) -> PyResult<*mut T> {
-    if !capsule.is_instance_of::<PyCapsule>() {
+    if !capsule.is_instance_of::<pyo3::types::PyCapsule>() {
         return Err(PyTypeError::new_err("expected Arrow PyCapsule"));
     }
     // SAFETY: CPython validates the capsule name and returns the stored
@@ -146,6 +150,7 @@ unsafe fn read_metadata_len(cursor: &mut *const u8) -> PyResult<usize> {
 /// `stream` must be null or point to a writable, ABI-conforming
 /// `ArrowArrayStream` that stays valid for the duration of the call; the
 /// import takes ownership of its release callback.
+#[cfg(test)]
 pub(crate) unsafe fn import_stream(
     py: Python<'_>,
     stream: *mut ArrowArrayStream,
@@ -163,7 +168,16 @@ pub(crate) unsafe fn import_stream(
     // pointers. The original capsule remains only as an inert box whose
     // release slot is NULL, so reentrant or repeated imports cannot callback.
     // SAFETY: the same live stream; the guard above yields to the moved owner.
-    let mut stream_owner = unsafe { MovedArrowShell::take(stream) }?;
+    let stream_owner = unsafe { MovedArrowShell::take(stream) }?;
+    import_moved_stream(py, stream_owner, context, namespace)
+}
+
+fn import_moved_stream(
+    py: Python<'_>,
+    mut stream_owner: MovedArrowShell<ArrowArrayStream>,
+    context: ArrowSourceContext,
+    namespace: Option<InputNamespace>,
+) -> PyResult<Option<Py<PyAny>>> {
     let stream = stream_owner.as_mut_ptr();
     // SAFETY: a valid stream provides function pointers while unreleased.
     unsafe {

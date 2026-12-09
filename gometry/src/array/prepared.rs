@@ -183,6 +183,13 @@ struct ResolvedRowProductChunk {
     chunk: Arc<RowProductChunk>,
 }
 
+#[derive(Clone, Copy)]
+struct RowProductAddress {
+    physical: usize,
+    chunk_index: usize,
+    offset: usize,
+}
+
 /// Operation-scoped access to one logical row-product view.
 ///
 /// The owner remains shared and immutable from the operation's perspective;
@@ -389,35 +396,43 @@ impl<'a> ArrayRowOperation<'a> {
 }
 
 impl RowProductsHandle {
-    fn cell(&mut self, logical: usize) -> (&Arc<RowProductChunk>, usize) {
+    fn address(&self, logical: usize) -> RowProductAddress {
         let physical = self.selection.as_deref().physical(logical);
-        let chunk_index = physical / ROWS_PER_CHUNK;
-        if self
-            .current
-            .as_ref()
-            .is_none_or(|current| current.chunk_index != chunk_index)
-        {
-            let chunk = self.owner.cell(physical);
-            self.current = Some(ResolvedRowProductChunk { chunk_index, chunk });
+        RowProductAddress {
+            physical,
+            chunk_index: physical / ROWS_PER_CHUNK,
+            offset: physical % ROWS_PER_CHUNK,
         }
-        let current = self.current.as_ref().expect("cached chunk");
-        (&current.chunk, physical % ROWS_PER_CHUNK)
     }
 
-    fn existing_cell(&mut self, logical: usize) -> Option<(&Arc<RowProductChunk>, usize)> {
-        let physical = self.selection.as_deref().physical(logical);
-        let chunk_index = physical / ROWS_PER_CHUNK;
+    fn resolve(&mut self, logical: usize, create: bool) -> Option<(&Arc<RowProductChunk>, usize)> {
+        let addr = self.address(logical);
         if self
             .current
             .as_ref()
-            .is_none_or(|current| current.chunk_index != chunk_index)
+            .is_none_or(|current| current.chunk_index != addr.chunk_index)
         {
-            let chunk = self.owner.existing_cell(physical)?;
-            self.current = Some(ResolvedRowProductChunk { chunk_index, chunk });
+            let chunk = if create {
+                self.owner.cell(addr.physical)
+            } else {
+                self.owner.existing_cell(addr.physical)?
+            };
+            self.current = Some(ResolvedRowProductChunk {
+                chunk_index: addr.chunk_index,
+                chunk,
+            });
         }
         self.current
             .as_ref()
-            .map(|current| (&current.chunk, physical % ROWS_PER_CHUNK))
+            .map(|current| (&current.chunk, addr.offset))
+    }
+
+    fn cell(&mut self, logical: usize) -> (&Arc<RowProductChunk>, usize) {
+        self.resolve(logical, true).expect("cached chunk")
+    }
+
+    fn existing_cell(&mut self, logical: usize) -> Option<(&Arc<RowProductChunk>, usize)> {
+        self.resolve(logical, false)
     }
 
     pub(crate) fn frame_cache(&mut self, logical: usize) -> Arc<FrameDependentCaches> {

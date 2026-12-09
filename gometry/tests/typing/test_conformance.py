@@ -1535,17 +1535,17 @@ if TYPE_CHECKING:
     wkb_object_rows: npt.NDArray[np.object_] = np.array(
         [wkb_scalar_bytes, None], dtype=object
     )
-    wkb_fixed_byte_rows: npt.NDArray[np.bytes_] = np.array(
-        [wkb_scalar_bytes], dtype='S'
-    )
     reveal_type(gm.from_wkb(wkb_scalar_bytes))
     reveal_type(gm.from_wkb(wkb_scalar_array))
     reveal_type(gm.from_wkb(wkb_signed_scalar_array))
     reveal_type(gm.from_wkb(wkb_object_rows))
-    reveal_type(gm.from_wkb(wkb_fixed_byte_rows))
     reveal_type(gm.from_wkb([wkb_scalar_bytes]))
     reveal_type(gm.from_wkb([wkb_scalar_bytes, None]))
     reveal_type(gm.from_wkb(pandas_series))
+    arrow_wkb_stream: sht.SupportsArrowStream = pa.chunked_array([
+        pa.array([wkb_scalar_bytes, None], type=pa.binary())
+    ])
+    assert_type(gm.from_wkb(arrow_wkb_stream), gm.GeometryArray[gm.Geometry | None])
 
     reveal_type(gm.from_polyline('_seK_ibE'))
     reveal_type(gm.from_polyline(['_seK_ibE']))
@@ -1570,6 +1570,22 @@ if TYPE_CHECKING:
             epoch=None,
         ),
         gm.Geometry,
+    )
+    tuple_geojson_gc: sht.GeoJsonGeometryCollectionGeometry = {
+        'type': 'GeometryCollection',
+        'geometries': (planar_geojson_point,),
+    }
+    tuple_geojson_fc: sht.GeoJsonFeatureCollection = {
+        'type': 'FeatureCollection',
+        'features': ({'type': 'Feature', 'geometry': planar_geojson_point},),
+    }
+    assert_type(
+        gm.from_geojson(tuple_geojson_gc),
+        gm.Geometry,
+    )
+    assert_type(
+        gm.from_geojson(tuple_geojson_fc),
+        gm.Features,
     )
     polars_text_column: pl.Series = pl.Series('wkt', ['POINT (1 2)', None])
     arrow_binary_column: pa.Array = pa.array([wkb_scalar_bytes, None])

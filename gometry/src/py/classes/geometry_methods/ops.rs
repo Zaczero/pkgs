@@ -86,18 +86,23 @@ impl PyGeometry {
         let shape = Arc::clone(&self.shape);
         let crs = self.crs_str().map(str::to_owned);
         let space = self.frame.clone();
-        let bytes = py.detach(move || {
+        let (serialized, resolved_srid, len) = py.detach(move || -> crate::error::Result<_> {
             let serialized = convention
                 .map(|convention| prepare_admitted_wire_shape(shape.shape(), &space, convention))
                 .transpose()?;
-            io::to_wkb_with_srid_selection(
+            let (resolved_srid, len) = io::preflight_wkb_with_srid_selection(
                 serialized.as_ref().unwrap_or_else(|| shape.shape()),
                 crs.as_deref(),
                 srid,
                 namespace.as_ref(),
-            )
+            )?;
+            Ok((serialized, resolved_srid, len))
         })?;
-        Ok(PyBytes::new(py, &bytes))
+        let target = serialized.as_ref().unwrap_or_else(|| self.shape.shape());
+        PyBytes::new_with(py, len, |buffer| {
+            py.detach(|| io::write_wkb_into_slice_prechecked(target, resolved_srid, buffer));
+            Ok(())
+        })
     }
 
     pub(crate) fn to_geojson_impl(&self, py: Python<'_>) -> PyResult<String> {

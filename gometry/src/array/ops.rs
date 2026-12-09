@@ -333,7 +333,7 @@ impl PyGeometryArray {
         srid_selection: io::SridSelection,
         namespace: Option<io::DestinationCrs>,
         convention: Option<WireConvention>,
-    ) -> PyResult<Vec<Py<PyBytes>>> {
+    ) -> PyResult<Py<PyAny>> {
         // Peak-bounded WITHOUT row staging: each detached block encodes
         // borrowed row views straight into one chunk buffer (no per-row owned
         // `Shape` materialization — that staging measured 17-25% slower), and
@@ -341,6 +341,7 @@ impl PyGeometryArray {
         // buffer never holds more than ~one flush of payload. Small exports
         // take exactly one block, i.e. the classic single-buffer fast path.
         const FLUSH_BYTES: usize = 32 << 20;
+        type WkbChunk = (Vec<u8>, Vec<Option<usize>>);
         let len = self.len();
         let space = self.frame.clone();
         // An array CRS is uniform across present rows. Resolve it once, but
@@ -349,20 +350,25 @@ impl PyGeometryArray {
         // the row loop when resolution itself fails.
         let srid = self.writer_srid(srid_selection, namespace.as_ref())?;
         drop(namespace);
-        let mut output = Vec::with_capacity(len);
+        let mut output: Vec<Py<PyAny>> = Vec::with_capacity(len);
         let mut rows = self.row_operation().rows_with_missing(|| ()).enumerate();
         while rows.len() != 0 {
             let (buffer, ends) = py
                 .detach(
-                    || -> Result<(Vec<u8>, Vec<usize>), (usize, crate::error::Error)> {
+                    || -> Result<WkbChunk, (usize, crate::error::Error)> {
                         let mut buffer: Vec<u8> = Vec::new();
-                        let mut ends: Vec<usize> = Vec::new();
+                        let mut ends: Vec<Option<usize>> = Vec::new();
                         for (row, logical_row) in rows.by_ref() {
-                            if let ArrayRow::Present(view) = logical_row {
-                                write_wire_row(&mut buffer, view.row(), &space, convention, srid)
-                                    .map_err(|error| (row, error))?;
+                            match logical_row {
+                                ArrayRow::Present(view) => {
+                                    write_wire_row(&mut buffer, view.row(), &space, convention, srid)
+                                        .map_err(|error| (row, error))?;
+                                    ends.push(Some(buffer.len()));
+                                },
+                                ArrayRow::Missing { .. } => {
+                                    ends.push(None);
+                                },
                             }
-                            ends.push(buffer.len());
                             if buffer.len() >= FLUSH_BYTES {
                                 break;
                             }
@@ -373,18 +379,22 @@ impl PyGeometryArray {
                 .map_err(rows_err)?;
             let mut start = 0;
             for end in ends {
-                let bytes = PyBytes::new(
-                    py,
-                    buffer
-                        .get(start..end)
-                        .expect("WKB chunk ends match the accumulated byte buffer"),
-                )
-                .unbind();
-                start = end;
-                output.push(bytes);
+                let value = end.map_or_else(|| py.None(), |end| {
+                    let bytes = PyBytes::new(
+                        py,
+                        buffer
+                            .get(start..end)
+                            .expect("WKB chunk ends match the accumulated byte buffer"),
+                    )
+                    .into_any()
+                    .unbind();
+                    start = end;
+                    bytes
+                });
+                output.push(value);
             }
         }
-        Ok(output)
+        Ok(pyo3::types::PyList::new(py, output)?.into_any().unbind())
     }
 
     /// Admit the array's GeoJSON model after identifying unencodable Full rows.

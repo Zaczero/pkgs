@@ -21,6 +21,7 @@ pub(crate) struct PySpatialIndexIter {
     pub(super) next_handle: usize,
     pub(super) remaining: usize,
     pub(super) generation: u64,
+    pub(super) exhausted: bool,
 }
 
 #[pymethods]
@@ -50,6 +51,9 @@ impl PySpatialIndexIter {
     }
 
     fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<usize>> {
+        if self.exhausted {
+            return Ok(None);
+        }
         let index = self.source.try_borrow(py)?;
         if index.mutation_gen != self.generation {
             return Err(PyRuntimeError::new_err(
@@ -63,6 +67,7 @@ impl PySpatialIndexIter {
         }
         self.next_handle = index.rows.next_handle;
         self.remaining = 0;
+        self.exhausted = true;
         Ok(None)
     }
 }

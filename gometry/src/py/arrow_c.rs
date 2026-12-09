@@ -11,7 +11,7 @@ use std::sync::Arc;
 use pyo3::exceptions::PyOverflowError;
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyCapsule, PyTuple};
+use pyo3::types::{PyAny, PyTuple};
 
 use crate::geometry::{CoordSeq, CoordinateAxes};
 use crate::py::errors;
@@ -178,26 +178,12 @@ impl SchemaNode {
         &self,
         requested_schema: &Bound<'_, PyAny>,
     ) -> PyResult<Option<bool>> {
-        if !requested_schema.is_instance_of::<PyCapsule>() {
-            return Ok(None);
-        }
-        // SAFETY: `requested_schema` is a live Python object retained by `Bound`;
-        // PyCapsule_IsValid checks its type/name without dereferencing its payload.
-        if unsafe { ffi::PyCapsule_IsValid(requested_schema.as_ptr(), schema_capsule_name()) } == 0
-        {
-            return Ok(None);
-        }
-        // SAFETY: the capsule name proves this is a live ArrowSchema pointer.
-        let schema = unsafe {
-            ffi::PyCapsule_GetPointer(requested_schema.as_ptr(), schema_capsule_name())
-                .cast::<ArrowSchema>()
-        };
-        if schema.is_null() {
-            return Err(PyErr::fetch(requested_schema.py()));
-        }
-        // SAFETY: the borrowed capsule remains alive and its producer schema is
-        // read-only for the duration of this comparison.
-        unsafe { self.matches_schema_node(&*schema, true) }
+        let matched = admitted::with_borrowed_schema_capsule(requested_schema, |schema| {
+            // SAFETY: the borrowed capsule remains alive and unreleased under
+            // `ARROW_CAPSULE_LOCK` for the duration of this pure-C comparison.
+            unsafe { self.matches_schema_node(schema, true) }
+        })?;
+        Ok(matched.flatten())
     }
 
     /// Compare every schema field and metadata entry against an exported node.
@@ -354,13 +340,14 @@ mod release;
 mod schema;
 mod snapshot_admission;
 mod state;
-mod table;
+pub(crate) mod table;
 #[cfg(test)]
 mod tests;
 pub(crate) mod values;
 
 pub(crate) use admitted::{
-    ArrowReleaseGuard, ClassifiedGeometrySchema, MovedArrowShell, admit_and_classify_raw_schema,
+    AdmittedArrowSchema, ArrowReleaseGuard, ClassifiedGeometrySchema, MovedArrowShell,
+    admit_and_classify_raw_schema,
 };
 pub(crate) use build::{
     GometryArrowArray, GometryArrowSchema, OwnedBufferSlot, admitted_binary_array,
@@ -383,7 +370,9 @@ pub(crate) use export_plan::{
 };
 #[cfg(test)]
 pub(crate) use export_plan::{payload_events, reset_payload_events};
-pub(crate) use import::{capsule_pointer, geometries_from_arrow_c};
+#[cfg(test)]
+pub(crate) use import::capsule_pointer;
+pub(crate) use import::geometries_from_arrow_c;
 pub(crate) use native::capture::{
     native_arrow_batch_from_capsules, native_arrow_batch_from_capsules_with_classification,
     native_arrow_batch_from_raw_array,

@@ -55,4 +55,7 @@ mod read;
 mod write;
 
 pub(crate) use read::{parse_wkb, parse_wkb_with_namespace};
-pub(crate) use write::{to_wkb, to_wkb_with_srid_selection, wkb_len, write_wkb_to_srid};
+pub(crate) use write::{
+    preflight_wkb_with_srid_selection, to_wkb, wkb_len,
+    write_wkb_into_slice_prechecked, write_wkb_to_srid,
+};

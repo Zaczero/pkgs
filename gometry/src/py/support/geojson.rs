@@ -96,6 +96,7 @@ pub(crate) fn is_mapping_like(value: &Bound<'_, PyAny>) -> PyResult<bool> {
 /// ``__iter__`` / ``__getitem__``.
 pub(crate) enum ScalarOrIterator<'py> {
     Scalar,
+    GeoInterface(Bound<'py, PyAny>),
     Iterator(Bound<'py, pyo3::types::PyIterator>),
 }
 
@@ -111,11 +112,11 @@ pub(crate) fn classify_scalar_or_iterator<'py>(
     if value.cast::<PyString>().is_ok()
         || is_py_bytes_or_bytearray(value)?
         || is_mapping_like(value)?
-        || value
-            .getattr_opt(pyo3::intern!(value.py(), "__geo_interface__"))?
-            .is_some()
     {
         return Ok(ScalarOrIterator::Scalar);
+    }
+    if let Some(interface) = value.getattr_opt(pyo3::intern!(value.py(), "__geo_interface__"))? {
+        return Ok(ScalarOrIterator::GeoInterface(interface));
     }
     Ok(ScalarOrIterator::Iterator(value.try_iter()?))
 }
@@ -1184,7 +1185,7 @@ fn parse_geojson_input(
     parse_mapping(value)
 }
 
-fn parse_geojson_geometry_mapping(value: &Bound<'_, PyAny>) -> PyResult<Value> {
+pub(crate) fn parse_geojson_geometry_mapping(value: &Bound<'_, PyAny>) -> PyResult<Value> {
     if let Some(dict) = mapping_as_dict(value)? {
         return py_to_json_value_mapping(&dict, JsonProjection::Geometry, 0)
             .map_err(JsonValueError::into_geojson_py_err);

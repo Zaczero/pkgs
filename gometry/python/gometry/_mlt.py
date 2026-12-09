@@ -5,9 +5,19 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from operator import index
 from types import EllipsisType, MappingProxyType
-from typing import Any, Literal, Self, SupportsIndex, Unpack, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    Self,
+    SupportsIndex,
+    TypeAlias,
+    Unpack,
+    overload,
+)
 
 import numpy as np
+import numpy.typing as npt
 
 from gometry._lib import (
     Geometry,
@@ -44,6 +54,26 @@ from gometry._vector_tile import (
     locate_grid,
 )
 
+if TYPE_CHECKING:
+    MLTWireValue: TypeAlias = (
+        bool
+        | int
+        | float
+        | str
+        | Sequence['MLTWireValue']
+        | Mapping[str, 'MLTWireValue']
+        | None
+    )
+else:
+    MLTWireValue = Any
+
+MLTPropertyColumn: TypeAlias = Sequence[MLTWireValue] | npt.NDArray[Any]
+MLTMeasureEntry: TypeAlias = tuple[
+    Literal['vertex', 'triangle'],
+    Sequence[str | None] | npt.NDArray[Any],
+    Sequence[tuple[int, int] | None],
+]
+
 
 def _mlt_extent(width: int) -> int:
     if not (64 <= width <= 2097152 and width.bit_count() == 1):
@@ -67,9 +97,10 @@ def _readonly(array: np.ndarray) -> np.ndarray:
 
 def _aligned(values: np.ndarray, valid: np.ndarray | None) -> np.ndarray:
     if valid is None:
-        values.setflags(
-            write=False
-        )  # Owned Rust Vec, with a non-writeable buffer base.
+        if values.flags.writeable:
+            values.setflags(
+                write=False
+            )  # Owned Rust Vec, with a non-writeable buffer base.
         return values
     full = np.zeros(len(valid), dtype=values.dtype)
     full[valid] = values
@@ -341,26 +372,17 @@ class MLTLayer:
         return self._extent
 
     @property
-    def ids(self) -> np.ndarray | None:
+    def ids(self) -> npt.NDArray[np.uint64] | None:
         """Row-aligned uint64 IDs, masked for missing entries, or None without an ID column."""
         return _view(self._ids)
 
     @property
-    def properties(self) -> Mapping[str, Sequence[Any] | np.ndarray]:
+    def properties(self) -> Mapping[str, MLTPropertyColumn]:
         """Read-only feature columns. Integers remain exact, including in nullable columns."""
         return self._properties
 
     @property
-    def measures(
-        self,
-    ) -> Mapping[
-        str,
-        tuple[
-            Literal['vertex', 'triangle'],
-            Sequence[Any] | np.ndarray,
-            Sequence[tuple[int, int] | None],
-        ],
-    ]:
+    def measures(self) -> Mapping[str, MLTMeasureEntry]:
         """Named vertex or triangle values and one half-open range per feature; None means no run."""
         return MappingProxyType({
             k: (scope, _view(data), spans)
@@ -552,7 +574,7 @@ class MLTLayer:
         return len(self._topology)
 
     @property
-    def geometry_types(self) -> np.ndarray:
+    def geometry_types(self) -> npt.NDArray[np.uint8]:
         """Return a new array of the MLT geometry code for each feature."""
         return self._topology.geometry_types
 
@@ -567,32 +589,32 @@ class MLTLayer:
         return self._topology.z_axis
 
     @property
-    def vertices(self) -> np.ndarray:
+    def vertices(self) -> npt.NDArray[np.int32]:
         """Read-only signed integer XY or XYZ vertex matrix; rings omit the closing vertex."""
         return self._topology.vertices
 
     @property
-    def triangles(self) -> np.ndarray | None:
+    def triangles(self) -> npt.NDArray[np.uint32] | None:
         """Read-only triangle triples indexing vertices across the layer, or None."""
         return self._topology.triangles
 
     @property
-    def triangle_offsets(self) -> np.ndarray | None:
+    def triangle_offsets(self) -> npt.NDArray[np.uint32] | None:
         """Triangle run boundaries per polygon in tessellations, per feature in meshes."""
         return self._topology.triangle_offsets
 
     @property
-    def geometry_offsets(self) -> np.ndarray | None:
+    def geometry_offsets(self) -> npt.NDArray[np.uint32] | None:
         """Boundaries of component geometries for mixed and multipart layers, when present."""
         return self._topology.geometry_offsets
 
     @property
-    def part_offsets(self) -> np.ndarray | None:
+    def part_offsets(self) -> npt.NDArray[np.uint32] | None:
         """Ring or vertex boundaries for parts, when present. Absent for triangle-only layers."""
         return self._topology.part_offsets
 
     @property
-    def ring_offsets(self) -> np.ndarray | None:
+    def ring_offsets(self) -> npt.NDArray[np.uint32] | None:
         """Vertex boundaries of rings in the outline, when present."""
         return self._topology.ring_offsets
 
@@ -814,7 +836,7 @@ def from_mlt(
         props.update((key, _freeze_nested(rows)) for key, rows in r['nested'].items())
         measures = {}
         for k, (scope, data, spans) in r['measures'].items():
-            if isinstance(data, np.ndarray):
+            if isinstance(data, np.ndarray) and data.flags.writeable:
                 data.setflags(write=False)
             measures[k] = (scope, data, tuple(spans))
         value = MLTLayer._from_parts(
@@ -830,6 +852,60 @@ def from_mlt(
     return result[layer] if layer is not None else result
 
 
+@overload
+def to_mlt(
+    values: MLTLayer,
+    *,
+    layer: str | None = None,
+) -> bytes: ...
+@overload
+def to_mlt(
+    values: Features,
+    *,
+    layer: str,
+    tile: None = None,
+    frame: None = None,
+    z_exponent: SupportsIndex | None = None,
+    height_reference: Literal['absolute', 'relative to ground'] | None = None,
+    m_name: str | None = None,
+    extent: SupportsIndex = ...,
+) -> bytes: ...
+@overload
+def to_mlt(
+    values: Features,
+    *,
+    layer: str,
+    tile: Tile,
+    frame: None = None,
+    z_exponent: None = None,
+    height_reference: None = None,
+    m_name: None = None,
+    **options: Unpack[TileOptions],
+) -> bytes: ...
+@overload
+def to_mlt(
+    values: Features,
+    *,
+    layer: str,
+    tile: None = None,
+    frame: TileBounds,
+    z_exponent: None = None,
+    height_reference: None = None,
+    m_name: None = None,
+    **options: Unpack[TileOptions],
+) -> bytes: ...
+@overload
+def to_mlt(
+    values: Mapping[str, Features | MLTLayer],
+    *,
+    layer: None = None,
+    tile: Tile | None = None,
+    frame: TileBounds | None = None,
+    z_exponent: SupportsIndex | None = None,
+    height_reference: Literal['absolute', 'relative to ground'] | None = None,
+    m_name: str | None = None,
+    **options: Unpack[TileOptions],
+) -> bytes: ...
 def to_mlt(
     values: Features | MLTLayer | Mapping[str, Features | MLTLayer],
     *,
@@ -868,6 +944,9 @@ def to_mlt(
         floating-point value; a feature without M has a missing run. A ring
         stores its closing vertex only once. Z and M follow their vertices
         when polygon winding changes.
+    extent : int, optional
+        Horizontal tile width and height in local grid units for local
+        Features. MLT v2 requires a power of two from 64 through 2,097,152.
     **options
         XY grid settings: extent, buffer, clipping, collapse and simplification,
         as for ``mvt_prepare``. Only ``extent`` applies to local Features.

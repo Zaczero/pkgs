@@ -18,7 +18,7 @@ use super::import::{empty_schema, stream_callback_error};
 use super::schema::OwnedArrowSchema;
 use super::values::{arrow_error, export_schema, normalize_offset, snapshot};
 use super::{
-    ArrowArray, ArrowArrayStream, ArrowSchema, array_capsule_name, capsule_pointer, empty_array,
+    ArrowArray, ArrowArrayStream, ArrowSchema, array_capsule_name, empty_array,
     schema_capsule_name, stream_capsule_name,
 };
 use crate::py::arrow::arrow_import_error;
@@ -28,7 +28,7 @@ const _: () = {
     assert!(align_of::<ArrowArrayStream>() == align_of::<FFI_ArrowArrayStream>());
 };
 
-struct ArrowStream {
+pub(crate) struct ArrowStream {
     stream: FFI_ArrowArrayStream,
     schema: Arc<AdmittedArrowSchema>,
     data_type: DataType,
@@ -36,16 +36,16 @@ struct ArrowStream {
 
 impl ArrowStream {
     fn open(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let capsule = value.call_method1("__arrow_c_stream__", (py.None(),))?;
-        let source = capsule_pointer::<ArrowArrayStream>(&capsule, stream_capsule_name())?;
-        // SAFETY: the named capsule pins a live, writable Arrow stream shell.
-        if unsafe { (*source).release.is_none() } {
-            return Err(PyTypeError::new_err("Arrow stream is already released"));
-        }
+        let export_stream = value.getattr(pyo3::intern!(py, "__arrow_c_stream__"))?;
+        Self::open_from_callable(py, &export_stream)
+    }
+
+    pub(crate) fn open_from_callable(py: Python<'_>, export_stream: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let capsule = export_stream.call1((py.None(),))?;
+        let mut moved = super::admitted::take_arrow_capsule::<ArrowArrayStream>(&capsule, stream_capsule_name())?;
         // SAFETY: Arrow's FFI type has the same C layout and takes the live
-        // shell, clearing the capsule's release slot. Its Send implementation
-        // permits ownership transfer; callbacks remain serialized by PyO3.
-        let mut stream = unsafe { FFI_ArrowArrayStream::from_raw(source.cast()) };
+        // shell out of `moved`, leaving `moved`'s release slot NULL on drop.
+        let mut stream = unsafe { FFI_ArrowArrayStream::from_raw(moved.as_mut_ptr().cast()) };
         let raw = std::ptr::from_mut(&mut stream).cast::<ArrowArrayStream>();
         // SAFETY: `stream` remains live while its schema callback executes.
         unsafe {
@@ -78,7 +78,15 @@ impl ArrowStream {
         }
     }
 
-    fn next(&mut self, py: Python<'_>) -> PyResult<Option<ArrayData>> {
+    pub(crate) fn schema(&self) -> &AdmittedArrowSchema {
+        &self.schema
+    }
+
+    pub(crate) const fn data_type(&self) -> &DataType {
+        &self.data_type
+    }
+
+    pub(crate) fn next(&mut self, py: Python<'_>) -> PyResult<Option<ArrayData>> {
         let raw = std::ptr::from_mut(&mut self.stream).cast::<ArrowArrayStream>();
         // SAFETY: the stream is live and this exclusive borrow serializes calls.
         unsafe {
@@ -353,8 +361,10 @@ fn finish(
 
 #[pyfunction(name = "_snapshot_arrow_c")]
 fn snapshot_arrow_c(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-    if value.hasattr("__arrow_c_array__")? {
-        let capsules = value.call_method1("__arrow_c_array__", (py.None(),))?;
+    if let Some(export_array) =
+        value.getattr_opt(pyo3::intern!(py, "__arrow_c_array__"))?
+    {
+        let capsules = export_array.call1((py.None(),))?;
         let capsules = capsules.cast::<PyTuple>()?;
         if capsules.len() != 2 {
             return Err(PyTypeError::new_err(
@@ -363,20 +373,22 @@ fn snapshot_arrow_c(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Py<PyA
         }
         let schema_capsule = capsules.get_item(0)?;
         let array_capsule = capsules.get_item(1)?;
-        let schema_ptr = capsule_pointer::<ArrowSchema>(&schema_capsule, schema_capsule_name())?;
-        let array_ptr = capsule_pointer::<ArrowArray>(&array_capsule, array_capsule_name())?;
-        // SAFETY: named capsules carry live one-shot producer shells.
-        let schema_shell = unsafe { MovedArrowShell::take(schema_ptr) }?;
+        let schema_shell =
+            super::admitted::take_arrow_capsule::<ArrowSchema>(&schema_capsule, schema_capsule_name())?;
         let (schema, data_type) = capture_schema(&schema_shell)?;
         drop(schema_shell);
-        // SAFETY: named array capsule carries the matching live Arrow data.
-        let data = unsafe { capture_array(array_ptr, &data_type) }?;
+        let array_shell =
+            super::admitted::take_arrow_capsule::<ArrowArray>(&array_capsule, array_capsule_name())?;
+        // SAFETY: the moved shell keeps producer buffers live through snapshot.
+        let data = unsafe { super::snapshot_admission::snapshot_array(array_shell.as_ptr(), &data_type) }
+            .map_err(arrow_import_error)?;
+        drop(array_shell);
         return finish(py, schema, &data_type, vec![data]);
     }
-    if !value.hasattr("__arrow_c_stream__")? {
+    let Some(export_stream) = value.getattr_opt(pyo3::intern!(py, "__arrow_c_stream__"))? else {
         return Ok(py.None());
-    }
-    let mut stream = ArrowStream::open(py, value)?;
+    };
+    let mut stream = ArrowStream::open_from_callable(py, &export_stream)?;
     let mut batches = Vec::new();
     loop {
         crate::check_python_signals(py, batches.len())?;

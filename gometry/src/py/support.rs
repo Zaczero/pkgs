@@ -53,7 +53,7 @@ mod bounds_index;
 mod constructive;
 mod extract;
 mod frame_args;
-mod geojson;
+pub(crate) mod geojson;
 mod io_encoders;
 mod linref;
 mod nearest;

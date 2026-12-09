@@ -35,9 +35,9 @@ fn span(start: usize, length: usize, width: usize) -> Result<Range<usize>> {
 /// # Safety
 ///
 /// The producer keeps each requested buffer span readable and quiescent.
-unsafe fn copy_bytes(pointer: *const c_void, range: Range<usize>) -> Result<Buffer> {
+unsafe fn copy_bytes_vec(pointer: *const c_void, range: Range<usize>) -> Result<Vec<u8>> {
     if range.is_empty() {
-        return Ok(Buffer::from_vec(Vec::<u8>::new()));
+        return Ok(Vec::new());
     }
     if pointer.is_null() {
         return Err(Type("Arrow data buffer is null"));
@@ -45,7 +45,15 @@ unsafe fn copy_bytes(pointer: *const c_void, range: Range<usize>) -> Result<Buff
     // SAFETY: span checked the byte extent; the producer supplies its allocation.
     let bytes =
         unsafe { std::slice::from_raw_parts(pointer.cast::<u8>().add(range.start), range.len()) };
-    Ok(Buffer::from_slice_ref(bytes))
+    Ok(bytes.to_vec())
+}
+
+/// # Safety
+///
+/// The producer keeps each requested buffer span readable and quiescent.
+unsafe fn copy_bytes(pointer: *const c_void, range: Range<usize>) -> Result<Buffer> {
+    // SAFETY: forwarded from caller.
+    unsafe { copy_bytes_vec(pointer, range) }.map(Buffer::from_vec)
 }
 
 fn offsets(bytes: &Buffer, width: usize) -> Result<Vec<usize>> {
@@ -231,10 +239,12 @@ unsafe fn capture(
                     array.null_count
                 )));
             }
-            Some(NullBuffer::new(BooleanBuffer::collect_bool(
-                length,
-                |index| bits.value(index),
-            )))
+            let normalized = if offset % 8 == 0 {
+                bits
+            } else {
+                BooleanBuffer::collect_bool(length, |index| bits.value(index))
+            };
+            Some(NullBuffer::new(normalized))
         }
     } else {
         None
@@ -316,7 +326,11 @@ unsafe fn capture(
                         )
                     }?;
                     let bits = BooleanBuffer::new(bytes, offset % 8, length);
-                    BooleanBuffer::collect_bool(length, |index| bits.value(index)).into_inner()
+                    if offset % 8 == 0 {
+                        bits.into_inner()
+                    } else {
+                        BooleanBuffer::collect_bool(length, |index| bits.value(index)).into_inner()
+                    }
                 },
                 BufferSpec::VariableWidth | BufferSpec::AlwaysNull => {
                     unreachable!("variable buffers have specialized capture")
@@ -529,9 +543,8 @@ unsafe fn capture_views(
     offset: usize,
     length: usize,
 ) -> Result<Vec<Buffer>> {
-    // SAFETY: the caller retains the selected descriptor span.
-    let views = unsafe { copy_bytes(buffers[1], span(offset, length, 16)?) }?;
-    let mut descriptors = views.as_slice().to_vec();
+    // SAFETY: the caller retains the selected descriptor span; copy once directly into mutable storage.
+    let mut descriptors = unsafe { copy_bytes_vec(buffers[1], span(offset, length, 16)?) }?;
     let count = buffers.len().wrapping_sub(3);
     let sizes = *buffers.last().expect("view sizes table");
     span(0, count, 8)?;

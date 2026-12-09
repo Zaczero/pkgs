@@ -6,7 +6,7 @@ use mlt_core::{
     Decoder, Layer, MValueScope, MValues, MltError, NestedValue, ParsedLayer01, ParsedLayer02,
     ParsedProperty, Parser, PresentValues, PropValue,
 };
-use numpy::{Element, PyArray1};
+use numpy::{Element, IntoPyArray as _, PyArray1};
 use pyo3::IntoPyObjectExt as _;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
@@ -23,7 +23,7 @@ fn array<'py, T: Element + Copy>(
     py: Python<'py>,
     values: &[T],
 ) -> PyResult<Bound<'py, PyArray1<T>>> {
-    PyArray1::try_from_vec(py, values.to_vec())
+    values.to_vec().try_into_pyarray_readonly(py)
 }
 
 /// The codec retains a compact values array. A missing mask is unnecessary for a dense column.
@@ -35,7 +35,10 @@ fn nullable<'py, T: Element + Copy>(
     let mask = if col.dense_values().len() == col.feature_count() {
         py.None()
     } else {
-        PyArray1::try_from_vec(py, col.iter_optional().map(|v| v.is_some()).collect())?
+        col.iter_optional()
+            .map(|v| v.is_some())
+            .collect::<Vec<_>>()
+            .try_into_pyarray_readonly(py)?
             .into_any()
             .unbind()
     };
@@ -83,33 +86,30 @@ fn publish<'py>(
     decoder: &mut Decoder,
     features: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let output = PyDict::new(py);
     let count = base.feature_count();
     let g = base.geometry_values();
-    output.set_item("name", base.name())?;
-    output.set_item("version", if extra.is_some() { 2 } else { 1 })?;
-    output.set_item("extent", base.extent().get())?;
-    if features {
-        if extra.is_some_and(|e| !e.m_values().is_empty()) {
-            return Err(RepresentabilityError::new_err(
-                "Features cannot retain named vertex or triangle measures",
-            ));
-        }
-        output.set_item("geometry", super::topology::materialize_xy(py, g)?)?;
-        output.set_item(
-            "ids",
+    if features && extra.is_some_and(|e| !e.m_values().is_empty()) {
+        return Err(RepresentabilityError::new_err(
+            "Features cannot retain named vertex or triangle measures",
+        ));
+    }
+    let (geometry_or_topology, ids) = if features {
+        (
+            super::topology::materialize_xy(py, g)?
+                .into_pyobject(py)?
+                .into_any(),
             base.id()
                 .map(|ids| PyTuple::new(py, ids.iter_optional()))
-                .transpose()?,
-        )?;
+                .transpose()?
+                .into_pyobject(py)?
+                .into_any(),
+        )
     } else {
-        // The codec lends GeometryValues. Only retained render layers need an owning snapshot.
-        output.set_item(
-            "topology",
-            Py::new(py, super::topology::Topology(g.clone()))?,
-        )?;
-        output.set_item("ids", base.id().map(|ids| nullable(py, ids)).transpose()?)?;
-    }
+        (
+            Py::new(py, super::topology::Topology(g.clone()))?.into_bound(py).into_any(),
+            base.id().map(|ids| nullable(py, ids)).transpose()?.into_pyobject(py)?.into_any(),
+        )
+    };
     let props = PyDict::new(py);
     let mut names = base.iterate_prop_names();
     // Python string objects own their characters; account for expanded string data.
@@ -160,7 +160,6 @@ fn publish<'py>(
             },
         }
     }
-    output.set_item("properties", props)?;
     let objects = PyDict::new(py);
     let measures = PyDict::new(py);
     if let Some(layer) = extra {
@@ -205,9 +204,31 @@ fn publish<'py>(
             )?;
         }
     }
-    output.set_item("nested", objects)?;
-    output.set_item("measures", measures)?;
-    Ok(output)
+    let version: u8 = if extra.is_some() { 2 } else { 1 };
+    let extent = base.extent().get();
+    if features {
+        Ok(pyo3_extra::dict!(py, {
+            "name" => base.name(),
+            "version" => version,
+            "extent" => extent,
+            "geometry" => geometry_or_topology,
+            "ids" => ids,
+            "properties" => props,
+            "nested" => objects,
+            "measures" => measures,
+        }))
+    } else {
+        Ok(pyo3_extra::dict!(py, {
+            "name" => base.name(),
+            "version" => version,
+            "extent" => extent,
+            "topology" => geometry_or_topology,
+            "ids" => ids,
+            "properties" => props,
+            "nested" => objects,
+            "measures" => measures,
+        }))
+    }
 }
 
 #[pyfunction(name = "_mlt_decode_local")]

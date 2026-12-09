@@ -4,9 +4,10 @@
 use crate::broadcast::{
     Bound, GeoJsonDecodeContext, PyAny, PyAnyMethods as _, PyErr, PyGeometry, PyGeometryArray,
     PyResult, PyTypeError, PyTypeMethods as _, coerce_geojson_geometry_value, crs_arc,
-    ensure_same_len, is_mapping_like, is_one_byte_buffer, parse_geojson_geometry_value,
+    ensure_same_len, is_mapping_like, is_one_byte_buffer,
 };
 use crate::geometry::space::{ModelConstraint, Space};
+use crate::py::support::geojson::parse_geojson_geometry_mapping;
 #[cfg(test)]
 use crate::test_support::binary_dispatch_counters;
 
@@ -161,12 +162,16 @@ pub(crate) fn coerce_geometry(
     }
     // Mapping or ``__geo_interface__``: classify without enumerating keys
     // (one-shot keys() streams), then parse once via the keystone.
-    if is_mapping_like(item)?
-        || item
-            .getattr_opt(pyo3::intern!(item.py(), "__geo_interface__"))?
-            .is_some()
+    let geojson_value = if is_mapping_like(item)? {
+        Some(parse_geojson_geometry_mapping(item)?)
+    } else if let Some(interface) =
+        item.getattr_opt(pyo3::intern!(item.py(), "__geo_interface__"))?
     {
-        let value = parse_geojson_geometry_value(item)?;
+        Some(parse_geojson_geometry_mapping(&interface)?)
+    } else {
+        None
+    };
+    if let Some(value) = geojson_value {
         return Ok(item.py().detach(move || {
             let Some((shape, frame)) = coerce_geojson_geometry_value(
                 &value,

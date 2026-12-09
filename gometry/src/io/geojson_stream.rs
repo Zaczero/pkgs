@@ -135,6 +135,26 @@ impl StreamState<'_, '_, '_> {
         }
     }
 
+    /// Drain a rejected JSON object while enforcing the structural depth limit
+    /// so downstream errors report the expected-kind/path diagnostic rather than
+    /// a trailing-token syntax error.
+    fn skip_rejected_map<'de, A: MapAccess<'de>>(
+        &mut self,
+        mut map: A,
+        json_depth: usize,
+    ) -> std::result::Result<(), A::Error> {
+        let next_depth = json_depth.wrapping_add(1);
+        self.check_json_depth::<A::Error>(next_depth)?;
+        while map
+            .next_entry_seed(PhantomData::<de::IgnoredAny>, SkipJsonSeed {
+                state: &mut *self,
+                json_depth: next_depth,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
     /// Cold-path nesting guard invoked only when out-of-order `"coordinates"` /
     /// `"geometries"` or legacy `"crs"` requires `serde_json` to parse a raw or
     /// dynamic value with recursion limit disabled.
@@ -1171,17 +1191,9 @@ impl<'de> Visitor<'de> for PositionSeed<'_, '_, '_, '_, '_> {
     }
     fn visit_map<A: MapAccess<'de>>(
         self,
-        mut map: A,
+        map: A,
     ) -> std::result::Result<Self::Value, A::Error> {
-        let next_depth = self.json_depth.wrapping_add(1);
-        self.state.check_json_depth::<A::Error>(next_depth)?;
-        while map
-            .next_entry_seed(PhantomData::<de::IgnoredAny>, SkipJsonSeed {
-                state: &mut *self.state,
-                json_depth: next_depth,
-            })?
-            .is_some()
-        {}
+        self.state.skip_rejected_map(map, self.json_depth)?;
         Err(self.state.fail(
             IoError::geojson("coordinate must be an array").with_parse_path(&self.path.render()),
         ))
@@ -1283,16 +1295,8 @@ impl<'de> Visitor<'de> for CoordSeqSeed<'_, '_, '_, '_, '_> {
             IoError::geojson("coordinates must be an array").with_parse_path(&self.path.render()),
         ))
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<CoordSeq, A::Error> {
-        let next_depth = self.json_depth.wrapping_add(1);
-        self.state.check_json_depth::<A::Error>(next_depth)?;
-        while map
-            .next_entry_seed(PhantomData::<de::IgnoredAny>, SkipJsonSeed {
-                state: &mut *self.state,
-                json_depth: next_depth,
-            })?
-            .is_some()
-        {}
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<CoordSeq, A::Error> {
+        self.state.skip_rejected_map(map, self.json_depth)?;
         Err(self.state.fail(
             IoError::geojson("coordinates must be an array").with_parse_path(&self.path.render()),
         ))
@@ -1445,17 +1449,9 @@ impl<'de> Visitor<'de> for PolygonSeed<'_, '_, '_, '_, '_> {
     }
     fn visit_map<A: MapAccess<'de>>(
         self,
-        mut map: A,
+        map: A,
     ) -> std::result::Result<Self::Value, A::Error> {
-        let next_depth = self.json_depth.wrapping_add(1);
-        self.state.check_json_depth::<A::Error>(next_depth)?;
-        while map
-            .next_entry_seed(PhantomData::<de::IgnoredAny>, SkipJsonSeed {
-                state: &mut *self.state,
-                json_depth: next_depth,
-            })?
-            .is_some()
-        {}
+        self.state.skip_rejected_map(map, self.json_depth)?;
         Err(self.state.fail(
             IoError::geojson("Polygon coordinates must be an array")
                 .with_parse_path(&self.path.render()),
@@ -1564,16 +1560,8 @@ impl<'de> Visitor<'de> for MultiPointSeed<'_, '_, '_, '_, '_> {
                 .with_parse_path(&self.path.render()),
         ))
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Shape, A::Error> {
-        let next_depth = self.json_depth.wrapping_add(1);
-        self.state.check_json_depth::<A::Error>(next_depth)?;
-        while map
-            .next_entry_seed(PhantomData::<de::IgnoredAny>, SkipJsonSeed {
-                state: &mut *self.state,
-                json_depth: next_depth,
-            })?
-            .is_some()
-        {}
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Shape, A::Error> {
+        self.state.skip_rejected_map(map, self.json_depth)?;
         Err(self.state.fail(
             IoError::geojson("MultiPoint coordinates must be an array")
                 .with_parse_path(&self.path.render()),
@@ -1683,16 +1671,8 @@ impl<'de> Visitor<'de> for MultiLineStringSeed<'_, '_, '_, '_, '_> {
                 .with_parse_path(&self.path.render()),
         ))
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Shape, A::Error> {
-        let next_depth = self.json_depth.wrapping_add(1);
-        self.state.check_json_depth::<A::Error>(next_depth)?;
-        while map
-            .next_entry_seed(PhantomData::<de::IgnoredAny>, SkipJsonSeed {
-                state: &mut *self.state,
-                json_depth: next_depth,
-            })?
-            .is_some()
-        {}
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Shape, A::Error> {
+        self.state.skip_rejected_map(map, self.json_depth)?;
         Err(self.state.fail(
             IoError::geojson("MultiLineString coordinates must be an array")
                 .with_parse_path(&self.path.render()),
@@ -1801,16 +1781,8 @@ impl<'de> Visitor<'de> for MultiPolygonSeed<'_, '_, '_, '_, '_> {
                 .with_parse_path(&self.path.render()),
         ))
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Shape, A::Error> {
-        let next_depth = self.json_depth.wrapping_add(1);
-        self.state.check_json_depth::<A::Error>(next_depth)?;
-        while map
-            .next_entry_seed(PhantomData::<de::IgnoredAny>, SkipJsonSeed {
-                state: &mut *self.state,
-                json_depth: next_depth,
-            })?
-            .is_some()
-        {}
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Shape, A::Error> {
+        self.state.skip_rejected_map(map, self.json_depth)?;
         Err(self.state.fail(
             IoError::geojson("MultiPolygon coordinates must be an array")
                 .with_parse_path(&self.path.render()),
@@ -1899,16 +1871,8 @@ impl<'de> Visitor<'de> for GeometryCollectionSeed<'_, '_, '_, '_, '_> {
                 .with_parse_path(&self.path.render()),
         ))
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Shape, A::Error> {
-        let next_depth = self.json_depth.wrapping_add(1);
-        self.state.check_json_depth::<A::Error>(next_depth)?;
-        while map
-            .next_entry_seed(PhantomData::<de::IgnoredAny>, SkipJsonSeed {
-                state: &mut *self.state,
-                json_depth: next_depth,
-            })?
-            .is_some()
-        {}
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Shape, A::Error> {
+        self.state.skip_rejected_map(map, self.json_depth)?;
         Err(self.state.fail(
             IoError::geojson("GeometryCollection requires geometries")
                 .with_parse_path(&self.path.render()),

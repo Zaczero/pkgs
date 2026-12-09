@@ -11,7 +11,7 @@ use crate::py::classes::coordinate_methods::{
     RowIndexOrSlice, column_axis_to_py, coordinates, coordinates_object, parse_row_index_or_slice,
     py_bool, pymethods,
 };
-use crate::py::numpy::{int64_array, parse_numpy_dtype};
+use crate::py::numpy::{int64_array, requested_dtype};
 use crate::py::row::normalize_row;
 use crate::py::sizeof::python_sizeof;
 use crate::py::support::note_array_row;
@@ -402,24 +402,28 @@ impl PyCoordinates {
                 "gometry cannot return the requested array without copying",
             ));
         }
+        let requested = requested_dtype(py, dtype)?;
+        let cast_target = match requested {
+            None => None,
+            Some(dtype) => {
+                let kind = dtype.kind();
+                if kind != b'f' {
+                    return Err(GeometryError::new_err(
+                        "dtype must be a floating dtype or None",
+                    ));
+                }
+                let native = dtype.is_native_byteorder().unwrap_or(true);
+                if dtype.itemsize() == 8 && native {
+                    None
+                } else {
+                    Some(dtype)
+                }
+            },
+        };
         let array = self.to_numpy_internal(py, None, f64::NAN)?;
-        let Some(dtype) = dtype else {
+        let Some(dtype) = cast_target else {
             return Ok(array);
         };
-        if dtype.is_none() {
-            return Ok(array);
-        }
-        let dtype = parse_numpy_dtype(dtype)?;
-        let kind = dtype.kind();
-        let native = dtype.is_native_byteorder().unwrap_or(true);
-        if kind == b'f' && dtype.itemsize() == 8 && native {
-            return Ok(array);
-        }
-        if kind != b'f' {
-            return Err(GeometryError::new_err(
-                "dtype must be a floating dtype or None",
-            ));
-        }
         Ok(array
             .bind(py)
             .call_method1(pyo3::intern!(py, "astype"), (dtype,))?

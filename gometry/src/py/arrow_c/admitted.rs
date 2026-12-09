@@ -6,10 +6,12 @@ use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pyo3::exceptions::PyTypeError;
+use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::types::PyCapsule;
 
 use crate::geometry::space::GeometryModel;
 use crate::py::arrow::WkbOffsetWidth;
@@ -17,6 +19,7 @@ use crate::py::arrow_c::import::schema_metadata_pairs_owned;
 use crate::py::arrow_c::native::buffers::checked_byte_span;
 use crate::py::arrow_c::{
     ArrowReleaseSlot, ArrowSchema, arc_from_str, arc_from_string, arc_from_vec,
+    schema_capsule_name,
 };
 use crate::py::geoarrow::GeometryEncoding;
 use crate::py::{arrow, geoarrow};
@@ -41,6 +44,69 @@ pub(crate) struct ClassifiedGeometrySchema {
 /// arbitrarily nested selected executable-provider schema. Non-selected table
 /// siblings remain shallow-captured and never consume this budget.
 const MAX_SELECTED_SCHEMA_CAPTURE_DEPTH: usize = 128;
+
+/// Serializes Gometry's check-and-move transitions and borrowed schema reads on
+/// Arrow `PyCapsule` shells so concurrent free-threaded calls on the same
+/// capsule cannot double-move or read a shell mid-release. No producer
+/// callbacks or Python re-entry happen while this lock is held.
+static ARROW_CAPSULE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Atomically validate a named Arrow `PyCapsule` and move its C shell into a
+/// non-`Send` consumer owner, leaving the capsule's release slot NULL.
+pub(crate) fn take_arrow_capsule<T: ArrowReleaseSlot>(
+    capsule: &Bound<'_, PyAny>,
+    name: *const std::ffi::c_char,
+) -> PyResult<MovedArrowShell<T>> {
+    if !capsule.is_instance_of::<PyCapsule>() {
+        return Err(PyTypeError::new_err("expected Arrow PyCapsule"));
+    }
+    let _guard = ARROW_CAPSULE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: CPython validates the capsule name and returns the stored
+    // pointer or sets an exception. We never dereference a null result.
+    let ptr = unsafe { ffi::PyCapsule_GetPointer(capsule.as_ptr(), name).cast::<T>() };
+    if ptr.is_null() {
+        return Err(PyErr::fetch(capsule.py()));
+    }
+    // SAFETY: `ptr` comes from a named Arrow capsule; `_guard` serializes the
+    // check-and-move against other Gometry entry points on the same capsule.
+    unsafe { MovedArrowShell::take(ptr) }
+}
+
+/// Borrow a named `arrow_schema` `PyCapsule` under `ARROW_CAPSULE_LOCK` without
+/// consuming it. Returns `Ok(None)` if the object is not a valid unreleased
+/// `arrow_schema` capsule.
+pub(crate) fn with_borrowed_schema_capsule<R>(
+    capsule: &Bound<'_, PyAny>,
+    f: impl FnOnce(&ArrowSchema) -> PyResult<R>,
+) -> PyResult<Option<R>> {
+    if !capsule.is_instance_of::<PyCapsule>() {
+        return Ok(None);
+    }
+    let _guard = ARROW_CAPSULE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: `capsule` is a live `PyCapsule`; `PyCapsule_IsValid` checks its
+    // name without dereferencing its payload.
+    if unsafe { ffi::PyCapsule_IsValid(capsule.as_ptr(), schema_capsule_name()) } == 0 {
+        return Ok(None);
+    }
+    // SAFETY: name validated above.
+    let schema = unsafe {
+        ffi::PyCapsule_GetPointer(capsule.as_ptr(), schema_capsule_name()).cast::<ArrowSchema>()
+    };
+    if schema.is_null() {
+        return Err(PyErr::fetch(capsule.py()));
+    }
+    // SAFETY: `_guard` serializes against concurrent Gometry moves; reject
+    // already-released shells rather than inspecting freed fields.
+    let schema_ref = unsafe { &*schema };
+    if schema_ref.release.is_none() {
+        return Ok(None);
+    }
+    f(schema_ref).map(Some)
+}
 
 /// One-shot consumer-owned Arrow base shell. Neither `Send` nor `Sync`.
 pub(crate) struct MovedArrowShell<T: ArrowReleaseSlot> {

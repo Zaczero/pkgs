@@ -16,6 +16,7 @@ use crate::py::errors::crs_mismatch_error;
 use crate::py::functions::bulk_rows::{StreamedRow, stream_bulk};
 use crate::py::sizeof::python_sizeof;
 use crate::py::space::{PySpace, declared_space, parse_model};
+use crate::py::support::geojson::parse_geojson_geometry_mapping;
 use crate::py::support::native_geometry_column;
 use crate::py::wire_crs::{rebase_ewkt_parse_error, resolve_wire_crs, split_ewkt_srid};
 use crate::py::{errors, support, vectors};
@@ -154,6 +155,17 @@ pub(crate) fn require(
         ScalarOrIterator::Scalar => {
             let geometry = require_geometry_contract(
                 parse_require_input(value, expected.as_ref(), &contract)?,
+                &contract,
+                axes,
+                None,
+                None,
+            )?;
+            Ok(Typed(geometry).into_pyobject(py)?.into_any().unbind())
+        },
+        ScalarOrIterator::GeoInterface(interface) => {
+            let parsed = parse_geojson_geometry_mapping(&interface)?;
+            let geometry = require_geometry_contract(
+                parse_require_geojson_value(&parsed, expected.as_ref(), &contract)?,
                 &contract,
                 axes,
                 None,

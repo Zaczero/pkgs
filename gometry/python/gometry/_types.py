@@ -1107,8 +1107,8 @@ class Feature(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
                 f'font-family:ui-monospace,SFMono-Regular,Menlo,monospace">{html_lib.escape(repr(self.id))}</td></tr>'
             )
         if self.properties:
-            items = list(self.properties.items())
-            for key, value in items[:12]:
+            total_props = len(self.properties)
+            for key, value in itertools.islice(self.properties.items(), 12):
                 val_text = repr(value)
                 if len(val_text) > 80:
                     val_text = f'{val_text[:77]}...'
@@ -1118,10 +1118,10 @@ class Feature(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
                     '<td style="text-align:left;padding:2px 0;'
                     f'font-family:ui-monospace,SFMono-Regular,Menlo,monospace">{html_lib.escape(val_text)}</td></tr>'
                 )
-            if len(items) > 12:
+            if total_props > 12:
                 rows.append(
                     '<tr><td colspan="2" style="padding:2px 0;opacity:0.65">'
-                    f'... and {len(items) - 12} more properties</td></tr>'
+                    f'... and {total_props - 12} more properties</td></tr>'
                 )
         table = (
             f'<table style="border-collapse:collapse;margin-top:6px">{"".join(rows)}</table>'
@@ -2806,7 +2806,7 @@ class GeoJsonGeometryCollectionGeometry(TypedDict):
     """GeoJSON GeometryCollection (RFC 7946 §3.1.8)."""
 
     type: Literal['GeometryCollection']
-    geometries: list[GeoJsonGeometry]
+    geometries: Sequence[GeoJsonGeometry]
 
 
 GeoJsonGeometry: TypeAlias = (
@@ -2852,7 +2852,7 @@ class GeoJsonFeatureCollection(TypedDict):
     """A GeoJSON FeatureCollection object (RFC 7946 §3.3)."""
 
     type: Literal['FeatureCollection']
-    features: list[GeoJsonFeature]
+    features: Sequence[GeoJsonFeature]
 
 
 class CrsAreaBounds(TypedDict):

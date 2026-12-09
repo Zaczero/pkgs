@@ -125,6 +125,7 @@ from gometry._types import (
     SmoothMethod,
     SpatialCurve,
     SupportsArrowArray,
+    SupportsArrowStream,
     SupportsGeoInterface,
     SymmetricTopologicalPredicate,
     TopologicalPredicate,
@@ -24193,6 +24194,7 @@ def from_wkt(
 @overload
 def from_wkb(
     data: SupportsArrowArray
+    | SupportsArrowStream
     | PandasSeries
     | PolarsSeries
     | PyArrowArray
@@ -24227,17 +24229,6 @@ def from_wkb(
     space: None = None,
     convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> GeometryArray[Geometry | None]: ...
-@overload
-def from_wkb(
-    data: npt.NDArray[np.bytes_],
-    *,
-    crs: CrsInput | None = None,
-    srids: Mapping[int, CrsInput] | None = None,
-    epoch: _EpochInput | None = None,
-    model: Literal['planar', 'chart', 'spherical'] | None = None,
-    space: None = None,
-    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
-) -> GeometryArray[Geometry]: ...
 @overload
 def from_wkb(
     data: Buffer,
@@ -24274,6 +24265,7 @@ def from_wkb(
 @overload
 def from_wkb(
     data: SupportsArrowArray
+    | SupportsArrowStream
     | PandasSeries
     | PolarsSeries
     | PyArrowArray
@@ -24308,17 +24300,6 @@ def from_wkb(
     model: None = None,
     convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
 ) -> GeometryArray[Geometry | None]: ...
-@overload
-def from_wkb(
-    data: npt.NDArray[np.bytes_],
-    *,
-    space: Space,
-    crs: None = None,
-    srids: Mapping[int, CrsInput] | None = None,
-    epoch: None = None,
-    model: None = None,
-    convention: Literal['left', 'smaller', 'postgis_geography'] | None = None,
-) -> GeometryArray[Geometry]: ...
 @overload
 def from_wkb(
     data: Buffer,
@@ -24853,6 +24834,18 @@ def _mvt_encode_layer(
     properties: _FeaturePropertyRows,
     ids: Sequence[FeatureId],
     extent: int,
+) -> bytes: ...
+def _mvt_encode_layers(
+    layers: Iterable[
+        tuple[str, _MVTLayerPayload]
+        | tuple[
+            str,
+            GeometryArray[Geometry | None],
+            _FeaturePropertyRows,
+            Sequence[FeatureId],
+            int,
+        ]
+    ],
 ) -> bytes: ...
 def _mvt_decode_local(
     data: object, layers: list[str] | None = None, properties: list[str] | None = None

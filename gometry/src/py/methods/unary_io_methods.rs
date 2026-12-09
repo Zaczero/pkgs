@@ -465,8 +465,7 @@ impl PyGeometryArray {
         convention: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
         let (selection, namespace, convention) = self.wire_settings(srid, srids, convention)?;
-        let rows = self.to_wkb_impl(py, selection, namespace, convention)?;
-        self.masked_row_list(py, rows)
+        self.to_wkb_impl(py, selection, namespace, convention)
     }
 
     /// Encode an owning nullable Arrow large-binary column of WKB or EWKB.

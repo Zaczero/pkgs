@@ -336,6 +336,7 @@ impl PySpatialIndex {
             next_handle: 0,
             remaining,
             generation,
+            exhausted: false,
         })
     }
 

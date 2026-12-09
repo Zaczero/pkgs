@@ -3432,3 +3432,22 @@ def test_packed_index_radius_misses_and_nearest_ties_without_scalar_rows() -> No
     ]
     assert match_rows(index.nearest(queries, max_distance=r, ties=True)) == [[0, 2], []]
     assert match_rows(index.nearest(queries, max_distance=r, ties=False)) == [[0], []]
+
+
+def test_spatial_index_iterator_stays_exhausted_after_mutation() -> None:
+    index = gm.SpatialIndex([gm.Point(0, 0), gm.Point(1, 1)])
+    it = iter(index)
+    assert list(it) == [0, 1]
+    assert operator.length_hint(it) == 0
+    # Once exhausted, mutating the source must not turn subsequent next() calls
+    # into RuntimeError; exhaustion is terminal.
+    index.insert(gm.Point(2, 2))
+    assert operator.length_hint(it) == 0
+    with pytest.raises(StopIteration):
+        next(it)
+    # A still-live iterator continues to detect mutations.
+    live = iter(index)
+    assert next(live) == 0
+    index.insert(gm.Point(3, 3))
+    with pytest.raises(RuntimeError, match='changed during iteration'):
+        next(live)

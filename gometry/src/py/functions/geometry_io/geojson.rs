@@ -223,6 +223,11 @@ fn parse_features_input(
         let text: PyBackedStr = text.extract()?;
         return parse_text_document(py, text.as_ref(), crs, epoch, as_features);
     }
+    if let Some(bytes) = crate::exact_backed_bytes(data) {
+        let text = std::str::from_utf8(bytes.as_ref())
+            .map_err(|error| io::IoError::geojson(format!("invalid GeoJSON JSON: {error}")))?;
+        return parse_text_document(py, text, crs, epoch, as_features);
+    }
     if is_py_bytes_or_bytearray(data)? {
         let bytes = copy_one_byte_buffer(data)?;
         let text = std::str::from_utf8(&bytes)
@@ -789,6 +794,20 @@ fn python_input_row(
             .detach(|| {
                 parse_serialized_feature_row(
                     text.as_ref(),
+                    feature_geometry_path(FeaturePathKind::Sequence, row),
+                    crs,
+                )
+            })
+            .map_err(PyErr::from);
+    }
+    if let Some(bytes) = crate::exact_backed_bytes(item) {
+        return py
+            .detach(move || {
+                let text = std::str::from_utf8(bytes.as_ref()).map_err(|error| {
+                    io::IoError::geojson(format!("invalid GeoJSON feature JSON: {error}"))
+                })?;
+                parse_serialized_feature_row(
+                    text,
                     feature_geometry_path(FeaturePathKind::Sequence, row),
                     crs,
                 )

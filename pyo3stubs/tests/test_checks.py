@@ -2134,3 +2134,17 @@ def test_text_signature_validates_fixed_params_before_kwargs_and_preserves_liter
     good_result = gate('text-signature').run(good_cfg)
     assert good_result.examined == 1
     assert good_result.status is Status.OK
+
+    variadic_dir = tmp_path / 'variadic'
+    variadic_dir.mkdir()
+    variadic_cfg = make_config(
+        variadic_dir,
+        src_text=(
+            '#[pyfunction]\n'
+            '#[pyo3(signature = (*args, **kwargs), text_signature = "(coordinates=None, /, *, x=...)")]\n'
+            'fn variadic(args: &Bound<PyTuple>, kwargs: Option<&Bound<PyDict>>) {}\n'
+        ),
+    )
+    variadic_result = gate('text-signature').run(variadic_cfg)
+    assert variadic_result.examined == 1
+    assert variadic_result.status is Status.OK
