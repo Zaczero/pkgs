@@ -31,7 +31,6 @@ async def test_hostname_denial_sends_no_application_bytes(server_factory):
                 )
         assert error.value.hostname == 'localhost'
         assert error.value.ip_addr.is_loopback
-        assert server.accepted == 0
         assert server.requests == []
 
 
@@ -120,13 +119,10 @@ async def test_absolute_redirect_rechecks_destination_and_strips_auth(server_fac
                     headers={'Authorization': 'Bearer origin-only'},
                 )
             assert 'authorization' not in destination.requests[0].headers
-            assert ('localhost', ip_address('127.0.0.1'), origin.port) in admitted
-            assert admitted[-1] == (
-                '127.0.0.1',
-                ip_address('127.0.0.1'),
-                destination.port,
-            )
-            assert all(host == 'localhost' and ip.is_loopback for host, ip, _ in admitted[:-1])
+            assert admitted == [
+                ('localhost', ip_address('127.0.0.1'), origin.port),
+                ('127.0.0.1', ip_address('127.0.0.1'), destination.port),
+            ]
 
 
 async def test_absolute_redirect_to_denied_endpoint_sends_no_payload(server_factory):
@@ -162,7 +158,7 @@ async def test_connection_lifetime_admission_and_new_connection_ttl(
     calls = []
 
     def validate(host, ip, port):
-        calls.append((str(ip), allowed[0]))
+        calls.append(allowed[0])
         return allowed[0]
 
     async with server_factory() as server:
@@ -180,9 +176,7 @@ async def test_connection_lifetime_admission_and_new_connection_ttl(
             await client.get(f'{url}/close', headers={'Connection': 'close'})
             with pytest.raises(SSRFProtectionError):
                 await client.get(f'{url}/new')
-        assert ('127.0.0.1', True) in calls
-        assert ('127.0.0.1', False) in calls
-        assert all(flag is True for _, flag in calls[: calls.index(('127.0.0.1', True)) + 1])
+        assert calls == [True, False]
         assert [request.path for request in server.requests] == [
             '/first',
             '/pooled',
@@ -198,7 +192,7 @@ async def test_new_connections_share_cached_admission_until_expiry(
     calls = []
 
     def validate(host, ip, port):
-        calls.append((str(ip), port))
+        calls.append(port)
         return True
 
     async with server_factory() as server:
@@ -213,8 +207,7 @@ async def test_new_connections_share_cached_admission_until_expiry(
             await client.get(f'{url}/cached', headers={'Connection': 'close'})
             clock[0] = 10
             await client.get(f'{url}/expired', headers={'Connection': 'close'})
-        assert calls.count(('127.0.0.1', server.port)) == 2
-        assert len(calls) % 2 == 0 or len(calls) == 2
+        assert calls == [server.port, server.port]
 
 
 async def test_current_request_connect_timeout_bounds_async_validation(server_factory):
@@ -268,7 +261,7 @@ async def test_cancelled_validator_releases_admission_without_caching_denial(
             assert (
                 await client.get(f'http://localhost:{server.port}/next')
             ).content == b'OK'
-        assert len(calls) >= 2 and all(port == server.port for port in calls)
+        assert calls == [server.port, server.port]
         assert [request.path for request in server.requests] == ['/next']
 
 
@@ -279,7 +272,7 @@ async def test_cancelled_waiter_does_not_cancel_shared_admission(server_factory)
     calls = []
 
     async def validate(host, ip, port):
-        calls.append((str(ip), port))
+        calls.append(port)
         validating.set()
         await release.wait()
         return True
@@ -314,7 +307,7 @@ async def test_cancelled_waiter_does_not_cancel_shared_admission(server_factory)
                 scope.cancel()
                 release.set()
             await client.get(f'http://localhost:{server.port}/cached')
-        assert calls.count(('127.0.0.1', server.port)) == 1
+        assert calls == [server.port]
         assert [request.path for request in server.requests] == ['/first', '/cached']
 
 
@@ -427,39 +420,7 @@ async def test_cache_eviction_revalidates_new_connections(server_factory):
                 await client.get(
                     f'http://{host}:{server.port}/', headers={'Connection': 'close'}
                 )
-        deduped = [
-            host for i, host in enumerate(calls) if i == 0 or calls[i - 1] != host
-        ]
-        assert deduped == ['localhost', '127.0.0.1', 'localhost']
-
-
-async def test_mixed_dns_candidates_never_dial_denied_ip(server_factory, monkeypatch):
-    real_resolution = socket.getaddrinfo
-
-    def resolve(host, port, family=0, type=0, proto=0, flags=0):
-        name = host.decode() if isinstance(host, bytes) else host
-        if name == 'mixed.test':
-            return [
-                *real_resolution('::1', port, socket.AF_INET6, type, proto, flags),
-                *real_resolution('127.0.0.1', port, socket.AF_INET, type, proto, flags),
-            ]
-        return real_resolution(host, port, family, type, proto, flags)
-
-    async with (
-        server_factory(host='127.0.0.1') as allowed,
-        server_factory(host='::1', port=allowed.port) as denied,
-    ):
-        monkeypatch.setattr(socket, 'getaddrinfo', resolve)
-        async with httpx_ssrf_protection(
-            httpx.AsyncClient(trust_env=False),
-            check_globally_reachable=False,
-            custom_validator=lambda _host, ip, _port: str(ip) == '127.0.0.1',
-        ) as client:
-            response = await client.get(f'http://mixed.test:{allowed.port}/ok')
-        assert response.content == b'OK'
-        assert denied.accepted == 0
-        assert denied.requests == []
-        assert [request.path for request in allowed.requests] == ['/ok']
+        assert calls == ['localhost', '127.0.0.1', 'localhost']
 
 
 async def test_custom_validator_raising_ssrf_error_propagates_uncached(server_factory):

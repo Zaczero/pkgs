@@ -6,7 +6,7 @@ from typing import cast
 # pyright: reportPrivateUsage=false
 import httpcore
 import httpx
-from anyio import CancelScope, move_on_after
+from anyio import CancelScope, current_time, move_on_after
 from httpcore._backends.auto import AutoBackend
 
 TYPE_CHECKING = False
@@ -75,14 +75,18 @@ class _ProtectedBackend(httpcore.AsyncNetworkBackend):
         socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
     ) -> httpcore.AsyncNetworkStream:
         with move_on_after(timeout) as scope:
-            return await self._policy.connect(
-                self._backend,
-                host,
-                port,
-                deadline=None if timeout is None else scope.deadline,
-                local_address=local_address,
+            endpoint = await self._policy.admit(host, port, local_address)
+            remaining = (
+                None if timeout is None else max(0.0, scope.deadline - current_time())
+            )
+            stream = await self._backend.connect_tcp(
+                endpoint.address,
+                endpoint.port,
+                timeout=remaining,
+                local_address=endpoint.local_address,
                 socket_options=socket_options,
             )
+            return _ProtectedStream(stream)
         raise httpcore.ConnectTimeout('connection establishment timed out')
 
     async def sleep(self, seconds: float) -> None:

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import socket
 from collections import OrderedDict
 from dataclasses import dataclass
 from inspect import isawaitable
@@ -9,27 +8,18 @@ from math import isfinite
 from time import monotonic
 from weakref import WeakValueDictionary
 
-from anyio import (
-    CancelScope,
-    Event,
-    Lock,
-    create_task_group,
-    current_time,
-    getaddrinfo,
-    move_on_after,
-)
-from httpcore import AsyncNetworkBackend, AsyncNetworkStream, ConnectError
+from anyio import CancelScope, Lock, connect_tcp
+from anyio.abc import SocketAttribute
+from httpcore import ConnectError
 from httpx import AsyncClient, RequestError
 
-from httpx_secure._network import _ProtectedStream
 from httpx_secure._network import protect_client as _protect_client
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Awaitable, Callable
     from typing import Self, TypeVar
 
-    import httpcore
     from httpx import Request
 
     _IPAddress = IPv4Address | IPv6Address
@@ -225,39 +215,6 @@ class _DNSCache:
             self._cache.popitem(last=False)
 
 
-def _interleave_candidates(candidates: list[str]) -> list[str]:
-    """RFC 8305 address-family interleaving preserving OS preference."""
-    if len(candidates) <= 1:
-        return candidates
-    first_is_v6 = ':' in candidates[0]
-    primary: list[str] = []
-    secondary: list[str] = []
-    for addr in candidates:
-        if (':' in addr) == first_is_v6:
-            primary.append(addr)
-        else:
-            secondary.append(addr)
-    if not secondary:
-        return candidates
-    ordered: list[str] = []
-    for i in range(max(len(primary), len(secondary))):
-        if i < len(primary):
-            ordered.append(primary[i])
-        if i < len(secondary):
-            ordered.append(secondary[i])
-    return ordered
-
-
-def _local_address_family(local_address: str | None) -> int:
-    if local_address is None:
-        return 0
-    try:
-        parsed = ip_address(local_address)
-    except ValueError:
-        return 0
-    return socket.AF_INET6 if isinstance(parsed, IPv6Address) else socket.AF_INET
-
-
 class _AddressPolicy:
     __slots__ = (
         '_cache',
@@ -287,37 +244,34 @@ class _AddressPolicy:
         self.custom_validator = custom_validator
         self.happy_eyeballs_delay = happy_eyeballs_delay
 
-    async def _resolve_candidates(
+    async def _resolve(
         self,
         hostname: str,
         port: int,
         local_address: str | None,
-    ) -> list[str]:
+    ) -> str:
         try:
-            return [str(ip_address(hostname))]
+            return str(ip_address(hostname))
         except ValueError:
             pass
 
         try:
-            infos = await getaddrinfo(
+            stream = await connect_tcp(
                 hostname,
                 port,
-                family=_local_address_family(local_address),
-                type=socket.SOCK_STREAM,
+                local_host=local_address,
+                happy_eyeballs_delay=self.happy_eyeballs_delay,
             )
+            try:
+                remote_address = stream.extra(SocketAttribute.remote_address)
+                if isinstance(remote_address, str):
+                    return remote_address
+                return remote_address[0]
+            finally:
+                with CancelScope(shield=True):
+                    await stream.aclose()
         except OSError as e:
             raise ConnectError(str(e)) from e
-
-        candidates: list[str] = []
-        seen: set[str] = set()
-        for _family, _socktype, _proto, _canonname, sockaddr in infos:
-            ip_str = str(sockaddr[0])
-            if ip_str not in seen:
-                seen.add(ip_str)
-                candidates.append(ip_str)
-        if not candidates:
-            raise ConnectError(f'no addresses resolved for {hostname!r}')
-        return _interleave_candidates(candidates)
 
     async def _validate(
         self,
@@ -362,166 +316,6 @@ class _AddressPolicy:
                 )
         return _AdmittedEndpoint(ip_str, port, local_address)
 
-    async def _dial_candidates(
-        self,
-        backend: AsyncNetworkBackend,
-        candidates: list[str],
-        hostname: str,
-        port: int,
-        local_address: str | None,
-        deadline: float | None,
-        socket_options: Iterable[httpcore.SOCKET_OPTION] | None,
-    ) -> tuple[_AdmittedEndpoint, AsyncNetworkStream] | _DeniedAddress:
-        def remaining_timeout() -> float | None:
-            if deadline is None:
-                return None
-            return max(0.0, deadline - current_time())
-
-        if len(candidates) == 1:
-            decision = await self._validate(
-                candidates[0], port, hostname, local_address
-            )
-            if isinstance(decision, _DeniedAddress):
-                return decision
-            stream = await backend.connect_tcp(
-                decision.address,
-                decision.port,
-                timeout=remaining_timeout(),
-                local_address=decision.local_address,
-                socket_options=socket_options,
-            )
-            return decision, stream
-
-        # Happy Eyeballs over validated candidates only: never dial a denied IP.
-        winning: tuple[_AdmittedEndpoint, AsyncNetworkStream] | None = None
-        first_denial: _DeniedAddress | None = None
-        last_connect_error: Exception | None = None
-        validator_error: BaseException | None = None
-        events = [Event() for _ in candidates]
-
-        async def try_candidate(index: int, ip_str: str) -> None:
-            nonlocal winning, first_denial, last_connect_error, validator_error
-            try:
-                decision = await self._validate(ip_str, port, hostname, local_address)
-            except BaseException as exc:
-                if validator_error is None:
-                    validator_error = exc
-                tg.cancel_scope.cancel()
-                return
-
-            if isinstance(decision, _DeniedAddress):
-                if first_denial is None:
-                    first_denial = decision
-                events[index].set()
-                return
-
-            try:
-                stream = await backend.connect_tcp(
-                    decision.address,
-                    decision.port,
-                    timeout=remaining_timeout(),
-                    local_address=decision.local_address,
-                    socket_options=socket_options,
-                )
-            except (OSError, ConnectError) as exc:
-                last_connect_error = exc
-                events[index].set()
-                return
-
-            if winning is None:
-                winning = (decision, stream)
-                tg.cancel_scope.cancel()
-            else:
-                with CancelScope(shield=True):
-                    await stream.aclose()
-
-        async with create_task_group() as tg:
-            for index, ip_str in enumerate(candidates):
-                if winning is not None or validator_error is not None:
-                    break
-                tg.start_soon(try_candidate, index, ip_str)
-                if index + 1 < len(candidates):
-                    with move_on_after(self.happy_eyeballs_delay):
-                        await events[index].wait()
-
-        if validator_error is not None:
-            if winning is not None:
-                with CancelScope(shield=True):
-                    await winning[1].aclose()
-            raise validator_error
-        if winning is not None:
-            return winning
-        if last_connect_error is not None:
-            if isinstance(last_connect_error, ConnectError):
-                raise last_connect_error
-            raise ConnectError(str(last_connect_error)) from last_connect_error
-        assert first_denial is not None
-        return first_denial
-
-    async def connect(
-        self,
-        backend: AsyncNetworkBackend,
-        hostname: str,
-        port: int,
-        *,
-        deadline: float | None,
-        local_address: str | None,
-        socket_options: Iterable[httpcore.SOCKET_OPTION] | None,
-    ) -> AsyncNetworkStream:
-        def remaining_timeout() -> float | None:
-            if deadline is None:
-                return None
-            return max(0.0, deadline - current_time())
-
-        cache_key = (hostname, port, local_address)
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            if isinstance(cached, _DeniedAddress):
-                raise cached.exception()
-            stream = await backend.connect_tcp(
-                cached.address,
-                cached.port,
-                timeout=remaining_timeout(),
-                local_address=cached.local_address,
-                socket_options=socket_options,
-            )
-            return _ProtectedStream(stream)
-
-        lock = self._locks.get(cache_key)
-        if lock is None:
-            lock = self._locks[cache_key] = Lock()
-
-        async with lock:
-            cached = self._cache.get(cache_key)
-            if cached is not None:
-                if isinstance(cached, _DeniedAddress):
-                    raise cached.exception()
-                stream = await backend.connect_tcp(
-                    cached.address,
-                    cached.port,
-                    timeout=remaining_timeout(),
-                    local_address=cached.local_address,
-                    socket_options=socket_options,
-                )
-                return _ProtectedStream(stream)
-
-            candidates = await self._resolve_candidates(hostname, port, local_address)
-            outcome = await self._dial_candidates(
-                backend,
-                candidates,
-                hostname,
-                port,
-                local_address,
-                deadline,
-                socket_options,
-            )
-            if isinstance(outcome, _DeniedAddress):
-                self._cache.put(cache_key, outcome)
-                raise outcome.exception()
-            endpoint, stream = outcome
-            self._cache.put(cache_key, endpoint)
-            return _ProtectedStream(stream)
-
     async def admit(
         self,
         hostname: str,
@@ -546,18 +340,13 @@ class _AddressPolicy:
                     raise result.exception()
                 return result
 
-            candidates = await self._resolve_candidates(hostname, port, local_address)
-            first_denial: _DeniedAddress | None = None
-            for ip_str in candidates:
-                decision = await self._validate(ip_str, port, hostname, local_address)
-                if isinstance(decision, _AdmittedEndpoint):
-                    self._cache.put(cache_key, decision)
-                    return decision
-                if first_denial is None:
-                    first_denial = decision
-            assert first_denial is not None
-            self._cache.put(cache_key, first_denial)
-            raise first_denial.exception()
+            ip_str = await self._resolve(hostname, port, local_address)
+
+            decision = await self._validate(ip_str, port, hostname, local_address)
+            self._cache.put(cache_key, decision)
+            if isinstance(decision, _DeniedAddress):
+                raise decision.exception()
+            return decision
 
 
 def httpx_ssrf_protection(
@@ -583,11 +372,11 @@ def httpx_ssrf_protection(
     and redirects retain HTTPX's normal origin semantics. Configure the client
     exclusively on its owning async runtime, before sharing it with other tasks.
 
-    Hostnames are resolved asynchronously and each candidate IP is validated
-    before any TCP connection attempt is made. Only validated numeric IPs are
-    dialed. Authorization lasts for that connection's lifetime; cache expiry
-    affects new connections only. Close and recreate the client to apply
-    changed custom policy immediately.
+    Hostname selection may open and close a TCP probe, including to a denied
+    address, without sending HTTP or application data. The data-bearing connection
+    uses only the selected, validated numeric IP and port. Authorization lasts
+    for that connection's lifetime; cache expiry affects new connections only.
+    Close and recreate the client to apply changed custom policy immediately.
 
     Requests can raise ``SSRFProtectionError`` with the current request,
     hostname, selected IP, and port. DNS/connect failures and connect deadlines
@@ -606,7 +395,7 @@ def httpx_ssrf_protection(
             distinguish hostname, port, and local bind address.
         dns_cache_ttl: Cache lifetime in seconds. Expiry does not revoke
             established connections.
-        happy_eyeballs_delay: Delay in seconds between Happy Eyeballs attempts.
+        happy_eyeballs_delay: Probe connection-attempt delay in seconds.
 
     Returns:
         The same client instance with SSRF protection configured.
@@ -632,25 +421,15 @@ def httpx_ssrf_protection(
         raise ValueError(
             'custom_validator must be provided when check_globally_reachable is False'
         )
-    if isinstance(dns_cache_size, bool) or not isinstance(dns_cache_size, int) or dns_cache_size < 0:
+    if isinstance(dns_cache_size, bool) or dns_cache_size < 0:
         raise ValueError(
             f'dns_cache_size must be a non-negative int, got {dns_cache_size!r}'
         )
-    if (
-        isinstance(dns_cache_ttl, bool)
-        or not isinstance(dns_cache_ttl, (int, float))
-        or not isfinite(dns_cache_ttl)
-        or dns_cache_ttl < 0
-    ):
+    if isinstance(dns_cache_ttl, bool) or not isfinite(dns_cache_ttl) or dns_cache_ttl < 0:
         raise ValueError(
             f'dns_cache_ttl must be a finite non-negative number, got {dns_cache_ttl!r}'
         )
-    if (
-        isinstance(happy_eyeballs_delay, bool)
-        or not isinstance(happy_eyeballs_delay, (int, float))
-        or not isfinite(happy_eyeballs_delay)
-        or happy_eyeballs_delay < 0
-    ):
+    if isinstance(happy_eyeballs_delay, bool) or not isfinite(happy_eyeballs_delay) or happy_eyeballs_delay < 0:
         raise ValueError(
             f'happy_eyeballs_delay must be a finite non-negative number, got {happy_eyeballs_delay!r}'
         )

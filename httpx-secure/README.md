@@ -109,16 +109,16 @@ lifecycle. Cross-thread or cross-event-loop configuration is not supported.
 
 ## Connection Authorization
 
-For a new connection, the connector resolves candidate IPs asynchronously,
-applies the global-address and custom checks before any TCP attempt, and opens
-the data-bearing connection directly to an admitted numeric IP and port using
-Happy Eyeballs over admitted candidates only. HTTPX and
-[HTTPcore](https://www.encode.io/httpcore/) retain the logical origin for
-pooling, TLS certificate verification/SNI, redirects, cookies and Host
-authority. Absolute redirects that need another connection receive that
-destination's policy check.
+For a new connection, the connector selects an IP, applies the global-address and
+custom checks, and opens the data-bearing connection to that exact numeric IP
+and port. HTTPX and [HTTPcore](https://www.encode.io/httpcore/) retain the
+logical origin for pooling, TLS certificate
+verification/SNI, redirects, cookies and Host authority. Absolute redirects that
+need another connection receive that destination's policy check.
 
-Denied addresses are never dialed. Literal IPs require no DNS resolution.
+**Hostname selection can open and close plain TCP probes, including to a denied
+address. Probes send no HTTP or application data.** This package does not promise
+zero TCP contact with denied addresses. Literal IPs do not need a selection probe.
 A failed validated-IP connection does not fall back to an unvalidated hostname.
 
 Authorization lasts for the established connection's lifetime. The bounded
@@ -148,7 +148,7 @@ or `help(httpx_ssrf_protection)` for its signature and defaults.
 | `custom_validator` | Optional sync/async `(hostname, address, port) -> bool` policy; required when the global check is disabled. |
 | `dns_cache_size` | Maximum cached selections/denials; zero disables retention. Keys distinguish hostname, port and local bind address. |
 | `dns_cache_ttl` | Cache lifetime in seconds, applied to new connections. |
-| `happy_eyeballs_delay` | Seconds between Happy Eyeballs connection attempts over admitted candidates. |
+| `happy_eyeballs_delay` | Seconds between hostname-selection probe attempts. |
 
 The current request's connect timeout bounds cache-lock waiting, probe,
 asynchronous validation and final TCP connection together. TLS, pool, read and
