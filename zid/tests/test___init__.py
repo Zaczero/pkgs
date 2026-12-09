@@ -117,3 +117,16 @@ def test_generate_many_timestamp():
     zid_ts = timestamp_ms(zids_[0])
     assert_ms_in_window(zid_ts, start_ms=ts, end_ms=te)
     assert len(set(map(timestamp_ms, zids_))) == 1
+
+
+def test_generate_many_preserves_index_overflow_and_handles_huge_int():
+    class OverflowIndex:
+        def __index__(self) -> int:
+            msg = 'provider overflow'
+            raise OverflowError(msg)
+
+    with pytest.raises(OverflowError, match='provider overflow'):
+        generate_many(OverflowIndex())
+
+    with pytest.raises(ValueError, match='n must be between 0 and 65536'):
+        generate_many(10**10_000)

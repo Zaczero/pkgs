@@ -14,7 +14,7 @@ use std::ascii::Char;
 use std::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
 
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyInt, PyString};
@@ -22,12 +22,27 @@ use pyo3::types::{PyBytes, PyInt, PyString};
 use crate::algorithm::parse_algorithm;
 use crate::errors::TotpError;
 use crate::secret::Secret;
-use crate::time::{counter_from_time, resolve_counter};
+use crate::time::{TimeInput, counter_from_time, resolve_counter};
 use crate::totp::{totp_code, verify as verify_code};
 
 impl From<TotpError> for PyErr {
     fn from(error: TotpError) -> Self {
         PyValueError::new_err(error.to_string())
+    }
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for TimeInput {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if let Ok(int_obj) = ob.cast::<PyInt>() {
+            return match int_obj.extract::<i64>() {
+                Ok(seconds) => Ok(Self::Whole(seconds)),
+                Err(err) if err.is_instance_of::<PyOverflowError>(ob.py()) => Ok(Self::OutOfRange),
+                Err(err) => Err(err),
+            };
+        }
+        Ok(Self::Fractional(ob.extract::<f64>()?))
     }
 }
 
@@ -180,7 +195,7 @@ fn parse_code_py<'a>(code: &'a Bound<'_, PyAny>, digits: Digits) -> PyResult<Cod
 ///     range.
 #[pyfunction]
 #[pyo3(signature = (time = None, *, step_seconds = 30, t0 = 0))]
-fn counter(time: Option<f64>, step_seconds: i64, t0: i64) -> PyResult<i64> {
+fn counter(time: Option<TimeInput>, step_seconds: i64, t0: i64) -> PyResult<i64> {
     Ok(counter_from_time(time, step_seconds, t0)?)
 }
 
@@ -195,7 +210,7 @@ fn counter(time: Option<f64>, step_seconds: i64, t0: i64) -> PyResult<i64> {
 /// Parameters
 /// ----------
 /// secret : Buffer or str
-///     Raw secret bytes (any C-contiguous or strided 1-byte buffer) or a
+///     Raw secret bytes (any C-contiguous or strided unsigned 1-byte buffer) or a
 ///     Base32-encoded string.
 /// digits : int, default 6
 ///     Number of decimal digits in the generated code (1 through 9).
@@ -237,7 +252,7 @@ fn generate(
     secret: &Bound<'_, PyAny>,
     digits: u8,
     algorithm: &str,
-    time: Option<f64>,
+    time: Option<TimeInput>,
     counter: Option<i64>,
     step_seconds: i64,
     t0: i64,
@@ -279,7 +294,7 @@ fn generate(
 /// Parameters
 /// ----------
 /// secret : Buffer or str
-///     Raw secret bytes (any C-contiguous or strided 1-byte buffer) or a
+///     Raw secret bytes (any C-contiguous or strided unsigned 1-byte buffer) or a
 ///     Base32-encoded string.
 /// code : str or int
 ///     Candidate TOTP code to verify.
@@ -326,7 +341,7 @@ fn verify(
     code: &Bound<'_, PyAny>,
     digits: u8,
     algorithm: &str,
-    time: Option<f64>,
+    time: Option<TimeInput>,
     counter: Option<i64>,
     step_seconds: i64,
     t0: i64,

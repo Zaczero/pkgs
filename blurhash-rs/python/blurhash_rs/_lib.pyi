@@ -1,11 +1,13 @@
+from typing import SupportsIndex
+
 __all__ = ['decode_rgb', 'encode_rgb']
 
 def encode_rgb(
     rgb: bytes,
-    width: int,
-    height: int,
-    x_components: int = 4,
-    y_components: int = 3,
+    width: SupportsIndex,
+    height: SupportsIndex,
+    x_components: SupportsIndex = 4,
+    y_components: SupportsIndex = 3,
 ) -> str:
     """Encode a packed 8-bit RGB buffer as a BlurHash string.
 
@@ -42,8 +44,8 @@ def encode_rgb(
 
 def decode_rgb(
     blurhash: str,
-    width: int,
-    height: int,
+    width: SupportsIndex,
+    height: SupportsIndex,
     *,
     punch: float = 1.0,
 ) -> bytes:

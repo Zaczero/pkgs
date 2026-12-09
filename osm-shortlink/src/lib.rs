@@ -106,7 +106,11 @@ fn encode(py: Python<'_>, lon: f64, lat: f64, zoom: u8) -> PyResult<Py<PyString>
 #[pyfunction]
 #[pyo3(signature = (code, /))]
 fn decode(py: Python<'_>, code: &str) -> PyResult<(f64, f64, u8)> {
-    py.detach(|| codec::decode(code)).map_err(PyErr::from)
+    if code.len() <= 256 {
+        codec::decode(code).map_err(PyErr::from)
+    } else {
+        py.detach(|| codec::decode(code)).map_err(PyErr::from)
+    }
 }
 
 #[pymodule]

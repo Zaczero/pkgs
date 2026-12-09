@@ -164,7 +164,9 @@ class LRUCache(_Cache, MutableMapping[_K, _V]):
         raise KeyError(key)
 
     @overload
-    def setdefault(self, key: _K, /, default: None = None) -> _V | None: ...
+    def setdefault(
+        self: 'LRUCache[_K, _V | None]', key: _K, /, default: None = None
+    ) -> _V | None: ...
     @overload
     def setdefault(self, key: _K, /, default: _V) -> _V: ...
     def setdefault(self, key: _K, /, default: _V | None = None) -> _V | None:

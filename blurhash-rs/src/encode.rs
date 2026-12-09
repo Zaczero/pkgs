@@ -104,8 +104,10 @@ impl<'a> RgbEncoder<'a> {
         }
         validate_component_count(Axis::X, x_components)?;
         validate_component_count(Axis::Y, y_components)?;
-        dimensions
-            .validate_working_storage(usize::from(x_components), usize::from(y_components))?;
+        if x_components > 1 || y_components > 1 {
+            dimensions
+                .validate_working_storage(usize::from(x_components), usize::from(y_components))?;
+        }
         Ok(Self {
             rgb,
             dimensions,
@@ -163,7 +165,14 @@ fn encode_rgb_impl(
         blocks,
         vectors: component_vectors(),
     };
-    accumulate_factors(
+    if x_components == 1 && y_components == 1 {
+        let [dc_r, dc_g, dc_b] = accumulate_dc_f64(rgb, dimensions.pixels());
+        factors.vectors[0][0].as_mut_array()[0] = dc_r;
+        factors.vectors[1][0].as_mut_array()[0] = dc_g;
+        factors.vectors[2][0].as_mut_array()[0] = dc_b;
+        return factors;
+    }
+    let dc = accumulate_factors(
         &mut factors.vectors,
         rgb,
         width,
@@ -173,7 +182,25 @@ fn encode_rgb_impl(
         blocks,
     );
     scale_factors(&mut factors, dimensions.pixels());
+    let inv_pixels = 1.0_f64 / dimensions.pixels() as f64;
+    factors.vectors[0][0].as_mut_array()[0] = (dc[0] * inv_pixels) as f32;
+    factors.vectors[1][0].as_mut_array()[0] = (dc[1] * inv_pixels) as f32;
+    factors.vectors[2][0].as_mut_array()[0] = (dc[2] * inv_pixels) as f32;
     factors
+}
+
+fn accumulate_dc_f64(rgb: &[u8], pixels: usize) -> [f32; 3] {
+    let mut sum = [0.0_f64; 3];
+    let (chunks, []) = rgb.as_chunks::<3>() else {
+        unreachable!("admitted RGB buffer has whole pixels")
+    };
+    for &[r, g, b] in chunks {
+        sum[0] += f64::from(srgb::srgb_u8_to_linear(r));
+        sum[1] += f64::from(srgb::srgb_u8_to_linear(g));
+        sum[2] += f64::from(srgb::srgb_u8_to_linear(b));
+    }
+    let inv = 1.0_f64 / pixels as f64;
+    [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
 }
 
 fn accumulate_factors(
@@ -184,9 +211,9 @@ fn accumulate_factors(
     x_components: usize,
     y_components: usize,
     blocks: usize,
-) {
+) -> [f64; 3] {
     match blocks {
-        1 => {
+        1 =>
             accumulate_factors_with_blocks::<1>(
                 factors,
                 rgb,
@@ -194,9 +221,8 @@ fn accumulate_factors(
                 height,
                 x_components,
                 y_components,
-            );
-        },
-        2 => {
+            ),
+        2 =>
             accumulate_factors_with_blocks::<2>(
                 factors,
                 rgb,
@@ -204,9 +230,8 @@ fn accumulate_factors(
                 height,
                 x_components,
                 y_components,
-            );
-        },
-        3 => {
+            ),
+        3 =>
             accumulate_factors_with_blocks::<3>(
                 factors,
                 rgb,
@@ -214,8 +239,7 @@ fn accumulate_factors(
                 height,
                 x_components,
                 y_components,
-            );
-        },
+            ),
         _ => unreachable!("component counts are validated before encoding"),
     }
 }
@@ -227,7 +251,7 @@ fn accumulate_factors_with_blocks<const BLOCKS: usize>(
     height: usize,
     x_components: usize,
     y_components: usize,
-) {
+) -> [f64; 3] {
     debug_assert_eq!(x_components.div_ceil(LANES), BLOCKS);
 
     let cos_y = cos::cos_axis_cached(height, y_components);
@@ -243,18 +267,23 @@ fn accumulate_factors_with_blocks<const BLOCKS: usize>(
     //
     // This computes all coefficients in a single image scan.
     let rgb_row_len = width.checked_mul(3).expect("RGB row size was admitted");
+    let mut dc_total = [0.0_f64; 3];
     for (rgb_row, cos_y_row) in rgb
         .chunks_exact(rgb_row_len)
         .zip(cos_y.chunks_exact(y_components))
         .take(height)
     {
         let mut row = row_vectors();
+        let mut row_dc = [0.0_f64; 3];
 
         for (cos_x_pixel, pixel) in cos_x_pixels.iter().zip(rgb_row.as_chunks::<3>().0) {
             let &[r, g, b] = pixel;
             let r = srgb::srgb_u8_to_linear(r);
             let g = srgb::srgb_u8_to_linear(g);
             let b = srgb::srgb_u8_to_linear(b);
+            row_dc[0] += f64::from(r);
+            row_dc[1] += f64::from(g);
+            row_dc[2] += f64::from(b);
 
             let r_v = V4::splat(r);
             let g_v = V4::splat(g);
@@ -273,6 +302,9 @@ fn accumulate_factors_with_blocks<const BLOCKS: usize>(
                 *blue += basis_x * b_v;
             }
         }
+        dc_total[0] += row_dc[0];
+        dc_total[1] += row_dc[1];
+        dc_total[2] += row_dc[2];
 
         #[expect(
             clippy::arithmetic_side_effects,
@@ -292,6 +324,7 @@ fn accumulate_factors_with_blocks<const BLOCKS: usize>(
             }
         }
     }
+    dc_total
 }
 
 #[expect(

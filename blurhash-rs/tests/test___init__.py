@@ -1,3 +1,4 @@
+import pickle
 import subprocess
 import sys
 from pathlib import Path
@@ -281,3 +282,37 @@ def test_decode_whitespace_suffix_is_ignored() -> None:
     clean = decode(hash_, 8, 8)
     trimmed = decode(f' {hash_}\n', 8, 8)
     assert trimmed.tobytes() == clean.tobytes()
+
+
+@pytest.mark.parametrize('bad_hash', ['}00000', '~00000', '00~~~~'])
+def test_decode_rejects_reserved_size_flags_and_out_of_range_dc(bad_hash: str) -> None:
+    with pytest.raises(BlurhashDecodeError):
+        decode(bad_hash, 4, 4)
+
+
+def test_decode_error_pickle_preserves_blurhash_attribute() -> None:
+    for blurhash in ('bad', '', None):
+        err = BlurhashDecodeError(blurhash, 'invalid hash')
+        # ruff: ignore[suspicious-pickle-usage] - local round-trip test
+        restored = pickle.loads(pickle.dumps(err))
+        assert isinstance(restored, BlurhashDecodeError)
+        assert str(restored) == 'invalid hash'
+        assert restored.blurhash == blurhash
+
+
+def test_encode_component_count_preserves_index_overflow_and_huge_ints() -> None:
+    class OverflowIndex:
+        def __index__(self) -> int:
+            msg = 'provider overflow'
+            raise OverflowError(msg)
+
+    with pytest.raises(OverflowError, match='provider overflow'):
+        encode_rgb(b'\x00\x00\x00', 1, 1, OverflowIndex(), 1)
+
+    with pytest.raises(
+        ValueError,
+        match='x component count must be between 1 and 9, got out of range',
+    ):
+        encode_rgb(b'\x00\x00\x00', 1, 1, 10**10_000, 1)
+
+    assert encode_rgb(b'\x00\x00\x00', 1, 1, 1, 1) == '000000'

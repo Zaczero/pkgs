@@ -8,6 +8,7 @@ use crate::zigzag::zigzag_decode;
 
 const MAX_CHUNK: u8 = CHUNK_MASK | CONTINUATION_BIT;
 const MAX_SHIFT: u32 = u32::BITS - 2;
+const MAX_INITIAL_CAPACITY: usize = 1 << 16;
 
 fn decode_next_value(bytes: &[u8], pos: &mut usize) -> Result<i32, PolylineError> {
     let start = *pos;
@@ -61,7 +62,8 @@ pub(crate) fn decode<const LATLON: bool>(
     let mut pos = 0_usize;
     let mut last_lat = 0_i32;
     let mut last_lon = 0_i32;
-    let mut out = Vec::with_capacity(bytes.len() / 6);
+    // Cap speculative upfront capacity so huge malformed strings fail without over-allocating.
+    let mut out = Vec::with_capacity((bytes.len() / 6).min(MAX_INITIAL_CAPACITY));
 
     while pos < bytes.len() {
         let coord_index = pos;

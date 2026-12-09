@@ -6,8 +6,6 @@ mod constants;
 mod core;
 mod errors;
 
-use std::hint::unlikely;
-
 use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyList;
@@ -19,14 +17,16 @@ use crate::errors::ZidError;
 impl From<ZidError> for PyErr {
     fn from(error: ZidError) -> Self {
         match error {
-            ZidError::TooManyZIDsAtOnce { .. } => PyValueError::new_err(error.to_string()),
             ZidError::TimestampExhausted => PyOverflowError::new_err(error.to_string()),
         }
     }
 }
 
 fn parse_count(n: &Bound<'_, PyAny>) -> PyResult<usize> {
-    match n.extract::<i64>() {
+    // Resolve `__index__` first so provider exceptions (including `OverflowError`)
+    // propagate verbatim and out-of-range big ints avoid decimal `str()` formatting.
+    let int_obj = n.index()?;
+    match int_obj.extract::<i64>() {
         Ok(count) => usize::try_from(count)
             .ok()
             .filter(|&count| count <= MAX_ZIDS_AT_ONCE)
@@ -36,7 +36,7 @@ fn parse_count(n: &Bound<'_, PyAny>) -> PyResult<usize> {
                 ))
             }),
         Err(err) if err.is_instance_of::<PyOverflowError>(n.py()) => Err(PyValueError::new_err(
-            format!("n must be between 0 and {MAX_ZIDS_AT_ONCE}, got {n}"),
+            format!("n must be between 0 and {MAX_ZIDS_AT_ONCE}"),
         )),
         Err(err) => Err(err),
     }
@@ -94,9 +94,6 @@ fn generate_many<'py>(py: Python<'py>, n: &Bound<'py, PyAny>) -> PyResult<Bound<
     let Some(additional) = n.checked_sub(1) else {
         return Ok(PyList::empty(py));
     };
-    if unlikely(n > MAX_ZIDS_AT_ONCE) {
-        return Err(ZidError::TooManyZIDsAtOnce { attempted: n }.into());
-    }
 
     let (time, start_seq) =
         reserve_sequences(u16::try_from(additional).expect("batch size is admitted"))?;
@@ -165,12 +162,16 @@ mod tests {
             assert!(
                 PyErr::from(ZidError::TimestampExhausted).is_instance_of::<PyOverflowError>(py)
             );
-            assert!(
-                PyErr::from(ZidError::TooManyZIDsAtOnce {
-                    attempted: 0x0001_0001,
-                })
-                .is_instance_of::<PyValueError>(py)
-            );
+            let too_many = 0x0001_0001_i64.into_pyobject(py).unwrap().into_any();
+            assert!(parse_count(&too_many).unwrap_err().is_instance_of::<PyValueError>(py));
+            let bad_provider = py
+                .eval(
+                    c"type('BadIdx', (), {'__index__': lambda self: (_ for _ in ()).throw(OverflowError('provider'))})()",
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(parse_count(&bad_provider).unwrap_err().is_instance_of::<PyOverflowError>(py));
         });
     }
 }

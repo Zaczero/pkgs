@@ -1,5 +1,5 @@
 import sys
-from typing import Literal, TypeAlias, overload
+from typing import Literal, SupportsIndex, TypeAlias, overload
 
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
@@ -13,8 +13,8 @@ __all__ = ['counter', 'generate', 'verify']
 def counter(
     time: float | None = None,
     *,
-    step_seconds: int = 30,
-    t0: int = 0,
+    step_seconds: SupportsIndex = 30,
+    t0: SupportsIndex = 0,
 ) -> int:
     """Return the TOTP counter for a Unix timestamp in seconds.
 
@@ -53,23 +53,34 @@ def counter(
 def generate(
     secret: Buffer | str,
     *,
-    digits: int = 6,
+    digits: SupportsIndex = 6,
     algorithm: _Algorithm = 'sha1',
     time: float | None = None,
     counter: None = None,
-    step_seconds: int = 30,
-    t0: int = 0,
+    step_seconds: SupportsIndex = 30,
+    t0: SupportsIndex = 0,
 ) -> str: ...
 @overload
 def generate(
     secret: Buffer | str,
     *,
-    digits: int = 6,
+    digits: SupportsIndex = 6,
     algorithm: _Algorithm = 'sha1',
     time: None = None,
-    counter: int,
-    step_seconds: int = 30,
-    t0: int = 0,
+    counter: SupportsIndex,
+    step_seconds: SupportsIndex = 30,
+    t0: SupportsIndex = 0,
+) -> str: ...
+@overload
+def generate(
+    secret: Buffer | str,
+    *,
+    digits: SupportsIndex = 6,
+    algorithm: _Algorithm = 'sha1',
+    time: None = None,
+    counter: SupportsIndex | None = None,
+    step_seconds: SupportsIndex = 30,
+    t0: SupportsIndex = 0,
 ) -> str:
     """Generate a zero-padded TOTP code for the supplied counter or time.
 
@@ -82,7 +93,7 @@ def generate(
     Parameters
     ----------
     secret : Buffer or str
-        Raw secret bytes (any C-contiguous or strided 1-byte buffer) or a
+        Raw secret bytes (any C-contiguous or strided unsigned 1-byte buffer) or a
         Base32-encoded string.
     digits : int, default 6
         Number of decimal digits in the generated code (1 through 9).
@@ -124,26 +135,39 @@ def verify(
     secret: Buffer | str,
     code: str | int,
     *,
-    digits: int = 6,
+    digits: SupportsIndex = 6,
     algorithm: _Algorithm = 'sha1',
     time: float | None = None,
     counter: None = None,
-    step_seconds: int = 30,
-    t0: int = 0,
-    window: int = 1,
+    step_seconds: SupportsIndex = 30,
+    t0: SupportsIndex = 0,
+    window: SupportsIndex = 1,
 ) -> bool: ...
 @overload
 def verify(
     secret: Buffer | str,
     code: str | int,
     *,
-    digits: int = 6,
+    digits: SupportsIndex = 6,
     algorithm: _Algorithm = 'sha1',
     time: None = None,
-    counter: int,
-    step_seconds: int = 30,
-    t0: int = 0,
-    window: int = 1,
+    counter: SupportsIndex,
+    step_seconds: SupportsIndex = 30,
+    t0: SupportsIndex = 0,
+    window: SupportsIndex = 1,
+) -> bool: ...
+@overload
+def verify(
+    secret: Buffer | str,
+    code: str | int,
+    *,
+    digits: SupportsIndex = 6,
+    algorithm: _Algorithm = 'sha1',
+    time: None = None,
+    counter: SupportsIndex | None = None,
+    step_seconds: SupportsIndex = 30,
+    t0: SupportsIndex = 0,
+    window: SupportsIndex = 1,
 ) -> bool:
     """Verify a candidate TOTP code against the supplied counter or time.
 
@@ -164,7 +188,7 @@ def verify(
     Parameters
     ----------
     secret : Buffer or str
-        Raw secret bytes (any C-contiguous or strided 1-byte buffer) or a
+        Raw secret bytes (any C-contiguous or strided unsigned 1-byte buffer) or a
         Base32-encoded string.
     code : str or int
         Candidate TOTP code to verify.

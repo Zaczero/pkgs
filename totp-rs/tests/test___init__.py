@@ -396,3 +396,22 @@ def test_secret_type_errors(secret: object) -> None:
 def test_code_type_errors(code: object) -> None:
     with pytest.raises(TypeError, match='code must be a string or an integer'):
         verify(SECRET_SHA1, code)  # pyright: ignore[reportArgumentType]
+
+
+def test_large_integer_time_is_exact_above_float64_precision() -> None:
+    base = 1 << 53
+    assert counter(base, step_seconds=1, t0=base) == 0
+    assert counter(base + 1, step_seconds=1, t0=base) == 1
+    assert counter(base + 2, step_seconds=1, t0=base) == 2
+    assert (
+        generate(SECRET_SHA1, time=base + 1, step_seconds=1, t0=base)
+        == generate(SECRET_SHA1, counter=1)
+    )
+    assert verify(
+        SECRET_SHA1,
+        generate(SECRET_SHA1, counter=1),
+        time=base + 1,
+        step_seconds=1,
+        t0=base,
+        window=0,
+    )

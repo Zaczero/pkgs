@@ -5,7 +5,6 @@ use std::num::NonZeroU32;
 
 use parking_lot::Mutex;
 use pyo3::exceptions::PyValueError;
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::MutexExt as _;
@@ -41,22 +40,9 @@ struct Entry<'py> {
 }
 
 impl<'py> Entry<'py> {
-    #[expect(
-        unsafe_code,
-        reason = "CPython comparison preserves mapping key semantics"
-    )]
     fn matches_key(&self, key: &Bound<'py, PyAny>) -> PyResult<bool> {
         let stored = self.pair.get_borrowed_item(0)?;
-        if stored.is(key) {
-            return Ok(true);
-        }
-        // SAFETY: both objects are live through this call on the attached thread.
-        // Rich comparison may run Python, so this must run outside the store lock.
-        match unsafe { ffi::PyObject_RichCompareBool(stored.as_ptr(), key.as_ptr(), ffi::Py_EQ) } {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(PyErr::fetch(key.py())),
-        }
+        stored.eq_for_lookup(key)
     }
 }
 
@@ -461,5 +447,10 @@ impl LRUCache {
     fn __repr__(&self, py: Python<'_>) -> String {
         let len = self.inner.lock_py_attached(py).len();
         format!("LRUCache(maxsize={}, currsize={len})", self.maxsize.get())
+    }
+
+    fn __sizeof__(&self, py: Python<'_>) -> usize {
+        let heap = self.inner.lock_py_attached(py).heap_size_bytes();
+        mem::size_of::<Self>().saturating_add(heap)
     }
 }

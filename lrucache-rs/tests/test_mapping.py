@@ -1,6 +1,7 @@
 """MutableMapping protocols, live views, and recency-neutral observation."""
 
 import gc
+import sys
 import weakref
 from collections.abc import ItemsView, KeysView, MutableMapping, ValuesView
 
@@ -104,3 +105,26 @@ def test_pop_defaults_and_setdefault_recency():
         cache.pop('missing')
     assert cache.setdefault('none') is None
     assert 'none' in cache
+
+
+def test_items_contains_rejects_non_pairs_and_reports_sizeof():
+    cache = LRUCache[object, int](4)
+    cache['a'] = 1
+    cache['b'] = 2
+    items = cache.items()
+
+    assert ('a', 1) in items
+    assert ('a', 2) not in items
+    assert None not in items
+    assert 1 not in items
+    assert ('a',) not in items
+    assert ('a', 1, 2) not in items
+    assert ['a', 1] not in items
+    assert 'ab' not in items
+    with pytest.raises(TypeError):
+        _ = (['unhashable'], 1) in items
+    assert list(cache) == ['a', 'b']
+
+    empty_size = sys.getsizeof(LRUCache[int, int](4))
+    populated_size = sys.getsizeof(cache)
+    assert populated_size >= empty_size > 0

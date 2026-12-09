@@ -13,6 +13,8 @@ use crate::{RgbDimensions, base83, cos, srgb};
 
 const AC_QUANT_LEVELS: usize = 19;
 const MAX_COMPONENTS_U8: u8 = MAX_COMPONENTS as u8;
+const MAX_SIZE_FLAG: u8 = MAX_COMPONENTS_U8 * MAX_COMPONENTS_U8;
+const MAX_DC_VALUE: u32 = 0x00FF_FFFF;
 const AC_QUANT_LEVELS_U32: u32 = AC_QUANT_LEVELS as u32;
 const AC_QUANT_LEVELS_SQUARED: u32 = AC_QUANT_LEVELS_U32 * AC_QUANT_LEVELS_U32;
 const AC_VALUE_LIMIT: u32 = AC_QUANT_LEVELS_SQUARED * AC_QUANT_LEVELS_U32;
@@ -42,69 +44,93 @@ pub(crate) struct DecodeLayout {
     punch: f64,
 }
 
-/// Initialize every output byte on success; validation errors leave the output untouched.
-pub(crate) fn decode_rgb_into(
-    blurhash: &str,
-    dimensions: &RgbDimensions,
-    layout: &DecodeLayout,
-    out_pixels: &mut [MaybeUninit<u8>],
-) -> Result<(), BlurhashError> {
-    let bytes = blurhash.as_bytes();
-    validate_output_buffer(dimensions.rgb_len(), out_pixels)?;
-    let mut colors = decode_component_vectors(bytes, layout)?;
-    if layout.num_components == 1 || layout.punch == 0.0 {
-        let rgb = colors.each_ref().map(|channel| {
-            srgb::linear_to_srgb_u8(
-                *channel
-                    .first()
-                    .expect("the component grid includes DC")
-                    .as_array()
-                    .first()
-                    .expect("a component vector includes its first lane"),
-            )
-        });
-        let (pixels, []) = out_pixels.as_chunks_mut::<3>() else {
-            unreachable!("the output buffer contains whole RGB pixels")
-        };
-        pixels.fill(rgb.map(MaybeUninit::new));
-        return Ok(());
-    }
-    #[expect(
-        clippy::float_cmp,
-        reason = "exact unit contrast preserves the original DC accumulation order"
-    )]
-    if layout.punch == 1.0 {
-        render_pixels::<false>(
-            dimensions.width(),
-            dimensions.height(),
-            out_pixels,
-            layout,
-            &colors,
-            [0.0; 3],
-        );
-    } else {
-        let mut dc = [0.0; 3];
-        for (channel, dc) in colors.iter_mut().zip(&mut dc) {
-            let constant = channel
-                .first_mut()
-                .expect("the component grid includes DC")
-                .as_mut_array()
-                .first_mut()
-                .expect("a component vector includes its first lane");
-            *dc = *constant;
-            *constant = 0.0;
-        }
-        render_pixels::<true>(
-            dimensions.width(),
-            dimensions.height(),
-            out_pixels,
-            layout,
-            &colors,
-            dc,
-        );
+/// Fully validated BlurHash ready for infallible RGB rendering.
+pub(crate) struct DecodedHash {
+    layout: DecodeLayout,
+    colors: ComponentVectors,
+}
+
+impl DecodedHash {
+    pub(crate) const fn num_x(&self) -> NonZeroU8 {
+        self.layout.num_x
     }
 
-    Ok(())
+    pub(crate) const fn num_y(&self) -> NonZeroU8 {
+        self.layout.num_y
+    }
+
+    pub(crate) fn is_flat(&self) -> bool {
+        self.layout.num_components == 1 || self.layout.punch == 0.0
+    }
+
+    /// Renders every RGB byte into `out_pixels` after validation has already succeeded.
+    pub(crate) fn render_rgb_into(
+        &self,
+        dimensions: &RgbDimensions,
+        out_pixels: &mut [MaybeUninit<u8>],
+    ) -> Result<(), BlurhashError> {
+        validate_output_buffer(dimensions.rgb_len(), out_pixels)?;
+        if self.is_flat() {
+            let rgb = self.colors.each_ref().map(|channel| {
+                srgb::linear_to_srgb_u8(
+                    *channel
+                        .first()
+                        .expect("the component grid includes DC")
+                        .as_array()
+                        .first()
+                        .expect("a component vector includes its first lane"),
+                )
+            });
+            let (pixels, []) = out_pixels.as_chunks_mut::<3>() else {
+                unreachable!("the output buffer contains whole RGB pixels")
+            };
+            pixels.fill(rgb.map(MaybeUninit::new));
+            return Ok(());
+        }
+        #[expect(
+            clippy::float_cmp,
+            reason = "exact unit contrast preserves the original DC accumulation order"
+        )]
+        if self.layout.punch == 1.0 {
+            render_pixels::<false>(
+                dimensions.width(),
+                dimensions.height(),
+                out_pixels,
+                &self.layout,
+                &self.colors,
+                [0.0; 3],
+            );
+        } else {
+            let mut colors = self.colors;
+            let mut dc = [0.0; 3];
+            for (channel, dc) in colors.iter_mut().zip(&mut dc) {
+                let constant = channel
+                    .first_mut()
+                    .expect("the component grid includes DC")
+                    .as_mut_array()
+                    .first_mut()
+                    .expect("a component vector includes its first lane");
+                *dc = *constant;
+                *constant = 0.0;
+            }
+            render_pixels::<true>(
+                dimensions.width(),
+                dimensions.height(),
+                out_pixels,
+                &self.layout,
+                &colors,
+                dc,
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Fully parses and validates `bytes` and `punch` before any output pixel allocation.
+pub(crate) fn decode_hash(bytes: &[u8], punch: f64) -> Result<DecodedHash, BlurhashError> {
+    let layout = decode_layout(bytes, punch)?;
+    let colors = decode_component_vectors(bytes, &layout)?;
+    Ok(DecodedHash { layout, colors })
 }
 
 pub(crate) fn decode_layout(bytes: &[u8], punch: f64) -> Result<DecodeLayout, BlurhashError> {
@@ -124,6 +150,9 @@ pub(crate) fn decode_layout(bytes: &[u8], punch: f64) -> Result<DecodeLayout, Bl
     let Some(size_flag) = base83::decode_byte(size_byte) else {
         return Err(BlurhashError::BlurhashMalformed { index: 0 });
     };
+    if unlikely(size_flag >= MAX_SIZE_FLAG) {
+        return Err(BlurhashError::BlurhashMalformed { index: 0 });
+    }
     let num_y = NonZeroU8::new(
         (size_flag / MAX_COMPONENTS_U8)
             .checked_add(1)
@@ -191,6 +220,9 @@ fn decode_component_vectors(
     let Some(dc_value) = base83::decode_array(&[dc0, dc1, dc2, dc3]) else {
         return Err(BlurhashError::BlurhashMalformed { index: 2 });
     };
+    if unlikely(dc_value > MAX_DC_VALUE) {
+        return Err(BlurhashError::BlurhashMalformed { index: 2 });
+    }
     set_component(
         &mut colors[RED],
         0,
@@ -400,14 +432,31 @@ mod tests {
             "80TI:jfQfQfQfQfQfQfQfQ",
         ] {
             for punch in [0.0, 1.0, 0.5] {
-                let layout = decode_layout(hash.as_bytes(), punch).unwrap();
+                let decoded = decode_hash(hash.as_bytes(), punch).unwrap();
                 let mut buf = vec![MaybeUninit::uninit(); dims.rgb_len()];
-                decode_rgb_into(hash, &dims, &layout, &mut buf).unwrap();
+                decoded.render_rgb_into(&dims, &mut buf).unwrap();
                 // SAFETY: success promises every RGB byte is initialized. Under
                 // Miri this read checks that even the last pixel was written.
                 let rgb = unsafe { buf.assume_init_ref() };
                 assert_eq!(rgb, [255, 0, 0].repeat(15));
             }
         }
+    }
+
+    #[test]
+    fn rejects_reserved_size_flags_and_out_of_range_dc() {
+        // Base83 digits 81 ('}') and 82 ('~') would encode 10 vertical components.
+        assert!(matches!(
+            decode_hash(b"}000000000000000000000000", 1.0),
+            Err(BlurhashError::BlurhashMalformed { index: 0 })
+        ));
+        assert!(matches!(
+            decode_hash(b"~000000000000000000000000", 1.0),
+            Err(BlurhashError::BlurhashMalformed { index: 0 })
+        ));
+        assert!(matches!(
+            decode_hash(b"00~~~~", 1.0),
+            Err(BlurhashError::BlurhashMalformed { index: 2 })
+        ));
     }
 }

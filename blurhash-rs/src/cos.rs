@@ -6,10 +6,17 @@ use std::rc::Rc;
 
 use crate::color::{LANES, V4};
 
-const CACHE_CAPACITY: usize = 32;
+const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ENTRY_BYTES: usize = 1024 * 1024;
 
 type CacheKey = (usize, usize);
-type CosAxisCache<T> = Vec<(CacheKey, Rc<[T]>)>;
+
+type SharedAxis<T> = Rc<Vec<T>>;
+
+struct CosAxisCache<T> {
+    entries: Vec<(CacheKey, SharedAxis<T>)>,
+    total_bytes: usize,
+}
 
 pub(crate) fn dimensions_fit(
     width: usize,
@@ -46,42 +53,53 @@ thread_local! {
     // Small caches: typical callers only ever use a handful of image sizes and
     // component counts. A linear scan over a tiny Vec has better locality than
     // a HashMap and avoids hashing overhead.
-    static COS_AXIS_CACHE: RefCell<CosAxisCache<f32>> = const { RefCell::new(Vec::new()) };
-    static COS_AXIS_SIMD_CACHE: RefCell<CosAxisCache<V4>> = const { RefCell::new(Vec::new()) };
+    static COS_AXIS_CACHE: RefCell<CosAxisCache<f32>> = const {
+        RefCell::new(CosAxisCache {
+            entries: Vec::new(),
+            total_bytes: 0,
+        })
+    };
+    static COS_AXIS_SIMD_CACHE: RefCell<CosAxisCache<V4>> = const {
+        RefCell::new(CosAxisCache {
+            entries: Vec::new(),
+            total_bytes: 0,
+        })
+    };
 }
 
 fn cached<T>(
     cache: &RefCell<CosAxisCache<T>>,
     key: CacheKey,
-    build: impl FnOnce() -> Rc<[T]>,
-) -> Rc<[T]> {
+    build: impl FnOnce() -> Vec<T>,
+) -> SharedAxis<T> {
     let mut cache = cache.borrow_mut();
     if let Some(hit) = cache
+        .entries
         .iter()
         .find_map(|(k, v)| (*k == key).then(|| Rc::clone(v)))
     {
         return hit;
     }
 
-    // Simple eviction to avoid unbounded growth in pathological cases.
-    if cache.len() >= CACHE_CAPACITY {
-        cache.clear();
+    let vec = build();
+    let entry_bytes = vec.len().saturating_mul(size_of::<T>());
+    let rc = Rc::new(vec);
+    if entry_bytes <= MAX_ENTRY_BYTES {
+        if cache.total_bytes.saturating_add(entry_bytes) > MAX_CACHE_BYTES {
+            cache.entries.clear();
+            cache.total_bytes = 0;
+        }
+        cache.total_bytes = cache.total_bytes.saturating_add(entry_bytes);
+        cache.entries.push((key, Rc::clone(&rc)));
     }
-
-    let rc = build();
-    cache.push((key, Rc::clone(&rc)));
     rc
 }
 
-pub(crate) fn cos_axis_cached(len: usize, components: usize) -> Rc<[f32]> {
-    COS_AXIS_CACHE.with(|cache| {
-        cached(cache, (len, components), || {
-            precompute_cos_axis(len, components).into()
-        })
-    })
+pub(crate) fn cos_axis_cached(len: usize, components: usize) -> SharedAxis<f32> {
+    COS_AXIS_CACHE.with(|cache| cached(cache, (len, components), || precompute_cos_axis(len, components)))
 }
 
-pub(crate) fn cos_axis_simd_cached(len: usize, components: usize) -> Rc<[V4]> {
+pub(crate) fn cos_axis_simd_cached(len: usize, components: usize) -> SharedAxis<V4> {
     COS_AXIS_SIMD_CACHE.with(|cache| {
         cached(cache, (len, components), || {
             let blocks = components.div_ceil(LANES);
@@ -103,7 +121,7 @@ pub(crate) fn cos_axis_simd_cached(len: usize, components: usize) -> Rc<[V4]> {
                 }
             }
 
-            out.into()
+            out
         })
     })
 }

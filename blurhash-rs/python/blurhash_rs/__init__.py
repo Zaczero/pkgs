@@ -27,8 +27,16 @@ class BlurhashDecodeError(ValueError):
     """
 
     def __init__(self, blurhash: str, message: str | None = None):
-        super().__init__(message or f'invalid blurhash: {blurhash!r}')
+        self._message = message
+        super().__init__(
+            f'invalid blurhash: {blurhash!r}' if message is None else message
+        )
         self.blurhash = blurhash
+
+    def __reduce__(
+        self,
+    ) -> tuple[type[BlurhashDecodeError], tuple[str, str | None]]:
+        return (type(self), (self.blurhash, self._message))
 
 
 def encode(

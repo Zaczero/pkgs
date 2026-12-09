@@ -1,6 +1,8 @@
+from typing import SupportsIndex
+
 __all__ = ['decode', 'encode']
 
-def encode(lon: float, lat: float, *, zoom: int = 16) -> str:
+def encode(lon: float, lat: float, *, zoom: SupportsIndex = 16) -> str:
     """Encode a coordinate pair and zoom level into an OpenStreetMap shortlink code.
 
     Longitude and latitude must be finite. Longitude wraps around the world;

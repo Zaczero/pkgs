@@ -1,3 +1,5 @@
+from typing import SupportsIndex
+
 __all__ = ['generate', 'generate_many', 'timestamp_ms']
 
 def generate() -> int:
@@ -18,7 +20,7 @@ def generate() -> int:
         If the 47-bit millisecond timestamp horizon is exhausted.
     """
 
-def generate_many(n: int, /) -> list[int]:
+def generate_many(n: SupportsIndex, /) -> list[int]:
     """Reserve ``n`` contiguous increasing identifiers at one logical millisecond.
 
     Zero returns an empty list without reserving. Concurrent calls reserve
@@ -45,7 +47,7 @@ def generate_many(n: int, /) -> list[int]:
         If the 47-bit millisecond timestamp horizon is exhausted.
     """
 
-def timestamp_ms(zid: int, /) -> int:
+def timestamp_ms(zid: SupportsIndex, /) -> int:
     """Extract the upper 48 bits of an unsigned 64-bit integer as UNIX milliseconds.
 
     Generated ZIDs use only 47 timestamp bits and may lead physical time. This

@@ -48,7 +48,8 @@ impl<'a, 'py> FromPyObject<'a, 'py> for ComponentArg {
     type Error = PyErr;
 
     fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        match ob.extract::<i64>() {
+        let int_obj = ob.index()?;
+        match int_obj.extract::<i128>() {
             Ok(count) => match u8::try_from(count) {
                 Ok(count) if (1..=color::MAX_COMPONENTS as u8).contains(&count) => {
                     Ok(Self::Valid(count))
@@ -56,7 +57,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for ComponentArg {
                 _ => Ok(Self::OutOfRange(count.to_string())),
             },
             Err(err) if err.is_instance_of::<PyOverflowError>(ob.py()) => {
-                Ok(Self::OutOfRange(ob.str()?.to_string()))
+                Ok(Self::OutOfRange(String::from("out of range")))
             },
             Err(err) => Err(err),
         }
@@ -251,17 +252,19 @@ fn decode_rgb(
 ) -> PyResult<Py<PyBytes>> {
     let dimensions = RgbDimensions::new(width, height)?;
     let blurhash = blurhash.trim();
-    let layout = decode::decode_layout(blurhash.as_bytes(), punch)?;
-    dimensions.validate_working_storage(
-        NonZeroUsize::from(layout.num_x).get(),
-        NonZeroUsize::from(layout.num_y).get(),
-    )?;
+    let decoded = decode::decode_hash(blurhash.as_bytes(), punch)?;
+    if !decoded.is_flat() {
+        dimensions.validate_working_storage(
+            NonZeroUsize::from(decoded.num_x()).get(),
+            NonZeroUsize::from(decoded.num_y()).get(),
+        )?;
+    }
     // SAFETY: the decoder fills all RGB triples on the flat path and all
     // width × height triples on either render path. Output references do not
     // escape; on error PyO3 drops the private bytes without reading the data.
     let out = unsafe {
         PyBytes::new_with_uninit(py, dimensions.rgb_len(), |buf| {
-            py.detach(|| decode::decode_rgb_into(blurhash, &dimensions, &layout, buf))
+            py.detach(|| decoded.render_rgb_into(&dimensions, buf))
                 .map_err(PyErr::from)
         })
     }?;

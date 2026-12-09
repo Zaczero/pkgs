@@ -18,6 +18,17 @@ pub(crate) const MAX_CAPACITY: usize = (u32::MAX - 1) as usize;
 #[cfg(kani)]
 mod proofs;
 
+/// Bijective 64-bit SplitMix64 finalizer so sequential or stride-shaped Python
+/// integer hashes (`hash(n) == n`) spread evenly across SwissTable's top-7-bit
+/// `h2` control tags and bucket indices while `Node.hash` retains raw `Py_hash_t`.
+#[inline]
+const fn mix_hash(hash: Py_hash_t) -> u64 {
+    let mut z = (hash as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 #[derive(Clone, Copy)]
 struct Node {
     hash: Py_hash_t,
@@ -66,9 +77,16 @@ impl Store {
         self.revision
     }
 
+    pub(crate) fn heap_size_bytes(&self) -> usize {
+        self.nodes
+            .len()
+            .saturating_mul(std::mem::size_of::<Node>())
+            .saturating_add(self.table.allocation_size())
+    }
+
     pub(crate) fn candidates(&self, hash: Py_hash_t) -> impl Iterator<Item = Slot> + '_ {
         self.table
-            .iter_hash(hash as u64)
+            .iter_hash(mix_hash(hash))
             .copied()
             .filter(move |&idx| self.node(idx).hash == hash)
     }
@@ -139,11 +157,13 @@ impl Store {
         };
         self.len = self.len.checked_add(1).expect("live entries fit the slab");
         let nodes = &self.nodes;
-        self.table.insert_unique(hash as u64, idx, |&stored| {
-            nodes
-                .get(stored.as_inner() as usize)
-                .expect("occupied table index")
-                .hash as u64
+        self.table.insert_unique(mix_hash(hash), idx, |&stored| {
+            mix_hash(
+                nodes
+                    .get(stored.as_inner() as usize)
+                    .expect("occupied table index")
+                    .hash,
+            )
         });
         self.revision = self.revision.wrapping_add(1);
         idx
@@ -155,16 +175,18 @@ impl Store {
         let old_hash = self.node(idx).hash;
         if old_hash != hash {
             self.table
-                .find_entry(old_hash as u64, |&stored| stored == idx)
+                .find_entry(mix_hash(old_hash), |&stored| stored == idx)
                 .expect("occupied slot in hash index")
                 .remove();
             self.node_mut(idx).hash = hash;
             let nodes = &self.nodes;
-            self.table.insert_unique(hash as u64, idx, |&stored| {
-                nodes
-                    .get(stored.as_inner() as usize)
-                    .expect("occupied table index")
-                    .hash as u64
+            self.table.insert_unique(mix_hash(hash), idx, |&stored| {
+                mix_hash(
+                    nodes
+                        .get(stored.as_inner() as usize)
+                        .expect("occupied table index")
+                        .hash,
+                )
             });
         }
         if head != idx {
@@ -185,7 +207,7 @@ impl Store {
     pub(crate) fn remove(&mut self, idx: Slot) {
         let Node { hash, prev, next } = *self.node(idx);
         self.table
-            .find_entry(hash as u64, |&stored| stored == idx)
+            .find_entry(mix_hash(hash), |&stored| stored == idx)
             .expect("occupied slot in hash index")
             .remove();
         self.unlink(prev, next);
@@ -202,8 +224,10 @@ impl Store {
             self.node_mut(tail).next = self.free;
             self.free = Some(head);
         }
-        self.table.clear();
-        self.len = 0;
+        if self.len > 0 {
+            self.table.clear();
+            self.len = 0;
+        }
         self.revision = self.revision.wrapping_add(1);
     }
 
