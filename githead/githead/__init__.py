@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-__version__ = '2.0.1'
+__version__ = '2.0.2'
 
 from pathlib import Path
 from typing import TYPE_CHECKING
