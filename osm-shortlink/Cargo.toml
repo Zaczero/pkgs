@@ -1,6 +1,6 @@
 [package]
 name = "osm_shortlink"
-version = "3.0.2"
+version = "3.0.3"
 edition.workspace = true
 publish.workspace = true
 
