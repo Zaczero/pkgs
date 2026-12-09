@@ -30,7 +30,7 @@ if TYPE_CHECKING:
         cls: type[HTMLMinParser]
 
 
-__version__ = '2.0.4'
+__version__ = '2.0.5'
 __all__ = ('minify_loader',)
 
 
