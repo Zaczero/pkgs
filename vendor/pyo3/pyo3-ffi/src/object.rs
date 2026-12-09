@@ -198,7 +198,22 @@ extern_libpython! {
 
 /// Returns the CPython free-threaded thread identifier for the current thread,
 /// matching CPython's inline `_Py_ThreadId()` in `Include/cpython/object.h`.
-#[cfg(all(Py_GIL_DISABLED, not(Py_LIMITED_API)))]
+///
+/// Gated strictly to architectures whose inline TLS ID matches CPython's
+/// `_Py_ThreadId()` implementation; unaudited targets delegate refcounting
+/// to the interpreter (`_Py_IncRef` / `_Py_DecRef`).
+#[cfg(all(
+    Py_GIL_DISABLED,
+    not(Py_LIMITED_API),
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    )
+))]
 #[inline(always)]
 pub(crate) unsafe fn _Py_ThreadId() -> libc::uintptr_t {
     #[cfg(all(
@@ -309,24 +324,21 @@ pub(crate) unsafe fn _Py_ThreadId() -> libc::uintptr_t {
         );
         tid
     }
-
-    #[cfg(not(all(
-        not(miri),
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "aarch64",
-            target_arch = "riscv32",
-            target_arch = "riscv64"
-        )
-    )))]
-    {
-        _Py_GetThreadLocal_Addr()
-    }
 }
 
 /// Returns whether `ob` is currently owned by this thread under free-threaded biased refcounting.
-#[cfg(all(Py_GIL_DISABLED, not(Py_LIMITED_API)))]
+#[cfg(all(
+    Py_GIL_DISABLED,
+    not(Py_LIMITED_API),
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    )
+))]
 #[inline(always)]
 pub(crate) unsafe fn _Py_IsOwnedByCurrentThread(ob: *mut PyObject) -> bool {
     use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};

@@ -19,7 +19,8 @@ where
 ///
 /// On GIL-enabled builds this is unconditionally `Ok(true)` with no Python
 /// call; on free-threaded (`Py_GIL_DISABLED`) builds it queries
-/// `sys._is_gil_enabled()`.
+/// `sys._is_gil_enabled()` (reflecting dynamic runtime re-enabling of the GIL
+/// via `-X gil=1` or legacy extension imports).
 #[cfg_attr(
     not(Py_GIL_DISABLED),
     expect(
@@ -128,8 +129,6 @@ macro_rules! add_functions {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::CString;
-
     use pyo3::prelude::*;
     use pyo3::types::{PyDict, PyInt, PyString};
 
@@ -160,8 +159,12 @@ mod tests {
             );
 
             let globals = PyDict::new(py);
-            let code = CString::new("class MyInt(int): pass\nval = MyInt(7)").unwrap();
-            py.run(&code, Some(&globals), None).unwrap();
+            py.run(
+                c"class MyInt(int): pass\nval = MyInt(7)",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
             let sub = globals.get_item("val").unwrap().unwrap();
             assert_eq!(
                 cast_exact_first::<PyInt>(&sub)

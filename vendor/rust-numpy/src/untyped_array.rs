@@ -3,12 +3,12 @@
 //! [ndarray]: https://numpy.org/doc/stable/reference/arrays.ndarray.html
 use std::slice;
 
-use pyo3::{Bound, PyAny, PyTypeInfo, Python, ffi, pyobject_native_type_named};
+use pyo3::{Bound, PyAny, PyResult, PyTypeInfo, Python, ffi, pyobject_native_type_named};
 
 use crate::array::{PyArray, PyArrayMethods};
 use crate::cold;
-use crate::dtype::PyArrayDescr;
-use crate::npyffi::{self, _PyArray_GET_ITEM_DATA};
+use crate::dtype::{PyArrayDescr, PyArrayDescrMethods};
+use crate::npyffi::{self, PY_ARRAY_API, _PyArray_GET_ITEM_DATA};
 
 /// A safe, untyped wrapper for NumPy's [`ndarray`] class.
 ///
@@ -270,6 +270,22 @@ pub trait PyUntypedArrayMethods<'py>: Sealed {
     /// Returns `true` if there are no elements in the array.
     fn is_empty(&self) -> bool {
         self.shape().contains(&0)
+    }
+
+    /// Casts this array to `descr` via NumPy's `PyArray_CastToType`, returning a newly
+    /// allocated untyped array owned by Python.
+    #[inline]
+    fn cast_to_type(&self, descr: Bound<'py, PyArrayDescr>) -> PyResult<Bound<'py, PyUntypedArray>> {
+        let py = descr.py();
+        // SAFETY: `self.as_array_ptr()` is a valid live `PyArrayObject` and
+        // `descr.into_dtype_ptr()` transfers one owned reference stolen by `PyArray_CastToType`.
+        let ptr = unsafe {
+            PY_ARRAY_API.PyArray_CastToType(py, self.as_array_ptr(), descr.into_dtype_ptr(), 0)
+        };
+        // SAFETY: `PyArray_CastToType` returns a new `PyArrayObject` reference or NULL with an error set.
+        unsafe {
+            Bound::from_owned_ptr_or_err(py, ptr).map(|any| any.cast_into_unchecked())
+        }
     }
 }
 

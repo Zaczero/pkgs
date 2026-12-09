@@ -435,15 +435,35 @@ pub(crate) fn pylong_from_digits<I: ExactSizeIterator<Item = u32>>(
         }
     }
 
-    let mut ptr = core::ptr::null_mut();
-    let writer = unsafe {
-        ffi::PyLongWriter_Create(negative.into(), digits_len as ffi::Py_ssize_t, &mut ptr)
-    };
-    assert!(!writer.is_null(), "PyLongWriter_Create returned NULL");
-    let digit_ptr = ptr.cast::<u32>();
-    for (i, d) in digits.enumerate() {
-        unsafe { digit_ptr.add(i).write(d) };
+    struct LongWriterGuard(*mut ffi::PyLongWriter);
+    impl Drop for LongWriterGuard {
+        fn drop(&mut self) {
+            // SAFETY: only runs on early unwind before `PyLongWriter_Finish` consumes the writer.
+            unsafe { ffi::PyLongWriter_Discard(self.0) };
+        }
     }
+
+    let ndigits = ffi::Py_ssize_t::try_from(digits_len)
+        .expect("PyLong digit count overflows Py_ssize_t");
+    let mut ptr = core::ptr::null_mut();
+    let writer = unsafe { ffi::PyLongWriter_Create(negative.into(), ndigits, &mut ptr) };
+    assert!(!writer.is_null(), "PyLongWriter_Create returned NULL");
+    let guard = LongWriterGuard(writer);
+    let digit_ptr = ptr.cast::<u32>();
+    let mut written = 0usize;
+    for (i, d) in digits.enumerate() {
+        assert!(
+            i < digits_len,
+            "PyLong digit iterator yielded more digits than reported len"
+        );
+        unsafe { digit_ptr.add(i).write(d) };
+        written = i + 1;
+    }
+    assert_eq!(
+        written, digits_len,
+        "PyLong digit iterator yielded fewer digits than reported len"
+    );
+    core::mem::forget(guard);
     unsafe {
         ffi::PyLongWriter_Finish(writer)
             .assume_owned(py)

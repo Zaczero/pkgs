@@ -286,3 +286,85 @@ fn concurrent_dictionary_construction_keeps_values_local() {
             .unwrap();
     }
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+fn pyo3_wave2_helpers_work_end_to_end() {
+    use pyo3::IntoPyObject as _;
+    use pyo3::types::{PyDict, PyList, PyListMethods as _, PyMappingProxy, PyModule, PyTuple};
+
+    init_python();
+    Python::attach(|py| -> PyResult<()> {
+        // PyListMethods::try_copy
+        let list = PyList::new(py, [1_i32, 2, 3])?;
+        let copied = list.try_copy()?;
+        assert!(!list.is(&copied));
+        assert_eq!(copied.extract::<Vec<i32>>()?, vec![1, 2, 3]);
+
+        // PyMappingProxy::try_new
+        let backing = PyDict::new(py);
+        backing.set_item("k", 7_i32)?;
+        let proxy = PyMappingProxy::try_new(py, backing.as_any())?;
+        assert_eq!(proxy.get_item("k")?.extract::<i32>()?, 7);
+
+        // PyModule::get_loaded does not trigger an import
+        assert!(PyModule::get_loaded(py, "sys")?.is_some());
+        assert!(PyModule::get_loaded(py, "_definitely_unloaded_wave2_mod")?.is_none());
+
+        // PyAnyMethods::eq_for_lookup uses identity shortcut (even for NaN!)
+        let nan = py.eval(c"float('nan')", None, None)?;
+        assert!(nan.eq_for_lookup(&nan)?);
+        assert!(!nan.eq(&nan)?);
+
+        // PyAnyMethods::index preserves custom __index__
+        let globals = PyDict::new(py);
+        py.run(
+            c"class CustomIdx:\n    def __index__(self): return 42\nv = CustomIdx()",
+            Some(&globals),
+            None,
+        )?;
+        let custom = globals.get_item("v")?.unwrap();
+        assert_eq!(custom.index()?.extract::<i64>()?, 42);
+
+        // call_vectorcall_kw and call_method_vectorcall_kw
+        py.run(
+            c"def fn(a, b=0, *, c=1): return (a, b, c)\nclass Box:\n    def m(self, x, *, y=2): return (x, y)\nbox = Box()",
+            Some(&globals),
+            None,
+        )?;
+        let func = globals.get_item("fn")?.unwrap();
+        let kwnames = PyTuple::new(py, [pyo3::intern!(py, "b"), pyo3::intern!(py, "c")])?;
+        let a = 10_i32.into_pyobject(py)?.into_any();
+        let b = 20_i32.into_pyobject(py)?.into_any();
+        let c = 30_i32.into_pyobject(py)?.into_any();
+        let out = func.call_vectorcall_kw(
+            &[a.as_borrowed()],
+            &kwnames,
+            &[b.as_borrowed(), c.as_borrowed()],
+        )?;
+        assert_eq!(out.extract::<(i32, i32, i32)>()?, (10, 20, 30));
+
+        let box_obj = globals.get_item("box")?.unwrap();
+        let mkwnames = PyTuple::new(py, [pyo3::intern!(py, "y")])?;
+        let out_m = box_obj.call_method_vectorcall_kw(
+            pyo3::intern!(py, "m"),
+            &[a.as_borrowed()],
+            &mkwnames,
+            &[c.as_borrowed()],
+        )?;
+        assert_eq!(out_m.extract::<(i32, i32)>()?, (10, 30));
+
+        // cached_bytes! evaluates its `$py` expression only once
+        let mut py_evals = 0_usize;
+        let mut get_py = || {
+            py_evals = py_evals.saturating_add(1);
+            py
+        };
+        let bytes = pyo3_extra::cached_bytes!(get_py(), "GET", ["GET", "POST"]);
+        assert_eq!(bytes.as_bytes(), b"GET");
+        assert_eq!(py_evals, 1);
+
+        Ok(())
+    })
+    .unwrap();
+}

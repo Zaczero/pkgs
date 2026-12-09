@@ -250,6 +250,11 @@ pub trait PyListMethods<'py>: crate::sealed::Sealed {
     ///
     /// This method is equivalent to `self.as_sequence().to_tuple()` and faster than `PyTuple::new(py, this_list)`.
     fn to_tuple(&self) -> Bound<'py, PyTuple>;
+
+    /// Returns a shallow copy of the list, returning an error on allocation failure.
+    ///
+    /// Equivalent to the Python expression `list.copy()`.
+    fn try_copy(&self) -> PyResult<Bound<'py, PyList>>;
 }
 
 impl<'py> PyListMethods<'py> for Bound<'py, PyList> {
@@ -460,6 +465,16 @@ impl<'py> PyListMethods<'py> for Bound<'py, PyList> {
             ffi::PyList_AsTuple(self.as_ptr())
                 .assume_owned(self.py())
                 .cast_into_unchecked()
+        }
+    }
+
+    #[inline]
+    fn try_copy(&self) -> PyResult<Bound<'py, PyList>> {
+        unsafe {
+            Ok(ffi::PyList_GetSlice(self.as_ptr(), 0, ffi::Py_ssize_t::MAX)
+                .assume_owned_or_err(self.py())
+                ?
+                .cast_into_unchecked())
         }
     }
 }

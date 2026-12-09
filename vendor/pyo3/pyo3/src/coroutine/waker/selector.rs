@@ -14,7 +14,14 @@ use std::sync::Weak;
 /// Belongs to the actual Python loop, even when it moves between threads. The slot
 /// owns no file descriptors and needs no global registry or interpreter teardown.
 #[pyclass(frozen, crate = "crate")]
-struct SelectorRegistration(OnceLock<Option<Weak<Pump>>>);
+struct SelectorRegistration(Mutex<SelectorState>);
+
+enum SelectorState {
+    Initializing,
+    Ready(Weak<Pump>),
+    Unsupported,
+}
+
 pub(super) struct Pump {
     writer: UnixStream,
     pending: Mutex<Vec<LoopAndFuture>>,
@@ -26,12 +33,15 @@ impl Pump {
         if let Some(slot) = lp.getattr_opt(key)? {
             // A different extension build can have its own PyO3 types. Do not
             // overwrite a foreign registration or mistake it for one of ours.
-            return Ok(slot
-                .cast::<SelectorRegistration>()
-                .ok()
-                .and_then(|s| s.get().0.get().cloned().flatten()));
+            let Ok(reg) = slot.cast::<SelectorRegistration>() else {
+                return Ok(None);
+            };
+            return Ok(match &*reg.get().0.lock() {
+                SelectorState::Ready(weak) => Some(weak.clone()),
+                SelectorState::Initializing | SelectorState::Unsupported => None,
+            });
         }
-        let slot = Bound::new(py, SelectorRegistration(OnceLock::new()))?;
+        let slot = Bound::new(py, SelectorRegistration(Mutex::new(SelectorState::Initializing)))?;
         if let Err(e) = lp.setattr(key, &slot) {
             if e.is_instance_of::<PyAttributeError>(py) {
                 return Ok(None);
@@ -47,9 +57,18 @@ impl Pump {
             {
                 None
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                // Remove only our own failed registration so a transient error can retry.
+                if lp.getattr_opt(key).ok().flatten().is_some_and(|cur| cur.is(&slot)) {
+                    let _ = lp.delattr(key);
+                }
+                return Err(e);
+            }
         };
-        let _ = slot.get().0.set(queue.clone());
+        *slot.get().0.lock() = match &queue {
+            Some(weak) => SelectorState::Ready(weak.clone()),
+            None => SelectorState::Unsupported,
+        };
         Ok(queue)
     }
     fn register(lp: &Bound<'_, PyAny>) -> PyResult<Arc<Self>> {

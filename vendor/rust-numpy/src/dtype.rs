@@ -82,9 +82,48 @@ impl PyArrayDescr {
         ) -> PyResult<Bound<'py, PyArrayDescr>> {
             let mut descr: *mut PyArray_Descr = ptr::null_mut();
             unsafe {
-                // None is an invalid input here and is not converted to NPY_DEFAULT_TYPE
-                PY_ARRAY_API.PyArray_DescrConverter2(py, obj.as_ptr(), &mut descr);
+                // Use `PyArray_DescrConverter` so `None` maps to NumPy's default dtype,
+                // matching `numpy.dtype(None)`. Branch on converter status before adoption.
+                if PY_ARRAY_API.PyArray_DescrConverter(py, obj.as_ptr(), &mut descr) == 0 {
+                    return Err(pyo3::PyErr::fetch(py));
+                }
                 Bound::from_owned_ptr_or_err(py, descr.cast()).map(|any| any.cast_into_unchecked())
+            }
+        }
+
+        inner(
+            py,
+            ob.into_pyobject(py)
+                .map_err(Into::into)?
+                .into_any()
+                .as_borrowed(),
+        )
+    }
+
+    /// Converts an optional dtype specifier using NumPy's `PyArray_DescrConverter2`.
+    ///
+    /// Returns `Ok(None)` when `ob` is `None`, `Ok(Some(descr))` on success, and `Err`
+    /// when NumPy rejects the specifier.
+    #[inline]
+    pub fn from_object_opt<'py, T>(py: Python<'py>, ob: T) -> PyResult<Option<Bound<'py, Self>>>
+    where
+        T: IntoPyObject<'py>,
+    {
+        fn inner<'py>(
+            py: Python<'py>,
+            obj: Borrowed<'_, 'py, PyAny>,
+        ) -> PyResult<Option<Bound<'py, PyArrayDescr>>> {
+            let mut descr: *mut PyArray_Descr = ptr::null_mut();
+            unsafe {
+                if PY_ARRAY_API.PyArray_DescrConverter2(py, obj.as_ptr(), &mut descr) == 0 {
+                    return Err(pyo3::PyErr::fetch(py));
+                }
+                if descr.is_null() {
+                    return Ok(None);
+                }
+                Ok(Some(
+                    Bound::from_owned_ptr(py, descr.cast()).cast_into_unchecked(),
+                ))
             }
         }
 

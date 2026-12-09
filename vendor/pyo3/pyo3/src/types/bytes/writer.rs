@@ -60,10 +60,15 @@ impl<'py> PyBytesWriter<'py> {
                     },
                 )
             }
-            Py_LIMITED_API => Ok(PyBytesWriter {
-                python: py,
-                buffer: Vec::with_capacity(capacity),
-            }),
+            Py_LIMITED_API => {
+                let mut buffer = Vec::new();
+                buffer.try_reserve(capacity).map_err(|_| {
+                    crate::exceptions::PyMemoryError::new_err(
+                        "failed to allocate PyBytesWriter buffer",
+                    )
+                })?;
+                Ok(PyBytesWriter { python: py, buffer })
+            }
         }
     }
 
@@ -137,7 +142,14 @@ impl<'py> PyBytesWriter<'py> {
     #[allow(clippy::unnecessary_wraps)]
     pub fn write_bytes(&mut self, bytes: &[u8]) -> PyResult<()> {
         cfg_select! {
-            Py_LIMITED_API => self.buffer.extend_from_slice(bytes),
+            Py_LIMITED_API => {
+                self.buffer.try_reserve(bytes.len()).map_err(|_| {
+                    crate::exceptions::PyMemoryError::new_err(
+                        "failed to grow PyBytesWriter buffer",
+                    )
+                })?;
+                self.buffer.extend_from_slice(bytes);
+            }
 
             Py_3_15 => {
                 let writer = self.writer_pointer()?;

@@ -204,8 +204,27 @@ extern_libpython! {
 
 #[inline(always)]
 pub unsafe fn Py_INCREF(op: *mut PyObject) {
-    // On limited API or with refcount debugging, let the interpreter do refcounting.
-    #[cfg(any(Py_LIMITED_API, py_sys_config = "Py_REF_DEBUG", GraalPy, PyPy))]
+    // On limited API, refcount debugging, non-CPython, or unaudited free-threaded
+    // architectures, let the interpreter do refcounting.
+    #[cfg(any(
+        Py_LIMITED_API,
+        py_sys_config = "Py_REF_DEBUG",
+        GraalPy,
+        PyPy,
+        all(
+            Py_GIL_DISABLED,
+            not(all(
+                not(miri),
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "aarch64",
+                    target_arch = "riscv32",
+                    target_arch = "riscv64"
+                )
+            ))
+        )
+    ))]
     {
         // _Py_IncRef was added to the ABI in 3.10; skips null checks
         #[cfg(all(Py_3_10, not(PyPy)))]
@@ -223,6 +242,14 @@ pub unsafe fn Py_INCREF(op: *mut PyObject) {
     // matching CPython's `Include/refcount.h`.
     #[cfg(all(
         Py_GIL_DISABLED,
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64"
+        ),
         not(any(Py_LIMITED_API, py_sys_config = "Py_REF_DEBUG", GraalPy, PyPy))
     ))]
     {
@@ -309,11 +336,25 @@ pub unsafe fn Py_INCREF(op: *mut PyObject) {
 pub unsafe fn Py_DECREF(op: *mut PyObject) {
     // On limited API, refcount debugging on pre-3.12 or free-threaded builds, let the interpreter do refcounting.
     // On 3.12+ GIL builds we implement refcount debugging to get better assertion locations on negative refcounts.
+    // Also delegate free-threaded builds on architectures without an audited inline `_Py_ThreadId`.
     #[cfg(any(
         Py_LIMITED_API,
         all(py_sys_config = "Py_REF_DEBUG", any(not(Py_3_12), Py_GIL_DISABLED)),
         GraalPy,
-        PyPy
+        PyPy,
+        all(
+            Py_GIL_DISABLED,
+            not(all(
+                not(miri),
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "aarch64",
+                    target_arch = "riscv32",
+                    target_arch = "riscv64"
+                )
+            ))
+        )
     ))]
     {
         // _Py_DecRef was added to the ABI in 3.10; skips null checks
@@ -332,6 +373,14 @@ pub unsafe fn Py_DECREF(op: *mut PyObject) {
     // matching CPython's `Include/refcount.h`.
     #[cfg(all(
         Py_GIL_DISABLED,
+        not(miri),
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64"
+        ),
         not(any(Py_LIMITED_API, py_sys_config = "Py_REF_DEBUG", GraalPy, PyPy))
     ))]
     {

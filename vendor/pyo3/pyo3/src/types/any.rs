@@ -11,7 +11,7 @@ use crate::internal::get_slot::TP_DESCR_GET;
 use crate::py_result_ext::PyResultExt;
 use crate::type_object::{PyTypeCheck, PyTypeInfo};
 use crate::types::PySuper;
-use crate::types::{PyDict, PyIterator, PyList, PyString, PyType};
+use crate::types::{PyDict, PyInt, PyIterator, PyList, PyString, PyTuple, PyType};
 use crate::{Borrowed, BoundObject, IntoPyObjectExt, Py, err, ffi};
 #[cfg(RustPython)]
 use crate::{sync::PyOnceLock, types::typeobject::PyTypeMethods};
@@ -344,6 +344,19 @@ pub trait PyAnyMethods<'py>: crate::sealed::Sealed {
     where
         O: IntoPyObject<'py>;
 
+    /// Tests equality using Python's container lookup semantics (`PyObject_RichCompareBool(EQ)`).
+    ///
+    /// Unlike [`Self::eq`], identical object pointers (`self is other`) return `Ok(true)`
+    /// immediately without invoking `__eq__`, matching Python `dict`/`set`/`list` membership.
+    fn eq_for_lookup<O>(&self, other: O) -> PyResult<bool>
+    where
+        O: IntoPyObject<'py>;
+
+    /// Converts `self` to a Python `int` via the `__index__` protocol (`PyNumber_Index`).
+    ///
+    /// Preserves exceptions raised by a custom `__index__` implementation.
+    fn index(&self) -> PyResult<Bound<'py, PyInt>>;
+
     /// Tests whether this object is not equal to another.
     ///
     /// This is equivalent to the Python expression `self != other`.
@@ -556,6 +569,25 @@ pub trait PyAnyMethods<'py>: crate::sealed::Sealed {
     fn call1<A>(&self, args: A) -> PyResult<Bound<'py, PyAny>>
     where
         A: PyCallArgs<'py>;
+
+    /// Calls `self` with positional arguments and keyword arguments specified by a
+    /// pre-built tuple of keyword names and a matching slice of values.
+    fn call_vectorcall_kw(
+        &self,
+        positional: &[Borrowed<'_, 'py, PyAny>],
+        kwnames: &Bound<'py, PyTuple>,
+        kwvalues: &[Borrowed<'_, 'py, PyAny>],
+    ) -> PyResult<Bound<'py, PyAny>>;
+
+    /// Calls method `name` on `self` with positional arguments and keyword arguments
+    /// specified by a pre-built tuple of keyword names and a matching slice of values.
+    fn call_method_vectorcall_kw(
+        &self,
+        name: &Bound<'py, PyString>,
+        positional: &[Borrowed<'_, 'py, PyAny>],
+        kwnames: &Bound<'py, PyTuple>,
+        kwvalues: &[Borrowed<'_, 'py, PyAny>],
+    ) -> PyResult<Bound<'py, PyAny>>;
 
     /// Calls a method on the object.
     ///
@@ -1005,6 +1037,28 @@ impl<'py> PyAnyMethods<'py> for Bound<'py, PyAny> {
             .and_then(|any| any.is_truthy())
     }
 
+    #[inline]
+    fn eq_for_lookup<O>(&self, other: O) -> PyResult<bool>
+    where
+        O: IntoPyObject<'py>,
+    {
+        let py = self.py();
+        let other = other.into_pyobject_or_pyerr(py)?;
+        let rc = unsafe { ffi::PyObject_RichCompareBool(self.as_ptr(), other.as_ptr(), ffi::Py_EQ) };
+        err::error_on_negative(py, rc)?;
+        Ok(rc != 0)
+    }
+
+    #[inline]
+    fn index(&self) -> PyResult<Bound<'py, PyInt>> {
+        let py = self.py();
+        unsafe {
+            ffi::PyNumber_Index(self.as_ptr())
+                .assume_owned_or_err(py)
+                .cast_into_unchecked()
+        }
+    }
+
     fn ne<O>(&self, other: O) -> PyResult<bool>
     where
         O: IntoPyObject<'py>,
@@ -1143,6 +1197,27 @@ impl<'py> PyAnyMethods<'py> for Bound<'py, PyAny> {
             name.as_borrowed(),
             crate::call::private::Token,
         )
+    }
+
+    #[inline]
+    fn call_vectorcall_kw(
+        &self,
+        positional: &[Borrowed<'_, 'py, PyAny>],
+        kwnames: &Bound<'py, PyTuple>,
+        kwvalues: &[Borrowed<'_, 'py, PyAny>],
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::call::vectorcall_kw(self.as_borrowed(), positional, kwnames, kwvalues)
+    }
+
+    #[inline]
+    fn call_method_vectorcall_kw(
+        &self,
+        name: &Bound<'py, PyString>,
+        positional: &[Borrowed<'_, 'py, PyAny>],
+        kwnames: &Bound<'py, PyTuple>,
+        kwvalues: &[Borrowed<'_, 'py, PyAny>],
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::call::vectorcall_method_kw(self.as_borrowed(), name, positional, kwnames, kwvalues)
     }
 
     fn is_truthy(&self) -> PyResult<bool> {

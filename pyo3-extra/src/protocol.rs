@@ -67,8 +67,6 @@ pub fn index<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::CString;
-
     use pyo3::prelude::*;
     use pyo3::types::{PyBool, PyDict, PyFloat};
 
@@ -148,9 +146,12 @@ without_slot = (instance_only, IndexOnly(), '1.0')
             assert!(!has_non_bool_index(&float_val));
 
             let globals = PyDict::new(py);
-            let code =
-                CString::new("class Idx:\n    def __index__(self): return 3\nval = Idx()").unwrap();
-            py.run(&code, Some(&globals), None).unwrap();
+            py.run(
+                c"class Idx:\n    def __index__(self): return 3\nval = Idx()",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
             let custom = globals.get_item("val").unwrap().unwrap();
             assert!(has_non_bool_index(&custom));
         });

@@ -53,6 +53,19 @@ impl PyMappingProxy {
                 .cast_into_unchecked()
         }
     }
+
+    /// Fallibly creates a `mappingproxy` wrapping `mapping` (such as a `dict` or any mapping).
+    #[inline]
+    pub fn try_new<'py>(
+        py: Python<'py>,
+        mapping: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyMappingProxy>> {
+        unsafe {
+            ffi::PyDictProxy_New(mapping.as_ptr())
+                .assume_owned_or_err(py)
+                .map(|any| any.cast_into_unchecked())
+        }
+    }
 }
 
 /// Implementation of functionality for [`PyMappingProxy`].

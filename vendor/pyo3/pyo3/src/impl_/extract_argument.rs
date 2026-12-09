@@ -629,20 +629,24 @@ impl FunctionDescription {
         if let Some(kwnames) =
             unsafe { Borrowed::from_ptr_or_opt(py, kwnames).map(|k| k.cast_unchecked::<PyTuple>()) }
         {
-            let kwargs = unsafe {
-                ::core::slice::from_raw_parts(
-                    // Safety: PyArg has the same memory layout as `*mut ffi::PyObject`
-                    args.offset(nargs).cast::<PyArg<'py>>(),
-                    kwnames.len(),
-                )
-            };
+            let num_kwargs = kwnames.len();
+            if num_kwargs > 0 {
+                let kwargs = unsafe {
+                    ::core::slice::from_raw_parts(
+                        // Safety: `num_kwargs > 0` implies `args` is non-NULL with at least
+                        // `nargs + num_kwargs` live pointers; `PyArg` has `*mut PyObject` layout.
+                        args.offset(nargs).cast::<PyArg<'py>>(),
+                        num_kwargs,
+                    )
+                };
 
-            self.handle_kwargs::<K, _>(
-                kwnames.iter_borrowed().zip(kwargs.iter().copied()),
-                &mut varkeywords,
-                num_positional_parameters,
-                output,
-            )?;
+                self.handle_kwargs::<K, _>(
+                    kwnames.iter_borrowed().zip(kwargs.iter().copied()),
+                    &mut varkeywords,
+                    num_positional_parameters,
+                    output,
+                )?;
+            }
 
             // Once all inputs have been processed, check that all required arguments have been provided.
             self.ensure_no_missing_required_positional_arguments(output, positional_args_provided)?;

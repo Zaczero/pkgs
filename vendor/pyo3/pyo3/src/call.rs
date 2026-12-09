@@ -1,8 +1,136 @@
 //! Defines how Python calls are dispatched, see [`PyCallArgs`].for more information.
 
+use alloc::vec::Vec;
+
+use crate::exceptions::PyValueError;
 use crate::ffi_ptr_ext::FfiPtrExt as _;
-use crate::types::{PyAnyMethods as _, PyDict, PyString, PyTuple};
+use crate::types::{PyAnyMethods as _, PyDict, PyString, PyTuple, PyTupleMethods as _};
 use crate::{Borrowed, Bound, Py, PyAny, PyResult, ffi};
+
+/// Calls `function` with positional and keyword arguments specified by a tuple of
+/// keyword names and a matching slice of values, using vectorcall with stack scratch
+/// on supported builds and falling back to a keyword dict otherwise.
+#[inline]
+pub(crate) fn vectorcall_kw<'py>(
+    function: Borrowed<'_, 'py, PyAny>,
+    positional: &[Borrowed<'_, 'py, PyAny>],
+    kwnames: &Bound<'py, PyTuple>,
+    kwvalues: &[Borrowed<'_, 'py, PyAny>],
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = function.py();
+    if kwnames.len() != kwvalues.len() {
+        return Err(PyValueError::new_err(
+            "kwnames and kwvalues must have identical length",
+        ));
+    }
+    #[cfg(any(Py_3_12, all(Py_3_11, not(Py_LIMITED_API))))]
+    {
+        let nargs = positional.len();
+        let total = 1 + nargs + kwvalues.len();
+        let mut stack: [*mut ffi::PyObject; 16] = [core::ptr::null_mut(); 16];
+        let mut heap: Vec<*mut ffi::PyObject>;
+        let buf: &mut [*mut ffi::PyObject] = if total <= stack.len() {
+            &mut stack[..total]
+        } else {
+            heap = alloc::vec![core::ptr::null_mut(); total];
+            &mut heap
+        };
+        for (dst, src) in buf[1..1 + nargs].iter_mut().zip(positional) {
+            *dst = src.as_ptr();
+        }
+        for (dst, src) in buf[1 + nargs..].iter_mut().zip(kwvalues) {
+            *dst = src.as_ptr();
+        }
+        let kwnames_ptr = if kwvalues.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            kwnames.as_ptr()
+        };
+        // SAFETY: `buf[0]` is writable scratch for `PY_VECTORCALL_ARGUMENTS_OFFSET`,
+        // `buf[1..1+nargs]` are borrowed positional pointers, and `buf[1+nargs..]`
+        // match `kwnames`. Every pointer stays alive across the call.
+        let result = unsafe {
+            ffi::PyObject_Vectorcall(
+                function.as_ptr(),
+                buf.as_mut_ptr().add(1),
+                nargs | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                kwnames_ptr,
+            )
+        };
+        // SAFETY: `PyObject_Vectorcall` returns an owned reference or null with an error set.
+        unsafe { Bound::from_owned_ptr_or_err(py, result) }
+    }
+    #[cfg(not(any(Py_3_12, all(Py_3_11, not(Py_LIMITED_API)))))]
+    {
+        let args = PyTuple::new(py, positional.iter().copied())?;
+        let kwargs = PyDict::new(py);
+        for (name, value) in kwnames.iter_borrowed().zip(kwvalues.iter().copied()) {
+            kwargs.set_item(name, value)?;
+        }
+        function.call(args, Some(&kwargs))
+    }
+}
+
+/// Calls method `name` on `object` with positional and keyword arguments specified by a
+/// tuple of keyword names and a matching slice of values, using `PyObject_VectorcallMethod`
+/// on supported builds and falling back to attribute lookup + call otherwise.
+#[inline]
+pub(crate) fn vectorcall_method_kw<'py>(
+    object: Borrowed<'_, 'py, PyAny>,
+    name: &Bound<'py, PyString>,
+    positional: &[Borrowed<'_, 'py, PyAny>],
+    kwnames: &Bound<'py, PyTuple>,
+    kwvalues: &[Borrowed<'_, 'py, PyAny>],
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = object.py();
+    if kwnames.len() != kwvalues.len() {
+        return Err(PyValueError::new_err(
+            "kwnames and kwvalues must have identical length",
+        ));
+    }
+    #[cfg(any(Py_3_12, not(any(Py_LIMITED_API, PyPy))))]
+    {
+        let nargs = 1 + positional.len();
+        let total = nargs + kwvalues.len();
+        let mut stack: [*mut ffi::PyObject; 16] = [core::ptr::null_mut(); 16];
+        let mut heap: Vec<*mut ffi::PyObject>;
+        let buf: &mut [*mut ffi::PyObject] = if total <= stack.len() {
+            &mut stack[..total]
+        } else {
+            heap = alloc::vec![core::ptr::null_mut(); total];
+            &mut heap
+        };
+        buf[0] = object.as_ptr();
+        for (dst, src) in buf[1..nargs].iter_mut().zip(positional) {
+            *dst = src.as_ptr();
+        }
+        for (dst, src) in buf[nargs..].iter_mut().zip(kwvalues) {
+            *dst = src.as_ptr();
+        }
+        let kwnames_ptr = if kwvalues.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            kwnames.as_ptr()
+        };
+        // SAFETY: `buf[0]` is the receiver (writable scratch for `PY_VECTORCALL_ARGUMENTS_OFFSET`),
+        // `buf[1..nargs]` are borrowed positional arguments, and `buf[nargs..]` match `kwnames`.
+        let result = unsafe {
+            ffi::PyObject_VectorcallMethod(
+                name.as_ptr(),
+                buf.as_mut_ptr(),
+                nargs | ffi::PY_VECTORCALL_ARGUMENTS_OFFSET,
+                kwnames_ptr,
+            )
+        };
+        // SAFETY: `PyObject_VectorcallMethod` returns an owned reference or null with an error set.
+        unsafe { Bound::from_owned_ptr_or_err(py, result) }
+    }
+    #[cfg(not(any(Py_3_12, not(any(Py_LIMITED_API, PyPy)))))]
+    {
+        let method = object.getattr(name)?;
+        vectorcall_kw(method.as_borrowed(), positional, kwnames, kwvalues)
+    }
+}
 
 pub(crate) mod private {
     use super::*;

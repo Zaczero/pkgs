@@ -117,6 +117,33 @@ impl PyModule {
         }
     }
 
+    /// Looks up an already-loaded module in `sys.modules` without triggering an import.
+    ///
+    /// Returns `Ok(Some(module))` if `name` is present in `sys.modules`, `Ok(None)` if it
+    /// is not currently loaded, or `Err` if looking up `sys.modules` raised an exception.
+    #[inline]
+    pub fn get_loaded<'py, N>(
+        py: Python<'py>,
+        name: N,
+    ) -> PyResult<Option<Bound<'py, PyModule>>>
+    where
+        N: IntoPyObject<'py, Target = PyString>,
+    {
+        let name = name.into_pyobject_or_pyerr(py)?;
+        // SAFETY: `PyImport_GetModule` returns a new reference if present, or NULL either
+        // when absent (no exception set) or on error (exception set).
+        let ptr = unsafe { ffi::PyImport_GetModule(name.as_ptr()) };
+        if ptr.is_null() {
+            return match PyErr::take(py) {
+                Some(err) => Err(err),
+                None => Ok(None),
+            };
+        }
+        // SAFETY: `ptr` is a newly owned non-null reference from `PyImport_GetModule`.
+        let obj = unsafe { ptr.assume_owned(py) };
+        Ok(Some(obj.cast_into()?))
+    }
+
     /// Creates and loads a module named `module_name`,
     /// containing the Python code passed to `code`
     /// and pretending to live at `file_name`.

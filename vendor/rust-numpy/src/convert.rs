@@ -57,8 +57,10 @@ pub trait IntoPyArray: Sized {
 
     /// Consumes `self` and moves its data into a read-only NumPy array, returning construction errors.
     ///
-    /// Constructs the array without `NPY_ARRAY_WRITEABLE` from the start, avoiding
-    /// a post-construction dynamic borrow-table round-trip.
+    /// Built-in implementations for Rust-owned `Box<[T]>`, `Vec<T>`, and owned `ndarray`
+    /// containers construct the array without `NPY_ARRAY_WRITEABLE` from the start, avoiding
+    /// a post-construction borrow-table round-trip. The default implementation falls back to
+    /// constructing via [`try_into_pyarray`][Self::try_into_pyarray] and clearing writeability.
     fn try_into_pyarray_readonly<'py>(
         self,
         py: Python<'py>,
