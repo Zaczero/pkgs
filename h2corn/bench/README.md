@@ -51,6 +51,11 @@ uv run --no-sync python bench/bench.py \
 Selectors reduce the collected scenarios or servers; they do not change the
 adaptive sampling policy. Diagnostic runs cannot replace published results.
 
+For a change inside the server, [`instr.py`](instr.py) compares worker
+instructions per successful request on the raw ASGI app. Use its paired
+interval to distinguish the server cost from framework overhead; it is not a
+substitute for the deployment throughput and streaming comparisons.
+
 ## Comparison conditions
 
 - Server order is rotated within paired blocks. Servers and load generators

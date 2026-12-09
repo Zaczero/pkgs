@@ -16,6 +16,10 @@ disallowed-methods = [
   { path = "slice::sort_by", reason = "Prefer sort_unstable_by; stable sorting may allocate and requires a local exception explaining the tie-order requirement." },
   { path = "slice::sort_by_key", reason = "Prefer sort_unstable_by_key; stable sorting may allocate and requires a local exception explaining the tie-order requirement." },
   { path = "slice::sort_by_cached_key", reason = "Cached-key sorting allocates; require a local exception explaining stability and the measured benefit of caching keys." },
+  # Gometry: native OOM is fatal, not an adapter for suppressing a real Python
+  # or foreign-library error. Validate externally supplied sizes, wire widths
+  # and index arithmetic at admission. A narrowly justified best-effort reserve
+  # for an advisory estimate may fail; actual output still grows normally.
   { path = "std::vec::Vec::try_reserve", reason = "Ordinary native allocation failure is process-fatal." },
   { path = "std::vec::Vec::try_reserve_exact", reason = "Ordinary native allocation failure is process-fatal." },
   { path = "std::vec::Vec::try_with_capacity", reason = "Ordinary native allocation failure is process-fatal." },

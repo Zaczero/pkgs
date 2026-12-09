@@ -1,7 +1,7 @@
 """Typed-return gate for the PyO3 boundary.
 
 Every ``#[pymethods]`` / ``#[pyfunction]`` that returns a geometry to Python
-must use ``Typed`` (AGENTS.md), never bare ``PyGeometry`` or
+must use ``Typed``, never bare ``PyGeometry`` or
 ``PyResult<PyGeometry>`` — the latter silently yields the base ``Geometry``
 class at runtime with no compile error.
 
@@ -78,7 +78,7 @@ class Violation:
     def format(self) -> str:
         return (
             f'{self.path}:{self.line}: {self.name} ({self.surface}) returns '
-            f'{self.return_type!r} — use Typed (AGENTS.md typed-hierarchy seam)'
+            f'{self.return_type!r} — return Typed to preserve the Python geometry subclass'
         )
 
 

@@ -50,6 +50,7 @@ let
     # docs-{serve,build,deploy} act on the package in CWD. Each requires a
     # properdocs.yml and docs tooling in the default dev dependency group.
     # site_url selects the fleet's Cloudflare static publication.
+    # Shared release review: tools/docs/README.md.
     (makeScript "docs-serve" ''
       export MATURIN_IMPORT_HOOK_ENABLED=0
       unset SOURCE_DATE_EPOCH
@@ -133,8 +134,10 @@ let
     export NIX_ENFORCE_NO_NATIVE=0
     export NIX_ENFORCE_PURITY=0
     export PYTHONPATH=""
-    # PyO3 test executables embed this interpreter; nix-ld needs its LIBDIR to
-    # resolve that same libpython through the FHS loader.
+    # PyO3 selects libpython at build time; embedded CPython also discovers its
+    # stdlib and extension modules at run time. Keep this shell's Python first on PATH
+    # when running native tests. A successful import in a standalone executable
+    # does not prove that the linked interpreter can import the same module.
     export PYO3_PYTHON="${python}/bin/python3"
     python_libdir="$(${python}/bin/python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
     export NIX_LD_LIBRARY_PATH="$python_libdir''${NIX_LD_LIBRARY_PATH:+:$NIX_LD_LIBRARY_PATH}"

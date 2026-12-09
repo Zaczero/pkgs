@@ -2,7 +2,10 @@
 """Generate every license file a package's distributions must ship.
 
 The single source of truth is `project.license` (an SPDX expression) in each
-package's pyproject.toml. This script derives the rest at build time:
+package's pyproject.toml. First-party MIT offerings in this workspace use
+``Apache-2.0 OR MIT``; 0BSD packages keep 0BSD. That choice does not relicense
+third-party components or assign a license to an undeclared package. The
+generator preserves the selected texts and derives the files at build time:
 
 - The package's own license text, rendered from the SPDX expression and
   pyproject author: `LICENSE.md` for a single license, one

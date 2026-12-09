@@ -2,6 +2,8 @@
 name = "fast"
 version = "0.1.0"
 edition.workspace = true
+# Keep the workspace's non-publishable setting. Licensing and publication of
+# fast need an explicit owner decision; neither follows from a sibling release.
 publish.workspace = true
 description = "Fair command comparisons, useful Linux measurements, and a terminal report"
 

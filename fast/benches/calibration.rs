@@ -1,3 +1,7 @@
+//! Recalibrate the affected procedure after changing batching, planning, intervals
+//! or decisions. Hold out a seed not used for tuning; coverage without detection
+//! power can mean the analyzer simply abstains. See `docs/measurement.md`.
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;

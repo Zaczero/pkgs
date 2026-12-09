@@ -49,8 +49,10 @@ These static caches follow PyO3's single-interpreter extension model.
 ## Protocol helpers
 
 - `iter::optional_len` distinguishes absent length from exceptions raised by
-  length providers. Acquire the iterator first; use the length to reserve
-  storage without limiting consumption.
+  length providers. Acquire the iterator first; `__len__` is the provider's
+  exact size contract and can guide a reservation without limiting consumption.
+  `__length_hint__` and a Rust iterator's `size_hint` are not exact counts;
+  neither licenses unchecked writes or rejection of an otherwise valid input.
 - `protocol` admits and invokes Python's integer-index protocol
   (`has_index`, `has_non_bool_index`, `index`) without replacing provider
   exceptions with application-specific errors, and probes PEP 3118 buffer

@@ -5,7 +5,9 @@ use crate::error::Result;
 use crate::geometry::GeometryErrorKind;
 
 /// Practical ceiling for one operation's generated coordinates/cells/work
-/// items. Input-sized ingestion is deliberately not charged here.
+/// items. Input-sized ingestion is deliberately not charged here. Batched
+/// geometry operations charge each row's expansion, not a single allowance
+/// shared by unrelated rows. This is not a process memory or time limit.
 pub(crate) const GENERATED_ITEM_LIMIT: usize = 16_000_000;
 
 /// Ceiling for the *pairwise* work a generated item count implies, when an

@@ -109,6 +109,8 @@ future_not_send = "allow"
 imprecise_flops = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+# Do not infer safety from this documentation allowance. Pointer lifetimes,
+# aliasing and ownership transfers still need justification at the unsafe use.
 missing_safety_doc = "allow"
 must_use_candidate = "allow"
 # The Python extension crates and FAST binary keep cross-module internals

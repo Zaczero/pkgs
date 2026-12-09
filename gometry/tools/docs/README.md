@@ -1,8 +1,16 @@
-# Preview or publish the documentation
+# Preview or publish Gometry documentation
 
-From `gometry/` in the project development shell, run `docs-serve` to preview,
-`docs-build` for a strict build and site audit, or `docs-deploy --dry-run` to
-check the publication without uploading it.
+From `gometry/`, follow the [site build and publication runbook](../../../tools/docs/README.md).
+
+## Gometry reference and figures
+
+The generated reference reads NumPy-style docstrings and the shipped stubs.
+When reviewing a geometry example, state its Space, units, metric, dimension
+and epoch where they affect the result. Distinguish assigning a CRS from
+transforming coordinates, and say whether Z/M survive interchange. Check
+empty, invalid and missing inputs, array shape, broadcasting, order and work
+limits where relevant. A grid cover or an index candidate is not an exact
+membership result: name the source geometry and refinement predicate.
 
 The site regenerates benchmark figures and tables from the compact comparison
 in `benches/results/docs.json`; it does not read local benchmark runs. After a

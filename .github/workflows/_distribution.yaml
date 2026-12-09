@@ -108,6 +108,9 @@ jobs:
           fi
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
+      # The same package hook runs inside Linux wheel containers: install only
+      # missing build tools, without assuming sudo or GitHub runner variables.
+      # Suite setup and cibuildwheel's wheel-smoke setup are separate consumers.
       - name: Host build prerequisites
         if: runner.os != 'Linux' && hashFiles(format('{0}/tools/ci_before_build.sh', inputs.package)) != ''
         run: bash "$PACKAGE/tools/ci_before_build.sh"

@@ -1,3 +1,6 @@
+# The runner supplies lib.rs and Cargo.toml for test.rs. Compile the fixture
+# with the selected toolchain (not an SDK-pinned nightly); review positive and
+# negative rows before learning expectations, then rerun without --learn.
 qltest_cargo_check: true
 cargo_features: []
 extract_dependencies_as_source: false

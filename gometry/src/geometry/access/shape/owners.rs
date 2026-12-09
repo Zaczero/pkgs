@@ -26,6 +26,9 @@ enum SupportRunOwner {
 
 /// Query-local aliases for immutable collection and coordinate owners.
 ///
+/// Skip a repeated owner only when the operation is idempotent on that support.
+/// Parity, diagnostics and occurrence-valued output still need each occurrence.
+///
 /// A single coordinate run cannot recur within a simple Point, MultiPoint,
 /// or LineString query. Avoid a per-query owner table on those ordinary paths.
 pub(crate) struct SharedShapeOwners {

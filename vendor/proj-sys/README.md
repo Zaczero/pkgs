@@ -53,6 +53,20 @@ libproj from source bundled in the crate.
   bundled libtiff and zlib. No system libtiff is used, and builds do not fetch
   source or transformation grids from the network.
 
+## Regenerating bundled bindings
+
+`src/lib.rs` selects separate pregenerated layouts for native targets and wasm32.
+Use the `proj.h` from the pinned bundled archive, not an installed system header.
+Match `generate_bindings` in `build.rs` (including `--blocklist-type max_align_t`)
+and retain bindgen's ABI layout assertions. For `src/bundled_bindings_wasm32.rs`,
+pass `--target=wasm32-unknown-emscripten` and the matching Emscripten sysroot
+after bindgen's `--` so Clang computes the target layout. A normal Wasm build
+uses the checked-in result and does not require host libclang.
+
+When checking this fork in isolation for Gometry, enable `bundled_proj,tiff`.
+The former selects bundled SQLite in `Cargo.toml`; do not rely on an unrelated
+workspace member to enable it.
+
 ## License
 
 Licensed under either of

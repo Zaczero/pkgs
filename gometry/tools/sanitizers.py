@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Produce and admit an identified public-path AddressSanitizer runtime."""
+"""Produce and admit an identified public-path AddressSanitizer runtime.
+
+This local diagnostic owns its instrumented wheel, Cargo lane and process
+environment. It neither replaces the regular development runtime nor stands
+in for the separate CI sanitizer job. An incomplete free-threaded interpreter
+configuration is a setup failure, not a passing race test. Do not interpret
+partial extension-only instrumentation as ThreadSanitizer coverage of CPython
+and its native dependencies.
+"""
 
 from __future__ import annotations
 

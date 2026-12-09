@@ -134,22 +134,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(feature = "buildtime_bindgen")]
 fn generate_bindings(include_path: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    // The bindgen::Builder is the main entry point
-    // to bindgen, and lets you build up options for
-    // the resulting bindings.
-    // If you update the configuration here you also
-    // need to update the corresponding bindgen command in
-    // `gometry/AGENTS.md`
+    // Keep these options in sync with the pregenerated native and wasm32
+    // bindings; the target and sysroot for regeneration are in README.md.
     let bindings = bindgen::Builder::default()
         .clang_arg(format!("-I{}", include_path.to_string_lossy()))
         .size_t_is_usize(true)
         .blocklist_type("max_align_t")
-        // The input header we would like to generate
-        // bindings for.
         .header("wrapper.h")
-        // Finish the builder and generate the bindings.
         .generate()
-        // Unwrap the Result and panic on failure.
         .expect("Unable to generate bindings");
 
     // Write the bindings to the $OUT_DIR/bindings.rs file.

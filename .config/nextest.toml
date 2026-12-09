@@ -13,6 +13,9 @@ status-level = "pass"
 path = "junit.xml"
 
 [profile.default-miri]
+# For local unsafe-boundary checks, select the affected Rust tests under this
+# profile with MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-disable-leak-backtraces".
+# Compiled CPython/C++ calls need real-provider tests, not coverage inferred from skips.
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "1s" }
 
 [profile.default-miri.junit]

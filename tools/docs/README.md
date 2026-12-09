@@ -1,0 +1,52 @@
+# Preview or publish a package documentation site
+
+From the package directory containing `properdocs.yml`, use `docs-serve` to
+preview in the project development shell, `docs-build` for a strict build, and
+`docs-deploy --dry-run` to run the publication checks without uploading.
+[Gometry](../../gometry/tools/docs/README.md) and
+[h2corn](../../h2corn/tools/docs/README.md) have additional checks for their
+reference pages and benchmark figures.
+
+## Review the public documentation
+
+Use this review for package READMEs and the sites built by `docs-build`. Package
+runbooks own their domain-specific checks.
+
+- Start at the README or home page. Follow installation through one observable
+  result with the released package, and on to its reference and support. Keep a
+  small package's guide small. Each page should answer one reader's question in
+  its opening, name its prerequisites, and have one intentional navigation or
+  direct-search entry, under the same name readers see on the page. Keep deep
+  links unless deliberately retiring or redirecting them. Keep contributor setup,
+  development journals, version histories, version stamps and internal review
+  material out of these surfaces. Describe the current release, not a matrix of
+  historical releases. Runtime and platform restrictions still belong on the page.
+  Keep the product's distinctive language; an installation or reference page
+  should still answer the question that brought the reader there.
+- Generate reference entries from the exports, signatures and schemas being
+  shipped. Link to them instead of restating unchecked defaults. At each entry
+  explain applicable units, inputs, results, side effects, errors, limits and
+  dependencies. Give each public symbol and option a canonical, searchable
+  entry. For configuration include all input forms, precedence and operational
+  consequences. Execute complete examples as shown; label fragments,
+  placeholders and variable output. Warn at the operation that can lose data or
+  incur substantial work. A breaking change updates all affected pages; the
+  commit records the upgrade action, not the current reference.
+- Check a performance claim against the equivalent workload, comparator,
+  environment, metric, sampling and uncertainty. Link the harness and publish
+  the compact results used to generate the figure, not raw runs, receipts or
+  measured binaries. Do not turn a partial run into a headline. Likewise, name
+  the interfaces, platforms and known differences behind a compatibility claim,
+  and the trust boundary and residual assumptions behind a security claim.
+- Review the **rendered** page: give informative figures a text alternative and a
+  nearby conclusion or data table; do not rely on color or decorative images to
+  explain a result. Check heading order, link labels, keyboard access, visible
+  focus, contrast and reflow at 320 CSS pixels against WCAG 2.2 AA. Passing a
+  markup check is not an accessibility review. Verify the README, examples,
+  figures, navigation, search and generated API against the same release as the
+  site; a figure or example is a release artifact too. A failed applicable check
+  blocks publication. Extend an existing gate for a reader-visible defect
+  rather than testing authoring conventions.
+
+A dry run does not authorize an upload. For an authorized publication, deploy
+the intended release checkout and check the public reference against the build.

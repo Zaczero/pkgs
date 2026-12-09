@@ -282,6 +282,12 @@ def on_post_page(output: str, *, page: Page, config: ProperDocsConfig) -> str:
     article = soup.select_one('article.md-content__inner')
     if article is None:
         raise ValueError(f'Missing documentation article: {page.url}')
+    # Markdown carries the alt text, not the surrounding HTML accessibility
+    # attributes. A decorative image can explicitly opt out with alt="".
+    if unnamed := article.select_one('img:not([alt])'):
+        raise ValueError(
+            f'{page.url}: image has no alt attribute: {unnamed.get("src")}'
+        )
     site_url = config.site_url or ''
     canonical_url = page.canonical_url or ''
     for image in article.select('img[src$="#only-dark"]'):

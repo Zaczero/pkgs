@@ -1,4 +1,9 @@
-"""Independent fixtures for retained and current owning formats."""
+"""Independent fixtures for retained and current owning formats.
+
+Retiring a reader may reject its old bytes; it must not give them a new
+meaning. Keep released witnesses independent of today's encoder. Retiring a
+geometry layout does not retire other types' unchanged payloads.
+"""
 
 from __future__ import annotations
 

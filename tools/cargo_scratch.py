@@ -2,9 +2,14 @@
 
 Usage: python tools/cargo_scratch.py CHECKOUT MODE COMMAND [ARG ...]
 
-For explicit local build lanes only. Ordinary Cargo keeps its fleet configuration.
-Use a distinct mode for incompatible consumers (native tests, Miri, Python
-extensions, ASan, etc.). Keep wheels, failed inputs and logs outside this cache.
+This selects output directories, not an execution host or a compiler cache.
+Keep the managed compiler path; a transport failure does not authorize a
+local-build override. The managed Miri transaction owns its own execution.
+Keep the same checkout, compiler, mode and flags through an edit loop. Native
+tests, extension and sanitizer builds do not share intermediate state. A fresh
+output directory is not evidence of a cold compiler cache. Retain the failed
+input, command, digests and logs separately before reclaiming disposable output;
+do not clean a lane while another consumer still needs it.
 """
 
 import argparse

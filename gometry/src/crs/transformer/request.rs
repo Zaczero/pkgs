@@ -3,6 +3,8 @@
 //! The native variant keeps the execution-cache borrow until the caller returns.
 //! Record, vertical and inspection work therefore use the same PJ/context.
 //! Native reader visitors borrow this request for a shorter scope.
+//! An adaptive PROJ suggestion is only an initial candidate. Execution owns
+//! grid-coverage retries, exclusions and fallback; inspection cannot replace it.
 
 use std::cell::{RefCell, RefMut};
 use std::ops::Deref;

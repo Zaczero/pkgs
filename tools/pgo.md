@@ -104,3 +104,13 @@ Compare the exact baseline and profile-use wheels with held-out workloads under
 matched runtime settings. Preserve raw paired observations and same-wheel
 controls; profile coverage and lower instruction counts alone do not establish
 throughput or tail-latency improvement.
+
+For a source-level before/after comparison, build both arms successively from
+the same source path into the same target path, preserving each wheel before
+the next build. Check the installed extension against the wheel, including in
+child interpreters. Keep warmup and fixture creation outside operation counters;
+rotate the order and compare the same wheel against itself before attributing
+a small cycle difference. For peak RSS on Linux, use fresh processes, record
+starting RSS and peak separately, and reset `VmHWM` with `/proc/self/clear_refs`
+before the operation when available. An inherited high-water mark is not the
+memory cost of the operation.

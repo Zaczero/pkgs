@@ -9,6 +9,14 @@ without rewriting the checkout. `--contracts-only` runs the read-only public
 contract checks without applying fixes or preparing a stale runtime. `--ci-docs`
 runs the source and docstring checks against an already installed wheel without
 building the site.
+
+Run against the same source through build and validation, with the selected
+interpreter's complete wheel (including .dist-info) installed in isolation or
+first on PYTHONPATH, including for child interpreters. Never replace a shared
+environment to test a different checkout. Match the extension's hash to its
+wheel member and the embedded source digests to the checkout; a successful
+import alone can silently select a different build. Regenerate stubs from that
+runtime after changing native docstrings as well as signatures.
 """
 
 from __future__ import annotations
