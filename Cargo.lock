@@ -2885,7 +2885,7 @@ dependencies = [
 
 [[package]]
 name = "totp_rs"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "hmac",
  "pyo3",
