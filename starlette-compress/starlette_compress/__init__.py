@@ -65,7 +65,7 @@ def _normalize_content_types(name: str, values: Iterable[str]) -> frozenset[str]
     return frozenset(normalized)
 
 
-__version__ = '3.0.1'
+__version__ = '3.0.2'
 
 
 class CompressMiddleware:
