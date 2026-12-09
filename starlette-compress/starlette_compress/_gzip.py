@@ -25,7 +25,10 @@ class _GzipStreamEncoder:
     def feed(self, data: bytes, flush: bool) -> Iterable[bytes]:
         out = self._obj.compress(data)
         if flush:
-            out += self._obj.flush(zlib.Z_SYNC_FLUSH)
+            flushed = self._obj.flush(zlib.Z_SYNC_FLUSH)
+            if out and flushed:
+                return (out, flushed)
+            out = out or flushed
         return (out,) if out else ()
 
     def finish(self) -> Iterable[bytes]:
@@ -45,7 +48,7 @@ class GZipResponder(CompressionResponder):
         streaming_content_types: frozenset[str] = DEFAULT_STREAMING_CONTENT_TYPES,
     ) -> None:
         def oneshot(body: bytes) -> bytes:
-            return gzip.compress(body, compresslevel=level)
+            return gzip.compress(body, compresslevel=level, mtime=0)
 
         def create_encoder(content_length: int) -> _GzipStreamEncoder:
             return _GzipStreamEncoder(level)

@@ -1,3 +1,5 @@
+from collections.abc import Collection
+
 from htmlmin.parser import HTMLMinParser
 
 class Minifier:
@@ -12,7 +14,7 @@ class Minifier:
         remove_optional_attribute_quotes: bool = ...,
         convert_charrefs: bool = ...,
         keep_pre: bool = ...,
-        pre_tags: object = ...,
+        pre_tags: Collection[str] = ...,
         pre_attr: str = ...,
         cls: type[HTMLMinParser] = ...,
     ) -> None: ...

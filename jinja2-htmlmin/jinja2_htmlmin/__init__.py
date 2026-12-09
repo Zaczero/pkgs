@@ -31,16 +31,16 @@ if TYPE_CHECKING:
 
 
 __version__ = '2.0.2'
+__all__ = ('minify_loader',)
 
 
 def _make_placeholder_prefix(source: str) -> str:
     """Return a per-template placeholder prefix absent from raw and decoded source."""
-    if '&' in source:
-        source = unescape(source)
+    unescaped = unescape(source) if '&' in source else None
 
     while True:
         prefix = f'j2h{getrandbits(32):08x}`'
-        if prefix not in source:
+        if prefix not in source and (unescaped is None or prefix not in unescaped):
             return prefix
 
 
@@ -57,6 +57,30 @@ def _restore_placeholders(
     for part in parts:
         index, _, rest = part.partition('z')
         append(lookup[int(index)])
+        append(rest)
+
+    return ''.join(out)
+
+
+def _restore_placeholders_checked(
+    source: str,
+    placeholder_prefix: str,
+    lookup: list[str],
+) -> str | None:
+    """Restore placeholders only when every protected Jinja span survived intact."""
+    parts = source.split(placeholder_prefix)
+    if len(parts) - 1 != len(lookup):
+        return None
+    out = [parts[0]]
+    append = out.append
+
+    for expected_index, part in enumerate(parts[1:]):
+        index_text, sep, rest = part.partition('z')
+        if not sep or not index_text.isascii() or not index_text.isdigit():
+            return None
+        if int(index_text) != expected_index:
+            return None
+        append(lookup[expected_index])
         append(rest)
 
     return ''.join(out)
@@ -160,14 +184,19 @@ def minify_loader(
         if protected is None:
             return source, path, up_to_date
 
-        source, lookup, placeholder_prefix = protected
+        protected_source, lookup, placeholder_prefix = protected
         del protected
-        source = Minifier(**kwargs).minify(source)
+        minified = Minifier(**kwargs).minify(protected_source)
 
         if lookup:
-            source = _restore_placeholders(source, placeholder_prefix, lookup)
+            restored = _restore_placeholders_checked(
+                minified, placeholder_prefix, lookup
+            )
+            if restored is None:
+                return source, path, up_to_date
+            return restored, path, up_to_date
 
-        return source, path, up_to_date
+        return minified, path, up_to_date
 
     loader.get_source = get_source
     return loader

@@ -1,6 +1,7 @@
 from math import frexp, isfinite
 
 __version__ = '2.0.1'
+__all__ = ('sizestr',)
 
 _UNITS = tuple(
     (1024**exponent, suffix)
@@ -15,7 +16,7 @@ def sizestr(size: float) -> str:
 
     Sub-KiB magnitudes are truncated toward zero to whole bytes. Larger values
     use powers of 1024 with suffixes from KiB through ZiB. Scaled magnitudes
-    below 10 use two decimal places; other scaled values use one, with ordinary
+    below 10 before rounding use two decimal places; other scaled values use one, with ordinary
     float rounding and no carry into the next suffix. The sign is handled
     separately, so a negative fraction smaller than one byte displays as
     ``-0 B``.

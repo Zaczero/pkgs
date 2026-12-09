@@ -11,19 +11,28 @@ import sys
 import tomllib
 import zipfile
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@dataclass(frozen=True, slots=True)
+class SourceSnapshot:
+    compilation: dict
+    source: dict
+
+
 def file_identity(path: Path) -> dict:
+    with path.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     return {
         'path': str(path.resolve()),
-        'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+        'sha256': digest,
     }
 
 
-def compilation_identity(package: Path) -> dict:
+def snapshot_source(package: Path) -> SourceSnapshot:
     paths = [
         ROOT / name
         for name in (
@@ -60,24 +69,22 @@ def compilation_identity(package: Path) -> dict:
         if not extra:
             raise RuntimeError(f'no native release inputs matched {pattern!r}')
         paths.extend(extra)
-    return {
-        'files': {
-            str(path.relative_to(ROOT)): file_identity(path)['sha256']
-            for path in sorted(paths)
-        },
+    compilation_files = {
+        str(path.relative_to(ROOT)): file_identity(path)['sha256']
+        for path in sorted(set(paths))
+    }
+    compilation = {
+        'files': compilation_files,
         'packaging': {
             'build-system': manifest['build-system'],
             'maturin': manifest['tool']['maturin'],
         },
     }
-
-
-def source_identity(package: Path) -> dict:
-    inputs = compilation_identity(package)['files']
+    inputs = dict(compilation_files)
     inputs[str((package / 'pyproject.toml').relative_to(ROOT))] = file_identity(
         package / 'pyproject.toml'
     )['sha256']
-    return {
+    source = {
         'revision': subprocess.check_output(
             ['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True, timeout=15
         ).strip(),
@@ -86,6 +93,15 @@ def source_identity(package: Path) -> dict:
             json.dumps(inputs, sort_keys=True).encode()
         ).hexdigest(),
     }
+    return SourceSnapshot(compilation=compilation, source=source)
+
+
+def compilation_identity(package: Path) -> dict:
+    return snapshot_source(package).compilation
+
+
+def source_identity(package: Path) -> dict:
+    return snapshot_source(package).source
 
 
 def one_wheel(directory: Path) -> Path:
@@ -108,8 +124,9 @@ def build_wheel(
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
         raise RuntimeError('wheel output directory must be empty')
-    compilation = compilation_identity(package)
-    original = source_identity(package)
+    initial = snapshot_source(package)
+    compilation = initial.compilation
+    original = initial.source
     command = [
         'maturin',
         'build',
@@ -146,7 +163,7 @@ def build_wheel(
         stage if stage is not None else nullcontext(),
         (output / 'build.log').open('w') as log,
     ):
-        staged = source_identity(package)
+        staged = original if stage is None else source_identity(package)
         subprocess.run(
             command,
             cwd=ROOT,

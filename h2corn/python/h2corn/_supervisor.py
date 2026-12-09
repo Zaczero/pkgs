@@ -158,12 +158,15 @@ def _send_worker_quiesce(fd: int, *, restart: bool) -> OSError | None:
 
 
 def _terminate_and_close_process(process: _WorkerProcess) -> None:
-    if process.is_alive():
-        process.terminate()
-    process.join()
-    if process.is_alive():
-        process.kill()
-        process.join()
+    if process.pid is not None:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5.0)
+        if process.is_alive():
+            process.kill()
+            process.join()
+        else:
+            process.join(timeout=0)
     process.close()
 
 
@@ -539,6 +542,16 @@ class _Supervisor:
         # Readiness is a core supervisor signal, not an optional healthcheck
         # feature: rolling replacement must never retire the serving worker
         # before its successor has completed lifespan and adopted listeners.
+        if sys.platform == 'win32':
+            raise NotImplementedError('worker supervisor requires POSIX')
+        worker_max_requests = self.config.max_requests
+        if worker_max_requests is not None and self.config.max_requests_jitter > 0:
+            worker_max_requests += random.randint(0, self.config.max_requests_jitter)
+        worker_config = replace(
+            self.config,
+            max_requests=worker_max_requests,
+            max_requests_jitter=0,
+        )
         control_read_fd, control_write_fd = nonblocking_pipe()
         try:
             quiesce_read_fd, quiesce_write_fd = nonblocking_pipe()
@@ -546,18 +559,12 @@ class _Supervisor:
             os.close(control_read_fd)
             os.close(control_write_fd)
             raise
-        worker_max_requests = self.config.max_requests
-        if worker_max_requests is not None and self.config.max_requests_jitter > 0:
-            worker_max_requests += random.randint(0, self.config.max_requests_jitter)
-        worker_config = replace(self.config, max_requests=worker_max_requests)
         inherited_supervisor_fds = self._child_discard_fds(
             control_read_fd=control_read_fd,
             quiesce_write_fd=quiesce_write_fd,
         )
         process: _WorkerProcess | None = None
         try:
-            if sys.platform == 'win32':
-                raise NotImplementedError('worker supervisor requires POSIX')
             process = multiprocessing.get_context('fork').Process(
                 target=_worker_entry,
                 args=(self.app,),

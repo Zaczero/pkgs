@@ -2,13 +2,15 @@ from __future__ import annotations
 
 from typing import cast
 
-from zstandard import ZstdCompressor
+from zstandard import ZstdCompressionParameters, ZstdCompressor
 
 from starlette_compress._responder import CompressionResponder
 from starlette_compress._utils import (
     DEFAULT_CONTENT_TYPES,
     DEFAULT_STREAMING_CONTENT_TYPES,
 )
+
+_HTTP_ZSTD_WINDOW_LOG = 23
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -59,12 +61,16 @@ class ZstdResponder(CompressionResponder):
         content_types: frozenset[str] = DEFAULT_CONTENT_TYPES,
         streaming_content_types: frozenset[str] = DEFAULT_STREAMING_CONTENT_TYPES,
     ) -> None:
+        params = ZstdCompressionParameters.from_level(
+            level, window_log=_HTTP_ZSTD_WINDOW_LOG
+        )
         def oneshot(body: bytes) -> bytes:
-            return ZstdCompressor(level=level).compress(body)
+            return ZstdCompressor(compression_params=params).compress(body)
 
         def create_encoder(content_length: int) -> _ZstdLegacyStreamEncoder:
             chunker = cast(
-                '_ZstdChunker', ZstdCompressor(level=level).chunker(content_length)
+                '_ZstdChunker',
+                ZstdCompressor(compression_params=params).chunker(content_length),
             )
             return _ZstdLegacyStreamEncoder(chunker)
 

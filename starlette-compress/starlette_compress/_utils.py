@@ -7,6 +7,8 @@ from starlette.datastructures import MutableHeaders
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from starlette.types import Message
 
 
@@ -20,13 +22,25 @@ _SUPPORTED_ENCODINGS = frozenset({'br', 'gzip', 'zstd'})
 _MUTABLE_RESPONSE_HEADERS = frozenset({
     b'content-encoding',
     b'content-length',
+    b'etag',
     b'vary',
+})
+_INTEGRITY_DIGEST_HEADERS = frozenset({
+    b'content-md5',
+    b'digest',
+    b'repr-digest',
 })
 
 
 def mutable_response_headers(message: Message) -> MutableHeaders:
     """Return a case-insensitive view, coalescing repeated Vary fields."""
-    raw_headers = message['headers']
+    raw_headers = message.get('headers')
+    if raw_headers is None:
+        raw_headers = []
+        message['headers'] = raw_headers
+    elif not isinstance(raw_headers, list):
+        raw_headers = list(raw_headers)
+        message['headers'] = raw_headers
     vary_values: list[bytes] | None = None
     for index, (name, value) in enumerate(raw_headers):
         lower_name = name if name.islower() else name.lower()
@@ -41,6 +55,53 @@ def mutable_response_headers(message: Message) -> MutableHeaders:
     if vary_values is not None and len(vary_values) > 1:
         headers['Vary'] = b', '.join(vary_values).decode('latin-1')
     return headers
+
+
+def ensure_vary_accept_encoding(headers: MutableHeaders) -> None:
+    """Add ``Accept-Encoding`` to ``Vary`` without duplicating or extending ``*``."""
+    existing = headers.get('vary')
+    if not existing:
+        headers['Vary'] = 'Accept-Encoding'
+        return
+    tokens = [token.strip() for token in existing.split(',') if token.strip()]
+    if any(token == '*' for token in tokens):
+        headers['Vary'] = '*'
+        return
+    if any(token.lower() == 'accept-encoding' for token in tokens):
+        return
+    headers['Vary'] = f'{", ".join(tokens)}, Accept-Encoding'
+
+
+def weaken_strong_etag(headers: MutableHeaders) -> None:
+    """Weaken a strong ``ETag`` (RFC 9110 §8.8.3.3) when applying Content-Encoding."""
+    etag = headers.get('etag')
+    if etag is None:
+        return
+    stripped = etag.strip()
+    if stripped and not stripped.startswith(('W/', 'w/')):
+        headers['ETag'] = f'W/{stripped}'
+
+
+def has_no_transform(headers: Iterable[tuple[bytes, bytes]] | None) -> bool:
+    """Whether any ``Cache-Control`` header includes the ``no-transform`` directive."""
+    if not headers:
+        return False
+    for name, value in headers:
+        if (name if name.islower() else name.lower()) != b'cache-control':
+            continue
+        for directive in value.split(b','):
+            token = directive.split(b'=', maxsplit=1)[0].strip().lower()
+            if token == b'no-transform':
+                return True
+    return False
+
+
+def normalize_start_headers(message: Message) -> Message:
+    """Ensure ``http.response.start`` holds a reusable header list without exhausting iterators."""
+    raw_headers = message.get('headers')
+    if raw_headers is None or isinstance(raw_headers, list):
+        return message
+    return {**message, 'headers': list(raw_headers)}
 
 
 def _accepts_encoding_quality(params: list[str]) -> bool:
@@ -181,12 +242,17 @@ def classify_start_message(
         ``streaming`` — compress with early-commit / per-message flush policy.
     """
     status: int = message.get('status', 200)
-    # 1xx informational, 204 No Content, 205 Reset Content, 304 Not Modified
-    if status < 200 or status in (204, 205, 304):
+    # 1xx informational, 204 No Content, 205 Reset Content, 206 Partial Content,
+    # 304 Not Modified must not be body-transformed.
+    if status < 200 or status in (204, 205, 206, 304):
+        return StartVerdict.SKIP
+
+    raw_headers = message.get('headers')
+    if not raw_headers:
         return StartVerdict.SKIP
 
     content_type: bytes | None = None
-    for name, value in message['headers']:
+    for name, value in raw_headers:
         name = name.lower()
         if name == b'content-encoding':
             for encoding in value.split(b','):
@@ -195,7 +261,18 @@ def classify_start_message(
                     return StartVerdict.SKIP
         elif name == b'content-type':
             content_type = value
-        elif name == b'content-range':
+        elif (
+            name == b'content-range'
+            or name in _INTEGRITY_DIGEST_HEADERS
+            or (
+                name == b'cache-control'
+                and any(
+                    directive.split(b'=', maxsplit=1)[0].strip().lower()
+                    == b'no-transform'
+                    for directive in value.split(b',')
+                )
+            )
+        ):
             return StartVerdict.SKIP
 
     if content_type is None:

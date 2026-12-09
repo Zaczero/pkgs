@@ -1017,3 +1017,17 @@ def test_named_projection_preserves_constructor_keywords(
         assert calls == [('label', 'id'), ('label', 'id'), ('id', 'label')]
 
     asyncio.run(run())
+
+
+def test_query_rejects_template_with_explicit_params() -> None:
+    import sys
+
+    if sys.version_info < (3, 14):
+        pytest.skip('PEP 750 templates require Python 3.14+')
+    from string.templatelib import Interpolation, Template
+
+    from gres import Query
+
+    tpl = Template('SELECT ', Interpolation(1, 'x'))
+    with pytest.raises(TypeError, match='pass no separate params'):
+        Query(tpl, (2,))  # type: ignore[call-overload]

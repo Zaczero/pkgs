@@ -103,6 +103,25 @@ def main() -> int:
             )
             python_exe = venv_dir / 'bin' / 'python'
             has_venv = sync.returncode == 0 and python_exe.is_file()
+            if not has_venv:
+                hard_failures.append(
+                    f'{package}: dependency sync failed (rc={sync.returncode})'
+                )
+                summary_rows.append(
+                    f'| `{package}` | ENV FAILED | ENV FAILED | ENV FAILED | ENV FAILED |'
+                )
+                print(
+                    f'::group::{package} (ENV FAILED, rc={sync.returncode})',
+                    flush=True,
+                )
+                print(
+                    '--- uv sync ---\n'
+                    + (sync.stdout or '')
+                    + (sync.stderr or ''),
+                    flush=True,
+                )
+                print('::endgroup::', flush=True)
+                continue
 
             probe = scratch / f'consumer_{import_name}.py'
             probe.write_text(consumer_probe_source(import_name), encoding='utf-8')
@@ -116,7 +135,8 @@ def main() -> int:
                 *[arg for r in search_roots for arg in ('--extra-search-path', str(r))],
                 '--output-format',
                 'concise',
-                *(['--python', str(python_exe)] if has_venv else []),
+                '--python',
+                str(python_exe),
             ]
             pf_base = [
                 'uv',
@@ -127,7 +147,8 @@ def main() -> int:
                 *[arg for r in search_roots for arg in ('--search-path', str(r))],
                 '--output-format',
                 'min-text',
-                *(['--python-interpreter-path', str(python_exe)] if has_venv else []),
+                '--python-interpreter-path',
+                str(python_exe),
             ]
 
             ty_smoke = run_checker([*ty_base, str(probe)])

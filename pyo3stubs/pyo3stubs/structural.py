@@ -32,9 +32,11 @@ from __future__ import annotations
 
 import ast
 import inspect
+import sys
 from typing import TYPE_CHECKING
 
 from pyo3stubs.ast_util import (
+    CallableDef,
     class_prohibits_construction,
     decorator_names,
     function_groups,
@@ -47,7 +49,7 @@ if TYPE_CHECKING:
     from pyo3stubs.config import StubConfig
 
 
-def _parameters(node: ast.FunctionDef) -> list[tuple[str, str, str | None]]:
+def _parameters(node: CallableDef) -> list[tuple[str, str, str | None]]:
     """``(name, kind, default-source)`` triples mirroring inspect kinds."""
     args = node.args
     params: list[tuple[str, str, str | None]] = []
@@ -77,7 +79,7 @@ def _parameters(node: ast.FunctionDef) -> list[tuple[str, str, str | None]]:
 
 def _check_overload_group(
     qualname: str,
-    defs: list[ast.FunctionDef],
+    defs: list[CallableDef],
     path: str,
     errors: list[str],
     *,
@@ -175,7 +177,7 @@ def _check_duplicate_decorators(
 ) -> None:
     """Flag duplicate decorators on a def, which Python tolerates silently."""
     for node in ast.walk(ctx.stub_ast):
-        if not isinstance(node, ast.FunctionDef):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         names = [dec.id for dec in node.decorator_list if isinstance(dec, ast.Name)]
         errors.extend(
@@ -219,8 +221,10 @@ def _collect_finality(ctx: CheckContext, errors: list[str]) -> None:
 
 
 def _inspectable(obj: object) -> bool:
+    if not callable(obj):
+        return False
     try:
-        inspect.signature(obj)  # type: ignore[arg-type]
+        inspect.signature(obj)
     except (TypeError, ValueError):
         return False
     return True
@@ -348,12 +352,6 @@ def _collect_match_args(ctx: CheckContext, errors: list[str]) -> None:
             )
 
 
-#: `type X = ...` statements (Python 3.12+; none can parse on 3.11).
-_TYPE_ALIAS_NODES: tuple[type[ast.stmt], ...] = tuple(
-    node for node in (getattr(ast, 'TypeAlias', None),) if node is not None
-)
-
-
 def _module_bindings(body: list[ast.stmt]) -> set[str]:
     """Names a module body binds, through version and platform branches."""
     names: set[str] = set()
@@ -370,8 +368,8 @@ def _module_bindings(body: list[ast.stmt]) -> set[str]:
             )
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             names.add(stmt.target.id)
-        elif isinstance(stmt, _TYPE_ALIAS_NODES):
-            names.add(stmt.name.id)  # type: ignore[attr-defined]
+        elif sys.version_info >= (3, 12) and isinstance(stmt, ast.TypeAlias):
+            names.add(stmt.name.id)
         elif isinstance(stmt, ast.If):
             names |= _module_bindings(stmt.body) | _module_bindings(stmt.orelse)
         elif isinstance(stmt, (ast.Try, ast.TryStar)):

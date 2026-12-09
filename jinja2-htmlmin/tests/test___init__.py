@@ -342,3 +342,17 @@ def test_precompiled_module_loader_bypasses_source_minification(tmp_path):
     assert env.get_template('index.html').render(value='hello') == (
         '<!-- retained --><p>hello</p>'
     )
+
+
+def test_remove_comments_preserves_jinja_side_effect_via_fallback():
+    source = "{% set x = 'before' %}<!-- {% set x = 'after' %} -->{{ x }}"
+    env = Environment(
+        loader=minify_loader(
+            DictLoader({'index.html': source}),
+            remove_comments=True,
+        ),
+        autoescape=True,
+    )
+    rendered = env.get_template('index.html').render()
+    assert rendered.endswith('after')
+    assert jinja2_htmlmin.__all__ == ('minify_loader',)

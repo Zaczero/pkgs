@@ -1049,8 +1049,10 @@ def _parameters(obj: object) -> list[inspect.Parameter] | None:
 
     An unreadable signature is the `structural` gate's finding, not this one's.
     """
+    if not callable(obj):
+        return None
     try:
-        signature = inspect.signature(obj)  # type: ignore[arg-type]
+        signature = inspect.signature(obj)
     except (TypeError, ValueError):
         return None
     return [

@@ -19,6 +19,7 @@ not valid Python is itself the defect.
 from __future__ import annotations
 
 import ast
+import re
 from typing import TYPE_CHECKING
 
 from pyo3stubs.report import Findings
@@ -32,8 +33,10 @@ if TYPE_CHECKING:
 
 #: PyO3 spells the receiver `$self` (or `$module`/`$cls`) in a text_signature;
 #: the Rust `signature` never lists it.
-_RECEIVERS = ('$self', '$module', '$cls')
 _RECEIVER_NAME = '_pyo3_receiver'
+_LEADING_RECEIVER_RE = re.compile(
+    r'^(\(\s*)(?:\$self|\$module|\$cls)(?=\s*(?:[,)/]|$))'
+)
 
 Param = tuple[str, str | None]
 
@@ -71,8 +74,7 @@ def _rust_params(source: str) -> list[Param]:
 
 def _python_params(body: str) -> list[Param]:
     """``(token, default source)`` of a documented ``text_signature`` body."""
-    for receiver in _RECEIVERS:
-        body = body.replace(receiver, _RECEIVER_NAME, 1)
+    body = _LEADING_RECEIVER_RE.sub(rf'\1{_RECEIVER_NAME}', body, count=1)
     node = ast.parse(f'def _{body}: ...').body[0]
     assert isinstance(node, ast.FunctionDef)
     args = node.args
@@ -165,8 +167,40 @@ def _compare(
         ]
     if any(token.startswith('**') for token, _ in rust):
         # Rust **kwargs hides the exposed keyword names, but the Python syntax
-        # of their manual presentation must still be valid.
-        return []
+        # of their manual presentation must still match fixed leading params
+        # (positional-only markers, positional names, and fixed defaults).
+        kw_index = next(i for i, (token, _) in enumerate(rust) if token.startswith('**'))
+        rust_fixed = rust[:kw_index]
+        if rust_fixed and rust_fixed[-1][0] == '*':
+            rust_fixed = rust_fixed[:-1]
+        text_fixed = text[: len(rust_fixed)]
+        if [token for token, _ in rust_fixed] != [token for token, _ in text_fixed]:
+            return [
+                (
+                    f'{location}: text_signature fixed params '
+                    f'{[t for t, _ in text_fixed]} != signature fixed params '
+                    f'{[t for t, _ in rust_fixed]}'
+                )
+            ]
+        fixed_errors: list[str] = []
+        for (token, rust_default), (_, text_default) in zip(
+            rust_fixed, text_fixed, strict=True
+        ):
+            if (rust_default is None) != (text_default is None):
+                fixed_errors.append(
+                    f'{location}: {token}: text_signature default {text_default!r} != '
+                    f'signature default {rust_default!r} (has-default shape differs)'
+                )
+            elif (
+                rust_default is not None
+                and text_default is not None
+                and not _defaults_agree(rust_default, text_default, default_aliases)
+            ):
+                fixed_errors.append(
+                    f'{location}: {token}: text_signature default {text_default!r} != '
+                    f'signature default {rust_default!r}'
+                )
+        return fixed_errors
     if [token for token, _ in rust] != [token for token, _ in text]:
         return [
             (

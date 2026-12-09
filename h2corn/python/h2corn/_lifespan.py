@@ -213,6 +213,10 @@ class LifespanRunner:
                     )
                 case _ if not startup_seen:
                     await self.discard_task()
+                    if required:
+                        raise LifespanStartupError(
+                            f'lifespan startup is required; unexpected event before receive: {message.get("type")}'
+                        )
                     return
                 case message_type:
                     raise LifespanStartupError(
@@ -222,7 +226,7 @@ class LifespanRunner:
         assert self._task is not None
         if self._task.cancelled():
             self._task = None
-            if startup_seen:
+            if startup_seen or required:
                 raise LifespanStartupError('lifespan startup was cancelled')
             return
         exc = self._task.exception()

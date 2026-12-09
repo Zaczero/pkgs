@@ -583,3 +583,38 @@ async def test_zero_graceful_timeout_on_empty_server_completes() -> None:
     await asyncio.wait_for(serving, timeout=2)
     assert server.addresses == ()
     assert server.is_draining is False
+
+
+async def test_lifespan_required_rejects_unrelated_event_before_receive() -> None:
+    async def app(_scope, _receive, send):
+        await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+
+    with pytest.raises(RuntimeError, match='unexpected event before receive'):
+        await _run_lifespan(app, mode='on')
+
+    # Auto mode still falls back cleanly when an HTTP-only app sends before receive.
+    served = False
+
+    async def after(_runner):
+        nonlocal served
+        served = True
+
+    await _run_lifespan(app, mode='auto', after_startup=after)
+    assert served is True
+
+
+async def test_lifespan_required_rejects_pre_receive_cancellation() -> None:
+    async def app(_scope, _receive, _send):
+        raise asyncio.CancelledError
+
+    with pytest.raises(RuntimeError, match='lifespan startup was cancelled'):
+        await _run_lifespan(app, mode='on')
+
+    served = False
+
+    async def after(_runner):
+        nonlocal served
+        served = True
+
+    await _run_lifespan(app, mode='auto', after_startup=after)
+    assert served is True

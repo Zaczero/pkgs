@@ -1990,3 +1990,20 @@ def test_cli_rejects_empty_filesystem_paths(
         parse_cli([*args, 'example:app'], env)
     assert raised.value.code == 2
     assert f'{label}: path must not be empty' in capsys.readouterr().err
+
+
+def test_max_requests_plus_jitter_must_fit_u64() -> None:
+    from h2corn._config import _U64_MAX
+
+    Config(max_requests=_U64_MAX - 5, max_requests_jitter=5)
+    with pytest.raises(ValueError, match=r'max_requests.*max_requests_jitter'):
+        Config(max_requests=_U64_MAX, max_requests_jitter=1)
+
+
+def test_terminate_and_close_process_handles_unstarted_process() -> None:
+    import multiprocessing
+
+    from h2corn._supervisor import _terminate_and_close_process
+
+    process = multiprocessing.get_context('fork').Process(target=lambda: None)
+    _terminate_and_close_process(process)

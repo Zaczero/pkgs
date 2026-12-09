@@ -6,7 +6,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, LiteralString, Self, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, LiteralString, Self, TypeAlias, cast, overload
 
 from gres import errors
 from gres._composite import Records
@@ -51,9 +51,21 @@ class Query:
     _captured: bool
     _runtime_sql: bool
 
+    @overload
+    def __init__(self, sql: LiteralString, params: Bindings | None = None) -> None: ...
+    if sys.version_info >= (3, 14):
+        @overload
+        def __init__(self, sql: Template, params: None = None) -> None: ...
+    @overload
+    def __init__(self, sql: Source, params: None = None) -> None: ...
+
     def __init__(self, sql: Source, params: Bindings | None = None) -> None:
         object.__setattr__(self, '_runtime_sql', False)
         if sys.version_info >= (3, 14) and isinstance(sql, Template):
+            if params is not None:
+                raise TypeError(
+                    'a template query binds its interpolated values; pass no separate params'
+                )
             if any('\0' in part for part in sql.strings):
                 raise ValueError('SQL contains NUL')
             if any(

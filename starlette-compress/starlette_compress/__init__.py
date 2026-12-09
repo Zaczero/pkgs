@@ -9,6 +9,7 @@ from starlette_compress._identity import IdentityResponder
 from starlette_compress._utils import (
     DEFAULT_CONTENT_TYPES,
     DEFAULT_STREAMING_CONTENT_TYPES,
+    has_no_transform,
     parse_accept_encoding,
 )
 
@@ -236,9 +237,10 @@ class CompressMiddleware:
         if scope['type'] != 'http':
             return await self.app(scope, receive, send)
 
-        raw_headers: Iterable[tuple[bytes, bytes]] = scope['headers']
+        raw_headers: Iterable[tuple[bytes, bytes]] = scope.get('headers', ())
         if not isinstance(raw_headers, list):
-            raw_headers = scope['headers'] = list(raw_headers)
+            raw_headers = list(raw_headers)
+            scope = {**scope, 'headers': raw_headers}
 
         accept_encoding = [
             value.decode('latin-1')
@@ -246,8 +248,9 @@ class CompressMiddleware:
             if name == b'accept-encoding'
         ]
 
-        if accept_encoding:
+        if accept_encoding and not has_no_transform(raw_headers):
             if self._remove_accept_encoding:
+                scope = {**scope, 'headers': list(raw_headers)}
                 headers = MutableHeaders(scope=scope)
                 del headers['Accept-Encoding']
 

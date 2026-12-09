@@ -36,7 +36,10 @@ class _BrotliStreamEncoder:
     def feed(self, data: bytes, flush: bool) -> Iterable[bytes]:
         out = self._compressor.process(data)
         if flush:
-            out += self._compressor.flush()
+            flushed = self._compressor.flush()
+            if out and flushed:
+                return (out, flushed)
+            out = out or flushed
         return (out,) if out else ()
 
     def finish(self) -> Iterable[bytes]:

@@ -31,6 +31,8 @@ clap = { version = "4.6", features = ["derive"] }
 clap_complete = "4.6"
 clap_mangen = "0.3"
 
+# Keep libm in force-soft-floats mode under Miri so transitive statrs math
+# avoids unsupported host libm shims (intentional Cargo feature unification).
 [target.'cfg(miri)'.dependencies]
 libm = { workspace = true, features = ["force-soft-floats"] }
 

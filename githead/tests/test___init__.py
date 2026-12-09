@@ -39,3 +39,22 @@ def test_reference_outside_git(git_path: Path):
     (git_path / 'HEAD').write_text('ref: ../test___init__.py\n')
     with pytest.raises(ValueError, match='HEAD references outside of'):
         githead(git_path)
+
+
+def test_reference_tab_whitespace(git_path: Path):
+    (git_path / 'HEAD').write_text('ref:\trefs/foo\n')
+    assert githead(git_path) == 'bar'
+
+
+def test_empty_symref_rejected(git_path: Path):
+    (git_path / 'HEAD').write_text('ref:   \n')
+    with pytest.raises(ValueError, match='empty symbolic reference'):
+        githead(git_path)
+
+
+def test_head_symlink_outside_git_rejected(git_path: Path, tmp_path: Path):
+    outside = tmp_path / 'secret'
+    outside.write_text('not-a-ref\n')
+    (git_path / 'HEAD').symlink_to(outside)
+    with pytest.raises(ValueError, match='HEAD references outside of'):
+        githead(git_path)

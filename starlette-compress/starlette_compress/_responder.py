@@ -11,7 +11,10 @@ from starlette_compress._utils import (
     DEFAULT_STREAMING_CONTENT_TYPES,
     StartVerdict,
     classify_start_message,
+    ensure_vary_accept_encoding,
     mutable_response_headers,
+    normalize_start_headers,
+    weaken_strong_etag,
 )
 
 TYPE_CHECKING = False
@@ -114,6 +117,8 @@ class CompressionResponder:
                 if state is not ResponsePhase.AWAITING_START:
                     raise RuntimeError('http.response.start has already been received')
 
+                message = normalize_start_headers(message)
+
                 verdict = classify_start_message(
                     message, self.content_types, self.streaming_content_types
                 )
@@ -132,7 +137,8 @@ class CompressionResponder:
                     active = _Encoding(self.create_encoder(-1), streaming)
                     headers = mutable_response_headers(message)
                     headers['Content-Encoding'] = self.encoding
-                    headers.add_vary_header('Accept-Encoding')
+                    ensure_vary_accept_encoding(headers)
+                    weaken_strong_etag(headers)
                     del headers['Content-Length']
                     state = active
                     await send(message)
@@ -179,7 +185,8 @@ class CompressionResponder:
                     compressed_body = self.oneshot(body)
                     headers = mutable_response_headers(start_message)
                     headers['Content-Encoding'] = self.encoding
-                    headers.add_vary_header('Accept-Encoding')
+                    ensure_vary_accept_encoding(headers)
+                    weaken_strong_etag(headers)
                     headers['Content-Length'] = str(len(compressed_body))
                     message['body'] = compressed_body
                     del body
@@ -195,12 +202,15 @@ class CompressionResponder:
                 if streaming:
                     content_length = -1
                 else:
-                    content_length = _content_length_from_raw(start_message['headers'])
+                    content_length = _content_length_from_raw(
+                        start_message.get('headers', ())
+                    )
                 active = _Encoding(self.create_encoder(content_length), streaming)
                 state = active
                 headers = mutable_response_headers(start_message)
                 headers['Content-Encoding'] = self.encoding
-                headers.add_vary_header('Accept-Encoding')
+                ensure_vary_accept_encoding(headers)
+                weaken_strong_etag(headers)
                 del headers['Content-Length']
                 pending = start_message
                 await send(pending)

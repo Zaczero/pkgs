@@ -27,7 +27,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from bs4 import BeautifulSoup, NavigableString, Tag
+from bs4 import BeautifulSoup
+from bs4.element import NavigableString, Tag
 
 # Characters next to which Chrome breaks inside code: hyphens and dashes, `?`, opening
 # brackets and `<`, and the slash and vertical bar that other engines split.

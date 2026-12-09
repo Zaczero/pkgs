@@ -12,8 +12,5 @@ repository = "https://github.com/Zaczero/pkgs"
 cmake.workspace = true
 cmake-flags.workspace = true
 
-[dev-dependencies]
-rstest.workspace = true
-
 [lints]
 workspace = true

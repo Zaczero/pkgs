@@ -2046,3 +2046,126 @@ def test_shared_middleware_zstd_oneshot_across_loop_threads():
         futures = [workers.submit(request, path) for path in payloads]
         for future in futures:
             future.result(timeout=20)
+
+
+@pytest.mark.parametrize(
+    'header_shape',
+    ['missing', 'tuple', 'generator'],
+)
+def test_legal_asgi_header_shapes_do_not_crash(header_shape):
+    payload = b'compressible payload ' * 100
+
+    async def app(scope, receive, send):
+        start: dict[str, Any] = {'type': 'http.response.start', 'status': 200}
+        if header_shape == 'tuple':
+            start['headers'] = ((b'content-type', b'text/plain'),)
+        elif header_shape == 'generator':
+            start['headers'] = ((k, v) for k, v in [(b'content-type', b'text/plain')])
+        await send(start)
+        await send({'type': 'http.response.body', 'body': payload})
+
+    middleware = CompressMiddleware(app)
+    sent: list[dict[str, Any]] = []
+
+    async def run():
+        async def receive():
+            return {'type': 'http.disconnect'}
+
+        async def send(message):
+            sent.append(message)
+
+        await middleware(
+            {
+                'type': 'http',
+                'method': 'GET',
+                'path': '/',
+                'headers': [(b'accept-encoding', b'gzip')],
+            },
+            receive,
+            send,
+        )
+
+    asyncio.run(run())
+    headers = dict(sent[0].get('headers', ()))
+    if header_shape == 'missing':
+        assert b'content-encoding' not in headers
+        assert sent[1]['body'] == payload
+    else:
+        assert headers[b'content-encoding'] == b'gzip'
+
+
+def test_vary_wildcard_strong_etag_206_no_transform_and_digests():
+    payload = b'compressible payload ' * 100
+
+    async def run_case(
+        status: int,
+        req_headers: list[tuple[bytes, bytes]],
+        resp_headers: list[tuple[bytes, bytes]],
+    ) -> list[dict[str, Any]]:
+        async def app(scope, receive, send):
+            await send({
+                'type': 'http.response.start',
+                'status': status,
+                'headers': list(resp_headers),
+            })
+            await send({'type': 'http.response.body', 'body': payload})
+
+        middleware = CompressMiddleware(app)
+        sent: list[dict[str, Any]] = []
+
+        async def receive():
+            return {'type': 'http.disconnect'}
+
+        async def send(message):
+            sent.append(message)
+
+        await middleware(
+            {'type': 'http', 'method': 'GET', 'path': '/', 'headers': req_headers},
+            receive,
+            send,
+        )
+        return sent
+
+    async def run_all():
+        # Strong ETag weakened, Vary: * preserved alone.
+        sent = await run_case(
+            200,
+            [(b'accept-encoding', b'gzip')],
+            [
+                (b'content-type', b'text/plain'),
+                (b'etag', b'"abc"'),
+                (b'vary', b'*'),
+            ],
+        )
+        headers = {k.lower(): v for k, v in sent[0]['headers']}
+        assert headers[b'content-encoding'] == b'gzip'
+        assert headers[b'etag'] == b'W/"abc"'
+        assert headers[b'vary'] == b'*'
+
+        # 206 Partial Content bypassed even without Content-Range.
+        sent_206 = await run_case(
+            206,
+            [(b'accept-encoding', b'gzip')],
+            [(b'content-type', b'text/plain')],
+        )
+        assert b'content-encoding' not in {k.lower() for k, _ in sent_206[0]['headers']}
+
+        # Request and response Cache-Control: no-transform bypassed.
+        for req_h, resp_h in (
+            (
+                [(b'accept-encoding', b'gzip'), (b'cache-control', b'no-transform')],
+                [(b'content-type', b'text/plain')],
+            ),
+            (
+                [(b'accept-encoding', b'gzip')],
+                [(b'content-type', b'text/plain'), (b'cache-control', b'public, no-transform')],
+            ),
+            (
+                [(b'accept-encoding', b'gzip')],
+                [(b'content-type', b'text/plain'), (b'repr-digest', b'sha-256=:AAAA:')],
+            ),
+        ):
+            out = await run_case(200, req_h, resp_h)
+            assert b'content-encoding' not in {k.lower() for k, _ in out[0]['headers']}
+
+    asyncio.run(run_all())

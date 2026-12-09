@@ -2119,6 +2119,13 @@ class Config:
             raise ValueError(
                 f'{option_name("max_requests_jitter")} requires {option_name("max_requests")}; use 0 for no jitter'
             )
+        if (
+            self.max_requests is not None
+            and self.max_requests + self.max_requests_jitter > _U64_MAX
+        ):
+            raise ValueError(
+                f'{option_name("max_requests")} + {option_name("max_requests_jitter")} must be at most {_U64_MAX}'
+            )
         # `proxy_headers` is the only spelling of "believe this peer's
         # forwarding headers". Turning it on while nothing can be believed, or
         # while no peer can ever be trusted, is the same state as leaving it

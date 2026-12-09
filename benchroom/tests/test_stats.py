@@ -113,3 +113,15 @@ def test_invalid_bootstrap_names_the_parameter(size, samples, message):
     with pytest.raises(ValueError, match=re.escape(message)) as caught:
         bootstrap_interval(size, lambda _indexes: 1.0, samples=samples)
     assert str(caught.value) == message
+
+
+def test_bootstrap_interval_preserves_order_for_non_symmetric_callbacks():
+    # Ordered outcomes for size=2 with i[0]-i[1] are [0, -1, 1, 0], sorted [-1, 0, 0, 1].
+    # Linearly interpolated 2.5% and 97.5% quantiles on 4 values are -0.925 and 0.925.
+    low, high = bootstrap_interval(2, lambda indexes: float(indexes[0] - indexes[1]))
+    assert low == pytest.approx(-0.925)
+    assert high == pytest.approx(0.925)
+
+    # Symmetric callback still matches exact exhaustive median interval.
+    med_low, med_high = median_interval([1.0, 2.0, 4.0, 8.0])
+    assert med_low <= 2.0 <= med_high

@@ -2089,3 +2089,48 @@ def test_duality_fixture_builder_reuses_the_same_inputs(
     assert first.stub_path.read_text() == override
     assert second.stub_path.read_text() == override
     assert first.duality == second.duality
+
+
+def test_structural_catches_async_def_overload_violations(tmp_path):
+    cfg = make_config(
+        tmp_path,
+        stub_text=(
+            'async def demo(x: int) -> int: ...\n'
+            'async def demo(x: bytes) -> bytes: ...\n'
+        ),
+    )
+    result = gate('structural').run(cfg)
+    assert result.status is Status.VIOLATIONS
+    assert any('demo' in err for err in result.errors)
+
+
+def test_text_signature_validates_fixed_params_before_kwargs_and_preserves_literals(
+    tmp_path,
+):
+    bad_dir = tmp_path / 'bad'
+    bad_dir.mkdir()
+    bad_cfg = make_config(
+        bad_dir,
+        src_text=(
+            '#[pyfunction]\n'
+            '#[pyo3(signature = (a, /, **kwargs), text_signature = "(a, *, b=\'$self\')")]\n'
+            'fn bad(a: i64, kwargs: Option<&Bound<PyDict>>) {}\n'
+        ),
+    )
+    bad_result = gate('text-signature').run(bad_cfg)
+    assert bad_result.examined == 1
+    assert bad_result.status is Status.VIOLATIONS
+
+    good_dir = tmp_path / 'good'
+    good_dir.mkdir()
+    good_cfg = make_config(
+        good_dir,
+        src_text=(
+            '#[pyfunction]\n'
+            '#[pyo3(signature = (a, /, **kwargs), text_signature = "(a, /, *, b=\'$self\')")]\n'
+            'fn good(a: i64, kwargs: Option<&Bound<PyDict>>) {}\n'
+        ),
+    )
+    good_result = gate('text-signature').run(good_cfg)
+    assert good_result.examined == 1
+    assert good_result.status is Status.OK

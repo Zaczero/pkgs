@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import re
 
-from bs4 import BeautifulSoup, NavigableString
+from bs4 import BeautifulSoup
+from bs4.element import NavigableString
 
 _NBSP = '\N{NO-BREAK SPACE}'
 _KEEP = ('code', 'pre', 'kbd', 'samp', 'script', 'style', 'svg', 'math', 'textarea')

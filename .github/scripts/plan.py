@@ -154,16 +154,57 @@ def read_declared_minors(path: Path) -> list[Minor]:
     return minors
 
 
-def requires_python_floor(requires_python: str) -> Minor | None:
-    match = re.fullmatch(r'>=\s*(\d+)\.(\d+)', requires_python.strip())
+_SPECIFIER_CLAUSE_RE = re.compile(
+    r'^(?P<op>===|==|!=|<=|>=|~=|<|>)\s*'
+    r'(?P<major>\d+)(?:\.(?P<minor>\d+))?(?:\.(?P<micro>\d+))?(?P<wild>\.\*)?$'
+)
+
+
+def _matches_python_clause(clause: str, minor: Minor) -> bool:
+    match = _SPECIFIER_CLAUSE_RE.fullmatch(clause)
     if match is None:
-        return None
-    return Minor(int(match.group(1)), int(match.group(2)))
+        fail(f'unsupported requires-python specifier clause: {clause!r}')
+    op = match.group('op')
+    major = int(match.group('major'))
+    spec_minor = int(match.group('minor')) if match.group('minor') is not None else None
+    spec_micro = int(match.group('micro')) if match.group('micro') is not None else None
+    is_wild = match.group('wild') is not None
+    target = Minor(major, 0 if spec_minor is None else spec_minor)
+
+    if op == '>=':
+        return minor >= target
+    if op == '<=':
+        return minor <= target
+    if op == '>':
+        if spec_micro is not None:
+            return minor >= target
+        return minor > target
+    if op == '<':
+        if spec_micro is not None and spec_micro > 0:
+            return minor <= target
+        return minor < target
+    if op in ('==', '==='):
+        if spec_minor is None and is_wild:
+            return minor.major == major
+        return minor == target
+    if op == '!=':
+        if spec_minor is None and is_wild:
+            return minor.major != major
+        return minor != target
+    if op == '~=':
+        if spec_minor is None:
+            fail(f'invalid compatible-release specifier: {clause!r}')
+        if spec_micro is not None:
+            return minor == target
+        return minor >= target and minor.major == major
+    fail(f'unsupported requires-python operator {op!r} in {clause!r}')
 
 
 def satisfies_requires_python(requires_python: str, minor: Minor) -> bool:
-    floor = requires_python_floor(requires_python)
-    return True if floor is None else minor >= floor
+    clauses = [part.strip() for part in requires_python.split(',') if part.strip()]
+    if not clauses:
+        return True
+    return all(_matches_python_clause(clause, minor) for clause in clauses)
 
 
 def load_uv_catalog() -> list[dict[str, Any]]:

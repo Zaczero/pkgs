@@ -76,6 +76,11 @@ def _exact_distribution_fits(size: int, samples: int) -> bool:
     return size <= samples.bit_length() and math.comb(2 * size - 1, size) <= samples
 
 
+def _exact_ordered_fits(size: int, samples: int) -> bool:
+    # size**size grows super-exponentially; reject large sizes before exponentiating.
+    return size == 1 or (size <= samples.bit_length() and size**size <= samples)
+
+
 def _midpoint(left: float, right: float) -> float:
     total = left + right
     if math.isinf(total) and math.isfinite(left) and math.isfinite(right):
@@ -116,39 +121,11 @@ def _percentile_ordered(ordered: Sequence[float], fraction: float) -> float:
     return low if remainder == 0 else _interpolate(low, ordered[lower + 1], remainder)
 
 
-def bootstrap_interval(
+def _symmetric_exact_bootstrap_interval(
     size: int,
     statistic: Callable[[Sequence[int]], float],
-    *,
-    seed: int = 0,
-    samples: int = _BOOTSTRAP_SAMPLES,
 ) -> tuple[float, float]:
-    """Return a 95% percentile bootstrap interval over independent units.
-
-    ``statistic`` receives resampled indexes. For paired measurements, use each
-    index for both arms of its pair. Repeated readings within one run must stay
-    together. A single unit produces a degenerate interval, not evidence of
-    precision; callers presenting uncertainty should require repeated runs.
-
-    Small distributions are enumerated with multinomial weights; larger ones
-    use ``samples`` seeded draws. Empty input and nonpositive samples raise
-    ValueError.
-    """
-    if size < 1:
-        raise ValueError(f'size must be at least 1, got {size}')
-    if samples < 1:
-        raise ValueError(f'samples must be at least 1, got {samples}')
-    if not _exact_distribution_fits(size, samples):
-        rng = random.Random(seed)
-        estimates = sorted(
-            statistic([rng.randrange(size) for _ in range(size)])
-            for _ in range(samples)
-        )
-        return (
-            _percentile_ordered(estimates, 0.025),
-            _percentile_ordered(estimates, 0.975),
-        )
-
+    """Exact bootstrap interval for a permutation-invariant statistic."""
     orderings = math.factorial(size)
     weighted = [
         (
@@ -166,16 +143,55 @@ def bootstrap_interval(
     )
 
 
+def bootstrap_interval(
+    size: int,
+    statistic: Callable[[Sequence[int]], float],
+    *,
+    seed: int = 0,
+    samples: int = _BOOTSTRAP_SAMPLES,
+) -> tuple[float, float]:
+    """Return a 95% percentile bootstrap interval over independent units.
+
+    ``statistic`` receives resampled indexes. For paired measurements, use each
+    index for both arms of its pair. Repeated readings within one run must stay
+    together. A single unit produces a degenerate interval, not evidence of
+    precision; callers presenting uncertainty should require repeated runs.
+
+    Small ordered distributions (``size**size <= samples``) are enumerated
+    exhaustively; larger ones use ``samples`` seeded draws. Empty input and
+    nonpositive samples raise
+    ValueError.
+    """
+    if size < 1:
+        raise ValueError(f'size must be at least 1, got {size}')
+    if samples < 1:
+        raise ValueError(f'samples must be at least 1, got {samples}')
+    if _exact_ordered_fits(size, samples):
+        estimates = sorted(
+            statistic(indexes)
+            for indexes in itertools.product(range(size), repeat=size)
+        )
+    else:
+        rng = random.Random(seed)
+        estimates = sorted(
+            statistic([rng.randrange(size) for _ in range(size)])
+            for _ in range(samples)
+        )
+    return (
+        _percentile_ordered(estimates, 0.025),
+        _percentile_ordered(estimates, 0.975),
+    )
+
+
 def median_interval(values: Sequence[float], *, seed: int = 0) -> tuple[float, float]:
     """Return a 95% percentile bootstrap interval for independent-run medians."""
     size = len(values)
     if not size:
         raise ValueError('values must not be empty')
     if _exact_distribution_fits(size, _BOOTSTRAP_SAMPLES):
-        return bootstrap_interval(
+        return _symmetric_exact_bootstrap_interval(
             size,
             lambda indexes: _median([values[index] for index in indexes]),
-            seed=seed,
         )
 
     import numpy as np

@@ -6,7 +6,9 @@ from starlette_compress._utils import (
     DEFAULT_STREAMING_CONTENT_TYPES,
     StartVerdict,
     classify_start_message,
+    ensure_vary_accept_encoding,
     mutable_response_headers,
+    normalize_start_headers,
 )
 
 TYPE_CHECKING = False
@@ -47,6 +49,8 @@ class IdentityResponder:
                 if state is not ResponsePhase.AWAITING_START:
                     raise RuntimeError('http.response.start has already been received')
 
+                message = normalize_start_headers(message)
+
                 verdict = classify_start_message(
                     message, self.content_types, self.streaming_content_types
                 )
@@ -61,7 +65,7 @@ class IdentityResponder:
                 # clients see headers before the first body; pass messages through.
                 if streaming and not pathsend_capable:
                     headers = mutable_response_headers(message)
-                    headers.add_vary_header('Accept-Encoding')
+                    ensure_vary_accept_encoding(headers)
                     state = ResponsePhase.FORWARDING
                     await send(message)
                     return
@@ -87,7 +91,7 @@ class IdentityResponder:
                     return
 
                 headers = mutable_response_headers(pending)
-                headers.add_vary_header('Accept-Encoding')
+                ensure_vary_accept_encoding(headers)
                 await send(pending)
                 await send(message)
                 return

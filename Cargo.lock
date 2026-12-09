@@ -1073,7 +1073,6 @@ version = "0.1.0"
 dependencies = [
  "cmake 0.1.58",
  "cmake-flags",
- "rstest",
 ]
 
 [[package]]

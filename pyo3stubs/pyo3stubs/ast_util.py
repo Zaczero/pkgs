@@ -98,11 +98,14 @@ def decorator_names(
     return names
 
 
-def function_groups(body: list[ast.stmt]) -> dict[str, list[ast.FunctionDef]]:
+CallableDef = ast.FunctionDef | ast.AsyncFunctionDef
+
+
+def function_groups(body: list[ast.stmt]) -> dict[str, list[CallableDef]]:
     """Group top-level function defs in a body by name (preserves order)."""
-    groups: dict[str, list[ast.FunctionDef]] = {}
+    groups: dict[str, list[CallableDef]] = {}
     for stmt in body:
-        if isinstance(stmt, ast.FunctionDef):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             groups.setdefault(stmt.name, []).append(stmt)
     return groups
 

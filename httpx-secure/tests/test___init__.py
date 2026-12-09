@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import copy
 import doctest
+import pickle
 from ipaddress import ip_address
 from pathlib import Path
 
@@ -128,3 +130,50 @@ async def test_disabling_global_check_requires_custom_validator():
     async with httpx.AsyncClient(trust_env=False) as client:
         with pytest.raises(ValueError, match='custom_validator must be provided'):
             httpx_ssrf_protection(client, check_globally_reachable=False)
+
+
+@pytest.mark.parametrize(
+    'address',
+    ['224.0.0.1', 'ff0e::1', '::ffff:127.0.0.1', '64:ff9b::e000:1'],
+)
+async def test_blocks_multicast_and_mapped_literals(address):
+    host = f'[{address}]' if ':' in address else address
+    async with httpx_ssrf_protection(httpx.AsyncClient(trust_env=False)) as client:
+        with pytest.raises(SSRFProtectionError):
+            await client.get(f'http://{host}/blocked')
+
+
+def test_ssrf_protection_error_copy_and_pickle():
+    error = SSRFProtectionError.non_global(
+        '127.0.0.1',
+        hostname='localhost',
+        ip_addr=ip_address('127.0.0.1'),
+        port=8080,
+    )
+    for cloned in (
+        copy.copy(error),
+        copy.deepcopy(error),
+        pickle.loads(pickle.dumps(error)),  # ruff: ignore[suspicious-pickle-usage] - Round-trip our own locally constructed exception.
+    ):
+        assert type(cloned) is SSRFProtectionError
+        assert str(cloned) == str(error)
+        assert cloned.hostname == 'localhost'
+        assert cloned.ip_addr == ip_address('127.0.0.1')
+        assert cloned.port == 8080
+
+
+@pytest.mark.parametrize(
+    'kwargs',
+    [
+        {'dns_cache_size': -1},
+        {'dns_cache_size': True},
+        {'dns_cache_ttl': -1.0},
+        {'dns_cache_ttl': float('nan')},
+        {'happy_eyeballs_delay': -0.1},
+        {'happy_eyeballs_delay': float('inf')},
+    ],
+)
+async def test_rejects_invalid_numeric_parameters(kwargs):
+    async with httpx.AsyncClient(trust_env=False) as client:
+        with pytest.raises(ValueError, match='must be a '):
+            httpx_ssrf_protection(client, **kwargs)

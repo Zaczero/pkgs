@@ -1,18 +1,24 @@
 from __future__ import annotations
 
+from typing import cast
+
 # This module owns the version-bounded private HTTPX/HTTPcore integration.
 # pyright: reportPrivateUsage=false
 import httpcore
 import httpx
-from anyio import CancelScope, current_time, move_on_after
+from anyio import CancelScope, move_on_after
 from httpcore._backends.auto import AutoBackend
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from ssl import SSLContext
+    from typing import Protocol
 
     from httpx_secure import _AddressPolicy
+
+    class _ExpirableProtocol(Protocol):
+        _expire_at: float | None
 
 
 class _ProtectedStream(httpcore.AsyncNetworkStream):
@@ -69,18 +75,14 @@ class _ProtectedBackend(httpcore.AsyncNetworkBackend):
         socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
     ) -> httpcore.AsyncNetworkStream:
         with move_on_after(timeout) as scope:
-            endpoint = await self._policy.admit(host, port, local_address)
-            remaining = (
-                None if timeout is None else max(0.0, scope.deadline - current_time())
-            )
-            stream = await self._backend.connect_tcp(
-                endpoint.address,
-                endpoint.port,
-                timeout=remaining,
-                local_address=endpoint.local_address,
+            return await self._policy.connect(
+                self._backend,
+                host,
+                port,
+                deadline=None if timeout is None else scope.deadline,
+                local_address=local_address,
                 socket_options=socket_options,
             )
-            return _ProtectedStream(stream)
         raise httpcore.ConnectTimeout('connection establishment timed out')
 
     async def sleep(self, seconds: float) -> None:
@@ -168,6 +170,6 @@ def protect_client(client: httpx.AsyncClient, policy: _AddressPolicy) -> None:
     # Keep idle sockets in their pool: its next assignment or close retires them.
     # Neither active streams nor any route change until every route passes admission.
     for protocol in expired:
-        protocol._expire_at = float('-inf')
+        cast('_ExpirableProtocol', protocol)._expire_at = float('-inf')
     for pool, backend in backends:
         pool._network_backend = backend

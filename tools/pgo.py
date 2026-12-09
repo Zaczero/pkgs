@@ -21,6 +21,7 @@ from wheels import (
     file_identity,
     installed_wheel,
     one_wheel,
+    snapshot_source,
     source_identity,
 )
 
@@ -227,12 +228,13 @@ def release(
         )
     resolved_target = target_for_build(config, selected_build)
     output.mkdir(parents=True, exist_ok=True)
-    source = source_identity(package)
+    initial = snapshot_source(package)
+    source = initial.source
     expected_python = source_python_members(package)
     (work / 'build-spec.json').write_text(
         json.dumps(
             {
-                'compilation': compilation_identity(package),
+                'compilation': initial.compilation,
                 'target': resolved_target,
                 'rustflags': pipeline_flags(config),
             },

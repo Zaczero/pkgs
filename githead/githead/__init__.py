@@ -40,20 +40,25 @@ def githead(git_dir: PathLike[str] | str = '.git') -> str:
     packed refs or reftable, or follow a worktree's common-directory file.
     """
     dir_path = Path(git_dir)
-    head_path = dir_path.joinpath('HEAD')
-    head = head_path.read_text().strip()
+    dir_abs = dir_path.resolve()
+    head_abs = dir_path.joinpath('HEAD').resolve()
+    if not head_abs.is_relative_to(dir_abs):
+        raise ValueError(f'HEAD references outside of {git_dir} directory')
 
-    ref_target = head.removeprefix('ref: ')
-    if ref_target == head:
+    head = head_abs.read_text(encoding='utf-8').strip()
+
+    if not head.startswith('ref:'):
         return head
 
-    dir_abs = dir_path.resolve()
+    ref_target = head.removeprefix('ref:').lstrip(' \t')
+    if not ref_target:
+        raise ValueError('HEAD contains an empty symbolic reference')
+
     ref_abs = dir_abs.joinpath(ref_target).resolve()
     if not ref_abs.is_relative_to(dir_abs):
         raise ValueError(f'HEAD references outside of {git_dir} directory')
 
-    ref = ref_abs.read_text().strip()
-    return ref
+    return ref_abs.read_text(encoding='utf-8').strip()
 
 
 __all__ = ('githead',)

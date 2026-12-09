@@ -5,10 +5,11 @@ mod sys;
 use std::collections::VecDeque;
 use std::ffi::{CString, OsStr, OsString};
 use std::fmt::NumBuffer;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _};
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -270,7 +271,13 @@ impl Runner {
         let mut env_ptr: Vec<_> = env.iter().map(|s| s.as_ptr()).collect();
         env_ptr.push(std::ptr::null());
         let input = input
-            .map(|path| sys::above_stdio(File::open(path)?.into()).map(File::from))
+            .map(|path| {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(path)?;
+                sys::above_stdio(file.into()).map(File::from)
+            })
             .transpose()?;
         if let Some(file) = &input
             && !file.metadata()?.is_file()
