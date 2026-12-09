@@ -292,7 +292,7 @@ def test_decode_rejects_reserved_size_flags_and_out_of_range_dc(bad_hash: str) -
 
 def test_decode_error_pickle_preserves_blurhash_attribute() -> None:
     for blurhash in ('bad', '', None):
-        err = BlurhashDecodeError(blurhash, 'invalid hash')
+        err = BlurhashDecodeError(blurhash, 'invalid hash')  # pyright: ignore[reportArgumentType]
         # ruff: ignore[suspicious-pickle-usage] - local round-trip test
         restored = pickle.loads(pickle.dumps(err))
         assert isinstance(restored, BlurhashDecodeError)

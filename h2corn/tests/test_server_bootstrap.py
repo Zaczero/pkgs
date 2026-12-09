@@ -1339,7 +1339,7 @@ def test_supervisor_spawn_rolls_back_every_partial_registration_failure(
         def kill(self) -> None:
             self.started = False
 
-        def join(self) -> None:
+        def join(self, timeout: float | None = None) -> None:
             return None
 
         def close(self) -> None:

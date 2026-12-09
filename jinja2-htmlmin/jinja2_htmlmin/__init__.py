@@ -44,24 +44,6 @@ def _make_placeholder_prefix(source: str) -> str:
             return prefix
 
 
-def _restore_placeholders(
-    source: str,
-    placeholder_prefix: str,
-    lookup: list[str],
-) -> str:
-    """Restore placeholders created with a prefix unique to this loader call."""
-    parts = iter(source.split(placeholder_prefix))
-    out = [next(parts)]
-    append = out.append
-
-    for part in parts:
-        index, _, rest = part.partition('z')
-        append(lookup[int(index)])
-        append(rest)
-
-    return ''.join(out)
-
-
 def _restore_placeholders_checked(
     source: str,
     placeholder_prefix: str,

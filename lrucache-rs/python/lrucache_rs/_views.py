@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Hashable, ItemsView, Iterator, KeysView, ValuesView
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, TypeVar, cast
 
 if TYPE_CHECKING:
     from lrucache_rs import LRUCache
@@ -26,14 +26,17 @@ class CacheItemsView(ItemsView[_K, _V]):
         return iter(self._mapping._snapshot_entries())
 
     def __contains__(self, item: object) -> bool:
-        if not isinstance(item, tuple) or len(item) != 2:
+        if not isinstance(item, tuple):
             return False
-        key, expected = item
+        pair = cast('tuple[object, ...]', item)
+        if len(pair) != 2:
+            return False
+        key, expected = pair
         entry = self._mapping._peek(key)
         if entry is None:
             return False
         value = entry[1]
-        return value is expected or value == expected
+        return bool(value is expected or value == expected)
 
 
 class CacheValuesView(ValuesView[_V]):

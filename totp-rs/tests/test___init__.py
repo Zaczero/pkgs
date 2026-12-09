@@ -339,7 +339,7 @@ def test_invalid_inputs() -> None:
         ValueError,
         match='algorithm must be sha1, sha256, or sha512',
     ):
-        generate(SECRET_SHA1, algorithm='md5')  # pyright: ignore[reportArgumentType]
+        generate(SECRET_SHA1, algorithm='md5')  # pyright: ignore[reportCallIssue, reportArgumentType]
 
     with pytest.raises(
         ValueError,
@@ -381,21 +381,21 @@ def test_secret_type_errors(secret: object) -> None:
     with pytest.raises(
         TypeError, match='secret must be a bytes-like object or a Base32 string'
     ):
-        generate(secret)  # pyright: ignore[reportArgumentType]
+        generate(secret)  # pyright: ignore[reportCallIssue, reportArgumentType]
     with pytest.raises(
         TypeError, match='secret must be a bytes-like object or a Base32 string'
     ):
-        verify(secret, '123456')  # pyright: ignore[reportArgumentType]
+        verify(secret, '123456')  # pyright: ignore[reportCallIssue, reportArgumentType]
     with pytest.raises(
         TypeError, match='secret must be a bytes-like object or a Base32 string'
     ):
-        verify(secret, 'not-a-code')  # pyright: ignore[reportArgumentType]
+        verify(secret, 'not-a-code')  # pyright: ignore[reportCallIssue, reportArgumentType]
 
 
 @pytest.mark.parametrize('code', [None, 123456.0, b'123456', [], object()])
 def test_code_type_errors(code: object) -> None:
     with pytest.raises(TypeError, match='code must be a string or an integer'):
-        verify(SECRET_SHA1, code)  # pyright: ignore[reportArgumentType]
+        verify(SECRET_SHA1, code)  # pyright: ignore[reportCallIssue, reportArgumentType]
 
 
 def test_large_integer_time_is_exact_above_float64_precision() -> None:

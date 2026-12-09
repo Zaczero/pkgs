@@ -115,12 +115,12 @@ def test_items_contains_rejects_non_pairs_and_reports_sizeof():
 
     assert ('a', 1) in items
     assert ('a', 2) not in items
-    assert None not in items
-    assert 1 not in items
-    assert ('a',) not in items
-    assert ('a', 1, 2) not in items
-    assert ['a', 1] not in items
-    assert 'ab' not in items
+    assert None not in items  # pyright: ignore[reportOperatorIssue]
+    assert 1 not in items  # pyright: ignore[reportOperatorIssue]
+    assert ('a',) not in items  # pyright: ignore[reportOperatorIssue]
+    assert ('a', 1, 2) not in items  # pyright: ignore[reportOperatorIssue]
+    assert ['a', 1] not in items  # pyright: ignore[reportOperatorIssue]
+    assert 'ab' not in items  # pyright: ignore[reportOperatorIssue]
     with pytest.raises(TypeError):
         _ = (['unhashable'], 1) in items
     assert list(cache) == ['a', 'b']

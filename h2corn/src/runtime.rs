@@ -502,7 +502,7 @@ impl ConnectionShared {
                 .unbind(),
             )
         })?;
-        Ok(Some(extension.bind(py).copy()?))
+        Ok(Some(extension.bind(py).clone()))
     }
 
     pub(crate) fn default_server_scope_value<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {

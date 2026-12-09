@@ -61,7 +61,7 @@ class ZstdResponder(CompressionResponder):
         content_types: frozenset[str] = DEFAULT_CONTENT_TYPES,
         streaming_content_types: frozenset[str] = DEFAULT_STREAMING_CONTENT_TYPES,
     ) -> None:
-        params = ZstdCompressionParameters.from_level(
+        params = ZstdCompressionParameters.from_level(  # pyright: ignore[reportUnknownMemberType]
             level, window_log=_HTTP_ZSTD_WINDOW_LOG
         )
         def oneshot(body: bytes) -> bytes:

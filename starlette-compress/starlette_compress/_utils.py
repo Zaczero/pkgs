@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 from functools import lru_cache
+from typing import cast
 
 from starlette.datastructures import MutableHeaders
 
@@ -34,12 +35,15 @@ _INTEGRITY_DIGEST_HEADERS = frozenset({
 
 def mutable_response_headers(message: Message) -> MutableHeaders:
     """Return a case-insensitive view, coalescing repeated Vary fields."""
-    raw_headers = message.get('headers')
-    if raw_headers is None:
+    raw = message.get('headers')
+    raw_headers: list[tuple[bytes, bytes]]
+    if raw is None:
         raw_headers = []
         message['headers'] = raw_headers
-    elif not isinstance(raw_headers, list):
-        raw_headers = list(raw_headers)
+    elif isinstance(raw, list):
+        raw_headers = cast('list[tuple[bytes, bytes]]', raw)
+    else:
+        raw_headers = list(raw)
         message['headers'] = raw_headers
     vary_values: list[bytes] | None = None
     for index, (name, value) in enumerate(raw_headers):

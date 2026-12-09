@@ -2005,5 +2005,5 @@ def test_terminate_and_close_process_handles_unstarted_process() -> None:
 
     from h2corn._supervisor import _terminate_and_close_process
 
-    process = multiprocessing.get_context('fork').Process(target=lambda: None)
+    process = multiprocessing.get_context('spawn').Process(target=lambda: None)
     _terminate_and_close_process(process)
