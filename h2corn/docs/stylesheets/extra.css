@@ -53,15 +53,7 @@
 }
 
 .benchmark-highlight {
-  max-width: 54rem;
-  margin: 0 auto 2rem;
-  text-align: center;
-}
-
-.benchmark-highlight > p:not(:has(picture)) {
-  max-width: 40rem;
-  margin-inline: auto;
-  text-wrap: pretty;
+  margin: 0 0 2rem;
 }
 
 .benchmark-highlight img {

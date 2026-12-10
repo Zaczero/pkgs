@@ -15,8 +15,6 @@ hide:
 
 Built in Rust. Ready for HTTP/2, HTTP/1.1, WebSockets, direct TLS, and gRPC.
 
-Up to **36× the throughput** of [Uvicorn](https://www.uvicorn.org/), [Hypercorn](https://hypercorn.readthedocs.io/), and [Gunicorn](https://gunicorn.org/). [Explore the benchmarks](benchmarks.md).
-
 [Get started](installation.md){ .md-button .md-button--primary }
 [User guide](guide/index.md){ .md-button }
 
@@ -36,9 +34,16 @@ h2corn hello:app
 curl --http2-prior-knowledge http://127.0.0.1:8000/
 ```
 
-FastAPI here, but any ASGI 3 application runs unchanged; cleartext HTTP/2 and HTTP/1.1 share the listener.
+Any ASGI 3 application runs unchanged; cleartext HTTP/2 and HTTP/1.1 share the listener.
 
 </div>
+</div>
+
+<div class="proof" markdown>
+
+Serving the same [Starlette](https://www.starlette.io/) application on one worker, h2corn delivered **116,913 req/s**: **10×** [Gunicorn](https://gunicorn.org/), **15×** [Uvicorn](https://www.uvicorn.org/), and **36×** [Hypercorn](https://hypercorn.readthedocs.io/).
+[Explore the benchmarks](benchmarks.md).
+
 </div>
 
 <div class="grid cards" markdown>
@@ -77,12 +82,7 @@ FastAPI here, but any ASGI 3 application runs unchanged; cleartext HTTP/2 and HT
 
 <div class="benchmark-highlight" markdown>
 
-## Benchmarks
-
-Serving the same [Starlette](https://www.starlette.io/) application on one
-worker, h2corn delivered **116,913 req/s** — **10×** [Gunicorn](https://gunicorn.org/),
-**15×** [Uvicorn](https://www.uvicorn.org/), and
-**36×** [Hypercorn](https://hypercorn.readthedocs.io/).
+## One worker, four servers
 
 <picture>
   <source media="(max-width: 600px)" srcset="assets/benchmarks/benchmark_http_1_get_1_worker-loopback-narrow.svg">
@@ -93,7 +93,7 @@ worker, h2corn delivered **116,913 req/s** — **10×** [Gunicorn](https://gunic
   <img src="assets/benchmarks/benchmark_http_1_get_1_worker-loopback-dark.svg#only-dark" alt="One-worker HTTP/1.1 text-response comparison: request rate, latency percentiles, and sampled deployment memory for four servers. Exact data and paired comparisons are on the benchmark page.">
 </picture>
 
-[Measured environment, exact data, HTTP/2, WebSockets, and gRPC workloads](benchmarks.md).
+[See all benchmarks](benchmarks.md)
 
 </div>
 
