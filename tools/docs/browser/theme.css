@@ -11,6 +11,11 @@
 :root {
   --docs-radius: 0.4rem;
   --docs-radius-sm: 0.25rem;
+  /* Type sizes outside the body scale. Lead is the sentence that introduces a page or a
+     claim; small is supporting text and code beside it; micro is an uppercase label. */
+  --docs-text-lead: clamp(0.92rem, 0.86rem + 0.35vw, 1.05rem);
+  --docs-text-small: 0.7rem;
+  --docs-text-micro: 0.65rem;
 }
 
 /* `body[scheme]` outranks Material's `[data-md-color-scheme]` palette rules. */
@@ -275,6 +280,33 @@ body[data-md-color-scheme][data-md-color-primary] {
   font-weight: 500;
 }
 
+/* The copy control belongs to the block's surface: no plate of its own, an icon that can
+   be seen at rest, and a tint only under the pointer. The block's own colour behind it
+   still hides a long line that runs underneath. */
+.md-typeset .md-code__nav {
+  top: 0.3rem;
+  right: 0.3rem;
+  padding: 0;
+  border-radius: var(--docs-radius-sm);
+  background-color: var(--md-code-bg-color);
+}
+
+.md-typeset .md-code__button {
+  box-sizing: content-box;
+  padding: 0.2rem;
+  border-radius: var(--docs-radius-sm);
+  color: var(--md-default-fg-color--lighter);
+  transition:
+    color 140ms ease-out,
+    background-color 140ms ease-out;
+}
+
+.md-typeset .md-code__button:is(:hover, :focus-visible),
+.md-typeset pre:hover .md-code__button:is(:hover, :focus-visible) {
+  background-color: color-mix(in srgb, var(--md-default-fg-color) 9%, transparent);
+  color: var(--md-default-fg-color);
+}
+
 /* ---------------------------------------------------------- content parts */
 
 .md-typeset table:not([class]) {
@@ -366,7 +398,6 @@ body[data-md-color-scheme][data-md-color-primary] {
 
 .md-typeset .grid.cards > :is(ul, ol) > li > p:first-child {
   margin-bottom: 0.5rem;
-  font-size: 1.02em;
 }
 
 .md-typeset .grid.cards .twemoji {

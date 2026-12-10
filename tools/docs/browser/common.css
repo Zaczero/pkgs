@@ -205,7 +205,7 @@
 .md-typeset .hero p {
   max-width: 46rem;
   margin: 0.65rem auto 1.15rem;
-  font-size: clamp(0.92rem, 0.86rem + 0.35vw, 1.05rem);
+  font-size: var(--docs-text-lead);
   line-height: 1.55;
   color: var(--md-default-fg-color--light);
   text-wrap: balance;
@@ -294,8 +294,8 @@
   margin: 0;
 }
 
-.md-typeset .hero-panel pre > code {
-  font-size: 0.72rem;
+.md-typeset :is(.hero-copy, .hero-panel) pre > code {
+  font-size: var(--docs-text-small);
   line-height: 1.6;
 }
 
@@ -303,14 +303,14 @@
 .md-typeset .hero-panel .python-example [role="status"] {
   max-width: none;
   margin: 0;
-  font-size: 0.7rem;
+  font-size: var(--docs-text-small);
   line-height: 1.4;
 }
 
 .md-typeset .hero-panel > p {
   margin: 0.6rem 0 0;
   max-width: none;
-  font-size: 0.7rem;
+  font-size: var(--docs-text-small);
 }
 
 /* A measured claim, set large between two rules, with the way to check it. */
@@ -319,7 +319,7 @@
   padding: 1.35rem 0;
   border-block: 1px solid var(--docs-rule);
   color: var(--md-default-fg-color--light);
-  font-size: clamp(0.92rem, 0.86rem + 0.4vw, 1.1rem);
+  font-size: var(--docs-text-lead);
   line-height: 1.5;
   text-align: center;
   text-wrap: balance;
@@ -332,6 +332,12 @@
 
 .md-typeset .proof strong {
   color: var(--md-default-fg-color);
+}
+
+/* The action that follows a claim or its chart, centred under it. */
+.md-typeset .proof-action {
+  margin: 1.25rem 0 0;
+  text-align: center;
 }
 
 /* Starting points: one row per reader's question, the answer's location on the left. */
@@ -353,7 +359,7 @@
 
 .md-typeset .docs-map strong {
   color: var(--brand);
-  font-size: 0.68rem;
+  font-size: var(--docs-text-micro);
   letter-spacing: 0.05em;
   text-transform: uppercase;
 }
@@ -369,6 +375,7 @@
 }
 
 .md-typeset .docs-map small {
+  font-size: var(--docs-text-small);
   color: var(--md-default-fg-color--light);
   line-height: 1.45;
   text-wrap: pretty;
