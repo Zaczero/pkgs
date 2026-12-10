@@ -3,8 +3,26 @@
   --brand: #4f46e5;
   --brand-solid: #4f46e5;
   --brand-accent: #f59e0b;
+  --gres-streak: rgb(79 70 229 / 0.1);
 }
 
 [data-md-color-scheme="slate"] {
   --brand: #a8a3ff;
+  --gres-streak: rgb(168 163 255 / 0.09);
+}
+
+/* Hairlines at the slant of the wordmark, fading out from behind the example: motion
+   without a coloured surface. */
+.md-typeset .hero::before {
+  content: "";
+  position: absolute;
+  inset: -1.5rem 0 0;
+  z-index: -1;
+  background: repeating-linear-gradient(
+    105deg,
+    var(--gres-streak) 0 1px,
+    transparent 1px 22px
+  );
+  mask-image: radial-gradient(ellipse 70% 75% at 68% 45%, #000 0%, transparent 70%);
+  pointer-events: none;
 }
