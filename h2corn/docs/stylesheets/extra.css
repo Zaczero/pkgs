@@ -172,3 +172,7 @@
 :is(.language-bash, .language-text, .language-nginx) :is(.m, .mb, .mf, .mh, .mi, .mo) {
   color: inherit;
 }
+
+.md-typeset .grid.cards + .proof {
+  margin-top: 2.5rem;
+}
