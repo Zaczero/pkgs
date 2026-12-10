@@ -1145,7 +1145,7 @@ class SessionHandle:
     async def closed(self) -> None: ...
 
 @final
-class EwkbGeometry:
+class EwkbGeometry(Buffer):
     """A PostGIS `geometry` value as stored, in extended well-known binary (EWKB).
 
     Results use this carrier for `geometry` columns under
@@ -1196,7 +1196,7 @@ class EwkbGeometry:
         def __buffer__(self, flags: int, /) -> memoryview: ...
 
 @final
-class EwkbGeography:
+class EwkbGeography(Buffer):
     """A PostGIS `geography` value as stored, in extended well-known binary (EWKB).
 
     Results use this carrier for `geography` columns under
