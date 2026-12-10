@@ -79,6 +79,9 @@ extra:
       link: https://github.com/Zaczero/pkgs/tree/main/gres
     - icon: fontawesome/brands/python
       link: https://pypi.org/project/gres/
+  analytics:
+    provider: google
+    property: G-Y5J2VVP49K
   generator: false
 
 plugins:

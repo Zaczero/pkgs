@@ -92,6 +92,9 @@ extra:
       link: https://github.com/Zaczero/pkgs/tree/main/gometry
     - icon: fontawesome/brands/python
       link: https://pypi.org/project/gometry/
+  analytics:
+    provider: google
+    property: G-VLCJ7J0YNC
   generator: false
 
 plugins:
