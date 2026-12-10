@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urljoin
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 from markdownify import MarkdownConverter
 
 if TYPE_CHECKING:
@@ -313,7 +313,7 @@ def on_post_page(output: str, *, page: Page, config: ProperDocsConfig) -> str:
     for button in article.select('p > .md-button'):
         if button.find_previous_sibling(class_='md-button') is not None:
             gap = button.previous_sibling
-            if isinstance(gap, str) and not gap.strip():
+            if isinstance(gap, NavigableString) and not gap.strip():
                 gap.extract()
             button.insert_before(' · ')
     for cards in article.select('nav.docs-map'):

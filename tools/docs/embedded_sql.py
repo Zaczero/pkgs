@@ -75,7 +75,7 @@ def _highlight_block(code: Tag) -> bool:
             decided = in_statement
             lead, text = text[: opening.end()], text[opening.end() :]
         trail = ''
-        if text.endswith(quote):
+        if quote is not None and text.endswith(quote):
             trail, text, quote = quote, text[: -len(quote)], None
         if not text.strip():
             continue
