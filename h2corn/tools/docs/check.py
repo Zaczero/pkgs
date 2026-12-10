@@ -423,6 +423,10 @@ def check_python_fences(paths: list[Path] | None = None) -> None:
             stripped = source.strip()
             if not stripped:
                 continue
+            # A fence that includes a file holds snippet directives, not Python; the
+            # included example is a real module with its own checks.
+            if stripped.startswith('--8<--'):
+                continue
             try:
                 ast.parse(source, filename=str(path))
             except SyntaxError as exc:

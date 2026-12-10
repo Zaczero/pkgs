@@ -26,7 +26,10 @@ uv add h2corn
 <div class="hero-panel" markdown>
 
 ```python title="hello.py"
---8<-- "hello.py"
+--8<--
+hello.py:1:4
+hello.py:6:8
+--8<--
 ```
 
 ```bash
@@ -90,7 +93,7 @@ Serving the same [Starlette](https://www.starlette.io/) application on one worke
   <img src="assets/benchmarks/benchmark_http_1_get_1_worker-loopback-dark.svg#only-dark" alt="One-worker HTTP/1.1 text-response comparison: request rate, latency percentiles, and sampled deployment memory for four servers. Exact data and paired comparisons are on the benchmark page.">
 </picture>
 
-[See all benchmarks](benchmarks.md)
+<p class="proof-action"><a class="md-button" href="benchmarks/">See all benchmarks →</a></p>
 
 </div>
 
