@@ -1,6 +1,7 @@
 site_name: Gres
 site_description: The typed PostgreSQL and PostGIS driver for Python, built in Rust.
 site_url: https://gres.monicz.dev/
+site_author: Kamil Monicz
 repo_url: https://github.com/Zaczero/pkgs/tree/main/gres
 repo_name: Zaczero/pkgs
 
@@ -10,12 +11,13 @@ hooks:
   - ../tools/docs/check_frontmatter.py
   - ../tools/docs/export_markdown.py
   - ../tools/docs/build_browser.py
+  - ../tools/docs/embedded_sql.py
   - ../tools/docs/inline_code.py
   - ../tools/docs/typography.py
 
 theme:
   name: material
-  custom_dir: overrides
+  custom_dir: ../tools/docs/overrides
   language: en
   font: false
   icon:
@@ -62,12 +64,16 @@ theme:
 extra_css:
   - assets/shared/common.css
   - assets/shared/fonts.css
+  - assets/site.css
   - assets/benchmark.css
 
 extra_javascript:
   - assets/shared/common.js
 
 extra:
+  brand:
+    logo: assets/logo.svg
+    tagline: The typed PostgreSQL and PostGIS driver for Python
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/Zaczero/pkgs/tree/main/gres
@@ -83,6 +89,9 @@ plugins:
         python:
           paths: [python]
           options:
+            # The stubs are the public surface; inspecting the extension finds classes that
+            # name `gres` as their module and resolves them as aliases of themselves.
+            allow_inspection: false
             docstring_style: google
             show_source: false
             show_root_heading: true

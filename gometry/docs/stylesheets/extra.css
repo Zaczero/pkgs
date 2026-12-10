@@ -4,15 +4,16 @@
   --gometry-teal: #0f766e;
   --gometry-teal-light: #2dd4bf;
   --gometry-amber: #f59e0b;
-  --gometry-amber-dark: #92400e;
   --gometry-valid: #22c55e;
   --gometry-invalid: #ef4444;
-  --md-text-font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --md-code-font: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
   --gometry-lattice-line: rgba(15, 118, 110, 0.035);
+  --brand: var(--gometry-teal);
+  --brand-solid: var(--gometry-teal);
+  --brand-accent: var(--gometry-amber);
 }
 
 [data-md-color-scheme="slate"] {
+  --brand: var(--gometry-teal-light);
   --gometry-lattice-line: rgba(45, 212, 191, 0.025);
 }
 
@@ -24,80 +25,9 @@
   background-size: 64px 64px;
 }
 
-[data-md-color-primary="teal"] {
-  --md-primary-fg-color: var(--gometry-teal);
-  --md-primary-fg-color--light: #0d9488;
-  --md-primary-fg-color--dark: #115e59;
-  --md-typeset-a-color: var(--gometry-teal);
-  --md-accent-fg-color: var(--gometry-amber-dark);
-}
-
-[data-md-color-scheme="slate"][data-md-color-primary="teal"] {
-  --md-typeset-a-color: var(--gometry-teal-light);
-  --md-accent-fg-color: var(--gometry-amber);
-}
-
-.md-header {
-  box-shadow: 0 1px 0 rgba(245, 158, 11, 0.25);
-}
-
-.md-header,
-.md-tabs {
-  background-color: var(--gometry-teal);
-}
-
-.md-header,
-.md-header a,
-.md-header .md-ellipsis,
-.md-header .md-source__repository,
-.md-header .md-source__facts,
-.md-header .md-source__fact,
-.md-tabs__link {
-  color: #ffffff;
-  opacity: 1;
-}
-
-.md-typeset .hero p:has(> .hero-logo) {
-  margin: 0 auto 0.75rem;
-}
-
-.md-typeset .hero .hero-logo {
-  margin-bottom: 0;
-}
-
-.md-typeset .hero h1 {
-  /* Scales continuously rather than stepping at one breakpoint, so the
-     heading never sits at 2.5rem in the width just above that step where it
-     is widest relative to the column. `balance` splits a heading that does
-     wrap into even lines instead of stranding a trailing word. */
-  font-size: clamp(1.85rem, 1.2rem + 2.4vw, 2.5rem);
-  font-weight: 800;
-  letter-spacing: 0;
-  line-height: 1.1;
-  margin-bottom: 0.75rem;
-  text-wrap: balance;
-  color: #111827;
-}
-
-.md-typeset .hero h1 .headerlink {
-  display: none;
-}
-
-[data-md-color-scheme="slate"] .md-typeset .hero h1 {
-  color: #f8fafc;
-}
-
-.md-typeset .homepage-example {
-  margin-block: 2rem;
-}
-
-.md-typeset .homepage-example > p {
-  margin-bottom: 0.5rem;
-}
-
-.md-typeset .homepage-example .python-example,
-.md-typeset .homepage-example [data-python-example] > .highlight {
-  margin-top: 0.5rem;
+.md-typeset .hero-panel .python-example,
+.md-typeset .hero-panel [data-python-example] > .highlight {
+  margin-top: 0;
 }
 
 /* Figure surface. The drawing carries its own intrinsic size, so it scales down
@@ -155,44 +85,6 @@
   color: var(--md-default-fg-color--light);
   font-size: 0.85rem;
   text-align: center;
-}
-
-/* Homepage intent index: one continuous map of destinations, not a set of
-   containers with partial click targets. */
-.md-typeset .docs-map {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  margin: 1rem 0 2rem;
-  border-block: 1px solid var(--md-default-fg-color--lightest);
-}
-.md-typeset .docs-map a {
-  display: grid;
-  gap: 0.18rem;
-  padding: 1.05rem 0.85rem;
-  color: var(--md-default-fg-color);
-  border-bottom: 1px solid var(--md-default-fg-color--lightest);
-}
-.md-typeset .docs-map a:nth-child(odd) {
-  border-right: 1px solid var(--md-default-fg-color--lightest);
-}
-.md-typeset .docs-map a:nth-last-child(-n + 2) {
-  border-bottom: 0;
-}
-.md-typeset .docs-map a:hover {
-  background: color-mix(in srgb, var(--md-typeset-a-color) 5%, transparent);
-}
-.md-typeset .docs-map strong {
-  color: var(--md-typeset-a-color);
-  font-size: 0.72rem;
-  letter-spacing: 0.045em;
-  text-transform: uppercase;
-}
-.md-typeset .docs-map span {
-  font-weight: 650;
-}
-.md-typeset .docs-map small {
-  color: var(--md-default-fg-color--light);
-  line-height: 1.4;
 }
 
 /* Figure roles. Each role owns one ink; its outline and its fill tint derive
@@ -333,61 +225,10 @@
   }
 }
 
-/* A visible keyboard-focus ring everywhere interactive (WCAG 2.2 AA). */
-.md-typeset a:focus-visible,
-.md-button:focus-visible,
-.doc-overloads-details > summary:focus-visible,
-.md-nav__link:focus-visible,
-.md-tabs__link:focus-visible,
-.md-clipboard:focus-visible,
-.md-search__input:focus-visible {
-  outline: 2px solid var(--md-accent-fg-color);
+.doc-overloads-details > summary:focus-visible {
+  outline: 2px solid var(--brand);
   outline-offset: 2px;
   border-radius: 3px;
-}
-
-/* Header links and palette labels sit on teal in both color schemes. */
-[data-md-color-primary="teal"] .md-header a:focus-visible,
-[data-md-color-primary="teal"] .md-header__button:focus-visible,
-[data-md-color-primary="teal"] .md-tabs__link:focus-visible {
-  outline-color: #ffffff;
-}
-
-[data-md-color-primary="teal"]
-  .md-header__option:has(.md-option.focus-visible)
-  label.md-header__button:not([hidden]) {
-  outline: 2px solid #ffffff;
-  outline-offset: 2px;
-  border-radius: 3px;
-}
-
-/* Mobile and expanded search use the page surface; collapsed desktop search
-   overlays translucent teal. Match each ring to the surface beside it. */
-[data-md-color-primary="teal"] .md-search__input:focus-visible {
-  outline-color: var(--md-accent-fg-color);
-}
-
-@media screen and (min-width: 60em) {
-  [data-md-color-primary="teal"]
-    [data-md-toggle="search"]:not(:checked)
-    ~ .md-header
-    .md-search__input:focus-visible {
-    outline-color: #ffffff;
-  }
-}
-
-[data-md-color-primary="teal"]
-  [data-md-toggle="search"]:checked
-  ~ .md-header
-  .md-search__input:focus-visible {
-  outline-color: var(--gometry-teal);
-}
-
-[data-md-color-scheme="slate"][data-md-color-primary="teal"]
-  [data-md-toggle="search"]:checked
-  ~ .md-header
-  .md-search__input:focus-visible {
-  outline-color: #ffffff;
 }
 
 /* Overload groups start with every accepted call visible. The native disclosure

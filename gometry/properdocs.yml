@@ -1,6 +1,7 @@
 site_name: gometry
 site_description: A geospatial engine for Python, written in Rust. Self-contained wheels for geometry, geodesy, CRS, and H3/S2 grids — no system libraries to install.
 site_url: https://gometry.monicz.dev/
+site_author: Kamil Monicz
 repo_url: https://github.com/Zaczero/pkgs/tree/main/gometry
 repo_name: Zaczero/pkgs
 
@@ -13,12 +14,13 @@ hooks:
   - ../tools/docs/check_frontmatter.py
   - ../tools/docs/export_markdown.py
   - ../tools/docs/build_browser.py
+  - ../tools/docs/embedded_sql.py
   - ../tools/docs/inline_code.py
   - ../tools/docs/typography.py
 
 theme:
   name: material
-  custom_dir: overrides
+  custom_dir: ../tools/docs/overrides
   language: en
   font: false
   icon:
@@ -64,6 +66,7 @@ theme:
 
 extra_css:
   - assets/shared/common.css
+  - assets/shared/fonts.css
   - assets/shared/python-examples.css
   - stylesheets/extra.css
 
@@ -72,6 +75,9 @@ extra_javascript:
   - assets/shared/python-examples.js
 
 extra:
+  brand:
+    logo: assets/logo.svg
+    tagline: Geospatial computing for Python
   browser_python:
     build: [bun, run, 'docs:wasm']
     packages: [numpy]
@@ -173,7 +179,7 @@ nav:
       - migrating/index.md
       - Migration cheatsheet: migrating/cheatsheet.md
   - Guide:
-    - Guide overview: guide/index.md
+    - guide/index.md
     - Geometry & dimensions: guide/geometry.md
     - Curves & surfaces: guide/curves.md
     - CRS, units & measurement: guide/crs.md

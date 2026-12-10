@@ -1,3 +1,5 @@
+@import "./theme.css";
+
 .md-typeset h1,
 .md-typeset h2,
 .md-typeset h3,
@@ -157,12 +159,6 @@
   opacity: 1;
 }
 
-.md-tabs__item--active .md-tabs__link {
-  text-decoration: underline;
-  text-decoration-thickness: 2px;
-  text-underline-offset: 0.35em;
-}
-
 .md-typeset .hero {
   position: relative;
   padding: clamp(1.25rem, 3vw, 2.5rem) 0.5rem 1.25rem;
@@ -184,17 +180,22 @@
   margin: 0 auto clamp(1rem, 2.5vw, 1.75rem);
 }
 
+.md-typeset .hero h1 {
+  margin-bottom: 0.9rem;
+  font-size: clamp(1.65rem, 1.1rem + 2.4vw, 2.6rem);
+  font-weight: 800;
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+  color: var(--md-default-fg-color);
+  text-wrap: balance;
+}
+
 /* A hero whose heading is a short statement, not a page title. Each span stays on one line,
    so the smallest size keeps a phrase such as "All of PostgreSQL." inside a 320 px page's
    text column, scrollbar included. */
 .md-typeset .hero-statement h1 {
-  margin-bottom: 0.9rem;
   font-size: clamp(1.5rem, 1.1rem + 2.6vw, 2.9rem);
-  font-weight: 800;
   line-height: 1.12;
-  letter-spacing: -0.03em;
-  color: var(--md-default-fg-color);
-  text-wrap: balance;
 }
 
 .md-typeset .hero-statement h1 span {
@@ -229,21 +230,148 @@
   white-space: nowrap;
 }
 
-.md-typeset .md-button:not(.md-button--primary) {
-  background-color: transparent;
-  border-color: var(--md-typeset-a-color);
-  color: var(--md-typeset-a-color);
-  transition: background-color 160ms ease-out;
+/* A home page that opens on a statement beside its proof: copy on the left, the product in
+   use on the right. Below 60em the proof follows the copy. */
+.md-typeset .hero-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.75rem 2.75rem;
+  align-items: center;
+  padding: clamp(1.25rem, 4vw, 3.25rem) 0 clamp(1.25rem, 3vw, 2.25rem);
+  text-align: start;
 }
 
-.md-typeset .md-button:not(.md-button--primary):is(:hover, :focus-visible) {
-  background-color: color-mix(in srgb, var(--md-typeset-a-color) 9%, transparent);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .md-typeset .md-button {
-    transition: none;
+@media screen and (min-width: 60em) {
+  .md-typeset .hero-split {
+    grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
   }
+}
+
+.md-typeset .hero-split .hero-wordmark {
+  width: clamp(6.5rem, 13vw, 8.5rem);
+  margin-inline: 0;
+  margin-bottom: 1.1rem;
+}
+
+.md-typeset .hero-panel .highlight + .highlight {
+  margin-top: 0.6rem;
+}
+
+.md-typeset .hero-split.hero-statement h1 {
+  font-size: clamp(1.7rem, 1.15rem + 2.3vw, 2.75rem);
+  line-height: 1.08;
+}
+
+.md-typeset .hero-split.hero-statement h1 span {
+  display: block;
+}
+
+/* The permalink would otherwise take a line of its own after the last phrase. */
+.md-typeset .hero h1 .headerlink {
+  display: none;
+}
+
+.md-typeset .hero-split.hero-statement h1 span:last-of-type {
+  color: var(--brand);
+}
+
+.md-typeset .hero-split p {
+  margin-inline: 0;
+  text-wrap: pretty;
+}
+
+.md-typeset .hero-split p:has(> .md-button) {
+  justify-content: flex-start;
+}
+
+/* The install command reads as one line to copy, not as a code sample. */
+.md-typeset .hero-copy .highlight {
+  max-width: 19rem;
+  margin: 1.15rem 0 0;
+}
+
+.md-typeset .hero-panel .highlight {
+  margin: 0;
+}
+
+.md-typeset .hero-panel pre > code {
+  font-size: 0.72rem;
+  line-height: 1.6;
+}
+
+/* The runner's status line is a paragraph too; it keeps its own size, not the hero copy's. */
+.md-typeset .hero-panel .python-example [role="status"] {
+  max-width: none;
+  margin: 0;
+  font-size: 0.7rem;
+  line-height: 1.4;
+}
+
+.md-typeset .hero-panel > p {
+  margin: 0.6rem 0 0;
+  max-width: none;
+  font-size: 0.7rem;
+}
+
+/* A measured claim, set large between two rules, with the way to check it. */
+.md-typeset .proof {
+  margin: 0 0 2.25rem;
+  padding: 1.35rem 0;
+  border-block: 1px solid var(--docs-rule);
+  color: var(--md-default-fg-color--light);
+  font-size: clamp(0.92rem, 0.86rem + 0.4vw, 1.1rem);
+  line-height: 1.5;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.md-typeset .proof p {
+  max-width: 44rem;
+  margin: 0 auto;
+}
+
+.md-typeset .proof strong {
+  color: var(--md-default-fg-color);
+}
+
+/* Starting points: one row per reader's question, the answer's location on the left. */
+.md-typeset .docs-map {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 0 2rem;
+  margin: 1rem 0 2rem;
+}
+
+.md-typeset .docs-map a {
+  display: grid;
+  gap: 0.15rem;
+  padding: 0.95rem 0;
+  border-top: 1px solid var(--docs-rule);
+  color: var(--md-default-fg-color);
+  text-decoration: none;
+}
+
+.md-typeset .docs-map strong {
+  color: var(--brand);
+  font-size: 0.68rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.md-typeset .docs-map span {
+  font-weight: 650;
+  text-wrap: balance;
+}
+
+.md-typeset .docs-map a:is(:hover, :focus-visible) span {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.md-typeset .docs-map small {
+  color: var(--md-default-fg-color--light);
+  line-height: 1.45;
+  text-wrap: pretty;
 }
 
 .md-typeset p:has(> img[src*="benchmark"]) {

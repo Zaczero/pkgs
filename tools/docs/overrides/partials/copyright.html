@@ -1,0 +1,14 @@
+{#- Sister projects by the same author. -#}
+{%- set family = [
+  ("Gres", "https://gres.monicz.dev/", "PostgreSQL and PostGIS driver"),
+  ("h2corn", "https://h2corn.monicz.dev/", "ASGI server"),
+  ("Gometry", "https://gometry.monicz.dev/", "geospatial engine"),
+] -%}
+<div class="md-copyright">
+  <div class="md-copyright__highlight">
+    Also from <a href="https://monicz.dev/">Zaczero</a>:
+    {% for name, href, role in family if href != config.site_url -%}
+      <a href="{{ href }}">{{ name }}</a>, the {{ role }}{{ "." if loop.last else " ·" }}
+    {% endfor %}
+  </div>
+</div>

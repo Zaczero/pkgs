@@ -111,7 +111,7 @@ declare const PYTHON_WORKER_URL: string;
         const reset = document.createElement("button");
         reset.type = "button";
         reset.textContent = "Reset";
-        reset.disabled = true;
+        reset.hidden = true;
         const submitFromEditor = () => {
             form.requestSubmit();
             return true;
@@ -142,7 +142,7 @@ declare const PYTHON_WORKER_URL: string;
                 }),
                 EditorView.updateListener.of((update) => {
                     if (update.docChanged) {
-                        reset.disabled =
+                        reset.hidden =
                             update.state.doc.toString() === originalCode;
                         warmupWorker();
                     }
@@ -227,6 +227,8 @@ declare const PYTHON_WORKER_URL: string;
             picture.removeAttribute("src");
             status.textContent = "Example reset.";
             status.hidden = false;
+            // The button hides once the code matches the original; keep focus in the example.
+            editor.focus();
         };
         form.onsubmit = (event) => {
             event.preventDefault();

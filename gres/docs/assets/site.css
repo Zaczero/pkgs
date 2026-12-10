@@ -1,0 +1,10 @@
+/* Gres identity: the indigo of the mark and its amber wire. */
+:root {
+  --brand: #4f46e5;
+  --brand-solid: #4f46e5;
+  --brand-accent: #f59e0b;
+}
+
+[data-md-color-scheme="slate"] {
+  --brand: #a8a3ff;
+}

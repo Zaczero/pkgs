@@ -1,6 +1,7 @@
 site_name: h2corn
 site_description: High-performance ASGI for Python, built in Rust for HTTP/2, HTTP/1.1, WebSockets, and gRPC.
 site_url: https://h2corn.monicz.dev/
+site_author: Kamil Monicz
 repo_url: https://github.com/Zaczero/pkgs/tree/main/h2corn
 repo_name: Zaczero/pkgs
 
@@ -10,12 +11,13 @@ hooks:
   - ../tools/docs/check_frontmatter.py
   - ../tools/docs/export_markdown.py
   - ../tools/docs/build_browser.py
+  - ../tools/docs/embedded_sql.py
   - ../tools/docs/inline_code.py
   - ../tools/docs/typography.py
 
 theme:
   name: material
-  custom_dir: overrides
+  custom_dir: ../tools/docs/overrides
   language: en
   font: false
   icon:
@@ -74,6 +76,9 @@ extra_javascript:
   - assets/shared/common.js
 
 extra:
+  brand:
+    logo: assets/logo.svg
+    tagline: The fastest ASGI server for Python
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/Zaczero/pkgs/tree/main/h2corn

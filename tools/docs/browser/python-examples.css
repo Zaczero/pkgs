@@ -57,9 +57,9 @@
 
 .python-example button[type="submit"] {
   min-inline-size: 4.5rem;
-  background: var(--md-primary-fg-color);
-  color: var(--md-primary-bg-color);
-  border-color: var(--md-primary-fg-color);
+  background: var(--brand-solid);
+  color: #ffffff;
+  border-color: var(--brand-solid);
 }
 
 .python-example button[type="button"]:not(:disabled):hover {

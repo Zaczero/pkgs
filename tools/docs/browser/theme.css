@@ -1,0 +1,447 @@
+/* The visual system shared by every documentation site.
+
+   Each site declares its identity once, as `--brand` (link and accent colour, per scheme),
+   `--brand-solid` (a fill that carries white text in both schemes) and `--brand-accent`
+   (the logo's secondary colour). Everything here is derived from those and from Material's
+   own tokens, so a site stylesheet never restyles shared chrome.
+
+   Surfaces are neutral: the brand marks where the reader is and what is interactive, and
+   the page content carries the rest. */
+
+:root {
+  --docs-radius: 0.4rem;
+  --docs-radius-sm: 0.25rem;
+}
+
+/* `body[scheme]` outranks Material's `[data-md-color-scheme]` palette rules. */
+body[data-md-color-scheme="default"] {
+  --md-default-bg-color: #ffffff;
+  --md-default-fg-color: #14161b;
+  --md-default-fg-color--light: #4a5160;
+  --md-default-fg-color--lighter: rgb(20 22 27 / 0.45);
+  --md-default-fg-color--lightest: rgb(20 22 27 / 0.1);
+  --md-code-bg-color: #f5f6f8;
+  --md-code-fg-color: #1f2430;
+  --docs-surface: #f8f9fb;
+}
+
+body[data-md-color-scheme="slate"] {
+  --md-default-bg-color: #0b0d11;
+  --md-default-fg-color: #e8eaef;
+  --md-default-fg-color--light: #a4abb8;
+  --md-default-fg-color--lighter: rgb(232 234 239 / 0.45);
+  --md-default-fg-color--lightest: rgb(232 234 239 / 0.11);
+  --md-code-bg-color: #13161c;
+  --md-code-fg-color: #d9dce3;
+  --docs-surface: #101318;
+}
+
+/* Material paints the header, tabs, drawer title and footer from the primary pair. Pointing
+   that pair at the page surface makes all of them neutral in one place. */
+body[data-md-color-scheme][data-md-color-primary] {
+  /* Declared where the scheme is set: on `:root` it would resolve against the light palette
+     and every hairline would vanish on the dark surface. */
+  --docs-rule: var(--md-default-fg-color--lightest);
+  --md-typeset-color: var(--md-default-fg-color);
+  --md-primary-fg-color: var(--md-default-bg-color);
+  --md-primary-fg-color--light: var(--md-default-bg-color);
+  --md-primary-fg-color--dark: var(--md-default-bg-color);
+  --md-primary-bg-color: var(--md-default-fg-color);
+  --md-primary-bg-color--light: var(--md-default-fg-color--light);
+  --md-typeset-a-color: var(--brand);
+  --md-accent-fg-color: var(--brand);
+  --md-accent-fg-color--transparent: color-mix(in srgb, var(--brand) 10%, transparent);
+  --md-footer-bg-color: var(--md-default-bg-color);
+  --md-footer-bg-color--dark: var(--md-default-bg-color);
+  --md-footer-fg-color: var(--md-default-fg-color);
+  --md-footer-fg-color--light: var(--md-default-fg-color--light);
+  --md-footer-fg-color--lighter: var(--md-default-fg-color--lighter);
+  --md-typeset-table-color: var(--docs-rule);
+}
+
+/* ---------------------------------------------------------------- header */
+
+.md-header {
+  background-color: var(--md-default-bg-color);
+  box-shadow: none;
+}
+
+/* Material adds this class once the tabs have scrolled away or when a page has none. */
+.md-header--shadow {
+  box-shadow: 0 1px 0 var(--docs-rule);
+}
+
+@supports (backdrop-filter: blur(1px)) {
+  @media not (prefers-reduced-transparency: reduce) {
+    .md-header {
+      background-color: color-mix(in srgb, var(--md-default-bg-color) 82%, transparent);
+      backdrop-filter: saturate(1.5) blur(14px);
+    }
+  }
+}
+
+.md-header__title {
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+/* The header carries the mark for the current scheme; the other stays in the markup so a
+   scheme switch needs no script. */
+.md-logo img.logo--on-dark,
+[data-md-color-scheme="slate"] .md-logo img.logo--on-light {
+  display: none;
+}
+
+[data-md-color-scheme="slate"] .md-logo img.logo--on-dark {
+  display: inline-block;
+}
+
+.md-tabs {
+  border-bottom: 1px solid var(--docs-rule);
+}
+
+.md-tabs__link {
+  display: flex;
+  align-items: center;
+  height: 100%;
+  margin-top: 0;
+  color: var(--md-default-fg-color--light);
+  font-weight: 500;
+  transition: color 120ms ease-out;
+}
+
+.md-tabs__link:is(:hover, :focus-visible),
+.md-tabs__item--active .md-tabs__link {
+  color: var(--md-default-fg-color);
+}
+
+.md-tabs__item--active .md-tabs__link {
+  box-shadow: inset 0 -2px 0 var(--brand);
+  font-weight: 600;
+}
+
+@media screen and (min-width: 60em) {
+  .md-search__form {
+    border: 1px solid var(--docs-rule);
+    border-radius: var(--docs-radius);
+    background-color: var(--md-code-bg-color);
+  }
+
+  .md-search__form:hover {
+    background-color: var(--md-code-bg-color);
+    border-color: var(--md-default-fg-color--lighter);
+  }
+
+  [data-md-toggle="search"]:checked ~ .md-header .md-search__form {
+    border-color: transparent;
+  }
+
+  .md-search__input::placeholder,
+  .md-search__icon {
+    color: var(--md-default-fg-color--light);
+  }
+}
+
+/* ------------------------------------------------------------ typography */
+
+.md-typeset {
+  line-height: 1.65;
+}
+
+.md-typeset h1 {
+  margin-bottom: 0.75em;
+  color: var(--md-default-fg-color);
+  font-size: 1.9em;
+  font-weight: 720;
+  line-height: 1.15;
+  letter-spacing: -0.024em;
+}
+
+.md-typeset h2 {
+  margin-top: 2.2em;
+  font-size: 1.4em;
+  font-weight: 680;
+  line-height: 1.25;
+  letter-spacing: -0.016em;
+}
+
+.md-typeset h3 {
+  font-size: 1.12em;
+  font-weight: 650;
+  letter-spacing: -0.008em;
+}
+
+.md-typeset h4 {
+  font-weight: 650;
+}
+
+/* The sentence under a page title says what the page is for; set it as a lead. */
+.md-content__inner > h1 + p {
+  color: var(--md-default-fg-color--light);
+  font-size: 1.08em;
+  line-height: 1.6;
+}
+
+/* A link is recognisable without relying on its hue. */
+.md-typeset a:not(.md-button, .headerlink, .md-content__button) {
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 32%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+  transition: text-decoration-color 120ms ease-out;
+}
+
+.md-typeset a:not(.md-button, .headerlink, .md-content__button):is(:hover, :focus-visible) {
+  text-decoration-color: currentColor;
+}
+
+.md-typeset pre a,
+.md-typeset :is(h1, h2, h3, h4, h5, h6) a {
+  text-decoration: none;
+}
+
+:is(
+    .md-typeset a,
+    .md-button,
+    .md-nav__link,
+    .md-tabs__link,
+    .md-content__button,
+    .md-clipboard,
+    .md-search__input,
+    .md-header__button,
+    .md-header a
+  ):focus-visible,
+.md-header__option:has(.md-option.focus-visible) label.md-header__button:not([hidden]) {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+  border-radius: var(--docs-radius-sm);
+}
+
+/* ------------------------------------------------------------------ code */
+
+.md-typeset code {
+  border-radius: var(--docs-radius-sm);
+  font-variant-ligatures: none;
+}
+
+.md-typeset :not(pre) > code {
+  box-shadow: inset 0 0 0 1px var(--docs-rule);
+}
+
+.md-typeset pre > code {
+  border: 1px solid var(--docs-rule);
+  border-radius: var(--docs-radius);
+}
+
+/* SQL inside a Python string literal (the `embedded_sql` hook): the query takes the code
+   colours, and only its own string literals keep the string colour. */
+.md-typeset .highlight .sql {
+  color: var(--md-code-fg-color);
+}
+
+/* A titled block joins its title bar; tabbed blocks join their tab strip. */
+.md-typeset .highlight :is(.filename, table) + pre > code,
+.md-typeset .highlight .filename + pre > code {
+  border-start-start-radius: 0;
+  border-start-end-radius: 0;
+}
+
+.md-typeset .highlight span.filename {
+  border: 1px solid var(--docs-rule);
+  border-bottom: 0;
+  border-radius: var(--docs-radius) var(--docs-radius) 0 0;
+  background-color: var(--md-code-bg-color);
+  color: var(--md-default-fg-color--light);
+  font-family: var(--md-code-font-family);
+  font-size: 0.72em;
+  font-weight: 500;
+}
+
+/* ---------------------------------------------------------- content parts */
+
+.md-typeset table:not([class]) {
+  border: 1px solid var(--docs-rule);
+  border-radius: var(--docs-radius);
+  box-shadow: none;
+}
+
+.md-typeset table:not([class]) th {
+  background-color: var(--docs-surface);
+  font-weight: 600;
+}
+
+.md-typeset table:not([class]) :is(td, th) {
+  padding: 0.7em 1.1em;
+}
+
+/* Alternate rows carry the surface tint so the eye can follow a row across wide columns;
+   hovering changes nothing, since a row is not a control. */
+.md-typeset table:not([class]) tbody tr:nth-child(even),
+.md-typeset table:not([class]) tbody tr:nth-child(even):hover {
+  background-color: color-mix(in srgb, var(--md-default-fg-color) 4%, transparent);
+}
+
+.md-typeset table:not([class]) tbody tr:nth-child(odd):hover {
+  background-color: transparent;
+}
+
+.md-typeset table:not([class]) tbody tr:hover {
+  box-shadow: none;
+}
+
+.md-typeset :is(.admonition, details) {
+  border-width: 1px;
+  border-radius: var(--docs-radius);
+  box-shadow: none;
+}
+
+.md-typeset .md-button {
+  padding: 0.55em 1.15em;
+  border-width: 1px;
+  border-radius: var(--docs-radius);
+  font-weight: 600;
+  transition:
+    background-color 140ms ease-out,
+    border-color 140ms ease-out;
+}
+
+.md-typeset .md-button--primary {
+  border-color: var(--brand-solid);
+  background-color: var(--brand-solid);
+  color: #ffffff;
+}
+
+.md-typeset .md-button--primary:is(:hover, :focus-visible) {
+  border-color: color-mix(in srgb, var(--brand-solid) 86%, var(--md-default-fg-color));
+  background-color: color-mix(in srgb, var(--brand-solid) 86%, var(--md-default-fg-color));
+  color: #ffffff;
+}
+
+.md-typeset .md-button:not(.md-button--primary) {
+  border-color: var(--md-default-fg-color--lighter);
+  background-color: transparent;
+  color: var(--md-default-fg-color);
+}
+
+.md-typeset .md-button:not(.md-button--primary):is(:hover, :focus-visible) {
+  border-color: var(--md-default-fg-color);
+  background-color: var(--md-default-fg-color--lightest);
+  color: var(--md-default-fg-color);
+}
+
+.md-typeset .grid.cards > :is(ul, ol) > li {
+  padding: 1.05rem 1.15rem;
+  border: 1px solid var(--docs-rule);
+  border-radius: calc(var(--docs-radius) * 1.5);
+  background-color: var(--docs-surface);
+  transition: border-color 140ms ease-out;
+}
+
+.md-typeset .grid.cards > :is(ul, ol) > li:is(:hover, :focus-within) {
+  border-color: color-mix(in srgb, var(--brand) 55%, transparent);
+  box-shadow: none;
+}
+
+.md-typeset .grid.cards > :is(ul, ol) > li > hr {
+  display: none;
+}
+
+.md-typeset .grid.cards > :is(ul, ol) > li > p:first-child {
+  margin-bottom: 0.5rem;
+  font-size: 1.02em;
+}
+
+.md-typeset .grid.cards .twemoji {
+  color: var(--brand);
+}
+
+/* The page's Markdown twin, for readers who paste documentation into a model. */
+.md-content__button.docs-markdown {
+  color: var(--md-default-fg-color--lighter);
+  transition: color 120ms ease-out;
+}
+
+.md-content__button.docs-markdown:is(:hover, :focus-visible) {
+  color: var(--brand);
+}
+
+/* ------------------------------------------------------------- navigation */
+
+@media screen and (min-width: 76.25em) {
+  .md-nav--primary .md-nav__link,
+  .md-nav--secondary .md-nav__link {
+    color: var(--md-default-fg-color--light);
+  }
+
+  .md-nav--primary .md-nav__link:is(:hover, :focus-visible),
+  .md-nav--secondary .md-nav__link:is(:hover, :focus-visible) {
+    color: var(--md-default-fg-color);
+  }
+
+  .md-nav--primary .md-nav__link--active,
+  .md-nav--secondary .md-nav__link--active {
+    color: var(--brand);
+    font-weight: 600;
+  }
+
+  .md-nav--primary .md-nav__item--section > :is(.md-nav__link, .md-nav__container) {
+    color: var(--md-default-fg-color);
+  }
+
+  .md-nav--secondary > .md-nav__title {
+    color: var(--md-default-fg-color);
+    font-size: 0.62rem;
+    font-weight: 650;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  .md-nav--secondary > .md-nav__list {
+    border-inline-start: 1px solid var(--docs-rule);
+  }
+}
+
+/* ----------------------------------------------------------------- footer */
+
+.md-footer {
+  border-top: 1px solid var(--docs-rule);
+}
+
+.md-footer-meta {
+  border-top: 1px solid var(--docs-rule);
+}
+
+.md-footer__link:is(:hover, :focus-visible) .md-footer__title {
+  color: var(--brand);
+}
+
+.md-copyright a {
+  color: var(--md-default-fg-color--light);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 32%, transparent);
+  text-underline-offset: 0.2em;
+}
+
+.md-copyright a:is(:hover, :focus-visible) {
+  color: var(--brand);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .md-tabs__link,
+  .md-typeset a,
+  .md-typeset .md-button,
+  .md-typeset .grid.cards > :is(ul, ol) > li,
+  .md-content__button.docs-markdown {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .md-tabs__item--active .md-tabs__link {
+    border-bottom: 2px solid Highlight;
+  }
+
+  .md-typeset :not(pre) > code {
+    outline: 1px solid CanvasText;
+  }
+}

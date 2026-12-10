@@ -307,6 +307,29 @@ def on_post_page(output: str, *, page: Page, config: ProperDocsConfig) -> str:
             block.insert(0, title)
         for labels_container in tabs.select(':scope > .tabbed-labels'):
             labels_container.decompose()
+    # Layout that separates links visually has no whitespace in the markup, so
+    # the Markdown would run them together. Buttons become one separated line
+    # and a card map becomes a list with the title as the link.
+    for button in article.select('p > .md-button'):
+        if button.find_previous_sibling(class_='md-button') is not None:
+            gap = button.previous_sibling
+            if isinstance(gap, str) and not gap.strip():
+                gap.extract()
+            button.insert_before(' · ')
+    for cards in article.select('nav.docs-map'):
+        listing = soup.new_tag('ul')
+        for card in cards.select(':scope > a[href]'):
+            title = card.find('strong')
+            if title is None:
+                raise ValueError(f'{page.url}: docs-map card has no title')
+            link = soup.new_tag('a', href=card['href'])
+            link.string = title.get_text(' ', strip=True)
+            title.decompose()
+            item = soup.new_tag('li')
+            item.append(link)
+            item.append(f' — {" ".join(card.get_text(" ", strip=True).split())}')
+            listing.append(item)
+        cards.replace_with(listing)
     for element in article.select(
         '.headerlink, .doc-symbol, .md-content__button, script, style'
     ):

@@ -1,31 +1,15 @@
-/* Brand palette. Material's deep-purple primary doesn't match the logo, so
-   the colors are pinned here and surfaced through Material's own tokens. */
+/* h2corn identity: the purple of the mark and its amber bolt. */
 :root {
   --h2corn-purple: #6c1ffc;
   --h2corn-purple-light: #b48aff;
   --h2corn-amber: #feac03;
-  --h2corn-amber-dark: #a86c00;
+  --brand: var(--h2corn-purple);
+  --brand-solid: var(--h2corn-purple);
+  --brand-accent: var(--h2corn-amber);
 }
 
-[data-md-color-primary="deep-purple"] {
-  --md-primary-fg-color: var(--h2corn-purple);
-  --md-primary-fg-color--light: #8a4dfd;
-  --md-primary-fg-color--dark: #4d12c0;
-  --md-typeset-a-color: var(--h2corn-purple);
-  --md-accent-fg-color: var(--h2corn-amber-dark);
-}
-
-[data-md-color-scheme="slate"][data-md-color-primary="deep-purple"] {
-  --md-typeset-a-color: var(--h2corn-purple-light);
-  --md-accent-fg-color: var(--h2corn-amber);
-}
-
-/* Header logo: Material's default is small for our wider mark. */
-
-/* Subtle amber wash under the header — echoes the logo's secondary color
-   without an obvious hard line. */
-.md-header {
-  box-shadow: 0 1px 0 rgba(254, 172, 3, 0.25);
+[data-md-color-scheme="slate"] {
+  --brand: var(--h2corn-purple-light);
 }
 
 /* Subtle purple wash behind the hero — adds depth without coloring the
@@ -60,28 +44,12 @@
   );
 }
 
-.hero h1 {
-  font-size: clamp(1.65rem, 1.1rem + 2.4vw, 2.5rem);
-  font-weight: 800;
-  letter-spacing: -0.02em;
-  line-height: 1.1;
-  margin-bottom: 0.4rem;
-  background: linear-gradient(
-    135deg,
-    var(--md-typeset-a-color) 0%,
-    var(--md-accent-fg-color) 100%
-  );
+/* The claim is the page: the heading carries the brand gradient. */
+.md-typeset .hero.hero-split h1 {
+  background: linear-gradient(135deg, var(--brand) 0%, var(--brand-accent) 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-}
-
-/* `background-clip: text` paints the gradient through every glyph in the
-   element, including the toc permalink -- which Material only fades to
-   opacity 0, so the pilcrow stays visible on this heading alone. Remove it
-   from the text run instead. */
-.hero h1 .headerlink {
-  display: none;
 }
 
 .benchmark-highlight {
