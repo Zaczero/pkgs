@@ -42,7 +42,21 @@ Any ASGI 3 application runs unchanged; cleartext HTTP/2 and HTTP/1.1 share the l
 <div class="proof" markdown>
 
 Serving the same [Starlette](https://www.starlette.io/) application on one worker, h2corn delivered **116,913 req/s**: **10×** [Gunicorn](https://gunicorn.org/), **15×** [Uvicorn](https://www.uvicorn.org/), and **36×** [Hypercorn](https://hypercorn.readthedocs.io/).
-[Explore the benchmarks](benchmarks.md).
+
+</div>
+
+<div class="benchmark-highlight" markdown>
+
+<picture>
+  <source media="(max-width: 600px)" srcset="assets/benchmarks/benchmark_http_1_get_1_worker-loopback-narrow.svg">
+  <img src="assets/benchmarks/benchmark_http_1_get_1_worker-loopback.svg#only-light" alt="One-worker HTTP/1.1 text-response comparison: request rate, latency percentiles, and sampled deployment memory for four servers. Exact data and paired comparisons are on the benchmark page.">
+</picture>
+<picture>
+  <source media="(max-width: 600px)" srcset="assets/benchmarks/benchmark_http_1_get_1_worker-loopback-narrow-dark.svg">
+  <img src="assets/benchmarks/benchmark_http_1_get_1_worker-loopback-dark.svg#only-dark" alt="One-worker HTTP/1.1 text-response comparison: request rate, latency percentiles, and sampled deployment memory for four servers. Exact data and paired comparisons are on the benchmark page.">
+</picture>
+
+[See all benchmarks](benchmarks.md)
 
 </div>
 
@@ -77,23 +91,6 @@ Serving the same [Starlette](https://www.starlette.io/) application on one worke
 
     [:octicons-arrow-right-24: Operations](guide/operations.md) ·
     [Configuration](configuration.md)
-
-</div>
-
-<div class="benchmark-highlight" markdown>
-
-## One worker, four servers
-
-<picture>
-  <source media="(max-width: 600px)" srcset="assets/benchmarks/benchmark_http_1_get_1_worker-loopback-narrow.svg">
-  <img src="assets/benchmarks/benchmark_http_1_get_1_worker-loopback.svg#only-light" alt="One-worker HTTP/1.1 text-response comparison: request rate, latency percentiles, and sampled deployment memory for four servers. Exact data and paired comparisons are on the benchmark page.">
-</picture>
-<picture>
-  <source media="(max-width: 600px)" srcset="assets/benchmarks/benchmark_http_1_get_1_worker-loopback-narrow-dark.svg">
-  <img src="assets/benchmarks/benchmark_http_1_get_1_worker-loopback-dark.svg#only-dark" alt="One-worker HTTP/1.1 text-response comparison: request rate, latency percentiles, and sampled deployment memory for four servers. Exact data and paired comparisons are on the benchmark page.">
-</picture>
-
-[See all benchmarks](benchmarks.md)
 
 </div>
 
