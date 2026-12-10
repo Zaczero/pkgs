@@ -280,14 +280,51 @@
   text-wrap: pretty;
 }
 
-.md-typeset .hero-split p:has(> .md-button) {
-  justify-content: flex-start;
+/* The two calls to action and the install command form one block: equal buttons over the
+   command, sharing its edges, its height and one gap. The install command reads as one line
+   to copy, not as a code sample. */
+.md-typeset .hero-copy {
+  --hero-actions-width: none;
+  --hero-actions-gap: 0.6rem;
+  --hero-control-height: 2.3rem;
 }
 
-/* The install command reads as one line to copy, not as a code sample. */
+/* Beside the example the block keeps a compact width; stacked above it, the block takes the
+   full column so its edges line up with the example's. */
+@media screen and (min-width: 60em) {
+  .md-typeset .hero-copy {
+    --hero-actions-width: 19rem;
+  }
+}
+
+.md-typeset .hero-split p:has(> .md-button) {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--hero-actions-gap);
+  max-width: var(--hero-actions-width);
+}
+
+.md-typeset .hero-split .md-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--hero-control-height);
+  padding: 0 1rem;
+  font-size: 0.8rem;
+  line-height: 1.2;
+}
+
 .md-typeset .hero-copy .highlight {
-  max-width: 19rem;
-  margin: 1.15rem 0 0;
+  max-width: var(--hero-actions-width);
+  margin: var(--hero-actions-gap) 0 0;
+}
+
+.md-typeset .hero-copy .highlight pre {
+  margin: 0;
+}
+
+.md-typeset .hero-copy pre > code {
+  min-height: var(--hero-control-height);
 }
 
 .md-typeset .hero-panel .highlight {

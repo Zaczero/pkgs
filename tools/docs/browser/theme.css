@@ -367,15 +367,17 @@ body[data-md-color-scheme][data-md-color-primary] {
   color: #ffffff;
 }
 
+/* An opaque surface, the same as a code block's: a hero's glow, grid or hairlines stop at the
+   button's edge instead of showing through it. */
 .md-typeset .md-button:not(.md-button--primary) {
   border-color: var(--md-default-fg-color--lighter);
-  background-color: transparent;
+  background-color: var(--md-code-bg-color);
   color: var(--md-default-fg-color);
 }
 
 .md-typeset .md-button:not(.md-button--primary):is(:hover, :focus-visible) {
   border-color: var(--md-default-fg-color);
-  background-color: var(--md-default-fg-color--lightest);
+  background-color: color-mix(in srgb, var(--md-default-fg-color) 9%, var(--md-code-bg-color));
   color: var(--md-default-fg-color);
 }
 
