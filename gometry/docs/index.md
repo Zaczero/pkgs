@@ -8,7 +8,7 @@ hide:
 <div class="hero hero-split" markdown>
 <div class="hero-copy" markdown>
 
-# Geospatial computing for Python
+# Geospatial computing <span>for Python</span>
 
 Geometry, geodesy, coordinate systems, grids, and spatial indexing, built in
 Rust. Self-contained wheels — no system libraries to install.
