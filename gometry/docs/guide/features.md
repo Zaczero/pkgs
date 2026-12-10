@@ -107,6 +107,6 @@ own compact storage instead.
   [GeoPandas](https://geopandas.org/) via
   [`Features.to_geopandas`][gometry.Features.to_geopandas] /
   [`gm.from_geopandas`][gometry.from_geopandas].
-- [Mapbox Vector Tiles](../ecosystem/vector-tiles.md) prepare `Features` for
+- [Vector tiles (MVT and MLT)](../ecosystem/vector-tiles.md) prepare `Features` for
   rendering as tiles with [`gm.mvt_prepare`][gometry.mvt_prepare] and
   [`gm.to_mvt`][gometry.to_mvt].

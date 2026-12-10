@@ -469,7 +469,7 @@ source-row indexes are needed.
 
 ## Batching choices
 
-Gometry keeps geometry kernels in Rust and exposes packed, vectorized entry points.
+gometry keeps geometry kernels in Rust and exposes packed, vectorized entry points.
 
 ### Vectorize instead of looping
 

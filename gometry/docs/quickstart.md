@@ -37,8 +37,10 @@ print("service area m²:", round(service_area.area))
 
 [`gm.from_geojson(...)`][gometry.from_geojson] parses a GeoJSON
 FeatureCollection into an immutable [`Features`][gometry.Features] snapshot with
-aligned geometries and properties, then [`with_space`][gometry.GeometryArray.with_space]
-assigns the Chart model without moving coordinates:
+aligned geometries and properties. GeoJSON edges are straight in the coordinate
+plane, so read them as Planar. For this query, use
+[`with_space`][gometry.GeometryArray.with_space] to interpret those coordinates
+in Chart Space without moving them:
 
 ```python exec="on" source="block" result="text" session="catchment"
 payload = '''
@@ -114,7 +116,9 @@ print(figure(
 ))
 ```
 
-Next: read [The mental model](mental-model.md), browse the
+## Next steps
+
+Read [The mental model](mental-model.md), browse the
 [User guide](guide/index.md) (including [Curves & surfaces](guide/curves.md) and
 [PostgreSQL & PostGIS](ecosystem/postgis.md)), or look up symbols in the
 [API reference](api/index.md).

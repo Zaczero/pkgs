@@ -22,7 +22,7 @@ Build a [`SpatialIndex`][gometry.SpatialIndex] once over the geometries in a
 [`Features`][gometry.Features] snapshot. For each viewport, query a
 rectangle in the same Space and use the returned handles to select aligned
 geometry, properties, and IDs. This example uses a planar Web Mercator
-viewport in EPSG:3857 map units (metres), not ground distances.
+viewport in EPSG:3857 map units (meters), not ground distances.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm

@@ -4,8 +4,8 @@ description: Install gometry from PyPI — self-contained wheels with no system 
 
 # Installation
 
-Install gometry from PyPI on CPython 3.11–3.15, including free-threaded CPython
-3.14t and 3.15t.
+Install gometry from PyPI on CPython 3.11 or newer, including free-threaded
+CPython 3.14 and newer.
 
 === "uv"
 
@@ -23,21 +23,14 @@ Install gometry from PyPI on CPython 3.11–3.15, including free-threaded CPytho
 
 | Requirement | Detail |
 |---|---|
-| Python | See the [supported runtimes and wheel families](about/compatibility.md#runtime-and-platform-matrix). |
-| Runtime dependencies | **[NumPy](https://numpy.org/).** `typing-extensions>=4.15` is also installed when Python is below 3.15. |
-| Self-contained wheels | Everything needed for geometry and CRS transforms is included — no system libraries to install. |
-| CPU | **x86_64: x86-64-v2** (roughly 2009 or newer); **arm64: native arm64.** |
+| Python | [Supported runtimes and wheel families](about/compatibility.md#python-and-wheels) |
+| Runtime dependencies | NumPy 1.26 or newer (2.5 or newer on CPython 3.15+); `typing-extensions>=4.15` on CPython below 3.15 |
+| Prebuilt wheels | Linux, macOS, and Windows on `x86-64-v2` and Arm64 |
 
-On x86_64, importing a wheel checks detectable baseline features before loading
-the native extension. If required features are missing, `ImportError` names
-them and recommends an x86-64-v2-capable CPU. When the operating system cannot
-report CPU features, the check does not block import.
-
-Wheels bundle PROJ and its CRS database. To add regional transformation grids,
-see [Transformation resources](guide/crs.md#transformation-resources).
-Linux wheels cover both glibc and musl systems, including Alpine with musl 1.2
-or newer. Optional integrations can require source builds when their dependencies
-do not provide matching wheels; see [optional integration compatibility](about/compatibility.md#optional-integration-matrix).
+- Wheels bundle PROJ and its CRS database. To add regional grids, see
+  [Transformation resources](guide/crs.md#transformation-resources).
+- For Linux wheel families and upstream extra dependencies, see
+  [Compatibility](about/compatibility.md).
 
 ## Optional extras
 
@@ -69,7 +62,9 @@ For example, add PyArrow support with:
 Geometry objects also expose Arrow PyCapsules without PyArrow installed.
 [Arrow & storage](ecosystem/arrow.md) covers both interfaces.
 
-## Verify and start coding
+<a id="verify-and-start-coding"></a>
+
+## Verify
 
 Confirm your install and run your first geographic query:
 
@@ -79,6 +74,15 @@ import gometry as gm
 station = gm.Point(2.2945, 48.8584, space=gm.Space(crs=4326))
 corridor = station.buffer(500)
 print("area m²:", round(corridor.area))
+```
+
+## Build from source
+
+To build from the PyPI source distribution, install the Rust toolchain named in
+its `rust-toolchain.toml`, a C/C++ toolchain, and CMake. Then run:
+
+```bash
+python -m pip install --no-binary=gometry gometry
 ```
 
 ## Next steps

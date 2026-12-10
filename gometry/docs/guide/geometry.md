@@ -648,7 +648,7 @@ empties a point or line and removes a hole; a polygon becomes empty when all its
 rings become empty. An empty shell with nonempty holes is an error.
 
 Return at least two vertices for a nonempty line. For a nonempty ring, return
-at least three vertices if you leave it open, or four if you close it. Gometry
+at least three vertices if you leave it open, or four if you close it. gometry
 closes open rings on all active ordinates and rejects a closing vertex with
 conflicting Z or M. Non-finite coordinates and changes to the number of
 ordinates raise errors. The callback does not trigger geometry repair.

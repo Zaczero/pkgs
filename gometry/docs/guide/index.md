@@ -16,7 +16,6 @@ For signatures and return types, see the [API reference](../api/index.md).
   control measurement units, manage coordinate epochs, and configure PROJ grids.
 - [Curves & surfaces](curves.md) — read, measure and linearize PostGIS circular
   arcs, curve polygons, polyhedral surfaces and TINs.
-
 - [Geographic topology & antimeridian](geographic.md) — periodic longitude
   aliases, polar rings, antimeridian splitting, geographic boxes, and polygon
   boundaries.

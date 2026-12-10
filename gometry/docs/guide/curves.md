@@ -4,7 +4,7 @@ description: Curves and surfaces in gometry — CircularString, CompoundCurve, C
 
 # Curves & surfaces
 
-Gometry represents the curve and surface types of PostGIS and ISO SQL/MM beside
+gometry represents the curve and surface types of PostGIS and ISO SQL/MM beside
 the seven [simple-feature types](geometry.md). A circular arc from a cadastral
 survey retains its control points; a TIN from a terrain model retains its
 triangle patches. Both can round-trip without linearization through WKB,
@@ -68,7 +68,7 @@ joins them to the middle point, as in PostGIS.
   predicates, distances, overlay, polygonization, grid covers, buffers,
   simplification, hulls, validity and repair, CRS transformation with
   `to_space`, and GeoJSON. Grid bounding-cell queries can use true bounds
-  directly when no reprojection is needed. Gometry never
+  directly when no reprojection is needed. gometry never
   approximates an arc without that call, so no result depends silently on a
   segment count.
 
@@ -127,7 +127,7 @@ print(panels(
 - **Arrow.** GeoArrow has no curve encoding, so an array holding curves or
   surfaces exports as `geoarrow.wkb`, and [`gm.from_arrow`](../ecosystem/arrow.md)
   restores the types.
-- **Dataframes.** Gometry’s pandas extension array keeps the native values. Polars
+- **Dataframes.** gometry’s pandas extension array keeps the native values. Polars
   can carry them losslessly as binary EWKB. For GeoPandas or GeoJSON, call
   `linearize()` first and choose the tolerance in the geometry’s coordinate units.
 - **GeoParquet.** Linearize for the geometry column. To archive exact curves instead,

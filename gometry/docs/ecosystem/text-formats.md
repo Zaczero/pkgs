@@ -35,7 +35,7 @@ opt in.
   default), export falls back to GeoArrow WKB when the native layout cannot
   represent the rows;
   use `encoding='wkb'` when the peer explicitly expects it. Both encodings
-  carry CRS and planar or spherical edge metadata, and can carry Gometry's
+  carry CRS and planar or spherical edge metadata, and can carry gometry's
   epoch extension and Z/M. See [native layouts and WKB fallback](arrow.md#native-packed-layouts-vs-wkb-fallback).
 - **Mapbox Vector Tiles (MVT)** for rendering, not a lossless feature
   archive. Preparation converts geometry to a tile's planar integer XY grid
@@ -113,7 +113,7 @@ print('from EWKB crs:', gm.from_wkb(ewkb).crs)
 
     Pass `crs="OGC:CRS84"` at decode to restore the alias when the embedded SRID
     is exactly 4326 (a genuine SRID/CRS conflict still raises). Epoch and curve
-    model do not ride either WKB flavour; supply a complete `space=` when
+    model do not ride either WKB flavor; supply a complete `space=` when
     restoring the source interpretation.
 
 ### NumPy batches of WKB or EWKB
@@ -202,6 +202,14 @@ wkb_arrow = geoms.to_arrow(encoding="wkb")
 print(wkb_arrow.type)
 ```
 
+
+## Numeric parsing guarantees
+
+WKT and GeoJSON parse coordinates as binary64 values. The shortest decimal
+representation that gometry writes for a finite coordinate parses back to the
+same numeric value. Integer coordinates in Python mappings must be exactly
+representable in binary64. GeoJSON feature properties and IDs are not subject
+to the coordinate conversion rules.
 
 ## WKT and EWKT
 
@@ -565,4 +573,4 @@ Coming from Shapely? See [Migrating](../migrating/index.md#coming-from-shapely).
 
 - [Arrow & storage](arrow.md) — the columnar boundary that carries gometry's epoch extension, plus GeoParquet and lonboard.
 - [DataFrames](dataframes.md) — Polars uses the WKB/EWKB binary storage boundary.
-- [Ecosystem & interoperability](index.md) — the partner matrix.
+- [Ecosystem & interoperability](index.md) — choosing an interchange boundary.

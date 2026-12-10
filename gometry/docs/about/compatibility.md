@@ -4,26 +4,24 @@ description: gometry runtime, platform, optional-integration, and semantic-versi
 
 # Compatibility
 
-gometry supports CPython 3.11–3.15 and free-threaded CPython 3.14t and 3.15t.
-NumPy is required; system GEOS, GDAL, and PROJ installations are not.
+Check which Python runtimes and platforms can install gometry from a wheel.
 
-## Runtime and platform matrix
+<a id="runtime-and-platform-matrix"></a>
 
-| Surface | Supported |
+## Python and wheels
+
+| Distribution | Coverage |
 | --- | --- |
-| Optimized CPython wheels | 3.11–3.15, including 3.14t and 3.15t |
-| Generic stable-ABI wheels | CPython 3.15 and newer, standard and free-threaded builds (`abi3` and `abi3t`) |
-| Linux | glibc and musl 1.2 or newer, `x86_64` and `aarch64` |
-| macOS | 11 or newer, `x86_64` and `arm64` |
-| Windows | `amd64` and `arm64` |
+| Interpreter-specific wheels | Standard CPython 3.11–3.15 and free-threaded CPython 3.14–3.15 |
+| Stable-ABI wheels | Standard and free-threaded CPython 3.15 or newer, using the same wheel on each platform |
 
-See [Installation](../installation.md) for CPU requirements and
-optional extras.
+## Platforms
 
-Installers prefer a version-specific optimized wheel when one matches the
-interpreter. Generic stable-ABI wheels provide a fallback from CPython 3.15
-onward. Both wheel families cover the listed platforms. Runtime dependencies
-must also support the selected interpreter and platform.
+Both wheel families cover Linux (glibc 2.28+ or musl 1.2+), macOS 11+, and
+Windows on `x86-64-v2` and Arm64.
+
+Wheels do not require system GEOS, GDAL, or PROJ. See
+[Installation](../installation.md#requirements) for Python dependencies.
 
 ## Optional integration matrix
 
@@ -42,7 +40,7 @@ require those extras.
 | GeoPandas | `gometry[geopandas]`, `geopandas>=1.1.4` | [`to_geopandas`][gometry.GeometryArray.to_geopandas], [`from_geopandas`][gometry.from_geopandas] | Accepts planar geometry; explicitly convert non-planar geometry before export. GeoPandas retains supported CRS metadata, not the coordinate epoch. |
 | GeoParquet | `gometry[arrow]` | [`to_geoparquet`][gometry.GeometryArray.to_geoparquet], [`from_geoparquet`][gometry.from_geoparquet] | Uses PyArrow and GeoParquet column metadata; see [Arrow & storage](../ecosystem/arrow.md) for CRS and epoch portability. |
 | lonboard maps | `gometry[viz]`, `lonboard>=0.16.0` plus its map runtime | [`explore`][gometry.explore], notebook HTML preview | Prepare a planar WGS 84 display copy without changing the source geometry. |
-| NumPy | Core dependency `numpy>=1.26` | Coordinate views and dense result arrays | Computed results are writable NumPy arrays; views of Gometry-owned storage are read-only (`.copy()` gives a writable array); input buffer capture requires a quiescent producer and copies into native storage. Gometry is not a Python Array API provider. See [NumPy arrays & coordinates](../ecosystem/numpy.md). |
+| NumPy | [`numpy` version requirements](../installation.md#requirements) | Coordinate views and dense result arrays | Computed results are writable NumPy arrays; views of gometry-owned storage are read-only (`.copy()` gives a writable array); input buffer capture requires a quiescent producer and copies into native storage. gometry is not a Python Array API provider. See [NumPy arrays & coordinates](../ecosystem/numpy.md). |
 
 For protocol-level details, see [Ecosystem & interoperability](../ecosystem/index.md),
 [Arrow & storage](../ecosystem/arrow.md), and [Text & binary formats](../ecosystem/text-formats.md).
@@ -54,19 +52,6 @@ For protocol-level details, see [Ecosystem & interoperability](../ecosystem/inde
 - Minor releases may add public APIs.
 - Incompatible public removals wait for the next major release unless the API is
   security-sensitive or demonstrably unusable as documented.
-
-## Numeric parsing guarantees
-
-WKT and GeoJSON ingest parse ordinates as binary64 values. A finite decimal that
-gometry writes in its shortest round-trip form re-imports to the same `float64`;
-mapping integers must be exactly representable as binary64 when they are used as
-geometry coordinates. Feature properties and IDs are not converted to binary64
-merely because they arrived as GeoJSON text.
-
-## No legacy aliases
-
-The [migration guide](../migrating/index.md) maps source-library names to
-gometry's [API conventions](../api/conventions.md). Compatibility aliases are not provided.
 
 ## See also
 

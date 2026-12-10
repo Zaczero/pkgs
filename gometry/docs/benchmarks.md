@@ -6,6 +6,8 @@ hide:
 
 # Benchmarks
 
+These results describe the versions listed under [Run environment](#run-environment).
+
 Compare call times for planar geometry, great-circle geometry, coordinate
 transforms, grids, and spatial-index queries. Each workload pairs gometry
 with a reference implementation or a Python library such as
@@ -46,14 +48,6 @@ gometry calls do extra work: predicates and overlays use exact topology,
 [`coverage_union_all`][gometry.coverage_union_all] validates the coverage,
 geographic operations check coordinate domains, and
 [`from_geojson`][gometry.from_geojson] keeps feature properties and IDs.
-
-A separate MVT profile compares tile-local [`to_mvt`][gometry.to_mvt] encoding
-and [`from_mvt`][gometry.from_mvt] decoding with the Python
-[`mapbox-vector-tile`](https://github.com/tilezen/mapbox-vector-tile) package,
-using point and mixed-geometry layers.
-These codec measurements start with prepared tile-local geometry and exclude
-source selection, projection, and clipping. The libraries encode and decode
-equivalent values but return different Python representations.
 
 Ratios summarize paired call times. Labels use confidence intervals with at
 least 95% coverage and a 3% practical-equivalence margin:

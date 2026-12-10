@@ -33,8 +33,10 @@ for name, crs, period in (("degree", 4326, 360.0), ("grad", 4807, 400.0), ("radi
     print(f"{name}: one-turn distance = {gm.distance(origin, alias)} m")
 ```
 
-Always supply coordinates in the CRS's native angular units; gometry handles
-unit and prime-meridian conversion automatically.
+Supply coordinates in the CRS's native angular units. Physical measurement and
+Chart or Spherical topology account for longitude periods and the prime meridian;
+Planar topology uses literal coordinates. This rule does not change the explicit
+angle-unit switch on raw-coordinate [`CRS.factors`][gometry.CRS.factors].
 
 ## Polar rings and full-turn edges
 
@@ -74,6 +76,10 @@ line to Planar Space with [`to_space`][gometry.Geometry.to_space]. Declaring
 a new Space with `with_space` would keep the raw coordinates and change the
 path instead. [Geographic buffers and offsets](constructive.md#geographic-buffers-and-offsets)
 can operate directly in the source Space.
+
+A seam cut inserts a crossing on the straight edge in the unwrapped chart.
+See [Z/M under operations](geometry.md#zm-under-operations) for how the crossing
+inherits ordinates from its source edge.
 
 ```python exec="on" html="true"
 from _figures import antimeridian_before_after
@@ -117,7 +123,8 @@ cancel out of geographic polygon perimeter. Same-side overlaps remain invalid.
 [`MultiPolygon.boundary`][gometry.Geometry.boundary] return the topological
 boundary of the occupied region: internal shared edges, antimeridian chart cuts,
 and polar-cap closure edges are omitted, while genuine one-sided edges on the
-seam remain:
+seam remain. The output retains CRS and coordinate epoch; it can include a
+seam vertex without adding an edge along the seam:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -136,6 +143,10 @@ exhausted), the overlay raises
 [`RepresentabilityError`][gometry.RepresentabilityError] or
 [`ResourceLimitError`][gometry.ResourceLimitError] rather than returning altered
 topology.
+
+A constructed run along a meridian keeps the longitude spelling of any stored
+vertex on that run. If stored vertices on the run disagree on that spelling,
+the operation raises [`GeometryError`][gometry.GeometryError].
 
 ## Numerical domain summary
 

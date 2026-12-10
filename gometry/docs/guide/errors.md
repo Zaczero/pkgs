@@ -6,7 +6,7 @@ description: Catch geometry errors, diagnose common failures, and identify faili
 
 Catch errors by the action your application can take: fix an input type, correct
 a value, reduce generated work, or handle a representation or resource failure.
-Gometry's exception classes are available directly from `gometry`, such as
+gometry's exception classes are available directly from `gometry`, such as
 [`gm.CRSMismatchError`][gometry.CRSMismatchError].
 
 ```text
@@ -20,6 +20,9 @@ ValueError
 
 TypeError
 └── GeometryTypeError        wrong geometry kind for the operation
+
+OverflowError
+└── RepresentabilityError    requested output cannot be represented
 
 RuntimeError
 └── ResourceLimitError       output or computation budget exhausted
@@ -47,9 +50,12 @@ polygon. It is not caught by `except ValueError` or `except GeometryError`.
 
 [`ResourceLimitError`][gometry.ResourceLimitError] subclasses `RuntimeError`.
 It means a bounded computation stopped; it does not establish that the input is
-invalid or that no result exists. `OverflowError` means a size or result cannot
-be represented, including certified binary64 geometry output. Operating-system
-failures remain `OSError`; Python allocation failures remain `MemoryError`.
+invalid or that no result exists. [`RepresentabilityError`][gometry.RepresentabilityError]
+subclasses `OverflowError` and identifies output that cannot be represented, such
+as a geometry whose exact topology cannot be preserved in binary64. Catch plain
+`OverflowError` if you also handle other overflows, such as a size conversion.
+Operating-system failures remain `OSError`; Python allocation failures remain
+`MemoryError`.
 Internal computation consistency failures use `RuntimeError`, not a bad-input
 exception.
 
@@ -67,7 +73,7 @@ The most specific exception class identifies the recovery strategy:
 | treat a wrong geometry kind as a type bug | `TypeError` *(or [`GeometryTypeError`][gometry.GeometryTypeError])* |
 | treat any bad value like the stdlib does | `ValueError` |
 | reduce generated output or work after a budget refusal | [`ResourceLimitError`][gometry.ResourceLimitError] |
-| handle an unrepresentable result or size | `OverflowError` |
+| handle an output representation failure | [`RepresentabilityError`][gometry.RepresentabilityError] |
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -123,7 +129,7 @@ for catch in (TypeError, gm.GeometryTypeError):
 | [`ParseError`][gometry.ParseError] with `.format` set | a serialized input (WKT/WKB/GeoJSON/GeoArrow/GeoParquet/pickle/cell id/quadkey) is malformed | check `e.format` for which codec rejected it; a batch fails as a unit and attaches the failing row as a note |
 | `GeometryError: values contains missing geometries` | a list/sequence was used where the operation requires dense geometry values | call [`drop_missing()`][gometry.GeometryArray.drop_missing] first or [`fill_missing(...)`][gometry.GeometryArray.fill_missing] with an explicit replacement |
 | `GeometryError: ... must be between ... got ...` | a parameter value is out of its documented range | the message names the kwarg and the valid range |
-| `OverflowError: <operation> cannot be represented in binary64` | no adjacent-coordinate assignment passed the exact output certificate | simplify or snap near-coincident input boundaries when the application allows it, or split the operation |
+| `RepresentabilityError` with `code == "output_unrepresentable"` | no adjacent-coordinate assignment passed the exact output certificate | simplify or snap near-coincident input boundaries when the application allows it, or split the operation |
 | `ResourceLimitError: <operation> could not certify ... within its search budget` | the bounded search stopped before certifying an assignment; this does not prove that no assignment exists | simplify or snap near-coincident input boundaries when the application allows it, or split the operation |
 | `GeometryError: unknown ... did you mean ...?` | a token typo (`'mitter'` vs `'miter'`, …) | take the suggestion; tokens are also `Literal`-typed, so a type checker catches this before runtime |
 | `InvalidGeometryError: invalid longitude/latitude (...)` | a physical or model-specific geographic operation received coordinates outside the CRS domain | check axis order — gometry is always `(x, y)`; under a geographic CRS that is `(lon, lat)` in native angular units; [`swap_xy()`][gometry.Geometry.swap_xy] repairs latitude-first data |
@@ -132,10 +138,9 @@ for catch in (TypeError, gm.GeometryTypeError):
 ## Error attributes
 
 Operation-raised errors carry operation values as attributes, so handlers act on
-data instead of parsing messages. Gometry classes provide `None` defaults when
-an attribute does not apply. Built-in `OverflowError` instances carry `code` and
-`operation` only for certified output refusals; use `getattr(error, 'code', None)`
-when handling other overflow sources too.
+data instead of parsing messages. gometry classes provide `None` defaults when
+an attribute does not apply. Catch `RepresentabilityError` to read `.code` and
+`.operation` directly; they are not attributes of built-in `OverflowError`.
 
 | Attribute | Classes | Meaning |
 |---|---|---|
@@ -147,7 +152,7 @@ when handling other overflow sources too.
 | [`param`][gometry.GeometryError.param] / [`value`][gometry.GeometryError.value] | [`GeometryError`][gometry.GeometryError] (invalid values) | Offending keyword and value |
 | [`parameter`][gometry.ResourceLimitError.parameter] / [`produced`][gometry.ResourceLimitError.produced] / [`limit`][gometry.ResourceLimitError.limit] | bounded-output `ResourceLimitError` | Controlling parameter, prospective count (or proven lower bound), and configured limit |
 | [`code`][gometry.ResourceLimitError.code] | `ResourceLimitError` | `'output_limit'` or `'work_limit'`; `None` for hand-built errors |
-| `code` / `operation` | certified-output `OverflowError` | `'output_unrepresentable'` and the operation that could not publish its result |
+| [`code`][gometry.RepresentabilityError.code] / [`operation`][gometry.RepresentabilityError.operation] | certified-output `RepresentabilityError` | `'output_unrepresentable'` and the operation that could not publish its result |
 | [`expected`][gometry.GeometryTypeError.expected] / [`got`][gometry.GeometryTypeError.got] | [`GeometryTypeError`][gometry.GeometryTypeError] | Required and received geometry kinds |
 | [`source`][gometry.TransformError.source] / [`target`][gometry.TransformError.target] | [`TransformError`][gometry.TransformError] | Source and target CRS of a failed transform |
 | [`operation`][gometry.ResourceLimitError.operation] / [`operation`][gometry.InvalidGeometryError.operation] | `ResourceLimitError`; `InvalidGeometryError` (empty sequence or invalid coverage) | Operation associated with the failure |

@@ -4,17 +4,22 @@ description: Where to file gometry bugs and security reports, and what commercia
 
 # Support
 
+Get help with gometry, report a security issue privately, or arrange commercial support.
+
 ## Issues, questions, and feature requests
 
-Bug reports, questions, feature requests, and design discussions go to the
-[GitHub issue tracker](https://github.com/Zaczero/pkgs/issues).
+Bug reports, questions, and feature requests go to the
+[GitHub issue tracker](https://github.com/Zaczero/pkgs/issues). Include the
+gometry, Python, and NumPy versions, your operating system, and the smallest
+input that reproduces the issue. For geometry input, include the CRS along with
+the WKT or GeoJSON.
 
 ## Security disclosures
 
 Report security issues through
 [GitHub's private vulnerability reporting](https://github.com/Zaczero/pkgs/security/advisories/new).
 
-## Premium support
+## Commercial support
 
 Paid engineering support is available for teams building on gometry, covering
 the surrounding spatial pipeline as well as the library.

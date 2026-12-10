@@ -2,62 +2,13 @@
 description: Encode and read Mapbox Vector Tiles (MVT) and experimental MapLibre Tiles (MLT), including vertex and triangle columns.
 ---
 
-# Vector tiles: MVT and MLT
+# Vector tiles (MVT and MLT)
 
 [Mapbox Vector Tiles (MVT)](https://github.com/mapbox/vector-tile-spec/blob/master/2.1/README.md)
-contain tile-local geometry and scalar attributes for rendering. Use Gometry
+contain tile-local geometry and scalar attributes for rendering. Use gometry
 to prepare a feature snapshot for a tile, encode MVT bytes,
 and decode selected layers and properties. The caller owns tile storage and
 transport.
-
-## Read and write experimental MapLibre Tiles
-
-Use [`to_mlt`][gometry.to_mlt] to prepare XY features on the same XYZ or
-custom grid as MVT and write a v2 tile directly. Without a tile or frame,
-the input must already have unreferenced integer tile coordinates. A v2
-extent is a power of two from 64 through 2,097,152. Nested properties stay
-nested; exact integer IDs are not converted to floating point.
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-stops = gm.Features(
-    gm.points([8, 24], [16, 32]),
-    properties=[{'routes': [7, 11]}, {'routes': []}],
-    ids=[2**53 + 1, None],
-)
-tile = gm.to_mlt(stops, layer='stops', extent=64)
-layer = gm.from_mlt(tile, layer='stops')
-print(layer.vertices.tolist(), layer.properties['routes'])
-```
-
-[`from_mlt`][gometry.from_mlt] accepts v1 and v2 layers, including a tile
-with both versions. It returns one [`MLTLayer`][gometry.MLTLayer] for
-`layer=`, or a name-to-layer mapping in tile order. `vertices` and
-`triangles` are read-only NumPy views that keep the local grid alive. XY
-coordinates use grid units with Y increasing downward. When present, Z is a
-grid integer whose decimal metre step and height reference belong to the
-layer; named vertex and triangle measures retain their own types and scope.
-
-For ordinary XY layers, `from_mlt(payload, layer="stops", frame=frame)` returns
-placed features directly without building renderer-facing vertex arrays. A tile
-or frame can also be supplied to `layer.to_features()`. Without placement,
-`layer.to_features()` materializes local XY outlines and feature
-properties. Missing cells in a property column become `None` in those
-rows; a column does not distinguish an absent row key from a null value.
-A mesh, a stored polygon tessellation, a vertical reference or named
-measures cannot survive that conversion: inspect the layer columns instead.
-To write a decoded mesh or outlined layer without losing that information,
-pass the layer to `to_mlt`. Rewriting stored ordinary polygon tessellation
-raises `RepresentabilityError`; rebuilding outlines from triangles would
-change the geometry. A fresh feature input with a null-valued key inside a
-nested map is rejected rather than quietly removing that key.
-
-**Cache compatibility.** The [experimental MLT v2 wire format](https://maplibre.org/maplibre-tile-spec/specification/v2/)
-can change without a new layer tag. This codec targets the `mlt-core`
-0.25.1 draft. Include the writer build in cache keys, keep caches
-invalidatable and use readers you can update. Use MVT if a client supports
-MVT but has not been tested with this MLT draft.
 
 ## Prepare and encode
 
@@ -87,7 +38,7 @@ A single `properties` mapping is a shared row, not a mapping of columns.
 
 ### Clipping, buffer and grid rounding
 
-XYZ tiles use planar Web Mercator. By default, Gometry clips to the tile plus
+XYZ tiles use planar Web Mercator. By default, gometry clips to the tile plus
 the buffer. `extent` sets the number of grid units across the tile; `buffer` is
 measured in those units. Pass `clip=False` to keep preselected points outside the
 buffer. This also disables per-tile spatial selection for an `MVTSource`, so do
@@ -231,3 +182,51 @@ with write("places.pmtiles") as archive:
 
 Convert XYZ addresses with `zxy_to_tileid`; gometry's packed `Tile.id` uses a
 different encoding. The archive writer owns file storage and directory memory.
+
+## Read and write experimental MapLibre Tiles
+
+Use [`to_mlt`][gometry.to_mlt] to prepare XY features on the same XYZ or
+custom grid as MVT and write a v2 tile directly. Without a tile or frame,
+the input must already have unreferenced integer tile coordinates. A v2
+extent is a power of two from 64 through 2,097,152. Nested properties stay
+nested; exact integer IDs are not converted to floating point.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+stops = gm.Features(
+    gm.points([8, 24], [16, 32]),
+    properties=[{'routes': [7, 11]}, {'routes': []}],
+    ids=[2**53 + 1, None],
+)
+tile = gm.to_mlt(stops, layer='stops', extent=64)
+layer = gm.from_mlt(tile, layer='stops')
+print(layer.vertices.tolist(), layer.properties['routes'])
+```
+
+[`from_mlt`][gometry.from_mlt] accepts v1 and v2 layers, including a tile
+with both versions. It returns one [`MLTLayer`][gometry.MLTLayer] for
+`layer=`, or a name-to-layer mapping in tile order. `vertices` and
+`triangles` are read-only NumPy views that keep the local grid alive. XY
+coordinates use grid units with Y increasing downward. When present, Z is a
+grid integer whose decimal meter step and height reference belong to the
+layer; named vertex and triangle measures retain their own types and scope.
+
+For ordinary XY layers, `from_mlt(payload, layer="stops", frame=frame)` returns
+placed features directly without building renderer-facing vertex arrays. A tile
+or frame can also be supplied to `layer.to_features()`. Without placement,
+`layer.to_features()` materializes local XY outlines and feature
+properties. Missing cells in a property column become `None` in those
+rows; a column does not distinguish an absent row key from a null value.
+A mesh, a stored polygon tessellation, a vertical reference or named
+measures cannot survive that conversion: inspect the layer columns instead.
+To write a decoded mesh or outlined layer without losing that information,
+pass the layer to `to_mlt`. Rewriting stored ordinary polygon tessellation
+raises `RepresentabilityError`; rebuilding outlines from triangles would
+change the geometry. A fresh feature input with a null-valued key inside a
+nested map is rejected rather than quietly removing that key.
+
+**Cache compatibility.** The [experimental MLT v2 wire format](https://maplibre.org/maplibre-tile-spec/specification/v2/)
+can change without a new layer tag. Include the writer build in cache keys,
+keep caches invalidatable, and use readers you can update. Prefer MVT for
+clients you have not tested against your MLT writer.

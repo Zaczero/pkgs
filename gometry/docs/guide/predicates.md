@@ -126,7 +126,7 @@ the represented shape.
 Chart polygon membership follows the selected interior side, including for
 pole-enclosing rings and rings that cross the equator. A latitude envelope does
 not choose that side.
-See [polar rings and longitude aliases](crs.md#polar-rings-and-longitude-aliases).
+See [polar rings and full-turn edges](geographic.md#polar-rings-and-full-turn-edges).
 
 ## Boundary points are not contained
 

@@ -221,7 +221,7 @@ print("covered / requested area:", round(covering.to_polygon().area / seam.area,
 The covering spans both sides of the meridian and stays a single cell set.
 
 For WGS 84 planar *geometry* crossing ±180 (as opposed to cells), see
-[Across the antimeridian](crs.md#across-the-antimeridian).
+[Crossing the antimeridian](geographic.md#crossing-the-antimeridian).
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -508,8 +508,9 @@ zoom 8.
     source under the grid. Polygonal-coverage operations work on source
     polygons: [`coverage_union_all`][gometry.coverage_union_all] and
     [`coverage_simplify`][gometry.coverage_simplify] require a valid coverage;
-    [`coverage_clean`][gometry.coverage_clean] rebuilds a near-coverage. See
-    [choosing a coverage operation](index.md).
+    [`coverage_clean`][gometry.coverage_clean] rebuilds a near-coverage.
+
+<a id="cell-set-algebra"></a>
 
 ## Cell-set algebra (all four grids)
 
@@ -543,11 +544,23 @@ print("s2 union sample:", len(
 
 ```
 
+S2 IDs nest as ranges. Intersecting an ancestor with a descendant keeps
+the finer cell; subtracting a descendant splits the ancestor exactly.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+cell = gm.S2Cell(13.4, 52.5, level=10)
+children = cell.children()
+print('union:', list(gm.CellArray(children[:2]) | children[2:]) == [cell])
+print('intersection:', [c.level for c in gm.CellArray([cell]) & children[:2]])
+print('difference:', len(gm.CellArray([cell]) - children[:1]), 'cells remain')
+
+```
+
 ## S2 coverings: fixed levels and adaptive budgets
 
-S2 coverings are multi-resolution, and S2 cell IDs nest as ranges. These
-properties provide a `cover` budget and whole-set algebra without touching
-geometry.
+Use a fixed level for uniform cells or adaptive refinement for a mixed-level
+cover under a budget.
 
 ### A budget and a rule
 
@@ -579,25 +592,6 @@ not bound classifier or traversal CPU work. The cells are spatial keys
 materialized according to `cell_rule`; exact geometry predicates remain free
 functions such as `gm.covers` and [`gm.contains`][gometry.contains] with its
 coordinate-keyword form.
-
-### Cell-set algebra
-
-S2 cell ids nest as ranges, so whole-set operations stay exact without touching
-geometry. [`CellArray.union`][gometry.CellArray.union] (`|`) absorbs descendants
-and merges complete sibling groups, [`CellArray.intersection`][gometry.CellArray.intersection] (`&`)
-keeps the finer cell of an ancestor/descendant overlap, and
-[`CellArray.difference`][gometry.CellArray.difference] (`-`) splits partially covered cells
-exactly. Pass a typed S2 cell or `CellArray` to select S2; for example:
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-cell = gm.S2Cell(13.4, 52.5, level=10)
-children = cell.children()
-print('union:', list(gm.CellArray(children[:2]) | children[2:]) == [cell])
-print('intersection:', [c.level for c in gm.CellArray([cell]) & children[:2]])
-print('difference:', len(gm.CellArray([cell]) - children[:1]), 'cells remain')
-
-```
 
 ## Geohash and XYZ tiles
 

@@ -13,6 +13,27 @@ Use the cheatsheet to look up equivalent names, and this guide to adapt your
 workflow. See [CRS, units & measurement](../guide/crs.md),
 [Spatial indexing & joins](../guide/indexing.md), and [Grids & geocodes](../guide/grids.md).
 
+## What gometry covers
+
+Data-modeling layers (GeoJSON object models and dataframe integrations such as
+GeoPandas) remain adjacent; gometry is the geometry engine they use.
+
+| Package | What it does | gometry surface for the same workflow |
+| --- | --- | --- |
+| `shapely` | planar geometry, predicates, overlay | the whole geometry surface — [`gm.Point`][gometry.Point], [`geom.buffer(...)`][gometry.Geometry.buffer], [`gm.intersection`][gometry.intersection], [`gm.contains`][gometry.contains], … |
+| `pyproj` | CRS transforms, projection | [`geom.to_space`][gometry.Geometry.to_space], [`gm.CRS`][gometry.CRS], [`gm.crs_transform`][gometry.crs_transform] |
+| `geographiclib` | geodesic & rhumb solutions | Use `path='rhumb'` with [`gm.distance`][gometry.distance] for point distance, [`gm.bearing`][gometry.bearing], `point.destination`, [`gm.point_between`][gometry.point_between], or [`geom.segmentize(..., path='rhumb')`][gometry.Geometry.segmentize] for constant-bearing routes. `path='geodesic'` on `segmentize` samples the shortest ellipsoidal route. |
+| `pyclipper` | polygon buffer / offset / clip | `Geometry.buffer`, [`Geometry.offset_curve`][gometry.Geometry.offset_curve], [`gm.intersection`][gometry.intersection] with [`gm.box`][gometry.box], the overlay ops |
+| `pygeohash` family | geohash encode/decode | [`gm.GeohashCell`][gometry.GeohashCell], [`cell.polygon`][gometry.Cell.polygon], [`gm.geohash_cover(geom, ...)`][gometry.geohash_cover] |
+| `haversine` | point-to-point distance | [`gm.distance(a, b)`][gometry.distance] on a geographic CRS ([ellipsoidal geodesic](https://geographiclib.sourceforge.io/), not the haversine sphere) |
+| `polyline` | Google encoded polyline | [`gm.from_polyline`][gometry.from_polyline], [`Geometry.to_polyline`][gometry.Geometry.to_polyline] |
+| `mercantile` | XYZ tiles / quadkeys | [`gm.Tile`][gometry.Tile], [`gm.tile_cover(geom, ...)`][gometry.tile_cover] |
+| `s2sphere` | S2 cells & coverings | `gm.s2_*`, [`gm.s2_cover(geom, ...)`][gometry.s2_cover] |
+| `h3` | H3 hexagonal cells | `gm.h3_*`, [`gm.h3_cover(geom, ...)`][gometry.h3_cover] |
+| `openlocationcode` | plus codes | [`gm.pluscode_encode`][gometry.pluscode_encode], [`gm.pluscode_polygon`][gometry.pluscode_polygon], [`gm.pluscode_shorten`][gometry.pluscode_shorten]/`recover` |
+| `utm` | lat/lon ↔ UTM | [`geom.estimate_local_crs()`][gometry.Geometry.estimate_local_crs] + `geom.to_space(...)` |
+| `rtree` / Shapely `STRtree` | bounding-box index | [`gm.SpatialIndex`][gometry.SpatialIndex], [`gm.join`][gometry.join] |
+
 ## Coming from Shapely
 
 gometry keeps Shapely's role as the in-process geometry type system — the same
@@ -90,7 +111,6 @@ unreferenced coordinates uses Cartesian measurement.
 
 ### STRtree and prepare → SpatialIndex
 
-Shapely already refines when you pass `predicate=` to `STRtree.query`.
 [`SpatialIndex`][gometry.SpatialIndex] covers many geometries, with query, join,
 and nearest, explicit `candidates` vs `query(..., predicate=...)`, frame checks,
 and missing-row semantics. There is no `prepare`: a geometry
@@ -303,12 +323,10 @@ compact/uncompact operations.
 
 ## Coming from rtree & STRtree
 
-rtree, Shapely's `STRtree`, and GeoPandas `sjoin` all accelerate spatial
-predicates with a bounding-box prefilter. **Shapely 2.x and GeoPandas already
-refine exactly** when you pass a predicate (`STRtree.query(..., predicate=...)`,
-`sjoin(..., predicate=...)`); rtree's `intersection` path is bbox-only
-unless you refine yourself. gometry exposes the corresponding stages and adds
-frame and row-identity checks:
+Use bounding-box candidates for a coarse search, or supply a predicate for
+exact matches. Shapely's `STRtree.query` and GeoPandas `sjoin` also refine when
+given a predicate; rtree's `intersection` only returns bounding-box candidates.
+gometry exposes both stages and adds frame and row-identity checks:
 
 - **Explicit stage names** — `candidates` (bbox) vs `query(..., predicate=...)`
   (exact).
@@ -328,7 +346,7 @@ entry points; see [Spatial indexing & joins](../guide/indexing.md) for examples.
 ### Nearest
 
 rtree (`Index.nearest`), Shapely (`STRtree.nearest` / `query_nearest`), and
-gometry all expose nearest-neighbour APIs.
+gometry all expose nearest-neighbor APIs.
 
 === "rtree / Shapely"
 
@@ -381,12 +399,11 @@ print("refined count:", refined_count)
 
 ### Spatial joins (`sjoin`)
 
-GeoPandas [`sjoin`](https://geopandas.org/en/latest/docs/reference/api/geopandas.sjoin.html)
-**does** apply the binary `predicate=` exactly (it is not a candidates-only API).
-`gm.join` is the geometry-array analogue: prefilter → exact refine,
-returning matched **index pairs** (not a joined DataFrame). `gm.join` provides:
+Like GeoPandas [`sjoin`](https://geopandas.org/en/latest/docs/reference/api/geopandas.sjoin.html),
+[`gm.join`][gometry.join] finds matches using a spatial predicate. It returns
+matched **index pairs**, not a joined DataFrame. Use those pairs to join your
+own tables.
 
-- pure geometry inputs and index-pair outputs (bring your own table join);
 - CRS/epoch frame checks on both sides;
 - candidate and refined counts are directly observable with `len(idx.candidates(query))` and `len(idx.query(query, predicate=...))`;
 - no pandas/GeoPandas dependency for the join itself.
@@ -416,24 +433,3 @@ handle dynamic sets without a full rebuild. The search structure is in memory.
 [Pickle](../ecosystem/text-formats.md#pickle-multiprocessing-and-copies) preserves
 the live geometries and stable handles, rebuilding the search structure on load.
 For portable storage, save WKB/EWKB and construct a new index.
-
-## What gometry covers
-
-Data-modeling layers (GeoJSON object models and dataframe integrations such as
-GeoPandas) remain adjacent; gometry is the geometry engine they use.
-
-| Package | What it does | gometry surface for the same workflow |
-| --- | --- | --- |
-| `shapely` | planar geometry, predicates, overlay | the whole geometry surface — [`gm.Point`][gometry.Point], [`geom.buffer(...)`][gometry.Geometry.buffer], [`gm.intersection`][gometry.intersection], [`gm.contains`][gometry.contains], … |
-| `pyproj` | CRS transforms, projection | [`geom.to_space`][gometry.Geometry.to_space], [`gm.CRS`][gometry.CRS], [`gm.crs_transform`][gometry.crs_transform] |
-| `geographiclib` | geodesic & rhumb solutions | Use `path='rhumb'` with [`gm.distance`][gometry.distance] for point distance, [`gm.bearing`][gometry.bearing], `point.destination`, [`gm.point_between`][gometry.point_between], or [`geom.segmentize(..., path='rhumb')`][gometry.Geometry.segmentize] for constant-bearing routes. `path='geodesic'` on `segmentize` samples the shortest ellipsoidal route. |
-| `pyclipper` | polygon buffer / offset / clip | `Geometry.buffer`, [`Geometry.offset_curve`][gometry.Geometry.offset_curve], [`gm.intersection`][gometry.intersection] with [`gm.box`][gometry.box], the overlay ops |
-| `pygeohash` family | geohash encode/decode | [`gm.GeohashCell`][gometry.GeohashCell], [`cell.polygon`][gometry.Cell.polygon], [`gm.geohash_cover(geom, ...)`][gometry.geohash_cover] |
-| `haversine` | point-to-point distance | [`gm.distance(a, b)`][gometry.distance] on a geographic CRS ([ellipsoidal geodesic](https://geographiclib.sourceforge.io/), not the haversine sphere) |
-| `polyline` | Google encoded polyline | [`gm.from_polyline`][gometry.from_polyline], [`Geometry.to_polyline`][gometry.Geometry.to_polyline] |
-| `mercantile` | XYZ tiles / quadkeys | [`gm.Tile`][gometry.Tile], [`gm.tile_cover(geom, ...)`][gometry.tile_cover] |
-| `s2sphere` | S2 cells & coverings | `gm.s2_*`, [`gm.s2_cover(geom, ...)`][gometry.s2_cover] |
-| `h3` | H3 hexagonal cells | `gm.h3_*`, [`gm.h3_cover(geom, ...)`][gometry.h3_cover] |
-| `openlocationcode` | plus codes | [`gm.pluscode_encode`][gometry.pluscode_encode], [`gm.pluscode_polygon`][gometry.pluscode_polygon], [`gm.pluscode_shorten`][gometry.pluscode_shorten]/`recover` |
-| `utm` | lat/lon ↔ UTM | [`geom.estimate_local_crs()`][gometry.Geometry.estimate_local_crs] + `geom.to_space(...)` |
-| `rtree` / Shapely `STRtree` | bounding-box index | [`gm.SpatialIndex`][gometry.SpatialIndex], [`gm.join`][gometry.join] |

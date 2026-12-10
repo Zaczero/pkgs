@@ -105,7 +105,7 @@ contract states otherwise.
 
 `buffer` and `offset_curve` use the selected measurement metric while retaining
 the input Space's curve model. Their geographic construction is not an
-ellipsoidal-geodesic edge model; see [Across the antimeridian](#across-the-antimeridian)
+ellipsoidal-geodesic edge model; see [Crossing the antimeridian](geographic.md#crossing-the-antimeridian)
 for Chart behavior.
 
 ## Space rules
@@ -228,102 +228,11 @@ print(area.crs, area.bounds)
     For ingestion pipelines, repair once at the boundary and keep arrays in one
     frame before indexing, joining, or measuring.
 
-### Native geographic units and periodic aliases
+<a id="native-geographic-units-and-periodic-aliases"></a>
+<a id="polar-rings-and-longitude-aliases"></a>
 
-The geographic frame is read from the CRS, not assumed to be WGS 84 degrees. It
-owns the longitude and latitude angular units, the longitude period and pole,
-and the prime meridian. For example, EPSG:4326 uses degrees, EPSG:4807 uses
-grads, and a CRS expressed with radian axes uses radians. A full native
-longitude turn therefore has a different numeric spelling in each frame.
-Physical measurement recognizes period aliases; Chart and Spherical topology
-apply their model-specific longitude and pole identities, while Planar topology
-keeps literal coordinates.
-
-```python exec="on" source="block" result="text"
-import math
-
-import gometry as gm
-
-radian_crs = (
-    'GEOGCS["WGS 84 radians",DATUM["WGS_1984",'
-    'SPHEROID["WGS 84",6378137,298.257223563]],'
-    'PRIMEM["Greenwich",0],UNIT["radian",1],'
-    'AXIS["Longitude",EAST],AXIS["Latitude",NORTH]]'
-)
-cases = (
-    ("degree", 4326, 360.0),
-    ("grad", 4807, 400.0),
-    ("radian", radian_crs, math.tau),
-)
-
-for name, crs, period in cases:
-    origin = gm.Point(0.0, 0.0, space=gm.Space(crs=crs))
-    alias = gm.Point(period, 0.0, space=gm.Space(crs=crs))
-    units = [axis["unit_name"] for axis in gm.CRS(crs).axes[:2]]
-    print(f"{name}: {units}, one turn distance: {gm.distance(origin, alias)} m")
-    assert gm.distance(origin, alias) == 0.0
-    assert gm.distance(origin, gm.GeometryArray([alias])).tolist() == [0.0]
-
-```
-
-Use coordinates in their CRS's native units; gometry handles angular-unit and
-prime-meridian conversion for physical measurements and Chart/Spherical
-topology. A CRS object keeps
-the normalized input text as [`CRS.definition`][gometry.CRS.definition]; an
-authority ID discovered inside WKT or PROJJSON is metadata, not a replacement
-for the authored definition.
-
-The prime meridian is part of the same frame. EPSG:4807's 400-grad alias reaches
-the same physical location as its zero-grad spelling when transformed to WGS 84:
-
-```python exec="on" source="block" result="text"
-import math
-
-import gometry as gm
-
-origin = gm.Point(0.0, 0.0, space=gm.Space(crs=4807)).to_space(
-    gm.Space(crs=4326, model="chart")
-)
-alias = gm.Point(400.0, 0.0, space=gm.Space(crs=4807)).to_space(
-    gm.Space(crs=4326, model="chart")
-)
-same_location = math.isclose(origin.x, alias.x, abs_tol=1e-12) and math.isclose(
-    origin.y, alias.y, abs_tol=1e-12
-)
-print("same WGS 84 location:", same_location)
-assert same_location
-
-```
-
-The raw-coordinate [`CRS.factors`][gometry.CRS.factors] retains its documented
-degree/radian argument switch; the native-frame rule above describes geometry
-metrics and topology.
-
-### Polar rings and longitude aliases
-
-In Chart Space, longitudes that differ by one period identify the same
-coordinate. A stored edge from `0` to `360` degrees therefore has zero extent;
-it is not a full-circle edge. Seam spellings such as `-180` and `180` likewise
-identify the same point. Directed edges such as `170 → -170` still follow the
-admitted continuous longitude branch across the seam, including when their
-latitudes cross the equator.
-
-A Chart polygon's selected interior side determines its region, including
-pole-enclosing caps and rings that cross the equator. Reversing its raw input
-coordinates can select the other side. Use `reverse()` to reverse traversal
-while preserving the represented region.
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-chart = gm.Space(crs=4326, model='chart')
-crossing = gm.LineString([(170, -10), (-170, 10)], space=chart)
-cap = gm.Polygon([(-45, 40), (45, 40), (135, 40), (-135, 40)], space=chart)
-
-print("equator-crossing seam edge:", crossing.is_valid)
-print("north-pole cap:", gm.contains(cap, gm.Point(0, 89, space=chart)))
-
-```
+See [Geographic topology](geographic.md#native-angular-units-and-periodic-aliases)
+for native angular units, longitude aliases, and polar rings.
 
 ## Measurement metrics and units
 
@@ -410,7 +319,7 @@ coordinate system; it has no geodesic or rhumb-line edge option. RFC 7946
 linearly interpolated positions and applies the same rule to the optional third
 ordinate (height).
 
-For Chart source edges, Gometry carries Z/M at an inserted seam vertex by
+For Chart source edges, gometry carries Z/M at an inserted seam vertex by
 ellipsoidal arclength along the retained chart-straight edge. Planar source
 edges use their coordinate fraction instead. A Chart ordinate inserted before
 GeoJSON export can therefore differ from one inserted later by a consumer
@@ -836,139 +745,12 @@ print(panels(
 
 ## Across the antimeridian
 
-This section describes Chart Space. The physical seam is represented by the
-geographic CRS's native periodic longitude axis: ±180° for EPSG:4326, ±200
-grads for EPSG:4807, and ±π for a radian frame with Greenwich as its prime
-meridian. Planar Space keeps literal coordinates; Spherical Space has no
-longitude seam.
+<a id="geographic-polygon-boundary"></a>
 
-gometry's Chart **topology** ops —
-predicates, relate, overlay,
-centroid, [`point_on_surface`][gometry.Geometry.point_on_surface], bounds,
-distance/[`dwithin`][gometry.dwithin], the
-spatial index, and validation/repair ([`is_valid`][gometry.Geometry.is_valid],
-[`validate`][gometry.Geometry.validate], [`require`][gometry.require], [`self_intersections`][gometry.Geometry.self_intersections], [`make_valid`][gometry.Geometry.make_valid], and
-[`snap_to_grid(..., repair=True)`][gometry.Geometry.snap_to_grid]) — interpret
-coordinates using the CRS's periodic longitude and pole identities.
-
-Operations that
-construct split output insert affine X/Y crossings into straight edges in the
-unwrapped longitude/latitude chart; see
-[Z/M under operations](geometry.md#zm-under-operations) for how inserted
-ordinates follow their source edges. A full-longitude traversal remains a path
-only when the source authors its intermediate waypoints; one edge whose
-endpoints differ by a full longitude period still has zero extent.
-
-Chart shape measures
-([`length`][gometry.length] and [`area`][gometry.area]) integrate those chart
-edges, so splitting preserves ellipsoidal length and area to rounding.
-Point-to-point [`distance`][gometry.distance] continues to use the shortest
-geodesic across the seam; shape distance measures chart-edge supports.
-Chart area measures the polygon's selected lon/lat chart interior, including
-regions larger than half the ellipsoid. Ring direction selects the represented
-side; use `reverse()` to reverse traversal while preserving the selected region.
-
-At the seam, a collinear shared span with polygon interiors on opposite sides
-is a chart cut regardless of whether members use east/east, west/west, or
-east/west seam spellings; it does not count for validity or simplicity, while
-same-side overlaps remain invalid. A full-longitude band may also use zigzag
-sides when the two boundary copies are antiparallel and exactly one period
-apart.
-
-Geographic overlay rounds constructed intersection nodes to nearest binary64
-coordinates when that assignment preserves the exact quotient chart. If nearest
-rounding would change that chart, the overlay searches adjacent representable
-coordinates for constructed nodes only; stored input vertices and graph
-segmentation remain fixed. This is a topology-preserving repair, not a
-user-selected snap grid.
-On computed geographic edge chains, vertices in a zero-longitude-change
-meridian run use the stored longitude spelling when the run touches a preserved
-input vertex.
-If preserved vertices on one such run use conflicting spellings, the operation
-raises [`GeometryError`][gometry.GeometryError] rather than choosing one.
-
-Geographic tessellations have method-specific model and pole rules; see
-[constructive operations](constructive.md#tessellation-triangulate-voronoi-polygonize).
-
-Planar geometry keeps its literal longitude path, even when its CRS is
-geographic. Chart topology resolves seam aliases; Chart simplification rejects a
-vertex removal that would create an edge interpreted across the seam, while
-preserving the stored crossing input. Neither operation normalizes or splits
-that input. Use [`to_space`][gometry.Geometry.to_space] with an explicit Planar
-target when a downstream coordinate-plane algorithm needs cut linework.
-A Chart or Spherical geometry's
-[`bounds`][gometry.Geometry.bounds] reports
-`west > east` (minx > maxx) for a longitude interval crossing the CRS seam;
-Planar bounds remain literal coordinate extrema.
-
-For a WGS 84 box in Chart Space that crosses longitude 180/−180, pass
-`west > east`; `box` splits the interval into valid Chart pieces. A Chart geometry's
-bounds can be passed back to `box` or `boxes` with the same complete Space. For
-arbitrary crossing linework, convert to a Planar Space before planar algorithms:
-
-```python exec="on" html="true"
-from _figures import antimeridian_before_after
-import gometry as gm
-line = gm.LineString([(170, -10), (-170, 10)], space=gm.Space(crs=4326, model="chart"))
-print(antimeridian_before_after(line, line.to_space(gm.Space(crs=4326, model="planar"))))
-
-```
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-region = gm.box(170, -10, -170, 10, space=gm.Space(crs=4326, model='chart'))
-track = gm.LineString([(179, 10), (-179, 10)], space=gm.Space(crs=4326, model="chart"))
-split_track = track.to_space(gm.Space(crs=4326, model='planar'))
-
-probes = gm.points([179.5, -179.5, 0.0], [0.0, 0.0, 0.0], space=gm.Space(crs=4326, model="chart"))
-matches = gm.SpatialIndex(gm.GeometryArray([region])).query(
-    probes,
-    predicate="within",
-)
-
-print("region:", region.geometry_type, region.bounds)
-print("track crosses:", track.crosses_antimeridian)
-print("split track:", split_track.geometry_type)
-print("point matches:", matches.values.tolist())
-
-```
-
-Spatial indexes widen periodic Chart envelopes before candidate search and
-still run exact refinement, so the middle-of-map false positives are removed by
-the predicate step. Topology and indexing follow the stored Space. Geographic
-point-to-point distance uses the selected physical metric; shape distance and
-Hausdorff operations compare the complete represented supports, including
-filled polygon interiors.
-
-### Geographic polygon boundary
-
-[`Polygon.boundary`][gometry.Geometry.boundary] and
-[`MultiPolygon.boundary`][gometry.Geometry.boundary] return the
-boundary of the occupied region. A MultiPolygon's members form one
-areal union, so shared or overlapping internal edges are not part of its
-boundary; a GeometryCollection is handled member by member without dissolving
-between members. Invalid polygonal input follows its occupied support rather
-than returning every stored ring, and collapsed support can produce a
-`MultiPoint` or an empty `GeometryCollection`.
-
-Geographic boundary uses the CRS's longitude period and pole identity. Edges
-that exist only because a ring was cut at the antimeridian, or because a chart
-closes a polar ring, are not boundaries. A genuine one-sided edge on the seam
-remains. The output can include a seam vertex where it splits a
-line run; that vertex does not add a seam edge. CRS and epoch are preserved,
-and no coordinate transformation is performed.
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-crossing = gm.Polygon([(170, 40), (190, 40), (190, 50), (170, 50)], space=gm.Space(crs=4326, model="chart"))
-print(crossing.boundary().to_wkt())
-```
-
-```text
-LINESTRING (170 50, 170 40, -180 40, -170 40, -170 50, -180 50, 170 50)
-```
+See [Crossing the antimeridian](geographic.md#crossing-the-antimeridian) for
+crossing bounds, geographic boxes, and conversion to Planar Space, and
+[Seam cuts, overlays, and polygon boundaries](geographic.md#seam-cuts-overlays-and-polygon-boundaries)
+for the boundary of the represented region.
 
 ## Z and M under transformation
 
@@ -1038,7 +820,7 @@ of another ensemble do not by themselves make that ensemble epoch-capable.
 
 Epoch inputs accept finite values Python can convert with `float()`, including
 `Decimal`, `Fraction`, objects implementing `SupportsFloat` or `SupportsIndex`,
-NumPy numeric scalars, and zero-dimensional numeric arrays. Gometry converts
+NumPy numeric scalars, and zero-dimensional numeric arrays. gometry converts
 them to binary64; the stored and returned epoch is a `float`. Dates and
 datetimes are rejected because this numeric interface does not define calendar
 or time-zone conversion.

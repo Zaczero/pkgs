@@ -4,8 +4,12 @@ description: Validate and repair gometry geometries, enforce CRS and axes contra
 
 # Validation & repair
 
-Real-world geometry includes self-intersections, disconnected interiors,
-non-finite coordinates, missing CRS metadata, and excess coordinate precision.
+Diagnose invalid shapes with [`validate()`][gometry.Geometry.validate], repair
+them with [`make_valid()`][gometry.Geometry.make_valid], and enforce CRS and
+coordinate dimension requirements with [`require()`][gometry.require]. Use
+[`quantize()`][gometry.Geometry.quantize] to reduce precision or
+[`remove_repeated_points()`][gometry.Geometry.remove_repeated_points] to clean
+consecutive duplicate coordinates.
 
 ## Construction validates structure, not topology
 
@@ -385,14 +389,14 @@ and resource limits.
 
 Crossing a Chart longitude seam (±180° for EPSG:4326) does not itself make
 geometry invalid. gometry's Chart topology operations handle the crossing;
-see [Working across the antimeridian](crs.md#across-the-antimeridian) for when
+see [Crossing the antimeridian](geographic.md#crossing-the-antimeridian) for when
 to convert to a Planar Space when a coordinate-plane representation is needed.
 
 ## See also
 
 - [Predicates](predicates.md) — robust boundary semantics on validated input.
 - [Geometry](geometry.md) — the Z/M ordinate model and storage contracts.
-- [CRS, units & measurement](crs.md#across-the-antimeridian) — reprojection and the antimeridian.
+- [CRS, units & measurement](crs.md) — coordinate transforms and measurement metrics.
 - [Security](../about/security.md) — untrusted formats and resource limits.
 - [API: Geometry.validate][gometry.Geometry.validate] ·
   [Geometry.make_valid][gometry.Geometry.make_valid] · [require][gometry.require]

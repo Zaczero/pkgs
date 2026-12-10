@@ -5,9 +5,8 @@ hide:
   - toc
 ---
 
-<div class="hero" markdown>
-
-<img src="assets/logo.svg" alt="gometry" class="hero-logo">
+<div class="hero hero-split" markdown>
+<div class="hero-copy" markdown>
 
 # Geospatial computing for Python
 
@@ -17,29 +16,18 @@ Rust. Self-contained wheels — no system libraries to install.
 [Get started](installation.md){ .md-button .md-button--primary }
 [User guide](guide/index.md){ .md-button }
 
+```bash
+uv add gometry
+```
+
 </div>
-
-=== "uv"
-
-    ```bash
-    uv add gometry
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install gometry
-    ```
-
-<div class="homepage-example" markdown>
-
-Find Paris landmarks within 5 km of the Eiffel Tower. With EPSG:4326 attached,
-[`distance`][gometry.distance] measures geodesic distance in meters.
+<div class="hero-panel" markdown>
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-origin = gm.Point(2.2945, 48.8584, space=gm.Space(crs=4326))
+wgs84 = gm.Space(crs=4326)
+origin = gm.Point(2.2945, 48.8584, space=wgs84)
 landmarks = {
     "Arc de Triomphe": (2.2950, 48.8738),
     "Louvre": (2.3376, 48.8606),
@@ -49,11 +37,15 @@ landmarks = {
 
 print("Within 5 km of the Eiffel Tower")
 for name, coordinates in landmarks.items():
-    distance = gm.distance(origin, gm.Point(*coordinates, space=gm.Space(crs=4326)))
+    place = gm.Point(*coordinates, space=wgs84)
+    distance = gm.distance(origin, place)
     if distance <= 5_000:
         print(f"{name:<18} {distance / 1_000:>4.1f} km")
 ```
 
+With EPSG:4326 attached, [`distance`][gometry.distance] is geodesic and in meters.
+
+</div>
 </div>
 
 <div class="grid cards" markdown>
@@ -112,27 +104,24 @@ operations in the [migration cheatsheet](migrating/cheatsheet.md).
 ## Start with what you need
 
 <nav class="docs-map" aria-label="Documentation starting points">
-  <a href="installation/">
-    <strong>Installation</strong>
-    <span>Install gometry and optional extras.</span>
-    <small>Self-contained wheels, requirements, and dataframe/Arrow extras</small>
-  </a>
   <a href="quickstart/">
-    <strong>Quickstart tutorial</strong>
+    <strong>Quickstart</strong>
     <span>Build your first spatial query.</span>
     <small>Geometry, buffers, indexing, and H3 grid covers</small>
   </a>
-  <a href="guide/">
-    <strong>User guide</strong>
-    <span>Solve a geometry task.</span>
-    <small>Focused guides for everyday operations</small>
+  <a href="migrating/">
+    <strong>Migrating</strong>
+    <span>Coming from Shapely or pyproj?</span>
+    <small>Equivalent calls for Shapely, pyproj, h3-py, s2sphere, and rtree</small>
+  </a>
+  <a href="ecosystem/">
+    <strong>Ecosystem</strong>
+    <span>Move data in and out.</span>
+    <small>NumPy, GeoArrow, DataFrames, PostGIS, and vector tiles</small>
   </a>
   <a href="api/">
     <strong>API reference</strong>
-    <span>Look up a public callable.</span>
+    <span>Look up a class or function.</span>
     <small>Signatures and behavior grouped by concept</small>
   </a>
 </nav>
-
-For questions, bug reports, and security disclosures, see
-[Support](about/support.md) and the [issue tracker](https://github.com/Zaczero/pkgs/issues).

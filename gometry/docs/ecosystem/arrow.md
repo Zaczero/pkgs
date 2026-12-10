@@ -378,7 +378,7 @@ type.
 Homogeneous **XY / XYZ / XYM / XYZM** point, multipoint, linestring,
 multilinestring, polygon, and multipolygon arrays without explicit empty
 multipart members use the native GeoArrow coordinate layout with separated
-`x`/`y`/`z`/`m` children. Gometry exports may
+`x`/`y`/`z`/`m` children. gometry exports may
 share immutable gometry-owned buffers with a consumer.
 
 Import does not retain
@@ -404,7 +404,7 @@ quiescent until release; PyArrow objects must not be modified during
 `from_arrow`. Once the copy is complete, later changes do not affect the
 result; copying does not make concurrent writes safe.
 
-Gometry copies and validates imported geometry buffers, rejecting malformed
+gometry copies and validates imported geometry buffers, rejecting malformed
 schemas, offsets, validity data, encodings, and non-finite coordinates.
 Resource budgets and untrusted-input
 limits are documented in [Security & untrusted input](../about/security.md).
@@ -413,7 +413,7 @@ limits are documented in [Security & untrusted input](../about/security.md).
 
 The GeoArrow extension metadata writes the CRS as **PROJJSON** — GeoArrow's
 recommended encoding and the one [GeoParquet](https://geoparquet.org/) 1.1
-requires for its `crs` field. Gometry also writes
+requires for its `crs` field. gometry also writes
 `gometry:crs_definition`, a namespaced string containing the exact CRS
 definition stored by the producer. Its readers restore that exact identity only
 after verifying that it describes the standard PROJJSON CRS. External
@@ -448,47 +448,21 @@ result must itself remain a GeoArrow extension array with CRS and epoch metadata
 Pass the gometry object to a consumer that supports the Arrow PyCapsule
 protocol and GeoArrow. To import, pass the provider object to `from_arrow`.
 
-Gometry's [`to_polars()`][gometry.GeometryArray.to_polars] /
+gometry's [`to_polars()`][gometry.GeometryArray.to_polars] /
 [`from_polars()`][gometry.from_polars] adapter instead uses a batched WKB/EWKB `Binary`
 Series so it remains independent of PyArrow; that boundary is covered in
 [DataFrames](dataframes.md). The lonboard adapter passes the geometry array, or
 an Arrow-compatible table when attributes are supplied, through the direct
 capsule route.
 
-## lonboard — maps in notebooks
+<a id="lonboard-maps-in-notebooks"></a>
 
-Install `gometry[viz]` for interactive maps.
-[`GeometryArray._repr_html_`][gometry.GeometryArray] embeds a lonboard preview in
-Jupyter when lonboard is available; it uses lonboard's standalone HTML export so the
-same preview works wherever notebook HTML is rendered. Without lonboard, it falls
-back to an SVG grid preview.
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-arr = gm.points([21.0, 22.0], [52.0, 52.5], space=gm.Space(crs=4326))
-html = arr._repr_html_()
-print("notebook HTML bytes:", len(html) if html else 0)
-print("explore available:", callable(gm.explore))
-```
-
-[`gm.explore`][gometry.explore] hands lonboard the geometry through its
-Arrow-compatible capsule route. Inputs need a CRS and finite bounds. By default it presents
-a map where points, lines, and polygons remain distinct and features are inspectable
-on hover. Pass lonboard's `scatterplot_kwargs`, `path_kwargs`,
-`polygon_kwargs`, or `map_kwargs` to tailor individual settings.
-
-!!! note "Reprojection for display"
-    lonboard expects WGS 84 longitude/latitude display coordinates. Arrays whose
-    CRS is not equivalent to EPSG:4326 / OGC:CRS84 (including non-WGS84
-    geographic frames such as NAD83, and all projected frames) should be
-    converted to `Space(crs=4326, model="planar")` before display. The viz
-    helper performs that complete-Space conversion for non-WGS84 inputs and for
-    geographic inputs whose edge model is not Planar.
+See [Notebooks & visualization](visualization.md) for notebook previews and
+interactive lonboard maps.
 
 ## See also
 
 - [DataFrames](dataframes.md) — pandas / polars / GeoPandas storage boundaries.
 - [Text & binary formats](text-formats.md) — WKB/EWKB for database boundaries.
 - [NumPy arrays & coordinates](numpy.md) — extracting raw coordinate buffers.
-- [Ecosystem & interoperability](index.md) — the partner matrix.
+- [Ecosystem & interoperability](index.md) — choosing an interchange boundary.

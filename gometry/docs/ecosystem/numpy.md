@@ -27,7 +27,7 @@ print("pairs:", left.dtype, list(zip(left.tolist(), right.tolist())))
 ```
 
 Fresh arrays are writable: you can sort or change them without affecting a
-Gometry object. Zero-copy views of Gometry storage are read-only; call `.copy()`
+gometry object. Zero-copy views of gometry storage are read-only; call `.copy()`
 to edit one. `numpy.asarray(result)` doesn't copy an ndarray when the dtype
 matches, and `.tolist()` returns plain Python lists. Per-row bounds are `(rows, 4)`
 `float64` matrices (`nan` rows for empty geometries); array index queries return

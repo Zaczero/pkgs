@@ -14,12 +14,12 @@ package bundle its geometry and CRS engines together.
 | --- | --- |
 | Native geometry core | Construction, predicates, overlay, measurement, CRS handling, geodesy, grids, indexing, validation, repair, and geometry I/O. |
 | Python interface | Python protocols, type annotations, and optional adapters. |
-| CRS transformations | Bundled PROJ reads CRS definitions and supplies datum transformations, including grid-based transforms. Gometry checks Spaces and uses X/Y order regardless of the native axis order. |
+| CRS transformations | Bundled PROJ reads CRS definitions and supplies datum transformations, including grid-based transforms. gometry checks Spaces and uses X/Y order regardless of the native axis order. |
 | Interchange adapters | Convert between gometry values and Arrow/GeoArrow, dataframes, GeoParquet, and maps. |
 
 ## Bundled CRS transformations {#crs-authority-boundary}
 
-Gometry bundles PROJ and its CRS database; no system installation is needed.
+gometry bundles PROJ and its CRS database; no system installation is needed.
 The Python API uses X/Y even when an authority definition declares a different
 native axis order. See [CRS, units & measurement](../guide/crs.md) for frame
 matching, units, and transformation resources.

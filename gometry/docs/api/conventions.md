@@ -39,7 +39,7 @@ array or pair equal-length arrays row by row; unequal array lengths raise
 [`GeometryError`][gometry.GeometryError].
 
 - Fresh results are writable [NumPy](https://numpy.org/) `ndarray`s. Zero-copy
-  views of Gometry storage are read-only; use `.copy()` to edit them.
+  views of gometry storage are read-only; use `.copy()` to edit them.
 - Geometry batches are [`GeometryArray`][gometry.GeometryArray].
 - Variable-length per-row results are [`ListArray`][gometry.ListArray] (a missing
   row is `None`; a present row with no matches is an empty group).
