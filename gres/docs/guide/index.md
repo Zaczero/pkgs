@@ -2,21 +2,30 @@
 description: Overview of the Gres guides — connections, queries, SQL composition, errors, types, pools and PgBouncer, Arrow and COPY, LISTEN/NOTIFY, PostGIS, web apps, observability, and SQLAlchemy.
 ---
 
-# Guide
+# User guide
 
-Use these guides to connect Gres to your database, run queries, and work with PostgreSQL types. Look up signatures and defaults in the [API reference](../api/index.md).
+For signatures and defaults, see the [API reference](../api/index.md).
 
-| Guide | Topic |
-| --- | --- |
-| [Connections](connections.md) | Configuration precedence, TLS, multi-host routing, authentication, and session defaults. |
-| [Queries and transactions](queries.md) | Fetching rows, binding parameters, prepared statements, transactions, and retries. |
-| [SQL composition](composition.md) | Dynamic statements from `Query`, `Identifier`, optional predicates, and `Literal`. |
-| [Errors and retries](errors.md) | Exception hierarchy, server and local diagnostics, and retry safety. |
-| [Types and adapters](types.md) | Python and Arrow type mappings, exact representations, adapters, and schema refreshes. |
-| [Pools and PgBouncer](pools.md) | Session pooling, sizing, monitoring, and transaction-pooling proxies. |
-| [Streaming, Arrow and COPY](bulk.md) | Incremental row streams, Arrow record batches, and binary `COPY`. |
-| [LISTEN and NOTIFY](notifications.md) | Subscriptions, pattern matching, and reconnect catch-up. |
-| [PostGIS](spatial.md) | Exact EWKB transport, GeoArrow, and computational geometry with gometry. |
-| [Web apps and testing](applications.md) | ASGI lifespan management and rolled-back pytest fixtures. |
-| [Observability](observability.md) | OpenTelemetry spans and metrics, and `gres.notice` logging. |
-| [SQLAlchemy and Alembic](sqlalchemy.md) | The async dialect and migrations. |
+## Connect and query
+
+- [Connections](connections.md) — configuration precedence, TLS, multi-host routing, authentication, and session defaults.
+- [Queries and transactions](queries.md) — fetching rows, binding parameters, prepared statements, transactions, and retries.
+- [SQL composition](composition.md) — dynamic statements from `Query`, `Identifier`, optional predicates, and `Literal`.
+- [Errors and retries](errors.md) — exception hierarchy, server and local diagnostics, and retry safety.
+- [LISTEN and NOTIFY](notifications.md) — subscriptions, pattern matching, and reconnect catch-up.
+
+## Data and types
+
+- [Types and adapters](types.md) — Python and Arrow type mappings, exact representations, adapters, and schema refreshes.
+- [Streaming, Arrow and COPY](bulk.md) — incremental row streams, Arrow record batches, and binary `COPY`.
+- [PostGIS](spatial.md) — exact EWKB transport, GeoArrow, and computational geometry with gometry.
+
+## Run in production
+
+- [Pools and PgBouncer](pools.md) — session pooling, sizing, monitoring, and transaction-pooling proxies.
+- [Observability](observability.md) — OpenTelemetry spans and metrics, and `gres.notice` logging.
+
+## Integrate with your stack
+
+- [Web apps and testing](applications.md) — ASGI lifespan management and rolled-back pytest fixtures.
+- [SQLAlchemy and Alembic](sqlalchemy.md) — the async dialect and migrations.

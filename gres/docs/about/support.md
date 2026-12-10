@@ -1,8 +1,10 @@
 ---
-description: Where to file Gres bugs and security reports, and what to include.
+description: Where to file Gres bugs and security reports, what to include, and commercial support.
 ---
 
 # Support
+
+Report a Gres issue, disclose a vulnerability privately, or get help running Gres in production.
 
 ## Issues, questions, and feature requests
 
@@ -12,6 +14,6 @@ Bug reports, questions, and feature requests go to the [GitHub issue tracker](ht
 
 Report security issues through [GitHub's private vulnerability reporting](https://github.com/Zaczero/pkgs/security/advisories/new).
 
-## Premium support
+## Commercial support
 
 Paid engineering support is available for teams running Gres in production. Reach out at [monicz.dev](https://monicz.dev/#get-in-touch).

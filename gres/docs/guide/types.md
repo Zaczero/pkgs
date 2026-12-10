@@ -58,14 +58,25 @@ Gres binds and decodes `json` and `jsonb` identically:
 
 ## Arrays
 
-- Bind a rectangular list or tuple for a 1-based array. You can mix lists and tuples across dimensions, up to six dimensions. `None` at a leaf is a SQL `NULL` element, not a null subarray. Rectangular shapes with a zero-length dimension become the PostgreSQL empty array with no axes. The same rules apply to literals and row-based COPY.
-- The described PostgreSQL element type determines how each leaf encodes. When the element encoder accepts tuples, inner tuples remain elements, not axes. Examples include named tuples for composites, JSON documents, `tid`, PostGIS `box2d` and `box3d`, and dense vectors. Use lists for axes or `Array` for explicit shape. Registered codecs use their declared Python type; leaf adapters receive inner tuples unchanged. Wrap a list-valued JSON element in `Json` or place it among the flat values of `Array`. Geometric value objects such as `PgPath` and `PgPolygon` are individual elements, not axes.
-- An outer NumPy array, `array.array`, `memoryview`, or another provider with a `tolist()` returning a list binds via that conversion. An outer `set` or `frozenset` binds in its iteration order; use lists or tuples when positions matter. These are top-level conversions, not additional nested axis types. Other sequences such as `range` are not array carriers; convert them to a tuple or construct an `Array`. Text and bytes are scalar values, not axes.
-- For custom lower bounds, pass flat values in element order to `Array`: `Array([11, None, 37, 42], dimensions=(2, 2), lower_bounds=(0, -3))` places `11` at `[0][-3]`.
-- Rows return nested lists; non-1 lower bounds raise `DecodingError` unless `Decoding(arrays='exact')` is set (returning `Array`; `Array.to_list()` drops bounds explicitly).
-- `Literal(array, type='integer[]')` formats SQL array constants using the element delimiter. Under `array_nulls=off`, arrays containing `None` are rejected before dispatch (bind as a parameter instead).
-- Enum elements use labels; domain elements use their base type while enforcing domain constraints. Elements without a native codec return `PgValue` (and bind back as text or binary `PgValue` in one format per array; `copy_from_rows` requires binary).
-- `geometry[]` and `geography[]` arrays can mix SRIDs; each element decodes in its own frame, or stays EWKB under `Decoding(geometry='exact')`.
+Bind lists or tuples for ordinary 1-based arrays. Use [`Array`][gres.Array] and `Decoding(arrays='exact')` when the lower bounds matter:
+
+```python
+# Partial: db is an open connection.
+from gres import Array, Decoding
+
+sql = 'SELECT $1::integer[]'
+print(await db.fetch_one(sql, ([11, None],), row=tuple))  # ([11, None],)
+source = Array([11, None], lower_bounds=(0,))
+(value,) = await db.fetch_one(sql, (source,), row=tuple, decoding=Decoding(arrays='exact'))
+print(value.lower_bounds)  # (0,)
+```
+
+- For multiple dimensions, use rectangular nested lists (up to six axes). `None` marks a SQL `NULL` element, not a null subarray. Any zero-length dimension becomes an empty array with no axes. The same shape rules apply to literals and row-based COPY.
+- Use lists for axes if tuples are valid elements, such as tuples representing composites or `tid`. Wrap list-valued JSON elements in `Json`, or use flat elements with explicit `dimensions=` on `Array`.
+- An outer object such as a NumPy array can bind through `tolist()`. For other iterables, use `Array` or convert to a list. Preserve order explicitly when it matters.
+- The default decoding returns nested lists and rejects non-1 lower bounds. `Array.to_list()` deliberately discards lower bounds.
+- For arrays containing `None`, bind a parameter instead of using `Literal` when `array_nulls=off`.
+- Enum elements use labels and domain elements use their base type. Elements without a native codec return `PgValue`; to bind them, use one format per array (binary for `copy_from_rows`). PostGIS array elements can each have their own SRID; use `Decoding(geometry='exact')` for EWKB.
 
 ## Enums and composite types
 
@@ -152,7 +163,7 @@ print(row['origin'])  # PgDate(-4712, 1, 1)
 
 - **`xml`:** binds and returns as `str` (or Arrow string in `copy_from_arrow`), validated by PostgreSQL; store as `bytea` if original file bytes/encoding declarations must be preserved.
 - **`tsvector`, `tsquery`:** bind and return as `str` (use SQL functions like `plainto_tsquery` for raw user input). Not accepted as binary COPY fields without a binary `PgValue` or binary `Codec`.
-- **Catalog types:** `tid`/`ctid` maps to `(block, offset)`. OIDs (`regclass`, etc.), XIDs, and `pg_lsn` map to unsigned `int`. `int2vector`/`oidvector` map to `tuple[int, ...]` (note: PostgreSQL 18.6 rejects empty binary catalog vectors on input; use bound parameters or text COPY there).
+- **Catalog types:** `tid`/`ctid` maps to `(block, offset)`. OIDs (`regclass`, etc.), XIDs, and `pg_lsn` map to unsigned `int`. `int2vector`/`oidvector` map to `tuple[int, ...]`; bind empty vectors as parameters.
 
 ## Geometric types
 
@@ -233,7 +244,7 @@ Gres caches custom type catalog metadata per session and refreshes automatically
 
 After an external migration **commits** (or after DDL hidden inside a function like `SELECT migrate()`), call `pool.invalidate_types()` on each worker's event loop (or `db.invalidate_types()` on a `Connection`). The call is synchronous, sends no SQL, does not interrupt active queries, and marks idle and checked-out connections in that pool to refresh on their next dependent operation (also dropping stale automatic statement signatures on session-affine connections; see [PgBouncer transaction pooling](pools.md#pgbouncer-transaction-pooling) for tracked proxies).
 
-- Gres detects `SET` commands, including `SET ROLE`, and parameter changes PostgreSQL reports, such as `search_path` on PostgreSQL 18 and later. Use `SET ROLE` to switch roles, or call `invalidate_types()` after switching roles with `set_config()`: Gres does not detect that role switch. On PostgreSQL 17, also invalidate after a function changes `search_path`.
+- Gres detects `SET` commands, including `SET ROLE`, and parameter changes PostgreSQL reports, such as `search_path` on PostgreSQL 18 and later. Use `SET ROLE` to switch roles, or call `invalidate_types()` after switching roles with `set_config()`: Gres does not detect that role switch. Also invalidate after a function changes `search_path` on a server that does not report it (for example, PostgreSQL 17).
 - Invalidation does not alter an active transaction snapshot, explicit `PreparedStatement` handles, or already-returned values. If invalidation races with encoding a modified composite, Gres raises `QueryShapeError` (`dispatch_state == 'not_sent'`).
 
 ## Arrow column types

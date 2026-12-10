@@ -4,7 +4,7 @@ description: Install Gres from PyPI with uv or pip, add optional extras, and che
 
 # Installation
 
-Install Gres from [PyPI](https://pypi.org/project/gres/):
+Install Gres from [PyPI](https://pypi.org/project/gres/). Gres uses `asyncio` and does not provide a synchronous client.
 
 === "uv"
 
@@ -22,12 +22,11 @@ Install Gres from [PyPI](https://pypi.org/project/gres/):
 
 | Requirement | Detail |
 | --- | --- |
-| Python | CPython 3.11 or newer, including free-threaded builds. |
-| PostgreSQL | Tested with PostgreSQL 19.0; see [PostgreSQL compatibility](about/compatibility.md#postgresql). |
-| Platforms | Linux, macOS, and Windows. Prebuilt wheels need no compiler. |
-| System libraries | None. Gres implements the PostgreSQL wire protocol directly and does not use [libpq](https://www.postgresql.org/docs/current/libpq.html). |
+| Python | Standard CPython 3.11+ or free-threaded CPython 3.14t+. |
+| Prebuilt wheels | Linux (glibc and musl), macOS, and Windows on `x86-64-v2` and Arm64. |
+| System libraries | The base driver does not require [libpq](https://www.postgresql.org/docs/current/libpq.html). Prebuilt wheels need no compiler. |
 
-[Compatibility](about/compatibility.md) lists supported extensions, connection poolers, and the versioning policy.
+See [Compatibility](about/compatibility.md) for wheel families, PostgreSQL protocol support, and tested server versions.
 
 ## Optional extras
 
@@ -52,6 +51,27 @@ Install Gres from [PyPI](https://pypi.org/project/gres/):
 
 Arrow interchange uses [`arro3-core`](https://kylebarron.dev/arro3/latest/), which is always installed. PyArrow, Polars, and other Arrow libraries are optional and exchange data via the [Arrow PyCapsule interface](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html).
 
+## Verify
+
+Check that Gres imports and print the installed version. This does not connect to a database.
+
+=== "uv"
+
+    ```bash
+    uv run python -c "import gres; from importlib.metadata import version; print(version('gres'))"
+    ```
+
+=== "pip"
+
+    ```bash
+    python -c "import gres; from importlib.metadata import version; print(version('gres'))"
+    ```
+
 ## Build from source
 
 Installing from a source distribution compiles the Rust extension and requires a C toolchain plus the Rust toolchain pinned by `rust-toolchain.toml` in the [repository](https://github.com/Zaczero/pkgs/tree/main/gres).
+
+## Next steps
+
+- [Quickstart](quickstart.md): open a pool, run a transaction, and bulk-load rows.
+- [Migrating](migrating.md): map existing asyncpg or Psycopg 3 calls to Gres.

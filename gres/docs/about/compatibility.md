@@ -6,15 +6,24 @@ description: Python, PostgreSQL, platform and connection-pooler compatibility fo
 
 Check which Python runtimes, PostgreSQL versions, and connection poolers you can use with Gres.
 
-## Python
+## Python and wheels {#python}
 
-Gres supports CPython 3.11 and newer, including free-threaded builds, in the main interpreter only. Subinterpreters and other Python implementations are not supported. Each connection and pool belongs to the asyncio event loop that opened it.
+| Distribution | Coverage |
+| --- | --- |
+| Interpreter-specific wheels | Standard CPython 3.11+ and free-threaded CPython 3.14t+. |
+| Stable-ABI wheels | One wheel per platform for standard and free-threaded CPython 3.15+, tagged `abi3` and `abi3t`. |
+
+Gres runs in the main interpreter only. Each connection and pool belongs to the `asyncio` event loop that opened it.
+
+## Platforms
+
+Prebuilt wheels cover Linux (glibc and musl), macOS, and Windows on `x86-64-v2` and Arm64. Unix domain sockets are available on Linux and macOS.
 
 ## PostgreSQL
 
-Gres is tested with PostgreSQL 19.0 and PostGIS 3.7.0 on Linux, macOS and Windows, and with pgvector on Linux and macOS. Older PostgreSQL releases are untested.
+By default, Gres requests wire protocol 3.2 and falls back to 3.0 when the server does not support 3.2. [Requiring protocol 3.2](../guide/connections.md#lifecycle-and-timeouts) disables that fallback. [OAuth authentication](../guide/connections.md#oauth-bearer-tokens) requires PostgreSQL 18 or later.
 
-Gres requests protocol 3.2 and can fall back to 3.0. [Requiring protocol 3.2](../guide/connections.md#lifecycle-and-timeouts) disables that fallback. [OAuth authentication](../guide/connections.md#oauth-bearer-tokens) requires server support, available in PostgreSQL 18 and later.
+CI runs against PostgreSQL 19.0 with PostGIS 3.7.0 on Linux, macOS, and Windows, and tests pgvector on Linux and macOS.
 
 Extension types are supported when the extension is installed in the database:
 
@@ -29,10 +38,6 @@ PostgreSQL 19 additions work through ordinary calls: [JSON output from `COPY`](.
 ## Connection poolers
 
 Direct connections and session pooling need no configuration. Behind PgBouncer transaction pooling, set `pool_mode='transaction'`; see [PgBouncer transaction pooling](../guide/pools.md#pgbouncer-transaction-pooling). `LISTEN` requires a direct connection or session pooling.
-
-## Platforms
-
-Gres supports Linux, macOS and Windows. Unix domain sockets are available on Linux and macOS.
 
 ## Versioning
 

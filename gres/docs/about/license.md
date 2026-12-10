@@ -9,8 +9,3 @@ Gres is dual-licensed under the Apache License 2.0 or the MIT License, at your o
 ## Third-party notices
 
 Bundled dependencies retain their own licenses. The Gres distribution includes their notices in `LICENSE-THIRD-PARTY.md`.
-
-## See also
-
-- [Source repository](https://github.com/Zaczero/pkgs/tree/main/gres)
-- [Support](support.md)

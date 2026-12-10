@@ -6,9 +6,17 @@ description: Use PostGIS from Python with Gres and gometry — geometry and geog
 
 Gres reads and writes [PostGIS](https://postgis.net/documentation/) `geometry` and `geography` values in binary format without text round trips. With the `postgis` extra, rows decode into [gometry](https://gometry.monicz.dev/) objects carrying the database's CRS and edge model; without `gometry`, use `Decoding(geometry='exact')` for [EWKB carriers](#exact-ewkb-transport).
 
-```bash
-pip install 'gres[postgis]'
-```
+=== "uv"
+
+    ```bash
+    uv add 'gres[postgis]'
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install 'gres[postgis]'
+    ```
 
 The target database needs `CREATE EXTENSION postgis` with its types and functions on the session's `search_path`.
 
@@ -66,14 +74,14 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-`here` is spherical and binds to the `geography` parameter; the stored points are planar and bind to `geometry(Point, 4326)`. `ST_DWithin` on `geography` takes metres, and the expression index accelerates both the filter and `<->` ordering.
+`here` is spherical and binds to the `geography` parameter; the stored points are planar and bind to `geometry(Point, 4326)`. `ST_DWithin` on `geography` takes meters, and the expression index accelerates both the filter and `<->` ordering.
 
 ## `geometry`, `geography`, and gometry models
 
 | PostGIS type | gometry model | Edges between vertices | Distance and area units in PostGIS |
 | --- | --- | --- | --- |
-| `geometry` | `planar` | Straight lines in the stored coordinates | The CRS's units: degrees for EPSG:4326, metres for most projected CRSs |
-| `geography` | `spherical` | Great-circle arcs | Metres and square metres |
+| `geometry` | `planar` | Straight lines in the stored coordinates | The CRS's units: degrees for EPSG:4326, meters for most projected CRSs |
+| `geography` | `spherical` | Great-circle arcs | Meters and square meters |
 
 Values bind only to their matching family (`planar` -> `geometry`, `spherical` -> `geography`); mismatches raise `EncodingError`. gometry's [`chart` model](https://gometry.monicz.dev/mental-model/) has no PostGIS counterpart — reinterpret it explicitly with `with_space(...)` before binding. See PostGIS's [Geography documentation](https://postgis.net/docs/using_postgis_dbmanagement.html#PostGIS_Geography) for trade-offs between `geography` and `geometry`.
 
@@ -161,7 +169,7 @@ print(type(arc.linearize()).__name__)  # LineString
 ```
 
 - **Exact arcs:** gometry computes length, area, bounds, and centroid from the true arcs (`gm.length(arc, metric='cartesian')` measures in degrees on geographic CRSs).
-- **Straight-edge operations:** buffers, overlays, and other straight-edge operations raise `GeometryTypeError` directing you to `linearize()` (equivalent to SQL [`ST_CurveToLine`](https://postgis.net/docs/ST_CurveToLine.html)). See gometry's [geometry guide](https://gometry.monicz.dev/guide/geometry/).
+- **Straight-edge operations:** buffers, overlays, and other straight-edge operations raise `GeometryTypeError` directing you to `linearize()` (equivalent to SQL [`ST_CurveToLine`](https://postgis.net/docs/ST_CurveToLine.html)). See gometry's [Curves & surfaces](https://gometry.monicz.dev/guide/curves/).
 - **Planar only:** PostGIS `geography` stores neither curves nor surfaces.
 - **Arrow:** curves and surfaces stream as `geoarrow.wkb` (restored by `copy_from_arrow` and gometry's `from_arrow`; linearize in gometry before exporting to GeoPandas/Shapely).
 

@@ -15,6 +15,8 @@ Use `fetch_arrow` to collect a query as an Arrow table. Use streaming or `COPY` 
 | Load Arrow, Polars, or pandas data | [`copy_from_arrow`](#import-arrow-batches-with-binary-copy) |
 | Transfer raw CSV, text, or binary `COPY` bytes | [`copy_in` and `copy_out`](#copy-input-and-output) |
 
+See [Arrow column types](types.md#arrow-column-types) for the PostgreSQL-to-Arrow mapping.
+
 ## Stream query results
 
 ```python
@@ -39,36 +41,6 @@ Arrow, for example `pyarrow.table(table)` with PyArrow installed. See
 [`stream_arrow`](#stream-arrow-record-batches) for schema overrides and
 [GeoArrow](spatial.md#geoarrow-and-copy) for PostGIS columns.
 
-### Read a NumPy column
-
-Install NumPy alongside Gres and configure the connection using
-[PostgreSQL connection settings](connections.md). Arrow columns preserve SQL `NULL`.
-For numeric `column.to_numpy()`, choose a fill value in SQL (`COALESCE`) or fill the
-Arrow nulls before conversion (for example with PyArrow's `fill_null`); arro3 does
-not convert numeric columns containing nulls. This conversion copies values into
-a NumPy array and joins chunks. For an empty result, check `table.num_rows`
-before converting and create an empty array of the dtype you need.
-
-```python
-import asyncio
-
-from gres import Pool
-
-
-async def main():
-    async with Pool() as pool:
-        table = await pool.fetch_arrow(
-            """SELECT value, COALESCE(value, 0) AS filled
-               FROM (VALUES (1, 12::bigint), (2, NULL)) AS readings(id, value)
-               ORDER BY id"""
-        )
-    assert table.column('value').to_pylist() == [12, None]
-    assert table.column('filled').to_numpy().tolist() == [12, 0]
-
-
-asyncio.run(main())
-```
-
 ## Stream Arrow record batches
 
 ```python
@@ -86,11 +58,12 @@ async with db.stream_arrow('SELECT station, at, value FROM reading') as stream:
 - `fetch_size` controls portal row fetches, not byte size.
 - `schema=` overrides the whole projection schema or maps column names to Arrow types/fields from [arro3](https://kylebarron.dev/arro3/latest/), PyArrow, or any [Arrow PyCapsule](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html) provider. See [Arrow column types](types.md#arrow-column-types) and [GeoArrow](spatial.md#geoarrow-and-copy).
 
-Consuming batches in downstream libraries:
+Use the Arrow result in downstream libraries:
 
 - [PyArrow](https://arrow.apache.org/docs/python/): `pyarrow.record_batch(batch)`
 - [Polars](https://docs.pola.rs/): `polars.DataFrame(batch)`
 - pandas: `pyarrow.record_batch(batch).to_pandas(types_mapper=pandas.ArrowDtype)` (preserves nullable `int64`)
+- NumPy (with `numpy` installed): `table.column('value').to_numpy()` copies numeric values into one array. Fill or filter nulls first (for example, `COALESCE(value, 0)` in SQL). For an empty table (`table.num_rows == 0`), create an empty array of the desired dtype instead.
 - [DuckDB](https://duckdb.org/docs/): register an `arro3.core.Table` built from the batches
 
 Keep original batches when copying back into PostgreSQL so PostgreSQL/GeoArrow field metadata is preserved.

@@ -45,22 +45,23 @@ async def main() -> None:
         )
         print(missing)  # None
 
-        # NULL in a required row and NULL in an optional row:
-        reading = 'SELECT NULL::integer AS reading'
-        assert await db.fetch_one(reading, row=scalar(int | None)) is None
-        assert await db.fetch_optional(reading, row=tuple[int | None]) == (None,)
-        assert await db.fetch_optional(
-            'SELECT NULL::integer AS reading WHERE false', row=tuple[int | None]
-        ) is None
-
 
 asyncio.run(main())
 ```
 
 - `fetch_all` returns every row as a `list`.
 - `fetch_one` requires exactly one row; zero or multiple rows raise `CardinalityError`.
-- [`fetch_optional`](../api/queries.md#gres.Executor.fetch_optional) returns one row or `None`; multiple rows raise `CardinalityError`. With `row=scalar(T | None)`, a missing row and a row with a `NULL` column both return `None`. Use `fetch_one` with a nullable scalar if the row must exist, or keep the column inside a row (for example `row=tuple[int | None]`) to distinguish `(None,)` from no row. The same applies to prepared statements.
+- [`fetch_optional`](../api/queries.md#gres.Executor.fetch_optional) returns one row or `None`; multiple rows raise `CardinalityError`.
 - `execute` discards rows and returns a `Command` (`tag`, `row_count`). Without parameters it can run multiple semicolon-separated statements and returns the last `Command`.
+
+With `row=scalar(T | None)`, an optional fetch returning `None` can mean either a missing row or a SQL `NULL`. Use `fetch_one` if the row must exist, or keep the nullable column inside a tuple to distinguish the two cases. The same applies to prepared statements.
+
+```python
+# Partial: db is an open connection.
+sql = 'SELECT NULL::integer'
+print(await db.fetch_optional(sql, row=tuple[int | None]))  # (None,)
+print(await db.fetch_optional(sql + ' WHERE false', row=tuple[int | None]))  # None
+```
 
 `CardinalityError` is raised after the statement completes, so a write with `RETURNING` has already taken effect. Inside a transaction, a returned `Command` does not mean the change has committed.
 
@@ -86,15 +87,11 @@ Pass `row=` to control row construction. Gres checks the result columns against 
 
 ### Single-column conversion with `scalar(T)`
 
-[`scalar(T)`](../api/queries.md#gres.scalar) keeps a compatible value or converts it to the target type. `Literal` targets check membership, and ambiguous unions raise `DecodingError`.
+Use [`scalar(T)`](../api/queries.md#gres.scalar) to return a single column instead of a row container.
 
-- Numeric conversions must round-trip. `scalar(int)` accepts whole numbers; an integer becomes a `float` only if the float can represent it exactly. A `Decimal` becomes a `float` only if the float's shortest decimal spelling has the same value: `0.1000` becomes `0.1`, but overflow, underflow to zero, or rounding away significant digits raises `DecodingError`. `scalar(Decimal)` converts a float back using the same shortest spelling, as [binding a float to `numeric`](types.md#everyday-types) does. NaN and signed infinities remain NaN and signed infinities in `float` and `Decimal`, but cannot become `int`.
-- Text is parsed on the client, not cast by PostgreSQL. `scalar(int)` uses Python's base-10 spelling, including Unicode decimal digits but not `0x10`. `scalar(Decimal)` and `scalar(float)` use Python's `Decimal` spelling, with the same round-trip check for `float`. `scalar(bool)` accepts PostgreSQL boolean spellings such as `on`, `off`, `true`, and `false`, ignoring case and surrounding whitespace. Booleans do not convert to or from numbers, and `scalar(str)` does not stringify other types.
-- A nonnullable scalar target rejects a decoded `None`. Use `T | None` to accept it, or use [`Decoding(json='document')`](types.md#json-and-jsonb) to distinguish JSON `null` from SQL `NULL`.
-
-For type checkers, bare `scalar(dict)`, `scalar(list)`, and `scalar(tuple)` select `dict[str, Any]`, `list[Any]`, and `tuple[object, ...]`, respectively. By default JSON objects and unbound named composites decode to dictionaries; JSON arrays and SQL arrays decode to lists, not tuples. Use an explicit type such as `scalar(list[int] | None)` for a nullable collection. Gres checks the outer collection type, not its contents.
-
-For a custom conversion or deliberate rounding, pass an explicit factory such as `row=scalar(lambda value: float(value))`, or cast the expression in SQL.
+- Compatible values pass through. Numeric conversions that would lose precision raise `DecodingError`.
+- Text is parsed in Python, not cast by PostgreSQL. For deliberate rounding or custom conversion, cast in SQL or pass a factory to `scalar()`.
+- Use `scalar(T | None)` to accept a decoded `None`. To distinguish JSON `null` from SQL `NULL`, use [`Decoding(json='document')`](types.md#json-and-jsonb).
 
 ### Parameter binding
 

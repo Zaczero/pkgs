@@ -2,9 +2,9 @@
 description: Map asyncpg and Psycopg 3 calls and value conventions to their Gres equivalents.
 ---
 
-# Migrating from asyncpg or Psycopg
+# Migrating from asyncpg or Psycopg 3
 
-Gres uses PostgreSQL's native `$1` placeholders and libpq's connection settings, so most calls map directly from [asyncpg](https://magicstack.github.io/asyncpg/current/) or [Psycopg 3](https://www.psycopg.org/psycopg3/docs/).
+Gres uses `asyncio` only. If you use the synchronous Psycopg API, move your database calls to async functions. Gres uses PostgreSQL's native `$1` placeholders and libpq's connection settings, so most calls map directly from [asyncpg](https://magicstack.github.io/asyncpg/current/) or [Psycopg 3](https://www.psycopg.org/psycopg3/docs/).
 
 ## Behavior that differs
 
@@ -35,12 +35,6 @@ Where Gres's default Python types differ from asyncpg or Psycopg 3:
 | `path`, `polygon` | `gres.PgPath`, `gres.PgPolygon` | Sequences of `PgPoint` like asyncpg's; `closed` replaces `is_closed`. |
 
 [Types and adapters](guide/types.md) covers every type and the `Decoding` options that select other representations.
-
-### pgvector-python and Shapely values
-
-When moving pgvector-python values to Gres, pass `gres.HalfVector(v.to_numpy())` for `halfvec` and `gres.SparseVector(v.indices(), v.values(), dimensions=v.dimensions())` for `sparsevec`, where `v` is the pgvector-python value. The sparse indices remain zero-based. See [vector types and parameters](guide/types.md#pgvector).
-
-For a Shapely geometry `shape`, bind `gres.EwkbGeometry(shapely.to_wkb(shape, include_srid=True))` to a PostGIS `geometry` parameter. `include_srid=True` carries the SRID already on `shape`; it does not assign a coordinate reference system or transform coordinates. For raw WKB or EWKB bytes, wrap the bytes directly. Use `gres.EwkbGeography` instead for `geography`, with coordinates and SRID appropriate to that type. See [exact EWKB transport](guide/spatial.md#exact-ewkb-transport).
 
 ## From asyncpg
 
@@ -80,3 +74,9 @@ For a Shapely geometry `shape`, bind `gres.EwkbGeometry(shapely.to_wkb(shape, in
 | Autocommit off by default | Each statement outside `transaction()` commits on its own |
 
 The [SQLAlchemy dialect](guide/sqlalchemy.md) is the shorter route for an application that already goes through SQLAlchemy: change the URL scheme to `postgresql+gres`.
+
+## From pgvector-python and Shapely {#pgvector-python-and-shapely-values}
+
+When moving pgvector-python values to Gres, pass `gres.HalfVector(v.to_numpy())` for `halfvec` and `gres.SparseVector(v.indices(), v.values(), dimensions=v.dimensions())` for `sparsevec`, where `v` is the pgvector-python value. The sparse indices remain zero-based. See [vector types and parameters](guide/types.md#pgvector).
+
+For a Shapely geometry `shape`, bind `gres.EwkbGeometry(shapely.to_wkb(shape, include_srid=True))` to a PostGIS `geometry` parameter. `include_srid=True` carries the SRID already on `shape`; it does not assign a coordinate reference system or transform coordinates. For raw WKB or EWKB bytes, wrap the bytes directly. Use `gres.EwkbGeography` instead for `geography`, with coordinates and SRID appropriate to that type. See [exact EWKB transport](guide/spatial.md#exact-ewkb-transport).

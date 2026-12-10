@@ -4,7 +4,9 @@ description: Pool PostgreSQL sessions, run transactions with typed dataclass row
 
 # Quickstart
 
-These examples read the libpq environment (`PGHOST`, `PGDATABASE`, `PGUSER`, plus `PGPASSWORD` or a password file when required) and need a role allowed to create temporary tables. Unix socket directories in `PGHOST` connect locally without TLS; TCP hosts default to `sslmode='verify-full'` (see [TLS and authentication](guide/connections.md#tls-and-authentication)).
+Open a pool, run transactions with typed dataclass results, handle a constraint violation, and load 10,000 rows with binary `COPY`.
+
+**Prerequisites:** Set `PGHOST`, `PGDATABASE`, and `PGUSER` for a role that can create temporary tables. If a password is required, use `PGPASSWORD` or a password file. Unix sockets do not use TLS; TCP connections verify the server by default. See [TLS and authentication](guide/connections.md#tls-and-authentication).
 
 ## Pool sessions, transactions, and typed rows
 
@@ -55,7 +57,7 @@ Rows default to `dict`; pass `row=tuple`, `row=scalar(T)`, or a dataclass / `Nam
 
 ## Import rows with COPY
 
-`copy_from_rows` encodes Python records into PostgreSQL binary `COPY`:
+Use a single `Connection` for this one-session script. `copy_from_rows` encodes Python records into PostgreSQL binary `COPY`:
 
 ```python
 import asyncio

@@ -5,20 +5,62 @@ hide:
   - toc
 ---
 
-<div class="hero hero-statement" markdown>
+<div class="hero hero-split hero-statement" markdown>
+<div class="hero-copy" markdown>
 
 <img src="assets/wordmark.svg#only-light" alt="Gres" class="hero-wordmark">
 <img src="assets/wordmark-light.svg#only-dark" alt="Gres" class="hero-wordmark">
 
 # <span>Rust speed.</span> <span>Python feel.</span> <span>All of PostgreSQL.</span>
 
-Gres is a PostgreSQL and PostGIS driver for Python, with a Rust core, strict types end to end, and Arrow, COPY and spatial data built in.
-
---8<-- "README.md:pooled-summary"
-[Explore the benchmarks](benchmarks.md).
+Gres is an async PostgreSQL and PostGIS driver for Python, with a Rust core, strict types end to end, and Arrow, COPY and spatial data built in.
 
 [Get started](installation.md){ .md-button .md-button--primary }
 [User guide](guide/index.md){ .md-button }
+
+```bash
+uv add gres
+```
+
+</div>
+<div class="hero-panel" markdown>
+
+```python title="app.py"
+import asyncio
+from dataclasses import dataclass
+from gres import Pool
+
+STATION = """
+    SELECT id, name
+    FROM (VALUES (1, 'Harbour'), (2, 'Airport')) AS s(id, name)
+    WHERE id = $1
+"""
+
+
+@dataclass
+class Station:
+    id: int
+    name: str
+
+
+async def main() -> None:
+    async with Pool() as db:
+        station = await db.fetch_one(STATION, (1,), row=Station)
+        print(station)  # Station(id=1, name='Harbour')
+
+
+asyncio.run(main())
+```
+
+Reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment, like libpq clients.
+
+</div>
+</div>
+
+<div class="proof" markdown>
+
+--8<-- "README.md:pooled-summary"
+[Explore the benchmarks](benchmarks.md).
 
 </div>
 
@@ -87,37 +129,27 @@ Gres is a PostgreSQL and PostGIS driver for Python, with a Rust core, strict typ
 
 </div>
 
-## A first query
+## Start with what you need
 
-```python
-import asyncio
-from dataclasses import dataclass
-from gres import Pool
-
-
-@dataclass
-class Station:
-    id: int
-    name: str
-
-
-async def main() -> None:
-    async with Pool() as db:
-        station = await db.fetch_one(
-            "SELECT id, name FROM (VALUES (1, 'Harbour'), (2, 'Airport'))"
-            ' AS s(id, name) WHERE id = $1',
-            (1,),
-            row=Station,
-        )
-        print(station)  # Station(id=1, name='Harbour')
-
-
-asyncio.run(main())
-```
-
-Reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment, like libpq clients.
-
-- [Quickstart](quickstart.md) — pooling, transactions, error handling, and binary `COPY`.
-- [Migrating](migrating.md) — asyncpg and Psycopg 3 equivalents.
-- [API reference](api/index.md) — public classes and functions.
-- [Support](about/support.md) — bug reports and security disclosures.
+<nav class="docs-map" aria-label="Documentation starting points">
+  <a href="quickstart/">
+    <strong>Quickstart</strong>
+    <span>Run your first transaction.</span>
+    <small>Pooling, typed rows, error handling, and binary COPY</small>
+  </a>
+  <a href="migrating/">
+    <strong>Migrating</strong>
+    <span>Coming from asyncpg or Psycopg&nbsp;3?</span>
+    <small>Equivalent calls and value conventions, side by side</small>
+  </a>
+  <a href="api/">
+    <strong>API reference</strong>
+    <span>Look up a class or function.</span>
+    <small>Signatures and behavior grouped by concept</small>
+  </a>
+  <a href="about/support/">
+    <strong>Support</strong>
+    <span>Report a bug or a vulnerability.</span>
+    <small>Issue tracker and private security disclosure</small>
+  </a>
+</nav>

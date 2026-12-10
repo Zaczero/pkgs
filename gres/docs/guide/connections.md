@@ -38,7 +38,7 @@ Common deployment setups:
 - **Managed PostgreSQL with a private CA** (such as Amazon RDS): pass the provider's CA bundle as `sslrootcert` and keep `sslmode='verify-full'`.
 - **Transaction poolers** (such as PgBouncer): set `pool_mode='transaction'`; see [PgBouncer transaction pooling](pools.md#pgbouncer-transaction-pooling).
 
-Keep passwords out of connection strings that may reach logs; use `PGPASSWORD`, a [password file](#passwords-and-channel-binding), or a credential provider. Unsupported libpq parameters in a connection string, service section, or environment variable raise `ConfigurationError` rather than being ignored. Gres does not implement GSSAPI encryption or delegation and accepts `gssencmode=disable`/`prefer`, `gssdelegation=0`, and either `sslcompression` value (`gssencmode=require` is an error).
+Keep passwords out of connection strings that may reach logs; use `PGPASSWORD`, a [password file](#passwords-and-channel-binding), or a credential provider. Unsupported libpq parameters in a connection string, service section, or environment variable raise `ConfigurationError` rather than being ignored.
 
 An open pool freezes its resolved settings for new physical connections; after a failed `open()`, retrying resolves configuration again. Containers without a user home directory can use a system service definition with explicit paths for `sslrootcert`, `sslcert`, `sslkey`, or `passfile`.
 
@@ -98,7 +98,7 @@ Gres makes no HTTP requests (libpq's `oauth_issuer`/`oauth_ca_file` device-flow 
 Install the `kerberos` extra for [GSSAPI authentication](https://www.postgresql.org/docs/current/gssapi-auth.html).
 
 - The service principal uses `host` (even with `hostaddr`) and `krbsrvname` (default `'postgres'`).
-- Gres requests mutual authentication without delegation; pair with verified TLS for transport encryption.
+- Gres requests mutual authentication but does not support GSSAPI encryption or credential delegation. Use `gssencmode=disable` or `prefer` and `gssdelegation=0`; use verified TLS for transport encryption.
 - On Windows, SSPI uses the current logon and refuses NTLM (which cannot prove server identity).
 
 ### TLS client certificates
@@ -139,6 +139,6 @@ Pass the LSN as a `Literal`. Timeout raises `ServerError` unless you add `NO_THR
 
 ## Session defaults and limits
 
-- **Session parameters:** pass `server_settings={'TimeZone': 'UTC'}` to `Connection` or `Pool`. They override `options`/`PGOPTIONS` and are restored on pooled session reset. A `server_settings['application_name']` entry also overrides the name resolved from the connection keyword, connection string, environment, or fallback. Native decoding requires `UTF8` client encoding, `ISO` `DateStyle`, `IntervalStyle=postgres`, and positive `extra_float_digits`; Gres checks these on open and application SQL must preserve them (PostgreSQL does not report subsequent `extra_float_digits` changes via `ParameterStatus`, so while binary scalar float decoding is unaffected, text-carrier float precision depends on keeping positive `extra_float_digits`).
+- **Session parameters:** pass `server_settings={'TimeZone': 'UTC'}` to `Connection` or `Pool`. They override `options`/`PGOPTIONS` and are restored on pooled session reset. A `server_settings['application_name']` entry also overrides the name resolved from the connection keyword, connection string, environment, or fallback. Native decoding requires `UTF8` client encoding, `ISO` `DateStyle`, `IntervalStyle=postgres`, and positive `extra_float_digits`; Gres checks these on open and application SQL must preserve them.
 - **Field size limit:** set `max_value_bytes` (default unlimited) to bound any single encoded parameter, result field (including arrays/records with framing), or typed COPY field. `0` still allows empty payloads and `NULL`; raw COPY chunks and inline SQL literals are excluded. Oversized parameters raise `EncodingError` before dispatch; oversized results raise `DecodingError` (wrap writes in a transaction if decoding failure must roll them back).
-- **Event-loop scheduling (`sequential=True`):** a `Connection`-only keyword option (not valid on `Pool` or DSNs) that runs short individual lookups on the calling event loop instead of the background I/O thread over a direct Unix socket. Any managed transaction, bulk operation, or large transfer permanently moves the connection to the background thread without reconnecting; TCP and transaction pooling always use the background thread. Keep the default (`False`) for services sharing an event loop across multiple connections.
+- **Event-loop scheduling:** Keep the default for services sharing an event loop across connections. For short lookups on a single direct Unix socket connection, see `sequential` in the [`Connection` reference][gres.Connection].
