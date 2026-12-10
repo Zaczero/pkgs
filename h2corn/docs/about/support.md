@@ -4,6 +4,8 @@ description: Where to file h2corn bugs and security reports, what to include, an
 
 # Support
 
+Get help with h2corn, report a security issue privately, or arrange commercial support.
+
 ## Issues, questions, and feature requests
 
 File bug reports, questions, and feature requests in the [GitHub issue tracker](https://github.com/Zaczero/pkgs/issues). Include the `h2corn --version`, Python version, OS, relevant `h2corn --print-config` output or proxy topology, and the full traceback. Omit TLS private keys, credentials, cookies, and sensitive headers.

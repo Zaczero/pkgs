@@ -11,6 +11,9 @@ Constructor options are keyword-only. The
 CLI flags, environment variables, TOML keys, and precedence. Option literal
 types are exported from `h2corn.types`.
 
+`Config` and `RequestPolicy` support pickling within the same release.
+Only unpickle data from trusted sources.
+
 ::: h2corn.Config
     options:
       merge_init_into_class: false

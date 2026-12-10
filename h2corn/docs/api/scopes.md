@@ -63,37 +63,28 @@ ASGI extension keys use dotted names and map to their parameter types.
 
 ### `HTTPExtensions["http.response.pathsend"]` { #h2corn.types.HTTPExtensions.http.response.pathsend }
 
-Advertised on HTTP scopes. The application may send
-`http.response.pathsend` when the server should open the named file as the
-terminal response body.
+An [`ExtensionParameters`][h2corn.types.ExtensionParameters] mapping; see [Sending a file](../asgi.md#sending-a-file).
 
 ### `HTTPExtensions["http.response.zerocopysend"]` { #h2corn.types.HTTPExtensions.http.response.zerocopysend }
 
-Advertised on Unix HTTP listeners. The application may send a file descriptor
-or range without routing its bytes through Python; see [Sending a file](../asgi.md#sending-a-file).
+An [`ExtensionParameters`][h2corn.types.ExtensionParameters] mapping; see [Sending a file](../asgi.md#sending-a-file).
 
 ### `HTTPExtensions["http.response.trailers"]` { #h2corn.types.HTTPExtensions.http.response.trailers }
 
-Advertised when the HTTP client sent `TE: trailers`; the application may then
-send HTTP response trailers after the body.
+An [`ExtensionParameters`][h2corn.types.ExtensionParameters] mapping; see [ASGI extensions](../asgi.md#extensions).
 
 ### `HTTPExtensions["http.response.early_hint"]` { #h2corn.types.HTTPExtensions.http.response.early_hint }
 
-Advertised for HTTP/2 requests. The application may send RFC 8297 `103 Early
-Hints` before the final response.
+An [`ExtensionParameters`][h2corn.types.ExtensionParameters] mapping; see [ASGI extensions](../asgi.md#extensions).
 
 ### `HTTPExtensions["tls"]` { #h2corn.types.HTTPExtensions.tls }
 
-Present only when h2corn terminated TLS on the connection. Its value is the
-`TLSExtension` mapping; a TLS-terminating proxy does not
-produce this key.
+A [`TLSExtension`][h2corn.types.TLSExtension] mapping; see [Direct TLS](../guide/tls.md#reading-the-connection-from-an-application).
 
 ### `WebSocketExtensions["websocket.http.response"]` { #h2corn.types.WebSocketExtensions.websocket.http.response }
 
-Advertised on every WebSocket scope. Its value is the empty
-`ExtensionParameters` mapping for the HTTP response extension.
+An [`ExtensionParameters`][h2corn.types.ExtensionParameters] mapping; see [ASGI extensions](../asgi.md#extensions).
 
 ### `WebSocketExtensions["tls"]` { #h2corn.types.WebSocketExtensions.tls }
 
-Present only when h2corn terminated TLS on the WebSocket connection, with the
-same `TLSExtension` value and proxy boundary as HTTP.
+A [`TLSExtension`][h2corn.types.TLSExtension] mapping; see [Direct TLS](../guide/tls.md#reading-the-connection-from-an-application).

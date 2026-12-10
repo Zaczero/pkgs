@@ -29,12 +29,6 @@ h2corn hello:app \
 
 `optional` verifies a client certificate if presented; `required` rejects the handshake without a valid one. Either mode requires `--cafile`, `--certfile`, and `--keyfile`.
 
-If a proxy now terminates TLS and forwards to h2corn over a trusted private network,
-[unset both inherited keypair paths](../configuration.md#command-unset). If the
-base also verifies client certificates, unset `cafile` and set
-`client_cert_mode` to `none` in the same override layer. Empty certificate,
-key, and CA paths are errors: an empty shell substitution cannot turn off TLS.
-
 ## Reading the connection from an application
 
 When h2corn terminates TLS, `scope["extensions"]["tls"]` carries the [ASGI TLS extension](../api/scopes.md#h2corn.types.HTTPExtensions.tls) (absent behind a TLS-terminating proxy):
@@ -62,3 +56,6 @@ To rotate certificates: write complete replacement files, set permissions, atomi
 
 - TCP listeners only (`unix:` listeners with TLS fail validation).
 - Custom cipher lists, CRLs/OCSP stapling, and multi-domain SNI routing belong in a TLS edge proxy; see [Behind a reverse proxy](proxy.md#behind-a-reverse-proxy).
+
+When moving TLS to a proxy, [unset inherited TLS paths](../configuration.md#command-unset)
+(`certfile`, `keyfile`, and `cafile` if set) and set `client_cert_mode` to `none`.

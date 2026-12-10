@@ -4,13 +4,7 @@ description: Install h2corn with uv or pip, add the optional uvloop extra, or bu
 
 # Installation
 
-## Requirements
-
-- **Python**: CPython 3.11+ (standard builds) or CPython 3.14t+ (free-threaded builds).
-- **Platforms**: prebuilt wheels for Linux (`x86-64-v2` and AArch64), macOS, and Windows. Multi-worker supervision, rolling reload, and Unix sockets require POSIX; Windows runs a single worker in-process.
-- See [Compatibility](about/compatibility.md) for wheel families and release policy.
-
-## Install
+Install h2corn from [PyPI](https://pypi.org/project/h2corn/):
 
 === "uv"
 
@@ -24,11 +18,14 @@ description: Install h2corn with uv or pip, add the optional uvloop extra, or bu
     pip install h2corn
     ```
 
-Verify the CLI:
+## Requirements
 
-```bash
-h2corn --version
-```
+| Requirement | Detail |
+| --- | --- |
+| Python | CPython 3.11+ (standard) or 3.14t+ (free-threaded). |
+| Prebuilt wheels | Linux (glibc and musl), macOS, and Windows on `x86-64-v2` or Arm64. |
+
+See [Compatibility](about/compatibility.md) for wheel tags and platform restrictions.
 
 ## Optional `uvloop` extra
 
@@ -48,9 +45,17 @@ h2corn --version
 
 Windows and free-threaded builds without a `uvloop` wheel fall back to `asyncio` automatically under `--loop auto`.
 
-## Building from source
+## Verify
 
-Installing from the source distribution (or on CPUs older than `x86-64-v2`) requires a Rust toolchain:
+Print the installed version:
+
+```bash
+h2corn --version
+```
+
+## Build from source
+
+Install the nightly Rust toolchain specified in [`rust-toolchain.toml`](https://github.com/Zaczero/pkgs/blob/main/h2corn/rust-toolchain.toml), CMake, and a native C/C++ toolchain, then build from the source distribution:
 
 ```bash
 pip install --no-binary h2corn h2corn
@@ -58,4 +63,5 @@ pip install --no-binary h2corn h2corn
 
 ## Next steps
 
-Continue to [Quickstart](quickstart.md) to run an ASGI application over HTTP/1.1 and HTTP/2.
+Continue to [Quickstart](quickstart.md) to run an ASGI application, or see
+[Migrating to h2corn](migrating.md) if you already run an ASGI server.

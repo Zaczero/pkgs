@@ -80,7 +80,7 @@ shared, while keys added during a request stay local to that request.
 After the last `http.request` event, `receive()` waits until the response
 finishes or h2corn detects that the client has gone away. When the client
 disconnects, h2corn delivers `http.disconnect` to a pending `receive()` before
-cancelling the application task. The task is also cancelled if it is not
+canceling the application task. The task is also canceled if it is not
 waiting on `receive()`.
 
 On HTTP/1.1, a client that closes its sending half after the request, such as a

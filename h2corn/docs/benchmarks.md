@@ -6,6 +6,9 @@ hide:
 
 # Benchmarks
 
+These results describe the builds listed under [Environment](#environment) and
+[gRPC Environment](#grpc-environment).
+
 **h2corn delivered 10–36× the throughput of Gunicorn, Uvicorn, and Hypercorn**
 on one worker over loopback TCP (**116,913 req/s** median; **6.7–22×** at 4
 workers, **271,624 req/s**), and **8.5–33×** over Unix sockets
@@ -17,10 +20,11 @@ application on standard asyncio.
 **Connect on h2corn delivered 1.1–2.1× the throughput of
 [grpc.aio](https://grpc.io/docs/languages/python/)** across seven
 direction-resolved gRPC workloads (**2.0–2.1×** on U32, Duplex, and TLS) and
-**2.5–4.6×** Connect on Hypercorn across all eight; Upload remained
-statistically unresolved against `grpc.aio` (1,067 vs 1,072 RPC/s at 68.8 MB
-vs 164.9 MB PSS). These compare complete stacks using common Python handlers
-and protobuf codecs, not the host server in isolation.
+**2.5–4.6×** Connect on Hypercorn across all eight. On Upload, Connect on
+h2corn used less than half the memory of `grpc.aio` (68.8 MB vs 164.9 MB PSS),
+with similar measured throughput (1,067 vs 1,072 RPC/s). The throughput
+comparison was inconclusive. These compare complete stacks using common
+Python handlers and protobuf codecs, not the host server in isolation.
 
 --8<-- "bench/results/_generated/benchmark-results.md"
 
@@ -42,7 +46,7 @@ HTTP tests use standard asyncio, direct connections without TLS or a proxy,
 Uvicorn's h11 parser, and Gunicorn's Python HTTP parser. HTTP/2 uses cleartext
 prior knowledge.
 
-The HTTP and gRPC runs used the same profile-guided h2corn build (wheel version `3.0.0`).
+The HTTP and gRPC runs used the same profile-guided h2corn build.
 To measure your own host, follow the wheel and load-generator setup in the
 [h2corn benchmark harness](https://github.com/Zaczero/pkgs/tree/main/h2corn/bench),
 then run `uv run --no-sync python bench/bench.py --wheel "$WHEELS"/*.whl` from
@@ -80,8 +84,9 @@ Upload and Download transfer sixteen 64 KiB messages per RPC; Duplex exchanges
 The [grpclib](https://github.com/vmagamedov/grpclib) comparison covers U32,
 U64K, and Duplex.
 
-### Known gRPC failures {#grpc-qualification}
+### gRPC qualification {#grpc-qualification}
 
 Valid-request and cancellation checks passed for all measured workloads.
-Released Connect failed the reserved-flag and truncated-suffix checks.
-Throughput results do not imply that these error paths conform.
+In separate ASGI application checks, the tested `connectrpc` release did not
+return the expected gRPC status for a message with a reserved flag or trailing
+incomplete frame data. These checks exercised the RPC framework, not the h2corn transport.

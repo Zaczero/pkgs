@@ -8,13 +8,28 @@ h2corn serves the HTTP/2 and HTTP/1.1 transport for ASGI RPC frameworks such as 
 
 ## Setup
 
-Install `connectrpc` alongside h2corn (`uv add h2corn connectrpc` or `pip install h2corn connectrpc`), generate a Connect ASGI app per the [Connect Python guide](https://connectrpc.com/docs/python/getting-started/), and serve it directly or mount it inside Starlette or FastAPI.
+Install `connectrpc` alongside h2corn:
+
+=== "uv"
+
+    ```bash
+    uv add h2corn connectrpc
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install h2corn connectrpc
+    ```
+
+Generate a Connect ASGI app with the [Connect Python guide](https://connectrpc.com/docs/python/getting-started/),
+then serve it directly or mount it inside Starlette or FastAPI.
 
 ## Native gRPC admission
 
 Native gRPC (`application/grpc` and `application/grpc+<subtype>`) is opt-in via [`--grpc`](../configuration.md#option-grpc) (or `Config(grpc=True)`):
 
-```console title="template"
+```bash title="template"
 h2corn myservice.asgi:app --grpc
 ```
 

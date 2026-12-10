@@ -8,7 +8,21 @@ After [installing h2corn](installation.md), run any ASGI 3 app with `h2corn modu
 
 ## Run your first server
 
-Install [FastAPI](https://fastapi.tiangolo.com/) (`pip install fastapi` or `uv add fastapi`) and save `hello.py`:
+Install [FastAPI](https://fastapi.tiangolo.com/) for the example application:
+
+=== "uv"
+
+    ```bash
+    uv add fastapi
+    ```
+
+=== "pip"
+
+    ```bash
+    pip install fastapi
+    ```
+
+Save `hello.py`:
 
 ```python title="hello.py"
 --8<-- "hello.py"

@@ -104,7 +104,7 @@ A worker whose ASGI lifespan startup fails or exceeds [`--timeout-lifespan-start
 | When startup fails | Result |
 | --- | --- |
 | Before every worker has become ready | The server stops and exits 1. Startup is not repeated, so its side effects (migrations, connections) do not repeat either. |
-| Replacement during a `SIGHUP` reload or [`--max-requests`](../configuration.md#option-max_requests) recycle | The running workers keep serving and queued replacements are cancelled. Send `SIGHUP` to retry. |
+| Replacement during a `SIGHUP` reload or [`--max-requests`](../configuration.md#option-max_requests) recycle | The running workers keep serving and queued replacements are canceled. Send `SIGHUP` to retry. |
 | Worker added by `SIGTTIN` | The increment is withdrawn and the worker count stays where it was. Send `SIGTTIN` to retry. |
 | Replacement for a worker that crashed | Retried with the crash backoff above. |
 
@@ -113,7 +113,7 @@ A worker whose ASGI lifespan startup fails or exceeds [`--timeout-lifespan-start
 For a supervised POSIX service, set the service manager stop timeout to cover
 request draining, cancellation cleanup, and primary-loop ASGI lifespan shutdown.
 Requests have up to [`timeout_graceful_shutdown`](../configuration.md#option-timeout_graceful_shutdown)
-to finish, and any still active are cancelled and get the same amount of time
+to finish, and any still active are canceled and get the same amount of time
 to clean up. The worker then runs primary lifespan shutdown for up to
 [`timeout_lifespan_shutdown`](../configuration.md#option-timeout_lifespan_shutdown).
 Allow time for all three phases:
@@ -135,7 +135,7 @@ lifespan shutdown finishes. With `lifespan=off` there is no lifespan phase.
 ```mermaid
 gantt
   accTitle: h2corn shutdown budget at the default timeouts
-  accDescr: Request draining, cancellation-resistant cleanup, and lifespan shutdown each run for up to thirty seconds in sequence, totalling ninety seconds. Ten seconds of signal delivery and reaping margin bring the worker total to one hundred seconds, which is what the service manager stop budget must cover before it sends SIGKILL.
+  accDescr: Request draining, cancellation-resistant cleanup, and lifespan shutdown each run for up to thirty seconds in sequence, totaling ninety seconds. Ten seconds of signal delivery and reaping margin bring the worker total to one hundred seconds, which is what the service manager stop budget must cover before it sends SIGKILL.
   dateFormat X
   axisFormat %M:%S
   todayMarker off
@@ -160,7 +160,8 @@ budget rather than adding another phase.
 
 ### Closing client connections
 
-When h2corn closes an HTTP/1 connection, including after a WebSocket session, or closes an HTTP/2 connection after its final `GOAWAY`, it shuts down the write side before discarding further input. On TLS connections it sends `close_notify` before closing the write side. This helps the peer receive the final response or control frame even if it is still sending. h2corn stops discarding at peer end-of-input, after 256 KiB of input, or after at most one second, whichever comes first. The window is capped by [`timeout_graceful_shutdown`](../configuration.md#option-timeout_graceful_shutdown); closing does not extend an in-progress worker shutdown. A closing connection still counts toward [`limit_connections`](../configuration.md#option-limit_connections).
+Closing connections still count toward [`limit_connections`](../configuration.md#option-limit_connections)
+while h2corn drains input. This drain does not extend an in-progress worker shutdown.
 
 ## Deployment environments
 
@@ -200,12 +201,6 @@ Under `Type=notify` (`NOTIFY_SOCKET`), h2corn sends `READY=1` once every worker 
 #### Full systemd unit
 
 `ExecStartPre` validates TOML and TLS before startup; `ExecReload` sends `SIGHUP` (application code only). Set [`TimeoutStopSec`](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#TimeoutStopSec=) to at least `2 * timeout_graceful_shutdown + timeout_lifespan_shutdown` plus margin; the unit below uses `100s` for the [default shutdown budget](#shutdown-budget). If the TLS key is root-only (`0600`), run the supervisor as root and drop privileges with [`--user`](../configuration.md#option-user)/[`--group`](../configuration.md#option-group) instead of setting `User=` in the unit.
-
-[Unsetting inherited `user` or `group` settings](../configuration.md#command-unset)
-removes that identity override. Only do this if the supervisor's launch identity
-and any remaining worker identity setting already give workers the intended
-privileges. An empty user or group name fails validation rather than skipping the
-identity change.
 
 ```ini title="myapp.service (configuration template)"
 [Unit]
@@ -251,6 +246,10 @@ sudo h2corn hello:app \
 
 The supervisor binds listeners, reads TLS PEM files (so private keys may remain `root:root` mode `0600`), sets Unix socket ownership and [`--unix-permissions`](../configuration.md#option-unix_permissions), and drops worker privileges before importing the application.
 
+If systemd already runs h2corn with the intended privileges, [unset inherited
+`user` and `group` overrides](../configuration.md#command-unset) instead of
+setting them to empty values.
+
 ## Logs and metrics
 
 ### Structured logs
@@ -275,7 +274,7 @@ Every record includes `level` (`info`, `warning`, or `error`), `event`, and `pid
 | `websocket_closed` | Same connection/payload fields with `close_code` instead of `status`; handshake itself logs an HTTP `request` record. |
 | `failed` | `subject` and `detail` for server failures. |
 | `worker_failed`, `cli_error` | Uncaught failure `detail` including Python traceback and exception chain; a failed lifespan startup is a `worker_failed` record whose `detail` gives the reason. |
-| `replacement_aborted`, `scale_up_withdrawn` | A [startup failure](#startup-failures) after readiness: queued replacements were cancelled, or a `SIGTTIN` increment was withdrawn; `workers` is the count kept serving. |
+| `replacement_aborted`, `scale_up_withdrawn` | A [startup failure](#startup-failures) after readiness: queued replacements were canceled, or a `SIGTTIN` increment was withdrawn; `workers` is the count kept serving. |
 
 Event names and existing field types/units remain stable within a major release; consumers should ignore newly added events or fields (see [Release policy](../about/compatibility.md#release-policy)). [`--no-access-log`](../configuration.md#option-access_log) with `--log-format json` suppresses per-request records while keeping JSON diagnostics.
 

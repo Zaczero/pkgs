@@ -28,4 +28,4 @@ Running `python embedded.py` prints `embedded request: 200`.
 
 - **Sequential reuse**: after `serve()` finishes, wait until `is_draining` is false before starting the same server again.
 - **Concurrent calls rejected**: a second `serve()` while active or draining raises `RuntimeError`.
-- **Task cancellation**: cancelling the `serve()` task runs the same bounded graceful drain as `shutdown()` and re-raises `CancelledError` when it settles or times out (never the over-budget `RuntimeError`).
+- **Task cancellation**: canceling the `serve()` task runs the same bounded graceful drain as `shutdown()` and re-raises `CancelledError` when it settles or times out (never the over-budget `RuntimeError`).
