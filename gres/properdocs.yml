@@ -73,7 +73,7 @@ extra_javascript:
 extra:
   brand:
     logo: assets/logo.svg
-    tagline: The typed PostgreSQL and PostGIS driver for Python
+    tagline: Rust speed. Python feel. All of PostgreSQL.
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/Zaczero/pkgs/tree/main/gres

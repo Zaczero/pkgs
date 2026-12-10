@@ -36,18 +36,15 @@ STATION = """
     WHERE id = $1
 """
 
-
 @dataclass
 class Station:
     id: int
     name: str
 
-
 async def main() -> None:
     async with Pool() as db:
         station = await db.fetch_one(STATION, (1,), row=Station)
         print(station)  # Station(id=1, name='Harbour')
-
 
 asyncio.run(main())
 ```
