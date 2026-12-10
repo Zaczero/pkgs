@@ -96,6 +96,24 @@ body[data-md-color-scheme][data-md-color-primary] {
   display: inline-block;
 }
 
+/* Material spaces the repository name from its icon with the whitespace between two inline
+   blocks, which an HTML minifier removes. A flex row with explicit padding does not depend
+   on the markup. */
+.md-source {
+  display: flex;
+  align-items: center;
+}
+
+.md-source__icon {
+  flex: none;
+}
+
+/* Same shape as Material's `[dir] .md-source__icon + .md-source__repository`, so this later
+   rule wins. */
+.md-source .md-source__icon + .md-source__repository {
+  padding-inline-start: 2.2rem;
+}
+
 .md-tabs {
   border-bottom: 1px solid var(--docs-rule);
 }
