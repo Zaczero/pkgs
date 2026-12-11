@@ -1045,7 +1045,6 @@ def test_supervisor_keeps_worker_alive_from_request_cleanup_through_lifespan(
     observed; a supervisor that starts and spends its only deadline before
     native cancellation can never reach the lifespan marker.
     """
-    from tests._support import find_free_port
 
     def wait_for_marker(fd: int, name: str) -> None:
         readable, _writable, _exceptional = select.select([fd], [], [], HANG_BOUND)
@@ -1094,7 +1093,6 @@ async def app(scope, receive, send):
     cleanup_read, cleanup_write = os.pipe()
     process: subprocess.Popen[bytes] | None = None
     request: socket.socket | None = None
-    port = find_free_port()
     open_fds = {
         startup_read,
         startup_write,
@@ -1119,26 +1117,29 @@ async def app(scope, receive, send):
             'H2CORN_MARK_LIFESPAN_FD': str(lifespan_write),
             'H2CORN_CLEANUP_FD': str(cleanup_read),
         })
-        command = (
-            'from h2corn import Config, serve; '
-            'from supervisor_lifecycle_app import app; '
-            f"serve(app, Config(bind=('127.0.0.1:{port}',), access_log=False, "
-            "lifespan='on', timeout_graceful_shutdown=1, "
-            'timeout_lifespan_shutdown=5))'
-        )
-        process = subprocess.Popen(
-            [sys.executable, '-c', command],
-            env=environment,
-            stderr=subprocess.PIPE,
-            pass_fds=(
-                startup_write,
-                request_write,
-                cancelled_write,
-                lifespan_write,
-                cleanup_read,
-            ),
-            start_new_session=True,
-        )
+        with socket.create_server(('127.0.0.1', 0)) as listener:
+            port = listener.getsockname()[1]
+            command = (
+                'from h2corn import Config, serve; '
+                'from supervisor_lifecycle_app import app; '
+                f"serve(app, Config(bind=('fd://{listener.fileno()}',), access_log=False, "
+                "lifespan='on', timeout_graceful_shutdown=1, "
+                'timeout_lifespan_shutdown=5))'
+            )
+            process = subprocess.Popen(
+                [sys.executable, '-c', command],
+                env=environment,
+                stderr=subprocess.PIPE,
+                pass_fds=(
+                    listener.fileno(),
+                    startup_write,
+                    request_write,
+                    cancelled_write,
+                    lifespan_write,
+                    cleanup_read,
+                ),
+                start_new_session=True,
+            )
         for fd in (
             startup_write,
             request_write,
@@ -1150,15 +1151,7 @@ async def app(scope, receive, send):
             open_fds.remove(fd)
 
         wait_for_marker(startup_read, 'lifespan startup')
-        deadline = time.monotonic() + HANG_BOUND
-        while True:
-            try:
-                request = socket.create_connection(('127.0.0.1', port), timeout=0.2)
-            except OSError:
-                if time.monotonic() >= deadline:
-                    pytest.fail('worker did not begin accepting after lifespan startup')
-                continue
-            break
+        request = socket.create_connection(('127.0.0.1', port), timeout=HANG_BOUND)
         request.sendall(b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n')
         wait_for_marker(request_read, 'request start')
 

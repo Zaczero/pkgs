@@ -237,10 +237,10 @@ async def finish_h2_connection(
 
 
 def find_free_port() -> int:
-    """Allocate a port for SUBPROCESS-spawned servers only.
+    """Pick a candidate for in-process tests requiring distinct TCP ports.
 
-    Allocate-close-rebind is inherently racy; in-process tests must bind
-    port 0 and read the kernel-assigned port back via `server_port`.
+    This cannot reserve a port across subprocess startup. Use a port-zero
+    banner or pass an open listener to subprocesses instead.
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:

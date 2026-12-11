@@ -1612,15 +1612,6 @@ async def _terminate_process(process: asyncio.subprocess.Process) -> None:
     await _wait(5)
 
 
-async def _wait_for_h2_success(
-    *,
-    port: int,
-    body: bytes,
-    timeout: float = 5.0,
-) -> None:
-    await _wait_for_h2_body(port=port, body=body, timeout=timeout)
-
-
 async def _wait_for_h2_body(
     *,
     port: int,
@@ -1660,7 +1651,9 @@ async def _wait_for_h2_body_any(
             await asyncio.sleep(0.05)
 
 
-_LISTENING_BANNER = re.compile(rb'(?:Listening on |"url":")http://127\.0\.0\.1:(\d+)')
+_LISTENING_BANNER = re.compile(
+    rb'(?:Listening on |"url":")http://127\.0\.0\.1:(\d+)(?=\D)'
+)
 
 
 async def _wait_for_listening_port(
@@ -1683,29 +1676,38 @@ async def _wait_for_listening_port(
     return await asyncio.wait_for(_read_port(), timeout=timeout)
 
 
+def _server_log_path(tmp_path: Path, module_name: str) -> Path:
+    # Keep stderr outside the watched tree: a reload must not trigger itself.
+    logs = tmp_path.with_name(f'{tmp_path.name}-logs')
+    logs.mkdir(exist_ok=True)
+    return logs / f'{module_name}.stderr'
+
+
 async def _wait_for_banner_port(
     path: Path,
     process: asyncio.subprocess.Process,
     *,
+    generation: int = 1,
     timeout: float = 30.0,
 ) -> int:
     """The port a spawned server bound, read from the banner it writes to `path`.
 
     A file rather than a pipe: a spawned server's stderr is unbounded, and a
-    pipe nobody is draining wedges the child once its buffer fills.
+    pipe nobody is draining wedges the child once its buffer fills. Each
+    reload binds port zero anew; follow the next banner, not the old port.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while True:
-        match = _LISTENING_BANNER.search(path.read_bytes())
-        if match is not None:
-            return int(match.group(1))
+        ports = _LISTENING_BANNER.findall(path.read_bytes())
+        if len(ports) >= generation:
+            return int(ports[generation - 1])
         if process.returncode is not None:
             raise AssertionError(
                 f'server exited with {process.returncode} before it announced a port'
             )
         if loop.time() >= deadline:
-            raise TimeoutError('server never announced a listening address')
+            raise TimeoutError(f'server never announced generation {generation}')
         await asyncio.sleep(0.01)
 
 
@@ -1748,12 +1750,7 @@ async def _spawn_server_process(
     if discover:
         port = 0
         if stderr is None:
-            # Beside the app directory, never inside it: `--reload` watches
-            # that tree, and a server writing its own log into it reloads on
-            # every line it prints.
-            logs = tmp_path.with_name(f'{tmp_path.name}-logs')
-            logs.mkdir(exist_ok=True)
-            banner_path = logs / f'{module_name}.stderr'
+            banner_path = _server_log_path(tmp_path, module_name)
             sink = stderr = banner_path.open('wb')
         elif stderr != asyncio.subprocess.PIPE:
             banner_path = Path(stderr.name)
@@ -3067,16 +3064,12 @@ async def test_reload_restarts_server_after_python_source_change(
             await send({'type': 'http.response.body', 'body': b'v1'})
         """,
         workers=1,
-        # A reload re-execs and binds again, so the port has to outlive it and
-        # cannot be the kernel-assigned one the first generation announced.
-        port=find_free_port(),
         extra_args=['--reload', '--app-dir', str(tmp_path)],
     )
     module_path = tmp_path / f'{module_name}.py'
 
     try:
-        await wait_for_port(port)
-        await _wait_for_h2_success(port=port, body=b'v1')
+        assert await asyncio.wait_for(h2_request(port=port), timeout=5) == (200, b'v1')
 
         module_path.write_text(
             textwrap.dedent(
@@ -3090,7 +3083,10 @@ async def test_reload_restarts_server_after_python_source_change(
         )
         os.utime(module_path, None)
 
-        await _wait_for_h2_body(port=port, body=b'v2', timeout=10)
+        port = await _wait_for_banner_port(
+            _server_log_path(tmp_path, module_name), process, generation=2, timeout=10
+        )
+        assert await asyncio.wait_for(h2_request(port=port), timeout=5) == (200, b'v2')
         assert process.returncode is None
     finally:
         await _terminate_process(process)
@@ -3100,7 +3096,7 @@ async def test_reload_coalesces_bursty_writes_into_one_restart(
     tmp_path: Path,
 ) -> None:
     module_name = 'reload_coalesce_app'
-    stderr_lines: list[bytes] = []
+    log_path = _server_log_path(tmp_path, module_name)
     process, port = await _spawn_server_process(
         tmp_path=tmp_path,
         module_name=module_name,
@@ -3110,17 +3106,12 @@ async def test_reload_coalesces_bursty_writes_into_one_restart(
             await send({'type': 'http.response.body', 'body': b'v1'})
         """,
         workers=1,
-        # The port must survive the re-exec a reload performs.
-        port=find_free_port(),
         extra_args=['--reload', '--app-dir', str(tmp_path)],
-        stderr=asyncio.subprocess.PIPE,
     )
     module_path = tmp_path / f'{module_name}.py'
-    stderr_task = asyncio.create_task(_collect_lines(process.stderr, stderr_lines))
 
     try:
-        await wait_for_port(port)
-        await _wait_for_h2_success(port=port, body=b'v1')
+        assert await asyncio.wait_for(h2_request(port=port), timeout=5) == (200, b'v1')
 
         module_path.write_text(
             textwrap.dedent(
@@ -3146,17 +3137,18 @@ async def test_reload_coalesces_bursty_writes_into_one_restart(
         )
         os.utime(module_path, None)
 
-        await _wait_for_h2_body(port=port, body=b'v3', timeout=10)
+        port = await _wait_for_banner_port(log_path, process, generation=2, timeout=10)
+        assert await asyncio.wait_for(h2_request(port=port), timeout=5) == (200, b'v3')
         await asyncio.sleep(0.3)
         assert process.returncode is None
     finally:
         await _terminate_process(process)
-        await stderr_task
 
+    stderr = log_path.read_bytes()
     assert (
-        sum(b'Reload change detected:' in line for line in stderr_lines)
-        + sum(b'Reload changes detected:' in line for line in stderr_lines)
-    ) == 1, b''.join(stderr_lines).decode(errors='replace')
+        stderr.count(b'Reload change detected:')
+        + stderr.count(b'Reload changes detected:')
+    ) == 1, stderr.decode(errors='replace')
 
 
 async def test_reuse_port_allows_overlapping_server_generations(tmp_path: Path) -> None:
@@ -3170,13 +3162,11 @@ async def test_reuse_port_allows_overlapping_server_generations(tmp_path: Path) 
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': str(os.getpid()).encode()})
     """
-    port = find_free_port()
-    gen_a, _ = await _spawn_server_process(
+    gen_a, port = await _spawn_server_process(
         tmp_path=tmp_path,
         module_name='reuse_port_app',
         module_source=module_source,
         workers=1,
-        port=port,
         extra_args=['--reuse-port'],
     )
     try:
@@ -3270,7 +3260,7 @@ async def test_sigkilled_supervisor_leaves_no_orphan_workers(
     )
     try:
         await wait_for_port(port)
-        await _wait_for_h2_success(port=port, body=b'alive')
+        await _wait_for_h2_body(port=port, body=b'alive')
         worker_pids = await _wait_for_worker_count(
             supervisor_pid=process.pid,
             count=workers,

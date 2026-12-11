@@ -27,7 +27,6 @@ if TYPE_CHECKING:
 
 from tests._support import (
     close_on_error,
-    find_free_port,
     finish_h2_connection,
     http1_request,
     proxy_v1_prefix,
@@ -36,7 +35,6 @@ from tests._support import (
     read_http1_response,
     running_server,
     server_port,
-    wait_for_port,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -1382,41 +1380,42 @@ async def test_supervisor_replacement_uses_inherited_tls_material(
         ).strip()
         + '\n'
     )
-    port = find_free_port()
     env = os.environ.copy()
     env['PYTHONPATH'] = (
         f'{tmp_path}:{env["PYTHONPATH"]}' if 'PYTHONPATH' in env else str(tmp_path)
     )
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        '-m',
-        'h2corn._server',
-        'tls_replacement_app:app',
-        '--workers',
-        '1',
-        '--port',
-        str(port),
-        '--lifespan',
-        'off',
-        '--max-requests',
-        '1',
-        '--certfile',
-        str(server_cert),
-        '--keyfile',
-        str(server_key),
-        '--cafile',
-        str(ca_cert),
-        '--client-cert-mode',
-        'required',
-        env=env,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=True,
-    )
     context = client_context(ca_cert, certfile=client_cert, keyfile=client_key)
+    with socket.create_server(('127.0.0.1', 0)) as listener:
+        port = listener.getsockname()[1]
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            '-m',
+            'h2corn._server',
+            'tls_replacement_app:app',
+            '--workers',
+            '1',
+            '--bind',
+            f'fd://{listener.fileno()}',
+            '--lifespan',
+            'off',
+            '--max-requests',
+            '1',
+            '--certfile',
+            str(server_cert),
+            '--keyfile',
+            str(server_key),
+            '--cafile',
+            str(ca_cert),
+            '--client-cert-mode',
+            'required',
+            env=env,
+            pass_fds=(listener.fileno(),),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
     try:
         deadline = asyncio.get_running_loop().time() + 10
-        await wait_for_port(port, timeout=10)
         first = asyncio.create_task(tls_http1_request(port, context))
         while not first_entered.exists():
             assert process.returncode is None, (
