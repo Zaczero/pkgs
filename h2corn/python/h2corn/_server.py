@@ -1029,7 +1029,6 @@ class Server:
                 generation,
                 listeners,
                 prepared_application=lifespan,
-                drain_complete_trigger=drain_complete_trigger,
                 retire_trigger=retire_trigger,
                 ready_trigger=ready_trigger,
                 quiesce_fd=quiesce_fd,
@@ -1042,11 +1041,11 @@ class Server:
             self._finish_returned(generation, exc)
             raise
         finally:
-            # Native drain is complete: every request has released the
-            # application, so lifespan shutdown can close what startup opened.
-            # A supervised worker reports this exact boundary before starting
-            # lifespan shutdown, so the supervisor can give that separate
-            # phase its own hard-stop deadline.
+            # Native serving has released both requests and secondary loops.
+            # Secondary shutdown shares the supervisor's request and cleanup
+            # budget; only primary shutdown gets a fresh deadline.
+            if drain_complete_trigger is not None:
+                drain_complete_trigger()
             await lifespan.stop(shutdown_timeout)
 
     async def _run_primary_startup(
@@ -1134,7 +1133,6 @@ class Server:
         listeners: Sequence[ListenerLease],
         *,
         prepared_application: PreparedApplication,
-        drain_complete_trigger: Callable[[], None] | None,
         retire_trigger: Callable[[], None] | None,
         ready_trigger: Callable[[], None] | None,
         quiesce_fd: int | None,
@@ -1202,15 +1200,11 @@ class Server:
         drain_expires_at: float | None = None
         requests_drained = False
 
-        def mark_drained(error: BaseException | None) -> None:
+        def mark_requests_drained(error: BaseException | None) -> None:
             nonlocal requests_drained
-            if requests_drained:
-                return
             requests_drained = True
             if error is not None:
                 self._finish_returned(generation, error)
-            if drain_complete_trigger is not None:
-                drain_complete_trigger()
 
         try:
             # Native duplication is synchronous. Keep the leases alive while
@@ -1224,7 +1218,7 @@ class Server:
                 _mark_started,
                 quiesce_fd,
                 worker_max_requests=worker_max_requests,
-                drain_trigger=mark_drained,
+                drain_trigger=mark_requests_drained,
             )
             native_serve = asyncio.ensure_future(native_result)
             while True:
@@ -1291,7 +1285,6 @@ class Server:
                     continue
         finally:
             try:
-                mark_drained(None)
                 await cancel_task(shutdown_task)
             finally:
                 with self._state_lock:

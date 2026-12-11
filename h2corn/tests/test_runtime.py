@@ -25,6 +25,7 @@ from tests._support import (
     HANG_BOUND,
     assert_serve_reusable,
     find_free_port,
+    gil_is_disabled,
     h2_request,
     http1_request,
     open_fd_count,
@@ -1094,6 +1095,44 @@ async def test_worker_fds_success_releases_transferred_descriptors(monkeypatch) 
     finally:
         listener_peer.close()
         quiesce_peer.close()
+
+
+@pytest.mark.skipif(not gil_is_disabled(), reason='requires a private secondary loop')
+async def test_worker_notifies_supervisor_before_primary_shutdown() -> None:
+    from h2corn._lib import prepare_config
+
+    primary = asyncio.get_running_loop()
+    secondary_stopped = threading.Event()
+    phases: list[tuple[str, bool]] = []
+
+    async def app(_scope, receive, send):
+        assert (await receive())['type'] == 'lifespan.startup'
+        await send({'type': 'lifespan.startup.complete'})
+        assert (await receive())['type'] == 'lifespan.shutdown'
+        is_primary = asyncio.get_running_loop() is primary
+        if is_primary:
+            phases.append(('primary shutdown', secondary_stopped.is_set()))
+        await send({'type': 'lifespan.shutdown.complete'})
+        if not is_primary:
+            secondary_stopped.set()
+
+    def notify_supervisor() -> None:
+        phases.append(('supervisor notification', secondary_stopped.is_set()))
+
+    config = Config(loop_threads=2, lifespan='on', access_log=False)
+    prepared = prepare_config(config)
+    server = Server(app, config)
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        await server._serve_worker_fds(
+            [listener.detach()],
+            ready_trigger=server.shutdown,
+            drain_complete_trigger=notify_supervisor,
+            prepared_config=prepared,
+        )
+
+    assert phases == [('supervisor notification', True), ('primary shutdown', True)]
 
 
 async def test_worker_startup_failure_releases_owned_resources_once(

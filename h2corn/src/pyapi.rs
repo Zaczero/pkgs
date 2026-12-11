@@ -954,9 +954,9 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
     // acknowledging completion.
     app.wait_for_scoped_owners().await;
     crate::log::flush_log_sink();
-    // A secondary lifespan may outlive its public timeout. Switch the
-    // supervisor and embedded deadlines before entering that phase, not
-    // when its loop can finally be destroyed. Preserve an earlier failure.
+    // Let embedded serve distinguish a drained request budget from pending
+    // secondary lifespan cleanup, which can outlive its public timeout.
+    // Preserve an earlier failure.
     if let Some(trigger) = drain_trigger {
         result = call_awaitable(Arc::clone(&main_shard), move |py, shard| {
             let result = result.into_pyresult();
