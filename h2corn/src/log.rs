@@ -455,6 +455,7 @@ mod observe_tests {
         log.observe(&ResponseAction::Start {
             start: start(status_code::OK),
             expects_trailers: false,
+            measured_length: None,
         });
         assert_eq!(log.status, Some(status_code::OK));
         assert_eq!(log.response_body_bytes, 0);
@@ -526,6 +527,7 @@ mod observe_tests {
         log.observe(&ResponseAction::Start {
             start: start(status_code::OK),
             expects_trailers: false,
+            measured_length: None,
         });
         log.observe(&ResponseAction::Body(ResponseBody::new(
             PayloadBytes::from(Bytes::from_static(b"partial")),

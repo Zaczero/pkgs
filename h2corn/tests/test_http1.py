@@ -649,16 +649,22 @@ async def test_http1_connection_recovers_after_client_closes_mid_header() -> Non
     assert trailers == []
 
 
-async def test_http1_pathsend_and_trailers(tmp_path: Path) -> None:
+@pytest.mark.parametrize('declared', [None, b'1'])
+async def test_http1_pathsend_and_trailers(
+    tmp_path: Path, declared: bytes | None
+) -> None:
     file_path = tmp_path / 'download.txt'
     payload = b'http1-pathsend'
     file_path.write_bytes(payload)
 
     async def app(scope, receive, send):
+        headers = [(b'content-type', b'text/plain')]
+        if declared is not None:
+            headers.append((b'content-length', declared))
         await send({
             'type': 'http.response.start',
             'status': 200,
-            'headers': [(b'content-type', b'text/plain')],
+            'headers': headers,
             'trailers': True,
         })
         await send({'type': 'http.response.pathsend', 'path': str(file_path)})
@@ -682,6 +688,8 @@ async def test_http1_pathsend_and_trailers(tmp_path: Path) -> None:
 
     assert status == 200
     assert headers[b'content-type'] == b'text/plain'
+    assert headers[b'transfer-encoding'] == b'chunked'
+    assert b'content-length' not in headers
     assert body == payload
     assert trailers == [(b'x-finished', b'yes')]
 
@@ -2219,7 +2227,7 @@ async def test_suppressed_pathsend_with_trailers_writes_no_body_framing(
         await send({
             'type': 'http.response.start',
             'status': status,
-            'headers': [(b'trailer', b'x-finished')],
+            'headers': [(b'content-length', b'42'), (b'trailer', b'x-finished')],
             'trailers': True,
         })
         await send({'type': 'http.response.pathsend', 'path': str(tmp_path / target)})

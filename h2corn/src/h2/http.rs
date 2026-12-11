@@ -401,13 +401,19 @@ fn append_response_action(
                 &config.response_headers,
             );
         },
-        ResponseAction::Start { mut start, .. } => {
+        ResponseAction::Start {
+            mut start,
+            measured_length,
+            ..
+        } => {
             if start.status() == status_code::UPGRADE_REQUIRED {
                 return HttpResponseError::Http2UpgradeUnsupported.err();
             }
-            // HTTP/2 frames trailers in their own HEADERS frame, so a declared
-            // content-length stays: it describes the body either way.
-            let _declared_length = start.prepare_streaming(&config.response_headers, false);
+            // HTTP/2 frames trailers separately, so a measured body can still
+            // advertise its exact length. Ordinary streams keep their checked
+            // declaration, if any.
+            let length = measured_length.or_else(|| start.declared_content_length());
+            start.prepare_final(&config.response_headers, length);
             start.strip_http2_only_fields();
             let (status, headers) = start.into_status_headers();
             commands.push_back(WriterCommand::SendHeaders {

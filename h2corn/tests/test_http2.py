@@ -38,7 +38,8 @@ async def h2_request_with_headers(
     port: int | None = None,
     method: str = 'GET',
     path: str = '/',
-) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+    extra_headers: tuple[tuple[bytes, bytes], ...] = (),
+) -> tuple[int, list[tuple[bytes, bytes]], bytes, list[tuple[bytes, bytes]]]:
     reader, writer, conn, authority = await open_h2_connection(host=host, port=port)
     try:
         stream_id = conn.get_next_available_stream_id()
@@ -49,6 +50,7 @@ async def h2_request_with_headers(
                 (b':scheme', b'http'),
                 (b':authority', authority),
                 (b':path', path.encode()),
+                *extra_headers,
             ],
             end_stream=True,
         )
@@ -58,6 +60,7 @@ async def h2_request_with_headers(
         status = None
         response_headers: list[tuple[bytes, bytes]] = []
         response_body = bytearray()
+        response_trailers: list[tuple[bytes, bytes]] = []
 
         while True:
             data = await asyncio.wait_for(reader.read(65535), timeout=5)
@@ -71,6 +74,10 @@ async def h2_request_with_headers(
                         for (name, value) in event.headers
                         if name != b':status'
                     ]
+                elif isinstance(event, h2.events.TrailersReceived):
+                    response_trailers.extend(event.headers)
+                elif isinstance(event, h2.events.StreamReset):
+                    pytest.fail(f'unexpected stream reset: {event.error_code}')
                 elif isinstance(event, h2.events.DataReceived):
                     response_body.extend(event.data)
                     conn.acknowledge_received_data(
@@ -83,7 +90,12 @@ async def h2_request_with_headers(
                         writer.write(pending)
                         await writer.drain()
                     assert status is not None
-                    return status, response_headers, bytes(response_body)
+                    return (
+                        status,
+                        response_headers,
+                        bytes(response_body),
+                        response_trailers,
+                    )
             pending = conn.data_to_send()
             if pending:
                 writer.write(pending)
@@ -106,7 +118,7 @@ async def test_http2_response_defaults_apply_to_normal_app_responses() -> None:
         response_headers=('x-extra: works',),
     )
     async with running_server(app, config) as server:
-        status, response_headers, body = await asyncio.wait_for(
+        status, response_headers, body, _trailers = await asyncio.wait_for(
             h2_request_with_headers(port=server_port(server)),
             timeout=5,
         )
@@ -148,7 +160,7 @@ async def test_http2_empty_response_content_length(
         await send({'type': 'http.response.body', 'body': b''})
 
     async with running_server(app, Config(port=0)) as server:
-        response_status, response_headers, body = await asyncio.wait_for(
+        response_status, response_headers, body, _trailers = await asyncio.wait_for(
             h2_request_with_headers(port=server_port(server), method=method), timeout=5
         )
 
@@ -1357,7 +1369,7 @@ async def test_http_response_pathsend_synthesizes_content_length_when_missing(
 
     config = Config(port=0)
     async with running_server(app, config) as server:
-        status, headers, body = await asyncio.wait_for(
+        status, headers, body, _trailers = await asyncio.wait_for(
             h2_request_with_headers(port=server_port(server)),
             timeout=5,
         )
@@ -1387,7 +1399,7 @@ async def test_http_response_pathsend_replaces_wrong_content_length(
 
     config = Config(port=0)
     async with running_server(app, config) as server:
-        status, headers, body = await asyncio.wait_for(
+        status, headers, body, _trailers = await asyncio.wait_for(
             h2_request_with_headers(port=server_port(server)),
             timeout=5,
         )
@@ -1544,7 +1556,7 @@ async def test_http_response_pathsend_follows_symlink_to_regular_file(
 
     config = Config(port=0)
     async with running_server(app, config) as server:
-        status, headers, body = await asyncio.wait_for(
+        status, headers, body, _trailers = await asyncio.wait_for(
             h2_request_with_headers(port=server_port(server)),
             timeout=5,
         )
@@ -1611,11 +1623,12 @@ async def test_http_response_pathsend_sendfile_tier_delivers_byte_identical(
     assert body == payload
 
 
+@pytest.mark.parametrize('payload', [b'file contents', b''])
 async def test_h2_head_pathsend_synthesizes_content_length_and_keeps_empty_body(
     tmp_path: Path,
+    payload: bytes,
 ) -> None:
     file_path = tmp_path / 'head-h2-pathsend.txt'
-    payload = b'head body should stay hidden in http2 too'
     file_path.write_bytes(payload)
 
     async def app(scope, receive, send):
@@ -1624,7 +1637,7 @@ async def test_h2_head_pathsend_synthesizes_content_length_and_keeps_empty_body(
 
     config = Config(port=0)
     async with running_server(app, config) as server:
-        status, headers, body = await asyncio.wait_for(
+        status, headers, body, _trailers = await asyncio.wait_for(
             h2_request_with_headers(port=server_port(server), method='HEAD'),
             timeout=5,
         )
@@ -1681,25 +1694,26 @@ async def test_h2_suppressed_pathsend_discards_declared_trailers(
     assert trailers == []
 
 
+@pytest.mark.parametrize('declared', [None, b'7', b'3', b'11'])
 async def test_http_response_pathsend_can_be_followed_by_trailers(
     tmp_path: Path,
+    declared: bytes | None,
 ) -> None:
     extensions = None
     file_path = tmp_path / 'trailers.bin'
-    payload = b'pathsend-with-trailers'
+    payload = b'payload'
     file_path.write_bytes(payload)
 
     async def app(scope, receive, send):
         nonlocal extensions
         extensions = scope['extensions']
+        headers = [(b'trailer', b'x-finished')]
+        if declared is not None:
+            headers.append((b'content-length', declared))
         await send({
             'type': 'http.response.start',
             'status': 200,
-            'headers': [
-                (b'content-type', b'application/octet-stream'),
-                (b'content-length', str(len(payload)).encode()),
-                (b'trailer', b'x-finished'),
-            ],
+            'headers': headers,
             'trailers': True,
         })
         await send({'type': 'http.response.pathsend', 'path': str(file_path)})
@@ -1710,10 +1724,10 @@ async def test_http_response_pathsend_can_be_followed_by_trailers(
 
     config = Config(port=0)
     async with running_server(app, config) as server:
-        status, body, trailers = await asyncio.wait_for(
-            h2_request_details(
+        status, headers, body, trailers = await asyncio.wait_for(
+            h2_request_with_headers(
                 port=server_port(server),
-                extra_headers=[(b'te', b'trailers')],
+                extra_headers=((b'te', b'trailers'),),
             ),
             timeout=5,
         )
@@ -1727,6 +1741,7 @@ async def test_http_response_pathsend_can_be_followed_by_trailers(
         expected['http.response.zerocopysend'] = {}
     assert extensions == expected
     assert status == 200
+    assert dict(headers)[b'content-length'] == b'7'
     assert body == payload
     assert trailers == [(b'x-finished', b'yes')]
 

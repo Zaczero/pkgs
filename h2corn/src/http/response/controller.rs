@@ -88,8 +88,12 @@ impl SuppressedLengthMode {
     /// being described. A nonempty body gives us a length to infer, but an
     /// empty body may just mean the application already suppressed it.
     fn described_len(self, declared: Option<usize>, len: usize) -> Option<usize> {
+        self.content_length(declared.or_else(|| (len != 0).then_some(len)))
+    }
+
+    const fn content_length(self, representation: Option<usize>) -> Option<usize> {
         match self {
-            Self::Described => declared.or((len != 0).then_some(len)),
+            Self::Described => representation,
             Self::Absent => None,
             Self::Zero => Some(0),
         }
@@ -299,6 +303,7 @@ impl ResponseController {
                 actions.push(actions::ResponseAction::Start {
                     start,
                     expects_trailers,
+                    measured_length: None,
                 });
                 if let Some(action) = payload.into_streaming_action() {
                     actions.push(action);
@@ -390,6 +395,7 @@ impl ResponseController {
             actions.push(actions::ResponseAction::Start {
                 start,
                 expects_trailers: true,
+                measured_length: None,
             });
             ResponseState::waiting_for_trailers()
         } else {
@@ -415,24 +421,19 @@ impl ResponseController {
         };
         let expects_trailers = started.expects_trailers;
 
+        // Pathsend is the whole representation, not a stream prefix. Its
+        // measured length (including zero) supersedes a stale declaration.
         if let ResponsePayload::Suppressed(mode) = payload {
-            let content_length = mode.described_len(start.declared_content_length(), len);
+            let content_length = mode.content_length(Some(len));
             self.state = finish_suppressed(actions, start, content_length, expects_trailers);
             return Ok(());
         }
 
         if expects_trailers {
-            if let Some(expected) = start.declared_content_length() {
-                let mut check = StreamLengthCheck { expected, sent: 0 };
-                if let Err(err) = check.record(len, false) {
-                    actions.push(actions::ResponseAction::AbortIncomplete);
-                    self.state = ResponseState::Aborted;
-                    return Err(err);
-                }
-            }
             actions.push(actions::ResponseAction::Start {
                 start,
                 expects_trailers: true,
+                measured_length: Some(len),
             });
             match source {
                 http::pathsend::PathSource::Buffered(data) => {

@@ -280,6 +280,7 @@ impl H1ResponseState {
             ResponseAction::Start {
                 mut start,
                 expects_trailers,
+                ..
             } => {
                 let directive = start.directive();
                 self.close_after |= directive == ResponseConnectionDirective::Close;

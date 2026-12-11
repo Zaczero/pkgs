@@ -331,14 +331,13 @@ impl ResponseStart {
         }
     }
 
-    /// Settle the framing of an indeterminate-length response.
+    /// Settle the framing of an HTTP/1 streaming response.
     ///
     /// `expects_trailers` carries an HTTP/1.1-only rule: RFC 9110 6.5.1 allows
     /// a trailer section only under a framing that supports one, and in
     /// HTTP/1.1 that is chunked. Honouring a declared length here would frame
     /// the body by length and leave the chunked terminator to be read as the
-    /// start-line of the next response on a keep-alive connection. HTTP/2
-    /// frames trailers itself and passes `false`.
+    /// start-line of the next response on a keep-alive connection.
     pub(crate) fn prepare_streaming(
         &mut self,
         config: &ResponseHeaderConfig,
@@ -380,6 +379,9 @@ pub(crate) enum ResponseAction {
         /// The response will end with a trailer section, which HTTP/1.1 can
         /// only frame as chunked.
         expects_trailers: bool,
+        /// A whole pathsend file is measured before the headers are committed,
+        /// even when the response stays open for trailers.
+        measured_length: Option<usize>,
     },
     Body(ResponseBody),
     File(FileSegment),
