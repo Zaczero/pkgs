@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-import importlib
 import importlib.util
 import json
 import os
@@ -12,23 +11,16 @@ import sys
 import time
 from pathlib import Path
 
+import bench as _bench
+import benchmark_runtime
 import pytest
 
-_BENCHES = Path(__file__).resolve().parents[2] / 'benches'
-_DRIVERS = _BENCHES / 'drivers'
-_SUPPORT = _BENCHES / 'support'
-for _path in (_SUPPORT, _DRIVERS):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-
-import benchmark_runtime  # ruff: ignore[module-import-not-at-top-of-file]
-
-from tests.tooling._bench_support import (  # ruff: ignore[module-import-not-at-top-of-file]
+from tests.tooling._bench_support import (
     HASH,
     producer,
 )
 
-_bench = importlib.import_module('bench')
+_BENCHES = Path(__file__).resolve().parents[2] / 'benches'
 _CASE_PATH = _BENCHES / 'cases' / 'case_resource_tail.py'
 _case_spec = importlib.util.spec_from_file_location('case_resource_tail', _CASE_PATH)
 assert _case_spec is not None and _case_spec.loader is not None

@@ -287,7 +287,7 @@ async def grpclib_server(work: Work, listener: socket.socket) -> Any:
 
     class Codec(CodecBase):
         @property
-        def __content_subtype__(self) -> str:  # ruff: ignore[bad-dunder-method-name] -- grpclib's public codec protocol.
+        def __content_subtype__(self) -> str:
             return 'proto'
 
         def encode(self, message: Any, message_type: Any) -> bytes:
@@ -317,7 +317,7 @@ async def grpclib_server(work: Work, listener: socket.socket) -> Any:
                 await responses.aclose()
             await stream.send_trailing_metadata(metadata=(('x-bench-finished', 'yes'),))
 
-        def __mapping__(self) -> dict[str, Any]:  # ruff: ignore[bad-dunder-method-name] -- grpclib's service registration protocol.
+        def __mapping__(self) -> dict[str, Any]:
             return {
                 f'/{SERVICE}/GetNote': Handler(
                     self.unary, Cardinality.UNARY_UNARY, GetNoteRequest, Note

@@ -32,9 +32,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# `cargo` and `ruff` are system tools; every other step runs under this interpreter.
-SYSTEM_TOOLS = frozenset({'cargo', 'ruff'})
-
 FIXES: tuple[tuple[str, ...], ...] = (
     (
         'cargo',
@@ -48,8 +45,8 @@ FIXES: tuple[tuple[str, ...], ...] = (
         'gometry',
     ),
     ('cargo', 'fmt', '--package', 'gometry'),
-    ('ruff', 'check', '--fix', '--quiet', '.'),
-    ('ruff', 'format', '--quiet', '.'),
+    ('-m', 'ruff', 'check', '--fix', '--quiet', '.'),
+    ('-m', 'ruff', 'format', '--quiet', '.'),
 )
 
 GENERATE_STUBS = (
@@ -122,8 +119,8 @@ CI_TYPE_CHECKS = (
 )
 
 CHECKS: tuple[Check, ...] = (
-    Check(('ruff', 'check', '.'), CheckCategory.LOCAL),
-    Check(('ruff', 'format', '--check', '.'), CheckCategory.LOCAL),
+    Check(('-m', 'ruff', 'check', '.'), CheckCategory.LOCAL),
+    Check(('-m', 'ruff', 'format', '--check', '.'), CheckCategory.LOCAL),
     Check(
         ('cargo', 'fmt', '--package', 'gometry', '--', '--check'),
         CheckCategory.LOCAL,
@@ -224,15 +221,12 @@ def run(
             interpreter_bin,
             child_environment.get('PATH', ''),
         ))
-    if arguments[0] == 'cargo':
+        command = _runtime_command(arguments)
+    elif arguments[0] == 'cargo':
         child_environment['PYO3_PYTHON'] = sys.executable
-    command = (
-        _runtime_command(arguments)
-        if runtime_consumer
-        else [sys.executable, *arguments]
-        if arguments[0] not in SYSTEM_TOOLS
-        else list(arguments)
-    )
+        command = list(arguments)
+    else:
+        command = [sys.executable, *arguments]
     try:
         # Stub generation reports progress; --prepare reserves stdout for its path.
         result = subprocess.run(
@@ -277,7 +271,7 @@ def _prepare_runtime() -> tuple[dict[str, object], dict[str, str]] | None:
         _report_failure(' '.join(GENERATE_STUBS))
         return None
     if not run(
-        ('ruff', 'format', '--quiet', 'python/gometry/_lib.pyi'),
+        ('-m', 'ruff', 'format', '--quiet', 'python/gometry/_lib.pyi'),
         environment=environment,
     ):
         _report_failure('format generated _lib.pyi')

@@ -7,23 +7,20 @@ from typing import Any
 import h2corn
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from bench.report import (  # ruff: ignore[module-import-not-at-top-of-file]
-    render_accessible_results,
-)
-from tools.docs.check import (  # ruff: ignore[module-import-not-at-top-of-file]
+from bench.report import render_accessible_results
+from tools.docs.check import (
     _Anchors,
     check_api,
     check_benchmark_results,
     check_configuration,
 )
-from tools.docs.config_reference import (  # ruff: ignore[module-import-not-at-top-of-file]
+from tools.docs.config_reference import (
     format_type,
     python_input_type,
     stored_type,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _rendered_configuration() -> dict[str, _Anchors]:

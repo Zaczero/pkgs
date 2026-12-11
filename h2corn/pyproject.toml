@@ -79,7 +79,7 @@ dev = [
   "properdocs>=1.6",
   "pymdown-extensions>=10.7",
   "pyo3stubs",
-  "ruff>=0.11",
+  "ruff>=0.17.7",
 ]
 
 # Native parser dependencies in dev do not have free-threaded builds.

@@ -17,30 +17,31 @@ if sysconfig.get_config_var('Py_GIL_DISABLED'):
 grpc = pytest.importorskip('grpc')
 pytest.importorskip('connectrpc')
 
-from asgi_lifespan import (  # ruff: ignore[module-import-not-at-top-of-file]
+# ruff: disable[module-import-not-at-top-of-file] - Optional bindings must follow the skips.
+from asgi_lifespan import (
     LifespanManager,
 )
-from connectrpc.code import Code  # ruff: ignore[module-import-not-at-top-of-file]
-from connectrpc.errors import (  # ruff: ignore[module-import-not-at-top-of-file]
+from connectrpc.code import Code
+from connectrpc.errors import (
     ConnectError,
 )
-from h2corn import Config, Server  # ruff: ignore[module-import-not-at-top-of-file]
-from starlette.applications import (  # ruff: ignore[module-import-not-at-top-of-file]
+from h2corn import Config, Server
+from starlette.applications import (
     Starlette,
 )
-from starlette.responses import (  # ruff: ignore[module-import-not-at-top-of-file]
+from starlette.responses import (
     PlainTextResponse,
 )
-from starlette.routing import (  # ruff: ignore[module-import-not-at-top-of-file]
+from starlette.routing import (
     Mount,
     Route,
 )
 
-from examples.grpc.gen.h2corn.interop.v1.notebook_connect import (  # ruff: ignore[module-import-not-at-top-of-file]
+from examples.grpc.gen.h2corn.interop.v1.notebook_connect import (
     NotebookService,
     NotebookServiceASGIApplication,
 )
-from examples.grpc.gen.h2corn.interop.v1.notebook_pb import (  # ruff: ignore[module-import-not-at-top-of-file]
+from examples.grpc.gen.h2corn.interop.v1.notebook_pb import (
     Edit,
     EditAck,
     GetNoteRequest,
@@ -49,10 +50,10 @@ from examples.grpc.gen.h2corn.interop.v1.notebook_pb import (  # ruff: ignore[mo
     NoteRevision,
     UploadSummary,
 )
-from examples.grpc.gen.h2corn.interop.v1.notebook_pb_grpc import (  # ruff: ignore[module-import-not-at-top-of-file]
+from examples.grpc.gen.h2corn.interop.v1.notebook_pb_grpc import (
     NotebookServiceClient,
 )
-from tests._support import (  # ruff: ignore[module-import-not-at-top-of-file]
+from tests._support import (
     HANG_BOUND,
     http1_request,
     running_server,
@@ -60,10 +61,12 @@ from tests._support import (  # ruff: ignore[module-import-not-at-top-of-file]
     stop_serving,
     wait_for_server,
 )
-from tests.test_tls import (  # ruff: ignore[module-import-not-at-top-of-file]
+from tests.test_tls import (
     write_mutual_tls_certs,
     write_self_signed_cert,
 )
+
+# ruff: enable[module-import-not-at-top-of-file]
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable

@@ -13,14 +13,15 @@ from typing import Any
 import pytest
 import yaml
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import ci_lib  # ruff: ignore[module-import-not-at-top-of-file]
-import distribution_metadata  # ruff: ignore[module-import-not-at-top-of-file]
-import plan  # ruff: ignore[module-import-not-at-top-of-file]
-import test_python  # ruff: ignore[module-import-not-at-top-of-file]
-import test_python_batch  # ruff: ignore[module-import-not-at-top-of-file]
+import ci_lib
+import distribution_metadata
+import plan
+import test_python
+import test_python_batch
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 FAKE_UV_CATALOG: list[dict[str, Any]] = [
     *[

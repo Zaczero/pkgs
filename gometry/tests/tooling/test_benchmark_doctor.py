@@ -5,23 +5,12 @@ from __future__ import annotations
 import hashlib
 import importlib
 import importlib.util
-import sys
 from pathlib import Path
 
+import _artifact_common as artifact_common
+import artifact_content
+import bench_doctor as doctor
 import pytest
-
-from tests._support import GOMETRY_ROOT
-
-_DRIVERS = Path(__file__).resolve().parents[2] / 'benches' / 'drivers'
-if str(_DRIVERS) not in sys.path:
-    sys.path.insert(0, str(_DRIVERS))
-_TOOLS = GOMETRY_ROOT / 'tools'
-if str(_TOOLS) not in sys.path:
-    sys.path.insert(0, str(_TOOLS))
-
-import _artifact_common as artifact_common  # ruff: ignore[module-import-not-at-top-of-file]
-import artifact_content  # ruff: ignore[module-import-not-at-top-of-file]
-import bench_doctor as doctor  # ruff: ignore[module-import-not-at-top-of-file]
 
 
 def _release_build_info(source_inputs_sha256: str) -> dict[str, object]:

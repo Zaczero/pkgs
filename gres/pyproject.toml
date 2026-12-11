@@ -50,7 +50,7 @@ pgo = []  # Training and installed-wheel checks use only the driver's runtime de
 docs = [
   "markdownify>=1; python_full_version >= '3.11.5'",
   "mkdocs-material>=9.7.7", "mkdocstrings[python]>=0.27", "properdocs>=1.6",
-  "ruff>=0.11",
+  "ruff>=0.17.7",
 ]
 # Native parser dependencies in dev do not have free-threaded builds.
 freethreaded = [

@@ -1,4 +1,4 @@
-"""Private artifact records for native runtime-admission tests."""
+"""Checkout imports and private artifact records for tooling tests."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import importlib.metadata
 import json
 import os
 import shutil
+import sys
 import zipfile
 from pathlib import Path
 
@@ -23,6 +24,14 @@ from tests.tooling._wheel_support import (
 )
 
 GOMETRY_ROOT = Path(__file__).resolve().parents[2]
+_BENCHES = GOMETRY_ROOT / 'benches'
+
+# The parent conftest sets up tools. Add the import roots for benchmark
+# scripts here so they resolve from this checkout even in single-file runs.
+for _directory in ('support', 'python', 'drivers'):
+    _path = str(_BENCHES / _directory)
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 
 @pytest.fixture(scope='session')

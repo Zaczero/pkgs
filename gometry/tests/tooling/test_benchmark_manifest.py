@@ -11,24 +11,16 @@ import sys
 import venv
 from pathlib import Path
 
+import _bench_pairs
+import _bench_registry
+import bench as _bench_driver
 import gometry
 import pytest
 
 _BENCHES = Path(__file__).resolve().parents[2] / 'benches'
 GOMETRY_ROOT = _BENCHES.parent
-_SUPPORT = _BENCHES / 'support'
 _PYTHON = _BENCHES / 'python'
-for _path in (_SUPPORT, _PYTHON):
-    path_s = str(_path)
-    if path_s not in sys.path:
-        sys.path.insert(0, path_s)
 _DRIVERS = _BENCHES / 'drivers'
-if str(_DRIVERS) not in sys.path:
-    sys.path.insert(0, str(_DRIVERS))
-
-_bench_pairs = importlib.import_module('_bench_pairs')
-_bench_registry = importlib.import_module('_bench_registry')
-_bench_driver = importlib.import_module('bench')
 
 DOMAIN_ORDER = _bench_registry.DOMAIN_ORDER
 RELEASE = _bench_registry.RELEASE

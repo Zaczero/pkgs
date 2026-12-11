@@ -9,11 +9,10 @@ from typing import Any
 
 import mkdocs_gen_files
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from h2corn._cli import build_parser  # ruff: ignore[module-import-not-at-top-of-file]
-from h2corn._config import (  # ruff: ignore[module-import-not-at-top-of-file]
+from h2corn._cli import build_parser
+from h2corn._config import (
     OPTION_GROUPS,
     UNSET_ENV_VAR,
     Config,
@@ -24,7 +23,7 @@ from h2corn._config import (  # ruff: ignore[module-import-not-at-top-of-file]
     unsettable_options,
 )
 
-from tools.docs.config_reference import (  # ruff: ignore[module-import-not-at-top-of-file]
+from tools.docs.config_reference import (
     format_type,
     python_constructor_description,
     python_input_type,

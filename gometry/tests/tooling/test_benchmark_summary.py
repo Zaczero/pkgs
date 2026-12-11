@@ -7,25 +7,18 @@ import dataclasses
 import hashlib
 import json
 import statistics
-import sys
 from pathlib import Path
 
+import benchmark_observation as bo
+import benchmark_runtime
 import pytest
-from benchroom.sampling import SamplingPolicy, assess_ratios
-
-_BENCHES = Path(__file__).resolve().parents[2] / 'benches'
-for _path in (_BENCHES / 'support',):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-
-import benchmark_observation as bo  # ruff: ignore[module-import-not-at-top-of-file]
-import benchmark_runtime  # ruff: ignore[module-import-not-at-top-of-file]
-import summarize_bench as sb  # ruff: ignore[module-import-not-at-top-of-file]
-from _bench_registry import (  # ruff: ignore[module-import-not-at-top-of-file]
+import summarize_bench as sb
+from _bench_registry import (
     paired_block_identity,
 )
+from benchroom.sampling import SamplingPolicy, assess_ratios
 
-from tests.tooling._bench_support import (  # ruff: ignore[module-import-not-at-top-of-file]
+from tests.tooling._bench_support import (
     producer,
 )
 

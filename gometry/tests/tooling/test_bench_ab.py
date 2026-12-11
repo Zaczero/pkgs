@@ -14,13 +14,9 @@ from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import benchmark_runtime
 import pytest
-
-GOMETRY_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(GOMETRY_ROOT / 'benches' / 'support'))
-sys.path.insert(0, str(GOMETRY_ROOT / 'tools'))
-import benchmark_runtime  # ruff: ignore[module-import-not-at-top-of-file]
-from benchmark_observation import (  # ruff: ignore[module-import-not-at-top-of-file]
+from benchmark_observation import (
     make_observation,
     validate_observation,
 )
@@ -28,20 +24,18 @@ from benchmark_observation import (  # ruff: ignore[module-import-not-at-top-of-
 if TYPE_CHECKING:
     from tests.tooling._wheel_support import RuntimeFixture
 
+GOMETRY_ROOT = Path(__file__).resolve().parents[2]
+
 
 def _module():
     path = GOMETRY_ROOT / 'benches' / 'drivers' / 'bench_ab.py'
     name = 'gometry_bench_ab_typed_test'
-    sys.path.insert(0, str(path.parent))
-    try:
-        spec = importlib.util.spec_from_file_location(name, path)
-        assert spec and spec.loader
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        sys.path.pop(0)
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def _observation(bench_ab, metric: str, value: float) -> dict[str, Any]:

@@ -1,6 +1,5 @@
 """Release sampling decisions exercised through the benchmark driver."""
 
-# ruff: file-ignore[module-import-not-at-top-of-file] - Select checkout tooling before importing it.
 from __future__ import annotations
 
 import dataclasses
@@ -10,20 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import pytest
-
-GOMETRY_ROOT = Path(__file__).resolve().parents[2]
-_BENCHES = GOMETRY_ROOT / 'benches'
-for _path in (
-    _BENCHES / 'drivers',
-    _BENCHES / 'python',
-    _BENCHES / 'support',
-    GOMETRY_ROOT / 'tools',
-):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-
 import bench as bench_driver
+import pytest
 from _bench_registry import RELEASE_OPERATIONS
 from benchmark_evidence import compact_artifact
 from benchmark_observation import make_observation

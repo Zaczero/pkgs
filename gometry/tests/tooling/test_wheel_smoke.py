@@ -19,30 +19,24 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import _artifact_common as artifact_common
+import artifact_content
+import benchmark_runtime
 import pytest
+import quality_runtime
+import release_artifact
+import runtime_artifact
+import sanitizers
+import source_artifact
 
-GOMETRY_ROOT = Path(__file__).resolve().parents[2]
-TOOLS = GOMETRY_ROOT / 'tools'
-BENCHMARK_SUPPORT = GOMETRY_ROOT / 'benches' / 'support'
-for _path in (TOOLS, BENCHMARK_SUPPORT):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-
-import _artifact_common as artifact_common  # ruff: ignore[module-import-not-at-top-of-file]
-import artifact_content  # ruff: ignore[module-import-not-at-top-of-file]
-import benchmark_runtime  # ruff: ignore[module-import-not-at-top-of-file]
-import quality_runtime  # ruff: ignore[module-import-not-at-top-of-file]
-import release_artifact  # ruff: ignore[module-import-not-at-top-of-file]
-import runtime_artifact  # ruff: ignore[module-import-not-at-top-of-file]
-import sanitizers  # ruff: ignore[module-import-not-at-top-of-file]
-import source_artifact  # ruff: ignore[module-import-not-at-top-of-file]
-
-from tests.tooling._wheel_support import (  # ruff: ignore[module-import-not-at-top-of-file]
+from tests.tooling._wheel_support import (
     RuntimeFixture,
     record_bytes,
     record_digest,
     write_wheel_source_manifest,
 )
+
+GOMETRY_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_sanitizer_environment_preserves_target_and_offloader_flags(

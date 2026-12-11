@@ -1,3 +1,12 @@
+[project]
+name = "pkgs-tools"
+version = "0.0.0"
+requires-python = ">=3.11"
+
+# Run `uv run ruff check` at the root. CI reads this same pin.
+[dependency-groups]
+dev = ["ruff==0.17.7"]
+
 # Type-check repository tools from the root and package code from each package directory.
 [tool.pyright]
 include = ["tools", ".github/scripts"]

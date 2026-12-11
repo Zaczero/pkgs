@@ -240,8 +240,8 @@ def test_contracts_only_selects_readonly_public_checks(
         ('tools/docs/check.py',),
     } <= commands
     assert {
-        ('ruff', 'check', '.'),
-        ('ruff', 'format', '--check', '.'),
+        ('-m', 'ruff', 'check', '.'),
+        ('-m', 'ruff', 'format', '--check', '.'),
         ('cargo', 'fmt', '--package', 'gometry', '--', '--check'),
         ('tools/gates/_check_algebraic_float.py',),
         ('tools/gates/_check_packed_execution.py',),
@@ -404,7 +404,7 @@ def test_prepare_runs_preparation_sequence_without_checks(
         ('prepare', str(GOMETRY_ROOT)),
         ('read', str(GOMETRY_ROOT)),
         ('run', ' '.join(quality_check.GENERATE_STUBS)),
-        ('run', 'ruff format --quiet python/gometry/_lib.pyi'),
+        ('run', '-m ruff format --quiet python/gometry/_lib.pyi'),
         ('refresh', str(GOMETRY_ROOT)),
         ('read', str(GOMETRY_ROOT)),
     ]
@@ -465,7 +465,7 @@ def test_default_mode_runs_fixers_before_shared_runtime_preparation(
         ('prepare', str(GOMETRY_ROOT)),
         ('read', str(GOMETRY_ROOT)),
         ('run', ' '.join(quality_check.GENERATE_STUBS)),
-        ('run', 'ruff format --quiet python/gometry/_lib.pyi'),
+        ('run', '-m ruff format --quiet python/gometry/_lib.pyi'),
         ('refresh', str(GOMETRY_ROOT)),
         ('read', str(GOMETRY_ROOT)),
         *(('run', check.label) for check in quality_check.CHECKS),
@@ -476,7 +476,7 @@ def test_default_mode_runs_fixers_before_shared_runtime_preparation(
         False,
         *(check.requires_runtime for check in quality_check.CHECKS),
     ]
-    assert ('run', 'ruff check .') in events
+    assert ('run', '-m ruff check .') in events
 
 
 @pytest.mark.parametrize(

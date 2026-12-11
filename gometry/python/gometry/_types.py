@@ -1078,7 +1078,7 @@ class Feature(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             f'properties={self.properties!r}, id={self.id!r})'
         )
 
-    def _repr_html_(self) -> str:  # ruff: ignore[bad-dunder-method-name]
+    def _repr_html_(self) -> str:
         """Return a dark/light-mode-adaptive HTML preview card for Jupyter."""
         import html as html_lib
 
@@ -2437,7 +2437,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             f'Features(rows={rows}, properties={properties}{suffix}, ids={ids}{suffix})'
         )
 
-    def _repr_html_(self) -> str:  # ruff: ignore[bad-dunder-method-name]
+    def _repr_html_(self) -> str:
         """Return a bounded HTML preview table with geometry thumbnails for Jupyter."""
         import html as html_lib
 

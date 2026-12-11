@@ -8,20 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-
-GOMETRY_ROOT = Path(__file__).resolve().parents[2]
-_SUPPORT = GOMETRY_ROOT / 'benches' / 'support'
-_PYTHON = GOMETRY_ROOT / 'benches' / 'python'
-for path in (_SUPPORT, _PYTHON):
-    if str(path) not in sys.path:
-        sys.path.insert(0, str(path))
-
-# Resolve benchmark support only after selecting the repository import paths.
-from benchmark_identity import (  # ruff: ignore[module-import-not-at-top-of-file]
+from benchmark_identity import (
     identity_for_arm,
     validate_producer_identity,
 )
 
+GOMETRY_ROOT = Path(__file__).resolve().parents[2]
+_PYTHON = GOMETRY_ROOT / 'benches' / 'python'
 _SPEC = importlib.util.spec_from_file_location(
     'gometry_bench_paired_test', _PYTHON / 'bench_paired.py'
 )

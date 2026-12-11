@@ -1,3 +1,5 @@
+# Older versions do not recognize the renamed selectors, including ignores.
+required-version = ">=0.17.7"
 target-version = "py311"
 preview = true
 
@@ -57,6 +59,7 @@ select = [
   "ASYNC",  # flake8-async
   "B",  # flake8-bugbear
   "C4",  # flake8-comprehensions
+  "trailing-comma-on-bare-tuple",
   "unnecessary-multiline-docstring",
   "blank-line-before-function-docstring",
   "blank-line-after-function-docstring",
@@ -100,6 +103,7 @@ select = [
   "PIE",  # flake8-pie
   "PL",  # pylint
   "PT",  # flake8-pytest-style
+  "invalid-pathlib-with-suffix",
   "PYI",  # flake8-pyi
   "RSE",  # flake8-raise
   "RUF",  # ruff
@@ -139,6 +143,9 @@ ban-relative-imports = "all"
 
 [lint.pylint]
 allow-dunder-method-names = [
+  "__content_subtype__",  # grpclib codec protocol
+  "__mapping__",  # grpclib service registration protocol
+  "_repr_html_",  # IPython rich display protocol
   "__arrow_array__",
   "__arrow_c_array__",
   "__arrow_c_schema__",

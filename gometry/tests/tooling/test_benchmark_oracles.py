@@ -8,22 +8,12 @@ dispatch, and failure contracts with local cases.
 from __future__ import annotations
 
 import importlib
-import sys
-from pathlib import Path
 
+import _bench_oracles
+import _bench_registry
 import numpy as np
 import pytest
 
-_BENCHES = Path(__file__).resolve().parents[2] / 'benches'
-_SUPPORT = _BENCHES / 'support'
-_PYTHON = _BENCHES / 'python'
-for _path in (_SUPPORT, _PYTHON):
-    path_s = str(_path)
-    if path_s not in sys.path:
-        sys.path.insert(0, path_s)
-
-_bench_oracles = importlib.import_module('_bench_oracles')
-_bench_registry = importlib.import_module('_bench_registry')
 # Register the complete public builder map (side-effect import).
 importlib.import_module('_bench_public_cases')
 importlib.import_module('_bench_scaling_cases')

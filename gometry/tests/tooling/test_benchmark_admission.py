@@ -1,6 +1,5 @@
 """Run evidence and actual-process checks without building a native artifact."""
 
-# ruff: file-ignore[module-import-not-at-top-of-file] - Select checkout tooling before importing it.
 from __future__ import annotations
 
 import copy
@@ -11,14 +10,9 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
-import pytest
-
-GOMETRY_ROOT = Path(__file__).resolve().parents[2]
-for directory in ('tools', 'benches/support', 'benches/drivers'):
-    sys.path.insert(0, str(GOMETRY_ROOT / directory))
-
 import bench_doctor
 import benchmark_runtime
+import pytest
 import runtime_artifact
 from benchmark_evidence import (
     compact_artifact,

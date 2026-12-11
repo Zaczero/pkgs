@@ -10,28 +10,21 @@ import subprocess
 import sys
 from pathlib import Path
 
+import bench as bench_driver
+import benchmark_runtime
 import pytest
-from benchroom.sampling import SamplingPolicy, assess_ratios
-
-_ROOT = Path(__file__).resolve().parents[2]
-_BENCHES = _ROOT / 'benches'
-for _path in (_BENCHES / 'support', _BENCHES / 'drivers'):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-
-import bench as bench_driver  # ruff: ignore[module-import-not-at-top-of-file]
-import benchmark_runtime  # ruff: ignore[module-import-not-at-top-of-file]
-import summarize_bench  # ruff: ignore[module-import-not-at-top-of-file]
-from _bench_registry import (  # ruff: ignore[module-import-not-at-top-of-file]
+import summarize_bench
+from _bench_registry import (
     ALL_PUBLIC_OPERATIONS,
     RESOURCE_MODES,
     scaling_record,
 )
-from benchmark_observation import (  # ruff: ignore[module-import-not-at-top-of-file]
+from benchmark_observation import (
     make_observation,
 )
+from benchroom.sampling import SamplingPolicy, assess_ratios
 
-from tests.tooling._bench_support import (  # ruff: ignore[module-import-not-at-top-of-file]
+from tests.tooling._bench_support import (
     HASH,
     file_identity,
     package_identity,

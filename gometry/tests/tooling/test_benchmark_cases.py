@@ -8,17 +8,14 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import benchmark_runtime
 import pytest
-
-_ROOT = Path(__file__).resolve().parents[2]
-_CASES = sorted((_ROOT / 'benches' / 'cases').glob('case_*.py'))
-sys.path.insert(0, str(_ROOT / 'benches' / 'support'))
-sys.path.insert(0, str(_ROOT / 'tools'))
-
-import benchmark_runtime  # ruff: ignore[module-import-not-at-top-of-file]
 
 if TYPE_CHECKING:
     from tests.tooling._wheel_support import RuntimeFixture
+
+_ROOT = Path(__file__).resolve().parents[2]
+_CASES = sorted((_ROOT / 'benches' / 'cases').glob('case_*.py'))
 
 
 @pytest.mark.parametrize('case_path', _CASES, ids=lambda path: path.stem)
