@@ -280,6 +280,12 @@ body[data-md-color-scheme][data-md-color-primary] {
   font-weight: 500;
 }
 
+/* Let a long line scroll clear of the copy button (1.6rem plus its 0.3rem inset).
+   Keep the padding inside the scroller so later lines still use the full viewport. */
+.md-typeset pre > .md-code__nav + code {
+  padding-inline-end: 2.1rem;
+}
+
 /* The copy control belongs to the block's surface: no plate of its own, an icon that can
    be seen at rest, and a tint only under the pointer. The block's own colour behind it
    still hides a long line that runs underneath. */
