@@ -124,32 +124,6 @@ impl fmt::Display for GeographicDiagnostic {
 
 pub(crate) type GeographicViewError = Box<GeographicDiagnostic>;
 
-enum GeographicVisitError {
-    Diagnostic(GeographicViewError),
-    OrdinaryScreenMismatch,
-}
-
-impl From<GeographicViewError> for GeographicVisitError {
-    fn from(error: GeographicViewError) -> Self {
-        Self::Diagnostic(error)
-    }
-}
-
-impl GeographicVisitError {
-    #[expect(
-        clippy::unnecessary_box_returns,
-        reason = "GeographicViewError stays boxed so hot geographic Result error variants stay pointer-sized"
-    )]
-    fn into_diagnostic(self) -> GeographicViewError {
-        match self {
-            Self::Diagnostic(error) => error,
-            Self::OrdinaryScreenMismatch => {
-                unreachable!("full geographic admission does not run the ordinary screen")
-            },
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(crate) enum GeographicAdmissionError {
     Geographic(GeographicViewError),
@@ -278,43 +252,23 @@ fn coordinate(
     })
 }
 
-fn coordinate_for_visit<const ORDINARY_SCREEN: bool>(
-    frame: GeographicFrame,
-    native_xy: XY,
-    location: impl FnOnce() -> GeographicLocation,
-) -> Result<GeographicCoordinate, GeographicVisitError> {
-    if ORDINARY_SCREEN {
-        let Some(longitude) = frame.longitude().ordinary_longitude(native_xy.x) else {
-            return Err(GeographicVisitError::OrdinaryScreenMismatch);
-        };
-        let latitude = Latitude::try_new(frame, native_xy.y)
-            .map_err(|_| GeographicVisitError::OrdinaryScreenMismatch)?;
-        return Ok(GeographicCoordinate {
-            native_xy,
-            longitude,
-            latitude,
-        });
-    }
-    coordinate(frame, native_xy, location).map_err(GeographicVisitError::Diagnostic)
-}
-
-fn visit_coordseq<const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
+fn visit_coordseq<const SUPPORT_EVENTS: bool>(
     frame: GeographicFrame,
     coords: &CoordSeq,
     row: Option<usize>,
     members: &GeographicMemberPath,
     ring: Option<usize>,
     run_owners: &mut Option<SharedShapeOwners>,
-    visit: &mut impl FnMut(GeographicCoordinate) -> Result<(), GeographicVisitError>,
+    visit: &mut impl FnMut(GeographicCoordinate),
     support_visit: &mut impl FnMut(GeographicAdmissionEvent),
-) -> Result<(), GeographicVisitError> {
+) -> Result<(), GeographicViewError> {
     let kind = if coords.len() == 1 {
         SupportRunKind::PointSet
     } else {
         SupportRunKind::SegmentChain
     };
     let first = run_owners.as_mut().is_none_or(|owners| {
-        if ORDINARY_SCREEN || SUPPORT_EVENTS {
+        if SUPPORT_EVENTS {
             owners.first_support_run(coords, RunIdentity::XY, kind)
         } else {
             owners.first_coord_seq(coords, RunIdentity::XY)
@@ -333,26 +287,19 @@ fn visit_coordseq<const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
     let mut previous_x = None;
     for (coordinate_index, (&x, &y)) in coords.xs().iter().zip(coords.ys()).enumerate() {
         let native_xy = XY::new(x, y);
-        if ORDINARY_SCREEN
-            && let Some(previous_x) = previous_x
-            && !axis.ordinary_chart_edge(previous_x, x)
-        {
-            return Err(GeographicVisitError::OrdinaryScreenMismatch);
-        }
-        let admitted =
-            coordinate_for_visit::<ORDINARY_SCREEN>(frame, native_xy, || GeographicLocation {
-                row,
-                members: members.clone(),
-                ring,
-                coordinate: coordinate_index,
-            })?;
-        visit(admitted)?;
+        let admitted = coordinate(frame, native_xy, || GeographicLocation {
+            row,
+            members: members.clone(),
+            ring,
+            coordinate: coordinate_index,
+        })?;
+        visit(admitted);
         if SUPPORT_EVENTS {
             if coords.len() == 1 {
                 support_visit(GeographicAdmissionEvent::Point(admitted.longitude()));
             } else if let Some(previous_x) = previous_x {
                 let connection = axis.chart_connection(previous_x, x).map_err(|source| {
-                    GeographicVisitError::Diagnostic(GeographicDiagnostic::boxed(
+                    GeographicDiagnostic::boxed(
                         GeographicLocation {
                             row,
                             members: members.clone(),
@@ -361,7 +308,7 @@ fn visit_coordseq<const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
                         },
                         native_xy,
                         source,
-                    ))
+                    )
                 })?;
                 support_visit(GeographicAdmissionEvent::Segment(connection));
             }
@@ -415,11 +362,7 @@ fn has_nonseam_support(
         || connection.start.identity(frame.longitude()) != SeamIdentity::Seam
 }
 
-fn visit_ring_coordseq<
-    const ORDINARY_SCREEN: bool,
-    const SUPPORT_EVENTS: bool,
-    const CHART_RINGS: bool,
->(
+fn visit_ring_coordseq<const SUPPORT_EVENTS: bool, const CHART_RINGS: bool>(
     frame: GeographicFrame,
     coords: &CoordSeq,
     row: Option<usize>,
@@ -428,11 +371,11 @@ fn visit_ring_coordseq<
     interior: Option<SurfaceSide>,
     run_owners: &mut Option<SharedShapeOwners>,
     pending_gate: &mut Option<GeographicViewError>,
-    visit: &mut impl FnMut(GeographicCoordinate) -> Result<(), GeographicVisitError>,
+    visit: &mut impl FnMut(GeographicCoordinate),
     support_visit: &mut impl FnMut(GeographicAdmissionEvent),
-) -> Result<(), GeographicVisitError> {
+) -> Result<(), GeographicViewError> {
     if !CHART_RINGS {
-        return visit_coordseq::<ORDINARY_SCREEN, SUPPORT_EVENTS>(
+        return visit_coordseq::<SUPPORT_EVENTS>(
             frame,
             coords,
             row,
@@ -444,15 +387,12 @@ fn visit_ring_coordseq<
         );
     }
     let repeated = run_owners.as_mut().is_some_and(|owners| {
-        if ORDINARY_SCREEN || SUPPORT_EVENTS {
+        if SUPPORT_EVENTS {
             !owners.first_support_run(coords, RunIdentity::XY, SupportRunKind::SegmentChain)
         } else {
             !owners.first_coord_seq(coords, RunIdentity::XY)
         }
     });
-    if ORDINARY_SCREEN && repeated {
-        return Ok(());
-    }
     if SUPPORT_EVENTS {
         let kind = SupportRunKind::SegmentChain;
         support_visit(GeographicAdmissionEvent::BeginSupportRun {
@@ -472,25 +412,23 @@ fn visit_ring_coordseq<
     let mut exact_axis_band = ExactAxisBand::default();
     for (index, (&x, &y)) in coords.xs().iter().zip(coords.ys()).enumerate() {
         let native_xy = XY::new(x, y);
-        let admitted = if repeated && !ORDINARY_SCREEN {
+        let location = || GeographicLocation {
+            row,
+            members: members.clone(),
+            ring: Some(ring),
+            coordinate: index,
+        };
+        let admitted = if repeated {
             admitted_coordinate(frame, native_xy)
         } else {
-            coordinate_for_visit::<ORDINARY_SCREEN>(frame, native_xy, || GeographicLocation {
-                row,
-                members: members.clone(),
-                ring: Some(ring),
-                coordinate: index,
-            })?
+            let admitted = coordinate(frame, native_xy, location)?;
+            visit(admitted);
+            admitted
         };
-        if !repeated {
-            visit(admitted)?;
-        }
-        if !ORDINARY_SCREEN {
-            first.get_or_insert_with(|| admitted.native_xy());
-        }
-        if !ORDINARY_SCREEN {
-            let span = latitude_span.get_or_insert_with(|| LatitudeSpan::new(admitted.latitude()));
-            span.include(admitted.latitude());
+        first.get_or_insert_with(|| admitted.native_xy());
+        let span = latitude_span.get_or_insert_with(|| LatitudeSpan::new(admitted.latitude()));
+        span.include(admitted.latitude());
+        if SUPPORT_EVENTS {
             match admitted.identity(frame) {
                 SeamIdentity::Seam => has_seam_vertex = true,
                 SeamIdentity::Pole => {},
@@ -498,117 +436,75 @@ fn visit_ring_coordseq<
             }
             west = west.min(x);
             east = east.max(x);
-            if let Some(previous) = previous {
-                if SUPPORT_EVENTS {
-                    let location = || GeographicLocation {
-                        row,
-                        members: members.clone(),
-                        ring: Some(ring),
-                        coordinate: index,
-                    };
-                    let connection =
-                        axis.chart_connection(previous.x, native_xy.x)
-                            .map_err(|source| {
-                                GeographicDiagnostic::boxed(location(), native_xy, source)
-                            })?;
-                    seam_only_trace = seam_only_trace
-                        && !has_nonseam_support(frame, connection, previous, native_xy);
-                    exact_axis_band.include_edge(frame, connection, previous, native_xy);
-                    support_visit(GeographicAdmissionEvent::Segment(connection));
-                    chart_turn = chart_turn
-                        .checked_add(i64::from(connection.source_lift))
-                        .ok_or_else(|| {
-                            GeographicDiagnostic::boxed(
-                                location(),
-                                native_xy,
-                                GeographicError::ChartTurnOverflow,
-                            )
-                        })?;
-                } else if !axis.ordinary_chart_edge(previous.x, native_xy.x) {
-                    let location = || GeographicLocation {
-                        row,
-                        members: members.clone(),
-                        ring: Some(ring),
-                        coordinate: index,
-                    };
-                    let connection =
-                        axis.chart_connection(previous.x, native_xy.x)
-                            .map_err(|source| {
-                                GeographicDiagnostic::boxed(location(), native_xy, source)
-                            })?;
-                    seam_only_trace = seam_only_trace
-                        && !has_nonseam_support(frame, connection, previous, native_xy);
-                    chart_turn = chart_turn
-                        .checked_add(i64::from(connection.seam_transit()))
-                        .ok_or_else(|| {
-                            GeographicDiagnostic::boxed(
-                                location(),
-                                native_xy,
-                                GeographicError::ChartTurnOverflow,
-                            )
-                        })?;
-                }
-            }
         }
-        if ORDINARY_SCREEN
-            && let Some(previous) = previous
-            && !axis.ordinary_chart_edge(previous.x, native_xy.x)
+        if let Some(previous) = previous
+            && (SUPPORT_EVENTS || !axis.ordinary_chart_edge(previous.x, x))
         {
-            return Err(GeographicVisitError::OrdinaryScreenMismatch);
+            let connection = axis
+                .chart_connection(previous.x, x)
+                .map_err(|source| GeographicDiagnostic::boxed(location(), native_xy, source))?;
+            let turn = if SUPPORT_EVENTS {
+                seam_only_trace =
+                    seam_only_trace && !has_nonseam_support(frame, connection, previous, native_xy);
+                exact_axis_band.include_edge(frame, connection, previous, native_xy);
+                support_visit(GeographicAdmissionEvent::Segment(connection));
+                connection.source_lift
+            } else {
+                connection.seam_transit()
+            };
+            chart_turn = chart_turn.checked_add(i64::from(turn)).ok_or_else(|| {
+                GeographicDiagnostic::boxed(
+                    location(),
+                    native_xy,
+                    GeographicError::ChartTurnOverflow,
+                )
+            })?;
         }
         previous = Some(native_xy);
     }
-    if !ORDINARY_SCREEN {
-        let first = first.expect("polygon rings have at least four admitted coordinates");
-        let span = latitude_span.expect("polygon rings have at least four admitted coordinates");
-        // The hemisphere convention belongs to coordinate-plane rings.
-        // Directed Surface rings are interpreted from their resolved physical
-        // trace and original lift, including zero-extent pole walks.
-        if interior.is_none()
-            && pending_gate.is_none()
-            && chart_turn != 0
-            && let Err(error) = ring_gate(
+    let first = first.expect("polygon rings have at least four admitted coordinates");
+    let span = latitude_span.expect("polygon rings have at least four admitted coordinates");
+    // The hemisphere convention belongs to coordinate-plane rings.
+    // Directed Surface rings are interpreted from their resolved physical
+    // trace and original lift, including zero-extent pole walks.
+    if interior.is_none()
+        && pending_gate.is_none()
+        && chart_turn != 0
+        && let Err(error) = ring_gate(
+            chart_turn,
+            span.south,
+            span.north,
+            GeographicLocation {
+                row,
+                members: members.clone(),
+                ring: Some(ring),
+                coordinate: 0,
+            },
+            first,
+        )
+    {
+        *pending_gate = Some(error);
+    }
+    if SUPPORT_EVENTS {
+        support_visit(GeographicAdmissionEvent::EndSupportRun);
+        let exact_axis_band = exact_axis_band.is_exact(frame, west, east, span.south, span.north);
+        support_visit(GeographicAdmissionEvent::Ring {
+            summary: RingSummary::from_admitted_facts(
+                frame,
                 chart_turn,
+                seam_only_trace,
+                has_seam_vertex,
+                exact_axis_band,
                 span.south,
                 span.north,
-                GeographicLocation {
-                    row,
-                    members: members.clone(),
-                    ring: Some(ring),
-                    coordinate: 0,
-                },
-                first,
-            )
-        {
-            *pending_gate = Some(error);
-        }
-        if SUPPORT_EVENTS {
-            support_visit(GeographicAdmissionEvent::EndSupportRun);
-            let exact_axis_band =
-                exact_axis_band.is_exact(frame, west, east, span.south, span.north);
-            support_visit(GeographicAdmissionEvent::Ring {
-                summary: RingSummary::from_admitted_facts(
-                    frame,
-                    chart_turn,
-                    seam_only_trace,
-                    has_seam_vertex,
-                    exact_axis_band,
-                    span.south,
-                    span.north,
-                ),
-                hole: ring != 0,
-            });
-        }
+            ),
+            hole: ring != 0,
+        });
     }
     Ok(())
 }
 
-fn visit_shape<
-    'owner,
-    const ORDINARY_SCREEN: bool,
-    const SUPPORT_EVENTS: bool,
-    const CHART_RINGS: bool,
->(
+fn visit_shape<'owner, const SUPPORT_EVENTS: bool, const CHART_RINGS: bool>(
     frame: GeographicFrame,
     shape: &'owner Shape,
     row: Option<usize>,
@@ -616,21 +512,18 @@ fn visit_shape<
     mut collection_owners: Option<&mut GeographicCollectionOwners<'owner>>,
     run_owners: &mut Option<SharedShapeOwners>,
     pending_gate: &mut Option<GeographicViewError>,
-    visit: &mut impl FnMut(GeographicCoordinate) -> Result<(), GeographicVisitError>,
+    visit: &mut impl FnMut(GeographicCoordinate),
     support_visit: &mut impl FnMut(GeographicAdmissionEvent),
-) -> Result<(), GeographicVisitError> {
+) -> Result<(), GeographicViewError> {
     match shape {
         Shape::Point(point) => {
-            let admitted =
-                coordinate_for_visit::<ORDINARY_SCREEN>(frame, XY::from(*point), || {
-                    GeographicLocation {
-                        row,
-                        members: members.clone(),
-                        ring: None,
-                        coordinate: 0,
-                    }
-                })?;
-            visit(admitted)?;
+            let admitted = coordinate(frame, XY::from(*point), || GeographicLocation {
+                row,
+                members: members.clone(),
+                ring: None,
+                coordinate: 0,
+            })?;
+            visit(admitted);
             if SUPPORT_EVENTS {
                 support_visit(GeographicAdmissionEvent::Point(admitted.longitude()));
             }
@@ -655,31 +548,24 @@ fn visit_shape<
             }
             for (logical, member) in points.members().enumerate() {
                 if let MultiMember::Value(physical) = member {
-                    if !ORDINARY_SCREEN {
-                        members.push(logical);
-                    }
+                    members.push(logical);
                     let native_xy = points
                         .xs()
                         .get(physical)
                         .zip(points.ys().get(physical))
                         .map(|(&x, &y)| XY::new(x, y))
                         .expect("MultiPoint member refers to stored XY columns");
-                    let admitted =
-                        coordinate_for_visit::<ORDINARY_SCREEN>(frame, native_xy, || {
-                            GeographicLocation {
-                                row,
-                                members: members.clone(),
-                                ring: None,
-                                coordinate: 0,
-                            }
-                        })?;
-                    visit(admitted)?;
+                    let admitted = coordinate(frame, native_xy, || GeographicLocation {
+                        row,
+                        members: members.clone(),
+                        ring: None,
+                        coordinate: 0,
+                    })?;
+                    visit(admitted);
                     if SUPPORT_EVENTS {
                         support_visit(GeographicAdmissionEvent::Point(admitted.longitude()));
                     }
-                    if !ORDINARY_SCREEN {
-                        members.pop();
-                    }
+                    members.pop();
                 }
             }
             if SUPPORT_EVENTS {
@@ -687,7 +573,7 @@ fn visit_shape<
             }
             Ok(())
         },
-        Shape::LineString(line) => visit_coordseq::<ORDINARY_SCREEN, SUPPORT_EVENTS>(
+        Shape::LineString(line) => visit_coordseq::<SUPPORT_EVENTS>(
             frame,
             line,
             row,
@@ -700,10 +586,8 @@ fn visit_shape<
         Shape::MultiLineString(lines) => {
             for (logical, member) in lines.members_with_values().enumerate() {
                 if let MultiMember::Value(line) = member {
-                    if !ORDINARY_SCREEN {
-                        members.push(logical);
-                    }
-                    visit_coordseq::<ORDINARY_SCREEN, SUPPORT_EVENTS>(
+                    members.push(logical);
+                    visit_coordseq::<SUPPORT_EVENTS>(
                         frame,
                         line,
                         row,
@@ -713,9 +597,7 @@ fn visit_shape<
                         visit,
                         support_visit,
                     )?;
-                    if !ORDINARY_SCREEN {
-                        members.pop();
-                    }
+                    members.pop();
                 }
             }
             Ok(())
@@ -725,7 +607,7 @@ fn visit_shape<
                 support_visit(GeographicAdmissionEvent::Full);
             }
             for (ring, coords) in polygon.rings().enumerate() {
-                visit_ring_coordseq::<ORDINARY_SCREEN, SUPPORT_EVENTS, CHART_RINGS>(
+                visit_ring_coordseq::<SUPPORT_EVENTS, CHART_RINGS>(
                     frame,
                     coords,
                     row,
@@ -750,14 +632,12 @@ fn visit_shape<
         Shape::MultiPolygon(polygons) => {
             for (logical, member) in polygons.members_with_values().enumerate() {
                 if let MultiMember::Value(polygon) = member {
-                    if !ORDINARY_SCREEN {
-                        members.push(logical);
-                    }
+                    members.push(logical);
                     if SUPPORT_EVENTS && polygon.is_full() {
                         support_visit(GeographicAdmissionEvent::Full);
                     }
                     for (ring, coords) in polygon.rings().enumerate() {
-                        visit_ring_coordseq::<ORDINARY_SCREEN, SUPPORT_EVENTS, CHART_RINGS>(
+                        visit_ring_coordseq::<SUPPORT_EVENTS, CHART_RINGS>(
                             frame,
                             coords,
                             row,
@@ -777,9 +657,7 @@ fn visit_shape<
                     if SUPPORT_EVENTS {
                         support_visit(GeographicAdmissionEvent::EndPolygon);
                     }
-                    if !ORDINARY_SCREEN {
-                        members.pop();
-                    }
+                    members.pop();
                 }
             }
             Ok(())
@@ -806,10 +684,8 @@ fn visit_shape<
                 return Ok(());
             }
             for (member, shape) in collection.iter().enumerate() {
-                if !ORDINARY_SCREEN {
-                    members.push(member);
-                }
-                visit_shape::<ORDINARY_SCREEN, SUPPORT_EVENTS, CHART_RINGS>(
+                members.push(member);
+                visit_shape::<SUPPORT_EVENTS, CHART_RINGS>(
                     frame,
                     shape,
                     row,
@@ -820,32 +696,26 @@ fn visit_shape<
                     visit,
                     support_visit,
                 )?;
-                if !ORDINARY_SCREEN {
-                    members.pop();
-                }
+                members.pop();
             }
             Ok(())
         },
         Shape::Empty(..) => Ok(()),
         Shape::Extended(extended) => match extended.parts() {
-            crate::geometry::ExtendedParts::Coords(coords) => {
-                visit_coordseq::<ORDINARY_SCREEN, SUPPORT_EVENTS>(
-                    frame,
-                    coords,
-                    row,
-                    members,
-                    None,
-                    run_owners,
-                    visit,
-                    support_visit,
-                )
-            },
+            crate::geometry::ExtendedParts::Coords(coords) => visit_coordseq::<SUPPORT_EVENTS>(
+                frame,
+                coords,
+                row,
+                members,
+                None,
+                run_owners,
+                visit,
+                support_visit,
+            ),
             crate::geometry::ExtendedParts::Members(parts) => {
                 for (member, shape) in parts.iter().enumerate() {
-                    if !ORDINARY_SCREEN {
-                        members.push(member);
-                    }
-                    visit_shape::<ORDINARY_SCREEN, SUPPORT_EVENTS, CHART_RINGS>(
+                    members.push(member);
+                    visit_shape::<SUPPORT_EVENTS, CHART_RINGS>(
                         frame,
                         shape,
                         row,
@@ -856,9 +726,7 @@ fn visit_shape<
                         visit,
                         support_visit,
                     )?;
-                    if !ORDINARY_SCREEN {
-                        members.pop();
-                    }
+                    members.pop();
                 }
                 Ok(())
             },
@@ -892,13 +760,9 @@ impl<'a> ScalarGeographicView<'a> {
         mut coordinate_visit: impl FnMut(GeographicCoordinate),
         mut support_visit: impl FnMut(GeographicAdmissionEvent),
     ) -> Result<Self, GeographicAdmissionError> {
-        let mut visit = |coordinate: GeographicCoordinate| {
-            coordinate_visit(coordinate);
-            Ok(())
-        };
         let mut run_owners = SharedShapeOwners::for_shape(shape);
         let mut pending_gate = None;
-        let admitted = visit_shape::<false, true, true>(
+        visit_shape::<true, true>(
             frame,
             shape,
             None,
@@ -906,10 +770,10 @@ impl<'a> ScalarGeographicView<'a> {
             Some(&mut *owners),
             &mut run_owners,
             &mut pending_gate,
-            &mut visit,
+            &mut coordinate_visit,
             &mut support_visit,
-        );
-        admitted.map_err(|error| GeographicAdmissionError::Geographic(error.into_diagnostic()))?;
+        )
+        .map_err(GeographicAdmissionError::Geographic)?;
         if let Some(error) = owners.take_entropy_error() {
             return Err(GeographicAdmissionError::Resource(error));
         }
@@ -978,7 +842,7 @@ fn admit_shape<const CHART_RINGS: bool>(
 ) -> Result<(), GeographicViewError> {
     let mut owners = SharedShapeOwners::for_shape(shape);
     let mut pending_gate = None;
-    visit_shape::<false, false, CHART_RINGS>(
+    visit_shape::<false, CHART_RINGS>(
         frame,
         shape,
         None,
@@ -986,10 +850,9 @@ fn admit_shape<const CHART_RINGS: bool>(
         None,
         &mut owners,
         &mut pending_gate,
-        &mut |_| Ok(()),
         &mut |_| {},
-    )
-    .map_err(GeographicVisitError::into_diagnostic)?;
+        &mut |_| {},
+    )?;
     if CHART_RINGS && let Some(error) = pending_gate {
         return Err(error);
     }
