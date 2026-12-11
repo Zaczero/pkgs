@@ -24,10 +24,16 @@
 
 .python-example .cm-scroller,
 .python-example pre {
-  max-height: 28rem;
   font:
     0.7rem/1.6 var(--md-code-font),
     monospace;
+}
+
+/* Wrapped code should grow with the page, not capture a swipe inside the editor. */
+@media (min-width: 60em) and (pointer: fine) {
+  .python-example .cm-scroller {
+    max-height: 28rem;
+  }
 }
 
 .python-example .cm-content {
@@ -91,6 +97,7 @@
 
 .python-example pre {
   margin: 0;
+  max-height: 28rem;
   overflow: auto;
   padding: 0.8rem;
   border-top: 1px solid var(--md-default-fg-color--lightest);
