@@ -3,8 +3,6 @@
 use crate::ffi_ptr_ext::FfiPtrExt;
 use crate::py_result_ext::PyResultExt;
 use crate::sync::PyOnceLock;
-#[cfg(Py_LIMITED_API)]
-use crate::types::PyAnyMethods;
 use crate::types::{PyType, PyTypeMethods};
 use crate::{Bound, Py, PyAny, PyErr, PyResult, ffi};
 
@@ -115,6 +113,8 @@ impl<'py> Bound<'py, PyIterator> {
     }
 }
 
+/// A Python `__length_hint__` can overestimate or underestimate the number of
+/// remaining items, so the Rust iterator keeps the default `(0, None)` size hint.
 impl<'py> Iterator for Bound<'py, PyIterator> {
     type Item = PyResult<Bound<'py, PyAny>>;
 
@@ -136,36 +136,6 @@ impl<'py> Iterator for Bound<'py, PyIterator> {
             1..=core::ffi::c_int::MAX => Some(Ok(unsafe { item.assume_owned_unchecked(py) })),
         }
     }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        match length_hint(self) {
-            Ok(hint) => (hint, None),
-            Err(e) => {
-                e.write_unraisable(self.py(), Some(self));
-                (0, None)
-            }
-        }
-    }
-}
-
-#[cfg(not(Py_LIMITED_API))]
-fn length_hint(iter: &Bound<'_, PyIterator>) -> PyResult<usize> {
-    // SAFETY: `iter` is a valid iterator object
-    let hint = unsafe { ffi::PyObject_LengthHint(iter.as_ptr(), 0) };
-    if hint < 0 {
-        Err(PyErr::fetch(iter.py()))
-    } else {
-        Ok(hint as usize)
-    }
-}
-
-/// On the limited API, we cannot use `PyObject_LengthHint`, so we fall back to calling
-/// `operator.length_hint()`, which is documented equivalent to calling `PyObject_LengthHint`.
-#[cfg(Py_LIMITED_API)]
-fn length_hint(iter: &Bound<'_, PyIterator>) -> PyResult<usize> {
-    static LENGTH_HINT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    let length_hint = LENGTH_HINT.import(iter.py(), "operator", "length_hint")?;
-    length_hint.call1((iter, 0))?.extract()
 }
 
 impl<'py> IntoIterator for &Bound<'py, PyIterator> {
@@ -182,8 +152,6 @@ mod tests {
     use super::PyIterator;
     #[cfg(all(not(PyPy), Py_3_10))]
     use super::PySendResult;
-    #[cfg(feature = "macros")]
-    use crate::PyErr;
     use crate::exceptions::PyTypeError;
     #[allow(unused_imports, reason = "conditionally used")]
     use crate::platform::prelude::*;
@@ -428,52 +396,11 @@ def fibonacci(target):
     }
 
     #[test]
-    fn length_hint_becomes_size_hint_lower_bound() {
+    fn length_hint_is_not_a_size_bound() {
         Python::attach(|py| {
             let list = py.eval(c"[1, 2, 3]", None, None).unwrap();
             let iter = list.try_iter().unwrap();
-            let hint = iter.size_hint();
-            assert_eq!(hint, (3, None));
-        });
-    }
-
-    #[test]
-    #[cfg(feature = "macros")]
-    fn length_hint_error() {
-        #[crate::pyfunction(crate = "crate")]
-        fn test_size_hint(obj: &crate::Bound<'_, crate::PyAny>, should_error: bool) {
-            let iter = obj.cast::<PyIterator>().unwrap();
-            crate::test_utils::UnraisableCapture::enter(obj.py(), |capture| {
-                assert_eq!((0, None), iter.size_hint());
-                assert_eq!(should_error, capture.take_capture().is_some());
-            });
-            assert!(PyErr::take(obj.py()).is_none());
-        }
-
-        Python::attach(|py| {
-            let test_size_hint = crate::wrap_pyfunction!(test_size_hint, py).unwrap();
-            crate::py_run!(
-                py,
-                test_size_hint,
-                r#"
-                    class NoHintIter:
-                        def __next__(self):
-                            raise StopIteration
-
-                        def __length_hint__(self):
-                            return NotImplemented
-
-                    class ErrorHintIter:
-                        def __next__(self):
-                            raise StopIteration
-
-                        def __length_hint__(self):
-                            raise ValueError("bad hint impl")
-
-                    test_size_hint(NoHintIter(), False)
-                    test_size_hint(ErrorHintIter(), True)
-                "#
-            );
+            assert_eq!(iter.size_hint(), (0, None));
         });
     }
 

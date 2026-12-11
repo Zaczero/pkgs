@@ -8,6 +8,7 @@
 //! literal helpers follow PyO3's single-interpreter module support; dynamic
 //! request data belongs to an explicit caller-owned lifetime.
 
+pub mod capsule;
 pub mod dict;
 pub mod iter;
 pub mod literal;
