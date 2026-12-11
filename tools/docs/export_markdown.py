@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urljoin
 
-from bs4 import BeautifulSoup, NavigableString
+from bs4 import BeautifulSoup
+from bs4.element import NavigableString
 from markdownify import MarkdownConverter
 
 if TYPE_CHECKING:
@@ -322,7 +323,10 @@ def on_post_page(output: str, *, page: Page, config: ProperDocsConfig) -> str:
             title = card.find('strong')
             if title is None:
                 raise ValueError(f'{page.url}: docs-map card has no title')
-            link = soup.new_tag('a', href=card['href'])
+            href = card['href']
+            if not isinstance(href, str):
+                raise TypeError(f'{page.url}: docs-map card href is not a string')
+            link = soup.new_tag('a', href=href)
             link.string = title.get_text(' ', strip=True)
             title.decompose()
             item = soup.new_tag('li')

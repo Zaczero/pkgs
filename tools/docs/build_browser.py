@@ -17,12 +17,25 @@ _ROOT = Path(__file__).resolve().parents[2]
 _MERMAID_PATH = 'assets/javascripts/mermaid-12.2.0.min.js'
 # https://developers.cloudflare.com/workers/platform/limits/#static-assets
 _MAX_STATIC_ASSET_BYTES = 25 * 1024**2
+_reloading = False
 
 _PYTHON_FENCE = re.compile(
     r'^(?P<indent>[ \t]*)(?P<fence>`{3,})python(?P<options>[^\n]*)\n'
     r'(?P<body>.*?)^(?P=indent)(?P=fence)[ \t]*(?=\n|$)',
     re.MULTILINE | re.DOTALL,
 )
+
+
+def on_startup(**_kwargs) -> None:
+    global _reloading
+    _reloading = False
+
+
+def on_serve(_server, **_kwargs) -> None:
+    # ProperDocs calls on_serve after the first successful build, and reuses
+    # this hook module on reload. Only those later builds can skip validation.
+    global _reloading
+    _reloading = True
 
 
 def on_page_markdown(markdown, *, page, config, **_kwargs):
@@ -126,7 +139,9 @@ def on_post_build(config, **_kwargs):
             if (Path(config.docs_dir) / path).is_file()
         },
     }
-    subprocess.run(['bun', 'install', '--frozen-lockfile'], cwd=_ROOT, check=True)
+    if not _reloading:
+        subprocess.run(['bun', 'install', '--frozen-lockfile'], cwd=_ROOT, check=True)
+        subprocess.run(['bun', 'run', 'typecheck'], cwd=_ROOT, check=True)
     if python := config.extra.get('browser_python'):
         wheels = []
         if command := python.get('build'):
@@ -149,11 +164,9 @@ def on_post_build(config, **_kwargs):
             'importHints': python.get('import_hints', {}),
             'wheels': wheels,
         }
-    for command in (
-        ['bun', 'run', 'typecheck'],
-        ['bun', 'run', 'docs:browser', json.dumps(settings)],
-    ):
-        subprocess.run(command, cwd=_ROOT, check=True)
+    subprocess.run(
+        ['bun', 'run', 'docs:browser', json.dumps(settings)], cwd=_ROOT, check=True
+    )
     site = Path(config.site_dir)
     for path in site.rglob('*'):
         if path.is_file() and (size := path.stat().st_size) > _MAX_STATIC_ASSET_BYTES:

@@ -1,8 +1,10 @@
 import re
+from unittest.mock import patch
 
 import pytest
 
 from benchroom import bootstrap_interval, median_interval, percentile
+from benchroom.stats import percentiles
 
 
 def test_percentile_interpolates():
@@ -13,6 +15,25 @@ def test_percentile_interpolates_across_extreme_finite_values():
     assert percentile([-1e308, 1e308], 0.25) == -5e307
     assert percentile([-1e308, 1e308], 0.5) == 0
     assert percentile([-1e308, 1e308], 0.75) == 5e307
+
+
+def test_percentiles_share_one_sort_and_keep_query_order():
+    with patch('benchroom.stats.sorted', wraps=sorted, create=True) as sort:
+        result = percentiles(iter([8, 2, 4]), 0.75, 0, 0.25, 0.75, 1)
+
+    sort.assert_called_once()
+    assert result == (6, 2, 3, 6, 8)
+
+
+def test_percentiles_preserve_the_callers_interpolation_formula():
+    # These equivalent real-number formulas round differently for this rank.
+    values = [0.2, 0.1]
+    assert percentiles(values, 0.9) == (0.19,)
+    assert percentiles(
+        values,
+        0.9,
+        interpolate=lambda low, high, weight: low * (1 - weight) + high * weight,
+    ) == (0.19000000000000003,)
 
 
 def test_constant_runs_have_constant_interval():

@@ -7,6 +7,11 @@ preview in the project development shell, `docs-build` for a strict build, and
 [h2corn](../../h2corn/tools/docs/README.md) have additional checks for their
 reference pages and benchmark figures.
 
+The preview installs the locked Bun dependencies and checks TypeScript on its
+first build, then re-bundles assets on each reload. Restart the preview if you
+want to repeat those checks after changing JavaScript dependencies or
+TypeScript inputs. `docs-build` always runs both checks.
+
 ## Review the public documentation
 
 Use this review for package READMEs and the sites built by `docs-build`. Package

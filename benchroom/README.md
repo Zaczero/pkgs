@@ -60,7 +60,8 @@ Report("Operation time", series, unit="seconds").save("comparison.svg")
 ```
 
 The importer averages readings within each worker run and omits warmup-only
-runs. It accepts timing benchmarks in seconds.
+runs. It accepts timing benchmarks in seconds. Use `load_with_metadata` to get
+the suite's common metadata along with the series without reading the file twice.
 
 <a id="adapt-paired-collection"></a>
 
@@ -144,6 +145,8 @@ between requests. Label the population the plot actually shows.
 - `Report.results` contains `Summary` records with each result's case,
   implementation name, median, interval, run count, and optional size.
 - `benchroom.stats.percentile(values, fraction)` interpolates a percentile.
+- `benchroom.stats.percentiles(values, *fractions)` sorts the sample once and
+  returns the percentiles in the requested order.
 - `benchroom.stats.median_interval(values, seed=0)` estimates the median's
   95% bootstrap interval.
 - `benchroom.stats.bootstrap_interval(size, statistic, seed=0, samples=10000)`

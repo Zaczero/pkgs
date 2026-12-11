@@ -9,20 +9,15 @@ from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import yaml
+# Gometry also loads this validator by file path, without adding it to sys.path.
+_SHARED = str(Path(__file__).resolve().parent)
+if _SHARED not in sys.path:
+    sys.path.insert(0, _SHARED)
+
+from site_config import ConfigError, read_config  # ruff: ignore[module-import-not-at-top-of-file]
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
-
-
-class _ProperDocsLoader(yaml.SafeLoader):
-    """YAML SafeLoader that ignores Material/ProperDocs Python tag constructors."""
-
-
-_ProperDocsLoader.add_multi_constructor(
-    'tag:yaml.org,2002:python/',
-    lambda _loader, _suffix, _node: None,
-)
 
 
 def _nav_pages(node: object) -> list[str]:
@@ -52,12 +47,10 @@ def collect_nav_errors(
     if not docs_dir.is_dir():
         return [f'{docs_dir}: documentation directory does not exist']
 
-    config = yaml.load(
-        config_path.read_text(encoding='utf-8'),
-        Loader=_ProperDocsLoader,  # ruff: ignore[unsafe-yaml-load] — SafeLoader subclass ignores Python tags safely
-    )
-    if not isinstance(config, dict):
-        return [f'{config_path}: configuration must be a YAML mapping']
+    try:
+        config = read_config(config_path)
+    except ConfigError as error:
+        return [str(error)]
 
     nav_list = _nav_pages(config.get('nav'))
     nav = set(nav_list)

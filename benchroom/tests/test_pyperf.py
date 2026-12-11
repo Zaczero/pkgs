@@ -1,9 +1,10 @@
 import re
+from unittest.mock import patch
 
 import pyperf
 import pytest
 
-from benchroom.pyperf import load
+from benchroom.pyperf import load, load_with_metadata
 
 
 def test_readings_remain_grouped_by_worker(tmp_path):
@@ -16,6 +17,28 @@ def test_readings_remain_grouped_by_worker(tmp_path):
     (series,) = load(path, name='Encoder')
     assert series.values == (2.0, 8.0)
     assert series.name == 'Encoder'
+
+
+def test_load_with_metadata_reads_once_and_omits_warmups(tmp_path):
+    metadata = {'name': 'encode', 'unit': 'second', 'implementation': 'Encoder'}
+    benchmark = pyperf.Benchmark([
+        pyperf.Run([], warmups=[(2, 1.0)], metadata=metadata),
+        pyperf.Run([1.0, 3.0], metadata=metadata),
+        pyperf.Run([6.0, 10.0], metadata=metadata),
+    ])
+    path = tmp_path / 'results.json'
+    pyperf.BenchmarkSuite([benchmark]).dump(str(path))
+
+    with patch.object(
+        pyperf.BenchmarkSuite, 'load', wraps=pyperf.BenchmarkSuite.load
+    ) as read:
+        common, (series,) = load_with_metadata(path)
+
+    read.assert_called_once_with(str(path))
+    assert common['implementation'] == 'Encoder'
+    assert series.case == 'encode'
+    assert series.name == 'Encoder'
+    assert series.values == (2.0, 8.0)
 
 
 def test_readings_with_a_finite_extreme_mean(tmp_path):

@@ -13,7 +13,7 @@ from fractions import Fraction
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
 _BOOTSTRAP_SAMPLES = 10_000
 
@@ -107,18 +107,47 @@ def percentile(values: Sequence[float], fraction: float) -> float:
     """Return a linearly interpolated percentile; fraction lies in [0, 1]."""
     if not values:
         raise ValueError('values must not be empty')
-    if not 0 <= fraction <= 1:
-        raise ValueError(f'fraction must be between 0 and 1, got {fraction}')
+    _check_percentile_fraction(fraction)
     return _percentile_ordered(sorted(values), fraction)
 
 
-def _percentile_ordered(ordered: Sequence[float], fraction: float) -> float:
+def percentiles(
+    values: Iterable[float],
+    *fractions: float,
+    interpolate: Callable[[float, float, float], float] = _interpolate,
+) -> tuple[float, ...]:
+    """Return percentiles in the requested order, sorting a nonempty sample once.
+
+    Fractions in [0, 1] index the sorted sample at ``fraction * (size - 1)``.
+    A noninteger rank calls ``interpolate(lower, upper, weight)``; the default
+    is linear interpolation. Integer ranks return the observed value directly.
+    """
+    ordered = sorted(values)
+    if not ordered:
+        raise ValueError('values must not be empty')
+    for fraction in fractions:
+        _check_percentile_fraction(fraction)
+    return tuple(
+        _percentile_ordered(ordered, fraction, interpolate) for fraction in fractions
+    )
+
+
+def _check_percentile_fraction(fraction: float) -> None:
+    if not 0 <= fraction <= 1:
+        raise ValueError(f'fraction must be between 0 and 1, got {fraction}')
+
+
+def _percentile_ordered(
+    ordered: Sequence[float],
+    fraction: float,
+    interpolate: Callable[[float, float, float], float] = _interpolate,
+) -> float:
     """Interpolate a quantile of nonempty, sorted values at a fraction in [0, 1]."""
     position = fraction * (len(ordered) - 1)
     lower = math.floor(position)
     remainder = position - lower
     low = ordered[lower]
-    return low if remainder == 0 else _interpolate(low, ordered[lower + 1], remainder)
+    return low if remainder == 0 else interpolate(low, ordered[lower + 1], remainder)
 
 
 def _symmetric_exact_bootstrap_interval(

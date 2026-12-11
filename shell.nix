@@ -6,6 +6,8 @@ let
     sha256 = "1vv6crfchmhjk5j61zgajggc3cgkalak2rvng07g41cvlcf6ldhj";
   }) { };
   python = pkgs.python3;
+  # Resolve the deployment host before building/syncing the package environment.
+  configPython = python.withPackages (ps: [ ps.pyyaml ]);
 
   makeScript =
     with pkgs;
@@ -83,12 +85,7 @@ let
       if [ -f tools/docs/check.py ]; then
         uv run --no-sync python tools/docs/check.py
       elif [ -f ../tools/docs/check_site.py ]; then
-        site_url=$(sed -n 's/^site_url:[[:space:]]*//p' properdocs.yml | head -n1)
-        if [ -n "$site_url" ]; then
-          uv run --no-sync python ../tools/docs/check_site.py site --site-url "$site_url"
-        else
-          uv run --no-sync python ../tools/docs/check_site.py site
-        fi
+        uv run --no-sync python ../tools/docs/check_site.py site --config properdocs.yml
       fi
     '')
 
@@ -99,12 +96,7 @@ let
         echo "no properdocs.yml in $(pwd)" >&2
         exit 1
       fi
-      host=$(${gnugrep}/bin/grep -m1 '^site_url:' properdocs.yml \
-        | sed -E 's|.*://||; s|/.*||')
-      if [ -z "$host" ]; then
-        echo "could not derive host from properdocs.yml site_url" >&2
-        exit 1
-      fi
+      host=$(${configPython}/bin/python ../tools/docs/site_config.py properdocs.yml)
 
       dry_run=false
       if [ "''${1:-}" = "--dry-run" ] || [ "''${1:-}" = "-n" ]; then

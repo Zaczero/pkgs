@@ -154,20 +154,35 @@ def collect_site_errors(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('site', type=Path, help='Built site directory')
-    parser.add_argument(
+    canonical = parser.add_mutually_exclusive_group()
+    canonical.add_argument(
         '--site-url',
         default=None,
         help='Optional public site URL; when set, also runs discovery checks',
     )
+    canonical.add_argument(
+        '--config',
+        type=Path,
+        help='Read the optional public site URL from a ProperDocs configuration file',
+    )
     args = parser.parse_args(argv)
-    errors = collect_site_errors(args.site)
-    if args.site_url:
+    site_url = args.site_url
+    if args.config is not None or site_url:
         shared = str(Path(__file__).resolve().parent)
         if shared not in sys.path:
             sys.path.insert(0, shared)
+    if args.config is not None:
+        from site_config import ConfigError, read_site_url
+
+        try:
+            site_url = read_site_url(args.config)
+        except ConfigError as error:
+            parser.exit(1, f'{error}\n')
+    errors = collect_site_errors(args.site)
+    if site_url:
         from check_discovery import collect_discovery_errors
 
-        errors.extend(collect_discovery_errors(args.site, args.site_url))
+        errors.extend(collect_discovery_errors(args.site, site_url))
     if errors:
         for error in errors:
             print(error, file=sys.stderr)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import statistics
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pyperf  # pyright: ignore[reportMissingTypeStubs]
 
@@ -30,8 +30,26 @@ def load(path: str | Path, *, name: str | None = None) -> tuple[Series, ...]:
     than mixing units. ``name`` overrides the implementation metadata, falling
     back to the file stem when neither is supplied.
     """
+    return _series(_load_suite(path), path, name)
+
+
+def load_with_metadata(
+    path: str | Path, *, name: str | None = None
+) -> tuple[dict[str, Any], tuple[Series, ...]]:
+    """Read the suite's common pyperf metadata and worker timings from one file.
+
+    Timing samples and ``name`` follow the same contract as ``load``.
+    """
+    suite = _load_suite(path)
+    return cast('dict[str, Any]', suite.get_metadata()), _series(suite, path, name)
+
+
+def _load_suite(path: str | Path) -> Any:
     # pyperf does not publish type information for its result objects.
-    suite: Any = pyperf.BenchmarkSuite.load(str(path))  # pyright: ignore[reportUnknownMemberType]
+    return pyperf.BenchmarkSuite.load(str(path))  # pyright: ignore[reportUnknownMemberType]
+
+
+def _series(suite: Any, path: str | Path, name: str | None) -> tuple[Series, ...]:
     result: list[Series] = []
     for benchmark in suite:
         unit = benchmark.get_unit()

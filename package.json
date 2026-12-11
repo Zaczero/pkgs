@@ -4,7 +4,6 @@
   "type": "module",
   "scripts": {
     "docs:browser": "bun run tools/docs/browser/build.ts",
-    "docs:wasm": "bun run gometry/tools/wasm.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
