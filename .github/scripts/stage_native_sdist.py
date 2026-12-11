@@ -6,14 +6,17 @@ import hashlib
 import io
 import json
 import os
+import runpy
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
 from pathlib import Path
 
-from ci_lib import write_outputs
+from ci_lib import package_info, write_outputs
+from distribution_metadata import read_verified_metadata
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -78,62 +81,65 @@ def finalize(archive: Path) -> None:
         os.replace(output, archive)
 
 
-def stage_package_sdist(package: str, out_dir: Path) -> None:
+def stage_package_sdist(
+    package: str, out_dir: Path, metadata_dir: Path | None = None
+) -> None:
     """Build and verify a native package's source distribution."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    wheel_smoke = ROOT / package / 'tools' / 'wheel_smoke.py'
-    if wheel_smoke.is_file():
-        staging = Path(os.environ['RUNNER_TEMP']) / 'sdist'
-        # Wheels used the rendered README. The source stager binds the
-        # tracked inputs first, then renders its own README for this ref.
-        subprocess.run(
-            [
-                'git',
-                'restore',
-                '--source=HEAD',
-                '--worktree',
-                '--',
-                f'{package}/README.md',
-            ],
-            check=True,
-        )
-        subprocess.run(
-            [
-                'uv',
-                'run',
-                '--project',
-                package,
-                '--no-sync',
-                '--with',
-                'maturin==1.15.0',
-                'python',
-                str(wheel_smoke),
-                '--stage-sdist',
-                str(staging),
-            ],
-            check=True,
-        )
-        commit = subprocess.check_output(
-            ['git', 'rev-parse', '--verify', 'HEAD'], text=True
-        ).strip()
-        (manifest_path,) = staging.glob('*-source-manifest.json')
-        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-        if manifest['commit'] != commit:
-            raise SystemExit(f'expected producer {commit}, got {manifest["commit"]}')
-        (archive,) = staging.glob('*.tar.gz')
-        with archive.open('rb') as source:
-            digest = hashlib.file_digest(source, 'sha256').hexdigest()
-        sdist = manifest['sdist']
-        if (archive.name, digest) != (sdist['filename'], sdist['sha256']):
-            raise SystemExit(
-                f'{archive.name} sha256={digest} does not match the source manifest'
+    if package_info(package)['sdist-staging']:
+        tools = ROOT / package / 'tools'
+        requirement = runpy.run_path(str(tools / '_artifact_common.py'))[
+            'MATURIN_REQUIREMENT'
+        ]
+        manifest_dir = Path(os.environ.get('RUNNER_TEMP', str(out_dir)))
+        with tempfile.TemporaryDirectory(
+            prefix='native-sdist-', dir=manifest_dir
+        ) as scratch:
+            staging = Path(scratch)
+            subprocess.run(
+                [
+                    'uv',
+                    'run',
+                    '--no-project',
+                    '--with',
+                    requirement,
+                    'python',
+                    __file__,
+                    '--run-stager',
+                    str(tools),
+                    str(staging),
+                    *([str(metadata_dir)] if metadata_dir is not None else []),
+                ],
+                check=True,
             )
-        ref_name = os.environ.get('GITHUB_REF_NAME', 'HEAD')
-        print(f'{ref_name} {commit}: {archive.name} sha256={digest}')
-        shutil.copy2(archive, out_dir / archive.name)
-        write_outputs({'manifest': str(manifest_path)})
+            commit = subprocess.check_output(
+                ['git', 'rev-parse', '--verify', 'HEAD'], text=True
+            ).strip()
+            (manifest_path,) = staging.glob('*-source-manifest.json')
+            manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+            if manifest['commit'] != commit:
+                raise SystemExit(
+                    f'expected producer {commit}, got {manifest["commit"]}'
+                )
+            (archive,) = staging.glob('*.tar.gz')
+            with archive.open('rb') as source:
+                digest = hashlib.file_digest(source, 'sha256').hexdigest()
+            sdist = manifest['sdist']
+            if (archive.name, digest) != (sdist['filename'], sdist['sha256']):
+                raise SystemExit(
+                    f'{archive.name} sha256={digest} does not match the source manifest'
+                )
+            ref_name = os.environ.get('GITHUB_REF_NAME', 'HEAD')
+            print(f'{ref_name} {commit}: {archive.name} sha256={digest}')
+            shutil.copy2(archive, out_dir / archive.name)
+            manifest_destination = Path(
+                shutil.copy2(manifest_path, manifest_dir / manifest_path.name)
+            )
+            write_outputs({'manifest': str(manifest_destination)})
         return
 
+    if metadata_dir is not None:
+        raise SystemExit(f'{package}: --metadata-dir requires sdist-staging capability')
     subprocess.run(
         ['uv', 'build', '--project', package, '--sdist', '--out-dir', str(out_dir)],
         check=True,
@@ -142,17 +148,36 @@ def stage_package_sdist(package: str, out_dir: Path) -> None:
     finalize(archive.resolve())
 
 
-if __name__ == '__main__':
+def _run_stager(tools: Path, out_dir: Path, metadata: Path | None) -> None:
+    # The producer's package-local source tooling is also shipped in its sdist.
+    stager = runpy.run_path(str(tools / 'source_artifact.py'))
+    prepared = read_verified_metadata(tools.parent, metadata) if metadata else None
+    stager['stage_sdist'](out_dir, prepared_metadata=prepared)
+
+
+def main() -> None:
+    if sys.argv[1:2] == ['--run-stager']:
+        tools, output, *metadata = map(Path, sys.argv[2:])
+        sys.path.insert(0, str(tools))
+        _run_stager(tools, output, metadata[0] if metadata else None)
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('archive', type=Path, nargs='?')
     parser.add_argument('--package', default=None)
     parser.add_argument('--out-dir', type=Path, default=None)
+    parser.add_argument('--metadata-dir', type=Path)
     parsed = parser.parse_args()
     if parsed.package is not None:
         if parsed.out_dir is None:
             parser.error('--package requires --out-dir')
-        stage_package_sdist(parsed.package, parsed.out_dir.resolve())
+        stage_package_sdist(
+            parsed.package, parsed.out_dir.resolve(), parsed.metadata_dir
+        )
     elif parsed.archive is not None:
         finalize(parsed.archive.resolve())
     else:
         parser.error('specify either an archive path or --package/--out-dir')
+
+
+if __name__ == '__main__':
+    main()

@@ -74,11 +74,9 @@ def run_tests() -> int:
         )
         print(json.dumps(identity), flush=True)
 
-    if free_threaded:
-        state = 'enabled' if sys._is_gil_enabled() else 'disabled'
-        print(f'CPython free-threaded runtime GIL after import: {state}', flush=True)
-        if os.environ['PACKAGE_TYPE'] == 'python-rust':
-            assert not sys._is_gil_enabled()
+    expected = os.environ.get('FREETHREADED')
+    if expected is not None and (expected == 'true') != free_threaded:
+        raise SystemExit(f'Expected FREETHREADED={expected}, got {sys.version}')
 
     arguments = [
         '--verbose',
@@ -101,10 +99,11 @@ def run_tests() -> int:
         '-o',
         'pythonpath=',
         'tests',
-        '--ignore=tests/tooling',
-        '--ignore=tests/test_public_docs.py',
     ]
-    if os.environ.get('FREETHREADED') == 'true':
+    arguments.extend(pytest_selection())
+    if free_threaded and os.environ['PACKAGE_TYPE'] == 'python-rust':
+        arguments.extend(['-p', 'ci_pytest'])
+    if expected == 'true':
         arguments.extend(['-n', '2'])
     # Import validation may load pytest plugins (e.g. anyio through Starlette).
     # Start pytest fresh so it can still install assertion rewriting for them.
@@ -114,10 +113,25 @@ def run_tests() -> int:
     ).returncode
 
 
+def pytest_selection() -> list[str]:
+    """Schedule package-specific suites once, and keep only nonduplicate gates."""
+    arguments = []
+    if os.environ.get('CI_TEST_ONCE') != 'true':
+        arguments.extend(
+            f'--ignore={path}' for path in json.loads(os.environ.get('TEST_ONCE', '[]'))
+        )
+    if os.environ.get('CI_PACKAGE_TYPECHECK') == 'true':
+        arguments.append('--deselect=tests/test_stubs.py::test_pyo3stubs_gate[pyright]')
+    return arguments
+
+
 def main() -> int:
     if sys.argv[1:] == ['--run-installed']:
         return run_tests()
     if sys.argv[1:2] == ['--run-pytest']:
+        # PYTHONSAFEPATH suppresses the script directory; local xdist workers
+        # inherit this lookup path and the explicit -p option from pytest.
+        sys.path.append(str(Path(__file__).resolve().parent))
         import pytest
 
         # Unpackaged tests can also import checkout-only helpers. Give pytest

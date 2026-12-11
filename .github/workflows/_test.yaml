@@ -38,7 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: ${{ fromJson(inputs.plan).meta.submodules }}
+          submodules: ${{ fromJson(inputs.plan).meta.cargo-submodules }}
           persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -89,11 +89,12 @@ jobs:
     runs-on: ubuntu-26.04
     env:
       MATURIN_PEP517_ARGS: --profile dev --locked --compression-method stored
+      TEST_ONCE: ${{ toJson(fromJson(inputs.plan).meta.test-once) }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: ${{ fromJson(inputs.plan).meta.submodules }}
+          submodules: ${{ fromJson(inputs.plan).meta.source-uv-submodules }}
           persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -183,6 +184,7 @@ jobs:
           if [ "$PUBLISHABLE" = true ]; then
             python3 .github/scripts/gen_licenses.py "$PACKAGE"
           fi
+          python3 .github/scripts/distribution_metadata.py "$PACKAGE"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -190,6 +192,7 @@ jobs:
           path: |
             ${{ inputs.package }}/README.md
             ${{ inputs.package }}/LICENSE*.md
+            ${{ inputs.package }}/metadata-receipt.json
           if-no-files-found: error
           retention-days: 1
 

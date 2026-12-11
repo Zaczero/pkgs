@@ -58,13 +58,13 @@ jobs:
       CIBW_BEFORE_TEST_LINUX: $RUSTC_WRAPPER --show-stats
       MATURIN_PEP517_ARGS: >-
         --profile ${{ startsWith(github.ref, format('refs/tags/{0}/', inputs.package)) && 'release-dist' || 'release' }} --locked
-        ${{ fromJson(inputs.build).abi == 'abi3t' && '--features pyo3/abi3t-py315' || '' }}
+        ${{ fromJson(inputs.build).maturin-features }}
       CIBW_TEST_COMMAND: ${{ fromJson(inputs.meta).wheel-test-command }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: ${{ fromJson(inputs.meta).submodules }}
+          submodules: ${{ fromJson(inputs.meta).cargo-submodules }}
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -84,7 +84,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: metadata-${{ inputs.package }}
-          path: ${{ inputs.package }}
+          path: ${{ runner.temp }}/distribution-metadata
 
       - name: Configure distribution build
         run: |
@@ -125,6 +125,16 @@ jobs:
           required: "true"
           prefix: ${{ inputs.package }}-wheel-swap
 
+      - name: Stage source distribution from verified metadata
+        id: sdist
+        if: fromJson(inputs.build).sdist && fromJson(inputs.meta).sdist-staging
+        run: >-
+          python3 .github/scripts/stage_native_sdist.py --package "$PACKAGE"
+          --out-dir "$GITHUB_WORKSPACE/dist" --metadata-dir "$RUNNER_TEMP/distribution-metadata"
+
+      - name: Apply distribution metadata
+        run: python3 .github/scripts/distribution_metadata.py "$PACKAGE" --apply "$RUNNER_TEMP/distribution-metadata"
+
       - uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         id: native-wheels
         if: fromJson(inputs.meta).crate != ''
@@ -162,19 +172,14 @@ jobs:
           if-no-files-found: error
 
       - name: Test stable-ABI wheel on standard CPython
-        if: fromJson(inputs.build).abi == 'abi3t'
+        if: fromJson(inputs.build).smoke-python != ''
         env:
+          SMOKE_PYTHON: ${{ fromJson(inputs.build).smoke-python }}
           WHEEL_TEST_COMMAND: ${{ fromJson(inputs.meta).wheel-test-command }}
         run: python3 .github/scripts/test_python_batch.py smoke
 
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        if: hashFiles(format('{0}/tools/wheel_smoke.py', inputs.package)) != '' && fromJson(inputs.build).sdist
-        with:
-          tool: cargo-about@0.9.2
-
-      - name: Build source distribution
-        id: sdist
-        if: fromJson(inputs.build).sdist
+      - name: Build native source distribution
+        if: fromJson(inputs.build).sdist && !fromJson(inputs.meta).sdist-staging
         run: python3 .github/scripts/stage_native_sdist.py --package "$PACKAGE" --out-dir "$GITHUB_WORKSPACE/dist"
 
       - name: Build Python distributions
@@ -220,11 +225,12 @@ jobs:
     env:
       TEST_BATCH: ${{ toJson(matrix.batch) }}
       WHEEL_PROVIDER: ${{ fromJson(inputs.meta).wheel-provider }}
+      TEST_ONCE: ${{ toJson(fromJson(inputs.meta).test-once) }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: ${{ fromJson(inputs.meta).submodules }}
+          submodules: ${{ fromJson(inputs.meta).wheel-test-submodules }}
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -233,7 +239,9 @@ jobs:
           working-directory: ${{ inputs.package }}
 
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        if: contains(fromJson(inputs.meta).test-tools, 'rust')
+        if: >-
+          contains(fromJson(inputs.meta).test-tools, 'rust') ||
+          (matrix.batch.typecheck != null && contains(fromJson(inputs.meta).typecheck-test-tools, 'rust'))
         with:
           toolchain: ${{ fromJson(inputs.meta).rust-toolchain }}
           cache: false
@@ -259,6 +267,8 @@ jobs:
 
       - name: Check Python types
         if: matrix.batch.typecheck != null
+        env:
+          TYPECHECK_CHECK_COMMAND: ${{ toJson(fromJson(inputs.meta).typecheck-check) }}
         run: python3 .github/scripts/test_python_batch.py types
 
       - name: Check documentation contracts

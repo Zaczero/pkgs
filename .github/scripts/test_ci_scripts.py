@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import runpy
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,7 +17,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ci_lib  # ruff: ignore[module-import-not-at-top-of-file]
+import distribution_metadata  # ruff: ignore[module-import-not-at-top-of-file]
 import plan  # ruff: ignore[module-import-not-at-top-of-file]
+import test_python  # ruff: ignore[module-import-not-at-top-of-file]
+import test_python_batch  # ruff: ignore[module-import-not-at-top-of-file]
 
 FAKE_UV_CATALOG: list[dict[str, Any]] = [
     *[
@@ -214,3 +220,227 @@ def test_release_workflow_choices_match_release_packages() -> None:
     triggers = release_yaml.get('on', release_yaml.get(True))
     options = triggers['workflow_dispatch']['inputs']['package']['options']
     assert options == ci_lib.list_packages('release')
+
+
+def test_gres_cargo_and_wheel_paths_omit_libtiff_but_source_uv_keeps_it() -> None:
+    plan_data = plan.plan_ci(
+        selected_packages=['gres'],
+        ref='refs/heads/main',
+        full_wheel_matrix=False,
+        lint_python=True,
+        lint_rust=True,
+        check_tooling=False,
+        catalog=FAKE_UV_CATALOG,
+    )
+    assert json.loads(plan_data['rust-checks']) == [
+        {'package': 'gres', 'crate': 'gres'}
+    ]
+    assert plan_data['rust-cargo-submodules'] == 'false'
+    assert json.loads(plan_data['providers']) == ['gometry']
+    plans = json.loads(plan_data['plans'])
+    gometry = plans['gometry']['meta']
+    gres = plans['gres']['meta']
+    assert gometry['cargo-submodules'] is True
+    assert gometry['wheel-test-submodules'] is True
+    assert gres['cargo-submodules'] is False
+    assert gres['wheel-test-submodules'] is False
+    assert gres['wheel-provider'] == 'gometry'
+    assert gres['source-uv-submodules'] is True
+
+    nightly = plan.plan_nightly(
+        changed_paths=None, package_filter='gres', catalog=FAKE_UV_CATALOG
+    )
+    (asan,) = json.loads(nightly['asan-packages'])
+    assert asan['package'] == 'gres'
+    assert asan['submodules'] is True
+
+
+def test_typecheck_and_package_suites_have_one_linux_wheel_lane() -> None:
+    assert ci_lib.route_paths(['gometry/tests/tooling/test_wheel_smoke.py']) == [
+        'gometry',
+        'gres',
+    ]
+    assert ci_lib.route_paths(['h2corn/tests/test_public_docs.py']) == ['h2corn']
+    assert (
+        ci_lib.route_paths(['h2corn/docs/configuration.md', 'gometry/README.md']) == []
+    )
+
+    for package, python, suite in (
+        ('gometry', '3.14', 'tests/tooling'),
+        ('h2corn', '3.15', 'tests/test_public_docs.py'),
+    ):
+        package_plan = plan.resolve_matrix(package, catalog=FAKE_UV_CATALOG)
+        assert package_plan['meta']['test-once'] == [suite]
+        (runtime,) = [
+            runtime
+            for build in package_plan['builds']
+            for batch in build['tests']
+            for runtime in batch['runtimes']
+            if runtime['typecheck']
+        ]
+        assert runtime['os'] == plan.LINUX_TEST_RUNNER
+        assert runtime['python-version'] == python
+        assert runtime['freethreaded'] is False
+    assert package_plan['meta']['typecheck-check'] == []
+    assert ci_lib.package_info('gometry')['typecheck-check'] == [
+        'python',
+        'tools/check.py',
+        '--ci-types',
+    ]
+
+
+def test_abi3t_producer_feature_and_smoke_share_the_floor() -> None:
+    package_plan = plan.resolve_matrix('gometry', catalog=FAKE_UV_CATALOG)
+    assert package_plan['meta']['sdist-staging'] is True
+    (sdist,) = [build for build in package_plan['builds'] if build['sdist']]
+    assert sdist['abi'] != 'abi3t'
+    for build in package_plan['builds']:
+        if build['abi'] == 'abi3t':
+            major, minor = build['smoke-python'].split('.')
+            assert build['cibw-build'] == f'cp{major}{minor}t-*'
+            assert (
+                build['maturin-features'] == f'--features pyo3/abi3t-py{major}{minor}'
+            )
+        else:
+            assert not build['smoke-python']
+
+
+def test_metadata_receipt_rejects_another_ref_and_changed_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subprocess.run(['git', 'init', '--quiet'], cwd=tmp_path, check=True)
+    subprocess.run(
+        [
+            'git',
+            '-c',
+            'user.name=CI fixture',
+            '-c',
+            'user.email=fixture@example.invalid',
+            'commit',
+            '--quiet',
+            '--no-gpg-sign',
+            '--allow-empty',
+            '-m',
+            'fixture',
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    package = tmp_path / 'gometry'
+    package.mkdir()
+    readme = package / 'README.md'
+    readme.write_bytes(b'rendered\n')
+    (package / 'LICENSE-MIT.md').write_bytes(b'license\n')
+    monkeypatch.setenv('GITHUB_REF_NAME', 'gometry/1.0.0')
+    distribution_metadata.write_receipt(package)
+    assert distribution_metadata.read_verified_metadata(package, package) == {
+        'README.md': b'rendered\n',
+        'LICENSE-MIT.md': b'license\n',
+    }
+
+    monkeypatch.setenv('GITHUB_REF_NAME', 'gometry/other')
+    with pytest.raises(ValueError, match='does not match producer'):
+        distribution_metadata.read_verified_metadata(package, package)
+    monkeypatch.setenv('GITHUB_REF_NAME', 'gometry/1.0.0')
+    readme.write_bytes(b'changed\n')
+    with pytest.raises(ValueError, match='hashes do not match'):
+        distribution_metadata.read_verified_metadata(package, package)
+
+
+def test_exact_maturin_pin_is_shared_and_rejects_group_drift(tmp_path: Path) -> None:
+    tools = REPO_ROOT / 'gometry' / 'tools'
+    common = runpy.run_path(str(tools / '_artifact_common.py'))
+    project = ci_lib.load_toml(tools.parent / 'pyproject.toml')
+    assert common['MATURIN_REQUIREMENT'] in project['build-system']['requires']
+    assert common['MATURIN_REQUIREMENT'].endswith(f'=={common["MATURIN_VERSION"]}')
+    (tmp_path / 'pyproject.toml').write_text(
+        '[build-system]\nrequires = ["maturin==1.2.3"]\n'
+        '[dependency-groups]\nfreethreaded = ["maturin==1.2.4"]\n'
+    )
+    with pytest.raises(AssertionError, match=r'freethreaded must use maturin==1\.2\.3'):
+        common['_maturin_requirement'](tmp_path)
+
+
+def test_wheel_pytest_selection_only_deselects_source_pyright(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv('TEST_ONCE', '["tests/tooling"]')
+    monkeypatch.delenv('CI_PACKAGE_TYPECHECK', raising=False)
+    monkeypatch.delenv('CI_TEST_ONCE', raising=False)
+    assert test_python.pytest_selection() == ['--ignore=tests/tooling']
+    monkeypatch.setenv('CI_PACKAGE_TYPECHECK', 'true')
+    monkeypatch.setenv('CI_TEST_ONCE', 'true')
+    assert test_python.pytest_selection() == [
+        '--deselect=tests/test_stubs.py::test_pyo3stubs_gate[pyright]'
+    ]
+
+
+def test_typecheck_runs_the_package_contract_and_propagates_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        status = 1 if '--ci-types' in command else 0
+        return subprocess.CompletedProcess(command, status)
+
+    monkeypatch.setattr(
+        subprocess, 'check_output', lambda *_args, **_kwargs: sys.executable
+    )
+    monkeypatch.setattr(subprocess, 'run', run)
+    check = ci_lib.package_info('gometry')['typecheck-check']
+    assert test_python_batch.check_installed_types('gometry', 'gometry', {}, check) == 1
+    assert commands[-1] == [
+        'uv',
+        'run',
+        '--no-sync',
+        '--with',
+        f'pyright=={ci_lib.PYRIGHT_VERSION}',
+        *check,
+    ]
+
+
+@pytest.mark.parametrize('phase', ['pass', 'collection', 'test'])
+def test_no_gil_guard_runs_inside_pytest(
+    phase: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Use pytest's own installed wheel as the import witness; no Rust build is
+    # needed to prove that a later import can change the observed GIL state.
+    (tmp_path / 'pyproject.toml').write_text('[project]\nname = "pytest"\n')
+    (tmp_path / 'conftest.py').write_text(
+        'import sys\nsys._is_gil_enabled = lambda: False\n'
+    )
+    test = tmp_path / 'test_example.py'
+    body = (
+        '    sys._is_gil_enabled = lambda: True\n' if phase == 'test' else '    pass\n'
+    )
+    module = 'sys._is_gil_enabled = lambda: True\n' if phase == 'collection' else ''
+    test.write_text(f'import sys\n{module}\ndef test_example():\n{body}')
+    monkeypatch.setenv('IMPORT_NAME', 'pytest')
+    monkeypatch.delenv('WHEEL_PROVIDER', raising=False)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(Path(test_python.__file__).resolve()),
+            '--run-pytest',
+            '-c',
+            '/dev/null',
+            '-p',
+            'ci_pytest',
+            '-p',
+            'no:cacheprovider',
+            str(test),
+        ],
+        cwd=tmp_path,
+        env={**os.environ, 'PYTHONSAFEPATH': '1'},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    log = result.stdout + result.stderr
+    if phase == 'pass':
+        assert result.returncode == 0, log
+    else:
+        assert result.returncode != 0, log
+        assert 'native free-threaded suite enabled the GIL' in log

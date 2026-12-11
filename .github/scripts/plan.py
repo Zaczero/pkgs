@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 from ci_lib import (
     CODEQL_LANGUAGES,
+    PYRIGHT_VERSION,
     ci_package_sort_key,
     classify_paths,
     codeql_languages_for_paths,
@@ -104,6 +105,10 @@ class Minor:
     @property
     def as_tuple(self) -> tuple[int, int]:
         return (self.major, self.minor)
+
+
+# The abi3t build interpreter, PyO3 feature, and standard Python smoke share a floor.
+ABI3T_FLOOR = Minor(3, 15)
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -376,7 +381,7 @@ def resolve_matrix(
                 'import-name': '',
                 'publishable': False,
                 'crate': info['crate'],
-                'submodules': package in submodule_consumers(),
+                'cargo-submodules': package in submodule_consumers(),
                 'needs-python': info['needs-python'],
                 'primary-python': primary_python,
                 'provider-only': False,
@@ -485,12 +490,21 @@ def resolve_matrix(
     builds: list[dict[str, Any]] = []
     for runner in NATIVE_BUILD_RUNNERS if has_rust else PURE_BUILD_RUNNERS:
         for abi in [*optimized, 'abi3t'] if has_rust else optimized:
-            selector = {'optimized': '*', 'abi3t': 'cp315t-*'}.get(abi, f'{abi}-*')
+            selector = {
+                'optimized': '*',
+                'abi3t': f'{cpython_abi(ABI3T_FLOOR.freethreaded_selector)}-*',
+            }.get(abi, f'{abi}-*')
             builds.append({
                 'name': f'{NATIVE_BUILD_RUNNERS[runner]}, {abi}',
                 'runner': runner,
                 'abi': abi,
                 'cibw-build': selector,
+                'maturin-features': (
+                    f'--features pyo3/abi3t-py{ABI3T_FLOOR.major}{ABI3T_FLOOR.minor}'
+                    if abi == 'abi3t'
+                    else ''
+                ),
+                'smoke-python': str(ABI3T_FLOOR) if abi == 'abi3t' else '',
                 'sdist': has_rust and runner == LINUX_TEST_RUNNER and abi == sdist_abi,
                 'pgo-build': '',
                 'release-swap-mib': info['release-swap-mib'].get(runner, 0),
@@ -548,18 +562,24 @@ def resolve_matrix(
         'import-name': info['import-name'],
         'publishable': info['publishable'],
         'crate': info.get('crate', ''),
-        'submodules': package in submodule_consumers(),
+        'cargo-submodules': package in submodule_consumers(),
+        'source-uv-submodules': package in submodule_consumers(source_uv=True),
+        'wheel-test-submodules': info['wheel-test-submodules'],
+        'sdist-staging': info['sdist-staging'],
         'needs-python': True,
         'primary-python': str(primary),
         'provider-only': False,
         'rust-toolchain': (
             rust_toolchain_channel(package)
-            if has_rust or 'rust' in info['test-tools']
+            if has_rust or 'rust' in info['test-tools'] + info['typecheck-test-tools']
             else ''
         ),
         'wheel-test-command': info.get('wheel-test-command', ''),
         'test-tools': info['test-tools'],
         'docs-check': info['docs-check'],
+        'test-once': info['test-once'],
+        'typecheck-check': info['typecheck-check'],
+        'typecheck-test-tools': info['typecheck-test-tools'],
         'wheel-provider': '',
     }
     if freethreaded_exclusion is not None:
@@ -812,11 +832,12 @@ def plan_ci(
         'providers': json.dumps(sorted(providers)),
         'consumers': json.dumps(sorted(siblings)),
         'rust-checks': json.dumps(checks, separators=(',', ':')),
-        'rust-submodules': json.dumps(
+        'rust-cargo-submodules': json.dumps(
             any(item['package'] in submodule_consumers() for item in checks)
         ),
         'primary-python': primary,
         'rust-toolchain': rust_toolchain,
+        'pyright-version': PYRIGHT_VERSION,
         'lint-python': lint_python,
         'lint-rust': lint_rust,
         'check-tooling': check_tooling,
@@ -1014,7 +1035,6 @@ def plan_nightly(
         if catalog_entries
         else ''
     )
-    submodules = submodule_consumers()
     asan_packages = []
     kani_checks = []
     for package in all_packages:
@@ -1029,7 +1049,8 @@ def plan_nightly(
                 'type': info['type'],
                 'needs-python': info['needs-python'],
                 'import-name': info['import-name'],
-                'submodules': package in submodules,
+                'submodules': package in submodule_consumers(source_uv=True),
+                'test-once': info.get('test-once', []),
                 'primary-python': primary,
                 'rust-toolchain': rust_toolchain_channel(package),
                 'asan-jobs': '' if asan['jobs'] is None else str(asan['jobs']),
@@ -1048,7 +1069,7 @@ def plan_nightly(
         'asan-packages': json.dumps(asan_packages, separators=(',', ':')),
         'kani-checks': json.dumps(kani_checks, separators=(',', ':')),
         'kani-submodules': json.dumps(
-            any(item['package'] in submodules for item in kani_checks)
+            any(item['package'] in submodule_consumers() for item in kani_checks)
         ),
         'typing-packages': json.dumps(typing_packages, separators=(',', ':')),
         'audit-python-packages': json.dumps(

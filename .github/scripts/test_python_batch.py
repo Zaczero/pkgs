@@ -26,11 +26,13 @@ def runtime_environment(runtime: dict[str, Any]) -> dict[str, str]:
         'UV_PROJECT_ENVIRONMENT': str(environment.resolve()),
         'UV_PYTHON': runtime['python-version'],
         'FREETHREADED': str(runtime['freethreaded']).lower(),
+        'CI_TEST_ONCE': str(runtime['typecheck']).lower(),
+        'CI_PACKAGE_TYPECHECK': 'true',
     }
 
 
 def check_installed_types(
-    package: str, import_name: str, environment: dict[str, str]
+    package: str, import_name: str, environment: dict[str, str], extra_check: list[str]
 ) -> int:
     python = subprocess.check_output(
         [
@@ -52,6 +54,7 @@ def check_installed_types(
             'tool',
             'run',
             f'pyright=={PYRIGHT_VERSION}',
+            '--warnings',
             '--project',
             'pyproject.toml',
             '--pythonpath',
@@ -66,7 +69,7 @@ def check_installed_types(
     with tempfile.TemporaryDirectory(prefix='ty-consumer-') as scratch:
         probe = Path(scratch) / 'consumer.py'
         probe.write_text(consumer_probe_source(import_name), encoding='utf-8')
-        return subprocess.run(
+        ty = subprocess.run(
             [
                 'uv',
                 'tool',
@@ -81,8 +84,24 @@ def check_installed_types(
             check=False,
         ).returncode
 
+    if ty != 0 or not extra_check:
+        return ty
+    return subprocess.run(
+        [
+            'uv',
+            'run',
+            '--no-sync',
+            '--with',
+            f'pyright=={PYRIGHT_VERSION}',
+            *extra_check,
+        ],
+        cwd=package,
+        env=environment,
+        check=False,
+    ).returncode
 
-def smoke_stable_abi_wheel(package_name: str, python_version: str = '3.15') -> int:
+
+def smoke_stable_abi_wheel(package_name: str, python_version: str) -> int:
     """Smoke-test a built stable-ABI wheel on standard CPython."""
     workspace = Path(os.environ['GITHUB_WORKSPACE']).resolve()
     runner_temp = Path(os.environ['RUNNER_TEMP']).resolve()
@@ -137,14 +156,17 @@ def main() -> int:
     args = parser.parse_args()
     package = os.environ['PACKAGE']
     if args.check == 'smoke':
-        return smoke_stable_abi_wheel(package)
+        return smoke_stable_abi_wheel(package, os.environ['SMOKE_PYTHON'])
     batch = json.loads(os.environ['TEST_BATCH'])
     if args.check != 'test':
         runtime = batch['primary'] if args.check == 'audit' else batch['typecheck']
         environment = runtime_environment(runtime)
         if args.check == 'types':
             return check_installed_types(
-                package, os.environ['IMPORT_NAME'], environment
+                package,
+                os.environ['IMPORT_NAME'],
+                environment,
+                json.loads(os.environ['TYPECHECK_CHECK_COMMAND']),
             )
         if args.check == 'audit':
             command = ['uv', 'audit', '--project', package, '--locked']

@@ -26,13 +26,12 @@ JS_TS_NAMES = frozenset({'package.json', 'bun.lock', 'tsconfig.json'})
 IGNORED_PATHS = re.compile(
     r'\.md$'
     r'|^(?:[^/]+/)?(?:docs|overrides)/'
-    r'|^(?:[^/]+/)?tools/docs/'
+    r'|^tools/docs/'
     r'|^[^/]+/properdocs\.yml$'
     r'|^(?:[^/]+/)?(?:bench|benches|benchmarks)/'
     r'|^(?:[^/]+/)?benchmark\.py$'
     r'|^tools/benchmark\.py$'
-    r'|^[^/]+/tools/(?:benchmark_report\.py|wasm\.ts|check\.py)$'
-    r'|^[^/]+/tests/(?:test_public_docs\.py|tooling/)'
+    r'|^[^/]+/tools/(?:benchmark_report\.py|wasm\.ts)$'
     r'|^(?:ruff\.toml|rustfmt\.toml|shell\.nix|package\.json|bun\.lock|tsconfig\.json|pyproject\.toml)$'
 )
 TOOLING_PATHS = re.compile(
@@ -50,10 +49,15 @@ VALID_CI_KEYS = frozenset({
     'freethreaded-test-exclusion',
     'pgo',
     'release-swap-mib',
+    'sdist-staging',
     'split-wheel-abis',
     'test-batch-size',
+    'test-once',
     'test-tools',
+    'typecheck-check',
+    'typecheck-test-tools',
     'typecheck-python',
+    'wheel-test-submodules',
 })
 
 _PYO3_CRATE_NAMES = frozenset({'pyo3', 'pyo3-build-config', 'pyo3-ffi'})
@@ -207,6 +211,15 @@ def _parse_asan_config(package: str, raw: Any) -> dict[str, int | None]:
     return {'jobs': jobs, 'swap-mib': swap_mib}
 
 
+def _string_list(package: str, ci: dict[str, Any], key: str) -> list[str]:
+    value = ci.get(key, [])
+    if not isinstance(value, list) or any(
+        not isinstance(part, str) or not part.strip() for part in value
+    ):
+        fail(f'{package}: {key} must be a list of non-empty strings')
+    return value
+
+
 def package_info(package: str) -> dict[str, Any]:
     path = package_path(package)
     if not (path / 'pyproject.toml').is_file():
@@ -273,11 +286,23 @@ def package_info(package: str) -> dict[str, Any]:
             f'{package}: release-swap-mib must map runner labels to '
             f'non-negative MiB integers'
         )
-    docs_check = ci.get('docs-check', [])
-    if not isinstance(docs_check, list) or any(
-        not isinstance(part, str) or not part for part in docs_check
-    ):
-        fail(f'{package}: docs-check must be a list of non-empty command tokens')
+    test_once = _string_list(package, ci, 'test-once')
+    for test in test_once:
+        suite = Path(test)
+        if (
+            not suite.is_relative_to('tests')
+            or '..' in suite.parts
+            or not (path / suite).exists()
+        ):
+            fail(
+                f'{package}: test-once must name an existing suite under tests/: {test}'
+            )
+    typecheck_test_tools = _string_list(package, ci, 'typecheck-test-tools')
+    if any(tool != 'rust' for tool in typecheck_test_tools):
+        fail(f'{package}: typecheck-test-tools supports only rust')
+    for key in ('sdist-staging', 'wheel-test-submodules'):
+        if type(ci.get(key, False)) is not bool:
+            fail(f'{package}: {key} must be a boolean')
     common: dict[str, Any] = {
         'publishable': publishable,
         'package': package,
@@ -290,7 +315,12 @@ def package_info(package: str) -> dict[str, Any]:
         'split-wheel-abis': split_wheel_abis,
         'asan': asan,
         'release-swap-mib': release_swap_mib,
-        'docs-check': docs_check,
+        'docs-check': _string_list(package, ci, 'docs-check'),
+        'test-once': test_once,
+        'typecheck-check': _string_list(package, ci, 'typecheck-check'),
+        'typecheck-test-tools': typecheck_test_tools,
+        'sdist-staging': ci.get('sdist-staging', False),
+        'wheel-test-submodules': ci.get('wheel-test-submodules', False),
     }
     exclusion = ci.get('freethreaded-test-exclusion')
     if exclusion is not None:
@@ -485,8 +515,8 @@ def reverse_rust_consumers() -> dict[str, set[str]]:
 
 
 @cache
-def submodule_consumers() -> set[str]:
-    """Propagate native source requirements through local Cargo and uv dependencies."""
+def submodule_consumers(*, source_uv: bool = False) -> set[str]:
+    """Follow Cargo source inputs, plus uv sources only when uv will build them."""
     consumers = reverse_rust_consumers()
     packages = set(rust_packages()) | consumers.keys()
     required = {
@@ -498,10 +528,11 @@ def submodule_consumers() -> set[str]:
         .get('ci', {})
         .get('submodules', False)
     }
-    for dependency, uv_consumers in reverse_uv_consumers(
-        list_packages('python')
-    ).items():
-        consumers.setdefault(dependency, set()).update(uv_consumers)
+    if source_uv:
+        for dependency, uv_consumers in reverse_uv_consumers(
+            list_packages('python')
+        ).items():
+            consumers.setdefault(dependency, set()).update(uv_consumers)
     pending = list(required)
     while pending:
         for consumer in consumers.get(pending.pop(), ()):

@@ -43,9 +43,10 @@ jobs:
       providers: ${{ steps.plan.outputs.providers }}
       consumers: ${{ steps.plan.outputs.consumers }}
       rust-checks: ${{ steps.plan.outputs.rust-checks }}
-      rust-submodules: ${{ steps.plan.outputs.rust-submodules }}
+      rust-cargo-submodules: ${{ steps.plan.outputs.rust-cargo-submodules }}
       primary-python: ${{ steps.plan.outputs.primary-python }}
       rust-toolchain: ${{ steps.plan.outputs.rust-toolchain }}
+      pyright-version: ${{ steps.plan.outputs.pyright-version }}
       lint-python: ${{ steps.plan.outputs.lint-python }}
       lint-rust: ${{ steps.plan.outputs.lint-rust }}
       check-tooling: ${{ steps.plan.outputs.check-tooling }}
@@ -131,7 +132,9 @@ jobs:
           enable-cache: false
 
       - name: Type-check shared Python tooling
-        run: uv tool run pyright==1.1.414
+        env:
+          PYRIGHT_VERSION: ${{ needs.detect.outputs.pyright-version }}
+        run: uv tool run "pyright==$PYRIGHT_VERSION"
 
       - name: Test CI planning scripts
         run: uv run --no-project --with pytest --with pyyaml pytest -c /dev/null .github/scripts/test_ci_scripts.py
@@ -178,7 +181,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: ${{ needs.detect.outputs.rust-submodules == 'true' }}
+          submodules: ${{ needs.detect.outputs.rust-cargo-submodules == 'true' }}
           persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

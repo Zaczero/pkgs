@@ -219,6 +219,7 @@ jobs:
       CARGO_PACKAGE: ${{ matrix.target.crate }}
       RUSTUP_TOOLCHAIN: ${{ matrix.target.rust-toolchain }}
       ASAN_JOBS: ${{ matrix.target.asan-jobs }}
+      TEST_ONCE: ${{ toJson(matrix.target.test-once) }}
       PYTHONDEVMODE: "1"
       PYTHONMALLOC: malloc
       RUST_BACKTRACE: "1"
