@@ -4608,8 +4608,6 @@ pub(crate) fn normal_radius_lower_bound(geodesic: &Geodesic) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use geographiclib_rs::InverseGeodesic as _;
 
     use super::*;

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use geographiclib_rs::Geodesic;
 
+use crate::crs::frame::{Crs, crs_arc};
 use crate::crs::geodesic::{
     AuthalicSeries, CrsError, CrsInfo, EllipsoidMetric, Result, ensure_geodesic_lonlat_crs_at,
     ensure_geographic_domain_in_frame, normalize, with_geodesic_cache_at,
@@ -141,11 +142,7 @@ pub(crate) enum MetricModel {
     Planar { to_metre: PositiveFiniteScale },
     /// Geodesic on the named (normalized) CRS's ellipsoid; results in meters.
     Geodesic {
-        #[expect(
-            clippy::rc_buffer,
-            reason = "Arc<str> has no fallible constructor; the CRS text is allocated fallibly and then shared"
-        )]
-        crs: Arc<String>,
+        crs: Crs,
         frame: GeographicFrame,
         state: Arc<crate::crs::RuntimeState>,
         /// A selected sphere, or None for the CRS ellipsoid.
@@ -189,11 +186,7 @@ impl MetricModel {
 /// metric would hold across a GIL-released loop.
 #[derive(Clone)]
 pub(crate) struct GeodesicMetric {
-    #[expect(
-        clippy::rc_buffer,
-        reason = "Arc<str> has no fallible constructor; the CRS text is allocated fallibly and then shared"
-    )]
-    pub(crate) crs: Arc<String>,
+    pub(crate) crs: Crs,
     pub(crate) geodesic: Box<Geodesic>,
     pub(crate) authalic_series: AuthalicSeries,
     pub(crate) frame: GeographicFrame,
@@ -215,7 +208,7 @@ impl GeodesicMetric {
             .sphere
             .map(|_| crate::crs::SphereRadius::new(1.0).expect("positive unit radius"));
         Self {
-            crs: Arc::clone(&self.crs),
+            crs: self.crs.clone(),
             geodesic,
             authalic_series,
             frame: self.frame,
@@ -232,7 +225,7 @@ impl GeodesicMetric {
     pub(crate) fn scaled_surface(&self, axis: f64) -> Self {
         debug_assert!(axis.is_finite() && axis > 0.0);
         let geodesic = Geodesic::new(axis, self.geodesic.f);
-        let crs = Arc::clone(&self.crs);
+        let crs = self.crs.clone();
         let authalic_series = AuthalicSeries::new(&geodesic);
         Self {
             crs,
@@ -260,7 +253,7 @@ impl GeodesicMetric {
         sphere: Option<crate::crs::SphereRadius>,
     ) -> Result<Self> {
         let geodesic = Geodesic::new(semi_major, flattening);
-        let crs = Arc::new(crs.to_owned());
+        let crs = crs_arc(crs);
         let authalic_series = AuthalicSeries::new(&geodesic);
         Ok(Self {
             crs,
@@ -314,7 +307,7 @@ impl GeodesicMetric {
             return Ok(None);
         }
         let source = MetricModel::Geodesic {
-            crs: Arc::clone(&self.crs),
+            crs: self.crs.clone(),
             frame: self.frame,
             state: Arc::clone(&self.state),
             sphere: None,
@@ -376,7 +369,7 @@ impl GeodesicMetric {
             )?
         };
         Ok(Self {
-            crs: Arc::clone(crs),
+            crs: crs.clone(),
             geodesic,
             authalic_series,
             frame: *frame,
@@ -612,14 +605,7 @@ pub(crate) fn metric_model_at(
 /// previously verbatim copies diverging in two lines.
 enum HorizontalComponent {
     /// A geographic CRS resolved against its own ellipsoid.
-    Geodesic {
-        #[expect(
-            clippy::rc_buffer,
-            reason = "Arc<str> has no fallible constructor; the CRS text is allocated fallibly and then shared"
-        )]
-        crs: Arc<String>,
-        frame: GeographicFrame,
-    },
+    Geodesic { crs: Crs, frame: GeographicFrame },
     /// A projected/engineering CRS, with the info its axis validation needs.
     ///
     /// The CRS definition comes from `info.definition`, so the metric model
@@ -639,7 +625,7 @@ fn horizontal_component(
         && let Some(frame) = info.geographic_frame()
     {
         return Ok(HorizontalComponent::Geodesic {
-            crs: Arc::new(info.definition.to_string()),
+            crs: info.definition.clone(),
             frame,
         });
     }
@@ -650,7 +636,7 @@ fn horizontal_component(
                 CrsError::crs_create(crs, "geographic CRS has no typed native frame")
             })?;
             return Ok(HorizontalComponent::Geodesic {
-                crs: Arc::new(info.definition.to_string()),
+                crs: info.definition.clone(),
                 frame,
             });
         }

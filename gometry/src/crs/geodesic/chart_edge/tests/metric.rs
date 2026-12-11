@@ -1,7 +1,7 @@
 #[test]
 fn chart_metric_trait_constructs_and_measures_a_chart_edge() {
     let metric = GeodesicMetric {
-        crs: Arc::new("EPSG:4326".to_owned()),
+        crs: crs_arc_static("EPSG:4326"),
         geodesic: Box::new(wgs84()),
         authalic_series: AuthalicSeries::new(&wgs84()),
         frame: degrees(),

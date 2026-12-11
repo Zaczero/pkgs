@@ -31,7 +31,7 @@ impl GeographicDeviationArea {
         if axis.is_finite() && axis > 0.0 && axis * (1.0 - metric.geodesic.f) > 0.0 {
             // Authalic coefficients depend only on the unchanged flattening.
             Self(Some(Box::new(GeodesicMetric {
-                crs: std::sync::Arc::clone(&metric.crs),
+                crs: metric.crs.clone(),
                 geodesic: Box::new(geographiclib_rs::Geodesic::new(axis, metric.geodesic.f)),
                 authalic_series: metric.authalic_series,
                 frame: metric.frame,

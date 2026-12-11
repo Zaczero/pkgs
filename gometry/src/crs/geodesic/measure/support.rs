@@ -1,4 +1,5 @@
 use super::*;
+use crate::crs::frame::crs_arc_static;
 
 pub(super) fn metric_with_flattening_and_frame(
     flattening: f64,
@@ -15,7 +16,7 @@ pub(super) fn metric_with_semimajor_and_frame(
     let geodesic = Geodesic::new(semi_major, flattening);
     let authalic_series = AuthalicSeries::new(&geodesic);
     GeodesicMetric {
-        crs: Arc::new("EPSG:4326".to_owned()),
+        crs: crs_arc_static("EPSG:4326"),
         geodesic: Box::new(geodesic),
         authalic_series,
         frame,

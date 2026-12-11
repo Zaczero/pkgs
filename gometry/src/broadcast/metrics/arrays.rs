@@ -444,7 +444,7 @@ pub(crate) fn array_crs_distances<'a>(
             ) = (&model, right.shape.shape())
                 && !array.has_missing()
                 && let Some(values) = array.reduce_packed_points_detached(py, {
-                    let crs = Arc::clone(crs);
+                    let crs = crs.clone();
                     let state = Arc::clone(state);
                     let target = *target;
                     move |points| {
@@ -463,7 +463,7 @@ pub(crate) fn array_crs_distances<'a>(
             } = &model
                 && !array.has_missing()
                 && let Some(values) = array.reduce_packed_points_detached(py, {
-                    let crs = Arc::clone(crs);
+                    let crs = crs.clone();
                     let state = Arc::clone(state);
                     let right_shape = right.prepared_plan();
                     let right_cache = right.frame_cache();
@@ -1564,7 +1564,7 @@ fn array_crs_dwithin_scalar(
             // geodesic point/line queries.
             if !array.has_missing()
                 && let Some(values) = array.reduce_packed_points_detached(py, {
-                    let crs = Arc::clone(&crs);
+                    let crs = crs.clone();
                     let state = Arc::clone(&state);
                     let other_shape = other.prepared_plan();
                     let other_cache = other.frame_cache();

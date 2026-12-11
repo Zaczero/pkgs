@@ -342,7 +342,7 @@ mod tests {
         )
         .unwrap();
         let model = MetricModel::Geodesic {
-            crs: std::sync::Arc::clone(&geodesic.crs),
+            crs: geodesic.crs.clone(),
             frame: geodesic.frame,
             state: std::sync::Arc::clone(&geodesic.state),
             sphere: Some(SelectedSphere::Radius(radius)),

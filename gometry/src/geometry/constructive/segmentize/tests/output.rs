@@ -1,4 +1,5 @@
 use super::*;
+use crate::crs::frame::crs_arc_static;
 
 fn retained_bytes<T>(values: &Vec<T>) -> usize {
     values.capacity().saturating_mul(std::mem::size_of::<T>())
@@ -80,7 +81,7 @@ fn no_op_geographic_plans_keep_no_route_solutions() {
     .unwrap();
     let state = crate::crs::runtime_state_snapshot().unwrap();
     let metric = crate::crs::GeodesicMetric::from_model(&crate::crs::MetricModel::Geodesic {
-        crs: std::sync::Arc::new("EPSG:4326".to_owned()),
+        crs: crs_arc_static("EPSG:4326"),
         frame,
         state,
         sphere: None,

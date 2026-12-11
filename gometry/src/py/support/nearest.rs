@@ -79,7 +79,7 @@ pub(crate) fn fixed_geometry_array_nearest_points_admitted(
         && let Some(domain) = admission.uniform_domain()
         && matches!(domain, crate::geometry::TopologyDomain::Chart(_))
     {
-        let crs = std::sync::Arc::clone(crs);
+        let crs = crs.clone();
         let state = std::sync::Arc::clone(state);
         let fixed_cache = fixed.frame_cache();
         let rows = py.detach(move || {

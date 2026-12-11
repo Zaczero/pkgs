@@ -1,9 +1,10 @@
 use super::*;
+use crate::crs::frame::crs_arc_static;
 
 pub(super) fn metric(geodesic: &Geodesic, frame: GeographicFrame) -> EllipsoidChartMetric {
     let authalic_series = AuthalicSeries::new(geodesic);
     EllipsoidChartMetric {
-        crs: Arc::new("test geographic CRS".to_owned()),
+        crs: crs_arc_static("test geographic CRS"),
         geodesic: Box::new(*geodesic),
         authalic_series,
         frame,
