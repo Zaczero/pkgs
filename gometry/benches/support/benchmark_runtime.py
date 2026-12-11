@@ -209,6 +209,9 @@ def environment_for_subject(
         item
         for item in (
             str(package_root.resolve()),
+            # Safe-path interpreters omit the script directory; focused cases
+            # import their observation and validation helpers from here.
+            str(_GOMETRY_ROOT / 'benches' / 'cases'),
             old_path,
         )
         if item

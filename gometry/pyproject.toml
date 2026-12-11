@@ -154,6 +154,9 @@ native-inputs = [
 ]
 
 [tool.cibuildwheel]
+# Validation wheels use thin LTO but must satisfy the same debug-free
+# artifact checks as published wheels. Keep local release line tables.
+environment = { CARGO_PROFILE_RELEASE_DEBUG = "false" }
 test-command = """python -c "import gometry as gm; \
   import numpy as np; \
   import sys, sysconfig; \

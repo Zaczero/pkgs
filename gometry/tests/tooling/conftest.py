@@ -40,14 +40,22 @@ def installed_runtime_fixture(
         destination = workspace / logical
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(source, destination)
+    distribution = importlib.metadata.distribution('gometry')
+    package_root = Path(distribution.locate_file('')).resolve()
     for logical, source in quality_runtime._quality_fixed_input_paths(GOMETRY_ROOT):
         destination = workspace / logical
         if destination.exists():
             continue
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.symlink_to(source.resolve())
-    distribution = importlib.metadata.distribution('gometry')
-    package_root = Path(distribution.locate_file('')).resolve()
+        # Generated notices are wheel inputs, not tracked checkout files.
+        if source.name.startswith('LICENSE-'):
+            source = (
+                package_root
+                / f'gometry-{distribution.version}.dist-info'
+                / 'licenses'
+                / source.name
+            )
+        destination.symlink_to(source.resolve(strict=True))
     (root / 'python').mkdir()
     (root / 'python' / 'gometry').symlink_to(
         package_root / 'gometry', target_is_directory=True
