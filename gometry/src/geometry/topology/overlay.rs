@@ -21,4 +21,8 @@ pub(in crate::geometry) use producer_drawing::{
 };
 
 #[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Result propagates geometry setup errors; assertions check published linework and polygon diagnostics"
+)]
 mod pooled_linework_tests;

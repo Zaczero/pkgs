@@ -469,10 +469,6 @@ fn spherical_subdivision_keeps_coordinate_free_full_and_literal_small_rows() {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions define the test oracle while Result propagates setup errors"
-)]
 fn ordinary_geographic_xy_polygon_skips_unneeded_root_catalog() -> Result<()> {
     let mut points = (0..127)
         .map(|index| {
@@ -506,10 +502,6 @@ fn ordinary_geographic_xy_polygon_skips_unneeded_root_catalog() -> Result<()> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions define the test oracle while Result propagates setup errors"
-)]
 fn ordinary_geographic_xy_line_without_chart_transit_skips_root_catalog() -> Result<()> {
     let points = (0..128)
         .map(|index| {
@@ -569,10 +561,6 @@ fn ordinary_geographic_xy_line_without_chart_transit_skips_root_catalog() -> Res
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions define the test oracle while Result propagates setup errors"
-)]
 fn seam_chart_xy_line_reuses_source_records_without_a_cut_catalog() -> Result<()> {
     let mut points = vec![
         Point::new_raw_xy(179.0, 0.0),
@@ -621,10 +609,6 @@ fn seam_chart_xy_line_reuses_source_records_without_a_cut_catalog() -> Result<()
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions define the test oracle while Result propagates setup errors"
-)]
 fn chart_xy_polygon_subdivision_preserves_seam_support_without_field_work() -> Result<()> {
     let points = [
         (179.0, -2.0),
@@ -673,10 +657,6 @@ fn chart_xy_polygon_subdivision_preserves_seam_support_without_field_work() -> R
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions define the test oracle while Result propagates setup errors"
-)]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
 fn ordinary_geographic_zm_polygon_builds_one_root_catalog_and_maps_cut_vertices() -> Result<()> {
     let (frame, metric) = wgs84_geodesic_metric()?;
@@ -717,10 +697,6 @@ fn ordinary_geographic_zm_polygon_builds_one_root_catalog_and_maps_cut_vertices(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions define the test oracle while Result propagates setup errors"
-)]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
 fn ordinary_geographic_zm_line_builds_one_root_catalog_and_maps_cut_vertices() -> Result<()> {
     let (frame, metric) = wgs84_geodesic_metric()?;
@@ -923,10 +899,6 @@ fn assert_chart_subdivision_interfaces(parts: &[Shape]) {
     clippy::float_cmp,
     reason = "these coordinates assert exact source-root identity; a tolerance could accept a displaced cut"
 )]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions define the test oracle while Result propagates setup errors"
-)]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
 fn ordinary_geographic_subdivision_resolves_two_cuts_on_the_original_root() -> Result<()> {
     let crs = concat!(
@@ -1060,10 +1032,6 @@ fn ordinary_geographic_subdivision_resolves_two_cuts_on_the_original_root() -> R
 #[expect(
     clippy::float_cmp,
     reason = "these coordinates assert exact source-root identity; a tolerance could accept a displaced cut"
-)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions define the test oracle while Result propagates setup errors"
 )]
 #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
 fn ordinary_geographic_polygon_subdivision_carries_shell_roots_across_cuts() -> Result<()> {

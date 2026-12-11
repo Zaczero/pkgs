@@ -118,10 +118,6 @@ fn native_q_linework_selects_the_north_cap_for_both_area_producers() {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions define the test oracle while Result propagates setup errors"
-)]
 fn polygonize_full_keeps_a_dangle_on_the_joint_polygon_contact_graph() -> Result<()> {
     let boundary = crate::io::parse_wkt("LINESTRING (0 0, 10 0, 10 10, 0 10, 0 0)")?;
     let dangle = crate::io::parse_wkt("LINESTRING (5 0, 5 -3)")?;
@@ -152,10 +148,6 @@ fn polygonize_full_keeps_a_dangle_on_the_joint_polygon_contact_graph() -> Result
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions define the test oracle while Result propagates setup errors"
-)]
 fn polygonize_full_does_not_diagnose_a_span_used_by_a_selected_face() -> Result<()> {
     let boundary = crate::io::parse_wkt("LINESTRING (0 0, 10 0, 10 10, 0 10, 0 0)")?;
     let shared_boundary = crate::io::parse_wkt("LINESTRING (0 0, 10 0)")?;
@@ -168,10 +160,6 @@ fn polygonize_full_does_not_diagnose_a_span_used_by_a_selected_face() -> Result<
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions define the test oracle while Result propagates setup errors"
-)]
 fn polygonize_full_distinguishes_duplicate_dangles_from_closed_retraces() -> Result<()> {
     let open = crate::io::parse_wkt("LINESTRING (20 0, 21 0)")?;
     let duplicates = polygonize_full(&[open.clone(), open])?;
@@ -196,10 +184,6 @@ fn polygonize_full_distinguishes_duplicate_dangles_from_closed_retraces() -> Res
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions define the test oracle while Result propagates setup errors"
-)]
 fn geographic_polygonize_full_source_dangle_keeps_its_own_axes() -> Result<()> {
     let boundary = crate::io::parse_wkt("LINESTRING (0 0, 10 0, 10 10, 0 10, 0 0)")?;
     let dangle = crate::io::parse_wkt("LINESTRING ZM (20 0 1 10, 20 1 2 20)")?;
@@ -254,10 +238,6 @@ fn geographic_polygonize_full_source_dangle_keeps_its_own_axes() -> Result<()> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions define the test oracle while Result propagates setup errors"
-)]
 fn geographic_q_node_and_build_area_bind_through_producer_drawing() -> Result<()> {
     let frame = GeographicFrame::crs84();
     let crossing = crate::io::parse_wkt("MULTILINESTRING ((170 0, -170 0), (180 -1, 180 1))")?;

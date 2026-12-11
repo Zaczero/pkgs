@@ -89,4 +89,8 @@ pub(crate) use physical_hausdorff::counters as hausdorff_counters;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Result propagates fixture errors; assertions check geodesic results, work counts, and cache reuse"
+)]
 mod tests_geodesic;

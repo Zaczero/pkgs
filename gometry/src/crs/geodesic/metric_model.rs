@@ -926,6 +926,10 @@ pub(crate) fn is_angular_unit(unit: &str) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Result propagates CRS fixture errors; assertions check allocation counts and declared factors, and distinguish failed child lookups from nonmetric results"
+)]
 mod tests {
     use super::{authalic_radius, metric_axis_factors_at};
     use crate::crs::{RUNTIME_STATE_TEST_LOCK, info_with_state, runtime_state_snapshot};
@@ -971,10 +975,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "the test asserts allocation counts after fallible CRS fixture setup"
-    )]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
     fn metric_axis_factors_add_no_storage_to_cached_crs_lookups() -> Result<()> {
         let _guard = RUNTIME_STATE_TEST_LOCK.lock().unwrap();
@@ -1000,10 +1000,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "the test asserts declared axis factors after fallible CRS fixture setup"
-    )]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
     fn compound_axis_factors_distinguish_horizontal_and_vertical_units() -> Result<()> {
         let _guard = RUNTIME_STATE_TEST_LOCK.lock().unwrap();
@@ -1028,10 +1024,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "the test uses assertions to distinguish a failed child CRS from a nonmetric result"
-    )]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
     fn compound_factor_lookup_does_not_hide_a_failed_child_crs() -> Result<()> {
         let _guard = RUNTIME_STATE_TEST_LOCK.lock().unwrap();

@@ -16,8 +16,9 @@ macro_rules! unit_parameter_doc {
 }
 
 macro_rules! frozen_pymethods {
-    (impl $py_type:ty { $($body:tt)* }) => {
+    ($(#[$attr:meta])* impl $py_type:ty { $($body:tt)* }) => {
         #[pyo3::pymethods]
+        $(#[$attr])*
         impl $py_type {
             $($body)*
 

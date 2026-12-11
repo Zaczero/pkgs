@@ -283,7 +283,7 @@ impl RayPointsWithWork for EmittedPoints<'_> {
 #[cfg(test)]
 #[expect(
     clippy::panic_in_result_fn,
-    reason = "assertions in test-only helpers report failed checks while Result propagates setup errors"
+    reason = "Result propagates setup errors; assertions check ray ordering, charged work, and refusal before exact evaluation or cache publication"
 )]
 mod tests {
     use std::cmp::Ordering;
@@ -444,10 +444,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "the recorder assertions pin refusal before exact tied-axis ordering"
-    )]
     fn native_ray_tied_axis_refuses_before_exact_ordering() -> Result<()> {
         const OPERATION: &str = "native_ray_axis";
         let points = tied_axis_points();
@@ -512,10 +508,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "the recorder assertions pin refusal before lazy crossing cache publication"
-    )]
     fn native_point_arena_lazy_crossing_refuses_before_cache_publication() -> Result<()> {
         use crate::geometry::numerics::product::exact_power_of_two;
         const OPERATION: &str = "native_ray_lazy_crossing";
@@ -606,10 +598,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "the recorder assertions pin refusal before exact tied-orientation evaluation"
-    )]
     fn native_ray_tied_nonzero_orientation_refuses_before_determinant() -> Result<()> {
         const OPERATION: &str = "native_ray_orientation";
         let points = tied_orientation_points();

@@ -305,6 +305,10 @@ fn lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "PyResult propagates Python errors; assertions diagnose public API mismatches, including coordinates and logical array rows"
+)]
 mod above_gate_parity_tests {
     use std::fmt::Write as _;
 
@@ -463,10 +467,6 @@ mod above_gate_parity_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions include the first mismatching coordinate in the failure"
-    )]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn contains_coordinates_and_packed_points_match_named_indexed_cases() -> PyResult<()> {
         crate::test_support::initialize_python();
@@ -521,10 +521,6 @@ mod above_gate_parity_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions verify public predicate results and nullable row positions"
-    )]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn predicate_iterables_keep_nullable_row_positions() -> PyResult<()> {
         crate::test_support::initialize_python();
@@ -551,10 +547,6 @@ mod above_gate_parity_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions verify SpatialIndex mapping values and unhashability"
-    )]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn spatial_index_equality_compares_mapping_contents_and_disables_hashing() -> PyResult<()> {
         crate::test_support::initialize_python();
@@ -581,10 +573,6 @@ mod above_gate_parity_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions verify the public error type and original array row"
-    )]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     fn distance_3d_array_missing_z_raises_on_its_logical_row() -> PyResult<()> {
         crate::test_support::initialize_python();

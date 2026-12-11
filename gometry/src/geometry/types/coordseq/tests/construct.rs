@@ -2,6 +2,10 @@ use super::super::construct::{copy_point_column, point_column_all_finite, reserv
 use super::*;
 
 #[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Result propagates fixture errors; assertions check coordinate bits, work charges, and refusal before allocation, inspection, or writes"
+)]
 mod work_funded_constructor_tests {
     use super::*;
     use crate::geometry::embedding_search::account::{EvaluationBudget, EvaluationOnly};
@@ -33,10 +37,6 @@ mod work_funded_constructor_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions pin refusal before coordinate-column allocation"
-    )]
     fn column_reservation_refuses_before_allocating() -> crate::error::Result<()> {
         let mut work = RecordingWork::with_remaining("coordinate columns", 0)?;
 
@@ -54,10 +54,6 @@ mod work_funded_constructor_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions pin refusal before point reads or output writes"
-    )]
     fn column_copy_refuses_before_reading_or_writing_points() -> crate::error::Result<()> {
         let points = [Point::new_raw_xy(1.0, 2.0), Point::new_raw_xy(3.0, 4.0)];
         let mut output = vec![99.0];
@@ -91,10 +87,6 @@ mod work_funded_constructor_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions pin refusal before coordinate-value inspection"
-    )]
     fn column_finiteness_pass_refuses_before_inspecting_values() -> crate::error::Result<()> {
         let values = [1.0, f64::NAN];
         let mut work = RecordingWork::with_remaining("coordinate columns", 0)?;
@@ -113,10 +105,6 @@ mod work_funded_constructor_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions pin coordinate bits and funded column-phase counts"
-    )]
     fn xyzm_column_phases_are_billed_and_ordinary_policies_erase_them() -> crate::error::Result<()>
     {
         let points = [

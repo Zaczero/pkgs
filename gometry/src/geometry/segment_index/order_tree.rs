@@ -742,6 +742,10 @@ impl<T: Copy> OrderTree<T> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Result propagates setup errors; recorder assertions check AVL rank probes and metadata work, including where execution stops on refusal"
+)]
 mod tests {
     use std::cell::Cell;
 
@@ -909,10 +913,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "the recorder assertions pin AVL rank probes and refusal before the next lookup"
-    )]
     fn native_order_tree_nonroot_lookup_refuses_before_next_rank_probe() -> Result<()> {
         const OPERATION: &str = "native_order_tree_lookup";
         reset_update_progress();
@@ -975,10 +975,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "the recorder assertions pin AVL metadata work and refusal before the next update"
-    )]
     fn native_order_tree_nonroot_update_refuses_before_metadata_write() -> Result<()> {
         const OPERATION: &str = "native_order_tree_update";
         let mut tree = filled_tree(31);

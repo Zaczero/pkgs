@@ -11,6 +11,10 @@ use crate::py::sizeof::python_sizeof;
 use crate::{PyGeometry, Shape, Typed};
 
 frozen_pymethods! {
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "PyO3 borrows receivers and comparison operands from their owning Python objects."
+)]
 impl PyH3Vertex {
     /// One H3 vertex from an existing `H3Vertex`, a 64-bit id, or a token.
     ///
@@ -42,7 +46,6 @@ impl PyH3Vertex {
     /// -------
     /// int
     #[getter]
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn id(&self) -> u64 {
         self.vertex.into()
     }
@@ -53,7 +56,6 @@ impl PyH3Vertex {
     /// -------
     /// int
     #[getter]
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     const fn nbytes(&self) -> usize {
         std::mem::size_of::<VertexIndex>()
     }
@@ -69,7 +71,6 @@ impl PyH3Vertex {
     /// -------
     /// str
     #[getter]
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn token(&self) -> String {
         self.vertex.to_string()
     }
@@ -81,7 +82,6 @@ impl PyH3Vertex {
     /// Point
     ///     Longitude/latitude point in the H3 grid's Spherical Space.
     #[getter]
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn point(&self) -> PyResult<Typed> {
         let space = <CellIndex as GridCell>::geometry_space()?;
         Ok(Typed(PyGeometry::with_frame(
@@ -90,38 +90,31 @@ impl PyH3Vertex {
         )))
     }
 
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn __int__(&self) -> u64 {
         self.vertex.into()
     }
 
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn __index__(&self) -> u64 {
         self.vertex.into()
     }
 
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn __hash__(&self) -> u64 {
         self.vertex.into()
     }
 
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn __richcmp__(&self, other: &Self, op: pyo3::basic::CompareOp) -> bool {
         op.matches(u64::from(self.vertex).cmp(&u64::from(other.vertex)))
     }
 
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn __repr__(&self) -> String {
         format!("<H3Vertex {}>", self.vertex)
     }
 
     /// The vertex's token — ``print(vertex)`` reads as data.
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn __str__(&self) -> String {
         self.vertex.to_string()
     }
 
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, (u64,))> {
         Ok((
             crate::gometry_lib_module(py)?
@@ -156,6 +149,10 @@ pub(super) fn _unpickle_h3_vertex_v1(
 }
 
 frozen_pymethods! {
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "PyO3 borrows receivers and comparison operands from their owning Python objects."
+)]
 impl PyH3Edge {
     /// One H3 directed edge from an existing `H3Edge`, a 64-bit id, or a token.
     ///
@@ -187,7 +184,6 @@ impl PyH3Edge {
     /// -------
     /// int
     #[getter]
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn id(&self) -> u64 {
         self.edge.into()
     }
@@ -198,7 +194,6 @@ impl PyH3Edge {
     /// -------
     /// int
     #[getter]
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     const fn nbytes(&self) -> usize {
         std::mem::size_of::<DirectedEdgeIndex>()
     }
@@ -214,7 +209,6 @@ impl PyH3Edge {
     /// -------
     /// str
     #[getter]
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn token(&self) -> String {
         self.edge.to_string()
     }
@@ -225,7 +219,6 @@ impl PyH3Edge {
     /// -------
     /// H3Cell
     #[getter]
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn origin(&self) -> PyH3Cell {
         PyH3Cell {
             cell: self.edge.origin(),
@@ -238,7 +231,6 @@ impl PyH3Edge {
     /// -------
     /// H3Cell
     #[getter]
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn destination(&self) -> PyH3Cell {
         PyH3Cell {
             cell: self.edge.destination(),
@@ -260,7 +252,6 @@ impl PyH3Edge {
 /// >>> edge = cell.edge(neighbor)
 /// >>> edge.reverse().token
     /// '137283082cffffff'
-#[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
 fn reverse(&self) -> Self {
         Self {
             edge: self.edge.reverse(),
@@ -274,7 +265,6 @@ fn reverse(&self) -> Self {
     /// LineString
     ///     Longitude/latitude line in the H3 grid's Spherical Space.
     #[getter]
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn line(&self) -> PyResult<Typed> {
         let shape = edge_shape(self.edge)?;
         let space = <CellIndex as GridCell>::geometry_space()?;
@@ -297,43 +287,35 @@ fn reverse(&self) -> Self {
 /// >>> 1000 < edge.length < 3000
     /// True
     #[getter]
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn length(&self) -> f64 {
         self.edge.length_m()
     }
 
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn __int__(&self) -> u64 {
         self.edge.into()
     }
 
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn __index__(&self) -> u64 {
         self.edge.into()
     }
 
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn __hash__(&self) -> u64 {
         self.edge.into()
     }
 
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn __richcmp__(&self, other: &Self, op: pyo3::basic::CompareOp) -> bool {
         op.matches(u64::from(self.edge).cmp(&u64::from(other.edge)))
     }
 
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn __repr__(&self) -> String {
         format!("<H3Edge {}>", self.edge)
     }
 
     /// The edge's token — ``print(edge)`` reads as data.
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn __str__(&self) -> String {
         self.edge.to_string()
     }
 
-    #[expect(clippy::trivially_copy_pass_by_ref, reason = "PyO3 requires borrowed receivers and comparison operands for these immutable H3 value classes")]
     fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, (u64,))> {
         Ok((
             crate::gometry_lib_module(py)?

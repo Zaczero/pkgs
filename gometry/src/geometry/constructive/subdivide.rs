@@ -1070,6 +1070,6 @@ pub(in crate::geometry) fn append_bounded_subdivision_residual(
 #[cfg(test)]
 #[expect(
     clippy::panic_in_result_fn,
-    reason = "assertions in test-only helpers report failed checks while Result propagates setup errors"
+    reason = "Result propagates geometry setup errors; assertions check subdivision output and work performed"
 )]
 mod tests;

@@ -80,6 +80,10 @@ pub(crate) fn parse_geohash_precision(value: &Bound<'_, PyAny>) -> PyResult<u8> 
 }
 
 #[pymethods]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "PyO3 borrows Python method receivers."
+)]
 impl PyGeohashCell {
     /// One geohash cell from a token, lon/lat pair, or point geometry.
     ///
@@ -127,10 +131,6 @@ impl PyGeohashCell {
     /// -------
     /// int
     #[getter]
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "PyO3 exposes this immutable geohash cell property through a borrowed receiver"
-    )]
     fn precision(&self) -> u8 {
         self.cell.depth()
     }
@@ -141,10 +141,6 @@ impl PyGeohashCell {
     /// -------
     /// str
     #[getter]
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "PyO3 exposes this immutable geohash cell property through a borrowed receiver"
-    )]
     fn token(&self) -> String {
         self.cell.token()
     }

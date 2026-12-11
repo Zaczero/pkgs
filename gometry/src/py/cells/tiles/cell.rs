@@ -101,6 +101,10 @@ pub(crate) fn parse_tile_zoom(value: &Bound<'_, PyAny>) -> PyResult<u8> {
 }
 
 #[pymethods]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "PyO3 borrows Python method receivers."
+)]
 impl PyTile {
     /// One XYZ tile from a packed id, quadkey, lon/lat pair, point geometry,
     /// or explicit ``x=``/``y=`` tile coordinates.
@@ -157,10 +161,6 @@ impl PyTile {
 
     /// Zoom level of this tile (``0``-``29``).
     #[getter]
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "PyO3 exposes this immutable tile cell property through a borrowed receiver"
-    )]
     fn zoom(&self) -> u8 {
         self.cell.depth()
     }
@@ -168,50 +168,30 @@ impl PyTile {
     /// The packed 64-bit tile id: zoom in the top bits, Morton-interleaved
     /// ``x``/``y`` below — sorted ids group spatial neighbors.
     #[getter]
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "PyO3 exposes this immutable tile cell property through a borrowed receiver"
-    )]
     fn id(&self) -> u64 {
         self.cell.id()
     }
 
     /// The Bing quadkey (one base-4 digit per zoom; empty at ``z0``).
     #[getter]
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "PyO3 exposes this immutable tile cell property through a borrowed receiver"
-    )]
     fn token(&self) -> String {
         self.cell.token()
     }
 
     /// Tile column (west to east).
     #[getter]
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "PyO3 exposes this immutable tile cell property through a borrowed receiver"
-    )]
     const fn x(&self) -> u32 {
         self.cell.x
     }
 
     /// Tile row (north to south).
     #[getter]
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "PyO3 exposes this immutable tile cell property through a borrowed receiver"
-    )]
     const fn y(&self) -> u32 {
         self.cell.y
     }
 
     /// The Morton (Z-order) index of ``x``/``y`` within this zoom.
     #[getter]
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "PyO3 exposes this immutable tile cell property through a borrowed receiver"
-    )]
     fn morton(&self) -> u64 {
         morton_interleave(self.cell.x, self.cell.y)
     }

@@ -33,11 +33,11 @@ impl Hash for PgPoint {
     }
 }
 #[pymethods]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "PyO3 borrows Python method receivers."
+)]
 impl PgPoint {
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "PyO3 borrows Python method receivers."
-    )]
     fn __repr__(&self) -> String {
         format!(
             "PgPoint({}, {})",
@@ -54,10 +54,6 @@ impl PgPoint {
         let point = slf.get();
         unpack(slf.py(), [point.x, point.y])
     }
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "PyO3 borrows Python method receivers."
-    )]
     #[pyo3(signature=(**changes))]
     fn __replace__(&self, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let Self { mut x, mut y } = *self;
@@ -70,10 +66,6 @@ impl PgPoint {
     const fn __deepcopy__(slf: Py<Self>, _memo: &Bound<'_, PyAny>) -> Py<Self> {
         slf
     }
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "PyO3 borrows the Python-owned instance"
-    )]
     const fn __getnewargs__(&self) -> (f64, f64) {
         (self.x, self.y)
     }
