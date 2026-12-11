@@ -8,7 +8,8 @@ stub docstrings, and prints the runtime package root. `--no-fix` runs all checks
 without rewriting the checkout. `--contracts-only` runs the read-only public
 contract checks without applying fixes or preparing a stale runtime. `--ci-docs`
 runs the source and docstring checks against an already installed wheel without
-building the site.
+building the site. `--ci-types` runs the dual-checker typing contract against
+an already installed wheel.
 
 Run against the same source through build and validation, with the selected
 interpreter's complete wheel (including .dist-info) installed in isolation or
@@ -112,6 +113,14 @@ CI_DOC_CHECKS: tuple[Check, ...] = (
     ),
 )
 
+CI_TYPE_CHECKS = (
+    Check(
+        ('tools/gates/_check_typing_runtime.py',),
+        CheckCategory.CONTRACT,
+        requires_runtime=True,
+    ),
+)
+
 CHECKS: tuple[Check, ...] = (
     Check(('ruff', 'check', '.'), CheckCategory.LOCAL),
     Check(('ruff', 'format', '--check', '.'), CheckCategory.LOCAL),
@@ -130,11 +139,7 @@ CHECKS: tuple[Check, ...] = (
         CheckCategory.CONTRACT,
         requires_runtime=True,
     ),
-    Check(
-        ('tools/gates/_check_typing_runtime.py',),
-        CheckCategory.CONTRACT,
-        requires_runtime=True,
-    ),
+    *CI_TYPE_CHECKS,
     Check(
         ('tools/gates/_check_typed_returns.py',),
         CheckCategory.LOCAL,
@@ -334,10 +339,19 @@ def main() -> int:
         action='store_true',
         help='check source and docstrings against an already installed wheel',
     )
+    mode.add_argument(
+        '--ci-types',
+        action='store_true',
+        help='check the typing contract against an already installed wheel',
+    )
     options = parser.parse_args()
-    if options.contracts_only and (options.prepare or options.ci_docs):
-        parser.error('--contracts-only cannot be combined with --prepare or --ci-docs')
-    no_fix = options.no_fix or options.contracts_only or options.ci_docs
+    if options.contracts_only and (
+        options.prepare or options.ci_docs or options.ci_types
+    ):
+        parser.error('--contracts-only cannot be combined with --prepare or --ci-*')
+    no_fix = (
+        options.no_fix or options.contracts_only or options.ci_docs or options.ci_types
+    )
     prepare_only = options.prepare
     environment = os.environ.copy()
     runtime_failure: str | None = None
@@ -374,15 +388,16 @@ def main() -> int:
             f'quality runtime prerequisite failed: {runtime_failure}',
             file=sys.stderr,
         )
-    selected_checks = (
-        CI_DOC_CHECKS
-        if options.ci_docs
-        else tuple(
+    if options.ci_docs:
+        selected_checks = CI_DOC_CHECKS
+    elif options.ci_types:
+        selected_checks = CI_TYPE_CHECKS
+    else:
+        selected_checks = tuple(
             check
             for check in CHECKS
             if not options.contracts_only or check.category is CheckCategory.CONTRACT
         )
-    )
     failed_labels: set[str] = set()
     for check in selected_checks:
         if any(prerequisite in failed_labels for prerequisite in check.prerequisites):

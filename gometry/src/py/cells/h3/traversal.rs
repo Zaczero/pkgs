@@ -3,11 +3,12 @@
 //! Finite graph consequences precede backend-width extraction. A speculative
 //! fast prefix grants no output count until its traversal completes.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use h3o::CellIndex;
 use pyo3::prelude::*;
 
+use crate::collections::{HashMap, HashSet, fast_hash_state};
 use crate::grid::{CoverBudgetExceeded, ensure_cover_budget};
 use crate::py::cells::coverage_ops::cover_budget_err;
 use crate::py::errors::GeometryError;
@@ -85,7 +86,7 @@ fn wide_traversal(
     ring: bool,
     max_cells: Option<usize>,
 ) -> Result<Vec<CellIndex>, CoverBudgetExceeded> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_hasher(fast_hash_state());
     let mut frontier = vec![origin];
     let mut output = Vec::new();
     seen.insert(origin);
@@ -217,7 +218,7 @@ fn bounded_path(origin: CellIndex, destination: CellIndex) -> Option<Vec<CellInd
     if origin.resolution() != h3o::Resolution::Zero {
         return None;
     }
-    let mut previous = HashMap::new();
+    let mut previous = HashMap::with_hasher(fast_hash_state());
     let mut queue = VecDeque::new();
     previous.insert(origin, origin);
     queue.push_back(origin);
@@ -312,7 +313,8 @@ mod tests {
     #[test]
     fn base_cell_paths_match_an_independent_breadth_first_oracle() {
         for origin in CellIndex::base_cells() {
-            let mut distances = HashMap::from([(origin, 0_i32)]);
+            let mut distances = HashMap::with_hasher(fast_hash_state());
+            distances.insert(origin, 0_i32);
             let mut pending = VecDeque::from([origin]);
             while let Some(cell) = pending.pop_front() {
                 let next_distance = distances[&cell] + 1;

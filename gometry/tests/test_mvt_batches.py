@@ -61,23 +61,27 @@ def test_source_batches_preserve_order_and_validate_each_batch() -> None:
         gm.MVTSource(iter([batches[0], object()]), target_space=gm.Space())
 
 
-@pytest.mark.parametrize('prepare', [False, True], ids=['source', 'one-shot'])
+@pytest.mark.parametrize('operation', ['source', 'prepare', 'encode'])
 @pytest.mark.parametrize('invalid', ['geometry', 'id'])
-def test_late_batch_failure_names_global_row(prepare: bool, invalid: str) -> None:
+def test_late_batch_failure_names_global_row(operation: str, invalid: str) -> None:
     first = gm.Features([None, gm.Point(99, 99), gm.from_wkt('POINT EMPTY')])
     bad = (
         gm.Features([gm.GeometryCollection([gm.Point(1, 1)])])
         if invalid == 'geometry'
-        else gm.Features([gm.Point(1, 1)], ids=['text'])
+        else gm.Features([gm.Point(99, 99)], ids=['text'])
     )
     batches = iter([first, bad])
     error = gm.GeometryTypeError if invalid == 'geometry' else TypeError
-    if prepare:
-        with pytest.raises(error, match=r'feature 3\b'):
-            gm.mvt_prepare(batches, frame=gm.TileBounds((0, 0, 4, 4)))
-    else:
+    frame = gm.TileBounds((0, 0, 4, 4))
+    if operation == 'source':
         with pytest.raises(error, match=r'feature 3\b'):
             gm.MVTSource(batches, target_space=gm.Space())
+    elif operation == 'prepare':
+        with pytest.raises(error, match=r'feature 3\b'):
+            gm.mvt_prepare(batches, frame=frame)
+    else:
+        with pytest.raises(error, match=r'feature 3\b'):
+            gm.to_mvt(batches, layer='items', frame=frame)
 
 
 def test_late_batch_collapse_keeps_global_row_context() -> None:
@@ -118,3 +122,40 @@ def test_original_source_batches_in_different_spaces_keep_global_row_identity() 
     layer = gm.mvt_prepare(source, tile=gm.Tile(x=1, y=1, zoom=1))
     assert layer.features.ids == (4, 6)
     assert layer.features.column('name')[:] == ('projected', 'geographic')
+
+
+@pytest.mark.parametrize('operation', ['prepare', 'encode'])
+def test_mvt_extent_is_admitted_once_across_batches(operation: str) -> None:
+    class ChangingExtent:
+        calls = 0
+
+        def __index__(self) -> int:
+            self.calls += 1
+            return 4 * self.calls
+
+    extent = ChangingExtent()
+    frame = gm.TileBounds((0, 0, 4, 4))
+    pages = [
+        gm.Features(
+            [None, gm.Point(1, 1)], ids=[99, 12], properties=[{'drop': 5}, {'rank': 1}]
+        ),
+        gm.Features([gm.Point(3, 3)], ids=[13], properties=[{'rank': 1}]),
+    ]
+    if operation == 'prepare':
+        prepared = gm.mvt_prepare(iter(pages), frame=frame, extent=extent, buffer=0)
+        assert prepared.extent == 4
+        assert prepared.features.geometries.to_wkt() == ['POINT (1 3)', 'POINT (3 1)']
+        payload = gm.to_mvt(prepared, layer='items')
+    else:
+        payload = gm.to_mvt(
+            iter(pages), layer='items', frame=frame, extent=extent, buffer=0
+        )
+    assert extent.calls == 1
+    assert payload == gm.to_mvt(
+        gm.mvt_prepare(iter(pages), frame=frame, extent=4, buffer=0), layer='items'
+    )
+    decoded = gm.from_mvt(payload, layer='items')
+    assert decoded.extent == 4
+    assert decoded.features.ids == (12, 13)
+    assert decoded.features.properties[:] == ({'rank': 1}, {'rank': 1})
+    assert decoded.features.geometries.to_wkt() == ['POINT (1 3)', 'POINT (3 1)']

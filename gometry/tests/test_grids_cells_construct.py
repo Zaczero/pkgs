@@ -1413,3 +1413,44 @@ def test_h3_center_cover_pickle_roundtrips_empty_and_nonempty():
     nonempty = gm.h3_cover(src, 5, cell_rule='center')
     assert len(nonempty) > 0
     _roundtrip_exact(nonempty)
+
+
+@pytest.mark.parametrize('grid', GRID_CASES, ids=[g.name for g in GRID_CASES])
+def test_grid_point_carriers_share_periodic_admission(grid: GridCase) -> None:
+    kwargs = {grid.depth_kw: grid.depth}
+    point = gm.Point(540, 23)
+    expected = grid.make(-180, 23)
+    assert grid.cell_type(point, **kwargs) == expected
+    assert grid.factory(gm.GeometryArray([point]), **kwargs)[0] == expected
+    assert grid.factory(iter([point]), **kwargs)[0] == expected
+    assert grid.factory([540], [23], **kwargs)[0] == expected
+    with pytest.raises(gm.InvalidGeometryError, match='longitude/latitude'):
+        grid.factory([0], [100], **{grid.depth_kw: -1})
+    with pytest.raises(gm.InvalidGeometryError, match='longitude/latitude'):
+        grid.factory(gm.GeometryArray([gm.Point(0, 100)]), **{grid.depth_kw: -1})
+
+
+def test_cover_stream_reports_logical_row_before_reading_tail() -> None:
+    def source():
+        for model in ('chart', None, 'planar'):
+            if model is None:
+                yield None
+            else:
+                yield gm.LineString(
+                    [(0, 0), (1, 1)], space=gm.Space(crs=4326, model=model)
+                )
+        pytest.fail('must stop at the incompatible third row')
+
+    with pytest.raises(gm.GeometryError, match='GeometryArray item 2'):
+        gm.h3_cover(source(), resolution=1)
+
+
+def test_cell_matrix_reads_latitude_after_longitude_conversion() -> None:
+    class Longitude:
+        def __float__(self) -> float:
+            row.append(52.5)
+            return 13.4
+
+    row = [Longitude()]
+    cells = gm.h3_cells([row], resolution=7)
+    assert cells[0] == gm.H3Cell(13.4, 52.5, resolution=7)

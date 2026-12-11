@@ -51,11 +51,6 @@ pub(super) enum GeometryOrdinatePolicy {
     Physical,
 }
 
-pub(crate) fn transform(shape: &Shape, source: &str, target: &str) -> Result<Shape> {
-    let state = runtime_state_snapshot()?;
-    transform_at(shape, source, target, &state)
-}
-
 pub(crate) fn transform_at(
     shape: &Shape,
     source: &str,

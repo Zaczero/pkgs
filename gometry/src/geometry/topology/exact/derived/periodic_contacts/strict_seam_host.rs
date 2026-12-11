@@ -37,7 +37,10 @@ impl<'a> SeamHost<'a> {
             || prepared.clustered
             || !prepared.contracted.is_empty()
             || !prepared.mandatory_point_stations.is_empty()
-            || !prepared.required_stations(gap.source).is_empty()
+            || !prepared
+                .edges
+                .required_stations(SourceEdgeId(gap.source as u32))
+                .is_empty()
         {
             return Ok(None);
         }
@@ -71,8 +74,9 @@ impl<'a> SeamHost<'a> {
             if source == gap.source {
                 continue;
             }
-            let piece = prepared.base_piece(source);
-            if !prepared.required_stations(source).is_empty() {
+            let source_id = SourceEdgeId(source as u32);
+            let piece = prepared.edges.base_piece(source_id);
+            if !prepared.edges.required_stations(source_id).is_empty() {
                 return Ok(None);
             }
             for x in [&piece.start.x, &piece.end.x] {
@@ -91,7 +95,7 @@ impl<'a> SeamHost<'a> {
                 continue;
             }
             let side = original_y.try_cmp_with_work(&piece.end.y, work)?;
-            let pins = prepared.base_piece(gap.source);
+            let pins = prepared.edges.base_piece(SourceEdgeId(gap.source as u32));
             let cut = &piece.end.x;
             if !cut.try_eq_with_work(&east, work)? && !cut.try_eq_with_work(&west, work)? {
                 continue;

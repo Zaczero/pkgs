@@ -19,6 +19,33 @@ fn atomic(value: &Bound<'_, PyAny>) -> bool {
         || value.cast_exact::<PyBytes>().is_ok()
 }
 
+fn snapshot_sequence<'py, T: pyo3::BoundObject<'py, PyAny>>(
+    value: &Bound<'py, PyAny>,
+    path: &str,
+    active: &mut HashSet<usize>,
+    children: impl ExactSizeIterator<Item = T>,
+) -> PyResult<Py<PyAny>> {
+    let identity = value.as_ptr() as usize;
+    if !active.insert(identity) {
+        return Err(GeometryError::new_err(format!(
+            "{path}: cyclic property value"
+        )));
+    }
+    let result = (|| {
+        let mut output = Vec::with_capacity(children.len());
+        for (index, child) in children.enumerate() {
+            output.push(if atomic(&child.as_borrowed()) {
+                child.unbind()
+            } else {
+                snapshot(&child.as_borrowed(), &format!("{path}[{index}]"), active)?
+            });
+        }
+        Ok(PyTuple::new(value.py(), output)?.into_any().unbind())
+    })();
+    active.remove(&identity);
+    result
+}
+
 fn snapshot(
     value: &Bound<'_, PyAny>,
     path: &str,
@@ -59,36 +86,13 @@ fn snapshot(
         active.remove(&identity);
         return result;
     }
-    let elements = value
-        .cast_exact::<PyList>()
-        .map(|list| list.iter().map(Bound::unbind).collect::<Vec<_>>())
-        .or_else(|_| {
-            value
-                .cast_exact::<PyTuple>()
-                .map(|tuple| tuple.iter().map(Bound::unbind).collect::<Vec<_>>())
-        })
-        .ok();
-    if let Some(elements) = elements {
-        let identity = value.as_ptr() as usize;
-        if !active.insert(identity) {
-            return Err(GeometryError::new_err(format!(
-                "{path}: cyclic property value"
-            )));
-        }
-        let result = (|| {
-            let mut output = Vec::with_capacity(elements.len());
-            for (index, child) in elements.iter().enumerate() {
-                let child = child.bind(py);
-                if atomic(child) {
-                    output.push(child.clone().unbind());
-                } else {
-                    output.push(snapshot(child, &format!("{path}[{index}]"), active)?);
-                }
-            }
-            Ok(PyTuple::new(py, output)?.into_any().unbind())
-        })();
-        active.remove(&identity);
-        return result;
+    if let Ok(tuple) = value.cast_exact::<PyTuple>() {
+        return snapshot_sequence(value, path, active, tuple.iter_borrowed());
+    }
+    if let Ok(list) = value.cast_exact::<PyList>() {
+        // Child normalization can execute Python and mutate the source list.
+        let children: Vec<_> = list.iter().collect();
+        return snapshot_sequence(value, path, active, children.into_iter());
     }
 
     if let Some(keys) = value.getattr_opt(pyo3::intern!(py, "keys"))?

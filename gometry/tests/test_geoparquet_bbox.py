@@ -318,3 +318,52 @@ def test_wrapped_bbox_uses_automatic_geographic_box_split(
     restored = gm.from_geoparquet(path, bbox=(179.5, 9, -179.5, 11))
     assert restored.geometries.to_wkt() == ['POINT (179.75 10)', 'POINT (-179.75 10)']
     assert list(restored.column('id')) == [79, 83]
+
+
+def test_paged_bbox_refines_once_per_ewkb_frame_discovery_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wkb = {'encoding': 'WKB', 'geometry_types': ['Point'], 'crs': None}
+    metadata = {
+        'version': '1.1.0',
+        'primary_column': 'geometry',
+        'columns': {
+            'geometry': {**wkb, 'crs': gm.CRS(3857).to_projjson(as_dict=True)},
+            'survey': wkb,
+            'label_point': wkb,
+        },
+    }
+    outside = gm.Point(2, 2, space=gm.Space(crs=3395)).to_wkb(srid='auto')
+    survey = gm.Point(2, 3, space=gm.Space(crs=32631))
+    label = gm.Point(5, 6, space=gm.Space(crs=4326))
+    table = pa.table({
+        'geometry': gm.points([90, 1, 2], [90, 1, 2]).to_wkb(),
+        'survey': [outside, None, survey.to_wkb(srid='auto')],
+        'label_point': [outside, None, label.to_wkb(srid='auto')],
+    }).replace_schema_metadata({b'geo': json.dumps(metadata).encode()})
+    path = tmp_path / 'secondary-frames.parquet'
+    pq.write_table(table, path)
+
+    refinements = []
+    intersects = gm.intersects
+
+    def count_refinement(left, right):
+        refinements.append(left.to_wkt())
+        return intersects(left, right)
+
+    monkeypatch.setattr(gm, 'intersects', count_refinement)
+    first, second = gm.from_geoparquet(
+        path,
+        bbox=(0, 0, 3, 3),
+        columns=['survey', 'label_point'],
+        stream=True,
+        batch_size=2,
+    )
+    # Two discovery batches and two replay batches. The excluded row cannot
+    # establish either secondary frame; the first emitted page is all missing.
+    assert refinements == [['POINT (90 90)', 'POINT (1 1)'], ['POINT (2 2)']] * 2
+    assert first.geometries.to_wkt() == ['POINT (1 1)']
+    assert first.column('survey')[:] == (None,)
+    assert first.column('label_point')[:] == (None,)
+    assert second.column('survey')[0].crs == survey.crs
+    assert second.column('label_point')[0].crs == label.crs

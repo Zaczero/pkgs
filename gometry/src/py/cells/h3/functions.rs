@@ -130,7 +130,6 @@ pub(super) fn h3_cells(
             Ok(Resolution::try_from(depth).expect("validated H3 resolution fits its domain"))
         },
         |lon, lat, resolution| {
-            let (lon, lat) = crate::grid::canonical_lonlat(lon, lat);
             let latlng = LatLng::new(lat, lon)
                 .map_err(|error| CellArrayError::Geometry(error.to_string()))?;
             Ok(PyH3Cell {
@@ -278,7 +277,6 @@ pub(in crate::py::cells) fn h3_cell_from_xy(
     lat: f64,
     resolution: Resolution,
 ) -> PyResult<PyH3Cell> {
-    let (lon, lat) = crate::grid::canonical_lonlat(lon, lat);
     let latlng =
         LatLng::new(lat, lon).map_err(|error| GeometryError::new_err(error.to_string()))?;
     Ok(PyH3Cell {

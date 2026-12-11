@@ -72,7 +72,10 @@ impl Coordinates for CoordRow<'_> {
 
 pub(crate) enum PolygonRings<'a> {
     Shape(StoredRings<'a>),
-    Packed { row: PackedRow<'a>, next: usize },
+    Packed {
+        coords: &'a CoordSeq,
+        offsets: std::slice::ArrayWindows<'a, i32, 2>,
+    },
 }
 
 impl<'a> Iterator for PolygonRings<'a> {
@@ -84,17 +87,21 @@ impl<'a> Iterator for PolygonRings<'a> {
             Self::Shape(rings) => rings
                 .next()
                 .map(|ring| CoordRow::new(ring.coords(), 0..ring.len())),
-            Self::Packed { row, next } => {
-                let PackedRow::Polygons { coords, .. } = *row else {
-                    unreachable!("polygon ring cursor contains polygon storage")
-                };
-                let window = row.polygon_ring_window(*next)?;
-                *next = next.wrapping_add(1);
-                Some(CoordRow::new(coords, window))
-            },
+            Self::Packed { coords, offsets } => offsets
+                .next()
+                .map(|&[start, end]| CoordRow::new(coords, start as usize..end as usize)),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Shape(rings) => rings.size_hint(),
+            Self::Packed { offsets, .. } => offsets.size_hint(),
         }
     }
 }
+
+impl ExactSizeIterator for PolygonRings<'_> {}
 
 #[derive(Clone, Copy)]
 pub(crate) enum ShapeRow<'a> {
@@ -301,12 +308,10 @@ impl<'a> ShapeRow<'a> {
         match self {
             Self::Handle(plan) => Self::Shape(plan.shape()).polygon_rings(),
             Self::Shape(Shape::Polygon(polygon)) => Some(PolygonRings::Shape(polygon.rings())),
-            Self::Packed(row @ PackedRow::Polygons { rings_start, .. }) => {
-                Some(PolygonRings::Packed {
-                    row,
-                    next: rings_start,
-                })
-            },
+            Self::Packed(row @ PackedRow::Polygons { coords, .. }) => Some(PolygonRings::Packed {
+                coords,
+                offsets: row.polygon_ring_offsets()?.array_windows::<2>(),
+            }),
             Self::Point(_)
             | Self::Packed(PackedRow::Points { .. } | PackedRow::Lines { .. })
             | Self::Shape(

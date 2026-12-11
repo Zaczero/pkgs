@@ -131,9 +131,9 @@ impl PySpatialIndex {
         );
         entry_counts[0] = entries.len();
         let total_rows = super::checked_index_handle_end(idx, 1)?;
-        let geometry = geometry.with_prepared_plan(geometry.prepared_plan());
+        let geometry = geometry.clone();
         self.insert_prepared_rows(
-            std::iter::once(geometry),
+            std::iter::once(geometry).map(PyGeometry::into_prepared_geometry),
             &entries,
             &entry_counts,
             non_prunable_live,
@@ -146,10 +146,6 @@ impl PySpatialIndex {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        let items = items
-            .into_iter()
-            .map(|item| item.with_prepared_plan(item.prepared_plan()))
-            .collect::<Vec<_>>();
         let frame = index_metadata(&items)?;
         if let Some(frame) = &frame {
             self.check_insert_frame(frame)?;
@@ -193,7 +189,7 @@ impl PySpatialIndex {
                 )));
         }
         self.insert_prepared_batch(
-            items,
+            items.into_iter().map(PyGeometry::into_prepared_geometry),
             &entries,
             &entry_counts,
             non_prunable_live,
@@ -276,18 +272,22 @@ impl PySpatialIndex {
                 });
             }
             entry_counts.push(cover.entries().len());
-            let plan = array.prepared_row(offset, row)?.into_owned_plan();
             non_prunable_live =
                 non_prunable_live.wrapping_add(usize::from(geodesic_pruning_requires_full_scan(
-                    Some(plan.shape()),
-                    plan.shape().bounds(),
+                    Some(&shape),
+                    shape.bounds(),
                     domain,
                     geographic_frame,
                 )));
-            items.push(PyGeometry::from_prepared_plan(&plan, array.frame.clone()));
+            items.push(PyGeometry::with_row_products(
+                std::sync::Arc::new(crate::ShapeData::new(shape)),
+                array.frame.clone(),
+                array.row_products.clone(),
+                offset,
+            ));
         }
         self.insert_prepared_batch(
-            items,
+            items.into_iter().map(PyGeometry::into_prepared_geometry),
             &entries,
             &entry_counts,
             non_prunable_live,
@@ -301,9 +301,9 @@ impl PySpatialIndex {
         })
     }
 
-    pub(crate) fn insert_prepared_batch(
+    fn insert_prepared_batch(
         &mut self,
-        items: Vec<PyGeometry>,
+        items: impl ExactSizeIterator<Item = PyGeometry>,
         entries: &[IndexEntry],
         entry_counts: &[usize],
         non_prunable_live: usize,
@@ -317,7 +317,7 @@ impl PySpatialIndex {
         let mut handles = Vec::with_capacity(count);
         handles.extend((0..count).map(|offset| start.wrapping_add(offset)));
         self.insert_prepared_rows(
-            items.into_iter(),
+            items,
             entries,
             entry_counts,
             non_prunable_live,

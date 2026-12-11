@@ -175,11 +175,7 @@ pub(crate) fn isolation_copy_dict<'py>(
     // caller cannot append/replace through a shared list object.
     for (key, value) in src.iter() {
         if let Ok(list) = value.cast::<PyList>() {
-            let copied = PyList::empty(py);
-            for item in list.iter() {
-                copied.append(item)?;
-            }
-            out.set_item(key, copied)?;
+            out.set_item(key, list.try_copy()?)?;
         } else {
             out.set_item(key, value)?;
         }
@@ -211,10 +207,7 @@ pub(crate) fn units_py_list<'py>(
                 let items = py.detach(|| {
                     crs::units_with_state(authority, category, allow_deprecated, &state)
                 })?;
-                let list = PyList::empty(py);
-                for item in items {
-                    list.append(item)?;
-                }
+                let list = PyList::new(py, items)?;
                 Ok(UnitsPyEntry {
                     generation,
                     authority: authority.to_owned(),
@@ -243,10 +236,7 @@ pub(crate) fn celestial_bodies_py_list<'py>(
             |e| isolation_copy_record_list(py, &e.list),
             || {
                 let items = py.detach(|| crs::celestial_bodies_with_state(authority, &state))?;
-                let list = PyList::empty(py);
-                for item in items {
-                    list.append(item)?;
-                }
+                let list = PyList::new(py, items)?;
                 Ok(BodiesPyEntry {
                     generation,
                     authority: authority.map(str::to_owned),
@@ -271,10 +261,7 @@ pub(crate) fn authorities_py_list(py: Python<'_>) -> PyResult<Bound<'_, PyList>>
             |e| shallow_copy_list(py, &e.list),
             || {
                 let items = py.detach(|| crs::authorities_with_state(&state))?;
-                let list = PyList::empty(py);
-                for item in items {
-                    list.append(item)?;
-                }
+                let list = PyList::new(py, items)?;
                 Ok(AuthoritiesPyEntry {
                     generation,
                     list: list.unbind(),

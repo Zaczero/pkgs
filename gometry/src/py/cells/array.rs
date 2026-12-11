@@ -4,7 +4,7 @@ use std::ops::Range;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::{PyResult, Python, pyclass};
 use pyo3::types::{
-    PyAny, PyBytes, PyBytesMethods as _, PyList, PyListMethods as _, PyString, PyTuple, PyType,
+    PyAny, PyBytes, PyBytesMethods as _, PyList, PyString, PyTuple, PyType,
 };
 use pyo3::{Bound, Py, PyErr};
 

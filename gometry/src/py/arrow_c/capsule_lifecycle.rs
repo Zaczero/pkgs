@@ -1,21 +1,28 @@
 //! Publish native Arrow owners as capsules and reclaim their shells after transfer.
 
+use std::ffi::CStr;
 use std::ptr;
 
 use crate::py::arrow::ArrowEncoding;
 use crate::py::arrow_c::{
     ArrowArray, ArrowArrayStream, ArrowSchema, Bound, ExportedArray, GometryArrowArray,
     GometryArrowSchema, Py, PyAny, PyAnyMethods as _, PyErr, PyGeometry, PyGeometryArray, PyResult,
-    PyTuple, Python, SchemaNode, StreamPrivate, array_capsule_name, c_char, ffi, release_array,
-    release_schema, release_stream, schema_capsule_name, stream_capsule_name,
-    stream_get_last_error, stream_get_next, stream_get_schema, used_array_capsule_name,
-    used_schema_capsule_name, used_stream_capsule_name,
+    PyTuple, Python, SchemaNode, StreamPrivate, c_char, ffi, release_array, release_schema,
+    release_stream, stream_get_last_error, stream_get_next, stream_get_schema,
+    used_array_capsule_name, used_schema_capsule_name, used_stream_capsule_name,
 };
 use crate::py::{arrow, arrow_c};
 
 pub(crate) type ArrowReleaseCallback<T> = unsafe extern "C" fn(*mut T);
 
-pub(crate) trait ArrowReleaseSlot: Sized {
+/// # Safety
+/// The capsule name must uniquely select this ABI layout; default must be an
+/// inert shell. Both the liveness check and slot accessor must inspect the
+/// actual release field without running producer callbacks or Python.
+pub(crate) unsafe trait ArrowReleaseSlot: Sized + Default {
+    const NAME: &'static CStr;
+    fn is_live(&self) -> bool;
+
     /// Return the address of the Arrow release callback slot.
     ///
     /// # Safety
@@ -25,21 +32,42 @@ pub(crate) trait ArrowReleaseSlot: Sized {
     unsafe fn release_slot(ptr: *mut Self) -> *mut Option<ArrowReleaseCallback<Self>>;
 }
 
-impl ArrowReleaseSlot for ArrowSchema {
+// SAFETY: this repr(C) shell matches its named Arrow ABI; default clears release.
+unsafe impl ArrowReleaseSlot for ArrowSchema {
+    const NAME: &'static CStr = c"arrow_schema";
+
+    fn is_live(&self) -> bool {
+        self.release.is_some()
+    }
+
     unsafe fn release_slot(ptr: *mut Self) -> *mut Option<ArrowReleaseCallback<Self>> {
         // SAFETY: the caller provides a live ArrowSchema pointer.
         unsafe { &raw mut (*ptr).release }
     }
 }
 
-impl ArrowReleaseSlot for ArrowArray {
+// SAFETY: this repr(C) shell matches its named Arrow ABI; default clears release.
+unsafe impl ArrowReleaseSlot for ArrowArray {
+    const NAME: &'static CStr = c"arrow_array";
+
+    fn is_live(&self) -> bool {
+        self.release.is_some()
+    }
+
     unsafe fn release_slot(ptr: *mut Self) -> *mut Option<ArrowReleaseCallback<Self>> {
         // SAFETY: the caller provides a live ArrowArray pointer.
         unsafe { &raw mut (*ptr).release }
     }
 }
 
-impl ArrowReleaseSlot for ArrowArrayStream {
+// SAFETY: this repr(C) shell matches its named Arrow ABI; default clears release.
+unsafe impl ArrowReleaseSlot for ArrowArrayStream {
+    const NAME: &'static CStr = c"arrow_array_stream";
+
+    fn is_live(&self) -> bool {
+        self.release.is_some()
+    }
+
     unsafe fn release_slot(ptr: *mut Self) -> *mut Option<ArrowReleaseCallback<Self>> {
         // SAFETY: the caller provides a live ArrowArrayStream pointer.
         unsafe { &raw mut (*ptr).release }
@@ -48,25 +76,21 @@ impl ArrowReleaseSlot for ArrowArrayStream {
 
 /// Associate each native shell with its capsule names and payload destructor.
 trait CapsuleShell: ArrowReleaseSlot {
-    const NAME: *const c_char;
     const USED_NAME: *const c_char;
     const RELEASE: ArrowReleaseCallback<Self>;
 }
 
 impl CapsuleShell for ArrowSchema {
-    const NAME: *const c_char = schema_capsule_name();
     const USED_NAME: *const c_char = used_schema_capsule_name();
     const RELEASE: ArrowReleaseCallback<Self> = release_schema;
 }
 
 impl CapsuleShell for ArrowArray {
-    const NAME: *const c_char = array_capsule_name();
     const USED_NAME: *const c_char = used_array_capsule_name();
     const RELEASE: ArrowReleaseCallback<Self> = release_array;
 }
 
 impl CapsuleShell for ArrowArrayStream {
-    const NAME: *const c_char = stream_capsule_name();
     const USED_NAME: *const c_char = used_stream_capsule_name();
     const RELEASE: ArrowReleaseCallback<Self> = release_stream;
 }
@@ -75,7 +99,8 @@ fn owned_capsule<T: CapsuleShell>(py: Python<'_>, value: Box<T>) -> PyResult<Py<
     let ptr = Box::into_raw(value);
     // SAFETY: `ptr` is a boxed Arrow C Data Interface shell; the capsule owns
     // the shell on success. Its type selects matching names and destruction.
-    let capsule = unsafe { ffi::PyCapsule_New(ptr.cast(), T::NAME, Some(capsule_destructor::<T>)) };
+    let capsule =
+        unsafe { ffi::PyCapsule_New(ptr.cast(), T::NAME.as_ptr(), Some(capsule_destructor::<T>)) };
     if capsule.is_null() {
         // SAFETY: PyCapsule_New failed, so ownership never left this function.
         unsafe {
@@ -121,8 +146,8 @@ unsafe fn capsule_destructor_pointer<T: CapsuleShell>(capsule: *mut ffi::PyObjec
     // Consumers may rename a moved capsule to `used_arrow_*`; we still own and
     // drop the boxed struct shell, but its release slot should already be NULL.
     unsafe {
-        if ffi::PyCapsule_IsValid(capsule, T::NAME) != 0 {
-            return ffi::PyCapsule_GetPointer(capsule, T::NAME).cast();
+        if ffi::PyCapsule_IsValid(capsule, T::NAME.as_ptr()) != 0 {
+            return ffi::PyCapsule_GetPointer(capsule, T::NAME.as_ptr()).cast();
         }
         if ffi::PyCapsule_IsValid(capsule, T::USED_NAME) != 0 {
             return ffi::PyCapsule_GetPointer(capsule, T::USED_NAME).cast();

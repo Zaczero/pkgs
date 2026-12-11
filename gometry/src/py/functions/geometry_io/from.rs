@@ -29,8 +29,8 @@ use crate::py::wire_crs::{
     rebase_ewkt_parse_error, resolve_wire_crs, resolve_wire_srid_with_convention, split_ewkt_srid,
 };
 use crate::{
-    GeometryError, OwnedBytes, PyGeometry, PyGeometryArray, Space, Typed, coordinate_epoch_option,
-    copy_wkb_payload, exact_backed_bytes, guard_epoch_frame, io, parse_crs,
+    GeometryError, PyGeometry, PyGeometryArray, Space, Typed, coordinate_epoch_option,
+    guard_epoch_frame, io, parse_crs, wkb_payload,
 };
 
 /// Validated framing hints from the Python import boundary, before per-row SRIDs.
@@ -553,7 +553,8 @@ pub(crate) fn from_wkb(
         let array = apply_wire_convention_to_array(py, array, context.model, context.convention)?;
         return Ok(array.into_pyobject(py)?.unbind().into());
     }
-    if !crate::is_one_byte_buffer(data)? {
+    let payload = crate::capture_bytes(data)?.bytes();
+    if payload.is_none() {
         if let Some(export_array) = data.getattr_opt(pyo3::intern!(py, "__arrow_c_array__"))? {
             let (schema, storage) = snapshot_arrow_array_data_from_callable(py, &export_array)?;
             validate_plain_wkb_schema(&schema, storage.data_type())?;
@@ -564,13 +565,11 @@ pub(crate) fn from_wkb(
                 let storage = storage;
                 decode_binary_wkb(storage.as_data(), &context, namespace)
             })?;
-            let array =
-                apply_wire_convention_to_array(py, array, model, convention)?;
+            let array = apply_wire_convention_to_array(py, array, model, convention)?;
             return Ok(array.into_pyobject(py)?.unbind().into());
         }
         if let Some(export_stream) = data.getattr_opt(pyo3::intern!(py, "__arrow_c_stream__"))? {
-            let array =
-                decode_binary_wkb_stream(py, &export_stream, &context, namespace)?;
+            let array = decode_binary_wkb_stream(py, &export_stream, &context, namespace)?;
             let array =
                 apply_wire_convention_to_array(py, array, context.model, context.convention)?;
             return Ok(array.into_pyobject(py)?.unbind().into());
@@ -582,8 +581,6 @@ pub(crate) fn from_wkb(
         model,
         convention,
     } = context;
-    let column = support::normalize_format_column(data)?;
-    let data = column.as_ref().map_or(data, |column| column.as_any());
     let attach = |parsed: io::WkbGeometry| -> PyResult<PyGeometry> {
         let mut admission = SridFrameAdmission::with_convention(
             fallback.clone(),
@@ -603,12 +600,7 @@ pub(crate) fn from_wkb(
         let geometry = PyGeometry::new_with_crs_epoch(parsed.shape, resolved, parsed_epoch)?;
         apply_wire_convention_to_scalar(geometry, model, convention)
     };
-    if crate::is_one_byte_buffer(data)? {
-        let bytes = if let Some(bytes) = exact_backed_bytes(data) {
-            OwnedBytes::Backed(bytes)
-        } else {
-            OwnedBytes::Copied(copy_wkb_payload(data)?)
-        };
+    if let Some(bytes) = payload {
         let geometry = py.detach(move || {
             let parsed = if collect_namespace_srids {
                 io::parse_wkb_with_namespace(bytes.as_slice())?
@@ -619,6 +611,8 @@ pub(crate) fn from_wkb(
         })?;
         return Ok(Typed(geometry).into_pyobject(py)?.unbind());
     }
+    let column = support::normalize_format_column(data)?;
+    let data = column.as_ref().map_or(data, |column| column.as_any());
     let values = crate::py_iter_or_error(data, || {
         PyTypeError::new_err("expected WKB bytes or iterable of WKB bytes")
     })?;
@@ -640,10 +634,7 @@ pub(crate) fn from_wkb(
                 if item.is_none() {
                     return Ok(None);
                 }
-                exact_backed_bytes(item).map_or_else(
-                    || copy_wkb_payload(item).map(|bytes| Some(OwnedBytes::Copied(bytes))),
-                    |bytes| Ok(Some(OwnedBytes::Backed(bytes))),
-                )
+                wkb_payload(item).map(Some)
             },
             import,
             |data| {
@@ -670,12 +661,7 @@ pub(crate) fn from_wkb(
         data,
         values,
         import,
-        move |data, _row| {
-            exact_backed_bytes(data).map_or_else(
-                || copy_wkb_payload(data).map(OwnedBytes::Copied),
-                |bytes| Ok(OwnedBytes::Backed(bytes)),
-            )
-        },
+        move |data, _row| wkb_payload(data),
         move |data| {
             let parsed = if collect_namespace_srids {
                 io::parse_wkb_with_namespace(data.as_slice())?
@@ -711,10 +697,7 @@ const _: fn() = || {
     assert_send_sync::<ArrayData>();
 };
 
-fn validate_plain_wkb_schema(
-    schema: &AdmittedArrowSchema,
-    data_type: &DataType,
-) -> PyResult<()> {
+fn validate_plain_wkb_schema(schema: &AdmittedArrowSchema, data_type: &DataType) -> PyResult<()> {
     if schema.extension_name()?.is_some() {
         return Err(PyTypeError::new_err(
             "from_wkb expects a plain binary column; use from_arrow for GeoArrow extension metadata",
@@ -740,7 +723,11 @@ struct WkbArrowDecoder {
 }
 
 impl WkbArrowDecoder {
-    fn new(context: &WireImportContext, namespace: Option<InputNamespace>, capacity: usize) -> Self {
+    fn new(
+        context: &WireImportContext,
+        namespace: Option<InputNamespace>,
+        capacity: usize,
+    ) -> Self {
         let local = namespace.is_some();
         let frame = SridFrameAdmission::with_convention(
             context.crs.clone(),
@@ -756,7 +743,10 @@ impl WkbArrowDecoder {
         }
     }
 
-    fn push_rows<'a>(&mut self, rows: impl ExactSizeIterator<Item = Option<&'a [u8]>>) -> PyResult<()> {
+    fn push_rows<'a>(
+        &mut self,
+        rows: impl ExactSizeIterator<Item = Option<&'a [u8]>>,
+    ) -> PyResult<()> {
         for data in rows {
             let row_index = self.row_offset;
             self.row_offset = self.row_offset.wrapping_add(1);
@@ -803,7 +793,9 @@ impl WkbArrowDecoder {
     fn finish(self, context: &WireImportContext) -> PyResult<PyGeometryArray> {
         let crs = self.frame.finish()?;
         guard_epoch_frame(context.epoch, crs.as_ref())?;
-        Ok(self.storage.finish(Space::new_planar(crs, context.epoch)?)?)
+        Ok(self
+            .storage
+            .finish(Space::new_planar(crs, context.epoch)?)?)
     }
 }
 

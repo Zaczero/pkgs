@@ -183,7 +183,7 @@ pub(crate) use space_transform::{
 };
 pub(crate) use transform::{
     apply_operation, coordinates_are_finite, is_wgs84_lonlat, parse_epsg, proj_transform_error,
-    transform, transform_at, transform_bounds, transform_bounds_3d, transform_bounds_3d_many,
+    transform_at, transform_bounds, transform_bounds_3d, transform_bounds_3d_many,
     transform_bounds_many, transform_coordinates, validate_coordinate_lanes,
 };
 pub(crate) use transformer::{

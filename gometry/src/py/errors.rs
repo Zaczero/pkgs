@@ -674,12 +674,12 @@ impl From<Error> for PyErr {
                     ("right", Attr::OptionalStr(Some(embedded.as_str()))),
                 ]),
                 F::OutputSridConflict {
-                    source,
+                    geometry_crs,
                     destination,
                     ..
                 } => with_attrs(CRSMismatchError::new_err(message), &[
                     ("field", Attr::Str("crs")),
-                    ("left", Attr::OptionalStr(Some(source.as_str()))),
+                    ("left", Attr::OptionalStr(Some(geometry_crs.as_str()))),
                     ("right", Attr::OptionalStr(Some(destination.as_str()))),
                 ]),
                 // `epoch ⟹ crs` violated at a Space::new construction boundary

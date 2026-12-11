@@ -1165,3 +1165,38 @@ def test_to_feature_collection_accepts_features_without_restatement() -> None:
 
     assert features.__geo_interface__ == source
     assert json.loads(features.to_geojson()) == source
+
+
+@pytest.mark.parametrize('depth', [65, 128])
+def test_nested_mapping_all_surfaces(depth: int) -> None:
+    geometry = gm.Point(-0.0, 1.0)
+    for _ in range(depth):
+        geometry = gm.GeometryCollection([geometry])
+    array = gm.GeometryArray([None, geometry])
+    feature = gm.Feature(geometry)
+    features = gm.Features(array)
+    for collection in (array, features):
+        assert collection.__geo_interface__['features'][0]['geometry'] is None
+    for mapping in (
+        geometry.__geo_interface__,
+        feature.__geo_interface__['geometry'],
+        array.__geo_interface__['features'][1]['geometry'],
+        features.__geo_interface__['features'][1]['geometry'],
+    ):
+        for _ in range(depth):
+            assert mapping['type'] == 'GeometryCollection'
+            (mapping,) = mapping['geometries']
+        assert mapping == {'type': 'Point', 'coordinates': [-0.0, 1.0]}
+        x, y = mapping['coordinates']
+        assert math.copysign(1, x) == -1
+        assert isinstance(y, float)
+
+
+def test_large_feature_views_preview_only_the_first_rows() -> None:
+    rows = gm.Features([None] * 1000, properties=[{'i': i} for i in range(1000)])
+    for view in (rows.properties, rows.ids):
+        assert 'rows=1000' in repr(view)
+        assert len(repr(view)) < 200
+        assert len(tuple(view)) == 1000
+    assert '999' not in repr(rows.properties)
+    assert rows.properties[-1] == {'i': 999}

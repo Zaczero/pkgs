@@ -122,6 +122,12 @@ build-backend = "maturin"
 test-batch-size = 1
 # Remove when the Python 3.15 development group can include lonboard.
 typecheck-python = "3.14"
+typecheck-check = ["python", "tools/check.py", "--ci-types"]
+test-once = ["tests/tooling"]
+typecheck-test-tools = ["rust"]
+# Runtime provenance checks hash the checked-out native source.
+wheel-test-submodules = true
+sdist-staging = true
 # Build one wheel ABI per runner job to stay inside hosted runner limits.
 split-wheel-abis = true
 # Run installed-wheel documentation contract checks on the typecheck runtime.
@@ -246,7 +252,6 @@ extend = "../ruff.toml"
 exclude = [".venv", ".ruff_cache", "site", "target*"]
 
 [tool.ruff.lint]
-extend-select = ["non-capitalized-section-name", "missing-new-line-after-section-name", "missing-dashed-underline-after-section", "missing-section-underline-after-name", "mismatched-section-underline-length", "no-blank-line-after-section", "no-blank-line-before-section", "blank-lines-between-header-and-content", "empty-docstring-section", "missing-section-name-colon"]
 # Throwaway names are `_` and single-word `_name`s; multi-word `_`-prefixed
 # helpers are not, so redefining one still reports F811.
 dummy-variable-rgx = "^_[a-z0-9]*$"

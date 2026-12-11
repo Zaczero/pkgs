@@ -15,7 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyTuple};
 
 use super::admitted::{AdmittedArrowSchema, AdmittedDictionary};
-use super::{ArrowArray, ArrowSchema, array_capsule_name, schema_capsule_name};
+use super::{ArrowArray, ArrowSchema};
 use crate::py::arrow::arrow_import_error;
 use crate::py::errors::GeometryError;
 use crate::py::support::gometry_lib_module;
@@ -432,10 +432,8 @@ pub(crate) fn snapshot_arrow_array_data_from_callable(
     }
     let schema_capsule = capsules.get_item(0)?;
     let array_capsule = capsules.get_item(1)?;
-    let schema =
-        super::admitted::take_arrow_capsule::<ArrowSchema>(&schema_capsule, schema_capsule_name())?;
-    let array =
-        super::admitted::take_arrow_capsule::<ArrowArray>(&array_capsule, array_capsule_name())?;
+    let schema = super::admitted::take_arrow_capsule::<ArrowSchema>(&schema_capsule)?;
+    let array = super::admitted::take_arrow_capsule::<ArrowArray>(&array_capsule)?;
     // SAFETY: the moved shell pins the complete schema during owned capture.
     let admitted = unsafe { AdmittedArrowSchema::capture_values(&schema) }?;
     let data_type = DataType::try_from(&export_schema(&admitted, false)?)

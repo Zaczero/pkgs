@@ -26,10 +26,10 @@ ahash = { version = "0.8.12", default-features = false, features = [
   "runtime-rng",
   "std"
 ] }
-arrow-array = { version = "60.1", default-features = false, features = ["ffi"] }
-arrow-buffer = { version = "60.1", default-features = false }
+arrow-array = { workspace = true, features = ["ffi"] }
+arrow-buffer.workspace = true
 arrow-data = { version = "60.1", default-features = false }
-arrow-schema = { version = "60.1", default-features = false, features = ["ffi"] }
+arrow-schema = { workspace = true, features = ["ffi"] }
 fast_hilbert = { version = "2.1.0", default-features = false }
 geographiclib-rs = { path = "../vendor/geographiclib-rs", version = "0.2.7", default-features = false, features = [
   "accurate"
@@ -72,6 +72,7 @@ serde_json = { workspace = true, default-features = false, features = [
   "raw_value",
   "unbounded_depth",
 ] }
+smallvec = { workspace = true }
 smol_str = { version = "0.3.6", default-features = false, features = ["std"] }
 thiserror = { workspace = true, default-features = false, features = ["std"] }
 zerocopy.workspace = true

@@ -18,10 +18,9 @@ use crate::py::arrow_c::admitted::{
 use crate::py::arrow_c::foreign_buffer::ForeignArrowBuffer;
 use crate::py::arrow_c::{
     ArrowArray, ArrowSchema, ClassifiedGeometrySchema, admitted, arc_from_vec, arc_new,
-    array_capsule_name, schema_capsule_name,
 };
 #[cfg(test)]
-use crate::py::arrow_c::capsule_pointer;
+use crate::py::arrow_c::{array_capsule_name, capsule_pointer, schema_capsule_name};
 use crate::py::geoarrow::GeometryEncoding;
 use crate::py::{arrow, arrow_c, errors};
 

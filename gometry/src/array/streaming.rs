@@ -107,6 +107,7 @@ enum RowKind {
 }
 
 impl StreamingShapes {
+    #[cfg(test)]
     pub(crate) const fn new() -> Self {
         Self {
             state: StreamingState::Empty,

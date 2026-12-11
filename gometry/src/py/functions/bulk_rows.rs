@@ -135,8 +135,7 @@ pub(crate) fn stream_geometry_values<'py>(
             rows.try_push_missing()?;
             continue;
         }
-        let owned =
-            own_geometry_item(&item, policy).map_err(|error| crate::note_array_row(error, row))?;
+        let owned = own_geometry_item(&item).map_err(|error| crate::note_array_row(error, row))?;
         py.detach(|| -> crate::error::Result<()> {
             let geometry = parse_owned_geometry_item(&owned, policy, selected)?;
             resolver.push(
@@ -433,7 +432,7 @@ where
 /// regions. `None` rows represent missing array slots.
 pub(crate) fn batch_bulk<'py, T, Own, Parse>(
     py: Python<'py>,
-    values: &Bound<'py, PyAny>,
+    row_capacity: usize,
     iter: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
     own_row: Own,
     fallback: Option<Crs>,
@@ -446,7 +445,6 @@ where
     Own: FnMut(&Bound<'py, PyAny>, usize) -> PyResult<T>,
     Parse: Fn(T, usize) -> crate::error::Result<StreamedShape> + pyo3::marker::Ungil,
 {
-    let row_capacity = crate::optional_len(values)?.unwrap_or_default();
     let state = BulkState {
         rows: crate::array::StreamingShapes::with_capacity(0, row_capacity),
         first_crs: SharedRowCrs::Unseen,

@@ -464,8 +464,8 @@ impl HostRetry<'_> {
         let turn = ExactRational::from_f64(period);
         for &edge in targets {
             let i = edge.0 as usize;
-            let [start, end] = prepared.signed_endpoints(i);
-            let piece = prepared.base_piece(i);
+            let [start, end] = prepared.edges.signed_endpoints(edge);
+            let piece = prepared.edges.base_piece(edge);
             let [signed_a, signed_b] = prepared.geometry.edge_endpoints(i);
             let wrapped = !signed_b.x.try_eq_with_work(&piece.end.x, work)?;
             let cap = if !wrapped
@@ -505,7 +505,8 @@ impl HostRetry<'_> {
             let one = ExactRational::one();
             let mut prev = mark(signed_a, &zero, work)?;
             for (at, next) in prepared
-                .required_stations(i)
+                .edges
+                .required_stations(edge)
                 .iter()
                 .map(|s| (&s.site, &s.clock))
                 .chain(std::iter::once((signed_b, &one)))

@@ -24680,8 +24680,9 @@ class _ArrowSchema:
     def names(self) -> list[str]: ...
     @property
     def metadata(self) -> dict[bytes, bytes]: ...
-    @property
-    def geometry_columns(self) -> list[str]: ...
+    def _geometry_decoders(self) -> list[tuple[str, _ArrowGeometryDecoder]]:
+        """Admit each geometry-like field directly from the owned table schema."""
+
     @property
     def geoarrow_columns(self) -> list[str]: ...
     def __arrow_c_schema__(self) -> PyArrowCapsule: ...
@@ -24840,12 +24841,19 @@ def _mvt_encode_layers(
         tuple[str, _MVTLayerPayload]
         | tuple[
             str,
+            int,
+            Iterable[tuple[_MVTCommandRows, _FeaturePropertyRows, Sequence[FeatureId]]],
+        ]
+        | tuple[
+            str,
             GeometryArray[Geometry | None],
             _FeaturePropertyRows,
             Sequence[FeatureId],
             int,
         ]
     ],
+    *,
+    skip_empty: bool = False,
 ) -> bytes: ...
 def _mvt_decode_local(
     data: object, layers: list[str] | None = None, properties: list[str] | None = None
@@ -24856,6 +24864,10 @@ def _mvt_layer_payload(
     ids: Sequence[FeatureId],
     extent: int,
 ) -> _MVTLayerPayload: ...
+
+@final
+class _MVTCommandRows:
+    """One batch of commands and its source selectors, consumed by the layer encoder."""
 
 @final
 class _MVTLayerPayload:
@@ -24893,6 +24905,7 @@ class _MVTCoverageSource:
         self, regions: list[tuple[float, float, float, float]], periodic: bool
     ) -> list[int]: ...
 
+@overload
 def _mvt_prepare_grid(
     sources: Sequence[_MVTOriginalSource]
     | _MVTCoverageSource
@@ -24907,7 +24920,27 @@ def _mvt_prepare_grid(
     douglas_peucker: bool,
     row_offset: int = 0,
     target: Space | None = None,
+    *,
+    commands: Literal[False] = False,
 ) -> tuple[GeometryArray[Geometry], list[int]]: ...
+@overload
+def _mvt_prepare_grid(
+    sources: Sequence[_MVTOriginalSource]
+    | _MVTCoverageSource
+    | GeometryArray[Geometry | None],
+    bounds: tuple[float, float, float, float] | None,
+    tile: tuple[int, int, int] | None,
+    extent: int,
+    buffer: bytes,
+    clip: bool,
+    raise_on_collapse: bool,
+    tolerance: float,
+    douglas_peucker: bool,
+    row_offset: int = 0,
+    target: Space | None = None,
+    *,
+    commands: Literal[True],
+) -> _MVTCommandRows: ...
 def _tile_locate_grid(
     geometries: GeometryArray[Geometry],
     bounds: tuple[float, float, float, float] | None,
@@ -25027,7 +25060,30 @@ def _select_feature_rows(
 def _materialize_feature_geometries(
     geometries: GeometryArray[Geometry | None],
 ) -> GeometryArray[Geometry | None]: ...
-def _is_arrow_geometry(value: object, field: object | None = None) -> bool: ...
+
+@final
+class _ArrowGeometryDecoder:
+    """An admitted geometry field, reusable across chunks of that field."""
+    def decode(
+        self,
+        data: object,
+        *,
+        crs: CrsInput | None = None,
+        srids: Mapping[int, CrsInput] | None = None,
+        epoch: _EpochInput | None = None,
+        model: Literal['planar', 'chart', 'spherical'] | None = None,
+        space: Space | None = None,
+        interior: Literal['left', 'smaller'] | None = None,
+    ) -> GeometryArray[Geometry | None]: ...
+
+@overload
+def _classify_arrow_field(
+    field: object, *, required: Literal[False] = False
+) -> _ArrowGeometryDecoder | None: ...
+@overload
+def _classify_arrow_field(
+    field: object, *, required: Literal[True]
+) -> _ArrowGeometryDecoder: ...
 def _geometry_from_arrow(
     data: object,
     *,
@@ -26917,26 +26973,26 @@ def crs_transform_bounds(
 @overload
 def geohash_cover(
     geom: _GeometryBatch[Geometry],
-    precision: int,
+    precision: SupportsIndex,
     *,
     cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
+    max_cells: SupportsIndex | None = 1000000,
 ) -> ListArray[CellArray[GeohashCell]]: ...
 @overload
 def geohash_cover(
     geom: _GeometryBatch[Geometry | None],
-    precision: int,
+    precision: SupportsIndex,
     *,
     cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
+    max_cells: SupportsIndex | None = 1000000,
 ) -> ListArray[CellArray[GeohashCell] | None]: ...
 @overload
 def geohash_cover(
     geom: Geometry,
-    precision: int,
+    precision: SupportsIndex,
     *,
     cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
+    max_cells: SupportsIndex | None = 1000000,
 ) -> CellArray[GeohashCell]:
     """Cover a geometry with geohash cells at a fixed precision.
 
@@ -27089,26 +27145,26 @@ def geohash_bounding_cell(
 @overload
 def tile_cover(
     geom: _GeometryBatch[Geometry],
-    zoom: int,
+    zoom: SupportsIndex,
     *,
     cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
+    max_cells: SupportsIndex | None = 1000000,
 ) -> ListArray[CellArray[Tile]]: ...
 @overload
 def tile_cover(
     geom: _GeometryBatch[Geometry | None],
-    zoom: int,
+    zoom: SupportsIndex,
     *,
     cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
+    max_cells: SupportsIndex | None = 1000000,
 ) -> ListArray[CellArray[Tile] | None]: ...
 @overload
 def tile_cover(
     geom: Geometry,
-    zoom: int,
+    zoom: SupportsIndex,
     *,
     cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
+    max_cells: SupportsIndex | None = 1000000,
 ) -> CellArray[Tile]:
     """Cover a geometry with Web Mercator tiles at a fixed zoom.
 
@@ -27704,26 +27760,26 @@ def osm_shortlink_location(
 @overload
 def h3_cover(
     geom: _GeometryBatch[Geometry],
-    resolution: int,
+    resolution: SupportsIndex,
     *,
     cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
+    max_cells: SupportsIndex | None = 1000000,
 ) -> ListArray[CellArray[H3Cell]]: ...
 @overload
 def h3_cover(
     geom: _GeometryBatch[Geometry | None],
-    resolution: int,
+    resolution: SupportsIndex,
     *,
     cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
+    max_cells: SupportsIndex | None = 1000000,
 ) -> ListArray[CellArray[H3Cell] | None]: ...
 @overload
 def h3_cover(
     geom: Geometry,
-    resolution: int,
+    resolution: SupportsIndex,
     *,
     cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
+    max_cells: SupportsIndex | None = 1000000,
 ) -> CellArray[H3Cell]:
     """Cover a geometry with H3 cells at ``resolution``.
 
@@ -27919,38 +27975,38 @@ def h3_base_cells() -> CellArray[H3Cell]:
 @overload
 def s2_cover(
     geom: _GeometryBatch[Geometry],
-    level: int | None = None,
+    level: SupportsIndex | None = None,
     *,
-    target_cells: int = 8,
-    min_level: int | None = None,
-    max_level: int | None = None,
+    target_cells: SupportsIndex = 8,
+    min_level: SupportsIndex | None = None,
+    max_level: SupportsIndex | None = None,
     level_mod: Literal[1, 2, 3] = 1,
     cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
+    max_cells: SupportsIndex | None = 1000000,
 ) -> ListArray[CellArray[S2Cell]]: ...
 @overload
 def s2_cover(
     geom: _GeometryBatch[Geometry | None],
-    level: int | None = None,
+    level: SupportsIndex | None = None,
     *,
-    target_cells: int = 8,
-    min_level: int | None = None,
-    max_level: int | None = None,
+    target_cells: SupportsIndex = 8,
+    min_level: SupportsIndex | None = None,
+    max_level: SupportsIndex | None = None,
     level_mod: Literal[1, 2, 3] = 1,
     cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
+    max_cells: SupportsIndex | None = 1000000,
 ) -> ListArray[CellArray[S2Cell] | None]: ...
 @overload
 def s2_cover(
     geom: Geometry,
-    level: int | None = None,
+    level: SupportsIndex | None = None,
     *,
-    target_cells: int = 8,
-    min_level: int | None = None,
-    max_level: int | None = None,
+    target_cells: SupportsIndex = 8,
+    min_level: SupportsIndex | None = None,
+    max_level: SupportsIndex | None = None,
     level_mod: Literal[1, 2, 3] = 1,
     cell_rule: CellRule = 'overlap',
-    max_cells: int | None = 1000000,
+    max_cells: SupportsIndex | None = 1000000,
 ) -> CellArray[S2Cell]:
     """Cover a geometry with fixed-level or adaptively refined S2 cells.
 

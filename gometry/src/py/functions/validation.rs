@@ -24,8 +24,8 @@ use crate::{
     CoordinateAxes, Crs, FrameError, GeoJsonDecodeContext, HeapSize, PyGeometry, PyGeometryArray,
     ScalarOrIterator, Typed, ValidationIssue, classify_scalar_or_iterator,
     coerce_geojson_geometry_value, crs_arc, crs_label, exact_geometry, expected_geometry_or_array,
-    geometry, guard_epoch_frame, io, is_one_byte_buffer, is_wkt_string, parse_crs,
-    parse_geojson_geometry_value, parse_geojson_slice, parse_wkb_geometry, with_one_byte_buffer,
+    geometry, guard_epoch_frame, io, is_wkt_string, parse_crs, parse_geojson_slice,
+    parse_wkb_geometry,
 };
 
 /// Parse and require a geometry contract at an input boundary.
@@ -152,9 +152,15 @@ pub(crate) fn require(
         return Ok(array.into_pyobject(py)?.into_any().unbind());
     }
     match classify_scalar_or_iterator(value)? {
+        ScalarOrIterator::Bytes(bytes) => {
+            let geometry =
+                parse_require_bytes_slice(bytes.as_slice(), expected.as_ref(), &contract)?;
+            let geometry = require_geometry_contract(geometry, &contract, axes, None, None)?;
+            Ok(Typed(geometry).into_pyobject(py)?.into_any().unbind())
+        },
         ScalarOrIterator::Scalar => {
             let geometry = require_geometry_contract(
-                parse_require_input(value, expected.as_ref(), &contract)?,
+                parse_require_text_or_mapping(value, expected.as_ref(), &contract)?,
                 &contract,
                 axes,
                 None,
@@ -471,17 +477,17 @@ fn parse_require_bytes_slice(
     Ok(geometry.retag_frame(contract.input_space(resolved)?))
 }
 
-fn parse_require_buffer(
-    data: &Bound<'_, PyAny>,
+fn parse_require_input(
+    geom: &Bound<'_, PyAny>,
     fallback: Option<&Crs>,
     contract: &SpaceContract,
 ) -> PyResult<PyGeometry> {
-    with_one_byte_buffer(data, |bytes| {
-        parse_require_bytes_slice(bytes, fallback, contract)
-    })
+    if let Some(bytes) = crate::capture_bytes(geom)?.bytes() {
+        return parse_require_bytes_slice(bytes.as_slice(), fallback, contract);
+    }
+    parse_require_text_or_mapping(geom, fallback, contract)
 }
-
-fn parse_require_input(
+fn parse_require_text_or_mapping(
     geom: &Bound<'_, PyAny>,
     fallback: Option<&Crs>,
     contract: &SpaceContract,
@@ -495,10 +501,8 @@ fn parse_require_input(
         let parsed = support::parse_geojson_text(text.as_ref())?;
         return parse_require_geojson_value(&parsed, fallback, contract);
     }
-    if is_one_byte_buffer(geom)? {
-        return parse_require_buffer(geom, fallback, contract);
-    }
-    let parsed = parse_geojson_geometry_value(geom)?;
+    let interface = geom.getattr_opt(pyo3::intern!(geom.py(), "__geo_interface__"))?;
+    let parsed = parse_geojson_geometry_mapping(interface.as_ref().unwrap_or(geom))?;
     parse_require_geojson_value(&parsed, fallback, contract)
 }
 

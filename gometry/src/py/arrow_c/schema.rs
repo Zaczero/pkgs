@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use pyo3::IntoPyObjectExt as _;
-use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyCapsule, PyDict};
 
+use super::NativeArrowClassification;
 use super::admitted::{AdmittedArrowSchema, classify_admitted_geometry_schema};
 use super::values::export_schema;
+use crate::py::arrow::{ArrowGeometryDecoder, probe_geometry};
 
 #[pyclass(name = "_ArrowSchema", module = "gometry._lib", frozen, immutable_type)]
 pub(crate) struct OwnedArrowSchema {
@@ -35,17 +36,20 @@ impl OwnedArrowSchema {
         Ok(result.unbind())
     }
 
-    #[getter]
-    fn geometry_columns(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+    /// Admit each geometry-like field directly from the owned table schema.
+    fn _geometry_decoders(&self, py: Python<'_>) -> PyResult<Vec<(String, ArrowGeometryDecoder)>> {
         let mut result = Vec::new();
         for child in self.schema.children.iter() {
             if child.format() == "+s" && child.extension_name()?.is_none() {
                 continue;
             }
-            match classify_admitted_geometry_schema(child) {
-                Ok(_) => result.push(child.name().to_owned()),
-                Err(error) if error.is_instance_of::<PyTypeError>(py) => {},
-                Err(error) => return Err(error),
+            if let Some(classified) = probe_geometry(classify_admitted_geometry_schema(child), py)?
+            {
+                let (classification, _) = NativeArrowClassification::from_schema(classified);
+                result.push((
+                    child.name().to_owned(),
+                    ArrowGeometryDecoder::new(classification),
+                ));
             }
         }
         Ok(result)

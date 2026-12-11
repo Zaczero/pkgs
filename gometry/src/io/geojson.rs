@@ -124,12 +124,11 @@ pub(crate) fn to_geojson_feature_geometry(shape: &Shape, domain: TopologyDomain)
     to_geojson_string_with_limit::<true>(shape, domain, isize::MAX.unsigned_abs())
 }
 
-fn to_geojson_string_with_limit<const FEATURE: bool>(
+fn prepare_geojson(
     shape: &Shape,
     domain: TopologyDomain,
     limit: usize,
-) -> Result<String> {
-    let limit = limit.min(isize::MAX.unsigned_abs());
+) -> Result<(Cow<'_, Shape>, crate::io::TextShapeSummary)> {
     validate_geojson_value(shape)?;
     if domain != TopologyDomain::Cartesian {
         return Err(GeometryErrorKind::message(
@@ -147,6 +146,26 @@ fn to_geojson_string_with_limit<const FEATURE: bool>(
     let prepared = geojson_output_shape_for_write(shape)?;
     let summary = geojson_text_summary(&prepared);
     summary.geojson_lower_bound(limit).require_within()?;
+    Ok((prepared, summary))
+}
+
+/// Emit an admitted and oriented geometry to a structured consumer.
+pub(crate) fn emit_geojson<S: GeometrySink<false>>(
+    out: &mut S,
+    shape: &Shape,
+    domain: TopologyDomain,
+) -> std::result::Result<(), S::Error> {
+    let (prepared, _) = prepare_geojson(shape, domain, isize::MAX.unsigned_abs())?;
+    write_geojson_to_impl(out, &prepared)
+}
+
+fn to_geojson_string_with_limit<const FEATURE: bool>(
+    shape: &Shape,
+    domain: TopologyDomain,
+    limit: usize,
+) -> Result<String> {
+    let limit = limit.min(isize::MAX.unsigned_abs());
+    let (prepared, summary) = prepare_geojson(shape, domain, limit)?;
     // Three zmij-formatted ordinates, delimiters and a preceding comma fit within 80 bytes.
     let capacity = summary
         .coordinate_count()
@@ -286,10 +305,66 @@ fn validate_geojson_domain(shape: &Shape) -> Result<()> {
     Ok(())
 }
 
-fn write_geojson_to_impl<const FEATURE: bool, S: GeoJsonSink<FEATURE>>(
+/// Structural events shared by text writers and Python mapping materialization.
+pub(crate) trait GeometrySink<const FEATURE: bool> {
+    type Error: From<crate::error::Error>;
+    fn geometry_start(
+        &mut self,
+        kind: &'static str,
+        member: &'static str,
+    ) -> std::result::Result<(), Self::Error>;
+    fn geometry_end(&mut self, kind: &'static str) -> std::result::Result<(), Self::Error>;
+    fn list_start(&mut self) -> std::result::Result<(), Self::Error>;
+    fn list_end(&mut self) -> std::result::Result<(), Self::Error>;
+    fn separator(&mut self) -> std::result::Result<(), Self::Error>;
+    fn point(
+        &mut self,
+        x: f64,
+        y: f64,
+        z: Option<f64>,
+        comma: bool,
+    ) -> std::result::Result<(), Self::Error>;
+}
+
+impl<const FEATURE: bool, T: GeoJsonSink<FEATURE>> GeometrySink<FEATURE> for T {
+    type Error = crate::error::Error;
+    fn geometry_start(&mut self, kind: &'static str, member: &'static str) -> Result<()> {
+        if FEATURE {
+            self.push_str(r#"{""#)?;
+        } else {
+            self.push_str(r#"{"type":""#)?;
+            self.push_str(kind)?;
+            self.push_str(r#"",""#)?;
+        }
+        self.push_str(member)?;
+        self.push_str(r#"":"#)?;
+        Ok(())
+    }
+    fn geometry_end(&mut self, kind: &'static str) -> Result<()> {
+        if FEATURE {
+            self.push_str(r#","type":""#)?;
+            self.push_str(kind)?;
+            self.push('"')?;
+        }
+        self.push('}')
+    }
+    fn list_start(&mut self) -> Result<()> {
+        self.push('[')
+    }
+    fn list_end(&mut self) -> Result<()> {
+        self.push(']')
+    }
+    fn separator(&mut self) -> Result<()> {
+        self.push(',')
+    }
+    fn point(&mut self, x: f64, y: f64, z: Option<f64>, comma: bool) -> Result<()> {
+        self.position(x, y, z, comma)
+    }
+}
+fn write_geojson_to_impl<const FEATURE: bool, S: GeometrySink<FEATURE>>(
     out: &mut S,
     shape: &Shape,
-) -> Result<()> {
+) -> std::result::Result<(), S::Error> {
     let kind = shape.geometry_type();
     let member = if matches!(
         shape,
@@ -299,17 +374,9 @@ fn write_geojson_to_impl<const FEATURE: bool, S: GeoJsonSink<FEATURE>>(
     } else {
         "coordinates"
     };
-    if FEATURE {
-        out.push_str(r#"{""#)?;
-    } else {
-        out.push_str(r#"{"type":""#)?;
-        out.push_str(kind)?;
-        out.push_str(r#"",""#)?;
-    }
-    out.push_str(member)?;
-    out.push_str(r#"":"#)?;
+    out.geometry_start(kind, member)?;
     match shape {
-        Shape::Point(point) => out.position(point.x, point.y, point.z(), false)?,
+        Shape::Point(point) => out.point(point.x, point.y, point.z(), false)?,
         Shape::MultiPoint(points) => write_geojson_positions(out, points)?,
         Shape::LineString(points) => write_geojson_positions(out, points)?,
         Shape::MultiLineString(lines) => {
@@ -318,110 +385,105 @@ fn write_geojson_to_impl<const FEATURE: bool, S: GeoJsonSink<FEATURE>>(
         Shape::Polygon(polygon) => write_geojson_polygon(out, polygon)?,
         Shape::MultiPolygon(polygons) => write_geojson_polygons(out, polygons)?,
         Shape::GeometryCollection(geometries) => {
-            out.push('[')?;
+            out.list_start()?;
             for (idx, geometry) in geometries.iter().enumerate() {
                 if idx > 0 {
-                    out.push(',')?;
+                    out.separator()?;
                 }
                 write_geojson_to_impl(out, geometry)?;
             }
-            out.push(']')?;
+            out.list_end()?;
         },
         // Dimensional empties have already been rejected at admission.
-        Shape::Empty(..) => out.push_str("[]")?,
+        Shape::Empty(..) => {
+            out.list_start()?;
+            out.list_end()?;
+        },
         Shape::Extended(extended) => {
-            return Err(GeometryErrorKind::curve_or_surface(
-                "GeoJSON",
-                extended.kind(),
-            ));
+            return Err(GeometryErrorKind::curve_or_surface("GeoJSON", extended.kind()).into());
         },
     }
-    if FEATURE {
-        out.push_str(r#","type":""#)?;
-        out.push_str(kind)?;
-        out.push('"')?;
-    }
-    out.push('}')
+    out.geometry_end(kind)
 }
 
 fn write_geojson_positions<
     const FEATURE: bool,
-    S: GeoJsonSink<FEATURE>,
+    S: GeometrySink<FEATURE>,
     C: Coordinates + ?Sized,
 >(
     out: &mut S,
     points: &C,
-) -> Result<()> {
-    out.push('[')?;
+) -> std::result::Result<(), S::Error> {
+    out.list_start()?;
     if let Some((xs, ys)) = points.xy_columns() {
         if let Some(zs) = points.z_column() {
             for (idx, ((&x, &y), &z)) in xs.iter().zip(ys).zip(zs).enumerate() {
-                out.position(x, y, Some(z), idx > 0)?;
+                out.point(x, y, Some(z), idx > 0)?;
             }
         } else {
             for (idx, (&x, &y)) in xs.iter().zip(ys).enumerate() {
-                out.position(x, y, None, idx > 0)?;
+                out.point(x, y, None, idx > 0)?;
             }
         }
     } else {
         for (idx, point) in points.iter_coords().enumerate() {
-            out.position(point.x, point.y, point.z(), idx > 0)?;
+            out.point(point.x, point.y, point.z(), idx > 0)?;
         }
     }
-    out.push(']')
+    out.list_end()
 }
 
-fn write_geojson_lines<'a, const FEATURE: bool, S: GeoJsonSink<FEATURE>, I>(
+fn write_geojson_lines<'a, const FEATURE: bool, S: GeometrySink<FEATURE>, I>(
     out: &mut S,
     lines: I,
-) -> Result<()>
+) -> std::result::Result<(), S::Error>
 where
     I: IntoIterator<Item = &'a CoordSeq>,
 {
-    out.push('[')?;
+    out.list_start()?;
     for (idx, line) in lines.into_iter().enumerate() {
         if idx > 0 {
-            out.push(',')?;
+            out.separator()?;
         }
         write_geojson_positions(out, line)?;
     }
-    out.push(']')
+    out.list_end()
 }
 
-fn write_geojson_polygon<const FEATURE: bool, S: GeoJsonSink<FEATURE>>(
+fn write_geojson_polygon<const FEATURE: bool, S: GeometrySink<FEATURE>>(
     out: &mut S,
     polygon: &Polygon,
-) -> Result<()> {
-    out.push('[')?;
+) -> std::result::Result<(), S::Error> {
+    out.list_start()?;
     for (index, ring) in polygon.rings().enumerate() {
         if index > 0 {
-            out.push(',')?;
+            out.separator()?;
         }
         if polygon.ring_interior(index) == Some(SurfaceSide::Right) {
-            out.push('[')?;
+            out.list_start()?;
             for (index, point) in ring.coords().iter().rev().enumerate() {
-                out.position(point.x, point.y, point.z(), index > 0)?;
+                out.point(point.x, point.y, point.z(), index > 0)?;
             }
-            out.push(']')?;
+            out.list_end()?;
         } else {
             write_geojson_positions(out, ring)?;
         }
     }
-    out.push(']')
+    out.list_end()
 }
 
-fn write_geojson_polygons<const FEATURE: bool, S: GeoJsonSink<FEATURE>>(
+fn write_geojson_polygons<const FEATURE: bool, S: GeometrySink<FEATURE>>(
     out: &mut S,
     polygons: &[Polygon],
-) -> Result<()> {
-    out.push('[')?;
+) -> std::result::Result<(), S::Error> {
+    out.list_start()?;
     for (idx, polygon) in polygons.iter().enumerate() {
         if idx > 0 {
-            out.push(',')?;
+            out.separator()?;
         }
         write_geojson_polygon(out, polygon)?;
     }
-    out.push(']')
+    out.list_end()
 }
 
 fn write_geojson_number<const FEATURE: bool>(out: &mut String, value: f64) {

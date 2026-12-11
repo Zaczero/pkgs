@@ -51,8 +51,7 @@ impl CapHost {
         {
             return Ok(None);
         }
-        let i = source.0 as usize;
-        let piece = prepared.base_piece(i);
+        let piece = prepared.edges.base_piece(source);
         let point = prepared
             .geometry
             .points
@@ -62,7 +61,7 @@ impl CapHost {
             return Ok(None);
         };
         let original = &prepared.original.port(*port).point;
-        let [a, b] = prepared.signed_endpoints(i);
+        let [a, b] = prepared.edges.signed_endpoints(source);
         let direction = piece.start.x.try_cmp_with_work(&piece.end.x, work)?;
         if direction.is_eq()
             || a.x.try_cmp_with_work(&original.x, work)? != direction
@@ -76,7 +75,7 @@ impl CapHost {
         let lower = ExactRational::from_f64(-pole);
         for edge in ring.source_edges.clone() {
             work.charge_into_error(1)?;
-            let p = prepared.base_piece(edge);
+            let p = prepared.edges.base_piece(SourceEdgeId(edge as u32));
             if p.start.x.try_cmp_with_work(&p.end.x, work)? != direction
                 || !p.start.y.try_cmp_with_work(&lower, work)?.is_gt()
                 || !p.start.y.try_cmp_with_work(&bound, work)?.is_lt()
@@ -103,12 +102,14 @@ impl CapHost {
             .points
             .get(ordinal)
             .expect("witness was made on this positioned point bank");
-        let p = prepared.base_piece(source);
+        let source_id = SourceEdgeId(source as u32);
+        let p = prepared.edges.base_piece(source_id);
         let mut previous = &p.start;
         work.charge_product_into_error(visits.len(), 1)?;
         let mut visits = visits.iter().filter(|v| v.gap.source == source).peekable();
         for (gap, next) in prepared
-            .required_stations(source)
+            .edges
+            .required_stations(source_id)
             .iter()
             .map(|s| &s.site)
             .chain(std::iter::once(&p.end))

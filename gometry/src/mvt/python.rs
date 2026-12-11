@@ -1,7 +1,9 @@
 //! Python boundary for local MVT layer admission and wire exchange.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use pyo3::IntoPyObjectExt as _;
 use pyo3::exceptions::{PyKeyError, PyOverflowError, PyTypeError};
@@ -158,9 +160,10 @@ fn validate_inputs(
 }
 
 #[pyfunction(name = "_mvt_prepare_grid")]
-#[pyo3(signature = (sources, bounds, tile, extent, buffer, clip, raise_on_collapse, tolerance, douglas_peucker, row_offset=0, target=None))]
+#[pyo3(signature = (sources, bounds, tile, extent, buffer, clip, raise_on_collapse, tolerance, douglas_peucker, row_offset=0, target=None, *, commands=false))]
 #[expect(
     clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
     reason = "this private Python bridge transfers the preparation policy's independently typed fields"
 )]
 fn prepare_grid(
@@ -176,8 +179,10 @@ fn prepare_grid(
     douglas_peucker: bool,
     row_offset: usize,
     target: Option<&PySpace>,
-) -> PyResult<(Py<PyGeometryArray>, Vec<usize>)> {
-    crate::vector_tile::prepare_xy_grid(
+    commands: bool,
+) -> PyResult<Py<PyAny>> {
+    let command_rows = RefCell::new(Vec::new());
+    let output = crate::vector_tile::prepare_xy_grid(
         py,
         sources,
         bounds,
@@ -196,11 +201,41 @@ fn prepare_grid(
             else {
                 return Ok(false);
             };
-            wire::validate_geometry(&encoded)
-                .map_err(|error| GeometryError::new_err(format!("feature {logical}: {error}")))?;
-            Ok(true)
+            if commands {
+                let feature = command_feature(logical, &encoded)?;
+                command_rows
+                    .borrow_mut()
+                    .push((logical.wrapping_sub(row_offset), feature));
+                // The command sink owns this row; do not build a geometry array too.
+                Ok(false)
+            } else {
+                wire::validate_geometry(&encoded).map_err(|error| {
+                    GeometryError::new_err(format!("feature {logical}: {error}"))
+                })?;
+                Ok(true)
+            }
         },
-    )
+    )?;
+    if commands {
+        Ok(Py::new(py, MVTCommandRows(Some(command_rows.into_inner())))?.into_any())
+    } else {
+        output.into_py_any(py)
+    }
+}
+
+/// One batch of commands and its source selectors, consumed by the layer encoder.
+#[pyclass(name = "_MVTCommandRows", module = "gometry._lib", immutable_type)]
+struct MVTCommandRows(Option<Vec<(usize, wire::Feature)>>);
+
+fn command_feature(logical: usize, encoded: &wire::Geometry) -> PyResult<wire::Feature> {
+    let (kind, geometry) = wire::encode_geometry(encoded)
+        .map_err(|error| GeometryError::new_err(format!("feature {logical}: {error}")))?;
+    Ok(wire::Feature {
+        id: None,
+        tags: Vec::new(),
+        kind: Some(kind),
+        geometry,
+    })
 }
 
 fn map_encode_shape_error(logical: usize, error: &str) -> PyErr {
@@ -233,14 +268,7 @@ fn encode_geometry_rows(
         let Some(geometry) = geometry else {
             continue;
         };
-        let (kind, geometry) = wire::encode_geometry(&geometry)
-            .map_err(|error| GeometryError::new_err(format!("feature {logical}: {error}")))?;
-        features.push(wire::Feature {
-            id: None,
-            tags: Vec::new(),
-            kind: Some(kind),
-            geometry,
-        });
+        features.push(command_feature(logical, &geometry)?);
         logical_rows.push(logical);
     }
     Ok((features, logical_rows))
@@ -262,33 +290,60 @@ fn encode_layer(
             "local MVT geometry must not have a CRS or epoch",
         ));
     }
-    let (features, logical_rows) = py.detach(|| encode_geometry_rows(geometries))?;
-    let mut layer = wire::Layer {
-        name: None,
-        features,
-        keys: Vec::new(),
-        values: Vec::new(),
-        extent: Some(extent),
-        version: Some(2),
-    };
-    let mut keys = HashMap::<String, u32>::new();
-    let mut values = HashMap::<Scalar<'static>, u32>::new();
+    let (mut features, logical_rows) = py.detach(|| encode_geometry_rows(geometries))?;
+    let mut encoder = LayerEncoder::new(name, extent);
+    let mut prepared = logical_rows.into_iter().zip(features.iter_mut()).peekable();
     let properties = properties.borrow();
-    let mut prepared = logical_rows
-        .into_iter()
-        .zip(layer.features.iter_mut())
-        .peekable();
     for logical in 0..geometries.len() {
         crate::check_python_signals(py, logical)?;
-        let id = feature_id(&ids.get_item(logical)?, logical)?;
-        let mut feature = if prepared.peek().is_some_and(|(row, _)| *row == logical) {
+        let feature = if prepared.peek().is_some_and(|(row, _)| *row == logical) {
             prepared.next().map(|(_, feature)| feature)
         } else {
             None
         };
+        encoder.properties(py, logical, &properties, ids, feature)?;
+    }
+    encoder.layer.features = features;
+    Ok(encoder.layer)
+}
+
+struct LayerEncoder<'a> {
+    name: &'a str,
+    layer: wire::Layer,
+    keys: HashMap<String, u32>,
+    values: HashMap<Scalar<'static>, u32>,
+}
+
+impl<'a> LayerEncoder<'a> {
+    fn new(name: &'a str, extent: u32) -> Self {
+        Self {
+            name,
+            layer: wire::Layer {
+                name: None,
+                features: Vec::new(),
+                keys: Vec::new(),
+                values: Vec::new(),
+                extent: Some(extent),
+                version: Some(2),
+            },
+            keys: HashMap::new(),
+            values: HashMap::new(),
+        }
+    }
+
+    fn properties(
+        &mut self,
+        py: Python<'_>,
+        logical: usize,
+        properties: &FeaturePropertyRows,
+        ids: &Bound<'_, PyAny>,
+        mut feature: Option<&mut wire::Feature>,
+    ) -> PyResult<()> {
+        let id = feature_id(&ids.get_item(logical)?, logical)?;
         if let Some(feature) = &mut feature {
             feature.id = id;
         }
+        let name = self.name;
         properties.visit_values(py, logical, |key, value| {
             let field = key.cast::<PyString>()?.to_str().map_err(|_| {
                 GeometryError::new_err(format!(
@@ -304,29 +359,49 @@ fn encode_layer(
             let Some(feature) = &mut feature else {
                 return Ok(());
             };
-            let key = if let Some(index) = keys.get(field) {
+            let key = if let Some(index) = self.keys.get(field) {
                 *index
             } else {
-                let index = u32::try_from(layer.keys.len())
+                let index = u32::try_from(self.layer.keys.len())
                     .map_err(|_| PyOverflowError::new_err("MVT key dictionary is too large"))?;
-                layer.keys.push(field.to_owned());
-                keys.insert(field.to_owned(), index);
+                self.layer.keys.push(field.to_owned());
+                self.keys.insert(field.to_owned(), index);
                 index
             };
-            let value = if let Some(index) = values.get(&value) {
+            let value = if let Some(index) = self.values.get(&value) {
                 *index
             } else {
-                let index = u32::try_from(layer.values.len())
+                let index = u32::try_from(self.layer.values.len())
                     .map_err(|_| PyOverflowError::new_err("MVT value dictionary is too large"))?;
-                layer.values.push(value.wire());
-                values.insert(value.into_owned(), index);
+                self.layer.values.push(value.wire());
+                self.values.insert(value.into_owned(), index);
                 index
             };
             feature.tags.extend([key, value]);
             Ok(())
-        })?;
+        })
     }
-    Ok(layer)
+
+    fn append_batch(&mut self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (commands, properties, ids): (
+            Bound<'_, MVTCommandRows>,
+            Bound<'_, FeaturePropertyRows>,
+            Bound<'_, PyAny>,
+        ) = batch.extract()?;
+        let commands = commands
+            .try_borrow_mut()?
+            .0
+            .take()
+            .ok_or_else(|| PyTypeError::new_err("MVT commands already consumed"))?;
+        let properties = properties.borrow();
+        self.layer.features.reserve(commands.len());
+        for (index, (logical, mut feature)) in commands.into_iter().enumerate() {
+            crate::check_python_signals(py, index)?;
+            self.properties(py, logical, &properties, &ids, Some(&mut feature))?;
+            self.layer.features.push(feature);
+        }
+        Ok(())
+    }
 }
 
 #[pyfunction(name = "_mvt_encode_layer")]
@@ -343,9 +418,15 @@ fn encode_layer_py(
 }
 
 #[pyfunction(name = "_mvt_encode_layers")]
-fn encode_layers_py(py: Python<'_>, layers: &Bound<'_, PyAny>) -> PyResult<Py<PyBytes>> {
-    let mut encoded: Vec<(String, std::sync::Arc<wire::Layer>)> = Vec::new();
-    for item in layers.try_iter()? {
+#[pyo3(signature = (layers, *, skip_empty=false))]
+fn encode_layers_py(
+    py: Python<'_>,
+    layers: &Bound<'_, PyAny>,
+    skip_empty: bool,
+) -> PyResult<Py<PyBytes>> {
+    let iter = layers.try_iter()?;
+    let mut encoded = Vec::with_capacity(crate::optional_len(layers)?.unwrap_or_default());
+    for item in iter {
         let item = item?;
         let entry = item.cast::<pyo3::types::PyTuple>()?;
         match entry.len() {
@@ -353,7 +434,20 @@ fn encode_layers_py(py: Python<'_>, layers: &Bound<'_, PyAny>) -> PyResult<Py<Py
                 let name: String = entry.get_item(0)?.extract()?;
                 let payload_obj = entry.get_item(1)?;
                 let payload = payload_obj.cast::<MVTLayerPayload>()?.get();
-                encoded.push((name, std::sync::Arc::clone(&payload.0)));
+                encoded.push((name, Arc::clone(&payload.0)));
+            },
+            3 => {
+                let name: String = entry.get_item(0)?.extract()?;
+                let extent: u32 = entry.get_item(1)?.extract()?;
+                if extent == 0 {
+                    return Err(GeometryError::new_err("MVT extent must be positive"));
+                }
+                let mut encoder = LayerEncoder::new(&name, extent);
+                for batch in entry.get_item(2)?.try_iter()? {
+                    encoder.append_batch(py, &batch?)?;
+                }
+                let layer = encoder.layer;
+                encoded.push((name, Arc::new(layer)));
             },
             5 => {
                 let name: String = entry.get_item(0)?.extract()?;
@@ -362,14 +456,17 @@ fn encode_layers_py(py: Python<'_>, layers: &Bound<'_, PyAny>) -> PyResult<Py<Py
                 let ids = entry.get_item(3)?;
                 let extent: u32 = entry.get_item(4)?.extract()?;
                 let layer = encode_layer(py, &name, geometries.get(), &properties, &ids, extent)?;
-                encoded.push((name, std::sync::Arc::new(layer)));
+                encoded.push((name, Arc::new(layer)));
             },
             _ => {
                 return Err(PyTypeError::new_err(
-                    "each MVT layer spec must be (name, payload) or (name, geometries, properties, ids, extent)",
+                    "each MVT layer spec must be (name, payload), (name, extent, batches), or (name, geometries, properties, ids, extent)",
                 ));
             },
         }
+    }
+    if skip_empty && encoded.iter().all(|(_, layer)| layer.features.is_empty()) {
+        return Ok(PyBytes::new(py, b"").unbind());
     }
     let mut total_len = 0_usize;
     for (name, layer) in &encoded {
@@ -411,7 +508,7 @@ fn encode_named_layer(py: Python<'_>, name: &str, layer: &wire::Layer) -> PyResu
     name = "_MVTLayerPayload",
     module = "gometry._lib"
 )]
-struct MVTLayerPayload(std::sync::Arc<wire::Layer>);
+struct MVTLayerPayload(Arc<wire::Layer>);
 
 #[pymethods]
 impl MVTLayerPayload {
@@ -429,7 +526,7 @@ fn layer_payload_py(
     extent: u32,
 ) -> PyResult<MVTLayerPayload> {
     encode_layer(py, "", geometries.get(), properties, ids, extent)
-        .map(|layer| MVTLayerPayload(std::sync::Arc::new(layer)))
+        .map(|layer| MVTLayerPayload(Arc::new(layer)))
 }
 
 #[pyfunction(name = "_mvt_decode_local")]
@@ -556,6 +653,7 @@ fn decode_local(
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<MVTLayerPayload>()?;
+    module.add_class::<MVTCommandRows>()?;
     pyo3_extra::add_functions!(
         module;
         encode_layer_py,

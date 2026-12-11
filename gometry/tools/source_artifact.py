@@ -23,6 +23,7 @@ from _artifact_common import (
     LIBTIFF_PIN,
     LIBTIFF_VERSION,
     MATURIN_VERSION,
+    PREPARED_OUTPUT_FILES,
     REGISTRY_SOURCE,
     RELEASE_BUILD_INPUTS,
     RELEASE_MATURIN_ARGS,
@@ -587,8 +588,10 @@ def _build_input_snapshot(
     }
 
 
-def stage_sdist(out_dir: Path) -> Path:
-    """Build one native Maturin sdist and bind its source and dependency inputs."""
+def stage_sdist(
+    out_dir: Path, *, prepared_metadata: Mapping[str, bytes] | None = None
+) -> Path:
+    """Stage one source archive, using verified renderer bytes or generating locally."""
     out_dir = out_dir.resolve()
     initial_snapshot = _producer_input_snapshot(ROOT)
     producer_commit = _retained_producer_commit(
@@ -606,7 +609,17 @@ def stage_sdist(out_dir: Path) -> Path:
     destination: Path | None = None
     try:
         verify_libtiff_checkout()
-        prepared_hashes = _prepare_source_outputs()
+        if prepared_metadata is None:
+            prepared_hashes = _prepare_source_outputs()
+        else:
+            expected = {name for name in PREPARED_OUTPUT_FILES if '/' not in name}
+            if prepared_metadata.keys() != expected:
+                raise AssertionError(
+                    'prepared metadata must contain the README and all licenses'
+                )
+            for name, payload in prepared_metadata.items():
+                (ROOT / name).write_bytes(payload)
+            prepared_hashes = _prepared_output_hashes()
         source_digests = source_input_digests()
         config.parent.mkdir(exist_ok=True)
         config.write_bytes(canonical_config)

@@ -268,7 +268,7 @@ pub(super) fn prune_sequence(
     if keep.len() == count {
         return Ok(Some(points.clone().into()));
     }
-    let coordinates = points.select(keep.iter().copied())?;
+    let coordinates = points.select_rows(&keep)?;
     Ok(Some(EditedSequence {
         coordinates,
         point_indices: matches!(role, SequenceRole::Points).then_some(keep),

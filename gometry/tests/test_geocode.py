@@ -432,3 +432,24 @@ def test_projected_gathered_geocode_failure_keeps_logical_row(
     with pytest.raises(gm.TransformError, match='transverse Mercator domain') as error:
         encoder(selected)
     assert error.value.__notes__ == ['while processing array element 2']
+
+
+@pytest.mark.parametrize('encoder', [gm.pluscode_encode, gm.osm_shortlink_encode])
+def test_geocentric_geocoding_retains_height_and_missing_positions(encoder) -> None:
+    space = gm.Space(crs=4978)
+    x, z = 4_517_590.878_848_932, 4_487_348.408_865_919
+    point = gm.Point(x, 0, z=z, space=space)
+    lon, lat, _ = gm.crs_transform(4978, 4326, x, 0, z)
+    assert lat == pytest.approx(45)
+    expected = encoder(lon, lat)
+    assert encoder(point) == expected
+    assert encoder(gm.GeometryArray([point])) == [expected]
+    assert encoder(gm.GeometryArray([None, point])[[1, 0, 1]]) == [
+        expected,
+        None,
+        expected,
+    ]
+    missing_z = gm.Point(x, 0, space=space)
+    with pytest.raises(gm.TransformError, match='present physical Z') as error:
+        encoder(gm.GeometryArray([None, missing_z]))
+    assert error.value.__notes__ == ['while processing array element 1']

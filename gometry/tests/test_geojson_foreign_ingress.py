@@ -885,3 +885,25 @@ def test_geo_interface_property_is_read_once_across_entry_points() -> None:
     with pytest.raises(TypeError, match='foreign geometry'):
         gm.intersects(gm.Point(1.0, 2.0), p5)
     assert p5.reads <= 1
+
+
+@pytest.mark.parametrize('reported', [0, 5])
+def test_feature_collection_uses_stream_length_only_for_capacity(reported: int) -> None:
+    events = []
+
+    class Features:
+        def __iter__(self):
+            events.append('iter')
+            return iter([
+                {'type': 'Feature', 'geometry': None, 'properties': {'n': i}, 'id': i}
+                for i in range(2)
+            ])
+
+        def __len__(self):
+            events.append('len')
+            return reported
+
+    result = gm.from_geojson({'type': 'FeatureCollection', 'features': Features()})
+    assert events == ['iter', 'len']
+    assert list(result.ids) == [0, 1]
+    assert [row['n'] for row in result.properties] == [0, 1]

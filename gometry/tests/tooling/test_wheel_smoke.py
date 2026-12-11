@@ -532,6 +532,90 @@ def test_sdist_python_member_identity_uses_maturin_package_root(
     }
 
 
+LIBTIFF_PROVIDER = Path('vendor/libtiff')
+LIBTIFF_GITLINK = LIBTIFF_PROVIDER / 'source'
+LIBTIFF_INIT_HINT = 'git submodule update --init vendor/libtiff/source'
+
+
+def test_libtiff_build_reports_uninitialized_source(tmp_path: Path) -> None:
+    repo = GOMETRY_ROOT.parent
+    workspace = tmp_path / 'workspace'
+    tracked = subprocess.check_output(['git', 'ls-files', '-z'], cwd=repo)
+    for path in os.fsdecode(tracked).rstrip('\0').split('\0'):
+        relative = Path(path)
+        if relative == LIBTIFF_GITLINK:
+            continue
+        target = workspace / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo / relative, target, follow_symlinks=False)
+
+    result = subprocess.run(
+        ['cargo', 'check', '--locked', '-p', 'gometry-libtiff-sys'],
+        cwd=workspace,
+        env={
+            **os.environ,
+            'CARGO_TARGET_DIR': str(tmp_path / 'target'),
+            'CARGO_BUILD_BUILD_DIR': str(tmp_path / 'build'),
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0, result.stdout
+    assert 'libtiff source is not initialized' in result.stderr, result.stderr
+    assert LIBTIFF_INIT_HINT in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize('change', ['unstaged', 'staged', 'untracked'])
+def test_libtiff_staging_rejects_dirty_checkout(
+    change: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = GOMETRY_ROOT.parent
+    provider = tmp_path / LIBTIFF_PROVIDER
+    provider.mkdir(parents=True)
+    pin = provider / 'libtiff.pin'
+    shutil.copy2(repo / LIBTIFF_PROVIDER / pin.name, pin)
+    shutil.copytree(repo / LIBTIFF_PROVIDER / 'notices', provider / 'notices')
+    pinned = dict(line.split(' = ', 1) for line in pin.read_text().splitlines())
+    gitlink = subprocess.check_output(
+        ['git', 'ls-files', '-s', '--', str(LIBTIFF_GITLINK)], cwd=repo, text=True
+    ).strip()
+    assert gitlink == f'160000 {pinned["commit"]} 0\t{LIBTIFF_GITLINK.as_posix()}'
+    upstream = repo / LIBTIFF_GITLINK
+    assert (
+        subprocess.check_output(
+            ['git', 'rev-parse', 'HEAD'], cwd=upstream, text=True
+        ).strip()
+        == pinned['commit']
+    )
+    source = provider / 'source'
+    subprocess.run(
+        ['git', 'clone', '--quiet', '--no-checkout', str(upstream), str(source)],
+        check=True,
+    )
+    subprocess.run(
+        ['git', 'checkout', '--quiet', '--detach', pinned['commit']],
+        cwd=source,
+        check=True,
+    )
+    monkeypatch.setattr(source_artifact, 'ROOT', tmp_path / 'gometry')
+    monkeypatch.setattr(source_artifact, 'LIBTIFF', source)
+    monkeypatch.setattr(source_artifact, 'LIBTIFF_PIN', pin)
+    source_artifact.verify_libtiff_checkout()
+
+    if change == 'untracked':
+        (source / 'untracked.txt').write_text('unexpected input\n')
+        expected = 'libtiff submodule has untracked files'
+    else:
+        cmake = source / 'CMakeLists.txt'
+        cmake.write_bytes(cmake.read_bytes() + b'\n# unexpected input\n')
+        if change == 'staged':
+            subprocess.run(['git', 'add', '--', cmake.name], cwd=source, check=True)
+        expected = 'libtiff submodule has tracked changes'
+    with pytest.raises(AssertionError, match=expected):
+        source_artifact.verify_libtiff_checkout()
+
+
 def test_stage_sdist_propagates_missing_source_input_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -856,6 +940,42 @@ def test_producer_commit_binding_drops_late_changes_and_unavailable_heads(
         )
         is None
     )
+
+
+def test_source_roots_cover_compiled_path_dependencies() -> None:
+    workspace = GOMETRY_ROOT.parent
+    built = source_artifact.cargo_build_features(workspace)
+    metadata = source_artifact.cargo_metadata(workspace, locked=True)
+    bundled = {
+        Path(package['manifest_path']).parent.relative_to(workspace).as_posix()
+        for package in metadata['packages']
+        if package['source'] is None and package['id'] in built
+    }
+    declared = {
+        relative
+        for kind, relative, _ in artifact_content.source_root_entries(GOMETRY_ROOT)
+        if kind == 'cargo'
+    }
+    assert 'gometry' in bundled
+    assert bundled - {'gometry'} <= declared
+
+
+def test_source_roots_bind_vendored_ffi_content(tmp_path: Path) -> None:
+    root = _source_root(tmp_path)
+    shutil.copyfile(
+        GOMETRY_ROOT / 'native' / 'source_roots.txt',
+        root / 'native' / 'source_roots.txt',
+    )
+    for _, relative, _ in artifact_content.source_root_entries(GOMETRY_ROOT):
+        (tmp_path / relative).mkdir(parents=True)
+    source = tmp_path / 'vendor' / 'pyo3' / 'pyo3-ffi' / 'src' / 'lib.rs'
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_bytes(b'const ABI: u8 = 1;')
+    before = artifact_content.source_input_digests(root)
+    source.write_bytes(b'const ABI: u8 = 2;')
+    after = artifact_content.source_input_digests(root)
+    assert before['source_inputs_sha256'] != after['source_inputs_sha256']
+    assert before['native_source_inputs_sha256'] != after['native_source_inputs_sha256']
 
 
 def test_build_features_exclude_siblings_and_include_host_dependencies(

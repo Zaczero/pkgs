@@ -241,7 +241,7 @@ fn grid_cover_dispatch_inner<'py>(
     }
     let array = match native_geometry_column(geom)? {
         Some(column) => Some(column.array().clone()),
-        None => geometry_iterable_array(geom, false, "GeometryArray")?,
+        None => geometry_iterable_array(geom)?,
     };
     let Some(array) = array else {
         return Err(expected_geometry_or_array());

@@ -170,6 +170,20 @@ pub(crate) fn chart_shape_length(
     shape: &Shape,
     cached_bounds: Option<crate::geometry::Bounds>,
 ) -> Result<f64> {
+    chart_length_with_memo(
+        metric,
+        shape,
+        cached_bounds,
+        &mut crate::collections::FastHashMap::default(),
+    )
+}
+
+fn chart_length_with_memo(
+    metric: &impl ChartMetric,
+    shape: &Shape,
+    cached_bounds: Option<crate::geometry::Bounds>,
+    completed: &mut crate::collections::FastHashMap<crate::geometry::ShapeOwnerKey, f64>,
+) -> Result<f64> {
     let length = match shape {
         Shape::Point(_) | Shape::MultiPoint(_) | Shape::Empty(..) => 0.0,
         Shape::LineString(points) => chart_line_length(metric, points)?,
@@ -184,11 +198,23 @@ pub(crate) fn chart_shape_length(
                 cached_bounds,
             )?
         },
-        Shape::GeometryCollection(geometries) => compensated_sum(
-            geometries
-                .iter()
-                .map(|geometry| chart_shape_length(metric, geometry, None)),
-        )?,
+        Shape::GeometryCollection(geometries) => {
+            let key = geometries
+                .members_are_shared()
+                .then(|| crate::geometry::ShapeOwnerKey::new(geometries.as_slice()));
+            if let Some(length) = key.and_then(|key| completed.get(&key)) {
+                return Ok(*length);
+            }
+            let length = compensated_sum(
+                geometries
+                    .iter()
+                    .map(|geometry| chart_length_with_memo(metric, geometry, None, completed)),
+            )?;
+            if let Some(key) = key {
+                completed.insert(key, length);
+            }
+            length
+        },
         crate::geometry::Shape::Extended(extended) => {
             return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
                 "this operation",
@@ -284,3 +310,37 @@ pub(crate) fn geodesic_interpolate_on_line(
 #[cfg(test)]
 #[path = "measure/tests.rs"]
 mod chart_measure_tests;
+
+#[cfg(test)]
+mod chart_length_tests {
+    use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn shared_chart_subtotals_preserve_parent_multiplicity() {
+        let line = crate::io::parse_wkt("LINESTRING (0 0, 0.125 1)").unwrap();
+        with_ellipsoid_metric("EPSG:4326", &[], |metric| {
+            let mut shared = line.clone();
+            let mut expanded = vec![line.clone()];
+            for _ in 0..5 {
+                shared = Shape::geometry_collection(vec![shared.clone(), shared])?;
+                expanded.extend_from_within(..);
+            }
+            assert_eq!(
+                chart_shape_length(metric, &shared, None)?,
+                chart_shape_length(metric, &Shape::geometry_collection(expanded)?, None)?
+            );
+            for _ in 5..60 {
+                shared = Shape::geometry_collection(vec![shared.clone(), shared])?;
+            }
+            let mut memo = crate::collections::FastHashMap::default();
+            assert_eq!(
+                chart_length_with_memo(metric, &shared, None, &mut memo)?,
+                chart_shape_length(metric, &line, None)? * 2_f64.powi(60)
+            );
+            assert_eq!(memo.len(), 59);
+            Ok(())
+        })
+        .unwrap();
+    }
+}

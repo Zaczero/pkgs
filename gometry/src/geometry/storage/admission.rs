@@ -1,6 +1,5 @@
 //! Shared structural pack-admission for polygon coordinate windows.
 
-use std::fmt;
 use std::ops::Range;
 
 use crate::geometry::{CoordSeq, CoordinateAxes, Polygon, Ring};
@@ -71,28 +70,17 @@ impl RingCoordinateColumns for CoordSeq {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum RingWindowError {
+    #[error("ring range is inverted")]
     Inverted,
+    #[error("ring range is outside the coordinate columns")]
     OutOfRange,
+    #[error("ring has {0} coordinates; at least four are required")]
     TooShort(usize),
+    #[error("ring is not closed on every active ordinate")]
     Open,
 }
-
-impl fmt::Display for RingWindowError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Inverted => f.write_str("ring range is inverted"),
-            Self::OutOfRange => f.write_str("ring range is outside the coordinate columns"),
-            Self::TooShort(len) => {
-                write!(f, "ring has {len} coordinates; at least four are required")
-            },
-            Self::Open => f.write_str("ring is not closed on every active ordinate"),
-        }
-    }
-}
-
-impl std::error::Error for RingWindowError {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CheckedRingWindow(Range<usize>);

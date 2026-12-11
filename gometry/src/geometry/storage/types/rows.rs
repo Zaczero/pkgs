@@ -320,10 +320,8 @@ impl<'a> PackedRow<'a> {
         }
     }
 
-    /// Coordinate windows of this polygon's admitted rings, in stored order.
-    pub(crate) fn polygon_ring_windows(
-        &self,
-    ) -> Option<impl ExactSizeIterator<Item = std::ops::Range<usize>> + '_> {
+    /// CSR offsets of this polygon, including the closing offset.
+    pub(in crate::geometry::storage) fn polygon_ring_offsets(self) -> Option<&'a [i32]> {
         let Self::Polygons {
             ring_offsets,
             rings_start,
@@ -333,12 +331,20 @@ impl<'a> PackedRow<'a> {
         else {
             return None;
         };
-        let offsets = ring_offsets
-            .as_slice()
-            .get(*rings_start..=*rings_end)
-            .expect("an admitted polygon row includes its closing ring offset");
         Some(
-            offsets
+            ring_offsets
+                .as_slice()
+                .get(rings_start..=rings_end)
+                .expect("an admitted polygon row includes its closing ring offset"),
+        )
+    }
+
+    /// Coordinate windows of this polygon's admitted rings, in stored order.
+    pub(crate) fn polygon_ring_windows(
+        self,
+    ) -> Option<impl ExactSizeIterator<Item = std::ops::Range<usize>> + 'a> {
+        Some(
+            self.polygon_ring_offsets()?
                 .array_windows::<2>()
                 .map(|&[first, last]| first as usize..last as usize),
         )

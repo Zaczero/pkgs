@@ -4,12 +4,11 @@
 //! escape admission and enter detached decoding.
 use std::ffi::CStr;
 use std::marker::PhantomData;
-use std::ptr::{self, NonNull};
+use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use pyo3::exceptions::PyTypeError;
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 
@@ -19,7 +18,6 @@ use crate::py::arrow_c::import::schema_metadata_pairs_owned;
 use crate::py::arrow_c::native::buffers::checked_byte_span;
 use crate::py::arrow_c::{
     ArrowReleaseSlot, ArrowSchema, arc_from_str, arc_from_string, arc_from_vec,
-    schema_capsule_name,
 };
 use crate::py::geoarrow::GeometryEncoding;
 use crate::py::{arrow, geoarrow};
@@ -45,67 +43,22 @@ pub(crate) struct ClassifiedGeometrySchema {
 /// siblings remain shallow-captured and never consume this budget.
 const MAX_SELECTED_SCHEMA_CAPTURE_DEPTH: usize = 128;
 
-/// Serializes Gometry's check-and-move transitions and borrowed schema reads on
-/// Arrow `PyCapsule` shells so concurrent free-threaded calls on the same
-/// capsule cannot double-move or read a shell mid-release. No producer
-/// callbacks or Python re-entry happen while this lock is held.
-static ARROW_CAPSULE_LOCK: Mutex<()> = Mutex::new(());
-
-/// Atomically validate a named Arrow `PyCapsule` and move its C shell into a
-/// non-`Send` consumer owner, leaving the capsule's release slot NULL.
+/// Move a conforming producer's shell into a non-`Send` owner exactly once.
 pub(crate) fn take_arrow_capsule<T: ArrowReleaseSlot>(
     capsule: &Bound<'_, PyAny>,
-    name: *const std::ffi::c_char,
 ) -> PyResult<MovedArrowShell<T>> {
-    if !capsule.is_instance_of::<PyCapsule>() {
-        return Err(PyTypeError::new_err("expected Arrow PyCapsule"));
-    }
-    let _guard = ARROW_CAPSULE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // SAFETY: CPython validates the capsule name and returns the stored
-    // pointer or sets an exception. We never dereference a null result.
-    let ptr = unsafe { ffi::PyCapsule_GetPointer(capsule.as_ptr(), name).cast::<T>() };
-    if ptr.is_null() {
-        return Err(PyErr::fetch(capsule.py()));
-    }
-    // SAFETY: `ptr` comes from a named Arrow capsule; `_guard` serializes the
-    // check-and-move against other Gometry entry points on the same capsule.
-    unsafe { MovedArrowShell::take(ptr) }
+    let capsule = capsule
+        .cast::<PyCapsule>()
+        .map_err(|_| PyTypeError::new_err("expected Arrow PyCapsule"))?;
+    // SAFETY: T selects its own Arrow capsule name and ABI. The stable producer
+    // shell is shared only through this capsule; default is its released state.
+    let moved =
+        unsafe { pyo3_extra::capsule::take_if_live(capsule, T::NAME, T::is_live, T::default()) }?;
+    moved.map(MovedArrowShell::new).ok_or_else(already_released)
 }
 
-/// Borrow a named `arrow_schema` `PyCapsule` under `ARROW_CAPSULE_LOCK` without
-/// consuming it. Returns `Ok(None)` if the object is not a valid unreleased
-/// `arrow_schema` capsule.
-pub(crate) fn with_borrowed_schema_capsule<R>(
-    capsule: &Bound<'_, PyAny>,
-    f: impl FnOnce(&ArrowSchema) -> PyResult<R>,
-) -> PyResult<Option<R>> {
-    if !capsule.is_instance_of::<PyCapsule>() {
-        return Ok(None);
-    }
-    let _guard = ARROW_CAPSULE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // SAFETY: `capsule` is a live `PyCapsule`; `PyCapsule_IsValid` checks its
-    // name without dereferencing its payload.
-    if unsafe { ffi::PyCapsule_IsValid(capsule.as_ptr(), schema_capsule_name()) } == 0 {
-        return Ok(None);
-    }
-    // SAFETY: name validated above.
-    let schema = unsafe {
-        ffi::PyCapsule_GetPointer(capsule.as_ptr(), schema_capsule_name()).cast::<ArrowSchema>()
-    };
-    if schema.is_null() {
-        return Err(PyErr::fetch(capsule.py()));
-    }
-    // SAFETY: `_guard` serializes against concurrent Gometry moves; reject
-    // already-released shells rather than inspecting freed fields.
-    let schema_ref = unsafe { &*schema };
-    if schema_ref.release.is_none() {
-        return Ok(None);
-    }
-    f(schema_ref).map(Some)
+fn already_released() -> PyErr {
+    PyTypeError::new_err("Arrow base structure is already released")
 }
 
 /// One-shot consumer-owned Arrow base shell. Neither `Send` nor `Sync`.
@@ -127,20 +80,19 @@ impl<T: ArrowReleaseSlot> MovedArrowShell<T> {
         if source.is_null() {
             return Err(PyTypeError::new_err("Arrow base structure pointer is null"));
         }
-        // SAFETY: probe release slot before moving; already-released shells
-        // must not be re-admitted (double-move / use-after-release).
-        let release = unsafe { *T::release_slot(source) };
-        if release.is_none() {
-            return Err(PyTypeError::new_err(
-                "Arrow base structure is already released",
-            ));
+        // SAFETY: the caller holds this native (non-capsule) output exclusively.
+        let source = unsafe { &mut *source };
+        if !source.is_live() {
+            return Err(already_released());
         }
-        // SAFETY: caller guarantees a live base structure for the move.
-        let ptr = unsafe { move_arrow_shell(source) };
-        Ok(Self {
-            ptr,
+        Ok(Self::new(std::mem::take(source)))
+    }
+
+    fn new(shell: T) -> Self {
+        Self {
+            ptr: NonNull::from(Box::leak(Box::new(shell))),
             _not_send_sync: PhantomData,
-        })
+        }
     }
 
     pub(crate) const fn as_ptr(&self) -> *const T {
@@ -168,26 +120,7 @@ impl<T: ArrowReleaseSlot> Drop for MovedArrowShell<T> {
     }
 }
 
-/// Shallow-move one Arrow base structure, leaving the producer's source shell
-/// released without invoking its callback.
-///
-/// # Safety
-///
-/// `source` must be a live producer-owned base structure. The caller takes
-/// ownership of the returned shell and must pass it to `drop_moved_arrow`.
-unsafe fn move_arrow_shell<T: ArrowReleaseSlot>(source: *mut T) -> NonNull<T> {
-    // SAFETY: the caller guarantees a live base structure. A bytewise copy is
-    // the Arrow-specified move operation; nulling source release leaves its
-    // capsule-owned shell inert.
-    unsafe {
-        let moved = Box::new(ptr::read(source));
-        *T::release_slot(source) = None;
-        NonNull::from(Box::leak(moved))
-    }
-}
-
-/// Release and deallocate the one consumer-owned shell returned by
-/// `move_arrow_shell`.
+/// Release and deallocate one consumer-owned shell.
 ///
 /// # Safety
 ///
@@ -652,7 +585,7 @@ type OwnedMetadataPairs = Vec<(Box<[u8]>, Box<[u8]>)>;
 /// `schema` metadata blob is live and quiescent for the full copy.
 unsafe fn owned_schema_metadata(schema: &ArrowSchema) -> PyResult<OwnedMetadataPairs> {
     // SAFETY: forwarded from capture_raw under the owner shell.
-    unsafe { schema_metadata_pairs_owned(schema) }
+    unsafe { schema_metadata_pairs_owned(schema) }.map_err(Into::into)
 }
 
 /// Classify against an owned schema tree (no raw `ArrowSchema`).

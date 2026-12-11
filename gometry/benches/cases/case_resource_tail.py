@@ -26,8 +26,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 _CASE_DIR = Path(__file__).resolve().parent
-if str(_CASE_DIR) not in sys.path:
-    sys.path.insert(0, str(_CASE_DIR))
+for _path in (_CASE_DIR, _CASE_DIR.parents[2] / 'benchroom'):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 from _observation import (
     bootstrap,
@@ -41,47 +42,38 @@ if __name__ == '__main__':
     bootstrap()
 
 import gometry as gm
+from benchroom.procfs import read_memory_kib, reset_peak_rss as _reset_peak_rss
+from benchroom.stats import percentiles
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Any
 
 
-def percentile(values: list[float] | array[float], quantile: float) -> float:
-    ordered = sorted(values)
-    position = quantile * (len(ordered) - 1)
-    lower = int(position)
-    upper = min(lower + 1, len(ordered) - 1)
-    weight = position - lower
-    return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
+def _interpolate_latency(low: float, high: float, weight: float) -> float:
+    return low * (1.0 - weight) + high * weight
 
 
 def _proc_memory_kib(path: str, field: str) -> int | None:
     """Read one current process-memory field, or report unavailable."""
     status = Path(path)
-    if not status.is_file():
-        return None
-    for line in status.read_text(encoding='utf-8').splitlines():
-        if line.startswith(field):
-            parts = line.split()
-            return int(parts[1])
-    return None
+    return read_memory_kib(status, field) if status.is_file() else None
 
 
 def current_rss_kib() -> int | None:
     """Current resident set size in KiB from /proc."""
-    return _proc_memory_kib('/proc/self/status', 'VmRSS:')
+    return _proc_memory_kib('/proc/self/status', 'VmRSS')
 
 
 def current_pss_kib() -> int | None:
     """Current proportional set size in KiB from /proc."""
-    return _proc_memory_kib('/proc/self/smaps_rollup', 'Pss:')
+    return _proc_memory_kib('/proc/self/smaps_rollup', 'Pss')
 
 
 def reset_peak_rss() -> bool:
     """Reset Linux's process high-water mark when the kernel permits it."""
     try:
-        Path('/proc/self/clear_refs').write_text('5', encoding='ascii')
+        _reset_peak_rss()
     except OSError:
         return False
     return True
@@ -379,7 +371,7 @@ def main() -> None:
         time.perf_counter() - isolated_started if isolated_started is not None else None
     )
     isolated_peak_rss = (
-        _proc_memory_kib('/proc/self/status', 'VmHWM:') if peak_reset else None
+        _proc_memory_kib('/proc/self/status', 'VmHWM') if peak_reset else None
     )
     validate(isolated_result)
     rss_current_after_isolated = current_rss_kib()
@@ -456,11 +448,12 @@ def main() -> None:
             'isolated_seconds': isolated_seconds,
         })
     else:
+        p99, p999 = percentiles(samples, 0.99, 0.999, interpolate=_interpolate_latency)
         payload.update({
             'latency_iterations': latency_iterations,
             'median_seconds': statistics.median(samples),
-            'p99_seconds': percentile(samples, 0.99),
-            'p999_seconds': percentile(samples, 0.999),
+            'p99_seconds': p99,
+            'p999_seconds': p999,
             'latency_samples_seconds': list(samples),
             'rss_current_before_latency_kib': rss_current_before_latency,
             'rss_current_after_latency_kib': rss_current_after_latency,

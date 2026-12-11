@@ -17,10 +17,7 @@ use super::column::OwnedArrowColumn;
 use super::import::{empty_schema, stream_callback_error};
 use super::schema::OwnedArrowSchema;
 use super::values::{arrow_error, export_schema, normalize_offset, snapshot};
-use super::{
-    ArrowArray, ArrowArrayStream, ArrowSchema, array_capsule_name, empty_array,
-    schema_capsule_name, stream_capsule_name,
-};
+use super::{ArrowArray, ArrowArrayStream, ArrowSchema, empty_array};
 use crate::py::arrow::arrow_import_error;
 
 const _: () = {
@@ -40,9 +37,12 @@ impl ArrowStream {
         Self::open_from_callable(py, &export_stream)
     }
 
-    pub(crate) fn open_from_callable(py: Python<'_>, export_stream: &Bound<'_, PyAny>) -> PyResult<Self> {
+    pub(crate) fn open_from_callable(
+        py: Python<'_>,
+        export_stream: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
         let capsule = export_stream.call1((py.None(),))?;
-        let mut moved = super::admitted::take_arrow_capsule::<ArrowArrayStream>(&capsule, stream_capsule_name())?;
+        let mut moved = super::admitted::take_arrow_capsule::<ArrowArrayStream>(&capsule)?;
         // SAFETY: Arrow's FFI type has the same C layout and takes the live
         // shell out of `moved`, leaving `moved`'s release slot NULL on drop.
         let mut stream = unsafe { FFI_ArrowArrayStream::from_raw(moved.as_mut_ptr().cast()) };
@@ -374,11 +374,11 @@ fn snapshot_arrow_c(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Py<PyA
         let schema_capsule = capsules.get_item(0)?;
         let array_capsule = capsules.get_item(1)?;
         let schema_shell =
-            super::admitted::take_arrow_capsule::<ArrowSchema>(&schema_capsule, schema_capsule_name())?;
+            super::admitted::take_arrow_capsule::<ArrowSchema>(&schema_capsule)?;
         let (schema, data_type) = capture_schema(&schema_shell)?;
         drop(schema_shell);
         let array_shell =
-            super::admitted::take_arrow_capsule::<ArrowArray>(&array_capsule, array_capsule_name())?;
+            super::admitted::take_arrow_capsule::<ArrowArray>(&array_capsule)?;
         // SAFETY: the moved shell keeps producer buffers live through snapshot.
         let data = unsafe { super::snapshot_admission::snapshot_array(array_shell.as_ptr(), &data_type) }
             .map_err(arrow_import_error)?;

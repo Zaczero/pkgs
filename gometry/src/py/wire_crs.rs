@@ -385,7 +385,7 @@ pub(crate) fn guard_embedded_crs_conflict(
         return Err(FrameError::EmbeddedCrsConflict {
             explicit: explicit.into(),
             embedded: embedded.into(),
-            source: source.into(),
+            origin: source.into(),
         }
         .into());
     }

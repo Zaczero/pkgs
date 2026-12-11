@@ -3172,7 +3172,13 @@ impl Iterator for ExpandedUses {
             reversed: self.reversed,
         })
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.curves.size_hint()
+    }
 }
+
+impl ExactSizeIterator for ExpandedUses {}
 
 /// Closed native contours, with an unchanged original interval per input proxy.
 pub(super) struct InputContours {

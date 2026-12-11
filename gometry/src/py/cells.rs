@@ -75,7 +75,6 @@ pub(crate) use construct::{
 };
 #[cfg(test)]
 pub(crate) use coverage_ops::GridCoverError;
-pub(crate) use coverage_ops::GridSourceAdmission;
 pub(super) use engine::grid_cover_dispatch;
 use engine::{bounding_query_bounds, bounding_query_region, rect_cells_to_polygon};
 pub(crate) use grid_kind::GridKind;

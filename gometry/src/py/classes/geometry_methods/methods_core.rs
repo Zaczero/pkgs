@@ -429,12 +429,12 @@ impl PyGeometry {
         if self.has_m(py) {
             return Err(PyTypeError::new_err(crate::io::GEOJSON_M_ERROR));
         }
-        let shape = std::sync::Arc::clone(&self.shape);
-        let frame = self.frame.clone();
-        let text =
-            py.detach(move || crate::io::to_geojson_string_for_space(shape.shape(), &frame))?;
-        let geometry = crate::boundary::json_text_to_py(py, &text)?;
-        Ok(geometry.bind(py).clone().cast_into()?)
+        let shape = self.shape.shape();
+        crate::boundary::geojson_mapping(
+            py,
+            shape,
+            crate::io::geojson_domain_for_shape(shape, &self.frame)?,
+        )
     }
     /// Area in CRS-natural units for the geometry's CRS.
     ///

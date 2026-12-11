@@ -11,12 +11,10 @@ use pyo3::types::PyAny;
 
 use crate::geometry::storage;
 use crate::{
-    Arc, Bound, Bounds, CoordinateInput, F64Param, GeoJsonDecodeContext, GeometryArrayStorage,
-    GeometryErrorKind, Point, PreparedPlan, Py, PyBool, PyErr, PyGeometry, PyGeometryArray,
-    PyResult, PyTypeError, Python, Shape, ShapeData, Space, broadcast_coordinate_input,
-    coerce_geojson_geometry_value, coordinate_input_with_expected, coordinate_sequence_len_hint,
-    crs, crs_arc, float64_array, is_mapping_like, is_one_byte_buffer,
-    point_distance, scalar_vs_shapes,
+    Arc, Bound, Bounds, CoordinateInput, F64Param, GeometryArrayStorage, GeometryErrorKind, Point,
+    PreparedPlan, Py, PyBool, PyErr, PyGeometry, PyGeometryArray, PyResult, PyTypeError, Python,
+    Shape, ShapeData, Space, broadcast_coordinate_input, coordinate_input_with_expected,
+    coordinate_sequence_len_hint, crs, crs_arc, float64_array, point_distance, scalar_vs_shapes,
 };
 mod element;
 pub(crate) use element::BulkElement;
@@ -27,15 +25,15 @@ use crate::py::numpy::bool_array;
 
 mod input;
 pub(crate) use input::{
-    GeometryInput, classify_input, classify_required, coerce_geometry, exact_geometry,
-    exact_geometry_array, expected_geometry_or_array, expected_geometry_or_array_for,
-    parse_wkb_geometry, validate_paired_arrays,
+    GeometryInput, classify_input, classify_required, exact_geometry, exact_geometry_array,
+    expected_geometry_or_array, expected_geometry_or_array_for, parse_wkb_geometry,
+    validate_paired_arrays,
 };
 mod metrics;
 pub(crate) use metrics::{
-    DistanceUnit, LonLatPointsError, SimilarityOp, array_crs_distances, array_crs_dwithin,
-    array_crs_dwithin_per_element, array_crs_frechet_metric_per_densify, array_crs_metric_float,
-    lonlat_points, lonlat_shape, metric_minimum_clearance, metric_minimum_clearance_line,
+    DegreePolicy, DistanceUnit, LonLatPointsError, SimilarityOp, array_crs_distances,
+    array_crs_dwithin, array_crs_dwithin_per_element, array_crs_frechet_metric_per_densify,
+    array_crs_metric_float, lonlat_points, metric_minimum_clearance, metric_minimum_clearance_line,
     metric_nearest_points_resolved, metric_shortest_line_resolved, pair_distance_geodesic,
     pair_distance_planar, pair_dwithin_geodesic_in_domain, pair_dwithin_planar,
     point_multipoint_distance, point_spherical_line_distance, resolve_metric, resolve_metric_3d,

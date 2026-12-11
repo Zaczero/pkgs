@@ -8,9 +8,9 @@ use crate::geographic::{
 };
 use crate::geometry::space::GeometryModel;
 use crate::geometry::storage::{
-    ArrayRows, GeometryArrayStorage, LogicalRow, PackedStorage, StorageLayout, ValidityMask,
+    ArrayRows, GeometryArrayStorage, LogicalRow, StorageLayout, ValidityMask,
 };
-use crate::geometry::{GeometryKind, Shape, SpaceShapeTransform, TopologyDomain};
+use crate::geometry::{Shape, SpaceShapeTransform, TopologyDomain};
 use crate::grid::cell::{HierarchicalCell, RectGridCell};
 use crate::grid::coverer::{self, RectCoverRule};
 use crate::grid::source_query::GridSourceOwner;
@@ -472,58 +472,16 @@ impl GridSourceAdmission {
     pub(crate) fn admit_point_columns(
         array: &PyGeometryArray,
     ) -> Result<(Vec<f64>, Vec<f64>), GridCoverError> {
-        // The direct packed lane already guarantees one coordinate per present
-        // row. A view over mixed storage proves that from its visible rows,
-        // never from unselected shapes or missing-row placeholders.
-        if !matches!(
-            array.storage(),
-            GeometryArrayStorage::Packed(PackedStorage::Points { .. })
-        ) {
-            for row in array.row_owner().logical_rows() {
-                if let LogicalRow::Present { logical, row } = row {
-                    if row.kind() != GeometryKind::Point {
-                        return Err(GridCoverError::Type.at_row(logical));
-                    }
-                    if row.is_empty() {
-                        return Err(GridCoverError::EmptyPoint.at_row(logical));
-                    }
-                }
-            }
-        }
-        let admission = Self::new_for_array(array)?;
-        let present_count = array
-            .missing()
-            .map_or_else(|| array.len(), ValidityMask::present_count);
-        let mut xs = Vec::with_capacity(present_count);
-        let mut ys = Vec::with_capacity(present_count);
-        let transformed = admission
-            .transformer
-            .as_ref()
-            .map(|transformer| transformer.transform_rows(array.row_owner()))
-            .transpose()
-            .map_err(|failure| match failure {
-                crate::error::BatchError::Batch(error) => GridCoverError::Native(error),
-                crate::error::BatchError::Row { row, error } => {
+        crate::DegreePolicy::Grid
+            .columns(array)
+            .map_err(|error| match error {
+                crate::LonLatPointsError::Setup(error) => GridCoverError::Native(error),
+                crate::LonLatPointsError::Row(row, error) => {
                     GridCoverError::NativeRow { row, error }
                 },
-            })?;
-        // The point-array kernel retains source height, gathers, missing rows and
-        // target admission. Only the completed geographic XY leaves this owner.
-        let rows = transformed.as_ref().unwrap_or_else(|| array.row_owner());
-        for row in rows.logical_rows() {
-            if let LogicalRow::Present { logical, row } = row {
-                let point = row.point().ok_or(GridCoverError::Type)?;
-                geographic::validate_lonlat_xy(point.x, point.y).map_err(|error| {
-                    GridCoverError::NativeRow {
-                        row: logical,
-                        error,
-                    }
-                })?;
-                xs.push(point.x);
-                ys.push(point.y);
-            }
-        }
-        Ok((xs, ys))
+                crate::LonLatPointsError::Type(row, _) => GridCoverError::Type.at_row(row),
+                crate::LonLatPointsError::Empty(row) => GridCoverError::EmptyPoint.at_row(row),
+            })
     }
 }
 

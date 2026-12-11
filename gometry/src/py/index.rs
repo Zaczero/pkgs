@@ -771,45 +771,24 @@ impl Default for BoxedRows {
 }
 
 impl BoxedRows {
-    fn from_dense(rows: Vec<PyGeometry>, live: &live_handles::LiveHandles) -> Self {
-        if live.len() == rows.len() {
-            return Self::Dense { base: 0, rows };
-        }
-        Self::Sparse(
-            rows.into_iter()
-                .enumerate()
-                .filter_map(|(handle, geometry)| {
-                    live.contains(handle).then_some((handle, geometry))
-                })
-                .collect(),
-        )
-    }
-
-    fn from_optional(
-        rows: Vec<Option<PyGeometry>>,
+    fn from_admitted(
+        rows: impl ExactSizeIterator<Item = Option<PyGeometry>>,
         live: &live_handles::LiveHandles,
-        total_rows: usize,
     ) -> Self {
-        if live.len() == total_rows {
+        let geometry = |row: Option<PyGeometry>| {
+            row.expect("every live handle names a geometry")
+                .into_prepared_geometry()
+        };
+        if rows.len() == live.len() {
             return Self::Dense {
                 base: 0,
-                rows: rows
-                    .into_iter()
-                    .map(|row| row.expect("every input row is live"))
-                    .collect(),
+                rows: rows.map(geometry).collect(),
             };
         }
         Self::Sparse(
-            rows.into_iter()
-                .enumerate()
-                .filter_map(|(handle, geometry)| {
-                    live.contains(handle).then(|| {
-                        (
-                            handle,
-                            geometry.expect("live input row retains its geometry"),
-                        )
-                    })
-                })
+            rows.enumerate()
+                .filter(|(id, _)| live.contains(*id))
+                .map(|(id, row)| (id, geometry(row)))
                 .collect(),
         )
     }
@@ -1144,8 +1123,8 @@ impl<'a> IndexRowOperation<'a> {
                 .with_prepared_plan(plan))
             },
             IndexRowSource::Boxed(geometry) => {
-                if let Some(plan) = geometry.cached_prepared_plan() {
-                    return Ok(geometry.with_prepared_plan(plan));
+                if geometry.cached_prepared_plan().is_some() {
+                    return Ok(geometry.clone());
                 }
                 Ok(PyGeometry::with_frame(
                     ShapeData::new(geometry.shape.shape().clone()),

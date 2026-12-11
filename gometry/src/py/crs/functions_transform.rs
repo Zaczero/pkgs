@@ -1,6 +1,7 @@
 use pyo3::exceptions::PyTypeError;
 
 use crate::boundary::FloatInput;
+use crate::boundary::reserve::collect_with_first;
 use crate::check_i32_min;
 use crate::py::crs::{
     Bound, CrsCoordinateArgs, IntoPyObject as _, Py, PyAny, PyAnyMethods as _, PyErr, PyResult,
@@ -577,21 +578,15 @@ pub(crate) fn crs_transform_bounds(
     let first = first?;
     let first_scalar = crate::f64_scalar_named("bounds", &first)?;
     let items = if first_scalar.is_some() {
-        let rest = crate::collect_py_iter_at_most_from_iter(bounds, iter, 5, Ok, |_| {
-            GeometryError::new_err("bounds must be a 4-tuple or 6-tuple of finite floats")
-        })?;
-        let mut items = Vec::new();
-        items.push(first);
-        items.reserve(rest.len());
-        items.extend(rest);
-        items
+        crate::collect_py_iter_at_most_from_iter(
+            bounds,
+            std::iter::once(Ok(first)).chain(iter),
+            6,
+            Ok,
+            |_| GeometryError::new_err("bounds must be a 4-tuple or 6-tuple of finite floats"),
+        )?
     } else {
-        let rest = crate::collect_py_iter_from_iter(bounds, iter, Ok)?;
-        let mut items = Vec::new();
-        items.push(first);
-        items.reserve(rest.len());
-        items.extend(rest);
-        items
+        collect_with_first(bounds, first, iter)?
     };
     let source = crs_normalize(source)?;
     let target = crs_normalize(target)?;

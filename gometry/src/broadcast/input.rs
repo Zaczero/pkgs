@@ -2,12 +2,10 @@
 //! scalar `Geometry` or a `GeometryArray`, plus the native-type extractors.
 
 use crate::broadcast::{
-    Bound, GeoJsonDecodeContext, PyAny, PyAnyMethods as _, PyErr, PyGeometry, PyGeometryArray,
-    PyResult, PyTypeError, PyTypeMethods as _, coerce_geojson_geometry_value, crs_arc,
-    ensure_same_len, is_mapping_like, is_one_byte_buffer,
+    Bound, PyAny, PyAnyMethods as _, PyErr, PyGeometry, PyGeometryArray, PyResult, PyTypeError,
+    crs_arc, ensure_same_len,
 };
 use crate::geometry::space::{ModelConstraint, Space};
-use crate::py::support::geojson::parse_geojson_geometry_mapping;
 #[cfg(test)]
 use crate::test_support::binary_dispatch_counters;
 
@@ -141,62 +139,4 @@ pub(crate) fn validate_paired_arrays(
         left.frame.compatible(&right.frame, operation)?
     };
     Ok(frame)
-}
-
-/// Resolve one array element: a native `Geometry`, a GeoJSON mapping, or any
-/// object exposing ``__geo_interface__`` (Shapely and other adapters).
-///
-/// Mapping / interface rows use the single shared GeoJSON Shape+Space coercer
-/// with the caller's [`LegacyGeoJsonCrsPolicy`] so legacy ``crs`` is reconciled
-/// semantically (``IgnoreAxisOrder``) before generic frame equality.
-pub(crate) fn coerce_geometry(
-    item: &Bound<'_, PyAny>,
-    policy: crate::io::LegacyGeoJsonCrsPolicy<'_>,
-) -> PyResult<PyGeometry> {
-    if let Some(geometry) = exact_geometry(item) {
-        return Ok(geometry.clone());
-    }
-    if is_one_byte_buffer(item)? {
-        let bytes = crate::copy_wkb_payload(item)?;
-        return Ok(item.py().detach(move || parse_wkb_geometry(&bytes))?);
-    }
-    // Mapping or ``__geo_interface__``: classify without enumerating keys
-    // (one-shot keys() streams), then parse once via the keystone.
-    let geojson_value = if is_mapping_like(item)? {
-        Some(parse_geojson_geometry_mapping(item)?)
-    } else if let Some(interface) =
-        item.getattr_opt(pyo3::intern!(item.py(), "__geo_interface__"))?
-    {
-        Some(parse_geojson_geometry_mapping(&interface)?)
-    } else {
-        None
-    };
-    if let Some(value) = geojson_value {
-        return Ok(item.py().detach(move || {
-            let Some((shape, frame)) = coerce_geojson_geometry_value(
-                &value,
-                GeoJsonDecodeContext::GeometryLike,
-                policy,
-                None,
-            )?
-            else {
-                return Err(crate::io::IoError::geojson(
-                    "Feature has null geometry (an unlocated feature); use \
-                     from_geojson to retain its properties and ID",
-                ));
-            };
-            Ok(PyGeometry::with_frame(shape, frame))
-        })?);
-    }
-    if item.cast::<pyo3::types::PyString>().is_ok() {
-        return Err(PyTypeError::new_err(
-            "expected Geometry, got a str; strings parse via from_wkt/from_geojson",
-        ));
-    }
-    Err(PyTypeError::new_err(format!(
-        "expected Geometry, got {}",
-        item.get_type()
-            .name()
-            .map_or_else(|_| "<unknown>".to_owned(), |name| name.to_string())
-    )))
 }

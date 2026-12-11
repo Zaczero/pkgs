@@ -150,11 +150,9 @@ impl PyCellArray {
     }
 
     fn geohash_tokens(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let tokens = PyList::empty(py);
-        for row in 0..self.len() {
+        let tokens = (0..self.len()).map(|row| {
             if self.is_row_missing(row) {
-                tokens.append(py.None())?;
-                continue;
+                return None;
             }
             let cell = Geohash::from_validated_id(self.id_at(row));
             let (bytes, length) = cell.token_bytes();
@@ -164,9 +162,9 @@ impl PyCellArray {
                     .expect("geohash token length fits its buffer"),
             )
             .expect("geohash alphabet is ASCII");
-            tokens.append(PyString::new(py, token))?;
-        }
-        Ok(tokens.into_any().unbind())
+            Some(PyString::new(py, token))
+        });
+        Ok(PyList::new(py, tokens)?.into_any().unbind())
     }
 }
 

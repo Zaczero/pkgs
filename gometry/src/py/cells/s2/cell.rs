@@ -137,8 +137,11 @@ True
     }
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches shared scalar cell-constructor callback signature returning PyResult"
+)]
 pub(crate) fn s2_cell_from_xy(lon: f64, lat: f64, level: S2Level) -> PyResult<PyS2Cell> {
-    validate_lonlat_xy(lon, lat)?;
     Ok(PyS2Cell {
         cell: CellId::from_lonlat(lon, lat).leaf_parent(level),
     })
@@ -171,7 +174,6 @@ pub(crate) fn s2_cell_id(cell: &Bound<'_, PyAny>) -> PyResult<CellId> {
 use pyo3::pymethods;
 
 use crate::Typed;
-use crate::geographic::lonlat::validate_lonlat_xy;
 use crate::grid::cell::HierarchicalCell as _;
 use crate::grid::s2::cellid::{CellId, S2Level};
 use crate::py::cells::cell_ops::{

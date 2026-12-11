@@ -20,16 +20,12 @@ use crate::py::space::declared_space;
 use crate::py::support::native_geometry_column;
 
 pub(crate) fn spatial_index(
-    mut items: Vec<PyGeometry>,
+    items: Vec<PyGeometry>,
     declared: Option<Space>,
 ) -> Result<PySpatialIndex> {
     let metadata = bind_index_space(declared, index_metadata(&items)?)?;
     let scan = scan_spatial_index_rows(items.iter().map(Some), metadata.as_ref())?;
-    for item in &mut items {
-        *item = item.with_prepared_plan(item.prepared_plan());
-    }
-    let boxed = BoxedRows::from_dense(items, &scan.live_handles);
-    finish_spatial_index(boxed, scan, metadata)
+    finish_spatial_index(items.into_iter().map(Some), scan, metadata)
 }
 
 struct IndexScan {
@@ -46,12 +42,7 @@ fn spatial_index_rows(
     metadata: Option<Space>,
 ) -> Result<PySpatialIndex> {
     let scan = scan_spatial_index_rows(items.iter().map(Option::as_ref), metadata.as_ref())?;
-    let rows = items
-        .into_iter()
-        .map(|item| item.map(|item| item.with_prepared_plan(item.prepared_plan())))
-        .collect();
-    let boxed = BoxedRows::from_optional(rows, &scan.live_handles, scan.total_rows);
-    finish_spatial_index(boxed, scan, metadata)
+    finish_spatial_index(items.into_iter(), scan, metadata)
 }
 
 fn scan_spatial_index_rows<'a>(
@@ -108,7 +99,7 @@ fn scan_spatial_index_rows<'a>(
 }
 
 fn finish_spatial_index(
-    boxed: BoxedRows,
+    rows: impl ExactSizeIterator<Item = Option<PyGeometry>>,
     scan: IndexScan,
     metadata: Option<Space>,
 ) -> Result<PySpatialIndex> {
@@ -116,6 +107,8 @@ fn finish_spatial_index(
     // the complete input length even though the directory contains only live rows.
     let total_rows = scan.total_rows;
     let cover_counts = cover_count_exceptions(&scan.entries);
+    let bulk = StaticStrTree::build(scan.entries, total_rows)?;
+    let boxed = BoxedRows::from_admitted(rows, &scan.live_handles);
     Ok(PySpatialIndex {
         rows: IndexRows {
             packed: BTreeMap::new(),
@@ -123,7 +116,7 @@ fn finish_spatial_index(
             next_handle: total_rows,
             live_handles: scan.live_handles,
         },
-        bulk: StaticStrTree::build(scan.entries, total_rows)?,
+        bulk,
         bulk_dead_entries: 0,
         cover_counts,
         overflow: StaticStrForest::new(),
@@ -329,18 +322,17 @@ fn spatial_index_array(array: &PyGeometryArray) -> Result<PySpatialIndex> {
     if let Some(index) = packed_spatial_index(array)? {
         return Ok(index);
     }
-    let mut row_operation = array.row_operation();
-    let rows = row_operation
+    let rows = array
+        .row_operation()
         .rows_with_missing(|| ())
         .map(|logical_row| match logical_row {
             crate::array::ArrayRow::Missing { .. } => Ok(None),
-            crate::array::ArrayRow::Present(row) => {
-                let plan = row_operation.prepared(row)?.into_owned_plan();
-                Ok(Some(PyGeometry::from_prepared_plan(
-                    &plan,
-                    array.frame.clone(),
-                )))
-            },
+            crate::array::ArrayRow::Present(row) => Ok(Some(PyGeometry::with_row_products(
+                std::sync::Arc::new(ShapeData::new(row.row().to_shape()?)),
+                array.frame.clone(),
+                array.row_products.clone(),
+                row.logical(),
+            ))),
         })
         .collect::<Result<Vec<_>>>()?;
     // The source column declares its interpretation independently of liveness.
@@ -1398,5 +1390,40 @@ mod ownership_tests {
         assert_eq!(index.live_handles_sorted(), [0]);
         assert!(index.cover_counts.is_empty());
         assert_eq!(index.bulk.entry_count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn only_admitted_live_rows_install_boxed_plans() {
+        let geom =
+            |wkt| PyGeometry::with_frame(crate::io::parse_wkt(wkt).unwrap(), Space::default());
+        let empty = geom("POINT EMPTY");
+        let live = geom("POINT (1 2)");
+        let mut index = spatial_index(vec![empty.clone(), live.clone()], None).unwrap();
+        assert!(live.cached_prepared_plan().is_some());
+        assert!(empty.cached_prepared_plan().is_none());
+        let fresh = geom("POINT (3 4)");
+        drop(
+            index
+                .insert_items(vec![fresh.clone(), empty.clone()])
+                .expect_err("incompatible item batch must fail"),
+        );
+        assert!(fresh.cached_prepared_plan().is_none());
+        assert!(empty.cached_prepared_plan().is_none());
+        let mixed = PyGeometryArray::mixed_shapes(
+            vec![fresh.shape.shape().clone(), empty.shape.shape().clone()],
+            Space::default(),
+        )
+        .unwrap();
+        drop(
+            index
+                .insert_array(&mixed)
+                .expect_err("incompatible array batch must fail"),
+        );
+        assert_eq!(mixed.row_products.initialized_counts(), (0, 0, 0));
     }
 }

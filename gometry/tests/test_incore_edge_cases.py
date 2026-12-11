@@ -8,9 +8,6 @@ import gometry as gm
 import numpy as np
 import pytest
 
-pyproj = pytest.importorskip(
-    'pyproj', reason='pyproj==3.7.2 oracle wheel is unavailable for this interpreter'
-)
 ABS_TOL_M = 1e-06
 ABS_TOL_DEG = 1e-06
 ROUND_TRIP_TOL_M = 1e-06
@@ -36,13 +33,9 @@ WGS84_ARCTIC_A = 'EPSG:5041'
 WGS84_ANTARCTIC_A = 'EPSG:5042'
 
 
-def _pyproj_fwd(src: str, tgt: str, x: float, y: float) -> tuple[float, float]:
+def _pyproj_transform(src: str, tgt: str, x: float, y: float) -> tuple[float, float]:
+    pyproj = pytest.importorskip('pyproj', reason='pyproj oracle is unavailable')
     transformer = pyproj.Transformer.from_crs(src, tgt, always_xy=True)
-    return transformer.transform(x, y)
-
-
-def _pyproj_inv(tgt: str, src: str, x: float, y: float) -> tuple[float, float]:
-    transformer = pyproj.Transformer.from_crs(tgt, src, always_xy=True)
     return transformer.transform(x, y)
 
 
@@ -124,7 +117,7 @@ def test_tm_utm_parity_vs_pyproj(
 ) -> None:
     del label
     gometry_xy = gm.crs_transform(source, target, x, y)
-    ref_xy = _pyproj_fwd(source, target, x, y)
+    ref_xy = _pyproj_transform(source, target, x, y)
     tol = ABS_TOL_DEG if target == WGS84 else ABS_TOL_M
     _assert_xy_parity(
         gometry_xy, ref_xy, tol=tol, context=f'{source}->{target} ({x}, {y})'
@@ -139,10 +132,10 @@ def test_tm_utm_exact_poles_match_pyproj_xy_and_latitude(
     crs: str, lon: float, lat: float
 ) -> None:
     gometry_xy = gm.crs_transform(WGS84, crs, lon, lat)
-    ref_xy = _pyproj_fwd(WGS84, crs, lon, lat)
+    ref_xy = _pyproj_transform(WGS84, crs, lon, lat)
     _assert_xy_parity(gometry_xy, ref_xy, tol=ABS_TOL_M, context='pole forward')
     gometry_lonlat = gm.crs_transform(crs, WGS84, gometry_xy[0], gometry_xy[1])
-    ref_lonlat = _pyproj_inv(crs, WGS84, gometry_xy[0], gometry_xy[1])
+    ref_lonlat = _pyproj_transform(crs, WGS84, gometry_xy[0], gometry_xy[1])
     assert gometry_lonlat[1] == pytest.approx(ref_lonlat[1], abs=ABS_TOL_DEG)
     assert abs(gometry_lonlat[1]) == pytest.approx(90.0, abs=ABS_TOL_DEG)
 
@@ -151,7 +144,7 @@ def test_tm_utm_domain_inside_150_deg_matches() -> None:
     base = gm.crs_transform(WGS84, 'EPSG:32633', 15.0, 0.0)
     x_inside = base[0] + 2.62 * 6371074.0
     gometry_lonlat = gm.crs_transform('EPSG:32633', WGS84, x_inside, base[1])
-    ref_lonlat = _pyproj_inv('EPSG:32633', WGS84, x_inside, base[1])
+    ref_lonlat = _pyproj_transform('EPSG:32633', WGS84, x_inside, base[1])
     _assert_xy_parity(
         gometry_lonlat, ref_lonlat, tol=ABS_TOL_DEG, context='inside domain'
     )
@@ -186,7 +179,7 @@ def test_lcc_parity_vs_pyproj(
 ) -> None:
     del label
     gometry_xy = gm.crs_transform(source, target, x, y)
-    ref_xy = _pyproj_fwd(source, target, x, y)
+    ref_xy = _pyproj_transform(source, target, x, y)
     tol = ABS_TOL_DEG if target in (RGF93_GEO, NAD83_2011) else ABS_TOL_M
     _assert_xy_parity(gometry_xy, ref_xy, tol=tol, context=f'{source}->{target}')
     _round_trip(source, target, x, y)
@@ -194,7 +187,7 @@ def test_lcc_parity_vs_pyproj(
 
 def test_lcc_pole_on_n_side_matches_pyproj() -> None:
     gometry_xy = gm.crs_transform(RGF93_GEO, LAMBERT_93, 3.0, 90.0)
-    ref_xy = _pyproj_fwd(RGF93_GEO, LAMBERT_93, 3.0, 90.0)
+    ref_xy = _pyproj_transform(RGF93_GEO, LAMBERT_93, 3.0, 90.0)
     _assert_xy_parity(gometry_xy, ref_xy, tol=ABS_TOL_M, context='lcc north pole')
     assert gometry_xy[0] == pytest.approx(ref_xy[0], abs=ABS_TOL_M)
     assert gometry_xy[1] == pytest.approx(ref_xy[1], abs=ABS_TOL_M)
@@ -208,12 +201,12 @@ def test_lcc_wrong_side_pole_errors() -> None:
 def test_lcc_southern_n_negative_inverse_branch() -> None:
     lon, lat = (-68.0, 45.0)
     gometry_xy = gm.crs_transform(NAD83_2011, NAD83_2011_SPCS_LCC, lon, lat)
-    ref_xy = _pyproj_fwd(NAD83_2011, NAD83_2011_SPCS_LCC, lon, lat)
+    ref_xy = _pyproj_transform(NAD83_2011, NAD83_2011_SPCS_LCC, lon, lat)
     _assert_xy_parity(gometry_xy, ref_xy, tol=ABS_TOL_M, context='southern lcc fwd')
     gometry_lonlat = gm.crs_transform(
         NAD83_2011_SPCS_LCC, NAD83_2011, gometry_xy[0], gometry_xy[1]
     )
-    ref_lonlat = _pyproj_inv(
+    ref_lonlat = _pyproj_transform(
         NAD83_2011_SPCS_LCC, NAD83_2011, gometry_xy[0], gometry_xy[1]
     )
     _assert_xy_parity(
@@ -253,7 +246,7 @@ def test_polar_stereo_parity_vs_pyproj(
 ) -> None:
     del label
     gometry_xy = gm.crs_transform(source, target, x, y)
-    ref_xy = _pyproj_fwd(source, target, x, y)
+    ref_xy = _pyproj_transform(source, target, x, y)
     tol = ABS_TOL_DEG if target == WGS84 else ABS_TOL_M
     _assert_xy_parity(gometry_xy, ref_xy, tol=tol, context=f'{source}->{target}')
     _round_trip(source, target, x, y)
@@ -273,10 +266,10 @@ def test_polar_stereo_exact_projection_pole_to_false_origin(
     target: str, pole_lat: float, lon_0: float
 ) -> None:
     gometry_xy = gm.crs_transform(WGS84, target, lon_0, pole_lat)
-    ref_xy = _pyproj_fwd(WGS84, target, lon_0, pole_lat)
+    ref_xy = _pyproj_transform(WGS84, target, lon_0, pole_lat)
     _assert_xy_parity(gometry_xy, ref_xy, tol=ABS_TOL_M, context='exact pole forward')
     gometry_lonlat = gm.crs_transform(target, WGS84, gometry_xy[0], gometry_xy[1])
-    ref_lonlat = _pyproj_inv(target, WGS84, gometry_xy[0], gometry_xy[1])
+    ref_lonlat = _pyproj_transform(target, WGS84, gometry_xy[0], gometry_xy[1])
     assert gometry_lonlat[1] == pytest.approx(ref_lonlat[1], abs=ABS_TOL_DEG)
     assert abs(gometry_lonlat[1]) == pytest.approx(90.0, abs=ABS_TOL_DEG)
 
@@ -312,7 +305,7 @@ WEB_MERC_PARITY_CASES: list[tuple[float, float, str]] = [
 def test_web_mercator_parity_vs_pyproj(lon: float, lat: float, label: str) -> None:
     del label
     gometry_xy = gm.crs_transform(WGS84, WEB_MERCATOR, lon, lat)
-    ref_xy = _pyproj_fwd(WGS84, WEB_MERCATOR, lon, lat)
+    ref_xy = _pyproj_transform(WGS84, WEB_MERCATOR, lon, lat)
     _assert_xy_parity(gometry_xy, ref_xy, tol=ABS_TOL_M, context='webmerc fwd')
     _round_trip(WGS84, WEB_MERCATOR, lon, lat)
 
@@ -472,7 +465,9 @@ def test_ellipsoidal_mercator_accepts_adjacent_latitudes_but_rejects_poles(
 def test_web_mercator_keeps_xy_order_and_does_not_clamp_cap() -> None:
     lon = 12.5
     x, y = gm.crs_transform(WGS84, WEB_MERCATOR, lon, SQUARE_TILE_MAX_LAT)
-    expected_x, expected_y = _pyproj_fwd(WGS84, WEB_MERCATOR, lon, SQUARE_TILE_MAX_LAT)
+    expected_x, expected_y = _pyproj_transform(
+        WGS84, WEB_MERCATOR, lon, SQUARE_TILE_MAX_LAT
+    )
     assert x == pytest.approx(expected_x, abs=ABS_TOL_M)
     assert y == pytest.approx(expected_y, abs=ABS_TOL_M)
     assert abs(y) > abs(x)
@@ -509,7 +504,10 @@ def test_z_m_preserved_geometry_array() -> None:
     assert coords[0, 2:] == pytest.approx([1.0, 3.0])
     assert coords[1, 2:] == pytest.approx([2.0, 4.0])
     ref_xy = [
-        _pyproj_fwd(WGS84, WEB_MERCATOR, lon, lat)
+        (
+            WEB_MERCATOR_RADIUS * math.radians(lon),
+            WEB_MERCATOR_RADIUS * math.asinh(math.tan(math.radians(lat))),
+        )
         for lon, lat in ((0.0, 0.0), (10.0, 10.0))
     ]
     assert coords[0, :2] == pytest.approx(ref_xy[0], abs=ABS_TOL_M)
@@ -568,28 +566,31 @@ def test_admitted_pipelines_keep_proj_cache_cold(source: str, target: str) -> No
 
 
 def _webmerc_xy_at_lat(lat: float, lon: float = 0.0) -> tuple[float, float]:
-    return _pyproj_fwd(WGS84, WEB_MERCATOR, lon, lat)
+    return _pyproj_transform(WGS84, WEB_MERCATOR, lon, lat)
 
 
 @pytest.mark.parametrize('lat', [UTM_LAT_MAX, UTM_LAT_MIN])
 def test_webmerc_to_utm_snap_at_composition_boundary(lat: float) -> None:
     x, y = _webmerc_xy_at_lat(lat)
     gometry_xy = gm.crs_transform(WEB_MERCATOR, 'EPSG:32632', x, y)
-    ref_lonlat = _pyproj_inv(WEB_MERCATOR, WGS84, x, y)
+    ref_lonlat = _pyproj_transform(WEB_MERCATOR, WGS84, x, y)
     ref_lonlat = (ref_lonlat[0], lat)
-    ref_xy = _pyproj_fwd(WGS84, 'EPSG:32632', ref_lonlat[0], ref_lonlat[1])
+    ref_xy = _pyproj_transform(WGS84, 'EPSG:32632', ref_lonlat[0], ref_lonlat[1])
     _assert_xy_parity(gometry_xy, ref_xy, tol=ABS_TOL_M, context=f'snap at lat={lat}')
 
 
 def test_webmerc_to_utm_does_not_clamp_outside_snap_window() -> None:
     x, y_exact = _webmerc_xy_at_lat(84.0)
     y_outside = y_exact + (y_exact - _webmerc_xy_at_lat(84.0 - 0.0001)[1]) * 2e-05
-    inv_lat = _pyproj_inv(WEB_MERCATOR, WGS84, x, y_outside)[1]
+    inv_lat = _pyproj_transform(WEB_MERCATOR, WGS84, x, y_outside)[1]
     assert abs(inv_lat - 84.0) > 1e-09
     assert inv_lat < 84.0 + 0.01
     gometry_xy = gm.crs_transform(WEB_MERCATOR, 'EPSG:32632', x, y_outside)
-    ref_xy = _pyproj_fwd(
-        WGS84, 'EPSG:32632', _pyproj_inv(WEB_MERCATOR, WGS84, x, y_outside)[0], inv_lat
+    ref_xy = _pyproj_transform(
+        WGS84,
+        'EPSG:32632',
+        _pyproj_transform(WEB_MERCATOR, WGS84, x, y_outside)[0],
+        inv_lat,
     )
     _assert_xy_parity(gometry_xy, ref_xy, tol=ABS_TOL_M, context='outside snap window')
 

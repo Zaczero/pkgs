@@ -8,8 +8,10 @@ scalar ``from_wkb`` / ``from_wkt`` paths.
 from __future__ import annotations
 
 import array
+import sys
 
 import gometry as gm
+import pytest
 
 
 def test_geometry_array_accepts_array_array_wkb() -> None:
@@ -70,3 +72,40 @@ def test_require_plain_wkt_and_geojson_still_work() -> None:
     assert (
         gm.require({'type': 'Point', 'coordinates': [0, 1]}).to_wkt() == 'POINT (0 1)'
     )
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason='Python buffer exporters require 3.12+'
+)
+@pytest.mark.parametrize(
+    'load', [gm.from_wkb, gm.require, lambda b: gm.GeometryArray([b])[0]]
+)
+def test_buffer_export_is_captured_once(load) -> None:
+    class Provider:
+        calls = 0
+
+        def __buffer__(self, flags: int) -> memoryview:
+            self.calls += 1
+            return memoryview(gm.Point(3, 4).to_wkb())
+
+    payload = Provider()
+    assert load(payload).to_wkt() == 'POINT (3 4)'
+    assert payload.calls == 1
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason='Python buffer exporters require 3.12+'
+)
+@pytest.mark.parametrize(
+    'load', [gm.from_wkb, gm.require, gm.from_geojson, lambda b: gm.from_wkb([b])]
+)
+def test_buffer_exporter_typeerror_is_not_reclassified(load) -> None:
+    sentinel = TypeError('provider unavailable')
+
+    class Provider:
+        def __buffer__(self, flags: int) -> memoryview:
+            raise sentinel
+
+    with pytest.raises(TypeError) as failure:
+        load(Provider())
+    assert failure.value is sentinel

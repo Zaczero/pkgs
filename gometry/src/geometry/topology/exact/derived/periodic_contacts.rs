@@ -186,6 +186,30 @@ struct ForcedWireJoin {
     rim: SourceEdgeId,
 }
 
+/// Keep wire lookup and image publication in their independent original orders.
+fn remove_wire_terminals(
+    joins: &mut [ForcedWireJoin],
+    images: &mut Vec<StationImage>,
+    work: &mut impl Work,
+) -> Result<bool> {
+    if joins.is_empty() {
+        return Ok(true);
+    }
+    ordering::try_sort_by_with_work(joins, work, |a, b, _| Ok(a.wire.cmp(&b.wire)))?;
+    for [a, b] in joins.array_windows() {
+        work.charge_into_error(1)?;
+        if a.wire == b.wire && a.rim != b.rim {
+            return Ok(false);
+        }
+    }
+    work.charge_product_into_error(joins.len(), 1)?;
+    let mut terminals: Vec<_> = joins.iter().map(|join| join.terminal).collect();
+    ordering::try_sort_with_work(&mut terminals, work)?;
+    work.charge_product_into_error(images.len(), terminals.len().ilog2() as usize + 1)?;
+    images.retain(|(_, node)| terminals.binary_search(node).is_err());
+    Ok(true)
+}
+
 /// Lazily built original atom fans for positive wire attachments only.
 /// Rows retain the original atom references in native order, including repeated
 /// uses at a single node. Their ports resolve against the same immutable chart.
@@ -224,6 +248,60 @@ impl<'a> WireJoinCandidates<'a> {
     }
 }
 
+/// Parallel dense columns in original SourceEdgeId order. Retry piece IDs never
+/// address this inventory. Admit a complete row, then edit only its station word.
+#[derive(Default)]
+struct OriginalEdges {
+    pieces: Vec<ExactChartPiece>,
+    signed: Vec<[ExactChartPoint; 2]>,
+    stations: Vec<Vec<PeriodicStation>>,
+}
+impl OriginalEdges {
+    fn push(&mut self, piece: ExactChartPiece, signed: [ExactChartPoint; 2]) -> bool {
+        if piece.source_edge.0 as usize != self.pieces.len() {
+            return false;
+        }
+        self.pieces.push(piece);
+        self.signed.push(signed);
+        self.stations.push(Vec::new());
+        true
+    }
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "source IDs name admitted rows of all three columns"
+    )]
+    fn edit_word(&mut self, source: SourceEdgeId) -> (&ExactChartPiece, &mut Vec<PeriodicStation>) {
+        let row = source.0 as usize;
+        (&self.pieces[row], &mut self.stations[row])
+    }
+    /// Required visits retain the complete directed clock column, in source order.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "required station rows cover the original edge inventory"
+    )]
+    fn required_stations(&self, source: SourceEdgeId) -> &[PeriodicStation] {
+        &self.stations[source.0 as usize]
+    }
+
+    /// Original signed ingress ports, before snap or relocation.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "signed endpoints are staged once per original edge"
+    )]
+    fn signed_endpoints(&self, source: SourceEdgeId) -> &[ExactChartPoint; 2] {
+        &self.signed[source.0 as usize]
+    }
+
+    /// Base piece of the prepared word, before any optional visit splits it.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "base pieces are in original source order, not retry-piece order"
+    )]
+    fn base_piece(&self, source: SourceEdgeId) -> &ExactChartPiece {
+        &self.pieces[source.0 as usize]
+    }
+}
+
 /// Operation-owned original station ledger. Retrying a route must not
 /// rediscover original contacts or resnap the required sites.
 pub(in crate::geometry::topology) struct PeriodicMovedSource {
@@ -240,10 +318,8 @@ pub(in crate::geometry::topology) struct PeriodicMovedSource {
     images: Vec<StationImage>,
     clustered: bool,
     forced_wire_joins: Vec<ForcedWireJoin>,
-    pieces: Vec<ExactChartPiece>,
+    edges: OriginalEdges,
     geometry: ProxyGeometry,
-    signed_source: Vec<[ExactChartPoint; 2]>,
-    stations: Vec<Vec<PeriodicStation>>,
     /// Source-backed subdivision vertices needed to encode wide principal ring links.
     encoding_sites: Vec<ExactQuotientKey>,
     principal_word_sources: Vec<usize>,
@@ -269,33 +345,6 @@ type StationImage = (ExactQuotientKey, QuotientNodeId);
 pub(in crate::geometry::topology) struct UnrepairableHostExtremes([f64; 2]);
 
 impl PeriodicMovedSource {
-    /// Required visits retain the complete directed clock column, in source order.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "required station rows cover the original edge inventory"
-    )]
-    fn required_stations(&self, source: usize) -> &[PeriodicStation] {
-        &self.stations[source]
-    }
-
-    /// Original signed ingress ports, before snap or relocation.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "signed endpoints are staged once per original edge"
-    )]
-    fn signed_endpoints(&self, source: usize) -> &[ExactChartPoint; 2] {
-        &self.signed_source[source]
-    }
-
-    /// Base piece of the prepared word, before any optional visit splits it.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "base pieces are in original source order, not retry-piece order"
-    )]
-    fn base_piece(&self, source: usize) -> &ExactChartPiece {
-        &self.pieces[source]
-    }
-
     /// For an unforced two-pole shared-seed review, collect the extremes of
     /// the already-wrong open hosts, only if no private source can reach any
     /// point. Native bundle correspondence must precede host continuations:
@@ -347,7 +396,7 @@ impl PeriodicMovedSource {
         }
         // Stay in a single sheet. Staging enforces that all successful visits
         // stay between the fixed gap pins (also on bounded or vertical sublinks).
-        for (p, [_, end]) in self.pieces.iter().zip(&self.geometry.endpoints) {
+        for (p, [_, end]) in self.edges.pieces.iter().zip(&self.geometry.endpoints) {
             work.charge_into_error(1)?;
             if !p.end.x.try_eq_with_work(&end.x, work)? {
                 return Ok(None);
@@ -356,7 +405,7 @@ impl PeriodicMovedSource {
         for atom in &self.original.atoms {
             work.charge_into_error(1)?;
             if let [owner] = atom.owners.as_ref() {
-                let p = self.base_piece(owner.source_edge.0 as usize);
+                let p = self.edges.base_piece(owner.source_edge);
                 let a = p.start.x.round_with_work(work)?;
                 let b = p.end.x.round_with_work(work)?;
                 // The *whole* carrier is a conservative longitude bound even
@@ -1122,9 +1171,9 @@ impl ExactGeographicChartInventory {
             }
             for source in ring.source_edges.clone() {
                 work.charge_into_error(1)?;
-                let [a, b] = prepared.signed_endpoints(source);
+                let [a, b] = prepared.edges.signed_endpoints(SourceEdgeId(source as u32));
                 // Only a single ordinary affine sheet can supply this clock.
-                let piece = prepared.base_piece(source);
+                let piece = prepared.edges.base_piece(SourceEdgeId(source as u32));
                 if !piece.start.x.try_eq_with_work(
                     &ExactRational::from_f64(grid.axis_literal_with_work(0, &a.x, work)?),
                     work,
@@ -1153,7 +1202,10 @@ impl ExactGeographicChartInventory {
                 }
                 let mut at = 0_usize;
                 let mut coincident = false;
-                for mark in prepared.required_stations(source) {
+                for mark in prepared
+                    .edges
+                    .required_stations(SourceEdgeId(source as u32))
+                {
                     work.charge_into_error(1)?;
                     match mark.clock.try_cmp_with_work(&clock, work)? {
                         std::cmp::Ordering::Less => at = at.wrapping_add(1),
@@ -1483,32 +1535,18 @@ impl ExactGeographicChartInventory {
         }
         // Block ranges address the original ordered image census. Remove
         // attached terminals only after those ranges have been consumed.
-        if !forced_wire_joins.is_empty() {
-            ordering::try_sort_by_with_work(&mut forced_wire_joins, work, |a, b, _| {
-                Ok(a.wire.cmp(&b.wire))
-            })?;
-            for [a, b] in forced_wire_joins.array_windows() {
-                work.charge_into_error(1)?;
-                if a.wire == b.wire && a.rim != b.rim {
-                    return Ok(None);
-                }
-            }
-            work.charge_product_into_error(images.len(), forced_wire_joins.len())?;
-            images.retain(|(_, node)| !forced_wire_joins.iter().any(|join| join.terminal == *node));
+        if !remove_wire_terminals(&mut forced_wire_joins, &mut images, work)? {
+            return Ok(None);
         }
         work.charge_product_into_error(self.edges.len(), 4)?;
-        let mut stations: Vec<Vec<PeriodicStation>> = std::iter::repeat_with(Vec::new)
-            .take(self.edges.len())
-            .collect();
+        let mut edges = OriginalEdges::default();
         let mut endpoints = Vec::new();
-        let mut signed_source = Vec::new();
         let full_turn_rim = |source: usize| {
             matches!(self.active_edge(SourceEdgeId(source as u32)).kind,
             SourceEdgeKind::Ring { ring, .. } if self.active_ring(ring).summary.chart_turn.abs() == 1)
         };
         let mut wide_axial = Vec::new();
         let mut principal_word_sources = Vec::new();
-        let mut pieces = Vec::new();
         for (i, row) in self
             .pieces
             .chunk_by(|a, b| a.source_edge == b.source_edge)
@@ -1531,10 +1569,10 @@ impl ExactGeographicChartInventory {
             if !(-1..=1).contains(&sheet) {
                 return Ok(None);
             }
-            signed_source.push([
+            let signed = [
                 first.start.try_clone_with_work(work)?,
                 last.end.try_clone_with_work(work)?,
-            ]);
+            ];
             let start = snap(&first.start, work)?;
             let mut end = snap(&last.end, work)?;
             for (old, new) in [(&first.start, &start), (&last.end, &end)] {
@@ -1607,19 +1645,24 @@ impl ExactGeographicChartInventory {
                     principal_word_sources.push(i);
                 }
             }
-            pieces.push(ExactChartPiece {
-                id: ChartPieceId(u32::try_from(i).map_err(|_| ResourceError::SizeOverflow)?),
-                source_edge: first.source_edge,
-                start,
-                end,
-                source_range: ExactSourceRange {
-                    start: ExactRational::zero(),
-                    end: ExactRational::one(),
+            if !edges.push(
+                ExactChartPiece {
+                    id: ChartPieceId(u32::try_from(i).map_err(|_| ResourceError::SizeOverflow)?),
+                    source_edge: first.source_edge,
+                    start,
+                    end,
+                    source_range: ExactSourceRange {
+                        start: ExactRational::zero(),
+                        end: ExactRational::one(),
+                    },
+                    lift: first.lift,
                 },
-                lift: first.lift,
-            });
+                signed,
+            ) {
+                return Ok(None);
+            }
         }
-        if pieces.len() != self.edges.len() {
+        if edges.pieces.len() != self.edges.len() {
             return Ok(None);
         }
         // Opposite bounded caps can retain private principal words in one
@@ -1638,8 +1681,8 @@ impl ExactGeographicChartInventory {
         let needs_cover = |source: usize| require_shared_rim || !full_turn_rim(source);
         work.charge_product_into_error(principal_word_sources.len(), 1)?;
         if principal_word_sources.iter().copied().any(needs_cover) {
-            work.charge_product_into_error(pieces.len(), 1)?;
-            let mut coverage = vec![None; pieces.len()];
+            work.charge_product_into_error(edges.pieces.len(), 1)?;
+            let mut coverage = vec![None; edges.pieces.len()];
             for atom in &original.atoms {
                 // One charge per owner plus the atom itself.
                 work.charge_product_into_error(atom.owners.len().wrapping_add(1), 2)?;
@@ -1676,11 +1719,6 @@ impl ExactGeographicChartInventory {
                 return Ok(None);
             }
         }
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "admitted base pieces retain the original edge order and lift"
-        )]
-        let base_piece = |source: usize| &pieces[source];
         // Each internal clock occurs at the directed end of exactly one atom.
         for atom in &original.atoms {
             work.charge_into_error(1)?;
@@ -1696,20 +1734,15 @@ impl ExactGeographicChartInventory {
                 }
                 let at_seam = matches!(original.node(port.node).key, ExactQuotientKey::Seam(_));
                 let mut site = snap(&port.point, work)?;
-                let edge = owner.source_edge.0 as usize;
+                let (piece, word) = edges.edit_word(owner.source_edge);
                 let sheet = owner
                     .lift
-                    .checked_sub(base_piece(edge).lift)
+                    .checked_sub(piece.lift)
                     .ok_or(ResourceError::SizeOverflow)?;
                 site.x = site.x.try_add_with_work(
                     &ExactRational::from_f64(self.frame.longitude().period() * sheet as f64),
                     work,
                 )?;
-                #[expect(
-                    clippy::indexing_slicing,
-                    reason = "station rows are enrolled per original edge before any visits"
-                )]
-                let word = &mut stations[edge];
                 word.push(PeriodicStation {
                     site,
                     clock: owner.source_range.end.try_clone_with_work(work)?,
@@ -1725,7 +1758,7 @@ impl ExactGeographicChartInventory {
                 });
             }
         }
-        for row in &mut stations {
+        for row in &mut edges.stations {
             work.charge_into_error(1)?;
             ordering::try_sort_by_with_work(row, work, |a, b, work| {
                 a.clock.try_cmp_with_work(&b.clock, work)
@@ -1734,12 +1767,7 @@ impl ExactGeographicChartInventory {
         let mut encoding_sites = Vec::new();
         let (zero, one) = (ExactRational::zero(), ExactRational::one());
         for source in wide_axial {
-            let piece = base_piece(source);
-            #[expect(
-                clippy::indexing_slicing,
-                reason = "the wide source was admitted to the same base-piece and station roster"
-            )]
-            let word = &mut stations[source];
+            let (piece, word) = edges.edit_word(SourceEdgeId(source as u32));
             let mut added = Vec::new();
             for (_, [(a, start_clock), (b, end_clock)]) in directed_station_windows(
                 [(&piece.start, &zero), (&piece.end, &one)],
@@ -1803,10 +1831,8 @@ impl ExactGeographicChartInventory {
             images,
             clustered,
             forced_wire_joins,
-            pieces,
+            edges,
             geometry: ProxyGeometry { endpoints, points },
-            signed_source,
-            stations,
             encoding_sites,
             principal_word_sources,
             separated_cap_words,
@@ -2241,6 +2267,15 @@ impl ExactGeographicChartInventory {
                 // Compare the actual affine atom endpoints in their signed
                 // port chart, not the parent ring's winding or endpoint pins.
                 // A quantizer cell is convex in this single lift.
+                let literal = crate::geometry::PointKey::new(crate::geometry::Point::new_raw_xy(
+                    site.x.round_with_work(work)?,
+                    site.y.round_with_work(work)?,
+                ));
+                for id in atom.ports {
+                    if !snap(&original.port(id).point, work)?.try_eq_with_work(site, work)? {
+                        return Ok(None);
+                    }
+                }
                 for owner in &atom.owners {
                     work.charge_into_error(1)?;
                     let [start, end] = atom.ports;
@@ -2249,18 +2284,10 @@ impl ExactGeographicChartInventory {
                     } else {
                         [start, end]
                     };
-                    let literal =
-                        crate::geometry::PointKey::new(crate::geometry::Point::new_raw_xy(
-                            site.x.round_with_work(work)?,
-                            site.y.round_with_work(work)?,
-                        ));
                     let range =
                         self.original_grid_range(owner.source_edge, &owner.source_range, work)?;
                     for (port, clock) in ports.into_iter().zip([&range.start, &range.end]) {
                         let position = &original.port(port).point;
-                        if !snap(position, work)?.try_eq_with_work(site, work)? {
-                            return Ok(None);
-                        }
                         if !clock.is_zero() && !clock.is_one() {
                             work.charge_into_error(1)?;
                             field_events.push((
@@ -2491,7 +2518,8 @@ impl ExactGeographicChartInventory {
                 for (at, [prev, next]) in directed_station_windows(
                     [&zero, &one],
                     prepared
-                        .required_stations(pin.source)
+                        .edges
+                        .required_stations(SourceEdgeId(pin.source as u32))
                         .iter()
                         .map(|mark| &mark.clock),
                 ) {
@@ -2582,7 +2610,7 @@ impl ExactGeographicChartInventory {
         let (original, images, geometry) =
             (&prepared.original, &prepared.images, &prepared.geometry);
         let mut pieces = Vec::new();
-        for piece in &prepared.pieces {
+        for piece in &prepared.edges.pieces {
             work.charge_into_error(1)?;
             pieces.push(ExactChartPiece {
                 id: piece.id,
@@ -2597,7 +2625,7 @@ impl ExactGeographicChartInventory {
             });
         }
         let mut stations = Vec::new();
-        for row in &prepared.stations {
+        for row in &prepared.edges.stations {
             work.charge_into_error(1)?;
             let mut copy = Vec::new();
             for mark in row {
@@ -3142,9 +3170,17 @@ impl ExactGeographicChartInventory {
                         &owner.source_range.start
                     };
                     let mut fixed = clock.is_zero() || clock.is_one();
-                    let mut at = prepared.required_stations(source).len();
+                    let mut at = prepared
+                        .edges
+                        .required_stations(SourceEdgeId(source as u32))
+                        .len();
                     if !fixed {
-                        for (index, mark) in prepared.required_stations(source).iter().enumerate() {
+                        for (index, mark) in prepared
+                            .edges
+                            .required_stations(SourceEdgeId(source as u32))
+                            .iter()
+                            .enumerate()
+                        {
                             work.charge_into_error(1)?;
                             match clock.try_cmp_with_work(&mark.clock, work)? {
                                 std::cmp::Ordering::Equal => {
@@ -3447,7 +3483,8 @@ impl ExactGeographicChartInventory {
         // Equal signed x is what makes the directed parameters of all
         // subdivisions exact original clocks, even at foreign stations.
         for (signed, drawn) in prepared
-            .signed_source
+            .edges
+            .signed
             .iter()
             .zip(&prepared.geometry.endpoints)
         {
@@ -3891,7 +3928,7 @@ impl ExactGeographicChartInventory {
                         let owner = owners
                             .first()
                             .expect("contact scope has original ownership");
-                        let piece = prepared.base_piece(owner.source_edge.0 as usize);
+                        let piece = prepared.edges.base_piece(owner.source_edge);
                         let half = self.frame.longitude().half_period();
                         // This whole original interval survives on a single principal
                         // sheet, between two immutable ordinary (non-seam) pins.
@@ -4296,7 +4333,7 @@ impl ExactGeographicChartInventory {
         }
         for source in ring.source_edges.clone() {
             work.charge_into_error(1)?;
-            let piece = prepared.base_piece(source);
+            let piece = prepared.edges.base_piece(SourceEdgeId(source as u32));
             if piece.start.x.try_cmp_with_work(&piece.end.x, work)? != direction {
                 return Ok(false);
             }
@@ -4351,7 +4388,9 @@ impl ExactGeographicChartInventory {
             else {
                 return Ok(false);
             };
-            let piece = prepared.base_piece(visit.gap.source);
+            let piece = prepared
+                .edges
+                .base_piece(SourceEdgeId(visit.gap.source as u32));
             if cursor.site.x.abs() >= half || cursor.end.x.abs() >= half {
                 return Ok(false);
             }
@@ -4494,11 +4533,15 @@ impl ExactGeographicChartInventory {
                 super::grid_link_reads_as(self.frame, [&a.x, &b.x], [a_xy, b_xy], work)
             };
         for &source in &prepared.principal_word_sources {
-            let piece = prepared.base_piece(source);
+            let piece = prepared.edges.base_piece(SourceEdgeId(source as u32));
             let direction = piece.start.x.try_cmp_with_work(&piece.end.x, work)?;
             for (at, [mut previous, next]) in directed_station_windows(
                 [&piece.start, &piece.end],
-                prepared.required_stations(source).iter().map(|s| &s.site),
+                prepared
+                    .edges
+                    .required_stations(SourceEdgeId(source as u32))
+                    .iter()
+                    .map(|s| &s.site),
             ) {
                 work.charge_into_error(1)?;
                 let gap = PeriodicGap { source, at };
@@ -4573,7 +4616,7 @@ impl ExactGeographicChartInventory {
         for owner in &atom.owners {
             work.charge_into_error(1)?;
             let source = owner.source_edge.0 as usize;
-            let piece = prepared.base_piece(source);
+            let piece = prepared.edges.base_piece(SourceEdgeId(source as u32));
             let sheet = owner
                 .lift
                 .checked_sub(piece.lift)
@@ -4613,7 +4656,9 @@ impl ExactGeographicChartInventory {
                 signed.reverse();
                 sheets.reverse();
             }
-            let row = prepared.required_stations(source);
+            let row = prepared
+                .edges
+                .required_stations(SourceEdgeId(source as u32));
             let mut slot = None;
             for (at, [lo, hi]) in directed_station_windows(
                 [(&zero, &piece.start), (&one, &piece.end)],
@@ -4803,6 +4848,24 @@ mod tests {
     use crate::io::parse_wkt;
 
     #[test]
+    fn wire_terminals_leave_untreated_images_in_order() {
+        let join = |wire, terminal| ForcedWireJoin {
+            terminal: QuotientNodeId(terminal),
+            rim_node: QuotientNodeId(8),
+            wire: SourceEdgeId(wire),
+            rim: SourceEdgeId(8),
+        };
+        let mut joins = [join(3, 0), join(1, 2)];
+        let mut images = [4, 2, 3, 0, 1]
+            .map(|node| (ExactQuotientKey::NorthPole, QuotientNodeId(node)))
+            .to_vec();
+        let mut work = GridWork::new("terminal membership", 1000);
+        assert!(remove_wire_terminals(&mut joins, &mut images, &mut work).unwrap());
+        assert!(images.iter().map(|(_, node)| node.0).eq([4, 3, 1]));
+        assert!(joins.iter().map(|join| join.wire.0).eq([1, 3]));
+    }
+
+    #[test]
     fn chart_grid_subset_prefix_enumerates_four_position_pairs_in_order() {
         let mut pair = [VisitOrdinal(0), VisitOrdinal(1)];
         let mut work = GridWork::new("Chart four-position subset prefix", 100);
@@ -4906,7 +4969,7 @@ mod tests {
                     panic!("the seam slices have one original owner each");
                 };
                 assert_eq!(slot.at, 0);
-                let piece = prepared.base_piece(slot.owner.source_edge.0 as usize);
+                let piece = prepared.edges.base_piece(slot.owner.source_edge);
                 assert_eq!(slot.pins, [&piece.start, &piece.end]);
                 slices += 1;
             }

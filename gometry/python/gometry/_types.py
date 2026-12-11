@@ -1210,7 +1210,9 @@ class _MissingFeatureIds(Sequence[None]):
         return NotImplemented
 
     def __repr__(self) -> str:
-        return repr(tuple(self))
+        if self._length <= 3:
+            return repr(tuple(self))
+        return f'Ids(rows={self._length}, {self[:3]!r}, ...)'
 
     def __hash__(self) -> int:
         return hash(tuple(self))

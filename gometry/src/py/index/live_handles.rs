@@ -40,7 +40,16 @@ impl Iterator for LiveRangeIter<'_> {
             Self::Sparse(ranges) => ranges.next().map(|(&start, &end)| start..end),
         }
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Contiguous(range) => range.iter().size_hint(),
+            Self::Sparse(ranges) => ranges.size_hint(),
+        }
+    }
 }
+
+impl ExactSizeIterator for LiveRangeIter<'_> {}
 
 pub(super) struct Iter<'a> {
     ranges: LiveRangeIter<'a>,
@@ -121,20 +130,14 @@ impl LiveHandles {
     }
 
     pub(super) fn iter(&self) -> Iter<'_> {
-        let ranges = match &self.ranges {
-            LiveRanges::Contiguous(range) => LiveRangeIter::Contiguous(Some(range)),
-            LiveRanges::Sparse(ranges) => LiveRangeIter::Sparse(ranges.iter()),
-        };
         Iter {
-            ranges,
+            ranges: self.range_iter(),
             current: None,
         }
     }
 
     pub(super) fn append_ordered(&self, out: &mut Vec<usize>) {
-        if self.is_empty() {
-            return;
-        }
+        out.reserve(self.len());
         for range in self.range_iter() {
             out.extend(range);
         }
@@ -142,7 +145,9 @@ impl LiveHandles {
 
     fn range_iter(&self) -> LiveRangeIter<'_> {
         match &self.ranges {
-            LiveRanges::Contiguous(range) => LiveRangeIter::Contiguous(Some(range)),
+            LiveRanges::Contiguous(range) => {
+                LiveRangeIter::Contiguous((!range.is_empty()).then_some(range))
+            },
             LiveRanges::Sparse(ranges) => LiveRangeIter::Sparse(ranges.iter()),
         }
     }
@@ -283,6 +288,19 @@ mod tests {
         assert!(!handles.remove(8));
         handles.insert(10);
         assert_eq!(collect(&handles), [10]);
+    }
+
+    #[test]
+    fn range_count_tracks_ranges_not_handles() {
+        let mut live = LiveHandles::from_sorted(1..10);
+        assert_eq!(live.range_iter().len(), 1);
+        assert!(live.remove(4));
+        let mut ranges = live.range_iter();
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges.next(), Some(1..4));
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges.next(), Some(5..10));
+        assert_eq!(ranges.len(), 0);
     }
 
     #[test]

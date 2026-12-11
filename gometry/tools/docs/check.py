@@ -35,6 +35,7 @@ from api_structure import generated_api_nav_paths
 from check_discovery import collect_discovery_errors
 from check_site import collect_site_errors, parse_html
 from public_inventory import load_public_symbols
+from site_config import require_site_url
 from site_contracts import collect_errors as collect_site_contract_errors
 
 _SEE_ALSO = re.compile(
@@ -458,7 +459,9 @@ def collect_errors(site: Path = SITE) -> list[str]:
                             'a public API symbol'
                         )
 
-    errors.extend(collect_discovery_errors(site, 'https://gometry.monicz.dev/'))
+    errors.extend(
+        collect_discovery_errors(site, require_site_url(ROOT / 'properdocs.yml'))
+    )
 
     return errors
 

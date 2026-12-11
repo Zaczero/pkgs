@@ -1,6 +1,6 @@
 use super::{
-    FrameDependentCaches, GeographicFrame, GeometryArrayStorage, PackedColumns, PackedStorage,
-    Point, PointRows, PreparedPlan, PyGeometryArray, crs, geographic,
+    FrameDependentCaches, GeographicFrame, GeometryArrayStorage, PackedStorage, Point, PointRows,
+    PreparedPlan, PyGeometryArray, crs, geographic,
 };
 
 pub(crate) fn geodesic_point_columns_to_shape_values(
@@ -54,248 +54,201 @@ pub(crate) fn geodesic_point_columns_dwithin_shape_values(
     })
 }
 
-/// Array sibling of [`lonlat_shape`]: validated lon/lat points at logical rows.
+/// Point consumers differ only in which spellings of geographic degrees they accept.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DegreePolicy {
+    Geocode,
+    Grid,
+}
+
+impl DegreePolicy {
+    pub(crate) fn admit(self, x: f64, y: f64) -> crate::error::Result<(f64, f64)> {
+        let (x, y) = match self {
+            Self::Geocode => (x, y),
+            Self::Grid => crate::grid::canonical_lonlat(x, y),
+        };
+        geographic::validate_lonlat_xy(x, y)?;
+        Ok((x, y))
+    }
+
+    fn needs_transform(space: &crate::Space) -> bool {
+        space.crs_str().is_some_and(|source| {
+            space.epoch().is_some() || !(crs::is_wgs84_lonlat(source) || source == "OGC:CRS84")
+        })
+    }
+
+    fn transform(
+        self,
+        space: &crate::Space,
+    ) -> crate::error::Result<Option<crs::SpaceCoordinateTransform>> {
+        if !Self::needs_transform(space) {
+            return Ok(None);
+        }
+        let target = match self {
+            Self::Grid => "OGC:CRS84",
+            Self::Geocode => "EPSG:4326",
+        };
+        let frame = crate::Frame::new(Some(crate::crs_arc(target)), None)?;
+        crs::SpaceCoordinateTransform::new(
+            space,
+            crate::Space::new(frame, space.model())?,
+            crs::TransformOptions::default(),
+        )
+        .map(Some)
+    }
+
+    pub(crate) fn scalar(self, geometry: &crate::PyGeometry) -> pyo3::PyResult<(f64, f64)> {
+        let shape = geometry.shape.shape();
+        if self == Self::Geocode && !matches!(shape, crate::Shape::Point(_)) {
+            let transformed = self
+                .transform(&geometry.frame)?
+                .map(|plan| plan.transform_vertices(shape))
+                .transpose()?;
+            let resolved = transformed.as_ref().unwrap_or(shape);
+            geographic::validate_lonlat_shape(resolved)?;
+            return crate::point_xy(resolved);
+        }
+        // Validate the carrier before running a point-only coordinate operation.
+        let (x, y) = crate::point_xy(geometry.shape.shape())?;
+        let (x, y) = if let Some(transform) = self.transform(&geometry.frame)? {
+            crate::point_xy(&transform.transform_vertices(geometry.shape.shape())?)?
+        } else {
+            (x, y)
+        };
+        Ok(self.admit(x, y)?)
+    }
+
+    /// Compact output contains exactly one degree pair per present logical row.
+    pub(crate) fn columns(
+        self,
+        array: &PyGeometryArray,
+    ) -> Result<(Vec<f64>, Vec<f64>), LonLatPointsError> {
+        use crate::geometry::GeometryKind;
+        use crate::geometry::storage::LogicalRow;
+        use crate::geometry::storage::validity::ValidityMask;
+        let count = array
+            .missing()
+            .map_or_else(|| array.len(), ValidityMask::present_count);
+        let packed = matches!(
+            array.storage(),
+            GeometryArrayStorage::Packed(PackedStorage::Points { .. })
+        );
+        if !packed {
+            for row in array.row_owner().logical_rows() {
+                if let LogicalRow::Present { logical, row } = row {
+                    if row.kind() != GeometryKind::Point {
+                        return Err(LonLatPointsError::Type(logical, row.kind()));
+                    }
+                    if row.is_empty() {
+                        return Err(LonLatPointsError::Empty(logical));
+                    }
+                }
+            }
+        }
+        let transform = if count == 0 {
+            None
+        } else {
+            self.transform(&array.frame)
+                .map_err(LonLatPointsError::Setup)?
+        };
+        let transformed = transform
+            .map(|plan| plan.transform_vertices_rows(array.row_owner()))
+            .transpose()
+            .map_err(|failure| match failure {
+                crate::error::BatchError::Batch(error) => LonLatPointsError::Setup(error),
+                crate::error::BatchError::Row { row, error } => LonLatPointsError::Row(row, error),
+            })?;
+        let rows = transformed.as_ref().unwrap_or_else(|| array.row_owner());
+        let mut xs = Vec::with_capacity(count);
+        let mut ys = Vec::with_capacity(count);
+        for row in rows.logical_rows() {
+            if let LogicalRow::Present { logical, row } = row {
+                let point = row.point().expect("admitted nonempty point row");
+                let (x, y) = self
+                    .admit(point.x, point.y)
+                    .map_err(|error| LonLatPointsError::Row(logical, error))?;
+                xs.push(x);
+                ys.push(y);
+            }
+        }
+        Ok((xs, ys))
+    }
+}
+
+/// Already geographic point columns can be lent to an encoder without collecting XY.
+pub(crate) fn lonlat_points(
+    array: &PyGeometryArray,
+) -> Result<LonLatPointRows<'_>, LonLatPointsError> {
+    if (array.len() == 0 || !DegreePolicy::needs_transform(&array.frame))
+        && !array.is_compact_nullable()
+        && let Some(points) = array.storage().point_rows()
+    {
+        for (row, point) in points.iter().enumerate() {
+            if !array.is_row_missing(row) {
+                DegreePolicy::Geocode
+                    .admit(point.x, point.y)
+                    .map_err(|error| LonLatPointsError::Row(row, error))?;
+            }
+        }
+        return Ok(LonLatPointRows::Source(points));
+    }
+    let (xs, ys) = DegreePolicy::Geocode.columns(array)?;
+    Ok(LonLatPointRows::CompactColumns {
+        xs,
+        ys,
+        logical_len: array.len(),
+    })
+}
+
 pub(crate) enum LonLatPointRows<'a> {
     Source(PointRows<'a>),
-    Columns {
-        xs: Vec<f64>,
-        ys: Vec<f64>,
-    },
     CompactColumns {
         xs: Vec<f64>,
         ys: Vec<f64>,
-        present_rows: Vec<usize>,
         logical_len: usize,
     },
 }
-
 impl LonLatPointRows<'_> {
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Source(points) => points.len(),
-            Self::Columns { xs, .. } => xs.len(),
             Self::CompactColumns { logical_len, .. } => *logical_len,
         }
     }
-
     pub(crate) fn for_each_present(
         &self,
-        mut is_missing: impl FnMut(usize) -> bool,
+        mut missing: impl FnMut(usize) -> bool,
         mut visit: impl FnMut(usize, Point),
     ) {
         match self {
             Self::Source(points) => {
                 for row in 0..points.len() {
-                    if !is_missing(row) {
+                    if !missing(row) {
                         visit(row, points.get(row));
-                    }
-                }
-            },
-            Self::Columns { xs, ys } => {
-                for (row, (&x, &y)) in xs.iter().zip(ys).enumerate() {
-                    if !is_missing(row) {
-                        visit(row, Point::new_raw_xy(x, y));
                     }
                 }
             },
             Self::CompactColumns {
                 xs,
                 ys,
-                present_rows,
-                ..
+                logical_len,
             } => {
-                for ((&row, &x), &y) in present_rows.iter().zip(xs).zip(ys) {
+                let rows = (0..*logical_len).filter(|row| !missing(*row));
+                for ((&x, &y), row) in xs.iter().zip(ys).zip(rows) {
                     visit(row, Point::new_raw_xy(x, y));
                 }
             },
         }
     }
 }
-
-/// Gather error provenance. Callers format: grid without a row note, geocode
-/// with [`crate::note_array_row`] on [`Self::Row`].
 #[derive(Debug)]
 pub(crate) enum LonLatPointsError {
-    Type,
+    Type(usize, crate::geometry::GeometryKind),
+    Empty(usize),
     Setup(crate::error::Error),
     Row(usize, crate::error::Error),
 }
 
-fn lonlat_domain(row: usize, x: f64, y: f64) -> Result<(), LonLatPointsError> {
-    geographic::validate_lonlat_xy(x, y).map_err(|error| LonLatPointsError::Row(row, error))
-}
-
-fn transform_failure_to_row(
-    failure: crate::crs::TransformFailure,
-    present_rows: &[usize],
-) -> LonLatPointsError {
-    let crate::crs::TransformFailure { error, coordinate } = failure;
-    match coordinate {
-        Some(coordinate) => LonLatPointsError::Row(
-            *present_rows
-                .get(coordinate)
-                .expect("transform failure coordinate belongs to the present-row batch"),
-            error,
-        ),
-        None => LonLatPointsError::Setup(error),
-    }
-}
-
-fn transform_present(
-    crs: &str,
-    xs: &mut [f64],
-    ys: &mut [f64],
-    present: &[usize],
-) -> Result<(), LonLatPointsError> {
-    let mut px = Vec::with_capacity(present.len());
-    let mut py = Vec::with_capacity(present.len());
-    for &row in present {
-        px.push(
-            *xs.get(row)
-                .expect("present logical row is inside longitude columns"),
-        );
-        py.push(
-            *ys.get(row)
-                .expect("present logical row is inside latitude columns"),
-        );
-    }
-    let plan =
-        crate::crs::TransformPlan::new(crs, "EPSG:4326").map_err(LonLatPointsError::Setup)?;
-    plan.transform_coordinates_indexed(&mut px, &mut py, crate::Zt::None)
-        .map_err(|failure| transform_failure_to_row(failure, present))?;
-    for ((&row, x), y) in present.iter().zip(px).zip(py) {
-        lonlat_domain(row, x, y)?;
-        *xs.get_mut(row)
-            .expect("present logical row is inside longitude columns") = x;
-        *ys.get_mut(row)
-            .expect("present logical row is inside latitude columns") = y;
-    }
-    Ok(())
-}
-
-fn transform_compact_present(
-    crs: &str,
-    xs: &mut [f64],
-    ys: &mut [f64],
-    present_rows: &[usize],
-) -> Result<(), LonLatPointsError> {
-    let plan =
-        crate::crs::TransformPlan::new(crs, "EPSG:4326").map_err(LonLatPointsError::Setup)?;
-    plan.transform_coordinates_indexed(xs, ys, crate::Zt::None)
-        .map_err(|failure| transform_failure_to_row(failure, present_rows))?;
-    for (index, &row) in present_rows.iter().enumerate() {
-        lonlat_domain(
-            row,
-            *xs.get(index)
-                .expect("transformed longitude column matches present rows"),
-            *ys.get(index)
-                .expect("transformed latitude column matches present rows"),
-        )?;
-    }
-    Ok(())
-}
-
-fn compact_lonlat_points(
-    array: &PyGeometryArray,
-) -> Result<LonLatPointRows<'_>, LonLatPointsError> {
-    let projected_crs = array.crs_str().filter(|crs| !crs::is_wgs84_lonlat(crs));
-    let Some(PackedColumns::Points(points)) = array.row_owner().packed_columns() else {
-        unreachable!("compact nullable point rows expose packed point columns");
-    };
-    let point_rows = points.rows();
-    let present_count = point_rows.present_count();
-    let mut xs = Vec::with_capacity(present_count);
-    let mut ys = Vec::with_capacity(present_count);
-    let mut present_rows = Vec::with_capacity(present_count);
-    for (logical, physical) in point_rows.cursor() {
-        let Some(physical) = physical else {
-            continue;
-        };
-        let (x, y) = points.physical_xy_at(physical);
-        xs.push(x);
-        ys.push(y);
-        present_rows.push(logical);
-    }
-    let Some(crs) = projected_crs else {
-        for (index, &row) in present_rows.iter().enumerate() {
-            lonlat_domain(
-                row,
-                *xs.get(index)
-                    .expect("compact longitude column matches present rows"),
-                *ys.get(index)
-                    .expect("compact latitude column matches present rows"),
-            )?;
-        }
-        return Ok(LonLatPointRows::CompactColumns {
-            xs,
-            ys,
-            present_rows,
-            logical_len: array.len(),
-        });
-    };
-    if !present_rows.is_empty() {
-        transform_compact_present(crs, &mut xs, &mut ys, &present_rows)?;
-    }
-    Ok(LonLatPointRows::CompactColumns {
-        xs,
-        ys,
-        present_rows,
-        logical_len: array.len(),
-    })
-}
-
-/// Resolve every logical row of `array` to a validated lon/lat point.
-pub(crate) fn lonlat_points(
-    array: &PyGeometryArray,
-) -> Result<LonLatPointRows<'_>, LonLatPointsError> {
-    if array.is_compact_nullable() {
-        if !matches!(
-            array.storage(),
-            GeometryArrayStorage::Packed(PackedStorage::Points { .. })
-        ) {
-            return Err(LonLatPointsError::Type);
-        }
-        return compact_lonlat_points(array);
-    }
-    let points = array
-        .storage()
-        .point_rows()
-        .ok_or(LonLatPointsError::Type)?;
-    let projected_crs = array.crs_str().filter(|crs| !crs::is_wgs84_lonlat(crs));
-    let crs = match projected_crs {
-        Some(crs) if !points.is_empty() => crs,
-        _ => {
-            for (row, point) in points.iter().enumerate() {
-                if array.is_row_missing(row) {
-                    continue;
-                }
-                lonlat_domain(row, point.x, point.y)?;
-            }
-            return Ok(LonLatPointRows::Source(points));
-        },
-    };
-    let mut xs = Vec::with_capacity(points.len());
-    let mut ys = Vec::with_capacity(points.len());
-    for point in points.iter() {
-        xs.push(point.x);
-        ys.push(point.y);
-    }
-    let mut present = Vec::with_capacity(points.len());
-    for row in 0..points.len() {
-        if !array.is_row_missing(row) {
-            present.push(row);
-        }
-    }
-    if !present.is_empty() {
-        transform_present(crs, &mut xs, &mut ys, &present)?;
-    }
-    Ok(LonLatPointRows::Columns { xs, ys })
-}
-
-/// CRS-aware minimum distance: native linear units for projected geometry,
-/// raw coordinate units for CRS-free geometry, and geodesic meters on the CRS
-/// ellipsoid (between the closest pair of points) for geographic geometry.
-///
 #[cfg(test)]
 mod lonlat_points_tests {
     use super::{GeometryArrayStorage, LonLatPointRows, LonLatPointsError, lonlat_points};
@@ -320,7 +273,9 @@ mod lonlat_points_tests {
                     "unexpected projected coordinate error: {error}"
                 );
             },
-            Err(LonLatPointsError::Type) => panic!("expected a projected row error, got Type"),
+            Err(LonLatPointsError::Type(..) | LonLatPointsError::Empty(_)) => {
+                panic!("expected a projected row error, got Type")
+            },
             Err(LonLatPointsError::Setup(error)) => {
                 panic!("expected a projected row error, got Setup({error})")
             },
@@ -446,7 +401,9 @@ mod lonlat_points_tests {
                 assert_eq!(row, 1);
                 assert!(error.to_string().contains("invalid longitude/latitude"));
             },
-            Err(LonLatPointsError::Type) => panic!("expected Row(1), got Type"),
+            Err(LonLatPointsError::Type(..) | LonLatPointsError::Empty(_)) => {
+                panic!("expected Row(1), got Type")
+            },
             Err(LonLatPointsError::Setup(error)) => {
                 panic!("expected Row(1), got Setup({error})")
             },
@@ -461,7 +418,9 @@ mod lonlat_points_tests {
         let array = PyGeometryArray::scatter_present_rows(&present, mask).unwrap();
         match lonlat_points(&array) {
             Err(LonLatPointsError::Row(row, _)) => assert_eq!(row, 3),
-            Err(LonLatPointsError::Type) => panic!("expected Row(3), got Type"),
+            Err(LonLatPointsError::Type(..) | LonLatPointsError::Empty(_)) => {
+                panic!("expected Row(3), got Type")
+            },
             Err(LonLatPointsError::Setup(error)) => {
                 panic!("expected Row(3), got Setup({error})")
             },
@@ -511,7 +470,10 @@ mod lonlat_points_tests {
         let array = PyGeometryArray::from_shapes(vec![line], Space::default()).unwrap();
         assert!(matches!(
             lonlat_points(&array),
-            Err(LonLatPointsError::Type)
+            Err(LonLatPointsError::Type(
+                0,
+                crate::geometry::GeometryKind::LineString
+            ))
         ));
     }
 }

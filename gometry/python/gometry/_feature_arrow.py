@@ -19,12 +19,13 @@ from gometry._lib import (
     Space,
     _arrow_stream_reader,
     _ArrowColumn,
+    _ArrowGeometryDecoder,
     _ArrowSchema,
     _ArrowTable,
+    _classify_arrow_field,
     _FeaturePropertyColumn,
     _from_arrow_chunks,
     _geometry_from_arrow,
-    _is_arrow_geometry,
     _snapshot_arrow_c,
 )
 
@@ -135,6 +136,7 @@ def _validate_arrow_context(
 
 def _native_geometry(
     column: _ArrowColumn,
+    decoder: _ArrowGeometryDecoder | None = None,
     *,
     crs: Any = None,
     srids: Any = None,
@@ -143,7 +145,8 @@ def _native_geometry(
     space: Any = None,
     interior: Literal['left', 'smaller'] | None = None,
 ) -> Any:
-    return _from_arrow_chunks(
+    decode = _from_arrow_chunks if decoder is None else decoder.decode
+    return decode(
         tuple(column._chunks()),
         crs=crs,
         srids=srids,
@@ -174,19 +177,20 @@ def _native_table(
 
     schema = table.schema
     names = schema.names
-    candidates = schema.geometry_columns
+    decoders = dict(schema._geometry_decoders())
     geoarrow_columns = schema.geoarrow_columns
     geometry, id_column, declared = _table_roles(
         names,
         schema.metadata,
-        candidates,
+        list(decoders),
         geoarrow_columns,
         geometry,
         id_column,
     )
-    declared.update(schema.geoarrow_columns)
+    declared.update(geoarrow_columns)
     geometries = _native_geometry(
         table.column(names.index(geometry)),
+        decoders.get(geometry),
         crs=crs,
         srids=srids,
         epoch=epoch,
@@ -200,7 +204,9 @@ def _native_table(
             continue
         column = table.column(index)
         columns[name] = (
-            _native_geometry(column, srids=srids) if name in declared else column
+            _native_geometry(column, decoders.get(name), srids=srids)
+            if name in declared
+            else column
         )
     ids = None if id_column is None else table.column(names.index(id_column))
     return Features._from_property_rows(
@@ -415,32 +421,40 @@ def from_arrow(
         )
     if isinstance(data, pa.RecordBatchReader):
         data = data.read_all()
-    if isinstance(data, pa.RecordBatch):
-        data = pa.Table.from_batches([data])
     schema = data.schema
     names = schema.names
     metadata = schema.metadata or {}
-    candidates = [
+    fields = list(schema)
+    decoders = [_classify_arrow_field(field) for field in fields]
+    geoarrow_columns = {
         name
-        for index, name in enumerate(names)
-        if _is_arrow_geometry(data.column(index), schema.field(index))
-    ]
+        for name, field in zip(names, fields, strict=True)
+        if _declared_geometry(pa, field)
+    }
     geometry, id_column, declared = _table_roles(
         names,
         metadata,
-        candidates,
         [
             name
-            for index, name in enumerate(names)
-            if _declared_geometry(pa, schema.field(index))
+            for name, decoder in zip(names, decoders, strict=True)
+            if decoder is not None
         ],
+        list(geoarrow_columns),
         geometry,
         id_column,
     )
+    declared.update(geoarrow_columns)
+
+    def decoder_at(index: int) -> _ArrowGeometryDecoder:
+        decoder = decoders[index]
+        if decoder is None:
+            # A declared, unsupported field still reports its schema error.
+            return _classify_arrow_field(fields[index], required=True)
+        return decoder
 
     geometry_index = names.index(geometry)
-    geometries = _geometry_from_arrow(
-        data.select([geometry_index]),
+    geometries = decoder_at(geometry_index).decode(
+        data.column(geometry_index),
         crs=crs,
         srids=srids,
         epoch=epoch,
@@ -452,11 +466,12 @@ def from_arrow(
     for index, name in enumerate(names):
         if name in (geometry, id_column):
             continue
-        field = schema.field(index)
-        if name in declared or _declared_geometry(pa, field):
-            columns[name] = _geometry_from_arrow(data.select([index]), srids=srids)
-        else:
-            columns[name] = data.column(index)
+        column = data.column(index)
+        columns[name] = (
+            decoder_at(index).decode(column, srids=srids)
+            if name in declared
+            else column
+        )
     ids = None if id_column is None else data.column(names.index(id_column))
     # A reader's temporary table can now release its encoded geometry buffers
     # before the remaining Arrow columns are copied into immutable snapshots.

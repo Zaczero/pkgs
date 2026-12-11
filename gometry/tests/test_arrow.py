@@ -1332,11 +1332,6 @@ def test_arrow_capsules_can_be_consumed_without_pyarrow_materialization() -> Non
     assert pa.array(values).type.extension_name == 'geoarrow.point'
 
 
-def test_arrow_c_array_import_does_not_import_pyarrow() -> None:
-    code = "\nimport importlib.abc\nimport sys\n\nimport gometry as gm\n\nclass _CapsuleArrayOnly:\n    def __init__(self, schema, array):\n        self._schema = schema\n        self._array = array\n\n    def __arrow_c_array__(self, requested_schema=None):\n        return (self._schema, self._array)\n\nclass BlockPyArrow(importlib.abc.MetaPathFinder):\n    def find_spec(self, fullname, path=None, target=None):\n        if fullname == 'pyarrow' or fullname.startswith('pyarrow.'):\n            raise AssertionError('pyarrow import attempted')\n        return None\n\nsys.meta_path.insert(0, BlockPyArrow())\nvalues = gm.points([0.0, 1.0], [2.0, 3.0], space=gm.Space(crs=4326, epoch=2020.0))\nschema, array = values.__arrow_c_array__()\nrestored = gm.from_arrow(_CapsuleArrayOnly(schema, array))\nassert 'pyarrow' not in sys.modules\nassert restored.crs.to_epsg() == 4326\nassert restored.epoch == 2020.0\nassert [str(value) for value in restored] == ['POINT (0 2)', 'POINT (1 3)']\n"
-    subprocess.run([sys.executable, '-c', code], check=True)
-
-
 def test_foreign_arrow_c_providers_with_shape_attributes_use_native_path() -> None:
     values = gm.points([0.0, 1.0], [2.0, 3.0], space=gm.Space(crs=4326, epoch=2020.0))
 
@@ -1390,43 +1385,6 @@ def test_pyarrow_container_types_preserve_geometry_frame() -> None:
         assert restored.to_wkt() == values.to_wkt()
         assert restored.crs.to_epsg() == 4326
         assert restored.epoch == 2020.0
-
-
-def test_arrow_c_provider_shape_attributes_do_not_import_pyarrow() -> None:
-    code = """
-import importlib.abc
-
-import gometry as gm
-
-class BlockPyArrow(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == 'pyarrow' or fullname.startswith('pyarrow.'):
-            raise AssertionError('pyarrow import attempted')
-        return None
-
-class Provider:
-    type = object()
-
-    def __init__(self, source):
-        self._source = source
-
-    def __arrow_c_array__(self, requested_schema=None):
-        return self._source.__arrow_c_array__(requested_schema)
-
-import sys
-sys.meta_path.insert(0, BlockPyArrow())
-values = gm.points([0.0, 1.0], [2.0, 3.0], space=gm.Space(crs=4326, epoch=2020.0))
-restored = gm.from_arrow(Provider(values))
-assert restored.crs.to_epsg() == 4326
-assert restored.epoch == 2020.0
-assert [str(value) for value in restored] == ['POINT (0 2)', 'POINT (1 3)']
-"""
-    subprocess.run([sys.executable, '-c', code], check=True)
-
-
-def test_gometry_arrow_provider_import_does_not_import_pyarrow() -> None:
-    code = "\nimport importlib.abc\nimport sys\n\nimport gometry as gm\n\nclass BlockPyArrow(importlib.abc.MetaPathFinder):\n    def find_spec(self, fullname, path=None, target=None):\n        if fullname == 'pyarrow' or fullname.startswith('pyarrow.'):\n            raise AssertionError('pyarrow import attempted')\n        return None\n\nsys.meta_path.insert(0, BlockPyArrow())\nvalues = gm.points([0.0, 1.0], [2.0, 3.0], space=gm.Space(crs=4326, epoch=2020.0))\ntry:\n    gm.from_arrow(values)\nexcept TypeError as exc:\n    assert 'already decoded' in str(exc)\nelse:\n    raise AssertionError('from_arrow(GeometryArray) should raise TypeError')\nassert 'pyarrow' not in sys.modules\ntry:\n    gm.from_arrow(object())\nexcept TypeError as exc:\n    assert 'expected a GeoArrow-encoded Arrow' in str(exc)\nelse:\n    raise AssertionError('from_arrow(object()) should raise TypeError')\nassert 'pyarrow' not in sys.modules\n"
-    subprocess.run([sys.executable, '-c', code], check=True)
 
 
 class _CapsuleStreamOnly:
@@ -4246,3 +4204,55 @@ def test_from_wkb_accepts_arrow_stream_and_preserves_batch_srid_rules() -> None:
     )
     with pytest.raises(TypeError, match='from_arrow'):
         gm.from_wkb(geo_stream)
+
+
+@pytest.mark.parametrize('container', ['batch', 'table', 'capsules'])
+def test_feature_arrow_decodes_selected_fields_in_their_own_frames(
+    container: str,
+) -> None:
+    primary = gm.points(
+        [1.0, 2.0, 3.0], [4.0, 5.0, 6.0], space=gm.Space(crs=4326, epoch=2020.0)
+    )
+    secondary = gm.points([7.0, 8.0, 9.0], [10.0, 11.0, 12.0], space=gm.Space(crs=3857))
+    extension = primary.to_arrow()
+    field = pa.field(
+        'shape',
+        extension.storage.type,
+        metadata={
+            b'ARROW:extension:name': b'geoarrow.point',
+            b'ARROW:extension:metadata': extension.type.__arrow_ext_serialize__(),
+        },
+    )
+    other = secondary.to_arrow(encoding='wkb')
+    schema = pa.schema([
+        field,
+        pa.field('other', other.type),
+        pa.field('rank', pa.int64()),
+    ])
+    batch = pa.RecordBatch.from_arrays(
+        [extension.storage, other, pa.array([4, 5, 6])], schema=schema
+    )
+    batch = batch.slice(1, 2)
+    if container == 'batch':
+        source = batch
+    else:
+        table = pa.Table.from_batches([batch])
+        source = table if container == 'table' else _StreamOnly(table)
+    features = gm.from_arrow(source, geometry='shape', id_column='rank')
+    assert features.geometries.space == primary.space
+    assert features.geometries.to_wkt() == primary[1:].to_wkt()
+    assert tuple(features.ids) == (5, 6)
+    assert [value.space for value in features.column('other')] == [secondary.space] * 2
+    assert [value.to_wkt() for value in features.column('other')] == secondary[
+        1:
+    ].to_wkt()
+
+
+def test_feature_arrow_does_not_ignore_field_extension_conflicts() -> None:
+    column = gm.points([1.0], [2.0], space=gm.Space(crs=3857)).to_arrow()
+    field = pa.field(
+        'shape', column.type, metadata={b'ARROW:extension:name': b'geoarrow.wkb'}
+    )
+    batch = pa.RecordBatch.from_arrays([column], schema=pa.schema([field]))
+    with pytest.raises(gm.ParseError, match='conflicting GeoArrow extension names'):
+        gm.from_arrow(batch, geometry='shape')

@@ -15,128 +15,80 @@ pub(crate) type Crs = SmolStr;
 /// or coordinate-epoch metadata. Pairwise conflicts surface as
 /// `gometry.CRSMismatchError`; a malformed single frame surfaces as
 /// `gometry.CRSError`.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum FrameError {
+    #[error(
+        "{operation} requires matching CRS metadata: both operands must share one CRS, \
+         or both be CRS-free; got {} and {}; use with_space(...) or to_space(...) \
+         to align them",
+        crs_label(left.as_ref().map(Crs::as_str)),
+        crs_label(right.as_ref().map(Crs::as_str)),
+    )]
     CrsMismatch {
         operation: Box<str>,
         left: Option<Crs>,
         right: Option<Crs>,
     },
+    #[error(
+        "{operation} requires matching coordinate epoch metadata: both operands must \
+         share one epoch, or both be epoch-free; got {} and {}",
+        epoch_label(*left),
+        epoch_label(*right),
+    )]
     EpochMismatch {
         operation: Box<str>,
         left: Option<f64>,
         right: Option<f64>,
     },
+    #[error(
+        "{context} requires one shared CRS; item 0 has {}, item {index} has {}",
+        crs_label(first.as_ref().map(Crs::as_str)),
+        crs_label(other.as_ref().map(Crs::as_str)),
+    )]
     SharedCrs {
         context: Box<str>,
         index: usize,
         first: Option<Crs>,
         other: Option<Crs>,
     },
+    #[error(
+        "{context} requires one shared coordinate epoch; item 0 has {}, \
+         item {index} has {}",
+        epoch_label(*first),
+        epoch_label(*other),
+    )]
     SharedEpoch {
         context: Box<str>,
         index: usize,
         first: Option<f64>,
         other: Option<f64>,
     },
+    #[error(
+        "crs argument {explicit:?} conflicts with the embedded {origin} {embedded:?}; \
+         omit crs= or align them"
+    )]
     EmbeddedCrsConflict {
         explicit: Crs,
         embedded: Crs,
-        source: Box<str>,
+        origin: Box<str>,
     },
+    #[error(
+        "output SRID {srid} resolves to {destination:?}, which conflicts with the \
+         geometry CRS {geometry_crs:?}"
+    )]
     OutputSridConflict {
         srid: u32,
-        source: Crs,
+        geometry_crs: Crs,
         destination: Crs,
     },
+    #[error("a coordinate epoch requires a CRS in the complete Space")]
     EpochRequiresCrs,
-    EpochRequiresAdmittedCrs {
-        crs: Crs,
-    },
+    #[error(
+        "a coordinate epoch is not admitted for CRS {crs}; remove epoch= or transform to \
+         a CRS that admits coordinate epochs first"
+    )]
+    EpochRequiresAdmittedCrs { crs: Crs },
 }
-
-impl std::fmt::Display for FrameError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::CrsMismatch {
-                operation,
-                left,
-                right,
-            } => write!(
-                formatter,
-                "{operation} requires matching CRS metadata: both operands must share one CRS, \
-                 or both be CRS-free; got {} and {}; use with_space(...) or to_space(...) \
-                 to align them",
-                crs_label(left.as_ref().map(Crs::as_str)),
-                crs_label(right.as_ref().map(Crs::as_str)),
-            ),
-            Self::EpochMismatch {
-                operation,
-                left,
-                right,
-            } => write!(
-                formatter,
-                "{operation} requires matching coordinate epoch metadata: both operands must \
-                 share one epoch, or both be epoch-free; got {} and {}",
-                epoch_label(*left),
-                epoch_label(*right),
-            ),
-            Self::SharedCrs {
-                context,
-                index,
-                first,
-                other,
-            } => write!(
-                formatter,
-                "{context} requires one shared CRS; item 0 has {}, item {index} has {}",
-                crs_label(first.as_ref().map(Crs::as_str)),
-                crs_label(other.as_ref().map(Crs::as_str)),
-            ),
-            Self::SharedEpoch {
-                context,
-                index,
-                first,
-                other,
-            } => write!(
-                formatter,
-                "{context} requires one shared coordinate epoch; item 0 has {}, \
-                 item {index} has {}",
-                epoch_label(*first),
-                epoch_label(*other),
-            ),
-            Self::EmbeddedCrsConflict {
-                explicit,
-                embedded,
-                source,
-            } => write!(
-                formatter,
-                "crs argument {explicit:?} conflicts with the embedded {source} {embedded:?}; \
-                 omit crs= or align them",
-            ),
-            Self::OutputSridConflict {
-                srid,
-                source,
-                destination,
-            } => write!(
-                formatter,
-                "output SRID {srid} resolves to {destination:?}, which conflicts with the \
-                 geometry CRS {source:?}",
-            ),
-            Self::EpochRequiresCrs => write!(
-                formatter,
-                "a coordinate epoch requires a CRS in the complete Space"
-            ),
-            Self::EpochRequiresAdmittedCrs { crs } => write!(
-                formatter,
-                "a coordinate epoch is not admitted for CRS {}; remove epoch= or transform to \
-                 a CRS that admits coordinate epochs first",
-                crs.as_str(),
-            ),
-        }
-    }
-}
-
-impl std::error::Error for FrameError {}
 
 pub(crate) fn crs_label(crs: Option<&str>) -> String {
     crs.map_or_else(|| "None".to_owned(), |value| format!("{value:?}"))

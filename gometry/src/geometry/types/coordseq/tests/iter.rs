@@ -9,6 +9,10 @@ mod coord_iter_tests {
             .expect("test coordinate sequence")
     }
 
+    fn collect_trusted<I: std::iter::TrustedLen<Item = Point>>(iter: I) -> Vec<Point> {
+        iter.collect()
+    }
+
     #[rstest::rstest]
     #[case::sequence_none_none(sequence(None, None))]
     #[case::sequence_some_vec_7_0_8_0_9_0_none(sequence(Some(vec![7.0, 8.0, 9.0]), None))]
@@ -28,6 +32,6 @@ mod coord_iter_tests {
         assert_eq!(iter.len(), 0);
         assert_eq!(iter.next(), None);
         assert_eq!(iter.next_back(), None);
-        assert_eq!(seq.iter().collect::<Vec<_>>(), expected);
+        assert_eq!(collect_trusted(seq.iter()), expected);
     }
 }

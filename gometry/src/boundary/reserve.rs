@@ -6,7 +6,7 @@
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyIterator, PySequence, PyString};
+use pyo3::types::{PyIterator, PySequence, PyString, PyTuple};
 pub(crate) use pyo3_extra::iter::{
     has_iter_protocol, iter_or_none as py_iter_or_none, optional_len,
 };
@@ -90,107 +90,67 @@ pub(crate) fn collect_sequence_items(sequence: &Bound<'_, PySequence>) -> PyResu
     collect_py_iter(sequence.as_any(), |item| Ok(item.unbind()))
 }
 
-/// Copy a one-byte Python buffer into exclusive Rust storage. This is the
-/// owning counterpart to [`with_one_byte_buffer`].
-/// The source producer must remain quiescent until the copy returns; owning
-/// the result does not synchronize the source read.
-pub(crate) fn copy_one_byte_buffer(value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
-    if let Ok(bytes) = value.extract::<&[u8]>() {
-        return Ok(bytes.to_vec());
+/// Capture once before dispatch: only immutable bytes may be borrowed across
+/// detachment. A mutable producer must be quiescent during the owned copy.
+pub(crate) enum ByteCapture {
+    Missing,
+    Incompatible,
+    Bytes(crate::OwnedBytes),
+}
+impl ByteCapture {
+    pub(crate) fn bytes(self) -> Option<crate::OwnedBytes> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            Self::Missing | Self::Incompatible => None,
+        }
     }
-    match copy_exported_byte_buffer(value) {
-        Ok(bytes) => Ok(bytes),
-        Err(ByteBufferCopyError::NotOneByte) => Err(PyTypeError::new_err(
+}
+pub(crate) fn capture_bytes(value: &Bound<'_, PyAny>) -> PyResult<ByteCapture> {
+    if let Some(bytes) = crate::exact_backed_bytes(value) {
+        return Ok(ByteCapture::Bytes(crate::OwnedBytes::Backed(bytes)));
+    }
+    let Some(buffer) = get_untyped_buffer(value)? else {
+        return Ok(ByteCapture::Missing);
+    };
+    let data = if let Ok(bytes) = buffer.as_typed::<u8>() {
+        if buffer_item_count(bytes)? == 0 {
+            Vec::new()
+        } else {
+            bytes.to_vec(value.py())?
+        }
+    } else if let Ok(bytes) = buffer.as_typed::<i8>() {
+        if buffer_item_count(bytes)? == 0 {
+            Vec::new()
+        } else {
+            crate::collections::cast_vec_in_place::<i8, u8>(bytes.to_vec(value.py())?)
+        }
+    } else {
+        return Ok(ByteCapture::Incompatible);
+    };
+    Ok(ByteCapture::Bytes(crate::OwnedBytes::Copied(data)))
+}
+pub(crate) fn copy_one_byte_buffer(value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    match capture_bytes(value)?.bytes() {
+        Some(crate::OwnedBytes::Copied(data)) => Ok(data),
+        Some(crate::OwnedBytes::Backed(data)) => Ok(data.as_ref().to_vec()),
+        None => Err(PyTypeError::new_err(
             "expected a one-byte buffer (bytes, bytearray, memoryview, or array.array)",
         )),
-        Err(ByteBufferCopyError::PythonError(error)) => Err(error),
     }
-}
-
-enum ByteBufferCopyError {
-    NotOneByte,
-    PythonError(PyErr),
-}
-
-fn copy_exported_byte_buffer(
-    value: &Bound<'_, PyAny>,
-) -> std::result::Result<Vec<u8>, ByteBufferCopyError> {
-    let buffer = get_untyped_buffer(value)
-        .map_err(ByteBufferCopyError::PythonError)?
-        .ok_or(ByteBufferCopyError::NotOneByte)?;
-    if let Ok(buffer) = buffer.as_typed::<u8>() {
-        let item_count = buffer_item_count(buffer).map_err(ByteBufferCopyError::PythonError)?;
-        if item_count == 0 {
-            return Ok(Vec::new());
-        }
-        return buffer
-            .to_vec(value.py())
-            .map_err(ByteBufferCopyError::PythonError);
-    }
-    if let Ok(buffer) = buffer.as_typed::<i8>() {
-        let item_count = buffer_item_count(buffer).map_err(ByteBufferCopyError::PythonError)?;
-        if item_count == 0 {
-            return Ok(Vec::new());
-        }
-        let signed = buffer
-            .to_vec(value.py())
-            .map_err(ByteBufferCopyError::PythonError)?;
-        return Ok(crate::collections::cast_vec_in_place::<i8, u8>(signed));
-    }
-    Err(ByteBufferCopyError::NotOneByte)
 }
 
 /// Collect Python strings while preserving provider and type errors.
 pub(crate) fn collect_py_strings(values: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<String>> {
-    let iter = py_iter_or_error(values, || {
-        PyTypeError::new_err(format!("{what} must be an iterable of strings"))
-    })?;
-    let mut out = Vec::new();
-    reserve_from_py_len(values, &mut out)?;
-    for (index, item) in iter.enumerate() {
-        let item = item?;
-        check_python_signals(values.py(), index)?;
-        let text = item
-            .cast::<PyString>()
-            .map_err(|_| PyTypeError::new_err(format!("{what} elements have the wrong type")))?;
-        out.push(text.to_str()?.to_owned());
-    }
-    Ok(out)
-}
-
-/// True when ``value`` exports a one-byte buffer (signed or unsigned item
-/// format): ``bytes``/``bytearray``/``memoryview``/``array.array('B'|'b')``.
-pub(crate) fn is_one_byte_buffer(value: &Bound<'_, PyAny>) -> PyResult<bool> {
-    if value.extract::<&[u8]>().is_ok() {
-        return Ok(true);
-    }
-    let Some(buffer) = get_untyped_buffer(value)? else {
-        return Ok(false);
-    };
-    Ok(buffer.as_typed::<u8>().is_ok() || buffer.as_typed::<i8>().is_ok())
-}
-
-/// Hand the bytes of any one-byte buffer to ``f``.
-///
-/// Accepts ``bytes``/``bytearray``/``memoryview`` and other buffer-protocol
-/// exporters with itemsize 1 — both unsigned (``'B'``) and signed (``'b'``).
-///
-/// Free-threading soundness: zero-copy `&[u8]` is allowed **only** for
-/// known-immutable ``bytes`` (`extract::<&[u8]>` is PyBytes-only). Mutable
-/// carriers (`bytearray`, writable `memoryview`, NumPy, …) are **copied**
-/// before parse. A `PyBuffer` pins the allocation but does not stop another
-/// thread mutating contents, so the producer must remain quiescent until the
-/// copy returns; the resulting parse borrows only the owned copy.
-pub(crate) fn with_one_byte_buffer<R>(
-    value: &Bound<'_, PyAny>,
-    f: impl FnOnce(&[u8]) -> PyResult<R>,
-) -> PyResult<R> {
-    // Immutable bytes only — PyO3's `&[u8]` extract is PyBytes-gated.
-    if let Ok(bytes) = value.extract::<&[u8]>() {
-        return f(bytes);
-    }
-    let owned = copy_one_byte_buffer(value)?;
-    f(&owned)
+    map_py_items(
+        values,
+        || PyTypeError::new_err(format!("{what} must be an iterable of strings")),
+        |item| {
+            let text = item.cast::<PyString>().map_err(|_| {
+                PyTypeError::new_err(format!("{what} elements have the wrong type"))
+            })?;
+            Ok(text.to_str()?.to_owned())
+        },
+    )
 }
 
 /// Collect `u64` ids for pickle reconstructors (cells, coverages, …).
@@ -231,6 +191,32 @@ fn try_i64_item(value: &Bound<'_, PyAny>, what: &str) -> PyResult<i64> {
     }
 }
 
+/// Map fresh input with a borrowed item. Exact tuples need no Python iterator;
+/// subclasses and mutable providers retain their normal iteration protocol.
+pub(crate) fn map_py_items<'py, T>(
+    values: &Bound<'py, PyAny>,
+    not_iterable: impl FnOnce() -> PyErr,
+    mut map: impl FnMut(&Bound<'py, PyAny>) -> PyResult<T>,
+) -> PyResult<Vec<T>> {
+    if let Ok(tuple) = values.cast_exact::<PyTuple>() {
+        return map_tuple(tuple, map);
+    }
+    let iter = py_iter_or_error(values, not_iterable)?;
+    collect_py_iter_from_iter(values, iter, |item| map(&item))
+}
+
+fn map_tuple<'py, T>(
+    tuple: &Bound<'py, PyTuple>,
+    mut map: impl FnMut(&Bound<'py, PyAny>) -> PyResult<T>,
+) -> PyResult<Vec<T>> {
+    let mut out = Vec::with_capacity(tuple.len());
+    for (index, item) in tuple.iter_borrowed().enumerate() {
+        check_python_signals(tuple.py(), index)?;
+        out.push(map(&item)?);
+    }
+    Ok(out)
+}
+
 /// Collect Python items with optional mapping and exact-length preallocation.
 ///
 /// There is no bare-stream element ceiling: a finite generator of N elements
@@ -238,8 +224,11 @@ fn try_i64_item(value: &Bound<'_, PyAny>, what: &str) -> PyResult<i64> {
 /// iteration and release retained output; native allocator exhaustion aborts.
 pub(crate) fn collect_py_iter<'py, T>(
     values: &Bound<'py, PyAny>,
-    map: impl FnMut(Bound<'py, PyAny>) -> PyResult<T>,
+    mut map: impl FnMut(Bound<'py, PyAny>) -> PyResult<T>,
 ) -> PyResult<Vec<T>> {
+    if let Ok(tuple) = values.cast_exact::<PyTuple>() {
+        return map_tuple(tuple, |item| map(item.clone()));
+    }
     let iter = values.try_iter()?;
     collect_py_iter_from_iter(values, iter, map)
 }
@@ -248,18 +237,31 @@ pub(crate) fn collect_py_iter<'py, T>(
 /// acquisition outside the collector lets callers distinguish a non-iterable
 /// scalar from an iterator provider that failed during acquisition, without a
 /// destructive second probe.
-pub(crate) fn collect_py_iter_from_iter<'py, T>(
+fn collect_py_iter_from_iter<'py, T>(
     values: &Bound<'py, PyAny>,
     iter: Bound<'py, PyIterator>,
     mut map: impl FnMut(Bound<'py, PyAny>) -> PyResult<T>,
 ) -> PyResult<Vec<T>> {
-    let mut out = Vec::new();
-    reserve_from_py_len(values, &mut out)?;
-    for (index, item) in iter.enumerate() {
-        let item = item?;
-        check_python_signals(values.py(), index)?;
+    let mut out = Vec::with_capacity(optional_len(values)?.unwrap_or_default());
+    visit_py_iter_from_iter(values, iter, |item| {
         out.push(map(item)?);
-    }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Materialize a classified stream without reacquiring it or staging its tail.
+pub(crate) fn collect_with_first<'py>(
+    values: &Bound<'py, PyAny>,
+    first: Bound<'py, PyAny>,
+    tail: Bound<'py, PyIterator>,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let mut out = Vec::with_capacity(optional_len(values)?.unwrap_or(1));
+    out.push(first);
+    visit_py_iter_from_iter(values, tail, |item| {
+        out.push(item);
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -292,16 +294,25 @@ pub(crate) fn collect_py_iter_exact<'py, T>(
     map: impl FnMut(Bound<'py, PyAny>) -> PyResult<T>,
     on_len: impl FnOnce(usize) -> PyErr,
 ) -> PyResult<Vec<T>> {
+    if let Ok(tuple) = values.cast_exact::<PyTuple>() {
+        return collect_py_iter_exact_from_iter(
+            values,
+            tuple.iter().map(Ok),
+            expected,
+            map,
+            on_len,
+        );
+    }
     let iter = values.try_iter()?;
     collect_py_iter_exact_from_iter(values, iter, expected, map, on_len)
 }
 
 /// Exact collector sibling for callers that already acquired the iterator.
-pub(crate) fn collect_py_iter_exact_from_iter<'py, T>(
-    values: &Bound<'py, PyAny>,
-    mut iter: Bound<'py, PyIterator>,
+pub(crate) fn collect_py_iter_exact_from_iter<T, V>(
+    values: &Bound<'_, PyAny>,
+    mut iter: impl Iterator<Item = PyResult<V>>,
     expected: usize,
-    mut map: impl FnMut(Bound<'py, PyAny>) -> PyResult<T>,
+    mut map: impl FnMut(V) -> PyResult<T>,
     on_len: impl FnOnce(usize) -> PyErr,
 ) -> PyResult<Vec<T>> {
     let mut out = Vec::with_capacity(expected);
@@ -335,7 +346,7 @@ pub(crate) fn collect_py_iter_exact_from_iter<'py, T>(
 /// Bounded collector sibling for callers that already acquired the iterator.
 pub(crate) fn collect_py_iter_at_most_from_iter<'py, T>(
     values: &Bound<'py, PyAny>,
-    mut iter: Bound<'py, PyIterator>,
+    mut iter: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
     maximum: usize,
     mut map: impl FnMut(Bound<'py, PyAny>) -> PyResult<T>,
     on_excess: impl FnOnce(usize) -> PyErr,

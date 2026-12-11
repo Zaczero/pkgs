@@ -2,8 +2,6 @@ use pyo3::types::PyTuple;
 
 use crate::crs::frame::WGS84_LONLAT;
 use crate::geographic::lonlat as geographic;
-use crate::geometry::storage::GeometryArrayStorage;
-use crate::py::cells::GridSourceAdmission;
 use crate::py::errors;
 use crate::py::functions::location_codes::pluscode::{
     olc_decode, olc_encode, olc_recover, olc_require_full, olc_shorten, validate_pluscode_length,
@@ -18,7 +16,7 @@ use crate::py::numpy::{float64_array, int64_array};
 use crate::py::support::native_geometry_column;
 use crate::{
     F64Param, GeometryError, LonLatPointsError, PyGeometry, PyGeometryArray, Shape, Space, Typed,
-    broadcast_coordinate_group, exact_geometry, lonlat_points,
+    broadcast_coordinate_group, exact_geometry,
 };
 
 #[derive(Clone, Copy)]
@@ -40,36 +38,22 @@ fn geocode_array_codes(
     array: &PyGeometryArray,
     encoder: GeocodeEncoder,
 ) -> PyResult<Vec<Option<String>>> {
-    if matches!(array.storage(), GeometryArrayStorage::Mixed(_)) {
-        // Mixed columns can contain missing positions without placeholders
-        // that are points. Follow the same live-point admission as grid cells.
-        let (xs, ys) = GridSourceAdmission::admit_point_columns(array)?;
-        let mut points = xs.into_iter().zip(ys);
-        return Ok((0..array.len())
-            .map(|row| {
-                (!array.is_row_missing(row)).then(|| {
-                    let (x, y) = points.next().expect("one coordinate pair per present row");
-                    encoder.encode(x, y)
-                })
-            })
-            .collect());
-    }
-    let points = match lonlat_points(array) {
+    let points = match crate::lonlat_points(array) {
         Ok(points) => points,
-        Err(LonLatPointsError::Type) => {
-            let got = array.row_operation().present_rows().find_map(|row| {
-                row.row()
-                    .with_shape(|shape| {
-                        let kind = shape.geometry_type();
-                        (kind != "Point").then_some(kind)
-                    })
-                    .ok()
-                    .flatten()
-            });
-            return Err(errors::geometry_type_err_with(
-                "expected Point geometry",
-                "Point",
-                got,
+        Err(LonLatPointsError::Type(row, kind)) => {
+            return Err(crate::note_array_row(
+                errors::geometry_type_err_with(
+                    "expected Point geometry",
+                    "Point",
+                    Some(kind.geometry_type()),
+                ),
+                row,
+            ));
+        },
+        Err(LonLatPointsError::Empty(row)) => {
+            return Err(crate::note_array_row(
+                errors::InvalidGeometryError::new_err("cannot encode an empty Point"),
+                row,
             ));
         },
         Err(LonLatPointsError::Setup(error)) => return Err(error.into()),
@@ -112,8 +96,7 @@ fn geocode_encode_broadcast(
                 "lat must not be provided when the first argument is a geometry",
             ));
         }
-        let shape = crate::lonlat_shape(geometry)?;
-        let (lon, lat) = crate::point_xy(&shape)?;
+        let (lon, lat) = crate::DegreePolicy::Geocode.scalar(geometry)?;
         return encoder.encode(lon, lat).into_py_any(py);
     }
     if let Some(column) = native_geometry_column(value)? {
@@ -151,7 +134,7 @@ fn geocode_encode_broadcast(
     )?;
     let mut codes = Vec::with_capacity(lon.values.len());
     for (&lon, &lat) in lon.values.iter().zip(&lat.values) {
-        geographic::validate_lonlat_xy(lon, lat)?;
+        let (lon, lat) = crate::DegreePolicy::Geocode.admit(lon, lat)?;
         codes.push(encoder.encode(lon, lat));
     }
     if scalar {
@@ -181,8 +164,7 @@ fn code_lonlat_broadcast(
                 "lat must not be provided when reference is a geometry",
             ));
         }
-        let shape = crate::lonlat_shape(geometry)?;
-        let (lon, lat) = crate::point_xy(&shape)?;
+        let (lon, lat) = crate::DegreePolicy::Geocode.scalar(geometry)?;
         return match codes {
             CodeInput::Scalar(code) => operation(&code, lon, lat)?.into_py_any(py),
             CodeInput::Many(codes) => py

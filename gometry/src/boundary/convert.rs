@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use serde_json::Value;
 
-use crate::py::errors::{GeometryError, parse_error};
+use crate::py::errors::parse_error;
 use crate::{CoordinateAxes, Coordinates, Point, Polygon, PyList, Shape, geometry, py_bool};
 
 pub(crate) fn coordinates_object(
@@ -181,9 +181,79 @@ pub(crate) fn json_to_py(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {
     })
 }
 
-pub(crate) fn json_text_to_py(py: Python<'_>, text: &str) -> PyResult<Py<PyAny>> {
-    let value = serde_json::from_str::<Value>(text).map_err(|error| {
-        GeometryError::new_err(format!("native GeoJSON materialization failed: {error}"))
-    })?;
-    json_to_py(py, &value)
+enum Container<'py> {
+    Object(Bound<'py, PyDict>, &'static str),
+    List(Bound<'py, PyList>),
+}
+struct MappingSink<'py> {
+    py: Python<'py>,
+    stack: Vec<Container<'py>>,
+    geometry: Option<Bound<'py, PyDict>>,
+}
+impl<'py> MappingSink<'py> {
+    fn attach(&self, value: &Bound<'py, PyAny>) -> PyResult<()> {
+        match self
+            .stack
+            .last()
+            .expect("only the root geometry is not nested")
+        {
+            Container::List(list) => list.append(value),
+            Container::Object(dict, member) => dict.set_item(*member, value),
+        }
+    }
+}
+impl crate::io::GeometrySink<false> for MappingSink<'_> {
+    type Error = PyErr;
+    fn geometry_start(&mut self, _: &'static str, member: &'static str) -> PyResult<()> {
+        self.stack
+            .push(Container::Object(PyDict::new(self.py), member));
+        Ok(())
+    }
+    fn geometry_end(&mut self, kind: &'static str) -> PyResult<()> {
+        let Some(Container::Object(dict, _)) = self.stack.pop() else {
+            unreachable!("balanced geometry")
+        };
+        // Preserve the key order of the mapping (member before type).
+        dict.set_item(pyo3::intern!(self.py, "type"), kind)?;
+        if self.stack.is_empty() {
+            self.geometry = Some(dict);
+            Ok(())
+        } else {
+            self.attach(dict.as_any())
+        }
+    }
+    fn list_start(&mut self) -> PyResult<()> {
+        self.stack.push(Container::List(PyList::empty(self.py)));
+        Ok(())
+    }
+    fn list_end(&mut self) -> PyResult<()> {
+        let Some(Container::List(list)) = self.stack.pop() else {
+            unreachable!("balanced list")
+        };
+        self.attach(list.as_any())
+    }
+    fn separator(&mut self) -> PyResult<()> {
+        Ok(())
+    }
+    fn point(&mut self, x: f64, y: f64, z: Option<f64>, _: bool) -> PyResult<()> {
+        let list = PyList::new(self.py, [x, y])?;
+        if let Some(z) = z {
+            list.append(z)?;
+        }
+        self.attach(list.as_any())
+    }
+}
+
+pub(crate) fn geojson_mapping<'py>(
+    py: Python<'py>,
+    shape: &Shape,
+    domain: crate::geometry::TopologyDomain,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut sink = MappingSink {
+        py,
+        stack: Vec::new(),
+        geometry: None,
+    };
+    crate::io::emit_geojson(&mut sink, shape, domain)?;
+    Ok(sink.geometry.expect("one complete geometry"))
 }

@@ -18,9 +18,8 @@ use crate::py::{errors, support};
 use crate::{
     Crs, GeoJsonDecodeContext, PyGeometry, PyGeometryArray, Shape, Space, Typed, Wgs84DefaultCrs,
     coerce_geojson_geometry_value, coerce_geojson_geometry_value_at, coordinate_epoch_option,
-    copy_one_byte_buffer, exact_geometry, exact_geometry_array, guard_epoch_frame, io,
-    is_concrete_batch, is_py_bytes_or_bytearray, mapping_as_dict, parse_geojson_geometry_value,
-    py_bool, require_geojson_crs,
+    exact_geometry, exact_geometry_array, guard_epoch_frame, io, is_concrete_batch,
+    mapping_as_dict, parse_geojson_geometry_value, py_bool, require_geojson_crs,
 };
 
 enum DecodedGeoJson {
@@ -223,17 +222,12 @@ fn parse_features_input(
         let text: PyBackedStr = text.extract()?;
         return parse_text_document(py, text.as_ref(), crs, epoch, as_features);
     }
-    if let Some(bytes) = crate::exact_backed_bytes(data) {
-        let text = std::str::from_utf8(bytes.as_ref())
+    if let Some(bytes) = crate::capture_bytes(data)?.bytes() {
+        let text = std::str::from_utf8(bytes.as_slice())
             .map_err(|error| io::IoError::geojson(format!("invalid GeoJSON JSON: {error}")))?;
         return parse_text_document(py, text, crs, epoch, as_features);
     }
-    if is_py_bytes_or_bytearray(data)? {
-        let bytes = copy_one_byte_buffer(data)?;
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|error| io::IoError::geojson(format!("invalid GeoJSON JSON: {error}")))?;
-        return parse_text_document(py, text, crs, epoch, as_features);
-    }
+
     if let Some(interface) = data.getattr_opt(pyo3::intern!(py, "__geo_interface__"))? {
         return build_python_features(py, &interface, crs, epoch, as_features);
     }
@@ -282,7 +276,14 @@ fn parse_text_document(
                 })
                 .collect()
         })?;
-        return build_features(py, rows.into_iter().map(Ok), crs, epoch, as_features);
+        return build_features(
+            py,
+            rows.len(),
+            rows.into_iter().map(Ok),
+            crs,
+            epoch,
+            as_features,
+        );
     }
     let metadata = if text.starts_with('{') {
         Some(py.detach(|| support::deserialize_json::<FeatureTopMeta>(text.as_bytes()))?)
@@ -642,6 +643,7 @@ fn build_python_features(
                 let crs_for_rows = crs.clone();
                 return build_features(
                     py,
+                    crate::optional_len(&features)?.unwrap_or_default(),
                     iter.enumerate().map(move |(row, item)| {
                         let item = item?;
                         let feature = python_feature_row(
@@ -666,7 +668,7 @@ fn build_python_features(
                     0,
                 )?;
                 reconcile_legacy_crs_detached(py, &feature, crs.as_deref())?;
-                let output = build_features(py, std::iter::once(Ok(feature)), crs, epoch, true)?;
+                let output = build_features(py, 1, std::iter::once(Ok(feature)), crs, epoch, true)?;
                 return if as_features {
                     Ok(output)
                 } else {
@@ -683,10 +685,13 @@ fn build_python_features(
     let iter = crate::py_iter_or_error(data, || {
         PyTypeError::new_err("expected a GeoJSON document or iterable of GeoJSON rows")
     })?;
-    if !is_concrete_batch(data)? {
+    let concrete = is_concrete_batch(data)?;
+    let row_capacity = crate::optional_len(data)?.unwrap_or_default();
+    if !concrete {
         let row_crs = crs.clone();
         return build_features(
             py,
+            row_capacity,
             iter.enumerate().map(move |(row, item)| {
                 let feature = python_input_row(py, &item?, row, row_crs.as_deref())?;
                 reconcile_legacy_crs_detached(py, &feature, row_crs.as_deref())?;
@@ -697,15 +702,15 @@ fn build_python_features(
             as_features,
         );
     }
-    let mut properties = Vec::new();
-    let mut ids = Vec::new();
+    let mut properties = Vec::with_capacity(row_capacity);
+    let mut ids = Vec::with_capacity(row_capacity);
     let mut has_feature = false;
     let mut key_intern: HashMap<String, Py<PyString>> = try_hash_map()?;
     let row_crs = crs.clone();
     let parse_crs = crs.clone();
     let geometries = batch_bulk(
         py,
-        data,
+        row_capacity,
         iter,
         |item, row| {
             let feature = python_input_row(py, item, row, row_crs.as_deref())?;
@@ -800,10 +805,10 @@ fn python_input_row(
             })
             .map_err(PyErr::from);
     }
-    if let Some(bytes) = crate::exact_backed_bytes(item) {
+    if let Some(bytes) = crate::capture_bytes(item)?.bytes() {
         return py
             .detach(move || {
-                let text = std::str::from_utf8(bytes.as_ref()).map_err(|error| {
+                let text = std::str::from_utf8(bytes.as_slice()).map_err(|error| {
                     io::IoError::geojson(format!("invalid GeoJSON feature JSON: {error}"))
                 })?;
                 parse_serialized_feature_row(
@@ -814,21 +819,7 @@ fn python_input_row(
             })
             .map_err(PyErr::from);
     }
-    if is_py_bytes_or_bytearray(item)? {
-        let bytes = copy_one_byte_buffer(item)?;
-        return py
-            .detach(move || {
-                let text = std::str::from_utf8(&bytes).map_err(|error| {
-                    io::IoError::geojson(format!("invalid GeoJSON feature JSON: {error}"))
-                })?;
-                parse_serialized_feature_row(
-                    text,
-                    feature_geometry_path(FeaturePathKind::Sequence, row),
-                    crs,
-                )
-            })
-            .map_err(PyErr::from);
-    }
+
     if exact_geometry(item).is_some() || exact_geometry_array(item).is_some() {
         return Err(PyTypeError::new_err(
             "from_geojson expects foreign GeoJSON data; a Geometry or GeometryArray is already decoded",
@@ -1019,14 +1010,15 @@ fn python_feature_id(py: Python<'_>, value: Option<Bound<'_, PyAny>>) -> PyResul
 
 fn build_features(
     py: Python<'_>,
+    row_capacity: usize,
     rows: impl Iterator<Item = PyResult<FeatureRow>>,
     crs: Option<Crs>,
     epoch: Option<f64>,
     as_features: bool,
 ) -> PyResult<Py<PyAny>> {
-    let mut properties = Vec::new();
-    let mut ids = Vec::new();
-    let mut shapes = crate::array::StreamingShapes::new();
+    let mut properties = Vec::with_capacity(row_capacity);
+    let mut ids = Vec::with_capacity(row_capacity);
+    let mut shapes = crate::array::StreamingShapes::with_capacity(0, row_capacity);
     let mut has_feature = false;
     let mut key_intern: HashMap<String, Py<PyString>> = try_hash_map()?;
     for (row_index, row) in rows.enumerate() {

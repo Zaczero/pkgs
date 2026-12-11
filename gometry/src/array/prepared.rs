@@ -774,6 +774,7 @@ impl PyGeometryArray {
             })
     }
 
+    #[cfg(test)]
     pub(crate) fn prepared_row<'a>(
         &'a self,
         index: usize,

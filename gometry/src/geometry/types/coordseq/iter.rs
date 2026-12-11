@@ -153,6 +153,13 @@ impl DoubleEndedIterator for CoordIter<'_> {
 
 impl ExactSizeIterator for CoordIter<'_> {}
 
+// SAFETY: Each variant's column cursor is privately constructed from a validated
+// CoordSeq's immutable, equal-length X/Y and active Z/M slices. Both `next` and
+// `next_back` advance all active slices in lockstep and yield one Copy Point for
+// each consumed X. Nothing else can advance a column independently, so the
+// remaining yield is exactly the X slice length used for both size_hint bounds.
+unsafe impl std::iter::TrustedLen for CoordIter<'_> {}
+
 impl<'a> IntoIterator for &'a CoordSeq {
     type Item = Point;
     type IntoIter = CoordIter<'a>;

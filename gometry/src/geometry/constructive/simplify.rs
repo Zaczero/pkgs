@@ -1122,7 +1122,7 @@ impl Shape {
             let output = if kept.len() == count {
                 None
             } else {
-                Some(points.select(kept.iter().copied())?)
+                Some(points.select_rows(&kept)?)
             };
             Ok(output)
         })?;

@@ -1,5 +1,5 @@
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyTypeMethods as _};
 
 use crate::boundary::FloatInput;
 use crate::crs::frame::Frame;
@@ -11,8 +11,8 @@ use crate::py::numpy::reject_masked_array;
 use crate::py::support::{
     Bound, GeoJsonDecodeContext, GeometryInput, InvalidGeometryError, Py, PyAny, PyAnyMethods as _,
     PyErr, PyGeometry, PyGeometryArray, PyResult, PyTypeError, Python, Space, Value,
-    classify_input, coerce_geometry, exact_geometry, float_values_at_most, float_values_exact,
-    is_mapping_like, is_py_bytes_or_bytearray, note_array_row,
+    classify_input, exact_geometry, float_values_at_most, float_values_exact, is_mapping_like,
+    note_array_row,
 };
 
 pub(crate) fn point_xy(shape: &Shape) -> PyResult<(f64, f64)> {
@@ -214,34 +214,34 @@ pub(crate) enum OwnedGeometryItem {
     GeoJson(Value),
 }
 
-pub(crate) fn own_geometry_item(
-    item: &Bound<'_, PyAny>,
-    policy: crate::io::LegacyGeoJsonCrsPolicy<'_>,
-) -> PyResult<OwnedGeometryItem> {
+pub(crate) fn own_geometry_item(item: &Bound<'_, PyAny>) -> PyResult<OwnedGeometryItem> {
     if let Some(geometry) = exact_geometry(item) {
         return Ok(OwnedGeometryItem::Native(geometry.clone()));
     }
-    if is_py_bytes_or_bytearray(item)? {
-        return Ok(OwnedGeometryItem::Wkb(
-            if let Some(bytes) = exact_backed_bytes(item) {
-                OwnedBytes::Backed(bytes)
-            } else {
-                OwnedBytes::Copied(copy_wkb_payload(item)?)
-            },
-        ));
+    if let Some(bytes) = crate::capture_bytes(item)?.bytes() {
+        return Ok(OwnedGeometryItem::Wkb(bytes));
     }
     if is_mapping_like(item)? {
-        return Ok(OwnedGeometryItem::GeoJson(super::geojson::parse_geojson_geometry_mapping(
-            item,
-        )?));
+        return Ok(OwnedGeometryItem::GeoJson(
+            super::geojson::parse_geojson_geometry_mapping(item)?,
+        ));
     }
     if let Some(interface) = item.getattr_opt(pyo3::intern!(item.py(), "__geo_interface__"))? {
-        return Ok(OwnedGeometryItem::GeoJson(super::geojson::parse_geojson_geometry_mapping(
-            &interface,
-        )?));
+        return Ok(OwnedGeometryItem::GeoJson(
+            super::geojson::parse_geojson_geometry_mapping(&interface)?,
+        ));
     }
-    // Preserve the existing type error for strings and unsupported values.
-    coerce_geometry(item, policy).map(OwnedGeometryItem::Native)
+    if item.cast::<pyo3::types::PyString>().is_ok() {
+        return Err(PyTypeError::new_err(
+            "expected Geometry, got a str; strings parse via from_wkt/from_geojson",
+        ));
+    }
+    Err(PyTypeError::new_err(format!(
+        "expected Geometry, got {}",
+        item.get_type()
+            .name()
+            .map_or_else(|_| "<unknown>".to_owned(), |name| name.to_string())
+    )))
 }
 
 pub(crate) fn parse_owned_geometry_item(
@@ -290,7 +290,7 @@ fn coerce_geometry_iter<'py>(
         if item.is_none() {
             return Err(missing_geometry_items_error());
         }
-        let owned = match own_geometry_item(&item, policy) {
+        let owned = match own_geometry_item(&item) {
             Ok(owned) => owned,
             Err(error) => {
                 return Err(if note_rows {
@@ -334,7 +334,7 @@ where
     // the present rows for this reservation.
     let mut owned = Vec::with_capacity(items.clone().count());
     for (row, item) in items.enumerate() {
-        match own_geometry_item(item, policy) {
+        match own_geometry_item(item) {
             Ok(item) => owned.push(item),
             Err(error) => {
                 return Err(if note_rows {
@@ -503,12 +503,8 @@ pub(crate) fn optional_coordinates(
     Ok(Some(values))
 }
 
-pub(crate) fn copy_wkb_payload(value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
-    crate::copy_one_byte_buffer(value).map_err(|error| {
-        if error.is_instance_of::<PyTypeError>(value.py()) {
-            PyTypeError::new_err("expected WKB bytes or iterable of WKB bytes")
-        } else {
-            error
-        }
-    })
+pub(crate) fn wkb_payload(value: &Bound<'_, PyAny>) -> PyResult<OwnedBytes> {
+    crate::capture_bytes(value)?
+        .bytes()
+        .ok_or_else(|| PyTypeError::new_err("expected WKB bytes or iterable of WKB bytes"))
 }

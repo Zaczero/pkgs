@@ -1,4 +1,5 @@
 use super::*;
+use crate::boundary::reserve::collect_with_first;
 use crate::geometry::space::{DirectedRegionAdmission, ModelConstraint, SpaceResolver};
 
 /// Finish coordinate interpretation after native source context has resolved.
@@ -404,11 +405,7 @@ fn materialize_polygon_member<'py>(member: &Bound<'py, PyAny>) -> PyResult<Polyg
     let Some(first) = crate::f64_scalar_named("coordinate", &first_item)? else {
         // Ring cardinality is variable; only the coordinate-member branch is
         // bounded by the four-ordinate contract.
-        let mut values = Vec::with_capacity(1);
-        values.push(first_item);
-        let rest = crate::collect_py_iter_from_iter(member, iter, Ok::<_, PyErr>)?;
-        values.reserve(rest.len());
-        values.extend(rest);
+        let values = collect_with_first(member, first_item, iter)?;
         return Ok(PolygonMember::Nested(values));
     };
     if !first.is_finite() {
@@ -426,20 +423,14 @@ fn materialize_polygon_member<'py>(member: &Bound<'py, PyAny>) -> PyResult<Polyg
             ))
         },
     )?;
-    let mut values = Vec::with_capacity(rest.len().saturating_add(1));
-    values.push(first);
-    values.extend(rest);
-    if values.len() < 2 {
+    let Some((&y, optional)) = rest.split_first() else {
         return Err(InvalidGeometryError::new_err("coordinate requires x and y"));
-    }
-    let [x, y, optional @ ..] = values.as_slice() else {
-        unreachable!("coordinate length checked above");
     };
     let z = optional.first().copied();
     let m = optional.get(1).copied();
     Ok(PolygonMember::Coordinate(Point::new_raw_axes(
-        *x,
-        *y,
+        first,
+        y,
         ZOrdinate(z),
         MOrdinate(m),
     )))

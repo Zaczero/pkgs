@@ -52,7 +52,7 @@ impl CoordSeq {
     /// column-wise `select` otherwise (scatter / reversed stride).
     pub fn select_rows(&self, rows: &[usize]) -> Result<Self> {
         Self::contiguous_row_window(rows, self.len()).map_or_else(
-            || self.select(rows.iter().copied()),
+            || self.gather(rows.iter().copied(), rows.len()),
             |window| Ok(self.view(window)),
         )
     }
@@ -73,24 +73,45 @@ impl CoordSeq {
         }
     }
 
-    /// Gather selected rows into a new sequence (column-wise, no `Point`
-    /// staging) — the packed-array `take`/`filter`/slice engine. Rows must
-    /// be in range (callers bounds-check at the boundary).
-    ///
-    /// `size_hint` is advisory capacity only. Under- or over-yielding
-    /// producers still return the true yield; a lying hint never writes
-    /// past the allocation or assumes unwritten slots.
+    /// Gather rows from an arbitrary producer. Its hints only size the initial
+    /// reservation: an under- or over-yielding stream returns its actual yield.
+    #[cfg(test)]
     #[expect(
         clippy::impl_trait_in_params,
         reason = "the row stream is consumed once and its concrete iterator type is not part of the API"
     )]
     pub fn select(&self, rows: impl Iterator<Item = usize>) -> Result<Self> {
+        let (lower, upper) = rows.size_hint();
+        let capacity = upper
+            .unwrap_or(lower)
+            .min(crate::collections::MAX_RESERVE_HINT);
+        self.gather(rows, capacity)
+    }
+
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "row selection admits each gather index against these parallel coordinate columns"
+    )]
+    fn gather(&self, rows: impl Iterator<Item = usize>, capacity: usize) -> Result<Self> {
         let xs_src = self.xs();
         let ys_src = self.ys();
         let zs_src = self.zs();
         let ms_src = self.ms();
-        let (lower, upper) = rows.size_hint();
-        select_growable(xs_src, ys_src, zs_src, ms_src, rows, upper.unwrap_or(lower))
+        let mut xs = Vec::with_capacity(capacity);
+        let mut ys = Vec::with_capacity(capacity);
+        let mut zs = zs_src.map(|_| Vec::with_capacity(capacity));
+        let mut ms = ms_src.map(|_| Vec::with_capacity(capacity));
+        for row in rows {
+            xs.push(xs_src[row]);
+            ys.push(ys_src[row]);
+            if let (Some(out), Some(src)) = (&mut zs, zs_src) {
+                out.push(src[row]);
+            }
+            if let (Some(out), Some(src)) = (&mut ms, ms_src) {
+                out.push(src[row]);
+            }
+        }
+        Self::try_from_vecs(xs, ys, zs, ms)
     }
 
     pub(in crate::geometry) fn select_mask(&self, keep: &[bool], kept: usize) -> Self {
@@ -149,57 +170,4 @@ impl CoordSeq {
             self.ms().map(reversed_column),
         )
     }
-}
-
-#[expect(
-    clippy::indexing_slicing,
-    reason = "row selection admits each gather index against these parallel coordinate columns"
-)]
-fn push_row(
-    xs: &mut Vec<f64>,
-    ys: &mut Vec<f64>,
-    zs: &mut Option<Vec<f64>>,
-    ms: &mut Option<Vec<f64>>,
-    xs_src: &[f64],
-    ys_src: &[f64],
-    zs_src: Option<&[f64]>,
-    ms_src: Option<&[f64]>,
-    row: usize,
-) {
-    xs.push(xs_src[row]);
-    ys.push(ys_src[row]);
-    if let (Some(out), Some(src)) = (zs.as_mut(), zs_src) {
-        out.push(src[row]);
-    }
-    if let (Some(out), Some(src)) = (ms.as_mut(), ms_src) {
-        out.push(src[row]);
-    }
-}
-
-fn select_growable(
-    xs_src: &[f64],
-    ys_src: &[f64],
-    zs_src: Option<&[f64]>,
-    ms_src: Option<&[f64]>,
-    rows: impl Iterator<Item = usize>,
-    capacity: usize,
-) -> Result<CoordSeq> {
-    let mut xs = Vec::new();
-    let mut ys = Vec::new();
-    let mut zs = zs_src.map(|_| Vec::new());
-    let mut ms = ms_src.map(|_| Vec::new());
-    crate::collections::reserve_hint(&mut xs, capacity);
-    crate::collections::reserve_hint(&mut ys, capacity);
-    if let Some(zs) = &mut zs {
-        crate::collections::reserve_hint(zs, capacity);
-    }
-    if let Some(ms) = &mut ms {
-        crate::collections::reserve_hint(ms, capacity);
-    }
-    for row in rows {
-        push_row(
-            &mut xs, &mut ys, &mut zs, &mut ms, xs_src, ys_src, zs_src, ms_src, row,
-        );
-    }
-    CoordSeq::try_from_vecs(xs, ys, zs, ms)
 }

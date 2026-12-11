@@ -1218,6 +1218,12 @@ impl PyGeometry {
         Self::with_frame(shape, self.frame.clone())
     }
 
+    /// Retain the canonical shape of this live row without reinstalling its plan.
+    pub(crate) fn into_prepared_geometry(mut self) -> Self {
+        self.shape = Arc::clone(self.prepared_plan().shape_arc());
+        self
+    }
+
     pub(crate) fn with_prepared_plan(&self, plan: Arc<PreparedPlan>) -> Self {
         let plan = self
             .row_products

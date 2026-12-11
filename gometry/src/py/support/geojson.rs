@@ -96,6 +96,7 @@ pub(crate) fn is_mapping_like(value: &Bound<'_, PyAny>) -> PyResult<bool> {
 /// ``__iter__`` / ``__getitem__``.
 pub(crate) enum ScalarOrIterator<'py> {
     Scalar,
+    Bytes(crate::OwnedBytes),
     GeoInterface(Bound<'py, PyAny>),
     Iterator(Bound<'py, pyo3::types::PyIterator>),
 }
@@ -109,10 +110,13 @@ pub(crate) enum ScalarOrIterator<'py> {
 pub(crate) fn classify_scalar_or_iterator<'py>(
     value: &Bound<'py, PyAny>,
 ) -> PyResult<ScalarOrIterator<'py>> {
-    if value.cast::<PyString>().is_ok()
-        || is_py_bytes_or_bytearray(value)?
-        || is_mapping_like(value)?
-    {
+    if value.cast::<PyString>().is_ok() {
+        return Ok(ScalarOrIterator::Scalar);
+    }
+    if let Some(bytes) = crate::capture_bytes(value)?.bytes() {
+        return Ok(ScalarOrIterator::Bytes(bytes));
+    }
+    if is_mapping_like(value)? {
         return Ok(ScalarOrIterator::Scalar);
     }
     if let Some(interface) = value.getattr_opt(pyo3::intern!(value.py(), "__geo_interface__"))? {
@@ -1153,20 +1157,11 @@ pub(crate) fn parse_geojson_slice(bytes: &[u8]) -> crate::error::Result<Value> {
     parse_json_bytes(bytes)
 }
 
-pub(crate) fn is_py_bytes_or_bytearray(value: &Bound<'_, PyAny>) -> PyResult<bool> {
-    // Broad one-byte buffer detection: bytes/bytearray/memoryview plus any
-    // buffer-protocol exporter with itemsize 1 (signed or unsigned) —
-    // ``array.array('B'|'b')``, ``memoryview(...).cast('b')``, etc.
-    crate::is_one_byte_buffer(value)
-}
-
 pub(crate) fn parse_geojson_bytes_like(value: &Bound<'_, PyAny>) -> PyResult<Option<Value>> {
-    if !crate::is_one_byte_buffer(value)? {
-        return Ok(None);
-    }
-    Ok(Some(crate::with_one_byte_buffer(value, |bytes| {
-        parse_geojson_slice(bytes).map_err(pyo3::PyErr::from)
-    })?))
+    crate::capture_bytes(value)?
+        .bytes()
+        .map(|bytes| parse_geojson_slice(bytes.as_slice()).map_err(PyErr::from))
+        .transpose()
 }
 
 fn parse_geojson_input(

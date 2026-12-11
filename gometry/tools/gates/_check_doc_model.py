@@ -31,7 +31,7 @@ from griffe_expand_aliases import (
     constructor_binding,
     expand_annotation,
 )
-from public_inventory import load_public_symbols
+from public_inventory import PublicInventory, load_public_symbols
 from pyo3stubs.cli import load_config
 from pyo3stubs.context import CheckContext
 from pyo3stubs.doc_structure import (
@@ -1430,8 +1430,10 @@ def _source_facade_function_contracts(
     return result
 
 
-def source_documentation_contracts() -> SourceDocumentationContracts:
-    """Extract visible call forms and authored constructor rows from source."""
+def _source_inventory() -> tuple[
+    griffe.Module, ast.Module, PublicInventory, tuple[DocSubject, ...]
+]:
+    """Build the common inputs for the rendered and transformed model checks."""
     import gometry as gm
 
     loader = griffe.GriffeLoader(
@@ -1440,23 +1442,33 @@ def source_documentation_contracts() -> SourceDocumentationContracts:
         allow_inspection=False,
     )
     pkg = loader.load('gometry')
+    if not isinstance(pkg, griffe.Module):
+        raise TypeError('source inventory requires the gometry package module')
     loader.resolve_aliases(external=False)
-    lib = pkg.members.get('_lib')
-    if not isinstance(lib, griffe.Module):
-        raise TypeError('source call-form inventory has no gometry._lib module')
-
     cfg = load_config(ROOT / 'tools' / 'stubs' / 'stubconfig.py')
-    tree = ast.parse(STUB.read_text(encoding='utf-8'))
+    ctx = CheckContext(cfg)
     inventory = load_public_symbols(STUB, ROOT / 'python' / 'gometry' / '__init__.py')
-    aliases = annotation_aliases(pkg)
     subjects = tuple(
         iter_doc_subjects(
-            CheckContext(cfg),
+            ctx,
             runtime_module=gm,
             source_classes=inventory.source_classes,
         )
     )
 
+    return pkg, ctx.stub_ast, inventory, subjects
+
+
+def source_documentation_contracts() -> SourceDocumentationContracts:
+    """Extract visible call forms and authored constructor rows from source."""
+    import gometry as gm
+
+    pkg, tree, inventory, subjects = _source_inventory()
+    lib = pkg.members.get('_lib')
+    if not isinstance(lib, griffe.Module):
+        raise TypeError('source call-form inventory has no gometry._lib module')
+
+    aliases = annotation_aliases(pkg)
     result: dict[str, tuple[CallForm, ...]] = {}
     for subject in subjects:
         if subject.kind != 'callable':
@@ -1608,28 +1620,9 @@ def source_documentation_contracts() -> SourceDocumentationContracts:
 def collect_errors() -> list[str]:
     import gometry as gm
 
-    loader = griffe.GriffeLoader(
-        search_paths=[str(ROOT / 'python')],
-        extensions=griffe.Extensions(PromoteStubOverloads(), ExpandTokenAliases()),
-        allow_inspection=False,
-    )
-    pkg = loader.load('gometry')
-    loader.resolve_aliases(external=False)
+    pkg, stub_tree, inventory, subjects = _source_inventory()
     lib = pkg.members.get('_lib')
     errors: list[str] = []
-    cfg = load_config(ROOT / 'tools' / 'stubs' / 'stubconfig.py')
-    stub_tree = ast.parse(STUB.read_text(encoding='utf-8'))
-    inventory = load_public_symbols(
-        STUB,
-        ROOT / 'python' / 'gometry' / '__init__.py',
-    )
-    subjects = tuple(
-        iter_doc_subjects(
-            CheckContext(cfg),
-            runtime_module=gm,
-            source_classes=inventory.source_classes,
-        )
-    )
     errors.extend(_scalar_array_return_errors(subjects, stub_tree))
     errors.extend(_doc_type_expression_errors(subjects))
     python_root = ROOT / 'python'

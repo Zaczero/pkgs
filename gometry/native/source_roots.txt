@@ -8,6 +8,10 @@ cargo vendor/cmake-rs/cmake
 cargo vendor/geographiclib-rs
 cargo vendor/h3o
 cargo vendor/pyo3/pyo3
+cargo vendor/pyo3/pyo3-build-config
+cargo vendor/pyo3/pyo3-ffi
+cargo vendor/pyo3/pyo3-macros
+cargo vendor/pyo3/pyo3-macros-backend
 cargo vendor/proj-sys
 cargo vendor/rust-numpy
 cargo wkb

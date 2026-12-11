@@ -9,9 +9,8 @@ use crate::check_python_signals;
 use crate::py::arrow::{ArrowSourceContext, NativeArrowAccumulator, arrow_import_error};
 use crate::py::arrow_c::{
     ArrowArrayStream, ArrowReleaseGuard, ArrowSchema, MovedArrowShell, NativeArrowClassification,
-    admitted,
-    admit_and_classify_raw_schema, empty_array, ffi, native_arrow_batch_from_capsules,
-    native_arrow_batch_from_raw_array, stream_capsule_name,
+    admit_and_classify_raw_schema, admitted, empty_array, ffi, native_arrow_batch_from_capsules,
+    native_arrow_batch_from_raw_array,
 };
 use crate::py::errors::ParseError;
 use crate::py::wire_crs::InputNamespace;
@@ -49,7 +48,7 @@ pub(crate) fn geometries_from_arrow_c(
         value.getattr_opt(pyo3::intern!(py, "__arrow_c_stream__"))?
     {
         let capsule = export_stream.call1((py.None(),))?;
-        let stream = admitted::take_arrow_capsule::<ArrowArrayStream>(&capsule, stream_capsule_name())?;
+        let stream = admitted::take_arrow_capsule::<ArrowArrayStream>(&capsule)?;
         return import_moved_stream(py, stream, context, namespace);
     }
     Ok(None)
@@ -93,15 +92,24 @@ pub(crate) fn capsule_pointer<T>(
 
 type OwnedMetadataPairs = Vec<(Box<[u8]>, Box<[u8]>)>;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NegativeMetadataLength;
+
+impl From<NegativeMetadataLength> for PyErr {
+    fn from(_: NegativeMetadataLength) -> Self {
+        ParseError::new_err("Arrow C schema metadata has a negative length")
+    }
+}
+
 /// Copy every Arrow schema metadata key/value pair into owned storage.
 ///
 /// # Safety
 ///
 /// `schema.metadata` is live and quiescent for the full copy; no producer
 /// release may run concurrently. Only the owned pairs may escape.
-pub(crate) unsafe fn schema_metadata_pairs_owned(
+pub(super) unsafe fn schema_metadata_pairs_owned(
     schema: &ArrowSchema,
-) -> PyResult<OwnedMetadataPairs> {
+) -> Result<OwnedMetadataPairs, NegativeMetadataLength> {
     if schema.metadata.is_null() {
         return Ok(Vec::new());
     }
@@ -134,11 +142,10 @@ const unsafe fn read_metadata_i32(cursor: &mut *const u8) -> i32 {
     i32::from_ne_bytes(bytes)
 }
 
-unsafe fn read_metadata_len(cursor: &mut *const u8) -> PyResult<usize> {
+unsafe fn read_metadata_len(cursor: &mut *const u8) -> Result<usize, NegativeMetadataLength> {
     // SAFETY: forwarded from `schema_metadata_value`.
     let len = unsafe { read_metadata_i32(cursor) };
-    usize::try_from(len)
-        .map_err(|_| ParseError::new_err("Arrow C schema metadata has a negative length"))
+    usize::try_from(len).map_err(|_| NegativeMetadataLength)
 }
 
 /// Stream import admits and decodes one batch before requesting the next.

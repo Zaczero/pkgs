@@ -5,10 +5,9 @@ use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::types::{PyAny, PyAnyMethods as _};
 
 use super::grid_kind::append_cell_row;
-use crate::geographic::lonlat as geographic;
 use crate::grid::geohash::Geohash;
 use crate::grid::tile::{TILE_MAX_LATITUDE, Tile};
-use crate::py::cells::coverage_ops::{GridSourceAdmission, admit_grid_geometry};
+use crate::py::cells::coverage_ops::GridSourceAdmission;
 use crate::py::cells::geohash::{PyGeohashCell, geohash_cell_arg, parse_geohash_precision};
 use crate::py::cells::h3::{PyH3Cell, h3_cell_from_xy, h3_cell_index, parse_h3_resolution};
 use crate::py::cells::input::{PointCellInput, point_cell_input};
@@ -22,7 +21,7 @@ use crate::py::support::native_geometry_column;
 use crate::{
     I64Param, broadcast_coordinate_group, coordinate_input_with_expected,
     coordinate_inputs_are_scalar, coordinate_sequence_len_hint, exact_geometry,
-    finite_coordinate_required, point_xy,
+    finite_coordinate_required,
 };
 
 pub(crate) trait CellArrayId {
@@ -76,14 +75,11 @@ fn cell_from_lonlat_or_point<C>(
     if let Some(lat) = lat {
         let lon = finite_coordinate_required("longitude", lon)?;
         let lat = finite_coordinate_required("latitude", lat)?;
-        let (lon, lat) = crate::grid::canonical_lonlat(lon, lat);
-        geographic::validate_lonlat_xy(lon, lat)?;
+        let (lon, lat) = crate::DegreePolicy::Grid.admit(lon, lat)?;
         return from_xy(lon, lat);
     }
     if let Some(geometry) = exact_geometry(lon) {
-        let admitted = admit_grid_geometry(geometry)?;
-        let shape = admitted.shape.as_ref();
-        let (lon, lat) = point_xy(shape)?;
+        let (lon, lat) = crate::DegreePolicy::Grid.scalar(geometry)?;
         return from_xy(lon, lat);
     }
     Err(PyTypeError::new_err(format!(
@@ -101,8 +97,9 @@ fn construct_cell<C, D>(
     parse_cell: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<C>,
 ) -> PyResult<C> {
     if let Some(depth) = depth {
-        let depth = parse_depth(depth)?;
-        return cell_from_lonlat_or_point(lon, lat, depth_kw, |lon, lat| from_xy(lon, lat, depth));
+        return cell_from_lonlat_or_point(lon, lat, depth_kw, |lon, lat| {
+            from_xy(lon, lat, parse_depth(depth)?)
+        });
     }
     reject_lonlat_with_depth_only(lat, depth_kw)?;
     parse_cell(lon)
@@ -280,16 +277,6 @@ where
                 matrix = Some((longitudes, latitudes));
                 None
             },
-            Some(PointCellInput::MissingRows(len)) => {
-                let _depth = I64Param::parse(depth, depth_kw, len)?;
-                return Ok(if len == 0 {
-                    PyCellArray::from_ids(kind, Vec::new())
-                } else {
-                    py.detach(|| {
-                        PyCellArray::from_ids_with_missing(kind, vec![0; len], vec![true; len])
-                    })
-                });
-            },
             None => None,
         }
     } else {
@@ -329,8 +316,7 @@ where
                         append_cell_row(&mut ids, &mut missing, 0, true);
                         continue;
                     }
-                    let (x, y) = coordinates.next().expect("one coordinate per present row");
-                    let (lon, lat) = crate::grid::canonical_lonlat(x, y);
+                    let (lon, lat) = coordinates.next().expect("one coordinate per present row");
                     let depth = validate_depth(depth.get(row))?;
                     append_cell_row(
                         &mut ids,
@@ -346,49 +332,42 @@ where
             })
             .map_err(PyErr::from);
     }
-    if let Some((longitudes, latitudes)) = matrix {
-        let len = longitudes.len();
-        let depth = I64Param::parse(depth, depth_kw, len)?;
-        return py
-            .detach(move || {
-                let mut ids = Vec::with_capacity(len);
-                for (row, (longitude, latitude)) in
-                    longitudes.into_iter().zip(latitudes).enumerate()
-                {
-                    let (longitude, latitude) = crate::grid::canonical_lonlat(longitude, latitude);
-                    geographic::validate_lonlat_xy(longitude, latitude)?;
-                    let depth = validate_depth(depth.get(row))?;
-                    ids.push(from_xy(longitude, latitude, depth)?.into_cell_array_id());
-                }
-                Ok::<_, CellArrayError>(PyCellArray::from_ids(kind, ids))
-            })
-            .map_err(PyErr::from);
-    }
-    let lat = lat
-        .ok_or_else(|| PyTypeError::new_err("lat is required when values is a longitude column"))?;
-    let mut expected = coordinate_sequence_len_hint(values, "lon")?;
-    if expected.is_none() {
-        expected = coordinate_sequence_len_hint(lat, "lat")?;
-    }
-    let mut lon = coordinate_input_with_expected(py, values, "lon", expected, &|| {
-        "lon must be finite".into()
+    let (mut xs, mut ys) = if let Some(matrix) = matrix {
+        matrix
+    } else {
+        let lat = lat.ok_or_else(|| {
+            PyTypeError::new_err("lat is required when values is a longitude column")
+        })?;
+        let mut expected = coordinate_sequence_len_hint(values, "lon")?;
+        if expected.is_none() {
+            expected = coordinate_sequence_len_hint(lat, "lat")?;
+        }
+        let mut lon = coordinate_input_with_expected(py, values, "lon", expected, &|| {
+            "lon must be finite".into()
+        })?;
+        let expected = expected.or_else(|| (!lon.scalar).then_some(lon.values.len()));
+        let mut lat = coordinate_input_with_expected(py, lat, "lat", expected, &|| {
+            "lat must be finite".into()
+        })?;
+        if coordinate_inputs_are_scalar(&lon, &lat, None, None) {
+            return Err(GeometryError::new_err(format!(
+                "cells expects coordinate columns; use {class_name}(lon, lat, {depth_kw}=...) for a single cell"
+            )));
+        }
+        broadcast_coordinate_group([(&mut lon, "lon"), (&mut lat, "lat")], "lon and lat")?;
+        (lon.values, lat.values)
+    };
+    py.detach(|| -> crate::error::Result<()> {
+        for (x, y) in xs.iter_mut().zip(&mut ys) {
+            (*x, *y) = crate::DegreePolicy::Grid.admit(*x, *y)?;
+        }
+        Ok(())
     })?;
-    let expected = expected.or_else(|| (!lon.scalar).then_some(lon.values.len()));
-    let mut lat =
-        coordinate_input_with_expected(py, lat, "lat", expected, &|| "lat must be finite".into())?;
-    if coordinate_inputs_are_scalar(&lon, &lat, None, None) {
-        return Err(GeometryError::new_err(format!(
-            "cells expects coordinate columns; use {class_name}(lon, lat, {depth_kw}=...) for a single cell"
-        )));
-    }
-    broadcast_coordinate_group([(&mut lon, "lon"), (&mut lat, "lat")], "lon and lat")?;
-    let len = lon.values.len();
+    let len = xs.len();
     let depth = I64Param::parse(depth, depth_kw, len)?;
     py.detach(move || {
         let mut ids = Vec::with_capacity(len);
-        for (row, (&lon, &lat)) in lon.values.iter().zip(lat.values.iter()).enumerate() {
-            let (lon, lat) = crate::grid::canonical_lonlat(lon, lat);
-            geographic::validate_lonlat_xy(lon, lat)?;
+        for (row, (&lon, &lat)) in xs.iter().zip(&ys).enumerate() {
             let depth = validate_depth(depth.get(row))?;
             ids.push(from_xy(lon, lat, depth)?.into_cell_array_id());
         }

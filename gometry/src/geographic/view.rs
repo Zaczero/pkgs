@@ -17,8 +17,6 @@ use crate::geometry::{
     SupportRunKind, XY,
 };
 
-const INLINE_MEMBER_DEPTH: usize = 4;
-
 /// Tracks immutable collection payload identities across admission visits.
 ///
 /// The first shared payload is stored inline; ordinary unshared collections
@@ -86,66 +84,7 @@ impl GeographicCollectionOwners<'_> {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct GeographicMemberPath {
-    inline: [usize; INLINE_MEMBER_DEPTH],
-    len: usize,
-    overflow: Vec<usize>,
-}
-
-impl GeographicMemberPath {
-    pub(crate) fn as_slice(&self) -> &[usize] {
-        if self.len <= INLINE_MEMBER_DEPTH {
-            self.inline
-                .get(..self.len)
-                .expect("member path length is bounded by inline capacity")
-        } else {
-            &self.overflow
-        }
-    }
-}
-
-#[derive(Default)]
-struct MemberPathBuilder {
-    inline: [usize; INLINE_MEMBER_DEPTH],
-    len: usize,
-    overflow: Vec<usize>,
-}
-
-impl MemberPathBuilder {
-    fn push(&mut self, member: usize) {
-        if self.len < INLINE_MEMBER_DEPTH {
-            *self
-                .inline
-                .get_mut(self.len)
-                .expect("member slot is within inline capacity") = member;
-        } else {
-            if self.overflow.is_empty() {
-                self.overflow.reserve(INLINE_MEMBER_DEPTH + 1);
-                self.overflow.extend_from_slice(&self.inline);
-            }
-            self.overflow.push(member);
-        }
-        self.len = self.len.wrapping_add(1);
-    }
-
-    fn pop(&mut self) {
-        self.len = self.len.wrapping_sub(1);
-        if self.len >= INLINE_MEMBER_DEPTH {
-            self.overflow.pop();
-        } else if self.len == INLINE_MEMBER_DEPTH.wrapping_sub(1) {
-            self.overflow.clear();
-        }
-    }
-
-    fn location(&self) -> GeographicMemberPath {
-        GeographicMemberPath {
-            inline: self.inline,
-            len: self.len,
-            overflow: self.overflow.clone(),
-        }
-    }
-}
+pub(crate) type GeographicMemberPath = smallvec::SmallVec<[usize; 4]>;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct GeographicLocation {
@@ -197,6 +136,10 @@ impl From<GeographicViewError> for GeographicVisitError {
 }
 
 impl GeographicVisitError {
+    #[expect(
+        clippy::unnecessary_box_returns,
+        reason = "GeographicViewError stays boxed so hot geographic Result error variants stay pointer-sized"
+    )]
     fn into_diagnostic(self) -> GeographicViewError {
         match self {
             Self::Diagnostic(error) => error,
@@ -359,7 +302,7 @@ fn visit_coordseq<const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
     frame: GeographicFrame,
     coords: &CoordSeq,
     row: Option<usize>,
-    members: &MemberPathBuilder,
+    members: &GeographicMemberPath,
     ring: Option<usize>,
     run_owners: &mut Option<SharedShapeOwners>,
     visit: &mut impl FnMut(GeographicCoordinate) -> Result<(), GeographicVisitError>,
@@ -399,7 +342,7 @@ fn visit_coordseq<const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
         let admitted =
             coordinate_for_visit::<ORDINARY_SCREEN>(frame, native_xy, || GeographicLocation {
                 row,
-                members: members.location(),
+                members: members.clone(),
                 ring,
                 coordinate: coordinate_index,
             })?;
@@ -412,7 +355,7 @@ fn visit_coordseq<const ORDINARY_SCREEN: bool, const SUPPORT_EVENTS: bool>(
                     GeographicVisitError::Diagnostic(GeographicDiagnostic::boxed(
                         GeographicLocation {
                             row,
-                            members: members.location(),
+                            members: members.clone(),
                             ring,
                             coordinate: coordinate_index,
                         },
@@ -480,7 +423,7 @@ fn visit_ring_coordseq<
     frame: GeographicFrame,
     coords: &CoordSeq,
     row: Option<usize>,
-    members: &MemberPathBuilder,
+    members: &GeographicMemberPath,
     ring: usize,
     interior: Option<SurfaceSide>,
     run_owners: &mut Option<SharedShapeOwners>,
@@ -534,7 +477,7 @@ fn visit_ring_coordseq<
         } else {
             coordinate_for_visit::<ORDINARY_SCREEN>(frame, native_xy, || GeographicLocation {
                 row,
-                members: members.location(),
+                members: members.clone(),
                 ring: Some(ring),
                 coordinate: index,
             })?
@@ -559,7 +502,7 @@ fn visit_ring_coordseq<
                 if SUPPORT_EVENTS {
                     let location = || GeographicLocation {
                         row,
-                        members: members.location(),
+                        members: members.clone(),
                         ring: Some(ring),
                         coordinate: index,
                     };
@@ -584,7 +527,7 @@ fn visit_ring_coordseq<
                 } else if !axis.ordinary_chart_edge(previous.x, native_xy.x) {
                     let location = || GeographicLocation {
                         row,
-                        members: members.location(),
+                        members: members.clone(),
                         ring: Some(ring),
                         coordinate: index,
                     };
@@ -630,7 +573,7 @@ fn visit_ring_coordseq<
                 span.north,
                 GeographicLocation {
                     row,
-                    members: members.location(),
+                    members: members.clone(),
                     ring: Some(ring),
                     coordinate: 0,
                 },
@@ -669,7 +612,7 @@ fn visit_shape<
     frame: GeographicFrame,
     shape: &'owner Shape,
     row: Option<usize>,
-    members: &mut MemberPathBuilder,
+    members: &mut GeographicMemberPath,
     mut collection_owners: Option<&mut GeographicCollectionOwners<'owner>>,
     run_owners: &mut Option<SharedShapeOwners>,
     pending_gate: &mut Option<GeographicViewError>,
@@ -682,7 +625,7 @@ fn visit_shape<
                 coordinate_for_visit::<ORDINARY_SCREEN>(frame, XY::from(*point), || {
                     GeographicLocation {
                         row,
-                        members: members.location(),
+                        members: members.clone(),
                         ring: None,
                         coordinate: 0,
                     }
@@ -725,7 +668,7 @@ fn visit_shape<
                         coordinate_for_visit::<ORDINARY_SCREEN>(frame, native_xy, || {
                             GeographicLocation {
                                 row,
-                                members: members.location(),
+                                members: members.clone(),
                                 ring: None,
                                 coordinate: 0,
                             }
@@ -959,7 +902,7 @@ impl<'a> ScalarGeographicView<'a> {
             frame,
             shape,
             None,
-            &mut MemberPathBuilder::default(),
+            &mut GeographicMemberPath::default(),
             Some(&mut *owners),
             &mut run_owners,
             &mut pending_gate,
@@ -1039,7 +982,7 @@ fn admit_shape<const CHART_RINGS: bool>(
         frame,
         shape,
         None,
-        &mut MemberPathBuilder::default(),
+        &mut GeographicMemberPath::default(),
         None,
         &mut owners,
         &mut pending_gate,

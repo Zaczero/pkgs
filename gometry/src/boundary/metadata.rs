@@ -7,11 +7,6 @@ use crate::PyGeometry;
 use crate::error::Result;
 use crate::geometry::space::{ModelConstraint, Space, SpaceRequest, SpaceResolver};
 
-/// Infer a complete context from already interpreted geometry values.
-pub(crate) fn common_frame(items: &[PyGeometry], context: &str) -> Result<Space> {
-    resolve_geometry_spaces(items, None, SpaceRequest::default(), context)
-}
-
 /// Resolve complete or partial context with model-aware member constraints.
 /// A native column or parts view contributes its declared context even when
 /// there are no present members.

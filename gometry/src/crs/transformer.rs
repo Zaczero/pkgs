@@ -16,11 +16,13 @@ use crate::crs::transform::{
     transform_in_core_xy_with_domains, transform_in_core_xy_with_domains_indexed,
     transform_in_core_xy_with_domains_indexed_for_shape, transform_proj_shapes_indexed,
 };
+#[cfg(test)]
+use crate::crs::runtime_state_snapshot;
 use crate::crs::{
     InCoreTransform, ProjDirection, ProjPipeline, RuntimeState, Shape, TransformExecution,
     TransformFailure, TransformOptions, begin_transform_observation, coordinate_identity_crs,
     ensure_geographic_domain_in_frame, ensure_geographic_lonlat_in_frame,
-    ensure_geographic_row_in_frame, record_transform_engine, runtime_state_snapshot,
+    ensure_geographic_row_in_frame, record_transform_engine,
     transform_in_core_xy_batch, try_in_core_transform_with_state, validate_coordinate_lanes,
     with_proj_pipeline_at, with_proj_pipeline_indexed_at,
 };
@@ -96,10 +98,12 @@ impl TransformPlan {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn new(source: &str, target: &str) -> Result<Self> {
         Self::new_with_options(source, target, TransformOptions::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_options(
         source: &str,
         target: &str,

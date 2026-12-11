@@ -1,4 +1,3 @@
-use crate::geographic::lonlat::validate_lonlat_xy;
 use crate::geometry::CoordSeq;
 use crate::grid::cell::GridCell;
 use crate::grid::cell_set::compact_with_floor;
@@ -87,7 +86,6 @@ pub(crate) fn s2_cells(
             Ok(S2Level::try_new(depth).expect("validated S2 level fits its domain"))
         },
         |lon, lat, level| {
-            validate_lonlat_xy(lon, lat)?;
             Ok(PyS2Cell {
                 cell: CellId::from_lonlat(lon, lat).leaf_parent(level),
             })

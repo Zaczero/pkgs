@@ -156,6 +156,23 @@ mod select_soundness_tests {
         assert_eq!(out.ys(), &[10.0, 11.0, 13.0]);
     }
 
+    #[test]
+    fn scatter_slice_keeps_all_four_lanes_without_regrowing_them() {
+        let seq = CoordSeq::try_from_vecs(
+            vec![1., 2.],
+            vec![3., 4.],
+            Some(vec![5., 6.]),
+            Some(vec![7., 8.]),
+        )
+        .unwrap();
+        let rows: Vec<_> = (0..4097).map(|i| i % 2).collect();
+        let (output, stats) =
+            crate::test_support::allocation_stats(|| seq.select_rows(&rows).unwrap());
+        assert_eq!(output.len(), rows.len());
+        assert_eq!(output.point_at(4096), seq.point_at(0));
+        assert_eq!(stats.realloc_requests, 0);
+    }
+
     /// Honest exact-size iterators still size the reservation from the hint.
     #[test]
     fn select_honest_exact_size_matches_source() {

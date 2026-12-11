@@ -216,7 +216,7 @@ pub(crate) fn reconcile_arrow_epoch(
 /// remain packed until the final canonical array is published; unsupported or
 /// structurally non-packable batches use the explicit mixed lane.
 pub(crate) struct NativeArrowAccumulator {
-    classification: NativeArrowClassification,
+    classification: Arc<NativeArrowClassification>,
     namespace: Option<InputNamespace>,
     storage: Vec<NativeDecodedStorage>,
     srids: Vec<Option<NonZeroU32>>,
@@ -226,12 +226,12 @@ pub(crate) struct NativeArrowAccumulator {
 }
 
 impl NativeArrowAccumulator {
-    pub(crate) const fn new(
-        classification: NativeArrowClassification,
+    pub(crate) fn new<C: Into<Arc<NativeArrowClassification>>>(
+        classification: C,
         namespace: Option<InputNamespace>,
     ) -> Self {
         Self {
-            classification,
+            classification: classification.into(),
             namespace,
             storage: Vec::new(),
             srids: Vec::new(),
@@ -302,15 +302,7 @@ impl NativeArrowAccumulator {
         context: ArrowSourceContext,
     ) -> PyResult<PyGeometryArray> {
         let Self {
-            classification:
-                NativeArrowClassification {
-                    encoding,
-                    crs: metadata_crs,
-                    epoch: metadata_epoch,
-                    model,
-                    model_declared,
-                    ..
-                },
+            classification,
             namespace,
             storage,
             srids,
@@ -319,6 +311,11 @@ impl NativeArrowAccumulator {
             length,
             ..
         } = self;
+        let encoding = classification.encoding;
+        let metadata_crs = classification.crs.as_deref();
+        let metadata_epoch = classification.epoch;
+        let model = classification.model;
+        let model_declared = classification.model_declared;
         let (explicit_crs, explicit_epoch, explicit_model, complete_space, interior) = match context
         {
             ArrowSourceContext::Hints {
@@ -338,15 +335,12 @@ impl NativeArrowAccumulator {
         let crs = py.detach(|| -> PyResult<_> {
             // Check metadata compatibility before row-level EWKB SRIDs.
             wire_crs::guard_embedded_crs_conflict(
-                metadata_crs.as_deref(),
+                metadata_crs,
                 explicit_crs.as_ref().map(crate::Crs::as_str),
                 "GeoArrow CRS",
             )?;
-            let mut frame = SridFrameAdmission::new(
-                explicit_crs,
-                metadata_crs.as_deref().map(crs_arc),
-                namespace,
-            );
+            let mut frame =
+                SridFrameAdmission::new(explicit_crs, metadata_crs.map(crs_arc), namespace);
             let has_srids = encoding == GeometryEncoding::Wkb;
             let mut missing = missing_rows.iter().copied().peekable();
             let mut srids = srids.into_iter();
@@ -668,18 +662,21 @@ fn combine_packed_parts(
     }
 }
 
-/// The selected PyArrow value and its optional table field. These Python
-/// handles stay attached and are consumed only to enumerate/protocol-export
-/// batches; no handle enters native decoding.
-pub(crate) struct ArrowGeometryInput {
-    pub(crate) value: Py<PyAny>,
-    pub(crate) field: Option<Py<PyAny>>,
+/// A selected value and the classification admitted from its actual field or
+/// (for a standalone array) its type, before consuming any Arrow-C export.
+struct ArrowGeometryInput {
+    value: Py<PyAny>,
+    classification: NativeArrowClassification,
 }
 
-pub(crate) fn arrow_geometry_input(
-    _pa: &Bound<'_, PyModule>,
-    value: &Bound<'_, PyAny>,
-) -> PyResult<ArrowGeometryInput> {
+fn arrow_geometry_input(value: &Bound<'_, PyAny>) -> PyResult<ArrowGeometryInput> {
+    let input = |value: Bound<'_, PyAny>, field: Option<&Bound<'_, PyAny>>| {
+        let classification = metadata::arrow_classification_for_value(&value, field)?;
+        Ok(ArrowGeometryInput {
+            value: value.unbind(),
+            classification,
+        })
+    };
     if value
         .getattr_opt(pyo3::intern!(value.py(), "type"))?
         .is_some()
@@ -687,10 +684,7 @@ pub(crate) fn arrow_geometry_input(
             .getattr_opt(pyo3::intern!(value.py(), "chunks"))?
             .is_some()
     {
-        return Ok(ArrowGeometryInput {
-            value: value.clone().unbind(),
-            field: None,
-        });
+        return input(value.clone(), None);
     }
     let names = value
         .getattr_opt(pyo3::intern!(value.py(), "column_names"))?
@@ -706,6 +700,14 @@ pub(crate) fn arrow_geometry_input(
         ));
     }
     let schema = value.getattr_opt(pyo3::intern!(value.py(), "schema"))?;
+    let column_input = |index: usize| {
+        let column = value.call_method1(pyo3::intern!(value.py(), "column"), (index,))?;
+        let field = schema
+            .as_ref()
+            .map(|schema| schema.call_method1(pyo3::intern!(schema.py(), "field"), (index,)))
+            .transpose()?;
+        input(column, field.as_ref())
+    };
     let mut geometry_name_index = None;
     for (index, name) in names.iter().enumerate() {
         if name == "geometry" && geometry_name_index.replace(index).is_some() {
@@ -715,34 +717,16 @@ pub(crate) fn arrow_geometry_input(
         }
     }
     if let Some(index) = geometry_name_index {
-        return Ok(ArrowGeometryInput {
-            value: value
-                .call_method1(pyo3::intern!(value.py(), "column"), (index,))?
-                .unbind(),
-            field: schema
-                .as_ref()
-                .map(|schema| schema.call_method1(pyo3::intern!(schema.py(), "field"), (index,)))
-                .transpose()?
-                .map(Bound::unbind),
-        });
+        return column_input(index);
     }
     let mut geometry_column = None;
     for index in 0..names.len() {
-        let column = value.call_method1(pyo3::intern!(value.py(), "column"), (index,))?;
-        let field = schema
-            .as_ref()
-            .map(|schema| schema.call_method1(pyo3::intern!(schema.py(), "field"), (index,)))
-            .transpose()?;
-        if arrow_geometry_column_supported(&column, field.as_ref())? {
-            if geometry_column.is_some() {
-                return Err(PyTypeError::new_err(
-                    "Arrow table or record batch has multiple geometry-like columns; use table['geometry'] or select one column explicitly",
-                ));
-            }
-            geometry_column = Some(ArrowGeometryInput {
-                value: column.unbind(),
-                field: field.map(Bound::unbind),
-            });
+        if let Some(input) = probe_geometry(column_input(index), value.py())?
+            && geometry_column.replace(input).is_some()
+        {
+            return Err(PyTypeError::new_err(
+                "Arrow table or record batch has multiple geometry-like columns; use table['geometry'] or select one column explicitly",
+            ));
         }
     }
     geometry_column.ok_or_else(|| {
@@ -752,33 +736,67 @@ pub(crate) fn arrow_geometry_input(
     })
 }
 
-fn arrow_geometry_column_supported(
-    value: &Bound<'_, PyAny>,
-    field: Option<&Bound<'_, PyAny>>,
-) -> PyResult<bool> {
-    arrow_probe_type(
-        metadata::arrow_classification_for_value(value, field),
-        value.py(),
-    )
-}
-
-#[pyfunction(name = "_is_arrow_geometry")]
-#[pyo3(signature = (value, field = None))]
-fn is_arrow_geometry(value: &Bound<'_, PyAny>, field: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
-    arrow_geometry_column_supported(value, field)
-}
-
 /// Table autodetection treats an ordinary unsupported column as a negative
-/// classification, but provider failures and malformed metadata remain visible.
-fn arrow_probe_type<T>(result: PyResult<T>, py: Python<'_>) -> PyResult<bool> {
+/// classification, but malformed metadata remains visible.
+pub(super) fn probe_geometry<T>(result: PyResult<T>, py: Python<'_>) -> PyResult<Option<T>> {
     match result {
-        Ok(_) => Ok(true),
-        Err(error) if error.is_instance_of::<PyTypeError>(py) => Ok(false),
+        Ok(classification) => Ok(Some(classification)),
+        Err(error) if error.is_instance_of::<PyTypeError>(py) => Ok(None),
         Err(error) => Err(error),
     }
 }
 
-fn pyarrow_batch(
+/// An admitted geometry field, reusable across chunks of that field.
+#[pyclass(
+    name = "_ArrowGeometryDecoder",
+    module = "gometry._lib",
+    frozen,
+    immutable_type
+)]
+pub(crate) struct ArrowGeometryDecoder(Arc<NativeArrowClassification>);
+
+impl ArrowGeometryDecoder {
+    pub(crate) fn new(classification: NativeArrowClassification) -> Self {
+        Self(Arc::new(classification))
+    }
+}
+
+#[pymethods]
+impl ArrowGeometryDecoder {
+    #[pyo3(signature = (data, *, crs = None, srids = None, epoch = None, model = None, space = None, interior = None))]
+    fn decode(
+        &self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        crs: Option<&Bound<'_, PyAny>>,
+        srids: Option<&Bound<'_, PyAny>>,
+        epoch: Option<&Bound<'_, PyAny>>,
+        model: Option<&str>,
+        space: Option<&PySpace>,
+        interior: Option<&str>,
+    ) -> PyResult<PyGeometryArray> {
+        let namespace = wire_crs::parse_srid_namespace(srids)?;
+        let context = ArrowSourceContext::from_python(crs, epoch, model, space, interior)?;
+        decode_selected(py, data, Arc::clone(&self.0), context, namespace)
+    }
+}
+
+#[pyfunction(name = "_classify_arrow_field")]
+#[pyo3(signature = (field, *, required = false))]
+fn classify_arrow_field(
+    field: &Bound<'_, PyAny>,
+    required: bool,
+) -> PyResult<Option<ArrowGeometryDecoder>> {
+    let result = metadata::arrow_classification_for_value(field, Some(field));
+    let classification = if required {
+        Some(result?)
+    } else {
+        probe_geometry(result, field.py())?
+    };
+    Ok(classification.map(ArrowGeometryDecoder::new))
+}
+
+fn classified_arrow_batch(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
     classification: &NativeArrowClassification,
@@ -801,51 +819,54 @@ fn pyarrow_batch(
     Ok(batch)
 }
 
-fn decode_pyarrow_selected(
+fn decode_selected<C: Into<Arc<NativeArrowClassification>>>(
     py: Python<'_>,
     selected: &Bound<'_, PyAny>,
-    classification: NativeArrowClassification,
+    classification: C,
     context: ArrowSourceContext,
     namespace: Option<InputNamespace>,
 ) -> PyResult<PyGeometryArray> {
     let collect_namespace_srids = namespace.is_some();
     let mut accumulator = NativeArrowAccumulator::new(classification, namespace);
 
-    if let Some(chunks) = selected.getattr_opt(pyo3::intern!(py, "chunks"))? {
+    let chunks = if selected.cast_exact::<PyTuple>().is_ok() {
+        Some(selected.clone())
+    } else {
+        selected.getattr_opt(pyo3::intern!(py, "chunks"))?
+    };
+    if let Some(chunks) = chunks {
         for (index, chunk) in chunks.try_iter()?.enumerate() {
             let chunk = chunk?;
             crate::check_python_signals(py, index)?;
-            let batch = pyarrow_batch(py, &chunk, &accumulator.classification)?;
+            let batch = classified_arrow_batch(py, &chunk, &accumulator.classification)?;
             py.detach(|| accumulator.push_decoded(batch.decode(collect_namespace_srids)?))
                 .map_err(arrow_import_error)?;
         }
     } else {
-        let batch = pyarrow_batch(py, selected, &accumulator.classification)?;
+        let batch = classified_arrow_batch(py, selected, &accumulator.classification)?;
         py.detach(|| accumulator.push_decoded(batch.decode(collect_namespace_srids)?))
             .map_err(arrow_import_error)?;
     }
     accumulator.finish(py, context)
 }
 
-pub(crate) fn geometries_from_pyarrow(
+fn geometries_from_pyarrow(
     py: Python<'_>,
-    pa: &Bound<'_, PyModule>,
     value: &Bound<'_, PyAny>,
     context: ArrowSourceContext,
     namespace: Option<InputNamespace>,
 ) -> PyResult<Py<PyAny>> {
-    let input = arrow_geometry_input(pa, value)?;
-    let selected = input.value.bind(py);
-    let field = input.field.as_ref().map(|field| field.bind(py));
-    // Resolve both ExtensionType and field metadata before consuming any
-    // selected value's Arrow-C export.
-    let classification = metadata::arrow_classification_for_value(selected, field)?;
-    Ok(
-        decode_pyarrow_selected(py, selected, classification, context, namespace)?
-            .into_pyobject(py)?
-            .into_any()
-            .unbind(),
-    )
+    let input = arrow_geometry_input(value)?;
+    Ok(decode_selected(
+        py,
+        input.value.bind(py),
+        input.classification,
+        context,
+        namespace,
+    )?
+    .into_pyobject(py)?
+    .into_any()
+    .unbind())
 }
 
 #[pyfunction]
@@ -872,7 +893,7 @@ fn py_from_geoparquet_arrow(
         ));
     }
     let classification = layout.classification(embedded_crs, embedded_epoch, model);
-    let array = decode_pyarrow_selected(py, data, classification, context, None)?;
+    let array = decode_selected(py, data, classification, context, None)?;
     // GeoParquet restricts the geometry kinds even when metadata leaves the
     // type inventory unknown. That restriction does not apply to ordinary Arrow WKB.
     py.detach(|| array.reject_curves("GeoParquet"))?;
@@ -1030,13 +1051,13 @@ fn geometry_from_arrow(
     if let Some(pa) = loaded_pyarrow_module(py)? {
         match pyarrow_input_kind(&pa, data)? {
             Some(PyArrowInputKind::Container) => {
-                return geometries_from_pyarrow(py, &pa, data, context, namespace);
+                return geometries_from_pyarrow(py, data, context, namespace);
             },
             Some(PyArrowInputKind::Reader) => {
                 // Reader consumption and table construction are attached; the
                 // selected table column still enters the same C-export decoder.
                 let table = data.call_method0(pyo3::intern!(data.py(), "read_all"))?;
-                return geometries_from_pyarrow(py, &pa, &table, context, namespace);
+                return geometries_from_pyarrow(py, &table, context, namespace);
             },
             None => {},
         }
@@ -1100,7 +1121,7 @@ fn from_arrow_chunks(
             &capsules.get_item(0)?,
             &capsules.get_item(1)?,
         )?;
-        if classification != accumulator.classification {
+        if &classification != accumulator.classification.as_ref() {
             return Err(PyTypeError::new_err(
                 "Arrow geometry chunks have conflicting schemas or metadata",
             ));
@@ -1121,13 +1142,14 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m;
         geometry_from_arrow,
         from_arrow_chunks,
-        is_arrow_geometry,
+        classify_arrow_field,
         py_from_geoparquet_arrow,
         py_geoparquet_publication,
         metadata::py_parse_geoarrow_extension_metadata,
         metadata::py_parse_geoparquet_column_frame,
         metadata::py_admit_geoparquet_geometry_storage,
     );
+    m.add_class::<ArrowGeometryDecoder>()?;
     m.add_class::<metadata::GeoParquetColumnFrame>()?;
     m.add_class::<metadata::GeoParquetPhysicalLayout>()?;
     Ok(())

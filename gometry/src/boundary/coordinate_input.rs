@@ -19,8 +19,8 @@ use crate::py::errors::{GeometryError, InvalidGeometryError};
 use crate::py::numpy::reject_masked_array;
 use crate::{
     CoordSeq, PyBuffer, collect_py_iter_at_most_from_iter, collect_py_iter_exact,
-    collect_py_iter_exact_from_iter, collect_py_iter_from_iter, f64_scalar_named,
-    finite_coordinate_required, finite_f64_required, py_iter_or_error,
+    collect_py_iter_exact_from_iter, f64_scalar_named, finite_coordinate_required,
+    finite_f64_required, py_iter_or_error,
 };
 
 mod model;

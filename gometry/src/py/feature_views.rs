@@ -1592,13 +1592,17 @@ impl FeaturePropertyRows {
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let len = self.__len__(py)?;
-        let values = (0..len)
+        let values = (0..len.min(3))
             .map(|index| self.row(py, index))
             .collect::<PyResult<Vec<_>>>()?;
-        Ok(PyTuple::new(py, values)?
+        let preview = PyTuple::new(py, values)?
             .repr()?
             .to_string_lossy()
-            .into_owned())
+            .into_owned();
+        if len <= 3 && preview.len() <= 120 {
+            return Ok(preview);
+        }
+        Ok(format!("Properties(rows={len}, {preview:.120}, ...)"))
     }
 
     fn __richcmp__(

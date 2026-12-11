@@ -1,5 +1,6 @@
 use super::*;
 use crate::boundary::input::{f64_required_with, finite_coordinate_with};
+use crate::boundary::reserve::map_py_items;
 
 /// How a float input is admitted: coordinates are finite values from a
 /// scalar or one-dimensional column; parameters accept any float.
@@ -324,6 +325,15 @@ pub(crate) fn integer_values_exact(
     on_len: impl FnOnce(usize) -> PyErr,
 ) -> PyResult<Vec<i64>> {
     reject_masked_array(value)?;
+    if let Ok(tuple) = value.cast_exact::<pyo3::types::PyTuple>() {
+        return collect_py_iter_exact_from_iter(
+            value,
+            tuple.iter_borrowed().map(Ok),
+            expected,
+            |item| map_integer_item(&item, name),
+            on_len,
+        );
+    }
     collect_py_iter_exact(
         value,
         expected,
@@ -341,8 +351,11 @@ pub(crate) fn float_values(
     if let Some(buffer) = FloatBuffer::get(value, name, kind)? {
         return buffer.copy_column(py);
     }
-    let iter = py_iter_or_error(value, || not_a_float_iterable(name))?;
-    collect_py_iter_from_iter(value, iter, |item| kind.item(name, &item))
+    map_py_items(
+        value,
+        || not_a_float_iterable(name),
+        |item| kind.item(name, item),
+    )
 }
 
 /// Collect a value with a variable but finite arity. Reading at most

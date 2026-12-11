@@ -1471,19 +1471,24 @@ def _read_geoparquet(
                     names.append(selected_geometry)
                 with closing(tables(names)) as probe:
                     for sample in probe:
+                        refined = None
                         for name in list(unknown):
                             source = sample
                             if name != selected_geometry and rectangle is not None:
-                                from gometry import intersects
+                                if refined is None:
+                                    from gometry import intersects
 
-                                source = sample.filter(
-                                    pa.array(
-                                        intersects(
-                                            decode_geometry(sample, selected_geometry),
-                                            rectangle,
+                                    refined = sample.filter(
+                                        pa.array(
+                                            intersects(
+                                                decode_geometry(
+                                                    sample, selected_geometry
+                                                ),
+                                                rectangle,
+                                            )
                                         )
                                     )
-                                )
+                                source = refined
                             column = source[name]
                             if column.null_count < len(column):
                                 first = column.is_valid().index(True).as_py()

@@ -6,8 +6,7 @@ use super::{
     AdmittedArrowSchema, ArrowArray, ArrowReleaseGuard, ArrowSchema, Bound, CaptureLayout,
     GeometryEncoding, MovedArrowShell, NativeArrowBatch, NativeArrowClassification,
     NativeArrowImportError, NativeArrowLayout, NativeNode, PyAny, PyResult, PyTypeError,
-    WkbOffsetWidth, admitted, array_capsule_name, arrow,
-    classify_admitted_geometry_schema, decode, errors, frame, schema_capsule_name,
+    WkbOffsetWidth, admitted, arrow, classify_admitted_geometry_schema, decode, errors, frame,
 };
 
 /// Snapshot selected array subtree into owned `NativeNode` while shell is live.
@@ -60,14 +59,12 @@ pub(crate) fn native_arrow_batch_from_capsules_with_classification(
     array_capsule: &Bound<'_, PyAny>,
     classification: &NativeArrowClassification,
 ) -> PyResult<NativeArrowBatch> {
-    let schema_shell =
-        admitted::take_arrow_capsule::<ArrowSchema>(schema_capsule, schema_capsule_name())?;
+    let schema_shell = admitted::take_arrow_capsule::<ArrowSchema>(schema_capsule)?;
     // SAFETY: the moved schema shell pins the physical schema for capture only.
     let admitted_schema = unsafe { AdmittedArrowSchema::capture_geometry(&schema_shell) }?;
     drop(schema_shell);
     validate_direct_physical_schema(&admitted_schema, classification)?;
-    let array_shell =
-        admitted::take_arrow_capsule::<ArrowArray>(array_capsule, array_capsule_name())?;
+    let array_shell = admitted::take_arrow_capsule::<ArrowArray>(array_capsule)?;
     // SAFETY: only owned buffers escape this capture.
     let node = unsafe { capture_selected_node(&array_shell, &admitted_schema, None) }?;
     drop(array_shell);
@@ -106,15 +103,13 @@ pub(crate) fn native_arrow_batch_from_capsules(
     schema_capsule: &Bound<'_, PyAny>,
     array_capsule: &Bound<'_, PyAny>,
 ) -> PyResult<(NativeArrowBatch, NativeArrowClassification)> {
-    let schema_shell =
-        admitted::take_arrow_capsule::<ArrowSchema>(schema_capsule, schema_capsule_name())?;
+    let schema_shell = admitted::take_arrow_capsule::<ArrowSchema>(schema_capsule)?;
     // SAFETY: shell pins the schema tree through owned capture.
     let admitted_schema = unsafe { AdmittedArrowSchema::capture(&schema_shell) }?;
     drop(schema_shell);
     let classified = classify_admitted_geometry_schema(&admitted_schema)?;
     let (classification, struct_child) = NativeArrowClassification::from_schema(classified);
-    let array_shell =
-        admitted::take_arrow_capsule::<ArrowArray>(array_capsule, array_capsule_name())?;
+    let array_shell = admitted::take_arrow_capsule::<ArrowArray>(array_capsule)?;
     // SAFETY: only the owned node escapes.
     let node = unsafe { capture_selected_node(&array_shell, &admitted_schema, struct_child) }?;
     drop(array_shell);

@@ -385,3 +385,85 @@ def test_optional_exports_are_eager_facade_bindings() -> None:
     assert set(names) <= set(dir(gm))
     assert set(names) <= set(gm.__all__)
     assert set(names) <= vars(gm).keys()
+
+
+def _run_without_pyarrow(script: str) -> None:
+    blocker = """
+        import importlib.abc
+        import sys
+
+        class BlockPyArrow(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname == 'pyarrow' or fullname.startswith('pyarrow.'):
+                    raise AssertionError('pyarrow import attempted')
+                return None
+
+        assert 'pyarrow' not in sys.modules
+        sys.meta_path.insert(0, BlockPyArrow())
+    """
+    _run_isolated(textwrap.dedent(blocker) + textwrap.dedent(script))
+
+
+def test_arrow_c_array_import_does_not_import_pyarrow() -> None:
+    _run_without_pyarrow(
+        """
+        import gometry as gm
+
+        class CapsuleArrayOnly:
+            def __init__(self, schema, array):
+                self._schema = schema
+                self._array = array
+
+            def __arrow_c_array__(self, requested_schema=None):
+                return self._schema, self._array
+
+        values = gm.points([0.0, 1.0], [2.0, 3.0], space=gm.Space(crs=4326, epoch=2020.0))
+        restored = gm.from_arrow(CapsuleArrayOnly(*values.__arrow_c_array__()))
+        assert restored.space == values.space
+        assert restored.to_wkt() == ['POINT (0 2)', 'POINT (1 3)']
+        """
+    )
+
+
+def test_arrow_c_provider_shape_attributes_do_not_import_pyarrow() -> None:
+    _run_without_pyarrow(
+        """
+        import gometry as gm
+
+        class Provider:
+            type = object()
+
+            def __init__(self, source):
+                self._source = source
+
+            def __arrow_c_array__(self, requested_schema=None):
+                return self._source.__arrow_c_array__(requested_schema)
+
+        values = gm.points([0.0, 1.0], [2.0, 3.0], space=gm.Space(crs=4326, epoch=2020.0))
+        restored = gm.from_arrow(Provider(values))
+        assert restored.space == values.space
+        assert restored.to_wkt() == ['POINT (0 2)', 'POINT (1 3)']
+        """
+    )
+
+
+def test_gometry_arrow_provider_import_does_not_import_pyarrow() -> None:
+    _run_without_pyarrow(
+        """
+        import gometry as gm
+
+        values = gm.points([0.0, 1.0], [2.0, 3.0], space=gm.Space(crs=4326, epoch=2020.0))
+        try:
+            gm.from_arrow(values)
+        except TypeError as exc:
+            assert 'already decoded' in str(exc)
+        else:
+            raise AssertionError('from_arrow(GeometryArray) should raise TypeError')
+        try:
+            gm.from_arrow(object())
+        except TypeError as exc:
+            assert 'expected a GeoArrow-encoded Arrow' in str(exc)
+        else:
+            raise AssertionError('from_arrow(object()) should raise TypeError')
+        """
+    )

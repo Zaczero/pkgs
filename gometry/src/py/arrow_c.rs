@@ -11,7 +11,7 @@ use std::sync::Arc;
 use pyo3::exceptions::PyOverflowError;
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyTuple};
+use pyo3::types::{PyAny, PyCapsule, PyTuple};
 
 use crate::geometry::{CoordSeq, CoordinateAxes};
 use crate::py::errors;
@@ -104,6 +104,7 @@ impl NativeArrowExportError {
     }
 }
 
+#[derive(Default)]
 #[repr(C)]
 pub(crate) struct ArrowSchema {
     format: *const c_char,
@@ -117,6 +118,7 @@ pub(crate) struct ArrowSchema {
     private_data: *mut c_void,
 }
 
+#[derive(Default)]
 #[repr(C)]
 pub(crate) struct ArrowArray {
     length: i64,
@@ -131,6 +133,7 @@ pub(crate) struct ArrowArray {
     private_data: *mut c_void,
 }
 
+#[derive(Default)]
 #[repr(C)]
 pub(crate) struct ArrowArrayStream {
     get_schema: Option<unsafe extern "C" fn(*mut Self, *mut ArrowSchema) -> c_int>,
@@ -178,12 +181,20 @@ impl SchemaNode {
         &self,
         requested_schema: &Bound<'_, PyAny>,
     ) -> PyResult<Option<bool>> {
-        let matched = admitted::with_borrowed_schema_capsule(requested_schema, |schema| {
-            // SAFETY: the borrowed capsule remains alive and unreleased under
-            // `ARROW_CAPSULE_LOCK` for the duration of this pure-C comparison.
-            unsafe { self.matches_schema_node(schema, true) }
-        })?;
-        Ok(matched.flatten())
+        let Ok(capsule) = requested_schema.cast::<PyCapsule>() else {
+            return Ok(None);
+        };
+        // SAFETY: the named Arrow capsule pins the schema and its children. The
+        // comparison reads only native data and returns an owned result or error.
+        let matched = unsafe {
+            pyo3_extra::capsule::read_if_live(
+                capsule,
+                ArrowSchema::NAME,
+                ArrowSchema::is_live,
+                |schema| self.matches_schema_node(schema, true),
+            )
+        };
+        Ok(matched.transpose()?.flatten())
     }
 
     /// Compare every schema field and metadata entry against an exported node.
@@ -196,7 +207,7 @@ impl SchemaNode {
         &self,
         schema: &ArrowSchema,
         allow_missing_extension_metadata: bool,
-    ) -> PyResult<Option<bool>> {
+    ) -> Result<Option<bool>, import::NegativeMetadataLength> {
         if !c_schema_string_matches(schema.format, self.format)
             || !c_schema_string_matches(schema.name, self.name)
             || schema.flags
@@ -302,24 +313,22 @@ pub(crate) struct ExportedArray {
     array: GometryArrowArray,
 }
 
+#[cfg(test)]
 pub(crate) const fn schema_capsule_name() -> *const c_char {
-    c"arrow_schema".as_ptr()
+    ArrowSchema::NAME.as_ptr()
 }
 
 pub(crate) const fn used_schema_capsule_name() -> *const c_char {
     c"used_arrow_schema".as_ptr()
 }
 
+#[cfg(test)]
 pub(crate) const fn array_capsule_name() -> *const c_char {
-    c"arrow_array".as_ptr()
+    ArrowArray::NAME.as_ptr()
 }
 
 pub(crate) const fn used_array_capsule_name() -> *const c_char {
     c"used_arrow_array".as_ptr()
-}
-
-pub(crate) const fn stream_capsule_name() -> *const c_char {
-    c"arrow_array_stream".as_ptr()
 }
 
 pub(crate) const fn used_stream_capsule_name() -> *const c_char {

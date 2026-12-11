@@ -79,7 +79,7 @@ extra:
     logo: assets/logo.svg
     tagline: Geospatial computing for Python
   browser_python:
-    build: [bun, run, 'docs:wasm']
+    build: [bun, run, ./gometry/tools/wasm.ts]
     packages: [numpy]
     optional_packages: [pandas, pyarrow, polars, geopandas, scikit-learn]
     import_hints:

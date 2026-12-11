@@ -527,6 +527,45 @@ class _RowIndex:
         return 0
 
 
+class _CoverIndex:
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def __index__(self) -> int:
+        return self.value
+
+
+cover_depth: SupportsIndex = _CoverIndex(4)
+cover_budget: SupportsIndex = _CoverIndex(100)
+assert_type(
+    gm.h3_cover(GEOGRAPHIC_POINT, cover_depth, max_cells=cover_budget),
+    gm.CellArray[gm.H3Cell],
+)
+assert_type(
+    gm.geohash_cover(GEOGRAPHIC_POINT, cover_depth, max_cells=cover_budget),
+    gm.CellArray[gm.GeohashCell],
+)
+assert_type(
+    gm.tile_cover(GEOGRAPHIC_POINTS, cover_depth, max_cells=cover_budget),
+    gm.ListArray[gm.CellArray[gm.Tile] | None],
+)
+assert_type(
+    gm.s2_cover(GEOGRAPHIC_POINT, level=cover_depth, max_cells=cover_budget),
+    gm.CellArray[gm.S2Cell],
+)
+assert_type(
+    gm.s2_cover(
+        GEOGRAPHIC_POINT,
+        target_cells=_CoverIndex(8),
+        min_level=cover_depth,
+        max_level=cover_depth,
+        level_mod=1,
+        max_cells=cover_budget,
+    ),
+    gm.CellArray[gm.S2Cell],
+)
+
+
 row_index: SupportsIndex = _RowIndex()
 assert_type(POINTS[[row_index]], gm.GeometryArray[gm.Point])
 integer_index_0d: np.ndarray[tuple[()], np.dtype[np.int64]] = np.array(

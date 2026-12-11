@@ -42,7 +42,35 @@ LIBTIFF_PIN = ROOT.parent / 'vendor' / 'libtiff' / 'libtiff.pin'
 LIBTIFF_COMMIT = 'd01a94be176f5f6a87f7ee1c0b32e65416aa2b4d'
 LIBTIFF_VERSION = '4.7.2'
 REGISTRY_SOURCE = 'registry+https://github.com/rust-lang/crates.io-index'
-MATURIN_VERSION = '1.15.0'
+
+
+def _maturin_requirement(root: Path) -> str:
+    project = tomllib.loads((root / 'pyproject.toml').read_text(encoding='utf-8'))
+    requirements = [
+        item
+        for item in project['build-system']['requires']
+        if item.startswith('maturin')
+    ]
+    if len(requirements) != 1 or not re.fullmatch(
+        r'maturin==[0-9]+(?:\.[0-9]+)+', requirements[0]
+    ):
+        raise AssertionError('Gometry [build-system] must pin an exact Maturin version')
+    (requirement,) = requirements
+    for group, dependencies in project.get('dependency-groups', {}).items():
+        for item in dependencies:
+            if (
+                isinstance(item, str)
+                and item.startswith('maturin')
+                and item != requirement
+            ):
+                raise AssertionError(
+                    f'Gometry dependency group {group} must use {requirement}'
+                )
+    return requirement
+
+
+MATURIN_REQUIREMENT = _maturin_requirement(ROOT)
+MATURIN_VERSION = MATURIN_REQUIREMENT.split('==', maxsplit=1)[1]
 RELEASE_PROFILE = 'release-dist'
 RELEASE_MATURIN_ARGS = f'--locked --profile {RELEASE_PROFILE}'
 SOURCE_INPUTS_FORMAT = 'sha256-path-nul-content-nul-v1'
@@ -143,6 +171,7 @@ def _sha256_bytes(value: bytes) -> str:
 
 
 def _maturin_command(root: Path = ROOT) -> list[str]:
+    version = _maturin_requirement(root).split('==', maxsplit=1)[1]
     candidates = [Path(sys.executable).with_name('maturin')]
     if executable := shutil.which('maturin'):
         candidates.append(Path(executable))
@@ -156,13 +185,10 @@ def _maturin_command(root: Path = ROOT) -> list[str]:
             capture_output=True,
             text=True,
         )
-        if (
-            result.returncode == 0
-            and result.stdout.strip() == f'maturin {MATURIN_VERSION}'
-        ):
+        if result.returncode == 0 and result.stdout.strip() == f'maturin {version}':
             return [str(executable)]
     raise AssertionError(
-        f'maturin {MATURIN_VERSION} must already be available on the selected '
+        f'maturin {version} must already be available on the selected '
         'interpreter or PATH; install it through the project environment setup'
     )
 

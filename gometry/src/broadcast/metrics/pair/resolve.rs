@@ -1,8 +1,8 @@
 use std::sync::OnceLock;
 
 use super::{
-    DistanceUnit, GeographicFrame, MetricOp, PreparedPlan, PyGeometry, PyResult, Shape,
-    SourceArcContext, Space, TopologyDomain, crs, validate_lonlat_shape,
+    DistanceUnit, GeographicFrame, MetricOp, PreparedPlan, Shape, SourceArcContext, Space,
+    TopologyDomain, crs,
 };
 #[cfg(test)]
 use crate::test_support::binary_dispatch_counters;
@@ -235,77 +235,5 @@ pub(crate) fn resolve_metric_3d(
             )))
         },
         Some(DistanceUnit::Meters) => Ok(crs::MetricModel::Planar { to_metre }),
-    }
-}
-
-/// Resolve a shape to validated WGS84 lon/lat under its frame: CRS-free and
-/// WGS84 inputs borrow straight through, any other CRS reprojects. The
-/// shape-level seam behind [`lonlat_shape`] — array lanes call it row by row
-/// without materializing wrappers.
-fn lonlat_shape_under<'a>(
-    shape: &'a Shape,
-    crs: Option<&str>,
-) -> crate::error::Result<std::borrow::Cow<'a, Shape>> {
-    let resolved = match crs.filter(|crs| !crs::is_wgs84_lonlat(crs)) {
-        Some(crs) => std::borrow::Cow::Owned(crs::transform(shape, crs, "EPSG:4326")?),
-        None => std::borrow::Cow::Borrowed(shape),
-    };
-    validate_lonlat_shape(&resolved)?;
-    Ok(resolved)
-}
-
-pub(crate) fn lonlat_shape(geometry: &PyGeometry) -> PyResult<Shape> {
-    Ok(lonlat_shape_under(geometry.shape.shape(), geometry.crs_str())?.into_owned())
-}
-
-#[cfg(test)]
-mod lonlat_shape_under_tests {
-    use super::lonlat_shape_under;
-    use crate::crs::CrsError;
-    use crate::error::ErrorKind;
-    use crate::geometry::{GeometryErrorKind, Point, Shape};
-
-    #[rstest::rstest]
-    #[case::none(None)]
-    #[case::some_epsg_4326(Some("EPSG:4326"))]
-    fn domain_error_is_native_result(#[case] crs: Option<&'static str>) {
-        let shape = Shape::Point(Point::new_raw_xy(0.0, 95.0));
-
-        let error = lonlat_shape_under(&shape, crs).expect_err("out of domain");
-        assert!(matches!(
-            error.kind(),
-            ErrorKind::Geometry(GeometryErrorKind::Invalid(_))
-        ));
-        let message = error.to_string();
-        assert!(
-            message.contains("invalid longitude/latitude (0, 95)"),
-            "{message}"
-        );
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn nad83_transform_error_precedes_lonlat_domain_validation() {
-        let shape = Shape::Point(Point::new_raw_xy(0.0, 95.0));
-        let direct_error = crate::crs::transform(&shape, "EPSG:4269", "EPSG:4326")
-            .expect_err("transformation rejects the source latitude");
-        let adapter_error = lonlat_shape_under(&shape, Some("EPSG:4269"))
-            .expect_err("the adapter preserves the transformation failure");
-        for error in [direct_error, adapter_error] {
-            assert!(
-                matches!(
-                error.kind(),
-                ErrorKind::Crs(CrsError::Transform {
-                    from,
-                    to,
-                    message,
-                    ..
-                }) if from.as_ref() == "EPSG:4269"
-                    && to.as_ref() == "EPSG:4326"
-                    && message.as_ref() == "projection failed: latitude 9.5e1 is outside the geographic coordinate domain"
-                ),
-                "expected the original transform context and latitude cause, got {error}"
-            );
-        }
     }
 }

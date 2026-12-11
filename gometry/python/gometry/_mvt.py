@@ -35,6 +35,7 @@ from gometry._lib import (
     _mvt_layer_payload,
     _mvt_prepare_grid,
     _mvt_validate_inputs,
+    _MVTCommandRows,
     _MVTCoverageSource,
     _MVTLayerPayload,
     _MVTOriginalSource,
@@ -59,6 +60,16 @@ from gometry._vector_tile import (
 _MVTScalar: TypeAlias = str | bool | int | float | None
 _MVTFeatures: TypeAlias = Features[Geometry, _MVTScalar, int]
 _Ordinary: TypeAlias = Features | Iterable[Features]
+_CommandBatch: TypeAlias = tuple[
+    _MVTCommandRows, _FeaturePropertyRows, Sequence[int | None]
+]
+_EncodeSpec: TypeAlias = (
+    tuple[str, _MVTLayerPayload]
+    | tuple[str, int, Iterable[_CommandBatch]]
+    | tuple[
+        str, GeometryArray[Geometry | None], _FeaturePropertyRows, Sequence[Any], int
+    ]
+)
 
 
 def _outward(value: Fraction, *, upper: bool) -> float:
@@ -670,43 +681,85 @@ def mvt_prepare(
     of missing or empty geometries. ``drop_zm=True`` permits Z/M loss in the tile;
     physical source Z still participates in coordinate conversion.
     """
+    target = _prepare_target(tile, frame)
+    if isinstance(features, MVTSource):
+        if options:
+            raise TypeError('an MVTSource owns its preparation settings')
+        policy = features._policy
+    else:
+        policy = _policy(**options)
+    if isinstance(features, (Features, MVTSource)):
+        prepared = _prepare_batch(features, tile, frame, target, 0, policy)
+    else:
+        parts = []
+        for batch, row_offset in _ordinary_batches(features):
+            part = _prepare_batch(batch, tile, frame, target, row_offset, policy)
+            if len(part):
+                parts.append(_compact_features(part))
+        prepared = _concatenate_features(parts)
+    return MVTLayer._from_decoded(prepared, policy.extent)
+
+
+def _prepare_target(tile: Tile | None, frame: TileBounds | None) -> Space:
     if (tile is None) == (frame is None):
         raise TypeError('choose exactly one tile or frame')
-    if tile is not None and not isinstance(tile, Tile):
-        raise TypeError('tile must be a Tile')
-    if frame is not None and not isinstance(frame, TileBounds):
+    if tile is not None:
+        if not isinstance(tile, Tile):
+            raise TypeError('tile must be a Tile')
+        return Space(crs=3857, model='planar')
+    if not isinstance(frame, TileBounds):
         raise TypeError('frame must be a TileBounds')
-    target = (
-        Space(crs=3857, model='planar')
-        if tile is not None
-        else cast('TileBounds', frame).space
-    )
-    if not isinstance(features, (Features, MVTSource)):
-        policy = _policy(**options)
-        parts = []
-        row_offset = 0
-        for batch in features:
-            if not isinstance(batch, Features):
-                raise TypeError('feature batches must contain Features')
-            prepared_batch = _prepare_layer(
-                batch, tile, frame, target, row_offset, **options
-            ).features
-            if len(prepared_batch):
-                parts.append(_compact_features(prepared_batch))
-            row_offset += len(batch)
-        return MVTLayer._from_decoded(_concatenate_features(parts), policy.extent)
-    return _prepare_layer(features, tile, frame, target, 0, **options)
+    return frame.space
 
 
-def _prepare_layer(
+def _ordinary_batches(
+    features: _Ordinary,
+) -> Generator[tuple[Features, int], None, None]:
+    row_offset = 0
+    for batch in (features,) if isinstance(features, Features) else features:
+        if not isinstance(batch, Features):
+            raise TypeError('feature batches must contain Features')
+        yield batch, row_offset
+        row_offset += len(batch)
+
+
+@overload
+def _prepare_batch(
     features: Features | MVTSource,
     tile: Tile | None,
     frame: TileBounds | None,
     target: Space,
     row_offset: int,
-    **options: Unpack[PrepareOptions],
-) -> MVTLayer:
-    """Prepare one batch, retaining global diagnostics and local row selectors."""
+    policy: _Policy,
+    *,
+    commands: Literal[False] = False,
+) -> Features: ...
+
+
+@overload
+def _prepare_batch(
+    features: Features | MVTSource,
+    tile: Tile | None,
+    frame: TileBounds | None,
+    target: Space,
+    row_offset: int,
+    policy: _Policy,
+    *,
+    commands: Literal[True],
+) -> _CommandBatch: ...
+
+
+def _prepare_batch(
+    features: Features | MVTSource,
+    tile: Tile | None,
+    frame: TileBounds | None,
+    target: Space,
+    row_offset: int,
+    policy: _Policy,
+    *,
+    commands: bool = False,
+) -> Features | _CommandBatch:
+    """Send admitted rows to either the local-geometry or wire-command sink."""
     direct_target = None
     native_sources: (
         GeometryArray[Geometry | None]
@@ -714,11 +767,7 @@ def _prepare_layer(
         | _MVTCoverageSource
     )
     if isinstance(features, MVTSource):
-        if options:
-            raise TypeError('an MVTSource owns its preparation settings')
-        source = features
-        policy = source._policy
-        data = source._data
+        data = features._data
         data.target_space._validate_compatible(target, 'mvt_prepare')
         native_sources = data.sources
         properties = data.properties
@@ -727,7 +776,6 @@ def _prepare_layer(
         arrow_schema = data.arrow_schema
         geometry_column = data.geometry_column
     else:
-        policy = _policy(**options)
         if tile is not None:
             _validate_features(
                 features, drop_zm=policy.drop_zm, coverage=False, row_offset=row_offset
@@ -753,7 +801,7 @@ def _prepare_layer(
     encoded_buffer = policy.buffer.to_bytes(
         (policy.buffer.bit_length() + 7) // 8, 'little'
     )
-    prepared, selected = _mvt_prepare_grid(
+    grid_args = (
         native_sources,
         bounds,
         tile_address,
@@ -766,8 +814,11 @@ def _prepare_layer(
         row_offset,
         direct_target,
     )
+    if commands:
+        return _mvt_prepare_grid(*grid_args, commands=True), properties, ids
+    prepared, selected = _mvt_prepare_grid(*grid_args)
     selected_rows = tuple(selected)
-    selected_features = Features._from_property_rows(
+    return Features._from_property_rows(
         prepared,
         properties._take(selected_rows),
         tuple(ids[row] for row in selected_rows),
@@ -775,7 +826,6 @@ def _prepare_layer(
         arrow_schema,
         geometry_column,
     )
-    return MVTLayer._from_decoded(selected_features, policy.extent)
 
 
 @overload
@@ -1082,18 +1132,19 @@ def to_mvt(
         )
     if options and any(isinstance(value, MVTSource) for value in layers.values()):
         raise TypeError('source layers do not accept common preparation settings')
-    specs: list[
-        tuple[str, _MVTLayerPayload]
-        | tuple[
-            str,
-            GeometryArray[Geometry | None],
-            _FeaturePropertyRows,
-            Sequence[Any],
-            int,
-        ]
-    ] = []
+    return _mvt_encode_layers(_tile_layer_specs(layers.items(), tile, frame, options))
+
+
+def _tile_layer_specs(
+    layers: Iterable[tuple[str, MVTLayer | MVTSource | _Ordinary]],
+    tile: Tile | None,
+    frame: TileBounds | None,
+    options: Mapping[str, Any],
+) -> Generator[_EncodeSpec, None, None]:
     seen = set()
-    for name, value in layers.items():
+    target = None
+    ordinary_policy = None
+    for name, value in layers:
         if not isinstance(name, str):
             raise TypeError('layers must map string names to feature inputs')
         if name in seen:
@@ -1102,33 +1153,48 @@ def to_mvt(
         if isinstance(value, MVTLayer):
             if tile is not None or frame is not None or options:
                 raise TypeError('local MVT layers do not accept preparation settings')
-        elif isinstance(value, MVTSource):
-            if tile is not None and frame is None:
-                value = mvt_prepare(value, tile=tile)
-            elif frame is not None and tile is None:
-                value = mvt_prepare(value, frame=frame)
+            if type(value) is MVTLayer and value._payload is not None:
+                yield name, value._payload
             else:
-                raise TypeError('choose exactly one tile or frame')
-        elif tile is not None and frame is None:
-            value = mvt_prepare(value, tile=tile, **options)
-        elif frame is not None and tile is None:
-            value = mvt_prepare(value, frame=frame, **options)
-        else:
-            raise TypeError('choose exactly one tile or frame')
-        if type(value) is MVTLayer and value._payload is not None:
-            specs.append((name, value._payload))
+                features = value.features
+                yield (
+                    name,
+                    features.geometries,
+                    features._properties,
+                    features.ids,
+                    value.extent,
+                )
             continue
-        features = value.features
-        specs.append(
-            (
+        if target is None:
+            target = _prepare_target(tile, frame)
+        if isinstance(value, MVTSource):
+            policy = value._policy
+            yield (
                 name,
-                features.geometries,
-                features._properties,
-                features.ids,
-                value.extent,
+                policy.extent,
+                (_prepare_batch(value, tile, frame, target, 0, policy, commands=True),),
             )
+        else:
+            if ordinary_policy is None:
+                ordinary_policy = _policy(**options)
+            yield (
+                name,
+                ordinary_policy.extent,
+                _command_batches(value, tile, frame, target, ordinary_policy),
+            )
+
+
+def _command_batches(
+    features: _Ordinary,
+    tile: Tile | None,
+    frame: TileBounds | None,
+    target: Space,
+    policy: _Policy,
+) -> Generator[_CommandBatch, None, None]:
+    for batch, row_offset in _ordinary_batches(features):
+        yield _prepare_batch(
+            batch, tile, frame, target, row_offset, policy, commands=True
         )
-    return _mvt_encode_layers(specs)
 
 
 def _tile_block_regions(
@@ -1297,11 +1363,11 @@ def mvt_tiles(
                 yield from visit(zoom, xmin, xmax, middle + 1, ymax)
             else:
                 tile = Tile(x=xmin, y=ymin, zoom=zoom)
-                prepared = {
-                    name: mvt_prepare(source, tile=tile) for name, source in layers
-                }
-                if any(len(layer.features) for layer in prepared.values()):
-                    yield tile, to_mvt(prepared)
+                encoded = _mvt_encode_layers(
+                    _tile_layer_specs(layers, tile, None, {}), skip_empty=True
+                )
+                if encoded:
+                    yield tile, encoded
 
         for zoom in range(low, high + 1):
             yield from visit(zoom, 0, (1 << zoom) - 1, 0, (1 << zoom) - 1)

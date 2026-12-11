@@ -14,6 +14,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyString;
 
 use crate::boundary::buffer_endian::{buffer_item_count, try_typed_buffer};
+use crate::boundary::reserve::map_py_items;
 use crate::py::cells::copy_numeric_ids;
 use crate::py::errors::{ParseFormat, parse_error};
 use crate::py::numpy::{reject_masked_array, require_aligned_numpy};
@@ -218,8 +219,11 @@ pub(super) fn collect_h3_index_ids<I: H3Index>(
         validate_h3_index_ids::<I>(&values)?;
         return Ok(values);
     }
-    let iter = crate::py_iter_or_error(ids, || PyTypeError::new_err(I::ARRAY_TYPE_ERROR))?;
-    crate::collect_py_iter_from_iter(ids, iter, |item| parse(&item).map(H3Index::id))
+    map_py_items(
+        ids,
+        || PyTypeError::new_err(I::ARRAY_TYPE_ERROR),
+        |item| parse(item).map(H3Index::id),
+    )
 }
 
 #[cfg(test)]

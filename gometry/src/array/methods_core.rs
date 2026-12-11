@@ -329,33 +329,19 @@ impl PyGeometryArray {
         if self.has_m() {
             return Err(crate::PyTypeError::new_err(crate::io::GEOJSON_M_ERROR));
         }
-        let array = self.clone();
         let domain = self.geojson_output_domain()?;
-        let geometry_texts = py
-            .detach(move || {
-                let mut texts: Vec<Option<String>> = Vec::with_capacity(array.len());
-                for row in array.row_operation().rows_with_missing(|| ()) {
-                    let text =
-                        match row {
-                            ArrayRow::Missing { .. } => None,
-                            ArrayRow::Present(row) => Some(row.row().try_with_shape(|shape| {
-                                crate::io::to_geojson_string(shape, domain)
-                            })?),
-                        };
-                    texts.push(text);
-                }
-                Ok::<_, crate::error::Error>(texts)
-            })
-            .map_err(crate::PyErr::from)?;
         let features = PyList::empty(py);
-        for (row, text) in geometry_texts.iter().enumerate() {
+        for (row, value) in self.row_operation().rows_with_missing(|| ()).enumerate() {
             let feature = PyDict::new(py);
             feature.set_item("type", "Feature")?;
             feature.set_item("id", row)?;
             feature.set_item("properties", PyDict::new(py))?;
-            let geometry = match text {
-                Some(text) => crate::boundary::json_text_to_py(py, text)?.into_bound(py),
-                None => py.None().into_bound(py),
+            let geometry = match value {
+                ArrayRow::Missing { .. } => py.None().into_bound(py),
+                ArrayRow::Present(row) => row
+                    .row()
+                    .try_with_shape(|shape| crate::boundary::geojson_mapping(py, shape, domain))?
+                    .into_any(),
             };
             feature.set_item("geometry", geometry)?;
             features.append(feature)?;
