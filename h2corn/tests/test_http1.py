@@ -749,25 +749,34 @@ async def test_http1_pathsend_replaces_wrong_content_length(tmp_path: Path) -> N
     assert trailers == []
 
 
-async def test_http1_pathsend_rejects_directory_with_403(tmp_path: Path) -> None:
+@pytest.mark.parametrize(('method', 'content_length'), [('GET', b'0'), ('HEAD', None)])
+async def test_http1_pathsend_rejects_directory_with_403(
+    tmp_path: Path, method: str, content_length: bytes | None
+) -> None:
     dir_path = tmp_path / 'not-a-file'
     dir_path.mkdir()
 
     async def app(scope, receive, send):
-        await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+        await send({
+            'type': 'http.response.start',
+            'status': 200,
+            'headers': [(b'content-length', b'7')],
+        })
         await send({'type': 'http.response.pathsend', 'path': str(dir_path)})
 
     config = Config(port=0)
     async with running_server(app, config) as server:
-        status, _headers, body, trailers = await asyncio.wait_for(
+        status, headers, body, trailers = await asyncio.wait_for(
             http1_request(
                 port=server_port(server),
-                request=f'GET / HTTP/1.1\r\nHost: 127.0.0.1:{server_port(server)}\r\n\r\n'.encode(),
+                request=f'{method} / HTTP/1.1\r\nHost: x\r\n\r\n'.encode(),
+                head_only=method == 'HEAD',
             ),
             timeout=5,
         )
 
     assert status == 403
+    assert headers.get(b'content-length') == content_length
     assert body == b''
     assert trailers == []
 
@@ -2182,18 +2191,25 @@ async def test_head_with_trailers_writes_no_body_framing() -> None:
 
 
 @pytest.mark.parametrize(
-    ('method', 'status', 'content_length'),
-    [('HEAD', 200, b'8'), ('GET', 204, None), ('GET', 304, b'8')],
+    ('method', 'status', 'target', 'expected_status', 'content_length'),
+    [
+        ('HEAD', 200, 'file', 200, b'8'),
+        ('HEAD', 200, 'missing', 404, None),
+        ('HEAD', 200, '.', 403, None),
+        ('GET', 204, 'file', 204, None),
+        ('GET', 304, 'file', 304, b'8'),
+    ],
 )
 async def test_suppressed_pathsend_with_trailers_writes_no_body_framing(
     tmp_path: Path,
     method: str,
     status: int,
+    target: str,
+    expected_status: int,
     content_length: bytes | None,
 ) -> None:
-    file_path = tmp_path / 'head-pathsend.txt'
     payload = b'pathsend'
-    file_path.write_bytes(payload)
+    (tmp_path / 'file').write_bytes(payload)
 
     async def app(scope, receive, send):
         if scope['path'] == '/second':
@@ -2206,7 +2222,7 @@ async def test_suppressed_pathsend_with_trailers_writes_no_body_framing(
             'headers': [(b'trailer', b'x-finished')],
             'trailers': True,
         })
-        await send({'type': 'http.response.pathsend', 'path': str(file_path)})
+        await send({'type': 'http.response.pathsend', 'path': str(tmp_path / target)})
         await send({
             'type': 'http.response.trailers',
             'headers': [(b'x-finished', b'yes')],
@@ -2240,7 +2256,7 @@ async def test_suppressed_pathsend_with_trailers_writes_no_body_framing(
             with suppress(OSError):
                 await writer.wait_closed()
 
-    assert (head_status, head_body, head_trailers) == (status, b'', [])
+    assert (head_status, head_body, head_trailers) == (expected_status, b'', [])
     assert head_headers.get(b'content-length') == content_length
     assert b'transfer-encoding' not in head_headers
     assert (get_status, get_body) == (200, payload)

@@ -1635,15 +1635,23 @@ async def test_h2_head_pathsend_synthesizes_content_length_and_keeps_empty_body(
 
 
 @pytest.mark.parametrize(
-    ('method', 'response_status'), [('HEAD', 200), ('GET', 204), ('GET', 304)]
+    ('method', 'response_status', 'target', 'expected_status'),
+    [
+        ('HEAD', 200, 'file', 200),
+        ('HEAD', 200, 'missing', 404),
+        ('HEAD', 200, '.', 403),
+        ('GET', 204, 'file', 204),
+        ('GET', 304, 'file', 304),
+    ],
 )
 async def test_h2_suppressed_pathsend_discards_declared_trailers(
     tmp_path: Path,
     method: str,
     response_status: int,
+    target: str,
+    expected_status: int,
 ) -> None:
-    file_path = tmp_path / 'head-h2-pathsend-trailers.txt'
-    file_path.write_bytes(b'hidden')
+    (tmp_path / 'file').write_bytes(b'hidden')
 
     async def app(scope, receive, send):
         await send({
@@ -1652,7 +1660,7 @@ async def test_h2_suppressed_pathsend_discards_declared_trailers(
             'headers': [(b'trailer', b'x-finished')],
             'trailers': True,
         })
-        await send({'type': 'http.response.pathsend', 'path': str(file_path)})
+        await send({'type': 'http.response.pathsend', 'path': str(tmp_path / target)})
         await send({
             'type': 'http.response.trailers',
             'headers': [(b'x-finished', b'yes')],
@@ -1668,7 +1676,7 @@ async def test_h2_suppressed_pathsend_discards_declared_trailers(
             timeout=5,
         )
 
-    assert status == response_status
+    assert status == expected_status
     assert body == b''
     assert trailers == []
 

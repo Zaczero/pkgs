@@ -382,7 +382,11 @@ impl ResponseController {
             http::types::ResponseHeaders::new(),
             http::header::ResponseConnectionDirective::default(),
         );
-        self.state = if started.expects_trailers {
+        // A 403 or 404 replaces the application's status and representation,
+        // but the request is still a HEAD and the app may still send trailers.
+        self.state = if self.head_only {
+            finish_suppressed(actions, start, None, started.expects_trailers)
+        } else if started.expects_trailers {
             actions.push(actions::ResponseAction::Start {
                 start,
                 expects_trailers: true,
