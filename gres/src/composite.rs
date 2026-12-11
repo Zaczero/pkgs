@@ -2,13 +2,14 @@
 pub(crate) mod text;
 use bytes::{BufMut as _, BytesMut};
 use pyo3::class::gc::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{PyAttributeError, PyKeyError};
+use pyo3::exceptions::{PyAttributeError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple, PyType};
 
 use crate::catalog::Entry;
 use crate::failure::{Failure, label_input};
+use crate::projection::ValueCheck;
 use crate::rows::Fields;
 use crate::rows::field::{FieldCodec, remaining};
 
@@ -18,6 +19,7 @@ struct Attribute {
     finish: Option<Py<PyAny>>,
     codec: FieldCodec,
     adapt: Option<Py<PyAny>>,
+    check: Option<Py<ValueCheck>>,
 }
 type AttributeSpec<'py> = (
     Py<PyString>,
@@ -26,6 +28,13 @@ type AttributeSpec<'py> = (
     Option<Py<PyAny>>,
     Option<Py<PyAny>>,
 );
+
+enum Factory {
+    Dict,
+    Explicit(Py<PyAny>),
+    Dataclass(Py<PyType>),
+}
+
 /// Compile one direction; callbacks transform native values, or bytes when a child plan owns the field.
 #[pyclass(frozen, module = "gres._lib")]
 pub(crate) struct RecordCodec {
@@ -34,24 +43,29 @@ pub(crate) struct RecordCodec {
     count: u32,
     binary: bool,
     temporal_exact: bool,
-    factory: Option<Py<PyAny>>,
+    factory: Factory,
     extract: Option<Py<PyAny>>,
 }
 #[pymethods]
 impl RecordCodec {
     #[expect(clippy::same_name_method, reason = "PyO3 garbage collector slot")]
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.factory)?;
+        match &self.factory {
+            Factory::Dict => (),
+            Factory::Explicit(f) => visit.call(f)?,
+            Factory::Dataclass(f) => visit.call(f)?,
+        }
         visit.call(&self.extract)?;
         for field in &self.fields {
             visit.call(&field.name)?;
             visit.call(&field.adapt)?;
             visit.call(&field.finish)?;
+            visit.call(&field.check)?;
         }
         Ok(())
     }
     #[new]
-    #[pyo3(signature=(fields,factory=None,extract=None,binary=true,temporal_exact=false,limit=None))]
+    #[pyo3(signature=(fields,factory=None,extract=None,binary=true,temporal_exact=false,limit=None,*,dataclass=None,checks=None))]
     fn new(
         fields: Vec<AttributeSpec<'_>>,
         factory: Option<Py<PyAny>>,
@@ -59,7 +73,23 @@ impl RecordCodec {
         binary: bool,
         temporal_exact: bool,
         limit: Option<u32>,
+        dataclass: Option<Py<PyType>>,
+        checks: Option<Vec<Option<Py<ValueCheck>>>>,
     ) -> PyResult<Self> {
+        let factory = match (factory, dataclass) {
+            (None, None) => Factory::Dict,
+            (Some(f), None) => Factory::Explicit(f),
+            (None, Some(cls)) => Factory::Dataclass(cls),
+            (Some(_), Some(_)) => {
+                return Err(PyValueError::new_err("record cannot have two factories"));
+            },
+        };
+        if checks.as_ref().is_some_and(|c| c.len() != fields.len()) {
+            return Err(PyValueError::new_err(
+                "record checks do not match its fields",
+            ));
+        }
+        let mut checks = checks.into_iter().flatten();
         let count = u32::try_from(fields.len())
             .map_err(|_| Failure::Encoding("too many composite attributes").python(false, false))?;
         let fields = fields
@@ -71,6 +101,7 @@ impl RecordCodec {
                     finish,
                     codec: FieldCodec::compile(storage)?,
                     adapt,
+                    check: checks.next().flatten(),
                 })
             })
             .collect::<PyResult<_>>()?;
@@ -121,6 +152,11 @@ impl RecordCodec {
             } else {
                 py.None().into_bound(py)
             };
+            // Adapters skip SQL NULL; target checks must still see it.
+            let value = match &field.check {
+                Some(check) => check.get().apply(value)?,
+                None => value,
+            };
             result.set_item(field.name.bind(py), value)?;
         }
         if let Some(reader) = record_text {
@@ -128,10 +164,34 @@ impl RecordCodec {
         } else {
             fields.finish().map_err(bad)?;
         }
-        if let Some(factory) = &self.factory {
-            factory.bind(py).call((), Some(&result))
-        } else {
-            Ok(result.into_any())
+        match &self.factory {
+            Factory::Dict => Ok(result.into_any()),
+            Factory::Explicit(factory) => factory.bind(py).call((), Some(&result)),
+            Factory::Dataclass(cls) => {
+                let cls = cls.bind(py);
+                let value = cls.call((), Some(&result)).map_err(|cause| {
+                    if cause.is_instance_of::<PyTypeError>(py)
+                        || cause.is_instance_of::<PyValueError>(py)
+                    {
+                        let error = Failure::Decoding(
+                            "dataclass constructor rejected the composite attributes",
+                        )
+                        .python(true, false);
+                        error.set_cause(py, Some(cause));
+                        error
+                    } else {
+                        cause
+                    }
+                })?;
+                if value.is_instance(cls)? {
+                    Ok(value)
+                } else {
+                    Err(
+                        Failure::Decoding("dataclass constructor returned a different type")
+                            .python(true, false),
+                    )
+                }
+            },
         }
     }
     fn encode<'py>(&self, value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {

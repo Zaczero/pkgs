@@ -3,11 +3,11 @@ mod checks;
 
 use std::sync::Arc;
 
-pub(crate) use checks::RowChecks;
+pub(crate) use checks::{RowChecks, ValueCheck};
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyStopIteration, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 use crate::columnar::eager::{Compact, Finished, Page as TypedPage};
 use crate::failure::Failure;
@@ -113,7 +113,7 @@ impl CompactRows {
             TypedPage::Columns(len, cols) => {
                 let index = self.offset;
                 (
-                    plan.shape_row(
+                    plan.shape_row::<false, _>(
                         py,
                         cols.iter().enumerate().map(|(i, c)| Cell {
                             plan,
@@ -219,7 +219,7 @@ impl RowBatch {
         json: &Bound<'_, PyAny>,
         temporal_exact: bool,
         required: bool,
-        identity_type: Option<Py<PyType>>,
+        checks: Option<Py<RowChecks>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.single_with(py, required, |batch| {
             let plan = Projection::new(
@@ -230,10 +230,9 @@ impl RowBatch {
                 None,
                 json,
                 temporal_exact,
-                identity_type,
-                None,
+                checks,
             );
-            batch.take_unchecked(py, &plan)
+            batch.take_one(py, &plan)
         })
     }
     /// Resolve a completed singular fetch before invoking a factory. A SQL NULL row is
@@ -288,7 +287,6 @@ enum Shape {
     Scalar {
         signature: Arc<Signature>,
         convert: Option<Py<PyAny>>,
-        identity_type: Option<Py<PyType>>,
     },
 }
 /// Column keys, optional spatial conversions, and the selected constructor live for one result set.
@@ -314,13 +312,8 @@ impl Projection {
                     visit.call(key)?;
                 }
             },
-            Shape::Scalar {
-                convert,
-                identity_type,
-                ..
-            } => {
+            Shape::Scalar { convert, .. } => {
                 visit.call(convert)?;
-                visit.call(identity_type)?;
             },
             Shape::Tuple(_) => {},
         }
@@ -332,7 +325,7 @@ impl Projection {
     /// Build directly from the admitted descriptor. Never export names, OIDs or JSON
     /// column indices to Python just to pass those lists back to the native projector.
     #[new]
-    #[pyo3(signature=(description, factory, scalar, decoders, json, temporal_exact, identity_type=None, checks=None))]
+    #[pyo3(signature=(description, factory, scalar, decoders, json, temporal_exact, checks=None))]
     fn new(
         py: Python<'_>,
         description: &Description,
@@ -341,7 +334,6 @@ impl Projection {
         decoders: Option<Vec<Option<Py<PyAny>>>>,
         json: &Bound<'_, PyAny>,
         temporal_exact: bool,
-        identity_type: Option<Py<PyType>>,
         checks: Option<Py<RowChecks>>,
     ) -> Self {
         let layout = &description.layout;
@@ -349,7 +341,6 @@ impl Projection {
             Shape::Scalar {
                 signature: Arc::clone(&description.signature),
                 convert: factory,
-                identity_type,
             }
         } else if factory
             .as_ref()
@@ -393,9 +384,18 @@ impl Projection {
 /// Cell storage produces the driver's ordinary Python value. Adapter invocation and error
 /// attribution are shared regardless of where the wire value was stored.
 trait ProjectCell {
+    fn numeric_text(&self) -> Option<&str> {
+        None
+    }
     fn project_cell(self, py: Python<'_>, exact: bool) -> PyResult<Option<Bound<'_, PyAny>>>;
 }
 impl ProjectCell for Option<Value> {
+    fn numeric_text(&self) -> Option<&str> {
+        match self {
+            Some(Value::Decimal(d)) => Some(&d.0),
+            _ => None,
+        }
+    }
     fn project_cell(self, py: Python<'_>, exact: bool) -> PyResult<Option<Bound<'_, PyAny>>> {
         self.map(|v| v.project(py, exact)).transpose()
     }
@@ -472,9 +472,9 @@ impl Projection {
                 index,
                 value,
             });
-        self.shape_row(py, cells)
+        self.shape_row::<false, _>(py, cells)
     }
-    fn shape_row<'py, T>(
+    fn shape_row<'py, const CONVERT: bool, T>(
         &self,
         py: Python<'py>,
         mut cells: impl ExactSizeIterator<Item = T>,
@@ -483,7 +483,7 @@ impl Projection {
         T: IntoPyObject<'py, Target = PyAny, Output = Bound<'py, PyAny>, Error = PyErr>,
     {
         match &self.shape {
-            Shape::Tuple(_) if !self.decoders.is_empty() => {
+            Shape::Tuple(_) if CONVERT || !self.decoders.is_empty() => {
                 // Run adapters before allocating the tuple, not while its item slots are being initialized.
                 let values = cells
                     .map(|v| v.into_pyobject(py))
@@ -506,21 +506,11 @@ impl Projection {
                     Ok(dict.into_any())
                 }
             },
-            Shape::Scalar {
-                convert,
-                identity_type,
-                ..
-            } => {
+            Shape::Scalar { convert, .. } => {
                 let cell = cells
                     .next()
                     .ok_or_else(|| PyValueError::new_err("empty scalar row"))?
                     .into_pyobject(py)?;
-                if identity_type
-                    .as_ref()
-                    .is_some_and(|cls| cell.is_exact_instance(cls.bind(py)))
-                {
-                    return Ok(cell);
-                }
                 if let Some(f) = convert {
                     self.column_result(py, 0, f.bind(py).call1((cell,)))
                 } else {
@@ -542,11 +532,17 @@ impl<'py, V: ProjectCell> IntoPyObject<'py> for CheckedCell<'_, V> {
     fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
         let Self(cell, check) = self;
         let (plan, index) = (cell.plan, cell.index);
-        let value = cell.into_pyobject(py)?;
-        if let Some(check) = check {
-            plan.column_result(py, index, RowChecks::check(check, &value))?;
+        let Some(check) = check else {
+            return cell.into_pyobject(py);
+        };
+        if plan.decoders.get(index).is_none_or(Option::is_none)
+            && let Some(text) = cell.value.numeric_text()
+            && let Some(result) = check.numeric_float(py, text)
+        {
+            return plan.column_result(py, index, result);
         }
-        Ok(value)
+        let value = cell.into_pyobject(py)?;
+        plan.column_result(py, index, check.apply(value))
     }
 }
 
@@ -580,7 +576,7 @@ impl RowBatch {
                     compact.required_nulls = checks
                         .required
                         .iter()
-                        .any(|&i| columns.get(i).is_some_and(Finished::has_nulls));
+                        .any(|(i, _)| columns.get(*i).is_some_and(Finished::has_nulls));
                 }
                 let value = if compact.required_nulls {
                     plan.require_values(py, checks, |i| {
@@ -630,13 +626,8 @@ impl Projection {
         checks: &RowChecks,
         is_null: impl Fn(usize) -> bool,
     ) -> PyResult<()> {
-        if let Some(index) = checks
-            .required
-            .iter()
-            .copied()
-            .find(|&index| is_null(index))
-        {
-            return self.column_result(py, index, Err(checks::null_field()));
+        if let Some((index, label)) = checks.required.iter().find(|(index, _)| is_null(*index)) {
+            return self.column_result(py, *index, Err(checks::null_field(py, label)));
         }
         Ok(())
     }
@@ -651,7 +642,7 @@ impl Projection {
         if !OUTPUT {
             return self.build(py, row);
         }
-        self.shape_row(
+        self.shape_row::<OUTPUT, _>(
             py,
             row.iter_mut()
                 .zip(&checks.outputs)
@@ -677,7 +668,7 @@ impl Projection {
         checks: &RowChecks,
     ) -> PyResult<Bound<'py, PyAny>> {
         if OUTPUT {
-            self.shape_row(
+            self.shape_row::<OUTPUT, _>(
                 py,
                 columns
                     .iter()
@@ -695,7 +686,7 @@ impl Projection {
                     }),
             )
         } else {
-            self.shape_row(
+            self.shape_row::<OUTPUT, _>(
                 py,
                 columns.iter().enumerate().map(|(index, column)| Cell {
                     plan: self,

@@ -114,11 +114,46 @@ asyncio.run(main())
 ```
 
 - Unbound enums read and bind as label strings. `EnumBinding` binds a schema-qualified `Identifier` to a Python `Enum` in scalar and array positions (`labels='value'`, `'name'`, or an explicit `{member: label}` mapping). Unknown labels raise `DecodingError`.
-- Unbound named composites return `dict`s. `CompositeBinding(Identifier('app', 'line_item'), Item, fields={'label': 'title'})` constructs `Item` by keyword argument (mapping SQL attribute `label` to Python keyword `title`) and reads parameters/COPY fields by attribute name; pass `encode=` returning `{sql_attr: value}` to customize encoding.
+- Named composites return `dict`s unless you request a matching dataclass or register a binding. `CompositeBinding(Identifier('app', 'line_item'), Item, fields={'label': 'title'})` maps SQL attribute `label` to Python keyword or attribute `title`; pass `encode=` returning `{sql_attr: value}` to customize encoding. Explicit bindings take precedence over automatic construction.
 - A `NULL` composite returns `None`, distinct from a composite whose fields are all `NULL`. Domains over composites preserve the composite layout, including in arrays.
 - Pass bindings to `Connection(adapters=...)` or `Pool(adapters=...)`. Per-call `adapters=` replaces that set (`adapters=()` disables bindings for one call).
 - Binding identifiers have two exact name parts; `search_path` does not select a schema for them. `Identifier('pg_temp', name)` matches a type in that connection’s own temporary schema. With a session-mode pool, create and use the type on the same connection lease; returning the connection clears temporary types. Behind a [transaction pooler](pools.md#pgbouncer-transaction-pooling), a lease alone does not pin a backend.
 - Composite SQL constants work via `Literal(value, type=Identifier('app', 'line_item'))` when all fields have text encoders.
+
+### Round-trip nested dataclasses
+
+When a parameter has a known named composite type, bind a dataclass instance directly. To read one composite column, use `scalar(YourClass)` or annotate its field in a typed row. Match Python constructor keywords to SQL attribute names; order does not matter. Gres follows the PostgreSQL types of nested attributes, so it does not treat a JSON object as a composite.
+
+```python
+# Partial: db is an open connection.
+from dataclasses import dataclass
+
+from gres import scalar
+
+
+@dataclass(frozen=True)
+class Line:
+    label: str
+    quantity: int
+
+
+@dataclass(frozen=True)
+class Order:
+    reference: str
+    line: Line | None
+
+
+await db.execute('''
+    CREATE TYPE pg_temp.line_data AS (label text, quantity integer);
+    CREATE TYPE pg_temp.order_data AS (line pg_temp.line_data, reference text)
+''')
+order = Order('A1', Line('tea', 5))
+assert await db.fetch_one(
+    'SELECT $1::pg_temp.order_data', (order,), row=scalar(Order)
+) == order
+```
+
+Use `row=Order` instead of `scalar(Order)` when the query returns separate `line` and `reference` columns. Nested dataclass fields use the same [column conversion rules](queries.md#column-conversions) as the outer row. For an array of named composites, annotate `list[Order | None]` with ordinary array decoding or `Array[Order | None]` with `Decoding(arrays='exact')` to retain dimensions and lower bounds. The element's `| None` admits NULL elements, independently of whether the array column itself admits NULL.
 
 ## Dates, times, and intervals
 

@@ -1416,6 +1416,21 @@ def test_exact_scalar_selects_postgis_carrier(postgres: Postgres) -> None:
             )
             assert type(geometry) is EwkbGeometry and geometry.srid == 4326
             assert type(geography) is EwkbGeography and geography.srid == 4326
+            assert await db.fetch_one(sql, row=tuple[EwkbGeometry]) == (geometry,)
+            async with db.prepare(sql, row=tuple[EwkbGeometry]) as prepared:
+                assert await prepared.fetch_one() == (geometry,)
+            async with db.stream(sql, row=tuple[EwkbGeometry]) as stream:
+                assert await anext(stream) == (geometry,)
+            mixed = 'SELECT ST_Point(1,2,4326), ST_Point(3,4,4326)'
+            first, second = await db.fetch_one(mixed, row=tuple[EwkbGeometry, object])
+            assert first == geometry
+            import gometry
+
+            assert isinstance(second, gometry.Point)
+            with pytest.raises(errors.DecodingError):
+                await db.fetch_one(
+                    sql, row=tuple[EwkbGeometry], decoding=Decoding(geometry='gometry')
+                )
             async with db.prepare(sql, row=scalar(EwkbGeometry)) as statement:
                 assert await statement.fetch_one() == geometry
             async with db.stream(sql, row=scalar(EwkbGeometry)) as rows:
@@ -1432,7 +1447,9 @@ def test_exact_scalar_rejects_other_postgis_family(postgres: Postgres) -> None:
                 'CREATE SCHEMA IF NOT EXISTS spatial; CREATE EXTENSION IF NOT EXISTS postgis SCHEMA spatial; SET search_path=pg_catalog,spatial'
             )
             sql = 'SELECT ST_Point(1,2,4326)::geography'
-            with pytest.raises(errors.DecodingError, match=r'geography.*EwkbGeometry'):
+            with pytest.raises(
+                errors.DecodingError, match=r'EwkbGeography.*EwkbGeometry.*cast in SQL'
+            ):
                 await db.fetch_one(sql, row=scalar(EwkbGeometry), decoding=exact)
 
     asyncio.run(run())

@@ -77,6 +77,7 @@ __all__ = [
     'TcpOptions',
     'Tls',
     'TypeIo',
+    'ValueCheck',
     'Vector',
     'WirePlan',
     'array_dimensions',
@@ -492,6 +493,7 @@ class Entry:
     def container_oid(self) -> int | None: ...
     @property
     def scalar_oid(self) -> int | None: ...
+    def row_classes(self, exact: bool) -> list[type]: ...
 
 @final
 class RangeCodec:
@@ -529,6 +531,9 @@ class RecordCodec:
         binary: bool = True,
         temporal_exact: bool = False,
         limit: int | None = None,
+        *,
+        dataclass: type | None = None,
+        checks: Sequence[ValueCheck | None] | None = None,
     ) -> Self: ...
     def capture(self, value: object) -> tuple[object, ...]: ...
     def finish(self, plan: object, cells: tuple[object, ...]) -> bytes: ...
@@ -574,6 +579,8 @@ class ArrayElement:
         convert: Callable[..., object] | None = None,
         raw: bool = False,
         temporal_exact: bool = False,
+        *,
+        reject_null: bool = False,
     ) -> object: ...
     def wire_codec(
         self, limit: int | None = None, *, tuple_axes: bool | None = None
@@ -616,6 +623,8 @@ class ArrayCodec:
         carrier: type,
         convert: Callable[..., object] | None = None,
         temporal_exact: bool = False,
+        *,
+        reject_null: bool = False,
     ) -> object: ...
 
 @final
@@ -650,12 +659,24 @@ class Description:
 
 _Decoders: TypeAlias = Sequence[Callable[[object], object] | None]
 
+_ValueRule: TypeAlias = tuple[
+    bool,
+    bool,
+    str,
+    Sequence[type],
+    Sequence[tuple[type, str, object, tuple[object, ...] | None]],
+]
+
+@final
+class ValueCheck:
+    def __new__(cls, label: str, column: _ValueRule | None) -> Self: ...
+
 @final
 class RowChecks:
     def __new__(
         cls,
-        required: Sequence[int],
-        outputs: Sequence[tuple[bool, tuple[bool, Sequence[type]] | None] | None],
+        required: Sequence[tuple[int, str]],
+        outputs: Sequence[_ValueRule | None],
         keys: Sequence[str] | None = None,
     ) -> Self: ...
 
@@ -669,7 +690,6 @@ class Projection:
         decoders: _Decoders | None,
         json: Callable[..., object],
         temporal_exact: bool,
-        identity_type: type | None = None,
         checks: RowChecks | None = None,
     ) -> Self: ...
 
@@ -747,7 +767,7 @@ class RowBatch:
         json: Callable[..., object],
         temporal_exact: bool,
         required: bool,
-        identity_type: type | None,
+        checks: RowChecks | None,
     ) -> Any: ...
     def single(self, plan: Projection, required: bool) -> Any: ...
     def __len__(self) -> int: ...
@@ -1068,9 +1088,9 @@ class SessionHandle:
         origins: Origins | None,
         auto: bool | None,
         reset_after: bool,
-        check: Callable[[Description], RowChecks | None] | None,
+        check: dict[int, RowChecks | None] | None,
         /,
-    ) -> tuple[Description, tuple[str, RowBatch] | None]: ...
+    ) -> tuple[Description, tuple[str, RowBatch] | None, RowChecks | None]: ...
     async def describe(
         self,
         sql: str,

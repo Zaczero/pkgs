@@ -856,8 +856,12 @@ impl SessionHandle {
         origins: Option<Py<crate::bindings::Origins>>,
         auto: Option<bool>,
         reset_after: bool,
-        check: Option<Py<PyAny>>,
-    ) -> PyResult<(query::Description, Option<query::Rows>)> {
+        check: Option<Py<pyo3::types::PyDict>>,
+    ) -> PyResult<(
+        query::Description,
+        Option<query::Rows>,
+        Option<Py<crate::projection::RowChecks>>,
+    )> {
         if sql.as_bytes().contains(&0) {
             return Err(Failure::Input("SQL contains NUL").python(false, false));
         }
@@ -868,27 +872,42 @@ impl SessionHandle {
         } else {
             None
         };
-        // A typed row form is checked before anything is sent: here against a warm
-        // signature, otherwise on the description the worker returns unexecuted.
+        let mut rules = None;
         let checked = match (&check, &cached) {
             (None, _) => query::fetch::Checked::Unconstrained,
             (Some(check), Some(desc)) => {
-                Python::attach(|py| accept_row_shape(py, check, desc))?;
-                query::fetch::Checked::Accepted(Arc::clone(&desc.signature))
+                let accepted = Python::attach(|py| -> PyResult<_> {
+                    check
+                        .bind(py)
+                        .get_item(desc.id)?
+                        .map(|v| {
+                            v.extract::<Option<Py<crate::projection::RowChecks>>>()
+                                .map_err(PyErr::from)
+                        })
+                        .transpose()
+                })?;
+                accepted.map_or(query::fetch::Checked::Pending, |plan| {
+                    rules = plan;
+                    query::fetch::Checked::Accepted(Arc::clone(&desc.signature))
+                })
             },
             (Some(_), None) => query::fetch::Checked::Pending,
         };
-        let params = Python::attach(|py| {
-            let values = values.bind(py);
-            cached.as_ref().map_or_else(
-                || Ok(query::fetch::Params::primitive(values)),
-                |desc| query::fetch::Params::cached(values, desc),
-            )
-        })?;
-        // A cached signature yields values only when the worker can bind them for it. One
-        // without needs caller-side conversion or catalog-decoded results anyway: describing
-        // it again on the worker would only add a thread round trip before the caller's own
-        // request.
+        let params = if matches!(checked, query::fetch::Checked::Pending) {
+            // Describe+Sync. A caller that has not accepted this signature must
+            // plan before Bind; do not copy even primitive parameters yet.
+            None
+        } else {
+            Python::attach(|py| {
+                let values = values.bind(py);
+                cached.as_ref().map_or_else(
+                    || Ok(query::fetch::Params::primitive(values)),
+                    |desc| query::fetch::Params::cached(values, desc),
+                )
+            })?
+        };
+        // A cache hit that needs planning/binding on the caller does not need
+        // a worker round trip just to retrieve the same description.
         if let Some(mut description) = cached.take_if(|_| params.is_none()) {
             self.count_statement_hit();
             if scalar {
@@ -897,7 +916,7 @@ impl SessionHandle {
                     .map_err(|e| e.python(false, false))?;
             }
             description.origins = origins;
-            return Ok((description, None));
+            return Ok((description, None, None));
         }
         let fetch = query::fetch::Fetch {
             auto,
@@ -910,8 +929,10 @@ impl SessionHandle {
             cached,
             checked,
         };
-        self.submit(|reply| Request::Fetch(fetch, reset_after, reply), true)
-            .await
+        let (desc, rows) = self
+            .submit(|reply| Request::Fetch(fetch, reset_after, reply), true)
+            .await?;
+        Ok((desc, rows, rules))
     }
     #[pyo3(signature=(description,params,plan,singular,discard=false,reset_after=false))]
     async fn fetch(
@@ -1188,17 +1209,6 @@ impl SessionHandle {
 }
 fn unavailable(sent: bool) -> PyErr {
     Failure::Interface("connection unavailable").python(sent, true)
-}
-/// Run a caller's row check on a warm signature. The check reads only the signature and
-/// remembers the ones it accepted, so a view without the hit's execution target suffices.
-/// It labels its own refusal as not sent.
-fn accept_row_shape(py: Python<'_>, check: &Py<PyAny>, hit: &query::Description) -> PyResult<()> {
-    let view = query::Description {
-        origins: None,
-        signature: Arc::clone(&hit.signature),
-        target: query::Target::Attached,
-    };
-    check.call1(py, (Py::new(py, view)?,)).map(drop)
 }
 pub(crate) async fn request<T, Q>(
     requests: &mpsc::Sender<Q>,

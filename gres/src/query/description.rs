@@ -182,6 +182,18 @@ impl Description {
                 slots.push(i);
             }
         }
+        // A NULL built-in array binds without an element codec. This matters
+        // on a cold typed fetch: row acceptance split Describe from Bind.
+        if !unknown.is_empty()
+            && slots.is_empty()
+            && self.outputs.is_ok()
+            && self.params.iter().zip(values.iter()).all(|(&oid, value)| {
+                Codec::from_oid(oid).is_some()
+                    || (value.is_none() && crate::array::builtin_binary_null(oid))
+            })
+        {
+            return Ok(None);
+        }
         Ok((!unknown.is_empty() || !slots.is_empty()).then_some((unknown, slots)))
     }
     #[getter]

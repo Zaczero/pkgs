@@ -76,22 +76,27 @@ Pass `row=` to control row construction. Gres checks the result columns against 
 | `tuple[int, str]` | `tuple` | column count and field types by position |
 | `dict[str, int]` | `dict` | names are unique; values have the annotated type |
 | dataclass, `NamedTuple`, or `TypedDict` | fields filled by column name | names and field types; constructor defaults and optional keys may be omitted |
-| `scalar(T)` | single column decoded as `T` | exactly one column |
+| `scalar(T)` | single column decoded as `T` | exactly one column, convertible to `T` |
 | any other callable | `row(**columns)` | names are unique |
 
-- A typed field must admit the Python class produced by its codec and decoding policy. For example, `row=tuple[int, str]` rejects a `text` first column. An application converter without a concrete result class leaves the class check off for that column only.
 - To return a database `NULL`, annotate the field as `T | None`. Omitting a column with a constructor default or an optional `TypedDict` key is different from returning `NULL` for it. Dataclass constructor arguments can include keyword-only fields and `InitVar` fields.
-- Field checks are shallow: Gres checks the outer class, not collection contents or `Literal` membership. Annotations that cannot be resolved at runtime are not checked. Use a validating factory to check nested values.
+- Gres checks a field's outer type, not general collection contents. [Named composites can target nested dataclasses](types.md#round-trip-nested-dataclasses), including inside composite arrays. Annotations that cannot be resolved at runtime are not checked.
 - Model classes (pydantic, msgspec `Struct`, attrs) receive decoded columns as keyword arguments. Pydantic validates nested structures automatically; msgspec and attrs keep decoded values such as `dict` for `jsonb` (use `row=lambda **cols: msgspec.convert(cols, Station)` for nested conversion).
 - Alias duplicate columns in SQL or use `row=tuple`.
 
-### Single-column conversion with `scalar(T)`
+### Column conversions
 
-Use [`scalar(T)`](../api/queries.md#gres.scalar) to return a single column instead of a row container.
+A field annotated `T` and [`scalar(T)`](../api/queries.md#gres.scalar) request the same conversion. For example, `SELECT avg(n) ...` returns a `Decimal` by default, a `float` with `scalar(float)`, or a one-item tuple containing that same `float` with `tuple[float]`.
 
-- Compatible values pass through. Numeric conversions that would lose precision raise `DecodingError`.
-- Text is parsed in Python, not cast by PostgreSQL. For deliberate rounding or custom conversion, cast in SQL or pass a factory to `scalar()`.
-- Use `scalar(T | None)` to accept a decoded `None`. To distinguish JSON `null` from SQL `NULL`, use [`Decoding(json='document')`](types.md#json-and-jsonb).
+Gres plans each column after applying its decoding policy and adapters. A matching value passes through: an integer stays an `int` for `int | float`, and an enum decoded by an `EnumBinding` is already an instance of the requested class. Without a match:
+
+- **Numbers:** `float` gives the nearest double, preserving NaN and infinities but rejecting finite overflow or nonzero underflow to zero. `int` truncates finite floats and decimals toward zero, without limiting the integer to 64 bits. `Decimal` preserves an integer exactly and uses a float’s shortest decimal spelling. An explicit `complex` field accepts an integer or float as its real part. A boolean is not a number here.
+- **Text:** `int` uses Python’s base-10 integer syntax (`'2.9'` is not an integer); `Decimal` uses decimal syntax, as does `float` before rounding. `bool` accepts PostgreSQL’s case-insensitive boolean spellings, such as `'t'`, `'no'`, `'on'`, or `'0'`.
+- **Named composites:** A matching dataclass receives the live SQL attributes by keyword, with the same conversion rules for each attribute. An explicit binding still controls decoding.
+- **Other classes:** Gres calls `T(value)`. For instance, a `UUID` field can read a text column, and a `Money` field can wrap a `Decimal`. Enum lookup, including `_missing_`, belongs to the enum. A constructor must return an instance of the requested class.
+- **Literal:** After conversion, the value must equal an allowed member of the same class (`True` is not `1`). `None` passes only if the annotation admits it; it never goes to a type constructor.
+
+**Before execution**, Gres rejects impossible conversions (for example `bytea` to `int`) and ambiguous unions (such as `int | float` for text). When a codec can produce several classes, Gres accepts the column if at least one can fit: a JSON number matches `int | float` directly, but a JSON string is ambiguous at decode time. This check also runs when entering `prepare()`. **During decoding**, a bad spelling, nonnullable `NULL`, or a constructor rejecting a value can raise `DecodingError` *after* a write with `RETURNING` has run. Use a SQL cast to make conversion part of the statement, `scalar()` for the unchanged value, or `scalar(fn)` to apply your own function, including to `None`.
 
 ### Parameter binding
 

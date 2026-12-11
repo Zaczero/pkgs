@@ -127,6 +127,8 @@ async def collection_results(db: Connection) -> None:
         await db.fetch_one('SELECT NULL::int', row=scalar(int | None)), int | None
     )
     assert_type(await db.fetch_one('SELECT 1', row=scalar(NamedResult)), NamedResult)
+    assert_type(await db.fetch_one('SELECT 1', row=tuple[float]), tuple[float])
+    assert_type(await db.fetch_one("SELECT 'pending'", row=tuple[Phase]), tuple[Phase])
 
     async with db.stream('SELECT ARRAY[1]', row=scalar(list)) as rows:
         assert_type(await anext(rows), list[Any])

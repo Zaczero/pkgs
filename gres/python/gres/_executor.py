@@ -17,13 +17,11 @@ from contextlib import (
     asynccontextmanager,
     nullcontext,
 )
-from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
     Protocol,
-    cast,
     overload,
 )
 
@@ -52,19 +50,13 @@ from gres._lib import (
     PreparedStatement,
     Projection,
     RowBatch,
+    RowChecks,
     SessionHandle,
 )
 from gres._prepared import prepare_query
 from gres._query import Bindings, Query, Source, compile_copy, compile_query
 from gres._resource import SessionResource
-from gres._rows import (
-    RowCheck,
-    _Scalar,
-    project_one,
-    row_check,
-    row_factory,
-    row_projection,
-)
+from gres._rows import RowTarget, _Scalar, row_target
 from gres._stream import Rows, fetch_count, open_stream
 from gres._type_plan import TypePlan
 
@@ -791,7 +783,7 @@ class Executor(SessionResource):
                     desc,
                     encoded,
                     plan,
-                    factory,
+                    target,
                     policy,
                     check,
                     _,
@@ -806,7 +798,7 @@ class Executor(SessionResource):
                     prepare=prepare,
                     observation=observation,
                 )
-                make = row_projection(factory, desc, plan, policy, check)
+                make = target.projection(row, desc, plan, policy, check)
                 return await backend.stream(
                     desc, encoded, None if plan is None else plan.wire, count
                 ), (desc, make)
@@ -1005,7 +997,7 @@ class Executor(SessionResource):
                     desc,
                     encoded,
                     plan,
-                    factory,
+                    target,
                     policy,
                     check,
                     completed,
@@ -1022,15 +1014,15 @@ class Executor(SessionResource):
                     fetch_singular=singular,
                     observation=observation,
                 )
-                if singular and completed is not None and check is None:
+                if singular and completed is not None:
                     end = actor._connection._begin_conversion(actor, backend)
-                    result = project_one(
-                        completed[1], desc, factory, policy, mode == 'one'
+                    result = target.project_one(
+                        row, completed[1], desc, policy, mode == 'one', check
                     )
                     if end is not None:
                         actor._check_conversion_deadline(end, backend)
                     return result
-                make = row_projection(factory, desc, plan, policy, check)
+                make = target.projection(row, desc, plan, policy, check)
                 wire = None if plan is None else plan.wire
                 tag, values = (
                     completed
@@ -1206,26 +1198,20 @@ class _SessionExecutor(Executor):
         Description,
         Sequence[object],
         TypePlan | None,
-        Any,
+        RowTarget,
         Decoding,
-        RowCheck | None,
+        RowChecks | None,
         tuple[str, RowBatch] | None,
     ]:
-        if row is dict or row is tuple:
-            scalar = False
-            check = None
-        else:
-            scalar = isinstance(row, _Scalar)
-            check = None if scalar else row_check(row)
-            row = row_factory(row, scalar)
+        target = row_target(row)
         db = self._connection
         selected = db._adapters.select(adapters)
         text, bound, checks, origins = await compile_query(
             backend, sql, params, selected, observation
         )
         policy = db._decoding._with(decoding)
-        named = not scalar and row is not tuple
         completed = None
+        rules = None
         if (
             fetch_singular is not None
             and not allow_command
@@ -1233,42 +1219,38 @@ class _SessionExecutor(Executor):
             and not column_adapters
             and checks is None
         ):
-            # The native fetch runs `check` before executing a warm statement and executes
-            # only a signature it accepted; otherwise it returns the description unexecuted.
-            desc, completed = await backend.fetch_described(
+            # A native fetch executes only an already accepted signature. On a
+            # miss it returns the description unexecuted for planning.
+            desc, completed, rules = await backend.fetch_described(
                 text,
                 bound,
-                named,
-                scalar,
+                target.named,
+                target.scalar,
                 fetch_singular,
                 origins,
                 prepare,
                 self._reset_after,
-                None if check is None else partial(check, None, policy),
+                None if target.check is None else target.check.native(policy),
             )
         else:
             desc = await backend.describe(
                 text,
-                named,
+                target.named,
                 None if allow_command else True,
                 checks,
                 origins,
                 prepare,
             )
         if completed is None:
-            if scalar:
-                desc.require_scalar()
-                policy = cast('_Scalar[Any]', row)._decoding(policy)
-            plan, values = await TypePlan.prepare(
+            plan, values, rules = await target.admit(
                 backend,
                 desc,
                 bound,
-                policy.geometry == 'exact',
-                policy.unknown == 'error',
+                policy,
                 selected,
-                max_value_bytes=db._max_value_bytes,
-                overrides=column_adapters,
+                db._max_value_bytes,
+                column_adapters,
             )
         else:
             plan, values = None, bound
-        return desc, values, plan, row, policy, check, completed
+        return desc, values, plan, target, policy, rules, completed

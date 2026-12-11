@@ -153,7 +153,7 @@ coverage = gm.box(*extent, space=WGS84)
 
 Use [`Decoding(geometry='exact')`][gres.Decoding] for [`EwkbGeometry`][gres.EwkbGeometry] and [`EwkbGeography`][gres.EwkbGeography] row values. These carriers preserve EWKB bytes (including SRID and Z/M ordinates), require neither `gometry` nor `SELECT` on `spatial_ref_sys`, and bind only to their own family. For Arrow's binary representation, use `stream_arrow(..., geometry='exact')` instead.
 
-For one column, `row=scalar(EwkbGeometry)` or `row=scalar(EwkbGeography)` selects exact decoding unless the connection or call sets a geometry mode. Match the scalar target to the SQL type; to change families, cast the column explicitly in SQL.
+A column typed `EwkbGeometry` or `EwkbGeography` selects exact decoding unless the connection or call sets a geometry mode. This works in `scalar(T)` and in a typed row, without changing how other columns decode. Match the target to the SQL type; to change families, cast the column explicitly in SQL.
 
 ## Curves and surfaces
 

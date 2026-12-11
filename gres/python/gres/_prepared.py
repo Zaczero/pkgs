@@ -12,8 +12,7 @@ from gres._deadline import INHERIT, InheritType
 from gres._lib import Continuation, PreparedStatement, prepared_statement
 from gres._pgvalue import PgValue
 from gres._query import compile_batch
-from gres._rows import _Scalar, row_check, row_factory, row_projection
-from gres._type_plan import TypePlan
+from gres._rows import row_target
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
@@ -24,7 +23,7 @@ if TYPE_CHECKING:
     from gres._executor import _SessionExecutor
     from gres._lib import Description, Projection, RowBatch, SessionHandle
     from gres._query import Bindings, Query, Source
-    from gres._rows import RowCheck
+    from gres._rows import RowTarget
 
 
 async def _closed() -> Any:  # pyright: ignore[reportUnusedFunction] - invoked by the native PreparedStatement after context exit.
@@ -43,7 +42,7 @@ class _Scope:
         policy: Decoding,
         bindings: BindingsByType,
         columns: ColumnBindings | None,
-        check: RowCheck | None,
+        target: RowTarget,
         sql: Source | Query,
         parameterized: bool,
     ) -> None:
@@ -53,7 +52,7 @@ class _Scope:
         self.policy = policy
         self.bindings = bindings
         self.columns = columns
-        self.check = check
+        self.target = target
         self.sql: Source | Query = sql
         self.parameterized = parameterized
 
@@ -94,21 +93,20 @@ class _Scope:
     ) -> Any:
         discard = mode == 'execute'
         singular = mode in ('fetch_one', 'fetch_optional')
-        plan, encoded = await TypePlan.prepare(
+        plan, encoded, rules = await self.target.admit(
             self.backend,
             desc,
             bound,
-            self.policy.geometry == 'exact',
-            self.policy.unknown == 'error',
+            self.policy,
             self.bindings,
-            max_value_bytes=self.actor._connection._max_value_bytes,
-            row_output=not discard,
-            overrides=None if discard else self.columns,
+            self.actor._connection._max_value_bytes,
+            self.columns,
+            discard=discard,
         )
         make = (
             None
             if discard
-            else row_projection(self.row, desc, plan, self.policy, self.check)
+            else self.target.projection(self.row, desc, plan, self.policy, rules)
         )
         tag, batch = await self.backend.fetch(
             desc, encoded, None if plan is None else plan.wire, singular, discard
@@ -135,9 +133,7 @@ async def prepare_query(
         raise errors.InterfaceError(
             "prepare() requires pool_mode='session'; use ordinary queries with a transaction pooler"
         )
-    scalar = isinstance(row, _Scalar)
-    check = None if scalar else row_check(row)
-    row = row_factory(row, scalar)
+    target = row_target(row)
     bindings = db._adapters.select(adapters)
     cleanup: tuple[SessionHandle, Description] | None = None
     primary = None
@@ -147,24 +143,31 @@ async def prepare_query(
             text, slots, checks, origins = await compile_batch(backend, sql, bindings)
             desc = await backend.prepare(
                 text,
-                not scalar and row is not tuple,
+                target.named,
                 checks,
                 origins,
             )
             cleanup = backend, desc
-            if scalar:
-                desc.require_scalar()
             policy = db._decoding._with(decoding)
             builtin = not (desc.unknown or bindings.by_name or columns)
-            if not builtin and isinstance(row, _Scalar):
-                policy = row._decoding(policy)
-            if check is not None and not builtin:
-                check(None, None, desc)
+            plan = None
+            if target.check is not None and not builtin:
+                plan, _, rules = await target.admit(
+                    backend,
+                    desc,
+                    [None] * len(desc.params),
+                    policy,
+                    bindings,
+                    db._max_value_bytes,
+                    columns,
+                )
+            else:
+                rules = target.rules(plan, policy, desc)
             statement = prepared_statement(
                 backend,
                 desc,
                 slots,
-                row_projection(row, desc, None, policy, check if builtin else None),
+                target.projection(row, desc, plan, policy, rules),
                 _Scope(
                     actor,
                     backend,
@@ -172,7 +175,7 @@ async def prepare_query(
                     policy,
                     bindings,
                     columns,
-                    check,
+                    target,
                     sql,
                     slots.parameterized,
                 ),

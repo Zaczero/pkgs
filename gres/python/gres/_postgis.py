@@ -469,14 +469,3 @@ class SpatialPlan:
                 ) from exc
 
         return decode
-
-    def decoders(
-        self, desc: Description, exact: bool
-    ) -> list[Callable[[object], object] | None]:
-        """Resolve converters for non-NULL spatial fields; core types need no Python callback."""
-        return [
-            self.decoder(family, f'column {i}', exact)
-            if (family := self.families.get(oid)) is not None
-            else None
-            for i, oid in enumerate(desc.columns)
-        ]

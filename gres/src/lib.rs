@@ -81,6 +81,7 @@ fn gres_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<projection::RowBatch>()?;
     m.add_class::<projection::Projection>()?;
     m.add_class::<projection::RowChecks>()?;
+    m.add_class::<projection::ValueCheck>()?;
     m.add_class::<copy::CopyOutput>()?;
     m.add_class::<copy::CopyInput>()?;
     m.add_class::<copy::CopyTarget>()?;

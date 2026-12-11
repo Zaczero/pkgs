@@ -5,6 +5,8 @@ mod scalar;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use pyo3::prelude::*;
+use pyo3::types::PyType;
 pub(crate) use records::RecordLayouts;
 pub(crate) use scalar::{Extension, Scalar};
 
@@ -114,6 +116,11 @@ impl Entry {
     #[getter]
     pub(crate) fn scalar_oid(&self) -> Option<u32> {
         self.scalar.map(|s| s.oid)
+    }
+    fn row_classes<'py>(&self, py: Python<'py>, exact: bool) -> PyResult<Vec<Bound<'py, PyType>>> {
+        self.scalar
+            .and_then(Scalar::codec)
+            .map_or_else(|| Ok(Vec::new()), |codec| codec.python_classes(py, exact))
     }
     /// Descriptor used to plan this value's structured storage, before wrapping an outer array.
     #[getter]

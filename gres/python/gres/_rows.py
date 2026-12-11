@@ -1,19 +1,16 @@
 """Resolve row and scalar constructors once, before SQL execution; call them on the owning task."""
 
 import dataclasses
-import math
-import re
 import sys
 from collections.abc import Callable, Iterator
 from datetime import date, datetime
 from decimal import Context, Decimal, InvalidOperation
-from functools import lru_cache
+from functools import lru_cache, partial
 from types import NoneType, UnionType
 from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
-    Final,
     Generic,
     Literal,
     NewType,
@@ -48,16 +45,21 @@ else:
 
 
 from gres import errors
+from gres._array import Array
+from gres._composite import RecordAttribute, RecordResult
 from gres._decoding import Decoding
 from gres._json import JsonDocument, json_classes, parse_json
-from gres._lib import EwkbGeography, EwkbGeometry, Projection, RowChecks
+from gres._lib import EwkbGeography, EwkbGeometry, Projection, RowChecks, ValueCheck
+from gres._type_plan import TypePlan
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
     from typing import Never
 
-    from gres._lib import Description, RowBatch
-    from gres._type_plan import TypePlan
+    from gres._adapters import Binding, BindingsByType, ColumnBindings, FieldBinding
+    from gres._composite import Records
+    from gres._lib import Description, Entry, RowBatch, SessionHandle
+    from gres._type_plan import CatalogRow
 
 
 class _InitVarAnnotation(Protocol):
@@ -74,155 +76,131 @@ class _NamedTupleClass(Protocol):
 _T_co = TypeVar('_T_co', covariant=True)
 
 
-class _Scalar(Generic[_T_co]):
-    __slots__ = ('convert', 'identity_type')
+@dataclasses.dataclass(frozen=True, slots=True, eq=False)
+class RowTarget:
+    """The constructor, naming requirements and field declarations of a row form.
+
+    Shared targets never retain opaque application callables: callers pass their
+    original row form back when projecting. Typed forms and scalar selectors
+    already own their normalized constructors.
+    """
+
+    factory: Any
+    check: 'RowCheck | None' = None
+    scalar: bool = False
+
+    @property
+    def named(self) -> bool:
+        return not self.scalar and self.factory is not tuple
+
+    async def admit(
+        self,
+        backend: 'SessionHandle',
+        desc: 'Description',
+        params: 'Sequence[object]',
+        policy: Decoding,
+        bindings: 'BindingsByType',
+        limit: int | None,
+        columns: 'ColumnBindings | None',
+        *,
+        discard: bool = False,
+    ) -> 'tuple[TypePlan | None, Sequence[object], RowChecks | None]':
+        """Resolve codecs and check the shape before the statement can execute."""
+        plan, values = await TypePlan.prepare(
+            backend,
+            desc,
+            params,
+            policy.geometry == 'exact',
+            policy.unknown == 'error',
+            bindings,
+            max_value_bytes=limit,
+            row_output=not discard,
+            overrides=None if discard else columns,
+            row_check=self.check if not discard and policy.geometry is None else None,
+        )
+        return plan, values, None if discard else self.rules(plan, policy, desc)
+
+    def rules(
+        self, plan: 'TypePlan | None', policy: Decoding, desc: 'Description'
+    ) -> RowChecks | None:
+        if self.scalar:
+            desc.require_scalar()
+        return None if self.check is None else self.check(plan, policy, desc)
+
+    def projection(
+        self,
+        row: Any,
+        desc: 'Description',
+        plan: 'TypePlan | None',
+        policy: Decoding,
+        checks: RowChecks | None,
+    ) -> Projection:
+        json = JsonDocument if policy.json == 'document' else parse_json
+        temporal = policy.temporal == 'exact'
+        decoders = (
+            None
+            if plan is None or self.check is None
+            else plan.row_checks[self.check, policy][1]
+        )
+        if plan is not None and decoders is None:
+            decoders = plan.decoders(
+                desc,
+                policy.geometry == 'exact',
+                policy.arrays == 'exact',
+                json,
+                temporal,
+            )
+        return Projection(
+            desc,
+            row if self is _FACTORY else self.factory,
+            self.scalar,
+            decoders,
+            json,
+            temporal,
+            checks,
+        )
+
+    def project_one(
+        self,
+        row: Any,
+        batch: 'RowBatch',
+        desc: 'Description',
+        policy: Decoding,
+        required: bool,
+        checks: RowChecks | None,
+    ) -> Any:
+        return batch.project_one(
+            desc,
+            row if self is _FACTORY else self.factory,
+            self.scalar,
+            JsonDocument if policy.json == 'document' else parse_json,
+            policy.temporal == 'exact',
+            required,
+            checks,
+        )
+
+
+class _Scalar(RowTarget, Generic[_T_co]):
+    __slots__ = ()
 
     def __init__(
-        self,
-        convert: Callable[[object], _T_co] | None,
-        identity_type: type | None = None,
+        self, convert: Callable[[object], _T_co] | None, check: 'RowCheck | None' = None
     ) -> None:
-        self.convert: Final[Callable[[object], _T_co] | None] = convert
-        self.identity_type: Final[type | None] = identity_type
-
-    def _decoding(self, policy: Decoding) -> Decoding:
-        if policy.geometry is None and self.identity_type in _EWKB_TARGETS:
-            return policy._with(_EWKB_DECODING)
-        return policy
+        super().__init__(convert, check, True)
 
 
-_EWKB_TARGETS = (EwkbGeometry, EwkbGeography)
-_EWKB_DECODING = Decoding(geometry='exact')
-
-
+_EWKB_TARGETS = frozenset({EwkbGeometry, EwkbGeography})
 _UNRESTRICTED: Any = object()
-
-# PostgreSQL's boolean input spellings (boolin), matched case-insensitively.
-_TRUE = frozenset({'t', 'tr', 'tru', 'true', 'y', 'ye', 'yes', 'on', '1'})
-_FALSE = frozenset({'f', 'fa', 'fal', 'fals', 'false', 'n', 'no', 'of', 'off', '0'})
-
-
-def _scalar_error(value: object, message: str) -> errors.DecodingError:
-    error = errors.DecodingError(message)
-    error._python_type = type(value)
-    return error
-
-
-# Bound the coefficient to 15 digits, excluding an optional decimal point.
-_SHORT_FLOAT_TEXT = re.compile(
-    r'[+-]?(?=[0-9.]{1,16}(?:[eE]|\Z))'
-    r'(?:[0-9]{1,15}(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,3})?'
-)
-
-
-def _short_float(text: str) -> float | None:
-    # Every character could be a digit. For longer inputs the regex bounds just
-    # the coefficient, including when a sign, decimal point or exponent is present.
-    if len(text) <= sys.float_info.dig or _SHORT_FLOAT_TEXT.fullmatch(text):
-        try:
-            value = float(text)
-        except ValueError:
-            # Decimal accepts some spellings that float does not.
-            return None
-        # DBL_DIG: short decimal coefficients have distinct floats throughout the
-        # interior of the normal range. Near either range limit, use the exact test.
-        if 1e-307 <= abs(value) <= 1e307:
-            return value
-    return None
-
-
-def _decimal_text(value: str) -> Decimal:
-    # Malformed text must not become a quiet NaN when the caller disabled this trap.
-    return Decimal(value, context=Context(traps=[InvalidOperation]))
-
-
-def _float_decimal(value: float) -> Decimal:
-    return Decimal(repr(value))
-
-
-def _decimal_float(value: Decimal) -> float | None:
-    if value.is_nan():
-        return math.nan
-    converted = float(value)
-    # Decimal equality ignores scale without rounding to the active context. It
-    # also rejects overflow to infinity and underflow to zero.
-    return converted if _float_decimal(converted) == value else None
-
-
-def _strict(cls: type, value: object) -> object:
-    """Convert a decoded built-in value by the scalar target's round-trip rule."""
-    if cls is int:
-        if isinstance(value, str):
-            return int(value.strip())
-        if (isinstance(value, float) and value.is_integer()) or (
-            isinstance(value, Decimal)
-            and value.is_finite()
-            and value == value.to_integral_value()
-        ):
-            return int(value)
-    elif cls is float:
-        if isinstance(value, int) and not isinstance(value, bool):
-            converted = float(value)
-            # Python compares int and float exactly, including above 2**53.
-            if converted == value:
-                return converted
-        elif isinstance(value, (str, Decimal)):
-            text = value.strip() if isinstance(value, str) else str(value)
-            if (converted := _short_float(text)) is not None:
-                return converted
-            decimal = _decimal_text(text) if isinstance(value, str) else value
-            if (converted := _decimal_float(decimal)) is not None:
-                return converted
-    elif cls is Decimal:
-        if isinstance(value, str):
-            return _decimal_text(value.strip())
-        if isinstance(value, float):
-            return _float_decimal(value)
-        if isinstance(value, int) and not isinstance(value, bool):
-            return Decimal(value)
-    elif cls is bool and isinstance(value, str):
-        word = value.strip().lower()
-        if word in _TRUE:
-            return True
-        if word in _FALSE:
-            return False
-    raise _scalar_error(
-        value,
-        f'{type(value).__name__} value cannot be decoded as {cls.__name__} without loss',
-    )
-
-
-# Targets whose constructor accepts unrelated values without signalling a mistake.
-_BUILTIN_TARGETS = frozenset({
-    bool,
-    int,
-    float,
-    complex,
-    str,
-    bytes,
-    bytearray,
-    list,
-    dict,
-    tuple,
-    set,
-    frozenset,
-    Decimal,
-})
 
 
 def _representations(
     target: Any, aliases: tuple[TypeAliasType, ...] = ()
-) -> Iterator[tuple[type, Callable[..., Any], Any]]:
-    """Resolve type forms to runtime checks and constructors, without inspecting elements or Annotated metadata.
-
-    The third item is the one value a Literal member admits, or _UNRESTRICTED.
-    """
+) -> Iterator[tuple[type, Any, object | None]]:
+    """Resolve runtime classes and retain array element forms for named composites."""
     origin = get_origin(target)
     if isinstance(target, TypeAliasType):
         if target in aliases:
-            raise TypeError(
-                'recursive scalar alias has no finite set of runtime targets'
-            )
+            raise TypeError('recursive alias has no finite set of runtime targets')
         yield from _representations(target.__value__, (*aliases, target))
     elif isinstance(target, NewType):
         yield from _representations(target.__supertype__, aliases)
@@ -233,23 +211,20 @@ def _representations(
             yield from _representations(member, aliases)
     elif origin is Literal:
         for member in get_args(target):
-            yield type(member), type(member), member
+            yield type(member), member, None
     elif target is None or target is NoneType:
-        yield NoneType, NoneType, _UNRESTRICTED
+        yield NoneType, _UNRESTRICTED, None
     elif target is Any:
-        yield object, object, _UNRESTRICTED
+        yield object, _UNRESTRICTED, None
     elif is_typeddict(origin or target):
-        yield dict, dict, _UNRESTRICTED
+        yield dict, _UNRESTRICTED, None
     elif isinstance(target, type):
-        yield target, target, _UNRESTRICTED
+        yield target, _UNRESTRICTED, None
     elif isinstance(origin, type) and callable(target):
-        yield (
-            origin,
-            origin if origin in (dict, list, set, tuple, frozenset) else target,
-            _UNRESTRICTED,
-        )
+        items = get_args(target) if origin in (list, Array) else ()
+        yield origin, _UNRESTRICTED, items[0] if items else None
     else:
-        raise TypeError('scalar target has no concrete runtime representation')
+        raise TypeError('target has no concrete runtime representation')
 
 
 # Bare collection classes have generic constructors; matching those before TypeForm
@@ -285,201 +260,261 @@ def scalar(target: TypeForm[_T_co], /) -> _Scalar[_T_co]: ...
 @overload
 def scalar(target: Callable[..., _T_co], /) -> _Scalar[_T_co]: ...
 def scalar(target: Any = object, /) -> _Scalar[Any]:
-    """Select one decoded column, checked against a type form or passed to a factory.
+    """Select exactly one result column, optionally with a type or an explicit converter.
 
-    Compatible values pass through. Numeric conversions must round-trip: `int`
-    requires a whole number, `int` to `float` must be exact, and `Decimal` and
-    `float` round-trip through the float's shortest decimal spelling, ignoring
-    decimal scale. `float` and `Decimal` preserve NaN and signed infinities as
-    numeric categories; `int` rejects them. Booleans are not numbers here.
-
-    Text uses Python's base-10 `int` or `Decimal` syntax (also for `float`,
-    with the decimal round-trip check), or case-insensitive PostgreSQL boolean
-    spellings. Gres does not cast the column in SQL. A single `EwkbGeometry`
-    or `EwkbGeography` target (optionally nullable) selects exact PostGIS
-    decoding unless the connection or call sets a geometry mode. The target
-    must match the PostGIS family; change families explicitly in SQL.
+    A type follows the same column conversion rules as a typed row field. Gres
+    rejects incompatible columns before execution and checks value-dependent
+    conversions (including NULL, Literal and Enum membership) while decoding.
+    An exact EWKB target selects exact PostGIS decoding unless a mode is set.
 
     Args:
-        target: A type form or a factory that receives the decoded value, even
-            `None`. Other classes, such as enums, are constructed from that value.
-            Omit the target to return the decoded value unchanged. Collection
-            type arguments describe the intended result; Gres checks the outer
-            collection type, not its contents.
+        target: A type form, or a function receiving the decoded value (even
+            None). Omit to keep the value unchanged. A named composite can
+            target a dataclass, including as an element of `list[T]` or `Array[T]`.
 
     Returns:
         A row selector for an exactly one-column result.
 
     Raises:
         TypeError: The target has no concrete runtime representation.
-        DecodingError: At fetch time, the value does not fit the target. A
-            nonnullable type rejects decoded `None` (SQL NULL or parsed JSON null).
+        DecodingError: The described column or a returned value cannot fit.
     """
     if target is int:
-        return _Scalar(_INT_CONVERT, int)
-    if target is float:
-        return _Scalar(_FLOAT_CONVERT, float)
+        return _INT_SCALAR
     if target is object or target is Any:
-        return _Scalar(None)
-    return _compile_scalar(target)
-
-
-def _compile_scalar(target: Any) -> _Scalar[Any]:
+        return _RAW_SCALAR
     if (
         callable(target)
         and not isinstance(target, (type, NewType, TypeAliasType))
         and get_origin(target) is None
     ):
         return _Scalar(target)
-    targets: list[tuple[type, Callable[..., Any]]] = []
-    # Literal members admitted per class; a class also named outright is unrestricted.
-    members: dict[type, list[object] | None] = {}
-    nullable = False
-    for cls, constructor, member in _representations(target):
-        if cls is object:
-            return _Scalar(None)
-        if cls is NoneType:
-            nullable = True
-            continue
-        if member is _UNRESTRICTED:
-            members[cls] = None
-        elif (allowed := members.setdefault(cls, [])) is not None:
-            allowed.append(member)
-        if not any(t is cls and c is constructor for t, c in targets):
-            targets.append((cls, constructor))
-
-    def convert(value: object) -> object:
-        if value is None:
-            if nullable:
-                return None
-            raise _scalar_error(
-                value, 'decoded None is not valid for a nonnullable scalar'
-            )
-        result = value
-        for cls, _ in targets:
-            if (cls is int and isinstance(value, bool)) or (
-                cls is date and isinstance(value, datetime)
-            ):
-                continue
-            if isinstance(value, cls):
-                break
-        else:
-            if len(targets) != 1:
-                raise _scalar_error(
-                    value, 'no unambiguous scalar constructor for this value'
-                )
-            cls, constructor = targets[0]
-            if cls in _BUILTIN_TARGETS:
-                try:
-                    result = _strict(cls, value)
-                except (ValueError, ArithmeticError) as error:
-                    raise _scalar_error(
-                        value,
-                        f'{type(value).__name__} value cannot be decoded as {cls.__name__}',
-                    ) from error
-            else:
-                if cls in _EWKB_TARGETS and isinstance(value, _EWKB_TARGETS):
-                    family = (
-                        'geography' if isinstance(value, EwkbGeography) else 'geometry'
-                    )
-                    raise _scalar_error(
-                        value,
-                        f'PostGIS {family} cannot be decoded as {cls.__name__}; cast explicitly in SQL to change families',
-                    )
-                try:
-                    result = constructor(value)
-                except (ValueError, TypeError) as error:
-                    message = f'{type(value).__name__} value cannot be decoded as {cls.__name__}'
-                    if cls in _EWKB_TARGETS:
-                        message += (
-                            "; use Decoding(geometry='exact') for PostGIS results"
-                        )
-                    raise _scalar_error(value, message) from error
-            if not isinstance(result, cls):
-                raise _scalar_error(
-                    value, f'scalar constructor did not return {cls.__name__}'
-                )
-        allowed = members[cls]
-        if allowed is not None and result not in allowed:
-            raise _scalar_error(
-                value, 'value is not a member of the Literal scalar target'
-            )
-        return result
-
-    # Only an unrestricted, unambiguous class admits an exact instance without conversion.
-    # In particular, a Literal restriction or explicit factory must still see each value.
-    identity = (
-        targets[0][0] if len(targets) == 1 and members[targets[0][0]] is None else None
-    )
-    return _Scalar(convert, identity)
+    try:
+        hash(target)
+    except TypeError:
+        return _typed_scalar.__wrapped__(target)
+    return _typed_scalar(target)
 
 
-# Reuse the compiled converters; each call still makes its own selector.
-_INT_CONVERT = _compile_scalar(int).convert
-_FLOAT_CONVERT = _compile_scalar(float).convert
+@lru_cache(maxsize=512, typed=True)
+def _typed_scalar(target: Any) -> _Scalar[Any]:
+    field = _type_field(target)
+    if field is _ANY_FIELD:
+        return _RAW_SCALAR
+    return _Scalar(None, RowCheck(lambda _: ((field,), None)))
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _Field:
     nullable: bool
-    classes: frozenset[type] | None = None
+    members: dict[type, list[object] | None] | None = None
+    array_items: tuple[tuple[type, object], ...] = ()
+
+    @property
+    def label(self) -> str:
+        names = [
+            cls.__name__
+            if allowed is None
+            else f'Literal[{", ".join(map(repr, allowed))}]'
+            for cls, allowed in (self.members or {}).items()
+        ]
+        if self.nullable:
+            names.append('None')
+        return ' | '.join(names)
 
 
 _ANY_FIELD = _Field(True)
-RowCheck = Callable[
-    ['TypePlan | None', 'Decoding | None', 'Description'], RowChecks | None
-]
-_RowFields = Callable[['Description'], tuple[tuple[_Field, ...], list[str] | None]]
+_RowFields = Callable[[list[str]], tuple[tuple[_Field, ...], list[str] | None]]
+
+
+def _type_field(annotation: Any) -> _Field:
+    members: dict[type, list[object] | None] = {}
+    array_items: list[tuple[type, object]] = []
+    nullable = False
+    for cls, restriction, item in _representations(annotation):
+        if cls is object:
+            return _ANY_FIELD
+        if cls is NoneType:
+            nullable = True
+        elif restriction is _UNRESTRICTED:
+            members[cls] = None
+            if cls in (list, Array):
+                array_items.append((cls, item))
+        elif (allowed := members.setdefault(cls, [])) is not None:
+            allowed.append(restriction)
+    return _Field(nullable, members, tuple(array_items))
 
 
 def _field(annotation: Any) -> _Field:
-    """Compile top-level class and nullability; collection members are not traversed."""
     if isinstance(annotation, dataclasses.InitVar):
         annotation = cast('_InitVarAnnotation', annotation).type
     while get_origin(annotation) in (Required, NotRequired, ReadOnly):
         annotation = get_args(annotation)[0]
     try:
-        classes = frozenset(cls for cls, _, _ in _representations(annotation))
+        return _type_field(annotation)
     except TypeError:
         return _ANY_FIELD
-    if object in classes:
-        return _ANY_FIELD
-    return _Field(NoneType in classes, classes - {NoneType})
 
 
-def _admits(classes: frozenset[type], decoded: type) -> bool:
-    """Preserve numeric widening but distinguish boolean and date from subclasses."""
-    if (decoded is int and (float in classes or complex in classes)) or (
-        decoded is float and complex in classes
+def _admits(cls: type, decoded: type) -> bool:
+    if (cls is int and decoded is bool) or (
+        cls is date and issubclass(decoded, datetime)
     ):
+        return False
+    try:
+        return issubclass(decoded, cls)
+    except TypeError:
+        # A non-runtime protocol has no shallow check.
         return True
-    for cls in classes:
-        if (decoded is bool and cls is int) or (decoded is datetime and cls is date):
-            continue
-        try:
-            if issubclass(decoded, cls):
-                return True
-        except TypeError:
-            # Protocols that do not support subclass tests have no shallow check.
-            return True
-    return False
 
 
-def _mismatch(
-    desc: 'Description', index: int, decoded: type, field: _Field
-) -> errors.DecodingError:
-    names = desc.names
-    name = names[index] if index < len(names) else None
-    label = f'{index + 1} ({name!r})' if name is not None else index + 1
-    expected = ' | '.join(sorted(cls.__name__ for cls in field.classes or ()))
-    error = errors.DecodingError(
-        f'column {label} decodes to {decoded.__name__}, but the row type expects {expected}'
+# Decimal syntax must reject malformed text regardless of the caller's context.
+_PARSE_DECIMAL = partial(Decimal, context=Context(traps=[InvalidOperation]))
+_BUILTIN_TARGETS = frozenset({
+    bool,
+    int,
+    float,
+    complex,
+    str,
+    bytes,
+    bytearray,
+    list,
+    dict,
+    tuple,
+    set,
+    frozenset,
+    Decimal,
+})
+_Op = tuple[str, object]
+_Rule = tuple[type, str, object, tuple[object, ...] | None]
+_Output = tuple[bool, bool, str, list[type], list[_Rule]]
+
+
+def _conversion(source: type[object], target: type[object]) -> _Op | None:
+    source = next(
+        (base for base in (bool, int, float, str, Decimal) if issubclass(source, base)),
+        source,
     )
-    error._phase = 'describe'
-    error._column_index = index
-    error._column_name = name
-    error._python_type = decoded
-    return error
+    if target is float:
+        if source is str:
+            return 'text_float', _PARSE_DECIMAL
+        if source is int or source is Decimal:
+            return 'float', None
+    elif target is Decimal:
+        if source is str:
+            return 'parse', _PARSE_DECIMAL
+        if source is int:
+            return 'call', Decimal
+        if source is float:
+            return 'repr_decimal', Decimal
+    elif target is complex and source in (int, float):
+        return 'call', complex
+    elif target is int and source in (str, Decimal, float):
+        return ('parse' if source is str else 'call'), int
+    elif target is bool and source is str:
+        return 'bool', None
+    elif target not in _BUILTIN_TARGETS and not (
+        (source in (date, datetime) and target in (date, datetime))
+        or (target in _EWKB_TARGETS and source in _EWKB_TARGETS)
+    ):
+        return 'construct', target
+    return None
+
+
+def _plan_column(
+    label: str,
+    name: str,
+    index: int,
+    field: _Field,
+    exact: bool,
+    decoded: tuple[type, ...],
+) -> _Output | None:
+    members = field.members
+    assert members is not None
+    classes = tuple(cls for cls in decoded if cls is not NoneType)
+    # A nominal carrier can yield a subclass. Include the narrower requested
+    # classes first; object is the fallback for an opaque adapter output.
+    sources = (
+        classes
+        if exact
+        else tuple(
+            dict.fromkeys([
+                *(
+                    cls
+                    for cls in (*members, bool, str, int, float, Decimal)
+                    if not classes or any(_admits(base, cls) for base in classes)
+                ),
+                *(classes or (object,)),
+            ])
+        )
+    )
+    expected = field.label
+
+    def refuse(message: str) -> 'Never':
+        error = errors.DecodingError(
+            f'{label} {message}; cast in SQL, register an adapter or EnumBinding, or use scalar(fn)'
+        )
+        error._phase = 'describe'
+        error._column_index = index
+        error._column_name = name
+        if len(classes) == 1:
+            error._python_type = classes[0]
+        raise error
+
+    # A metaclass may recognize individual values, not an entire source class.
+    # Non-runtime Protocol annotations intentionally remain shallow/unconstrained.
+    virtual = [
+        cls
+        for cls, allowed in members.items()
+        if allowed is None
+        and type(cls).__instancecheck__ is not type.__instancecheck__
+        and not (
+            getattr(cls, '_is_protocol', False)
+            and not getattr(cls, '_is_runtime_protocol', False)
+        )
+    ]
+    rules: list[_Rule] = []
+    for source in sources:
+        if any(
+            allowed is None
+            and (cls is source or (cls not in virtual and _admits(cls, source)))
+            for cls, allowed in members.items()
+        ):
+            rules.append((source, 'pass', None, None))
+        elif (allowed := members.get(source)) is not None:
+            rules.append((source, 'pass', None, tuple(allowed)))
+        else:
+            ops = [
+                (*op, None if literals is None else tuple(literals))
+                for cls, literals in members.items()
+                if (op := _conversion(source, cls)) is not None
+            ]
+            if len(ops) > 1:
+                rules.append((source, 'ambiguous', None, None))
+            elif ops:
+                rules.append((source, *ops[0]))
+    if rules and not virtual and all(op == 'ambiguous' for _, op, _, _ in rules):
+        refuse(
+            f'decodes to {" | ".join(c.__name__ for c in classes)}; conversion to {expected} is ambiguous'
+        )
+    if members and not rules:
+        refuse(
+            f'decodes to {" | ".join(c.__name__ for c in classes)}, but the row type expects {expected}'
+        )
+    if (
+        exact
+        and len(rules) == len(classes)
+        and all(op == 'pass' and literals is None for _, op, _, literals in rules)
+        and (field.nullable or NoneType not in decoded)
+    ):
+        return None
+    return (
+        field.nullable,
+        exact and len(classes) == len(rules) == 1,
+        f'{label} expects {expected}',
+        virtual,
+        rules,
+    )
 
 
 def _named_fields(
@@ -495,8 +530,7 @@ def _named_fields(
     # keep them alive indefinitely on free-threaded builds.
     declared = {name: name for name in fields if type(name) is str}
 
-    def shape(desc: 'Description') -> tuple[tuple[_Field, ...], list[str] | None]:
-        names = desc.names
+    def shape(names: list[str]) -> tuple[tuple[_Field, ...], list[str] | None]:
         result: list[_Field] = []
         for column in names:
             field = fields.get(column, extra)
@@ -580,12 +614,12 @@ def _row_fields(row: Any) -> _RowFields | None:
             return (
                 None
                 if element == _ANY_FIELD
-                else lambda desc: ((element,) * len(desc.columns), None)
+                else lambda names: ((element,) * len(names), None)
             )
         positions = tuple(_field(arg) for arg in args)
 
-        def fixed(desc: 'Description') -> tuple[tuple[_Field, ...], None]:
-            count = len(desc.columns)
+        def fixed(names: list[str]) -> tuple[tuple[_Field, ...], None]:
+            count = len(names)
             if count != len(positions):
                 raise errors.QueryShapeError(
                     f'the row type has {len(positions)} fields, but the query returns '
@@ -598,9 +632,7 @@ def _row_fields(row: Any) -> _RowFields | None:
         args = get_args(row)
         value = _field(args[1]) if len(args) == 2 else _ANY_FIELD
         return (
-            None
-            if value == _ANY_FIELD
-            else lambda desc: ((value,) * len(desc.columns), None)
+            None if value == _ANY_FIELD else lambda names: ((value,) * len(names), None)
         )
     if is_typeddict(row):
         hints = _hints(row)
@@ -629,20 +661,111 @@ def _row_fields(row: Any) -> _RowFields | None:
     return None
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Declaration:
+    names: list[str]
+    oids: list[int]
+    fields: tuple[_Field, ...]
+    keys: list[str] | None
+    model_columns: set[int] | None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _RecordColumn:
+    """Plan one result column's recursive constructor against its resolved catalog."""
+
+    plan: TypePlan
+    records: 'Records'
+    policy: Decoding
+    index: int
+    name: str
+
+    def build(
+        self,
+        entry: 'Entry',
+        target: _Field,
+        label: str,
+        selected: 'FieldBinding | None',
+        override: 'Binding | None' = None,
+    ) -> RecordResult | None:
+        oid = entry.record_oid
+        if (
+            oid is None
+            or selected is not None
+            or self.records.composite_binding(
+                oid, self.plan.bindings, override if entry.element is None else None
+            )
+            is not None
+        ):
+            return None
+        if entry.element is not None:
+            carrier = Array if self.policy.arrays == 'exact' else list
+            items = [item for cls, item in target.array_items if cls is carrier]
+            if len(items) != 1 or items[0] is None:
+                return None
+            item = items[0]
+            while carrier is list and get_origin(item) is list:
+                (item,) = get_args(item)
+            target = _field(item)
+            label += ' element'
+        if target.members is None or len(target.members) != 1:
+            return None
+        (factory,) = target.members
+        if not dataclasses.is_dataclass(factory):
+            return None
+
+        attributes = self.records.attributes[oid]
+        fields, keys = _constructor_fields(factory)([name for name, _, _ in attributes])
+        if keys is None:
+            return None  # An opaque constructor still receives one positional value.
+        geometry_exact = self.plan.geometry_is_exact(
+            self.index, self.policy.geometry == 'exact'
+        )
+        result: dict[str, RecordAttribute] = {}
+        for (name, child, _), field, key in zip(attributes, fields, keys, strict=True):
+            nested = None
+            check = None
+            if field.members is not None:
+                child_entry = self.records.types[child]
+                bound = self.plan.bindings.field(child_entry, output=True)
+                path = f'{label} attribute {name!r}'
+                nested = self.build(child_entry, field, path, bound)
+                exact, decoded = self.records.result_classes(
+                    child_entry,
+                    self.plan.bindings,
+                    self.policy,
+                    bound,
+                    None,
+                    self.plan.spatial,
+                    geometry_exact,
+                    nested,
+                )
+                rule = _plan_column(path, self.name, self.index, field, exact, decoded)
+                if rule is not None or not field.nullable:
+                    check = ValueCheck(f'{path} expects {field.label}', rule)
+            result[name] = RecordAttribute(key, nested, check)
+        return RecordResult(factory, result, target.nullable)
+
+
 def _compile_columns(
-    shape: _RowFields,
+    shape: _Declaration,
     desc: 'Description',
     plan: 'TypePlan | None',
     policy: 'Decoding',
-) -> RowChecks | None:
-    required: list[int] = []
-    outputs: list[tuple[bool, tuple[bool, tuple[type, ...]] | None] | None] = []
-    fields, keys = shape(desc)
+) -> 'CatalogRow':
+    required: list[tuple[int, str]] = []
+    outputs: list[_Output | None] = []
+    records: dict[int, RecordResult] = {}
+    fields, keys = shape.fields, shape.keys
+    names, oids = shape.names, shape.oids
     for index, field in enumerate(fields):
-        if not field.nullable:
-            required.append(index)
         output = None
-        if field.classes is not None:
+        if field.members is not None:
+            label = (
+                f'column {index + 1} ({names[index]!r}, PostgreSQL OID {oids[index]})'
+            )
+            if not field.nullable:
+                required.append((index, f'{label} expects {field.label}'))
             if plan is None:
                 exact, decoded = (
                     True,
@@ -656,41 +779,37 @@ def _compile_columns(
                     ),
                 )
             else:
-                exact, decoded = plan.row_classes(
-                    desc, index, desc.columns[index], policy
-                )
-            if exact:
-                may_return_none = NoneType in decoded
-                classes = tuple(cls for cls in decoded if cls is not NoneType)
-                allowed = tuple(cls for cls in classes if _admits(field.classes, cls))
-                check = None
-                if not field.classes or len(allowed) != len(classes):
-                    if (
-                        field.classes
-                        and not allowed
-                        and len(classes) == 1
-                        and not may_return_none
-                    ):
-                        raise _mismatch(desc, index, classes[0], field)
-                    check = True, allowed
-                if check is not None or (may_return_none and not field.nullable):
-                    output = field.nullable, check
-            elif not field.nullable or decoded or not field.classes:
-                # Application decoders (and polymorphic representations) may produce
-                # a subclass or even None from a non-null input. Check only their outputs.
-                check = None
-                if decoded or not field.classes:
-                    accepted = set(field.classes)
-                    if float in accepted or complex in accepted:
-                        accepted.add(int)
-                    if complex in accepted:
-                        accepted.add(float)
-                    check = False, tuple(accepted)
-                output = field.nullable, check
+                oid = oids[index]
+                record = None
+                if plan.records and oid in plan.record_outputs:
+                    record = _RecordColumn(
+                        plan, plan.records, policy, index, names[index]
+                    ).build(
+                        plan.records.types[oid],
+                        field,
+                        label,
+                        plan.outputs.get(index),
+                        plan.columns.get(index),
+                    )
+                    if record is not None:
+                        records[index] = record
+                exact, decoded = plan.row_classes(desc, index, oid, policy, record)
+            output = _plan_column(label, names[index], index, field, exact, decoded)
         outputs.append(output)
     if not any(output is not None for output in outputs):
         outputs.clear()
-    return RowChecks(required, outputs, keys) if required or outputs or keys else None
+    checks = RowChecks(required, outputs, keys) if required or outputs or keys else None
+    decoders = None
+    if plan is not None and records:
+        decoders = plan.decoders(
+            desc,
+            policy.geometry == 'exact',
+            policy.arrays == 'exact',
+            JsonDocument if policy.json == 'document' else parse_json,
+            policy.temporal == 'exact',
+            records=records,
+        )
+    return checks, decoders
 
 
 # Descriptions identify the statement, not an execution. Catalog plans own their
@@ -698,129 +817,121 @@ def _compile_columns(
 _VERIFIED_SIGNATURES = 1024
 
 
-@lru_cache(maxsize=512)
-def _compile_row_check(row: Any) -> RowCheck | None:
-    shape = _row_fields(row)
-    if shape is None:
-        return None
-    native: dict[tuple[int, Decoding], RowChecks | None] = {}
+class RowCheck:
+    """Own the conversions accepted by this row declaration for each signature.
 
-    def check(
-        plan: 'TypePlan | None', policy: 'Decoding | None', desc: 'Description'
-    ) -> RowChecks | None:
+    The native fast path reads the same cache as the planner; a miss returns
+    the description to Python unexecuted. Only JSON and temporal policy affect
+    codecs that do not require a catalog plan.
+    """
+
+    def __init__(self, shape: _RowFields) -> None:
+        self.shape = shape
+        self._shapes: dict[int, _Declaration] = {}
+        self._native: tuple[dict[int, RowChecks | None], ...] = ({}, {}, {}, {})
+
+    def declaration(self, desc: 'Description') -> _Declaration:
+        key = desc.signature_id
+        cached = self._shapes.get(key)
+        if cached is not None:
+            return cached
+        names = desc.names
         try:
-            if policy is None:
-                # Catalog-dependent prepared statements know their shape before binding,
-                # but resolve their codecs only when a caller actually fetches rows.
-                shape(desc)
-                return None
-            if plan is None:
-                key = (desc.signature_id, policy)
-                if key not in native:
-                    rules = _compile_columns(shape, desc, None, policy)
-                    if len(native) >= _VERIFIED_SIGNATURES:
-                        native.clear()
-                    native[key] = rules
-                return native[key]
-            key_with_plan = (check, policy)
-            if key_with_plan not in plan.row_checks:
-                rules = _compile_columns(shape, desc, plan, policy)
-                if len(plan.row_checks) >= _VERIFIED_SIGNATURES:
-                    plan.row_checks.clear()
-                plan.row_checks[key_with_plan] = rules
-            return plan.row_checks[key_with_plan]
+            fields, keys = self.shape(names)
+        except errors.Error as error:
+            error._dispatch_state = 'not_sent'
+            error._connection_invalidated = False
+            raise
+        ewkb = {
+            i
+            for i, field in enumerate(fields)
+            if field.members and field.members.keys() <= _EWKB_TARGETS
+        }
+        result = _Declaration(
+            names,
+            desc.columns,
+            fields,
+            keys,
+            set(range(len(names))) - ewkb if ewkb else None,
+        )
+        if len(self._shapes) >= _VERIFIED_SIGNATURES:
+            self._shapes.clear()
+        self._shapes[key] = result
+        return result
+
+    def native(self, policy: Decoding) -> dict[int, RowChecks | None]:
+        return self._native[
+            (policy.temporal == 'exact') * 2 + (policy.json == 'document')
+        ]
+
+    def __call__(
+        self, plan: 'TypePlan | None', policy: Decoding, desc: 'Description'
+    ) -> RowChecks | None:
+        native = self.native(policy) if plan is None else None
+        try:
+            if native is not None:
+                return native[desc.signature_id]
+            assert plan is not None
+            return plan.row_checks[self, policy][0]
+        except KeyError:
+            pass
+        try:
+            rules, decoders = _compile_columns(
+                self.declaration(desc), desc, plan, policy
+            )
         except errors.Error as error:
             error._dispatch_state = 'not_sent'
             error._connection_invalidated = False
             raise
 
-    return check
+        if native is not None:
+            if len(native) >= _VERIFIED_SIGNATURES:
+                native.clear()
+            native[desc.signature_id] = rules
+        else:
+            assert plan is not None
+            if len(plan.row_checks) >= _VERIFIED_SIGNATURES:
+                plan.row_checks.clear()
+            plan.row_checks[self, policy] = (rules, decoders)
+        return rules
 
 
-def row_check(row: Any) -> RowCheck | None:
-    """Compile annotations for declared row forms; other factories validate themselves."""
-    if (
-        row is dict
-        or row is tuple
-        or not (isinstance(row, type) or get_origin(row) is not None)
-    ):
-        return None
-    # Caching an arbitrary callable would retain its application state. An
-    # unhashable type form still declares fields but cannot serve as a cache key.
-    try:
-        hash(row)
-    except TypeError:
-        return _compile_row_check.__wrapped__(row)
-    return _compile_row_check(row)
+_DICT = RowTarget(None)
+_TUPLE = RowTarget(tuple)
+_FACTORY = RowTarget(None)
 
 
-def row_factory(row: Any, scalar: bool) -> Any:
-    """Resolve typing aliases once, before deciding whether SQL column names are needed."""
-    if scalar or type(row) is type:
+@lru_cache(maxsize=512)
+def _typed_target(row: Any) -> RowTarget:
+    shape = _row_fields(row)
+    origin = get_origin(row) or row
+    factory = (
+        tuple
+        if origin is tuple
+        else None
+        if origin is dict or is_typeddict(origin)
+        else row
+    )
+    return RowTarget(factory, None if shape is None else RowCheck(shape))
+
+
+def row_target(row: Any) -> RowTarget:
+    if row is dict:
+        return _DICT
+    if row is tuple:
+        return _TUPLE
+    if isinstance(row, RowTarget):
         return row
     if not callable(row):
         raise TypeError('row must be a runtime class, scalar selector or callable')
-    origin = get_origin(row) or row
-    if origin is tuple:
-        return tuple
-    if origin is dict or is_typeddict(origin):
-        return dict
-    return row
+    if not isinstance(row, type) and get_origin(row) is None:
+        return _FACTORY
+    try:
+        hash(row)
+    except TypeError:
+        return _typed_target.__wrapped__(row)
+    return _typed_target(row)
 
 
-def row_projection(
-    row: Any,
-    desc: 'Description',
-    plan: 'TypePlan | None',
-    policy: 'Decoding',
-    check: RowCheck | None = None,
-) -> Projection:
-    """Compile the descriptor and selected codecs into a native caller-task row constructor."""
-    convert = JsonDocument if policy.json == 'document' else parse_json
-    temporal = policy.temporal == 'exact'
-    decoders = (
-        None
-        if plan is None
-        else plan.decoders(
-            desc,
-            policy.geometry == 'exact',
-            policy.arrays == 'exact',
-            convert,
-            temporal,
-        )
-    )
-    if isinstance(row, _Scalar):
-        return Projection(
-            desc,
-            row.convert,
-            True,
-            decoders,
-            convert,
-            temporal,
-            row.identity_type,
-        )
-    return Projection(
-        desc,
-        None if row is dict else row,
-        False,
-        decoders,
-        convert,
-        temporal,
-        checks=None if check is None else check(plan, policy, desc),
-    )
-
-
-def project_one(
-    batch: 'RowBatch', desc: 'Description', row: Any, policy: 'Decoding', required: bool
-) -> Any:
-    """Consume a built-in result without a reusable Projection or retained callback."""
-    scalar = isinstance(row, _Scalar)
-    return batch.project_one(
-        desc,
-        row.convert if scalar else None if row is dict else row,
-        scalar,
-        JsonDocument if policy.json == 'document' else parse_json,
-        policy.temporal == 'exact',
-        required,
-        row.identity_type if scalar else None,
-    )
+_RAW_SCALAR: _Scalar[Any] = _Scalar(None)
+_INT_SCALAR = _typed_scalar(int)

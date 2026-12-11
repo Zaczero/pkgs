@@ -284,7 +284,11 @@ impl ArrayElement {
     ) -> PyResult<Bound<'py, PyAny>> {
         opaque::encode(self, value, carrier, true, limit).map(|(v, ..)| v)
     }
-    #[pyo3(signature=(payload,exact,carrier,convert=None,raw=false,temporal_exact=false))]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "private Python binding exposes independent array, wire, temporal, and NULL policies"
+    )]
+    #[pyo3(signature=(payload,exact,carrier,convert=None,raw=false,temporal_exact=false,*,reject_null=false))]
     fn decode_text<'py>(
         &self,
         py: Python<'py>,
@@ -294,6 +298,7 @@ impl ArrayElement {
         convert: Option<&Bound<'py, PyAny>>,
         raw: bool,
         temporal_exact: bool,
+        reject_null: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut values = Vec::new();
         let shape = text::read(
@@ -325,7 +330,7 @@ impl ArrayElement {
                         v
                     }
                 } else {
-                    py.None().into_bound(py)
+                    null_item(py, reject_null)?
                 };
                 values.push(value);
                 Ok(())
@@ -648,7 +653,7 @@ impl ArrayCodec {
         self.encode_binary(value, convert, adapt, true)
     }
 
-    #[pyo3(signature=(payload,exact,carrier,convert=None,temporal_exact=false))]
+    #[pyo3(signature=(payload,exact,carrier,convert=None,temporal_exact=false,*,reject_null=false))]
     fn decode<'py>(
         &self,
         py: Python<'py>,
@@ -657,6 +662,7 @@ impl ArrayCodec {
         carrier: &Bound<'py, PyAny>,
         convert: Option<&Bound<'py, PyAny>>,
         temporal_exact: bool,
+        reject_null: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let view =
             WireArray::read(payload, self.element.declared).map_err(|e| e.python(true, true))?;
@@ -668,7 +674,7 @@ impl ArrayCodec {
         view.elements(
             |item| -> PyResult<()> {
                 let v = match item {
-                    None => py.None().into_bound(py),
+                    None => null_item(py, reject_null)?,
                     Some(b) => {
                         let v = self
                             .codec
@@ -688,6 +694,17 @@ impl ArrayCodec {
             |e| e.python(true, true),
         )?;
         result_array(py, dims, bounds, values, exact, carrier)
+    }
+}
+
+fn null_item(py: Python<'_>, reject: bool) -> PyResult<Bound<'_, PyAny>> {
+    if reject {
+        Err(crate::failure::Failure::Decoding(
+            "composite array contains NULL for a nonnullable element; use T | None",
+        )
+        .python(true, false))
+    } else {
+        Ok(py.None().into_bound(py))
     }
 }
 

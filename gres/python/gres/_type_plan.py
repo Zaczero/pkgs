@@ -12,7 +12,6 @@ from gres._adapters import (
     Binding,
     BindingsByType,
     ColumnBindings,
-    CompositeBinding,
     FieldBinding,
     Transform,
     check_column_types,
@@ -21,7 +20,7 @@ from gres._adapters import (
 )
 from gres._array import Array
 from gres._catalog import describe_types, spatial_types
-from gres._composite import Records, StagedInput
+from gres._composite import RecordResult, Records, StagedInput
 from gres._identifier import Identifier
 from gres._lib import ArrayCodec, ArrayElement, Description, SessionHandle, WirePlan
 from gres._pgvalue import PgValue
@@ -34,6 +33,8 @@ if TYPE_CHECKING:
     from gres._decoding import Decoding
     from gres._lib import Entry, RowChecks
     from gres._rows import RowCheck
+
+CatalogRow: TypeAlias = 'tuple[RowChecks | None, list[Transform | None] | None]'
 
 _PlanKey: TypeAlias = tuple[
     int, int, bool, bool, bool, bool, frozenset[int] | None, bool, int | None
@@ -137,6 +138,7 @@ class TypePlan:
         columns: dict[int, Binding],
         bindings: BindingsByType,
         wire: WirePlan,
+        model_columns: set[int] | None,
     ) -> None:
         self.spatial = spatial
         self.opaque = opaque
@@ -149,7 +151,8 @@ class TypePlan:
         self.records = records
         self.bindings = bindings
         self.wire = wire
-        self.row_checks: dict[tuple[RowCheck, Decoding], RowChecks | None] = {}
+        self.model_columns = model_columns
+        self.row_checks: dict[tuple[RowCheck, Decoding], CatalogRow] = {}
         self._decoders: dict[
             tuple[bool, bool, object, bool], list[Callable[[object], object] | None]
         ] = {}
@@ -162,14 +165,26 @@ class TypePlan:
         index: int,
         oid: int,
         policy: Decoding,
+        result: RecordResult | None = None,
     ) -> tuple[bool, tuple[type, ...]]:
         """Return exact classes, a nominal application carrier, or no known class."""
         from gres._json import json_classes
         from gres._lib import EwkbGeography, EwkbGeometry
-        from gres._range import MultiRange, Range
 
         array = Array if policy.arrays == 'exact' else list
-        if field := self.outputs.get(index):
+        field = self.outputs.get(index)
+        if self.records and oid in self.record_outputs:
+            return self.records.result_classes(
+                self.records.types[oid],
+                self.bindings,
+                policy,
+                field,
+                self.columns.get(index),
+                self.spatial,
+                self.geometry_is_exact(index, policy.geometry == 'exact'),
+                result,
+            )
+        if field:
             if field.whole is not None:
                 cls = field.output_type
                 return False, () if cls is None or cls is object else (cls,)
@@ -178,20 +193,6 @@ class TypePlan:
                 if field.wire.element is not None:
                     return True, (array,)
                 return False, () if cls is object else (cls,)
-        if (
-            self.records
-            and (entry := self.records.types.get(oid))
-            and oid in self.record_outputs
-        ):
-            if entry.element is not None:
-                return True, (array,)
-            if edge := entry.range_child:
-                return True, (MultiRange if edge[1] else Range,)
-            binding = self.columns.get(index) or self.bindings.get(entry)
-            if isinstance(binding, CompositeBinding):
-                cls = binding.factory
-                return False, (cls,) if isinstance(cls, type) else ()
-            return True, (dict,)
         if oid in self.arrays or oid in self.text_arrays:
             return True, (array,)
         if oid in self.opaque:
@@ -199,12 +200,17 @@ class TypePlan:
         if oid in self.json_oids:
             return True, json_classes(policy.json == 'document')
         if self.spatial and (family := self.spatial.families.get(oid)) is not None:
-            if policy.geometry == 'exact':
+            if self.geometry_is_exact(index, policy.geometry == 'exact'):
                 return True, (EwkbGeography if family == 'geography' else EwkbGeometry,)
             assert self.spatial.gm is not None
             return False, (self.spatial.gm.Geometry,)
         return True, tuple(
             desc.row_classes(index, self.wire, policy.temporal == 'exact', ())
+        )
+
+    def geometry_is_exact(self, index: int, exact: bool) -> bool:
+        return exact or (
+            self.model_columns is not None and index not in self.model_columns
         )
 
     def decoders(
@@ -214,8 +220,14 @@ class TypePlan:
         exact_arrays: bool,
         json_decoder: Callable[..., object],
         temporal_exact: bool,
+        *,
+        records: dict[int, RecordResult] | None = None,
     ) -> list[Callable[[object], object] | None]:
         """Column decoders for these options, built once per plan."""
+        if records:
+            return self._build_decoders(
+                desc, exact, exact_arrays, json_decoder, temporal_exact, records
+            )
         key = (exact, exact_arrays, json_decoder, temporal_exact)
         if (cached := self._decoders.get(key)) is not None:
             return cached
@@ -232,13 +244,14 @@ class TypePlan:
         exact_arrays: bool,
         json_decoder: Callable[..., object],
         temporal_exact: bool,
+        records: dict[int, RecordResult] | None = None,
     ) -> list[Callable[[object], object] | None]:
-        codecs: list[Callable[[object], object] | None] = (
-            self.spatial.decoders(desc, exact)
-            if self.spatial is not None
-            else [None] * len(desc.columns)
-        )
-        for i, oid in enumerate(desc.columns):
+        oids = desc.columns
+        codecs: list[Callable[[object], object] | None] = [None] * len(oids)
+        for i, oid in enumerate(oids):
+            geometry_exact = self.geometry_is_exact(i, exact)
+            if self.spatial and (family := self.spatial.families.get(oid)) is not None:
+                codecs[i] = self.spatial.decoder(family, f'column {i}', geometry_exact)
             field = self.outputs.get(i)
             if field and field.wire:
                 codecs[i] = compose(
@@ -246,22 +259,19 @@ class TypePlan:
                 )
                 continue
             child = field.leaf if field else None
-            if (
-                self.records
-                and (entry := self.records.types.get(oid))
-                and oid in self.record_outputs
-            ):
+            if self.records is not None and oid in self.record_outputs:
                 codecs[i] = self.records.decoder(
-                    entry,
+                    self.records.types[oid],
                     self.bindings,
                     exact_arrays,
                     json_decoder,
                     self.columns.get(i),
                     binary=self.record_outputs[oid],
                     spatial=self.spatial,
-                    geometry_exact=exact,
+                    geometry_exact=geometry_exact,
                     temporal_exact=temporal_exact,
                     leaf=child,
+                    result=records.get(i) if records is not None else None,
                 )
             elif array := self.arrays.get(oid):
                 codecs[i] = cast(
@@ -318,12 +328,15 @@ class TypePlan:
         geo_columns: set[int] | None = None,
         geoarrow: bool = False,
         overrides: ColumnBindings | None = None,
+        row_check: RowCheck | None = None,
     ) -> tuple[TypePlan | None, Sequence[object]]:
         admission = desc.discovery(params, PgValue)
         if admission is None and not bindings.by_name and not overrides:
             return None, params
         oids = desc.params
-        unknown, slots = admission or ([], [])
+        unknown, slots = admission or (desc.unknown, [])
+        if row_check is not None and unknown:
+            geo_columns = row_check.declaration(desc).model_columns
         # Reuse declarations, or the whole plan if it has no value-dependent encoding.
         # Writes in this transaction may have changed spatial_ref_sys rows it relies on.
         key: _PlanKey | None = None
@@ -787,6 +800,7 @@ class TypePlan:
                 columns,
                 bindings,
                 wire,
+                geo_columns,
             )
         except errors.Error as e:
             if e.dispatch_state is None:
