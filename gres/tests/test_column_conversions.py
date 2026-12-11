@@ -102,6 +102,10 @@ def test_returning_conversion_boundary(postgres: 'Postgres') -> None:
                     "INSERT INTO written VALUES (1) RETURNING 'x'::bytea AS v",
                     scalar(int),
                 ),
+                (
+                    'INSERT INTO written VALUES (1) RETURNING NULL::bytea AS v',
+                    scalar(int | None),
+                ),
             )
             for sql, row in cases:
                 for fetch in (db.fetch_one, db.fetch_optional, db.fetch_all):
