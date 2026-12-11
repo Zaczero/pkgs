@@ -314,20 +314,20 @@ class DocInjector(cst.CSTTransformer):
         return updated_node
 
 
-def render_stub_with_docs(cfg: StubConfig) -> str:
+def render_stub_with_docs(cfg: StubConfig | CheckContext) -> str:
     """Return the stub source with runtime docstrings injected; does not write.
 
     Docstring-presence violations are the doc-contract check's job
     (:func:`pyo3stubs.doc_contract.collect_errors`) — the CLI runs both.
     """
-    ctx = CheckContext(cfg)
+    ctx = CheckContext.for_input(cfg)
     source = ctx.stub_text
     module = ctx.stub_ast
     runtime = ctx.runtime_module
     injector = DocInjector(
         runtime,
         _def_totals(module),
-        constructor_doc_sources(cfg).by_class,
+        constructor_doc_sources(ctx).by_class,
         _descriptor_docs(
             {
                 node.name: node

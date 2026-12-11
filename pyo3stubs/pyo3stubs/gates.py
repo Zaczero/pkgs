@@ -26,20 +26,25 @@ from importlib import import_module
 from itertools import repeat
 from typing import TYPE_CHECKING, cast
 
+from pyo3stubs.context import CheckContext
 from pyo3stubs.report import Findings
 
 if TYPE_CHECKING:
     from pyo3stubs.config import StubConfig
 
-Collector = Callable[['StubConfig'], list[str]]
+Collector = Callable[[CheckContext], list[str]]
 
 
-def _collector(module: str, name: str = 'collect_errors') -> Collector:
+def _collector(
+    module: str, name: str = 'collect_errors', *, config_only: bool = False
+) -> Collector:
     """Defer optional gate imports until the selected gate actually runs."""
 
-    def collect(cfg: StubConfig) -> list[str]:
-        collector = cast('Collector', getattr(import_module(module), name))
-        return collector(cfg)
+    def collect(ctx: CheckContext) -> list[str]:
+        collector = getattr(import_module(module), name)
+        if config_only:
+            return cast('Callable[[StubConfig], list[str]]', collector)(ctx.cfg)
+        return cast('Collector', collector)(ctx)
 
     return collect
 
@@ -110,18 +115,19 @@ class Gate:
             return Status.INACTIVE
         return None
 
-    def run(self, cfg: StubConfig) -> Result:
+    def run(self, cfg: StubConfig | CheckContext) -> Result:
         """Run the gate, turning any crash into a violation of its own."""
-        blocked = self.blocked_by(cfg)
+        ctx = CheckContext.for_input(cfg)
+        blocked = self.blocked_by(ctx.cfg)
         if blocked is not None:
             return Result(self, blocked, [], None)
         started = time.perf_counter()
-        result = self._outcome(cfg)
+        result = self._outcome(ctx)
         return dataclasses.replace(result, elapsed=time.perf_counter() - started)
 
-    def _outcome(self, cfg: StubConfig) -> Result:
+    def _outcome(self, ctx: CheckContext) -> Result:
         try:
-            errors = self.collect(cfg)
+            errors = self.collect(ctx)
         except Exception as exc:
             frame = traceback.extract_tb(exc.__traceback__)[-1]
             return Result(
@@ -179,15 +185,15 @@ class Result:
         return f'{self.gate.name}: {len(self.errors)} problem(s)'
 
 
-def _gen_docs_sync(cfg: StubConfig) -> list[str]:
-    from pyo3stubs.context import CheckContext
-    from pyo3stubs.doc_contract import collect_errors as collect_doc_errors
+def _gen_docs_sync(ctx: CheckContext) -> list[str]:
+    from pyo3stubs.doc_contract import missing_docs
     from pyo3stubs.gen import render_stub_with_docs
 
-    errors = list(collect_doc_errors(cfg))
-    if CheckContext(cfg).stub_text == render_stub_with_docs(cfg):
+    missing, _ = missing_docs(ctx)
+    errors = list(missing)
+    if ctx.stub_text == render_stub_with_docs(ctx):
         return errors
-    errors.append(f'{cfg.stub_path}: stub docstrings are stale')
+    errors.append(f'{ctx.cfg.stub_path}: stub docstrings are stale')
     return errors
 
 
@@ -197,7 +203,9 @@ _GEN_DOCS = 'run `pyo3stubs gen-docs --config <shim>`'
 GATES: tuple[Gate, ...] = (
     Gate(
         name='validity',
-        collect=_collector('pyo3stubs.oracle', 'collect_validity_errors'),
+        collect=_collector(
+            'pyo3stubs.oracle', 'collect_validity_errors', config_only=True
+        ),
         summary='the stub type-checks on its own (mypy)',
         success='stub validity OK: mypy-clean',
         remedy='fix the stub until mypy is clean',
@@ -205,7 +213,9 @@ GATES: tuple[Gate, ...] = (
     ),
     Gate(
         name='pyright',
-        collect=_collector('pyo3stubs.oracle', 'collect_pyright_errors'),
+        collect=_collector(
+            'pyo3stubs.oracle', 'collect_pyright_errors', config_only=True
+        ),
         summary='the stub type-checks under pyright',
         success='pyright OK: stub is clean',
         remedy="fix the stub until pyright is clean, under the project's own "
@@ -233,7 +243,7 @@ GATES: tuple[Gate, ...] = (
     ),
     Gate(
         name='surface',
-        collect=_collector('pyo3stubs.surface'),
+        collect=_collector('pyo3stubs.surface', config_only=True),
         summary='one operation keeps one option block on every surface',
         success='surface parity OK',
         remedy='add the missing option, or register the divergence with a reason',
@@ -321,7 +331,9 @@ GATES: tuple[Gate, ...] = (
     ),
     Gate(
         name='stubtest',
-        collect=_collector('pyo3stubs.oracle', 'collect_stubtest_errors'),
+        collect=_collector(
+            'pyo3stubs.oracle', 'collect_stubtest_errors', config_only=True
+        ),
         summary='the stub matches the compiled runtime (mypy.stubtest)',
         success='stubtest OK: stub matches the runtime',
         remedy='fix the stub, or add a stubtest allowlist entry',
@@ -348,8 +360,7 @@ def run_all(cfg: StubConfig) -> tuple[Result, ...]:
 
     The mypy-backed gates spend their time in subprocesses and the rest in
     short Python passes, so running them together costs about the slowest
-    gate rather than the sum. Each gate builds its own context, so none
-    shares mutable state with another.
+    gate rather than the sum. All in-process gates read one lazy snapshot.
     """
     with ThreadPoolExecutor(max_workers=len(GATES)) as pool:
-        return tuple(pool.map(Gate.run, GATES, repeat(cfg)))
+        return tuple(pool.map(Gate.run, GATES, repeat(CheckContext(cfg))))

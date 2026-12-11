@@ -16,33 +16,37 @@ through the retained Rust syntax tree when Python exposes only boilerplate.
 
 from __future__ import annotations
 
+import ast
 from typing import TYPE_CHECKING
 
-from pyo3stubs.context import CheckContext
-from pyo3stubs.doc_structure import iter_doc_subjects
+from pyo3stubs.context import CheckContext, shared
+from pyo3stubs.doc_structure import doc_subjects
 from pyo3stubs.report import Findings
 
 if TYPE_CHECKING:
     from pyo3stubs.config import StubConfig
 
 
-def collect_errors(cfg: StubConfig) -> Findings:
+@shared
+def missing_docs(ctx: CheckContext) -> tuple[tuple[str, ...], int]:
     """Flag public runtime symbols missing docs and stub overrides without prose."""
     from pyo3stubs.rust_scan import constructor_doc_sources
 
-    ctx = CheckContext(cfg)
-    constructor_sources = constructor_doc_sources(cfg)
+    constructor_sources = constructor_doc_sources(ctx)
     missing: list[str] = []
-    examined = 0
-    for subject in iter_doc_subjects(
-        ctx,
-        constructor_sources=constructor_sources.by_class,
-    ):
-        examined += 1
+    subjects = doc_subjects(ctx)
+    native_names = {
+        s.qualname: node.name
+        for s in subjects
+        if s.kind == 'class' and s.prose_owner == 'runtime'
+        for node in s.declarations
+        if isinstance(node, ast.ClassDef)
+    }
+    for subject in subjects:
         class_name = subject.qualname.rpartition('.')[0]
         source = (
-            constructor_sources.by_class.get(class_name)
-            if subject.kind == 'constructor'
+            constructor_sources.by_class.get(native_names.get(class_name, class_name))
+            if subject.kind == 'constructor' and subject.prose_owner == 'Rust'
             else None
         )
         if source is not None and source.reason is not None:
@@ -54,7 +58,7 @@ def collect_errors(cfg: StubConfig) -> Findings:
         if not (subject.prose or '').strip():
             missing.append(
                 f'{subject.source.path}:{subject.source.line}: {subject.qualname}: '
-                'runtime docstring missing or empty'
+                f'{subject.prose_owner} docstring missing or empty'
             )
 
     missing.extend(
@@ -63,5 +67,15 @@ def collect_errors(cfg: StubConfig) -> Findings:
         f'{source.reason}'
         for source in constructor_sources.issues
         if source.reason is not None
+        and (
+            not ctx.cfg.public_doc_module
+            or source.python_class is None
+            or source.python_class in native_names.values()
+        )
     )
+    return tuple(missing), len(subjects)
+
+
+def collect_errors(cfg: StubConfig | CheckContext) -> Findings:
+    missing, examined = missing_docs(cfg)
     return Findings(missing, examined=examined)

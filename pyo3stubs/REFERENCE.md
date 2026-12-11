@@ -116,6 +116,12 @@ Public runtime callables or constructible class bindings where `inspect.signatur
 
 Public callables exempt from the `doc-structure` prose rules (reason per qualified name). Unused entries fail the run.
 
+#### `StubConfig.public_doc_module`
+
+`str | None` · Default: `None`
+
+Optional facade module whose explicit `__all__` owns the documentation inventory instead of the native module and cross-surface targets. Native bindings use runtime/Rust prose, stub-only overrides use their carrier, and package-owned Python declarations supply facade signatures and prose.
+
 #### `StubConfig.docstring_style`
 
 `Literal[numpy, google] | None` · Default: `None`
@@ -244,7 +250,7 @@ A `dict[str, str]` mapping each allowlisted or deliberately divergent name to it
 
 ### `render_stub_with_docs`
 
-`render_stub_with_docs(cfg: 'StubConfig') -> 'str'`
+`render_stub_with_docs(cfg: 'StubConfig | CheckContext') -> 'str'`
 
 Return the stub source with runtime docstrings injected; does not write.
 

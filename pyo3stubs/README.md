@@ -82,6 +82,19 @@ directories. Violations fail their case; disabled, inactive, and
 are imported as trusted Python code; they run with the current process's
 authority and are not sandboxed.
 
+## Checking a facade instead of the entire extension
+
+If `mypkg` re-exports public classes from a private `mypkg._lib`, set
+`public-doc-module = "mypkg"` under `[tool.pyo3stubs]`. Its explicit `__all__`
+then owns the `doc-contract` and `doc-structure` inventory. A class exported
+only from `_lib` isn't a public documentation obligation. This does not enable
+cross-surface signature comparison or change which stub `gen-docs` writes.
+
+A native method's runtime docstring (and a visible Rust `#[new]` carrier) must
+stand on its own: a stale copy in the stub cannot repair it. A stub-only
+override may carry its own prose. For package-owned Python facade functions
+and class members, the declaration supplies the signature and source location.
+
 ## Optional gates
 
 To enable an optional check, configure its field in `StubConfig`:

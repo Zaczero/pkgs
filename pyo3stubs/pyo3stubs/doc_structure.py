@@ -32,16 +32,19 @@ from pyo3stubs.ast_util import (
     annotated_data_descriptors,
     class_prohibits_construction,
     decorator_names,
-    function_groups,
     is_synthetic_doc,
     passive_class_member,
     runtime_doc_for_stub,
 )
-from pyo3stubs.context import CheckContext
+from pyo3stubs.ast_util import (
+    parameters as ast_parameters,
+)
+from pyo3stubs.context import CheckContext, shared
 from pyo3stubs.report import Findings, unused_allowlist_errors
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterator, Mapping, Sequence
+    from pathlib import Path
 
     from pyo3stubs.config import StubConfig
     from pyo3stubs.rust_scan import ConstructorDocSource
@@ -189,6 +192,8 @@ class DocSubject:
     parameters: tuple[inspect.Parameter, ...] | None
     source: DocLocation
     declarations: tuple[ast.AST, ...] = ()
+    prose_owner: str = 'runtime'
+    method: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,13 +234,6 @@ class ParameterResolution:
 
     rows: tuple[ResolvedParameter, ...]
     errors: tuple[str, ...]
-
-
-def _rust_constructor_sources(cfg: StubConfig) -> dict[str, ConstructorDocSource]:
-    """Map exported classes to retained Rust constructor-doc carriers."""
-    from pyo3stubs.rust_scan import constructor_doc_sources
-
-    return constructor_doc_sources(cfg).by_class
 
 
 def parse_doc(doc: str | None) -> ParsedDoc:
@@ -647,32 +645,11 @@ def _type_terminal_name(expression: ast.expr | None) -> str | None:
     return None
 
 
-def _has_required_never_input(
-    function: ast.FunctionDef | ast.AsyncFunctionDef,
-) -> bool:
-    args = function.args
-    positional = [*args.posonlyargs, *args.args]
-    defaults: list[ast.expr | None] = [None] * (
-        len(positional) - len(args.defaults)
-    ) + list(args.defaults)
-    if any(
-        default is None
-        and _type_terminal_name(argument.annotation) in {'Never', 'NoReturn'}
-        for argument, default in zip(positional, defaults, strict=True)
-    ):
-        return True
-    return any(
-        default is None
-        and _type_terminal_name(argument.annotation) in {'Never', 'NoReturn'}
-        for argument, default in zip(args.kwonlyargs, args.kw_defaults, strict=True)
-    )
-
-
 def _function_forms(
     declarations: tuple[ast.AST, ...],
     *,
     kind: str,
-    qualname: str,
+    method: bool,
 ) -> tuple[tuple[SignatureParameter, ...], ...]:
     functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
     for declaration in declarations:
@@ -698,75 +675,24 @@ def _function_forms(
 
     result: list[tuple[SignatureParameter, ...]] = []
     for function in functions:
-        if _type_terminal_name(function.returns) in {
-            'Never',
-            'NoReturn',
-        } or _has_required_never_input(function):
+        params = tuple(ast_parameters(function, method=kind == 'constructor' or method))
+        if _type_terminal_name(function.returns) in {'Never', 'NoReturn'} or any(
+            p.required
+            and _type_terminal_name(p.arg.annotation) in {'Never', 'NoReturn'}
+            for p in params
+        ):
             continue
-        args = function.args
-        positional = [*args.posonlyargs, *args.args]
-        defaults: list[ast.expr | None] = [None] * (
-            len(positional) - len(args.defaults)
-        ) + list(args.defaults)
-        receiver = None
-        if kind == 'constructor':
-            receiver = 'cls' if function.name == '__new__' else 'self'
-        elif (
-            '.' in qualname
-            and not (decorator_names(function) & {'staticmethod'})
-            and positional
-            and positional[0].arg in {'self', 'cls'}
-        ):
-            receiver = positional[0].arg
-        if receiver and positional and positional[0].arg == receiver:
-            positional = positional[1:]
-            defaults = defaults[1:]
-
-        parameters: list[SignatureParameter] = []
-        for index, (argument, default) in enumerate(
-            zip(positional, defaults, strict=True)
-        ):
-            parameters.append(
+        result.append(
+            tuple(
                 SignatureParameter(
-                    argument.arg,
-                    (
-                        'positional-only'
-                        if index
-                        < max(0, len(args.posonlyargs) - int(receiver is not None))
-                        else 'positional or keyword'
-                    ),
-                    _expression_text(argument.annotation),
-                    _expression_text(default),
+                    p.arg.arg,
+                    p.kind.description,
+                    _expression_text(p.arg.annotation),
+                    _expression_text(p.default),
                 )
+                for p in params
             )
-        if args.vararg is not None:
-            parameters.append(
-                SignatureParameter(
-                    args.vararg.arg,
-                    'variadic positional',
-                    _expression_text(args.vararg.annotation),
-                    None,
-                )
-            )
-        for argument, default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
-            parameters.append(
-                SignatureParameter(
-                    argument.arg,
-                    'keyword-only',
-                    _expression_text(argument.annotation),
-                    _expression_text(default),
-                )
-            )
-        if args.kwarg is not None:
-            parameters.append(
-                SignatureParameter(
-                    args.kwarg.arg,
-                    'variadic keyword',
-                    _expression_text(args.kwarg.annotation),
-                    None,
-                )
-            )
-        result.append(tuple(parameters))
+        )
     return tuple(result)
 
 
@@ -778,23 +704,16 @@ def _parameter_forms(
     forms = _function_forms(
         subject.declarations,
         kind=subject.kind,
-        qualname=subject.qualname,
+        method=subject.method,
     )
     if forms or subject.parameters is None:
         return forms
 
-    kind_names = {
-        inspect.Parameter.POSITIONAL_ONLY: 'positional-only',
-        inspect.Parameter.POSITIONAL_OR_KEYWORD: 'positional or keyword',
-        inspect.Parameter.VAR_POSITIONAL: 'variadic positional',
-        inspect.Parameter.KEYWORD_ONLY: 'keyword-only',
-        inspect.Parameter.VAR_KEYWORD: 'variadic keyword',
-    }
     return (
         tuple(
             SignatureParameter(
                 parameter.name,
-                kind_names[parameter.kind],
+                parameter.kind.description,
                 (
                     str(parameter.annotation)
                     if parameter.annotation is not inspect.Parameter.empty
@@ -856,7 +775,7 @@ def _same_default(left: str, right: str) -> bool:
 
 def resolve_parameter_rows(
     qualname: str,
-    carriers: Sequence[tuple[str, DocLocation]],
+    carriers: Sequence[tuple[str | ParsedDoc, DocLocation]],
     forms: Sequence[Sequence[SignatureParameter]],
     *,
     require_documentation: bool = True,
@@ -864,7 +783,9 @@ def resolve_parameter_rows(
     """Resolve one documented row per parameter against exact call-form states."""
     entries: dict[str, list[tuple[DocEntry, DocLocation]]] = {}
     for prose, source in carriers:
-        for entry in parameter_entries(parse_doc(prose)):
+        for entry in parameter_entries(
+            parse_doc(prose) if isinstance(prose, str) else prose
+        ):
             for name in entry.names:
                 entries.setdefault(name, []).append((entry, source))
 
@@ -1044,7 +965,9 @@ def duplicate_section_errors(doc: str | ParsedDoc, qualname: str) -> list[str]:
     return errors
 
 
-def _parameters(obj: object) -> list[inspect.Parameter] | None:
+def _parameters(
+    obj: object, *, unbound_method: bool = False
+) -> list[inspect.Parameter] | None:
     """Signature parameters worth documenting, or None when unreadable.
 
     An unreadable signature is the `structural` gate's finding, not this one's.
@@ -1055,23 +978,21 @@ def _parameters(obj: object) -> list[inspect.Parameter] | None:
         signature = inspect.signature(obj)
     except (TypeError, ValueError):
         return None
-    return [
-        param
-        for param in signature.parameters.values()
-        if param.name not in ('self', 'cls')
-    ]
+    params = list(signature.parameters.values())
+    if (
+        unbound_method
+        and params
+        and params[0].kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ):
+        return params[1:]
+    return params
 
 
 def _stub_parameters(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> list[inspect.Parameter]:
-    """Build signature parameters from a stub's canonical (last) def."""
-    args = node.args
-    positional = [*args.posonlyargs, *args.args]
-    defaults: list[ast.expr | None] = [None] * (
-        len(positional) - len(args.defaults)
-    ) + list(args.defaults)
-    parameters: list[inspect.Parameter] = []
+    """Build caller-visible parameters from a stub-only method."""
 
     def default_value(default: ast.expr | None) -> object:
         if default is None:
@@ -1083,32 +1004,10 @@ def _stub_parameters(
         except (ValueError, SyntaxError):
             return ast.unparse(default)
 
-    for arg, default in zip(positional, defaults, strict=True):
-        kind = (
-            inspect.Parameter.POSITIONAL_ONLY
-            if arg in args.posonlyargs
-            else inspect.Parameter.POSITIONAL_OR_KEYWORD
-        )
-        parameters.append(
-            inspect.Parameter(arg.arg, kind, default=default_value(default))
-        )
-    if args.vararg:
-        parameters.append(
-            inspect.Parameter(args.vararg.arg, inspect.Parameter.VAR_POSITIONAL)
-        )
-    for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
-        parameters.append(
-            inspect.Parameter(
-                arg.arg,
-                inspect.Parameter.KEYWORD_ONLY,
-                default=default_value(default),
-            )
-        )
-    if args.kwarg:
-        parameters.append(
-            inspect.Parameter(args.kwarg.arg, inspect.Parameter.VAR_KEYWORD)
-        )
-    return [param for param in parameters if param.name not in ('self', 'cls')]
+    return [
+        inspect.Parameter(p.arg.arg, p.kind, default=default_value(p.default))
+        for p in ast_parameters(node, method=True)
+    ]
 
 
 def _doc_location(
@@ -1141,17 +1040,8 @@ def _runtime_location(obj: Any, fallback: DocLocation) -> DocLocation:
     return fallback
 
 
-def _facade_function_source(
-    ctx: CheckContext,
-    obj: Any,
-) -> tuple[list[ast.FunctionDef | ast.AsyncFunctionDef], DocLocation] | None:
-    """Find a package-owned Python facade even when a native stub shares its name."""
-    if not inspect.isfunction(obj) or '.' in obj.__qualname__:
-        return None
+def _facade_path(ctx: CheckContext, module_name: str) -> Path | None:
     package = ctx.cfg.module.rpartition('.')[0] or ctx.cfg.module
-    module_name = getattr(obj, '__module__', None)
-    if not isinstance(module_name, str):
-        return None
     if module_name == package:
         source = ctx.cfg.stub_path.parent / '__init__.py'
     elif module_name.startswith(f'{package}.'):
@@ -1161,18 +1051,70 @@ def _facade_function_source(
             source = ctx.cfg.stub_path.parent.joinpath(*parts, '__init__.py')
     else:
         return None
-    if not source.is_file():
+    return source if source.is_file() else None
+
+
+def _facade_function_source(
+    ctx: CheckContext,
+    obj: Any,
+) -> tuple[tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...], DocLocation] | None:
+    """Find a package-owned Python facade even when a native stub shares its name."""
+    if not inspect.isfunction(obj) or '.' in obj.__qualname__:
         return None
-    tree = ast.parse(source.read_text(encoding='utf-8'))
-    declarations = [
-        node
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name == obj.__name__
-    ]
+    source = _facade_path(ctx, obj.__module__)
+    if source is None:
+        return None
+    tree = ctx.python_ast(source)
+    declarations = ctx.functions(tree).get(obj.__name__)
     if not declarations:
         return None
     return declarations, _doc_location(str(source), declarations[-1])
+
+
+def _facade_class_source(ctx: CheckContext, cls: type) -> DocClassSource | None:
+    """Directly authored Python members of a facade re-export outside the native stub."""
+    path = _facade_path(ctx, cls.__module__)
+    if path is None or '.' in cls.__qualname__:
+        return None
+    node = ctx.classes(ctx.python_ast(path)).get(cls.__name__)
+    if node is None:
+        return None
+    location = _doc_location(str(path), node)
+    methods = ctx.functions(node)
+    initializers = methods.get('__init__') or methods.get('__new__')
+    init = None
+    if initializers:
+        carrier = initializers[-1]
+        init = DocInitializationSource(
+            carrier, ast.get_docstring(carrier), _doc_location(str(path), carrier)
+        )
+    members: dict[str, DocMemberSource] = {}
+    for name, defs in methods.items():
+        member = _property_getter(defs)
+        members[name] = DocMemberSource(
+            member,
+            'property'
+            if decorator_names(member) & {'property', 'getter'}
+            else 'callable',
+            ast.get_docstring(member),
+            _doc_location(str(path), member),
+        )
+    for i, stmt in enumerate(node.body):
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            following = node.body[i + 1] if i + 1 < len(node.body) else None
+            prose = None
+            line = stmt.lineno
+            if (
+                isinstance(following, ast.Expr)
+                and isinstance(following.value, ast.Constant)
+                and isinstance(following.value.value, str)
+            ):
+                prose = following.value.value
+                line = following.lineno
+            members[stmt.target.id] = DocMemberSource(
+                stmt, 'attribute', prose, DocLocation(str(path), line)
+            )
+    return DocClassSource(node, location, members, init)
 
 
 def _is_public(name: str) -> bool:
@@ -1186,7 +1128,15 @@ def _public_names(ctx: CheckContext, runtime: ModuleType) -> tuple[str, ...]:
         if isinstance(exported, (list, tuple))
         else []
     )
-    names.extend(function_groups(ctx.stub_ast.body))
+    if ctx.cfg.public_doc_module is not None:
+        if not isinstance(exported, (list, tuple)) or len(names) != len(
+            cast('Sequence[object]', exported)
+        ):
+            raise ValueError(
+                f'{runtime.__name__}: public-doc-module requires an explicit string __all__'
+            )
+        return tuple(dict.fromkeys(names))
+    names.extend(ctx.functions(ctx.stub_ast))
     names.extend(ctx.stub_classes)
     return tuple(dict.fromkeys(name for name in names if _is_public(name)))
 
@@ -1214,6 +1164,8 @@ def _subject(
     parameters: list[inspect.Parameter] | None,
     source: DocLocation,
     declarations: tuple[ast.AST, ...] = (),
+    prose_owner: str = 'runtime',
+    method: bool = False,
 ) -> DocSubject:
     return DocSubject(
         qualname,
@@ -1222,6 +1174,8 @@ def _subject(
         tuple(parameters) if parameters is not None else None,
         source,
         declarations,
+        prose_owner,
+        method,
     )
 
 
@@ -1250,16 +1204,18 @@ def _class_subjects(
         if source_class is not None
         else runtime_doc_for_stub(name, cls)
     )
-    groups = function_groups(class_node.body) if class_node is not None else {}
-    source_groups = (
-        function_groups(source_class.node.body) if source_class is not None else {}
-    )
-    new_defs = groups.get('__new__', [])
+    groups = ctx.functions(class_node)
+    source_groups = ctx.functions(source_class.node if source_class else None)
+    new_defs = groups.get('__new__', ())
     prohibited_stub_constructor = (
         class_node is not None and class_prohibits_construction(class_node)
     )
     constructible_stub = bool(new_defs) and not prohibited_stub_constructor
-    source_constructor = constructor_sources.get(name)
+    source_constructor = (
+        constructor_sources.get(class_node.name if class_node is not None else name)
+        if source_class is None
+        else None
+    )
     source_members: Mapping[str, DocMemberSource] = (
         source_class.members if source_class is not None else {}
     )
@@ -1288,10 +1244,13 @@ def _class_subjects(
     ):
         carrier = new_defs[-1] if new_defs else None
         constructor_declarations: tuple[ast.AST, ...] = tuple(new_defs)
+        owner = 'runtime'
         if source_constructor is not None:
+            owner = 'Rust'
             prose = source_constructor.prose
             source = DocLocation(source_constructor.path, source_constructor.line)
         elif source_class is not None and source_class.initialization is not None:
+            owner = 'Python'
             initialization = source_class.initialization
             prose = initialization.prose
             source = initialization.source
@@ -1301,6 +1260,7 @@ def _class_subjects(
             prose = runtime_doc_for_stub('__new__', runtime_new)
             source = _runtime_location(runtime_new, class_source)
             if prose is None and carrier is not None:
+                owner = 'stub'
                 prose = ast.get_docstring(carrier)
                 if is_synthetic_doc('__new__', prose):
                     prose = None
@@ -1312,6 +1272,7 @@ def _class_subjects(
             _parameters(cls),
             source,
             declarations=constructor_declarations,
+            prose_owner=owner,
         )
 
     yield _subject(
@@ -1321,6 +1282,7 @@ def _class_subjects(
         None,
         class_source,
         declarations=(class_node,) if class_node is not None else (),
+        prose_owner='Python' if source_class else 'runtime',
     )
     if class_node is None:
         return
@@ -1344,9 +1306,10 @@ def _class_subjects(
                 None,
                 source_member.source,
                 declarations=(source_member.node,),
+                prose_owner='Python',
             )
             continue
-        defs = stub_groups.get(member_name, [])
+        defs = stub_groups.get(member_name, ())
         member_carrier: ast.FunctionDef | ast.AsyncFunctionDef | None = (
             _property_getter(defs)
             if defs
@@ -1395,12 +1358,21 @@ def _class_subjects(
                     else None
                 )
             )
+            owner = 'Python' if source_member is not None else 'runtime'
+            if (
+                source_member is None
+                and member_name not in vars(cls)
+                and member_carrier is not None
+                and ((stub_doc := ast.get_docstring(member_carrier)) or not prose)
+            ):
+                prose, owner = stub_doc, 'stub'
             yield _subject(
                 f'{name}.{member_name}',
                 'property',
                 prose,
                 None,
                 source,
+                prose_owner=owner,
                 declarations=(
                     (source_member.node,)
                     if source_member is not None
@@ -1414,6 +1386,10 @@ def _class_subjects(
             continue
 
         runtime_member = passive_class_member(cls, member_name)
+        unbound = (
+            not isinstance(static, staticmethod)
+            and getattr(runtime_member, '__self__', None) is None
+        )
         if runtime_member is None and not defs and source_member is None:
             continue
         if source_member is not None:
@@ -1421,11 +1397,13 @@ def _class_subjects(
                 f'{name}.{member_name}',
                 'callable',
                 source_member.prose,
-                _parameters(runtime_member) if runtime_member is not None else None,
+                _parameters(runtime_member, unbound_method=unbound),
                 source_member.source,
+                method=True,
                 declarations=tuple(
                     source_groups.get(member_name, (source_member.node,))
                 ),
+                prose_owner='Python',
             )
             seen.add(member_name)
             continue
@@ -1439,6 +1417,8 @@ def _class_subjects(
                 prose,
                 _stub_parameters(member_carrier),
                 source,
+                method=True,
+                prose_owner='stub' if stub_doc or not prose else 'runtime',
                 declarations=tuple(defs),
             )
             continue
@@ -1446,8 +1426,9 @@ def _class_subjects(
             f'{name}.{member_name}',
             'callable',
             runtime_doc_for_stub(member_name, runtime_member),
-            _parameters(runtime_member),
+            _parameters(runtime_member, unbound_method=unbound),
             source,
+            method=True,
             declarations=tuple(defs),
         )
         seen.add(member_name)
@@ -1479,16 +1460,21 @@ def iter_doc_subjects(
     subjects for facade re-exports absent from the native stub.
     """
     if constructor_sources is None:
-        constructor_sources = _rust_constructor_sources(ctx.cfg)
+        from pyo3stubs.rust_scan import constructor_doc_sources
+
+        constructor_sources = constructor_doc_sources(ctx).by_class
     modules = [runtime_module] if runtime_module is not None else []
     classes: list[tuple[str, type]] = []
-    if ctx.cfg.surface is not None:
+    if ctx.cfg.public_doc_module is not None:
+        modules = [importlib.import_module(ctx.cfg.public_doc_module)]
+    elif ctx.cfg.surface is not None:
         for name, owner in ctx.cfg.surface.targets:
             if isinstance(owner, ModuleType):
                 modules.append(owner)
             elif isinstance(owner, type):
                 classes.append((name, owner))
-    modules.append(ctx.runtime_module)
+    if ctx.cfg.public_doc_module is None:
+        modules.append(ctx.runtime_module)
 
     seen_modules: set[int] = set()
     seen_subjects: set[tuple[str, str]] = set()
@@ -1496,22 +1482,38 @@ def iter_doc_subjects(
         if id(runtime) in seen_modules:
             continue
         seen_modules.add(id(runtime))
-        groups = function_groups(ctx.stub_ast.body)
+        groups = ctx.functions(ctx.stub_ast)
         for name in _public_names(ctx, runtime):
-            obj = getattr(runtime, name, None)
+            obj = (
+                getattr(runtime, name)
+                if ctx.cfg.public_doc_module
+                else getattr(runtime, name, None)
+            )
             if obj is None:
                 continue
             if isinstance(obj, type):
+                native_name = obj.__name__ if ctx.cfg.public_doc_module else name
+                stub_class = ctx.stub_classes.get(native_name)
+                if ctx.cfg.public_doc_module and obj is not getattr(
+                    ctx.runtime_module, native_name, None
+                ):
+                    stub_class = None
                 source_class = (
                     source_classes.get(name)
-                    if source_classes is not None and name not in ctx.stub_classes
+                    if source_classes and stub_class is None
                     else None
                 )
+                if (
+                    ctx.cfg.public_doc_module
+                    and stub_class is None
+                    and source_class is None
+                ):
+                    source_class = _facade_class_source(ctx, obj)
                 subjects = _class_subjects(
                     ctx,
                     name,
                     obj,
-                    ctx.stub_classes.get(name)
+                    stub_class
                     or (source_class.node if source_class is not None else None),
                     constructor_sources,
                     source_class,
@@ -1524,12 +1526,13 @@ def iter_doc_subjects(
                 continue
             if not callable(obj):
                 continue
-            defs = groups.get(name, [])
+            native_name = getattr(obj, '__name__', name)
+            defs = groups.get(native_name if ctx.cfg.public_doc_module else name, ())
             facade = _facade_function_source(ctx, obj)
             if facade is not None:
                 declarations, source = facade
             else:
-                declarations = list[ast.FunctionDef | ast.AsyncFunctionDef](defs)
+                declarations = tuple(defs)
                 source = (
                     _doc_location(str(ctx.cfg.stub_path), defs[-1])
                     if defs
@@ -1541,7 +1544,8 @@ def iter_doc_subjects(
                 runtime_doc_for_stub(name, obj),
                 _parameters(obj),
                 source,
-                declarations=tuple(declarations),
+                prose_owner='Python' if facade is not None else 'runtime',
+                declarations=declarations,
             )
             key = (subject.qualname, subject.kind)
             if key not in seen_subjects:
@@ -1602,7 +1606,9 @@ def _known_exception_names(ctx: CheckContext) -> frozenset[str]:
             modules.append(importlib.import_module(package_name))
         except Exception:
             pass
-    if ctx.cfg.surface is not None:
+    if ctx.cfg.public_doc_module is not None:
+        modules.append(importlib.import_module(ctx.cfg.public_doc_module))
+    elif ctx.cfg.surface is not None:
         modules.extend(
             owner
             for _, owner in ctx.cfg.surface.targets
@@ -1690,15 +1696,16 @@ def check_doc_subject(
     subject: DocSubject,
     *,
     known_exceptions: Collection[str] | None = None,
+    parsed: ParsedDoc | None = None,
 ) -> list[str]:
     """Check one carrier's selected signature against the shared parsed prose."""
-    parsed = parse_doc(subject.prose)
+    parsed = parsed or parse_doc(subject.prose)
     errors: list[str] = []
     forms = _parameter_forms(subject)
     if forms:
         resolution = resolve_parameter_rows(
             subject.qualname,
-            ((subject.prose or '', subject.source),),
+            ((parsed, subject.source),),
             forms,
         )
         errors.extend(resolution.errors)
@@ -1720,19 +1727,26 @@ def check_doc_subject(
     return errors
 
 
-def collect_errors(cfg: StubConfig) -> Findings:
+@shared
+def doc_subjects(ctx: CheckContext) -> tuple[DocSubject, ...]:
+    """The configured inventory shared by documentation gates."""
+    return tuple(iter_doc_subjects(ctx))
+
+
+def collect_errors(cfg: StubConfig | CheckContext) -> Findings:
     """Public subjects whose prose does not describe their binding contract."""
-    ctx = CheckContext(cfg)
+    ctx = CheckContext.for_input(cfg)
+    cfg = ctx.cfg
     known_exceptions = _known_exception_names(ctx)
     errors: list[str] = []
     examined = 0
     exempt: set[str] = set()
 
-    if cfg.docstring_style is not None:
+    if cfg.docstring_style is not None and cfg.public_doc_module is None:
         for path in sorted(cfg.stub_path.parent.rglob('*')):
             if path.suffix not in {'.py', '.pyi'}:
                 continue
-            for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+            for node in ast.walk(ctx.python_ast(path)):
                 if not isinstance(
                     node,
                     (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef),
@@ -1743,7 +1757,7 @@ def collect_errors(cfg: StubConfig) -> Findings:
                         f'{path}:{node.body[0].lineno}: {error}'
                         for error in doc_style_errors(prose, cfg.docstring_style)
                     )
-    for subject in iter_doc_subjects(ctx):
+    for subject in doc_subjects(ctx):
         if cfg.docstring_style is not None and subject.prose:
             errors.extend(
                 f'{subject.source.path}:{subject.source.line}: {subject.qualname}: {error}'
@@ -1758,7 +1772,11 @@ def collect_errors(cfg: StubConfig) -> Findings:
         examined += 1
         errors.extend(
             f'{subject.source.path}:{subject.source.line}: {error}'
-            for error in check_doc_subject(subject, known_exceptions=known_exceptions)
+            for error in check_doc_subject(
+                subject,
+                known_exceptions=known_exceptions,
+                parsed=ctx.cached(parse_doc, subject.prose),
+            )
         )
     errors += unused_allowlist_errors(
         'doc structure', cfg.doc_structure_allowlist, exempt

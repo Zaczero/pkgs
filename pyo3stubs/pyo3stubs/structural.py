@@ -39,8 +39,10 @@ from pyo3stubs.ast_util import (
     CallableDef,
     class_prohibits_construction,
     decorator_names,
-    function_groups,
     passive_class_member,
+)
+from pyo3stubs.ast_util import (
+    parameters as ast_parameters,
 )
 from pyo3stubs.context import CheckContext
 from pyo3stubs.report import Findings, loc, unused_allowlist_errors
@@ -49,37 +51,9 @@ if TYPE_CHECKING:
     from pyo3stubs.config import StubConfig
 
 
-def _parameters(node: CallableDef) -> list[tuple[str, str, str | None]]:
-    """``(name, kind, default-source)`` triples mirroring inspect kinds."""
-    args = node.args
-    params: list[tuple[str, str, str | None]] = []
-    positional = [*args.posonlyargs, *args.args]
-    defaults: list[ast.expr | None] = [None] * (
-        len(positional) - len(args.defaults)
-    ) + list(args.defaults)
-    for arg, default in zip(positional, defaults, strict=True):
-        kind = 'POSITIONAL_ONLY' if arg in args.posonlyargs else 'POSITIONAL_OR_KEYWORD'
-        params.append((
-            arg.arg,
-            kind,
-            None if default is None else ast.unparse(default),
-        ))
-    if args.vararg:
-        params.append((args.vararg.arg, 'VAR_POSITIONAL', None))
-    for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
-        params.append((
-            arg.arg,
-            'KEYWORD_ONLY',
-            None if default is None else ast.unparse(default),
-        ))
-    if args.kwarg:
-        params.append((args.kwarg.arg, 'VAR_KEYWORD', None))
-    return params
-
-
 def _check_overload_group(
     qualname: str,
-    defs: list[CallableDef],
+    defs: tuple[CallableDef, ...],
     path: str,
     errors: list[str],
     *,
@@ -108,14 +82,17 @@ def _check_overload_group(
             'but the last (dead overloads); decorate all variants'
         )
         return
-    parameters = [_parameters(node) for node in defs]
-    if bound_receiver:
-        for index, names in enumerate(decorators):
-            if 'staticmethod' not in names:
-                # A bound receiver is implicit at instance-call sites. A slash
-                # before an operand also makes `self` or `cls` positional-only,
-                # which must not create a false overload mismatch.
-                parameters[index] = parameters[index][1:]
+    parameters = [
+        [
+            (
+                p.arg.arg,
+                p.kind.name,
+                ast.unparse(p.default) if p.default is not None else None,
+            )
+            for p in ast_parameters(node, method=bound_receiver)
+        ]
+        for node in defs
+    ]
 
     # The last real variant is the docstring carrier. It is canonical only for
     # parameter names, kinds, ordering, and defaults; its annotations stay
@@ -158,10 +135,10 @@ def _check_overload_group(
 
 def _collect_overload_hygiene(ctx: CheckContext, errors: list[str]) -> None:
     path = str(ctx.cfg.stub_path)
-    for name, defs in function_groups(ctx.stub_ast.body).items():
+    for name, defs in ctx.functions(ctx.stub_ast).items():
         _check_overload_group(name, defs, path, errors)
     for class_name, node in ctx.stub_classes.items():
-        for name, defs in function_groups(node.body).items():
+        for name, defs in ctx.functions(node).items():
             _check_overload_group(
                 f'{class_name}.{name}',
                 defs,
@@ -419,18 +396,21 @@ def _collect_exports(ctx: CheckContext, errors: list[str]) -> None:
             )
 
 
-def collect_errors(cfg: StubConfig) -> Findings:
+def collect_errors(cfg: StubConfig | CheckContext) -> Findings:
     """Run all structural gates; empty when clean."""
-    ctx = CheckContext(cfg)
+    ctx = CheckContext.for_input(cfg)
+    cfg = ctx.cfg
     errors: list[str] = []
     _collect_overload_hygiene(ctx, errors)
     _collect_finality(ctx, errors)
     _collect_signature_coverage(ctx, errors)
     _collect_match_args(ctx, errors)
     _collect_exports(ctx, errors)
+    scopes: tuple[ast.Module | ast.ClassDef, ...] = (
+        ctx.stub_ast,
+        *ctx.stub_classes.values(),
+    )
     defs = sum(
-        len(group)
-        for body in (ctx.stub_ast.body, *(c.body for c in ctx.stub_classes.values()))
-        for group in function_groups(body).values()
+        len(group) for scope in scopes for group in ctx.functions(scope).values()
     )
     return Findings(errors, examined=defs + len(ctx.stub_classes))

@@ -30,11 +30,13 @@ from __future__ import annotations
 import ast
 from typing import TYPE_CHECKING
 
-from pyo3stubs.ast_util import decorator_names
+from pyo3stubs.ast_util import CallableDef, decorator_names, parameters
 from pyo3stubs.context import CheckContext
 from pyo3stubs.report import Findings, loc, unused_allowlist_errors
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from pyo3stubs.config import StubConfig
 
 
@@ -44,23 +46,17 @@ def _flatten_union(expr: ast.expr) -> list[ast.expr]:
     return [expr]
 
 
-def _return_atoms(node: ast.FunctionDef) -> frozenset[str] | None:
+def _return_atoms(node: CallableDef) -> frozenset[str] | None:
     if node.returns is None:
         return None
     return frozenset(ast.unparse(atom) for atom in _flatten_union(node.returns))
 
 
 def _class_methods(
-    tree: ast.Module, class_name: str
-) -> dict[str, list[ast.FunctionDef]]:
-    for top in tree.body:
-        if isinstance(top, ast.ClassDef) and top.name == class_name:
-            methods: dict[str, list[ast.FunctionDef]] = {}
-            for node in top.body:
-                if isinstance(node, ast.FunctionDef):
-                    methods.setdefault(node.name, []).append(node)
-            return methods
-    return {}
+    ctx: CheckContext, class_name: str
+) -> Mapping[str, tuple[CallableDef, ...]]:
+    cls = ctx.stub_classes.get(class_name)
+    return ctx.functions(cls) if cls is not None else {}
 
 
 def _stub_bases(tree: ast.Module) -> dict[str, list[str]]:
@@ -101,16 +97,15 @@ def _atoms(expr: str) -> frozenset[str]:
     return frozenset(atom.strip() for atom in expr.split('|'))
 
 
-def _params(node: ast.FunctionDef) -> dict[str, str]:
+def _params(node: CallableDef) -> dict[str, str]:
     """Annotation source per non-self parameter."""
-    args = node.args
-    every = [*args.posonlyargs, *args.args, *args.kwonlyargs][1:]
     return {
-        arg.arg: ast.unparse(arg.annotation) if arg.annotation else '' for arg in every
+        p.arg.arg: ast.unparse(p.arg.annotation) if p.arg.annotation else ''
+        for p in parameters(node, method=True)
     }
 
 
-def _self_annotation(node: ast.FunctionDef) -> str | None:
+def _self_annotation(node: CallableDef) -> str | None:
     positional = [*node.args.posonlyargs, *node.args.args]
     if not positional or positional[0].annotation is None:
         return None
@@ -118,8 +113,8 @@ def _self_annotation(node: ast.FunctionDef) -> str | None:
 
 
 def _scalar_variant(
-    defs: list[ast.FunctionDef], array_params: dict[str, str]
-) -> ast.FunctionDef | None:
+    defs: tuple[CallableDef, ...], array_params: dict[str, str]
+) -> CallableDef | None:
     """The leaf variant an array overload mirrors (see the module docstring)."""
     if len(defs) == 1:
         return defs[0]
@@ -153,18 +148,18 @@ def _kind_duality(
         for name in bases
         if name != scalar_class and _is_subclass(name, scalar_class, bases)
     }
-    scalar_methods = _class_methods(ctx.stub_ast, scalar_class)
-    array_methods = _class_methods(ctx.stub_ast, array_class)
-    leaf_methods = {leaf: _class_methods(ctx.stub_ast, leaf) for leaf in leaves}
+    scalar_methods = _class_methods(ctx, scalar_class)
+    array_methods = _class_methods(ctx, array_class)
+    leaf_methods = {leaf: _class_methods(ctx, leaf) for leaf in leaves}
 
-    def scalar_defs(leaf: str, name: str) -> list[ast.FunctionDef]:
+    def scalar_defs(leaf: str, name: str) -> tuple[CallableDef, ...]:
         own = leaf_methods[leaf].get(name)
         if own:
             return own
         for base in bases.get(leaf, ()):
             if base in leaves:
                 return scalar_defs(base, name)
-        return scalar_methods.get(name, [])
+        return scalar_methods.get(name, ())
 
     compared = 0
     for name, array_defs in sorted(array_methods.items()):
@@ -185,7 +180,7 @@ def _kind_duality(
             if len(kinds) == 1 and next(iter(kinds)) in type_vars:
                 # A TypeVar-typed overload keeps each leaf's own kind.
                 for leaf in leaves:
-                    variant = _scalar_variant(leaf_methods[leaf].get(name, []), params)
+                    variant = _scalar_variant(leaf_methods[leaf].get(name, ()), params)
                     if variant is not None:
                         index = leaf_methods[leaf][name].index(variant)
                         covered.add((leaf, index, nullable))
@@ -224,7 +219,7 @@ def _kind_duality(
                         f'the scalar kinds return `{" | ".join(sorted(expected))}`'
                     )
         for leaf in sorted(leaves):
-            for index, variant in enumerate(leaf_methods[leaf].get(name, [])):
+            for index, variant in enumerate(leaf_methods[leaf].get(name, ())):
                 for nullable in (False, True):
                     if (leaf, index, nullable) not in covered:
                         form = f'{array_class}[{leaf}{" | None" if nullable else ""}]'
@@ -236,12 +231,13 @@ def _kind_duality(
     return compared
 
 
-def collect_errors(cfg: StubConfig) -> Findings:
+def collect_errors(cfg: StubConfig | CheckContext) -> Findings:
     """Scalar↔array method return parity for configured class pairs."""
+    ctx = CheckContext.for_input(cfg)
+    cfg = ctx.cfg
     conf = cfg.duality
     if conf is None:
         return Findings()
-    ctx = CheckContext(cfg)
     path = cfg.stub_path
     errors: list[str] = []
     used_exempt: set[str] = set()
@@ -258,8 +254,8 @@ def collect_errors(cfg: StubConfig) -> Findings:
             frozenset(conf.exempt),
             errors,
         )
-        scalar_methods = _class_methods(ctx.stub_ast, scalar_class)
-        array_methods = _class_methods(ctx.stub_ast, array_class)
+        scalar_methods = _class_methods(ctx, scalar_class)
+        array_methods = _class_methods(ctx, array_class)
         for name, array_defs in sorted(array_methods.items()):
             if name.startswith('_'):
                 continue

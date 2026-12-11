@@ -46,14 +46,6 @@ def _find_upward(relative: Path, start: Path) -> Path:
     )
 
 
-@cache
-def _load(path: Path) -> StubConfig:
-    """One import per shim per session — it is the same config every gate reads."""
-    from pyo3stubs.cli import load_config
-
-    return load_config(path)
-
-
 def gate_test(config: str | Path | StubConfig | None = None) -> Callable[..., None]:
     """A parametrized pytest test running every gate against ``config``.
 
@@ -71,7 +63,9 @@ def gate_test(config: str | Path | StubConfig | None = None) -> Callable[..., No
 
         return _skipped_gate
 
+    from pyo3stubs.cli import load_config
     from pyo3stubs.config import StubConfig
+    from pyo3stubs.context import CheckContext
 
     shim = '<shim>'
     if not isinstance(config, StubConfig):
@@ -84,12 +78,17 @@ def gate_test(config: str | Path | StubConfig | None = None) -> Callable[..., No
         config = path if path.is_absolute() else _find_upward(path, caller)
         shim = str(config)
 
+    @cache
+    def snapshot() -> CheckContext:
+        return CheckContext(
+            config if isinstance(config, StubConfig) else load_config(config)
+        )
+
     @pytest.mark.parametrize(
         'name', [pytest.param(entry.name, id=entry.name) for entry in GATES]
     )
     def test_pyo3stubs_gate(name: str) -> None:
-        cfg = config if isinstance(config, StubConfig) else _load(config)
-        result = gate(name).run(cfg)
+        result = gate(name).run(snapshot())
         if result.status is Status.OK:
             return
         if result.status is not Status.VIOLATIONS:

@@ -23,13 +23,16 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 import tree_sitter_rust
 from tree_sitter import Language, Parser
 
+from pyo3stubs.context import CheckContext, shared
+
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
     from pathlib import Path
 
     from tree_sitter import Node, Tree
@@ -174,7 +177,7 @@ class ConstructorDocSource:
 class ConstructorDocInventory:
     """Effective class carriers and every unsupported macro-source record."""
 
-    by_class: dict[str, ConstructorDocSource]
+    by_class: Mapping[str, ConstructorDocSource]
     issues: tuple[ConstructorDocSource, ...]
 
 
@@ -213,76 +216,87 @@ def iter_sources(
     return _parsed(cfg.src_root, tuple(stamp), scope)
 
 
-def pyclass_exports(cfg: StubConfig) -> tuple[PyClassExport, ...]:
+@shared
+def export_items(ctx: CheckContext) -> tuple[tuple[RustSource, Item], ...]:
+    """Export-visible items in source order, flattened once per invocation."""
+    return tuple(
+        (source, item) for source in iter_sources(ctx.cfg) for item in source.walk()
+    )
+
+
+@shared
+def pyclass_exports(ctx: CheckContext) -> tuple[PyClassExport, ...]:
     """Every class the extension exports, from attributes and macro patterns.
 
     A ``#[pyclass]`` exports under its ``name = "..."`` argument when it has
     one and its Rust identifier otherwise — an unnamed one is just as public.
     """
     exports: list[PyClassExport] = []
-    for source in iter_sources(cfg):
-        for item in source.walk():
-            if item.kind in ('struct_item', 'enum_item'):
-                attr = item.attr('pyclass')
-                if attr is None:
+    for source, item in export_items(ctx):
+        if item.kind in ('struct_item', 'enum_item'):
+            attr = item.attr('pyclass')
+            if attr is None:
+                continue
+            named = attr.value('name')
+            python = unquote(named) if named else item.name
+            exports.append(PyClassExport(item.name, python, source, item))
+        elif item.kind == 'macro_invocation':
+            for spec in ctx.cfg.macro_exports:
+                if item.name != spec.macro:
                     continue
-                named = attr.value('name')
-                python = unquote(named) if named else item.name
-                exports.append(PyClassExport(item.name, python, source, item))
-            elif item.kind == 'macro_invocation':
-                for spec in cfg.macro_exports:
-                    if item.name != spec.macro:
-                        continue
-                    tree = _first(item.node, 'token_tree')
-                    if tree is None:
-                        continue
-                    args = [unquote(key) for key, _ in _token_tree_params(tree)]
-                    if spec.python >= len(args):
-                        continue
-                    python = args[spec.python]
-                    rust = python if spec.rust is None else args[spec.rust]
-                    exports.append(PyClassExport(rust, python, source, item))
+                tree = _first(item.node, 'token_tree')
+                if tree is None:
+                    continue
+                args = [unquote(key) for key, _ in _token_tree_params(tree)]
+                if spec.python >= len(args):
+                    continue
+                python = args[spec.python]
+                rust = python if spec.rust is None else args[spec.rust]
+                exports.append(PyClassExport(rust, python, source, item))
     return tuple(exports)
 
 
-def pyclass_names(cfg: StubConfig) -> dict[str, str]:
+@shared
+def pyclass_names(ctx: CheckContext) -> Mapping[str, str]:
     """Exported Python class name -> defining path, relative to ``src_root``."""
     names: dict[str, str] = {}
-    for export in pyclass_exports(cfg):
+    for export in pyclass_exports(ctx):
         names.setdefault(export.python, export.source.rel)
-    return names
+    return MappingProxyType(names)
 
 
-def exception_exports(cfg: StubConfig) -> tuple[PyClassExport, ...]:
+@shared
+def exception_exports(ctx: CheckContext) -> tuple[PyClassExport, ...]:
     """Every native exception declared via ``create_exception!`` in Rust."""
     exports: list[PyClassExport] = []
-    for source in iter_sources(cfg):
-        for item in source.walk():
-            if item.kind != 'macro_invocation' or item.name != 'create_exception':
-                continue
-            tree = _first(item.node, 'token_tree')
-            if tree is None:
-                continue
-            args = [unquote(key) for key, _ in _token_tree_params(tree)]
-            if len(args) >= 2 and args[1]:
-                exports.append(PyClassExport(args[1], args[1], source, item))
+    for source, item in export_items(ctx):
+        if item.kind != 'macro_invocation' or item.name != 'create_exception':
+            continue
+        tree = _first(item.node, 'token_tree')
+        if tree is None:
+            continue
+        args = [unquote(key) for key, _ in _token_tree_params(tree)]
+        if len(args) >= 2 and args[1]:
+            exports.append(PyClassExport(args[1], args[1], source, item))
     return tuple(exports)
 
 
-def exception_names(cfg: StubConfig) -> dict[str, str]:
+@shared
+def exception_names(ctx: CheckContext) -> Mapping[str, str]:
     """Exported ``create_exception!`` name -> defining path, relative to ``src_root``."""
     names: dict[str, str] = {}
-    for export in exception_exports(cfg):
+    for export in exception_exports(ctx):
         names.setdefault(export.python, export.source.rel)
-    return names
+    return MappingProxyType(names)
 
 
-def rust_class_map(cfg: StubConfig) -> dict[str, str]:
+@shared
+def rust_class_map(ctx: CheckContext) -> Mapping[str, str]:
     """Rust struct/enum identifier -> exported Python class name."""
     mapping: dict[str, str] = {}
-    for export in pyclass_exports(cfg):
+    for export in pyclass_exports(ctx):
         mapping.setdefault(export.rust, export.python)
-    return mapping
+    return MappingProxyType(mapping)
 
 
 def _constructor_macro_rust_name(item: Item) -> str | None:
@@ -301,7 +315,8 @@ def _constructor_macro_rust_name(item: Item) -> str | None:
     return _text(children[1])
 
 
-def constructor_doc_sources(cfg: StubConfig) -> ConstructorDocInventory:
+@shared
+def constructor_doc_sources(ctx: CheckContext) -> ConstructorDocInventory:
     """Resolve direct and configured-macro constructor carriers without loss.
 
     PyO3 does not attach a ``#[new]``'s doc comment to anything Python can read:
@@ -311,83 +326,82 @@ def constructor_doc_sources(cfg: StubConfig) -> ConstructorDocInventory:
     is not present in the retained syntax tree. Missing and unsupported
     carriers remain records so consumers cannot mistake them for no source.
     """
-    classes = rust_class_map(cfg)
+    classes = rust_class_map(ctx)
     direct: dict[str, ConstructorDocSource] = {}
     macro_candidates: dict[str, list[ConstructorDocSource]] = {}
     issues: list[ConstructorDocSource] = []
-    for source in iter_sources(cfg):
-        for item in source.walk():
-            if item.kind == 'impl_item':
-                py_class = classes.get(item.name)
-                if py_class is not None:
-                    for child in item.children:
-                        if child.attr('new') is not None:
-                            prose = child.doc.strip() or None
-                            direct.setdefault(
-                                py_class,
-                                ConstructorDocSource(
-                                    python_class=py_class,
-                                    prose=prose,
-                                    path=source.label,
-                                    line=child.line,
-                                    reason=(
-                                        None
-                                        if prose is not None
-                                        else 'direct #[new] carrier has no authored prose'
-                                    ),
+    for source, item in export_items(ctx):
+        if item.kind == 'impl_item':
+            py_class = classes.get(item.name)
+            if py_class is not None:
+                for child in item.children:
+                    if child.attr('new') is not None:
+                        prose = child.doc.strip() or None
+                        direct.setdefault(
+                            py_class,
+                            ConstructorDocSource(
+                                python_class=py_class,
+                                prose=prose,
+                                path=source.label,
+                                line=child.line,
+                                reason=(
+                                    None
+                                    if prose is not None
+                                    else 'direct #[new] carrier has no authored prose'
                                 ),
-                            )
-            elif (
-                item.kind == 'macro_invocation'
-                and item.name in cfg.constructor_doc_macros
-            ):
-                for carrier in item.children:
-                    rust_name = _constructor_macro_rust_name(carrier)
-                    if rust_name is None:
-                        prose = carrier.doc.strip() or None
-                        if prose is not None:
-                            issues.append(
-                                ConstructorDocSource(
-                                    python_class=None,
-                                    prose=prose,
-                                    path=source.label,
-                                    line=carrier.line,
-                                    reason=(
-                                        f'configured constructor-doc macro {item.name!r} '
-                                        'has an unsupported documented item; expected '
-                                        'the `impl Type {` carrier header'
-                                    ),
-                                )
-                            )
-                        continue
-                    py_class = classes.get(rust_name)
-                    if py_class is None:
+                            ),
+                        )
+        elif (
+            item.kind == 'macro_invocation'
+            and item.name in ctx.cfg.constructor_doc_macros
+        ):
+            for carrier in item.children:
+                rust_name = _constructor_macro_rust_name(carrier)
+                if rust_name is None:
+                    prose = carrier.doc.strip() or None
+                    if prose is not None:
                         issues.append(
                             ConstructorDocSource(
                                 python_class=None,
-                                prose=carrier.doc.strip() or None,
+                                prose=prose,
                                 path=source.label,
                                 line=carrier.line,
                                 reason=(
-                                    f'constructor-doc macro type {rust_name!r} does not '
-                                    'map to an exported PyO3 class'
+                                    f'configured constructor-doc macro {item.name!r} '
+                                    'has an unsupported documented item; expected '
+                                    'the `impl Type {` carrier header'
                                 ),
                             )
                         )
-                        continue
-                    prose = carrier.doc.strip() or None
-                    candidate = ConstructorDocSource(
-                        python_class=py_class,
-                        prose=prose,
-                        path=source.label,
-                        line=carrier.line,
-                        reason=(
-                            None
-                            if prose is not None
-                            else 'configured constructor-doc macro carrier has no authored prose'
-                        ),
+                    continue
+                py_class = classes.get(rust_name)
+                if py_class is None:
+                    issues.append(
+                        ConstructorDocSource(
+                            python_class=None,
+                            prose=carrier.doc.strip() or None,
+                            path=source.label,
+                            line=carrier.line,
+                            reason=(
+                                f'constructor-doc macro type {rust_name!r} does not '
+                                'map to an exported PyO3 class'
+                            ),
+                        )
                     )
-                    macro_candidates.setdefault(py_class, []).append(candidate)
+                    continue
+                prose = carrier.doc.strip() or None
+                candidate = ConstructorDocSource(
+                    python_class=py_class,
+                    prose=prose,
+                    path=source.label,
+                    line=carrier.line,
+                    reason=(
+                        None
+                        if prose is not None
+                        else 'configured constructor-doc macro carrier has no authored prose'
+                    ),
+                )
+                macro_candidates.setdefault(py_class, []).append(candidate)
 
     macro_carriers: dict[str, ConstructorDocSource] = {}
     for py_class, candidates in macro_candidates.items():
@@ -411,7 +425,9 @@ def constructor_doc_sources(cfg: StubConfig) -> ConstructorDocInventory:
         macro_carriers[py_class] = duplicate
         issues.append(duplicate)
 
-    return ConstructorDocInventory(macro_carriers | direct, tuple(issues))
+    return ConstructorDocInventory(
+        MappingProxyType(macro_carriers | direct), tuple(issues)
+    )
 
 
 def unquote(source: str) -> str:

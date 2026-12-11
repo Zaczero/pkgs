@@ -25,6 +25,7 @@ VALID_PYPROJECT_KEYS: frozenset[str] = frozenset({
     'module',
     'mypy-args',
     'mypy-config',
+    'public-doc-module',
     'src-root',
     'stub-path',
     'stubtest-allowlist',
@@ -237,6 +238,11 @@ class StubConfig:
     doc_structure_allowlist:
         Public callables exempt from the ``doc-structure`` prose rules
         (reason per qualified name). Unused entries fail the run.
+    public_doc_module:
+        Optional facade module whose explicit ``__all__`` owns the documentation
+        inventory instead of the native module and cross-surface targets. Native
+        bindings use runtime/Rust prose, stub-only overrides use their carrier,
+        and package-owned Python declarations supply facade signatures and prose.
     docstring_style:
         Required NumPy or Google section style, or ``None`` to accept either.
         Checked on runtime documentation and Python source and stub docstrings
@@ -273,6 +279,7 @@ class StubConfig:
     typecheck_targets: tuple[Path, ...] = ()
     uninspectable_allowlist: Reasons = field(default_factory=dict[str, str])
     doc_structure_allowlist: Reasons = field(default_factory=dict[str, str])
+    public_doc_module: str | None = None
     docstring_style: Literal['numpy', 'google'] | None = None
     extra_ignored_type_names: frozenset[str] = frozenset()
     macro_exports: tuple[MacroExport, ...] = ()
@@ -444,6 +451,11 @@ class StubConfig:
 
         return cls(
             module=module,
+            public_doc_module=_require_str(
+                pyproject_path, 'public-doc-module', raw['public-doc-module']
+            )
+            if 'public-doc-module' in raw
+            else None,
             stub_path=stub_path,
             src_root=src_root,
             leak_allowlist=_require_reasons(pyproject_path, 'leak-allowlist', raw),

@@ -56,6 +56,7 @@ module-name = "demo_pkg._lib"
 python-source = "python"
 
 [tool.pyo3stubs]
+public-doc-module = "demo_pkg"
 typecheck-targets = ["python/demo_pkg"]
 uninspectable-allowlist = { SendError = "create_exception! subclass" }
 
@@ -65,6 +66,7 @@ reason = "validated in Rust"
 """,
     )
     cfg = StubConfig.from_pyproject(pyproject)
+    assert cfg.public_doc_module == 'demo_pkg'
     assert cfg.typecheck_targets == (tmp_path.resolve() / 'python' / 'demo_pkg',)
     assert cfg.uninspectable_allowlist == {'SendError': 'create_exception! subclass'}
     assert cfg.text_signature_default_aliases == {

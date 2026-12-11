@@ -223,6 +223,7 @@ int
             None,
             DocLocation('widget.pyi', method.lineno),
             (method,),
+            method=True,
         )
         assert check_doc_subject(subject) == [], name
 

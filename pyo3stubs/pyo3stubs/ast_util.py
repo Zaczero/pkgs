@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import inspect
 import types
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -101,13 +102,50 @@ def decorator_names(
 CallableDef = ast.FunctionDef | ast.AsyncFunctionDef
 
 
-def function_groups(body: list[ast.stmt]) -> dict[str, list[CallableDef]]:
-    """Group top-level function defs in a body by name (preserves order)."""
-    groups: dict[str, list[CallableDef]] = {}
-    for stmt in body:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            groups.setdefault(stmt.name, []).append(stmt)
-    return groups
+@dataclass(frozen=True, slots=True)
+class AstParameter:
+    """One parameter, retaining the source annotation and default expression."""
+
+    arg: ast.arg
+    # inspect exposes kind values publicly but gives their enum no public name.
+    kind: inspect._ParameterKind  # pyright: ignore[reportPrivateUsage]
+    default: ast.expr | None = None
+
+    @property
+    def required(self) -> bool:
+        return self.default is None and self.kind not in (
+            inspect.Parameter.VAR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        )
+
+
+def parameters(node: CallableDef, *, method: bool = False) -> Iterator[AstParameter]:
+    """Yield the caller-visible parameters, in declaration order.
+
+    Method binding consumes the first positional parameter regardless of spelling;
+    static methods (except the specially bound __new__) do not bind one.
+    """
+    args = node.args
+    positional = [*args.posonlyargs, *args.args]
+    required = len(positional) - len(args.defaults)
+    bind = method and (
+        node.name == '__new__' or 'staticmethod' not in decorator_names(node)
+    )
+    for i, arg in enumerate(positional):
+        if i or not bind:
+            yield AstParameter(
+                arg,
+                inspect.Parameter.POSITIONAL_ONLY
+                if i < len(args.posonlyargs)
+                else inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                None if i < required else args.defaults[i - required],
+            )
+    if args.vararg:
+        yield AstParameter(args.vararg, inspect.Parameter.VAR_POSITIONAL)
+    for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
+        yield AstParameter(arg, inspect.Parameter.KEYWORD_ONLY, default)
+    if args.kwarg:
+        yield AstParameter(args.kwarg, inspect.Parameter.VAR_KEYWORD)
 
 
 def class_prohibits_construction(cls: ast.ClassDef) -> bool:
@@ -127,34 +165,17 @@ def class_prohibits_construction(cls: ast.ClassDef) -> bool:
             and annotation.attr in {'Never', 'NoReturn'}
         )
 
-    def forbids_call(node: ast.FunctionDef) -> bool:
-        if never_type(node.returns):
-            return True
-        positional = [*node.args.posonlyargs, *node.args.args]
-        defaults: list[ast.expr | None] = [None] * (
-            len(positional) - len(node.args.defaults)
-        ) + list(node.args.defaults)
-        required_never = any(
-            argument.arg not in {'self', 'cls'}
-            and default is None
-            and never_type(argument.annotation)
-            for argument, default in zip(positional, defaults, strict=True)
+    def forbids_call(node: CallableDef) -> bool:
+        return never_type(node.returns) or any(
+            p.required and never_type(p.arg.annotation)
+            for p in parameters(node, method=True)
         )
-        required_never |= any(
-            argument.arg not in {'self', 'cls'}
-            and default is None
-            and never_type(argument.annotation)
-            for argument, default in zip(
-                node.args.kwonlyargs, node.args.kw_defaults, strict=True
-            )
-        )
-        return required_never
 
     for name in ('__new__', '__init__'):
         constructors = [
             node
             for node in cls.body
-            if isinstance(node, ast.FunctionDef) and node.name == name
+            if isinstance(node, CallableDef) and node.name == name
         ]
         if constructors and all(forbids_call(node) for node in constructors):
             return True

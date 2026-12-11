@@ -89,8 +89,11 @@ def _gen_docs(cfg: StubConfig, config_path: str) -> int:
     cfg.stub_path.write_text(render_stub_with_docs(cfg), encoding='utf-8')
     print(f'wrote {cfg.stub_path}')
     status = 0
+    from pyo3stubs.context import CheckContext
+
+    written = CheckContext(cfg)
     for name in ('doc-contract', 'doc-structure'):
-        status |= _report(gate(name).run(cfg), config_path)
+        status |= _report(gate(name).run(written), config_path)
     return status
 
 

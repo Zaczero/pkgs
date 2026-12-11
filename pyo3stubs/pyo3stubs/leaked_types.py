@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 from typing import TYPE_CHECKING
 
+from pyo3stubs.ast_util import CallableDef, parameters
 from pyo3stubs.config import DEFAULT_IGNORED_TYPE_NAMES
 from pyo3stubs.context import CheckContext
 from pyo3stubs.report import Findings, loc, unused_allowlist_errors
@@ -18,17 +19,6 @@ from pyo3stubs.rust_scan import exception_names, pyclass_names
 
 if TYPE_CHECKING:
     from pyo3stubs.config import StubConfig
-
-
-def _all_args(args: ast.arguments) -> list[ast.arg]:
-    """Return all five parameter kinds (posonly, regular, kwonly, vararg, kwarg)."""
-    optional = [args.vararg, args.kwarg]
-    return [
-        *args.posonlyargs,
-        *args.args,
-        *args.kwonlyargs,
-        *[arg for arg in optional if arg is not None],
-    ]
 
 
 def _annotation_type_names(node: ast.expr | None) -> set[str]:
@@ -64,10 +54,10 @@ def _annotation_type_names(node: ast.expr | None) -> set[str]:
     return set()
 
 
-def _signature_type_names(node: ast.FunctionDef) -> set[str]:
+def _signature_type_names(node: CallableDef) -> set[str]:
     names = _annotation_type_names(node.returns)
-    for arg in _all_args(node.args):
-        names |= _annotation_type_names(arg.annotation)
+    for p in parameters(node):
+        names |= _annotation_type_names(p.arg.annotation)
     return names
 
 
@@ -88,11 +78,12 @@ def _stub_all(stub_ast: ast.Module) -> set[str] | None:
     return None
 
 
-def collect_errors(cfg: StubConfig) -> Findings:
+def collect_errors(cfg: StubConfig | CheckContext) -> Findings:
     """Flag registration leaks, stub reachability leaks, and allowlist rot."""
-    ctx = CheckContext(cfg)
-    declared = pyclass_names(cfg)
-    exceptions = exception_names(cfg)
+    ctx = CheckContext.for_input(cfg)
+    cfg = ctx.cfg
+    declared = pyclass_names(ctx)
+    exceptions = exception_names(ctx)
     runtime = ctx.runtime_module
     registered = {
         name for name in dir(runtime) if isinstance(getattr(runtime, name, None), type)
@@ -163,9 +154,7 @@ def collect_errors(cfg: StubConfig) -> Findings:
             for base in node.bases:
                 check(f'class {node.name}', node, _annotation_type_names(base))
             for child in node.body:
-                if isinstance(child, ast.FunctionDef) and not child.name.startswith(
-                    '_'
-                ):
+                if isinstance(child, CallableDef) and not child.name.startswith('_'):
                     check(
                         f'{node.name}.{child.name}',
                         child,
@@ -179,7 +168,7 @@ def collect_errors(cfg: StubConfig) -> Findings:
                         child,
                         _annotation_type_names(child.annotation),
                     )
-        elif isinstance(node, ast.FunctionDef) and not node.name.startswith('_'):
+        elif isinstance(node, CallableDef) and not node.name.startswith('_'):
             check(node.name, node, _signature_type_names(node))
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             check(node.target.id, node, _annotation_type_names(node.annotation))

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from pyo3stubs.context import CheckContext
 from pyo3stubs.report import Findings
-from pyo3stubs.rust_scan import iter_sources
+from pyo3stubs.rust_scan import export_items
 
 if TYPE_CHECKING:
     from pyo3stubs.config import StubConfig
@@ -23,24 +23,24 @@ if TYPE_CHECKING:
 _ENUM = re.compile(r'\benum\s+(\w+)')
 
 
-def _declared_enums(cfg: StubConfig, macro: str) -> set[str]:
+def _declared_enums(ctx: CheckContext, macro: str) -> set[str]:
     return {
         match.group(1)
-        for source in iter_sources(cfg)
-        for item in source.walk()
+        for _, item in export_items(ctx)
         if item.kind == 'macro_invocation'
         and item.name == macro
         and (match := _ENUM.search(item.text))
     }
 
 
-def collect_errors(cfg: StubConfig) -> Findings:
+def collect_errors(cfg: StubConfig | CheckContext) -> Findings:
     """Compare stub ``Literal`` unions to runtime token-enum exports."""
+    ctx = CheckContext.for_input(cfg)
+    cfg = ctx.cfg
     conf = cfg.tokens
     if conf is None:
         return Findings()
 
-    ctx = CheckContext(cfg)
     types_mod = importlib.import_module(conf.types_module)
     vocabulary_fn = getattr(ctx.runtime_module, conf.vocabulary_export, None)
     if vocabulary_fn is None:
@@ -49,7 +49,7 @@ def collect_errors(cfg: StubConfig) -> Findings:
         ])
     vocabulary = vocabulary_fn()
 
-    declared = _declared_enums(cfg, conf.enum_macro)
+    declared = _declared_enums(ctx, conf.enum_macro)
     exported = {name for name, _, _ in vocabulary}
     errors: list[str] = [
         f'token vocabulary: {conf.enum_macro}! {name} not in {conf.vocabulary_export}()'

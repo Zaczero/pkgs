@@ -19,11 +19,14 @@ not valid Python is itself the defect.
 from __future__ import annotations
 
 import ast
+import inspect
 import re
 from typing import TYPE_CHECKING
 
+from pyo3stubs.ast_util import parameters
+from pyo3stubs.context import CheckContext
 from pyo3stubs.report import Findings
-from pyo3stubs.rust_scan import iter_sources, token_params, unquote
+from pyo3stubs.rust_scan import export_items, token_params, unquote
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -74,34 +77,36 @@ def _rust_params(source: str) -> list[Param]:
 
 def _python_params(body: str) -> list[Param]:
     """``(token, default source)`` of a documented ``text_signature`` body."""
-    body = _LEADING_RECEIVER_RE.sub(rf'\1{_RECEIVER_NAME}', body, count=1)
+    body, has_receiver = _LEADING_RECEIVER_RE.subn(
+        rf'\1{_RECEIVER_NAME}', body, count=1
+    )
     node = ast.parse(f'def _{body}: ...').body[0]
     assert isinstance(node, ast.FunctionDef)
-    args = node.args
-    positional_only = list(args.posonlyargs)
-    if positional_only and positional_only[0].arg == _RECEIVER_NAME:
-        positional_only.pop(0)
     params: list[Param] = []
-    positional = [*positional_only, *args.args]
-    padding: list[ast.expr | None] = [None] * (len(positional) - len(args.defaults))
-    for index, (arg, default) in enumerate(
-        zip(positional, [*padding, *args.defaults], strict=True)
-    ):
-        params.append((arg.arg, None if default is None else ast.unparse(default)))
-        if index + 1 == len(positional_only):
+    previous = None
+    for p in parameters(node, method=bool(has_receiver)):
+        if previous == inspect.Parameter.POSITIONAL_ONLY and p.kind != previous:
             params.append(('/', None))
-    if args.vararg:
-        params.append((f'*{args.vararg.arg}', None))
-    elif args.kwonlyargs:
-        params.append(('*', None))
-    for arg, kw_default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
+        if p.kind == inspect.Parameter.KEYWORD_ONLY and previous not in (
+            p.kind,
+            inspect.Parameter.VAR_POSITIONAL,
+        ):
+            params.append(('*', None))
+        prefix = (
+            '*'
+            if p.kind == inspect.Parameter.VAR_POSITIONAL
+            else '**'
+            if p.kind == inspect.Parameter.VAR_KEYWORD
+            else ''
+        )
         params.append((
-            arg.arg,
-            None if kw_default is None else ast.unparse(kw_default),
+            prefix + p.arg.arg,
+            ast.unparse(p.default) if p.default is not None else None,
         ))
-    if args.kwarg:
-        params.append((f'**{args.kwarg.arg}', None))
-    return [param for param in params if param[0] != _RECEIVER_NAME]
+        previous = p.kind
+    if previous == inspect.Parameter.POSITIONAL_ONLY:
+        params.append(('/', None))
+    return params
 
 
 def _defaults_agree(
@@ -248,28 +253,29 @@ def _compare(
     return errors
 
 
-def collect_errors(cfg: StubConfig) -> Findings:
+def collect_errors(cfg: StubConfig | CheckContext) -> Findings:
     """Manual ``text_signature`` attributes that contradict their ``signature``."""
+    ctx = CheckContext.for_input(cfg)
+    cfg = ctx.cfg
     errors: list[str] = []
     examined = 0
     used_aliases: set[str] = set()
-    for source in iter_sources(cfg):
-        for item in source.walk():
-            signature, text_signature, _ = _declared(item)
-            if signature is None:
-                continue
-            aliases = {
-                default
-                for _, default in _rust_params(signature)
-                if default is not None
-                and default in cfg.text_signature_default_aliases
-                and _value(default) is INCOMPARABLE
-            }
-            if text_signature is None and not aliases:
-                continue
-            examined += 1
-            used_aliases.update(aliases)
-            errors.extend(_compare(item, source, cfg.text_signature_default_aliases))
+    for source, item in export_items(ctx):
+        signature, text_signature, _ = _declared(item)
+        if signature is None:
+            continue
+        aliases = {
+            default
+            for _, default in _rust_params(signature)
+            if default is not None
+            and default in cfg.text_signature_default_aliases
+            and _value(default) is INCOMPARABLE
+        }
+        if text_signature is None and not aliases:
+            continue
+        examined += 1
+        used_aliases.update(aliases)
+        errors.extend(_compare(item, source, cfg.text_signature_default_aliases))
     errors.extend(
         f'text_signature_default_aliases: unused Rust default expression {expression!r}'
         for expression in sorted(

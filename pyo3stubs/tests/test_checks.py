@@ -247,7 +247,7 @@ CASES: dict[str, Case] = {
     'doc-contract': Case(
         clean=_default,
         seeded=_stub(_SEALED, f'{_SEALED}\n    def narrowed(self) -> int: ...'),
-        expect='runtime docstring missing or empty',
+        expect='stub docstring missing or empty',
     ),
     'doc-structure': Case(
         clean=_default,
@@ -314,7 +314,7 @@ def test_a_crashing_gate_is_a_violation_not_an_abort(tmp_path):
     file or line -- both aborting `check-all` partway through.
     """
 
-    def explode(cfg: StubConfig) -> list[str]:
+    def explode(cfg: CheckContext) -> list[str]:
         raise IndexError('string index out of range')
 
     broken = replace(gate('structural'), collect=explode)
@@ -411,7 +411,7 @@ def test_gen_docs_writes_the_stub_even_when_its_contract_fails(
     assert main(['gen-docs', '--config', str(shim)]) == 1
     report = capsys.readouterr()
     assert 'wrote ' in report.out
-    assert 'runtime docstring missing or empty' in report.err
+    assert 'stub docstring missing or empty' in report.err
     rendered = cfg.stub_path.read_text()
     assert 'Stale prose.' not in rendered
     assert '    def narrowed(self) -> int: ...' in rendered
@@ -847,7 +847,7 @@ class Widget:
     )
 
     assert any(
-        'Widget.__new__: runtime docstring missing or empty' in error
+        'Widget.__new__: stub docstring missing or empty' in error
         for error in doc_contract(cfg)
     )
 
@@ -1066,7 +1066,7 @@ def test_doc_contract_rejects_an_ellipsis_body_as_prose(tmp_path, pristine_stub)
         pristine_stub, _SEALED, f'{_SEALED}\n    def narrowed(self) -> int: ...'
     )
     assert any(
-        'Sealed.narrowed: runtime docstring missing or empty' in e
+        'Sealed.narrowed: stub docstring missing or empty' in e
         for e in doc_contract(make_config(tmp_path, stub_text=mutated))
     )
 
@@ -1151,7 +1151,7 @@ def test_doc_contract_accepts_an_override_documented_by_inheritance(
 
     monkeypatch.undo()
     assert any(
-        'Open.narrowed: runtime docstring missing or empty' in error
+        'Open.narrowed: stub docstring missing or empty' in error
         for error in doc_contract(changed_cfg)
     )
 
@@ -1626,6 +1626,19 @@ def test_rust_scan_does_not_leak_fields_across_a_unit_struct(tmp_path):
     errors = rust_nullability(make_config(tmp_path, src_text=src, stub_text=stub))
     assert any('Holder.value' in e for e in errors), errors
     assert [e for e in errors if 'Marker' in e] == []
+
+
+@pytest.mark.usefixtures('rust_parser')
+@pytest.mark.parametrize('annotation', ['Any', 'typing.Any', 'object', 'list[Any]'])
+def test_rust_nullability_accepts_any_and_object(tmp_path, annotation):
+    # The fixture's Sealed.maybe getter returns Option<i64>.
+    stub = f'import typing\nfrom typing import Any\nclass Sealed:\n    maybe: {annotation}\n'
+    errors = rust_nullability(make_config(tmp_path, stub_text=stub))
+    if annotation == 'list[Any]':
+        (error,) = errors
+        assert '`list[Any]` does not admit None' in error
+    else:
+        assert errors == []
 
 
 def test_token_scan_is_bounded_by_its_own_macro(tmp_path, pristine_src):
