@@ -255,6 +255,9 @@ def _collect_source_files(
                 skip_hidden=skip_hidden,
             )
         elif path.is_file():
+            # The workspace lock governs dependencies; Maturin omits their local locks.
+            if cargo_root and path.name == 'Cargo.lock':
+                continue
             files.append((logical, path))
 
 

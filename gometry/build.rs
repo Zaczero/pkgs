@@ -371,6 +371,10 @@ fn collect_files(
             };
             collect_files(&path, &logical, files, child)?;
         } else if path.is_file() {
+            // The workspace lock governs dependencies; Maturin omits their local locks.
+            if matches!(tree, SourceTree::CargoRoot) && entry.file_name() == "Cargo.lock" {
+                continue;
+            }
             files.push((logical, path));
         }
     }

@@ -355,7 +355,9 @@ def test_source_identity_ignores_packaging_metadata_but_detects_code_changes(
     (package / 'native' / 'visible' / 'Cargo.toml').write_text(
         '[package]\nname = "native"\nreadme = "README.md"\n'
     )
-    cargo_output = tmp_path / 'native' / 'fixture' / 'target'
+    cargo_root = tmp_path / 'native' / 'fixture'
+    (cargo_root / 'Cargo.lock').write_text('version = 4\n')
+    cargo_output = cargo_root / 'target'
     cargo_output.mkdir()
     (cargo_output / 'CACHEDIR.TAG').write_text(
         'Signature: 8a477f597d28d172789f06886806bc55\n'
@@ -363,12 +365,18 @@ def test_source_identity_ignores_packaging_metadata_but_detects_code_changes(
     after = artifact_content.source_input_digests(package)
     assert before == after
     # A subdirectory of a source tree with the same name is still source.
-    nested = tmp_path / 'native' / 'fixture' / 'src' / 'target'
+    nested = cargo_root / 'src' / 'target'
     nested.mkdir(parents=True)
     tracked = nested / 'arch.rs'
     tracked.write_text('pub fn native_target() {}\n')
     assert artifact_content.source_input_digests(package) != before
     tracked.unlink()
+    for root in (cargo_root / 'src', tmp_path / 'vendor' / 'fixture'):
+        lock = root / 'Cargo.lock'
+        lock.write_text('version = 4\n')
+        with_lock = artifact_content.source_input_digests(package)
+        assert all(with_lock[key] != before[key] for key in before)
+        lock.unlink()
     (package / 'native' / 'visible' / 'input.c').write_text('int changed = 1;\n')
     changed = artifact_content.source_input_digests(package)
     assert changed['source_inputs_sha256'] != before['source_inputs_sha256']
