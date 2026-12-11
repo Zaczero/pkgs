@@ -2318,21 +2318,25 @@ async def test_rolling_pathsend_eof_closes_http1_connection(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize(
-    ('status', 'content_length'),
+    ('method', 'status', 'declared', 'content_length'),
     [
-        # 204 is the only status that forbids the field outright.  A 304 names
-        # the representation a 200 would have carried, so an application that
-        # declared that length keeps it -- the transmitted length is zero and
-        # is not the value being described (RFC 9110 section 8.6).  205 carries
-        # nothing to describe and is framed as zero.
-        (204, None),
-        (304, b'7'),
-        (205, b'0'),
+        # An application can suppress the representation itself. Its absence
+        # tells us nothing about the length of the corresponding GET or 200.
+        ('HEAD', 200, None, None),
+        ('HEAD', 200, b'0', b'0'),
+        ('HEAD', 200, b'7', b'7'),
+        ('GET', 304, None, None),
+        ('GET', 304, b'7', b'7'),
+        ('GET', 204, b'7', None),
+        ('GET', 205, b'7', b'0'),
+        ('GET', 200, None, b'0'),
     ],
 )
 @pytest.mark.parametrize('send_body', [True, False], ids=['body', 'start-only'])
-async def test_http1_content_length_is_omitted_only_for_statuses_that_forbid_it(
+async def test_http1_empty_response_content_length(
+    method: str,
     status: int,
+    declared: bytes | None,
     content_length: bytes | None,
     send_body: bool,
 ) -> None:
@@ -2340,7 +2344,7 @@ async def test_http1_content_length_is_omitted_only_for_statuses_that_forbid_it(
         await send({
             'type': 'http.response.start',
             'status': status,
-            'headers': [(b'content-length', b'7')],
+            'headers': [] if declared is None else [(b'content-length', declared)],
         })
         if send_body:
             await send({'type': 'http.response.body', 'body': b''})
@@ -2348,11 +2352,13 @@ async def test_http1_content_length_is_omitted_only_for_statuses_that_forbid_it(
     async with running_server(app, Config(port=0)) as server:
         response_status, headers, body, trailers = await http1_request(
             port=server_port(server),
-            request=b'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n',
+            request=f'{method} / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'.encode(),
+            head_only=method == 'HEAD',
         )
 
     assert response_status == status
     assert headers.get(b'content-length') == content_length
+    assert b'transfer-encoding' not in headers
     assert body == b''
     assert trailers == []
 

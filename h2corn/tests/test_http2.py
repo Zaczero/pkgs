@@ -119,24 +119,37 @@ async def test_http2_response_defaults_apply_to_normal_app_responses() -> None:
 
 
 @pytest.mark.parametrize(
-    ('status', 'content_length'),
-    [(204, None), (304, b'7'), (205, b'0')],
+    ('method', 'status', 'declared', 'content_length'),
+    [
+        ('HEAD', 200, [], None),
+        ('HEAD', 200, [b'7'], b'7'),
+        ('HEAD', 200, [b'bad'], None),
+        ('GET', 304, [], None),
+        ('GET', 304, [b'0'], b'0'),
+        ('GET', 304, [b'7'], b'7'),
+        ('GET', 304, [b'7', b'8'], None),
+        ('GET', 204, [b'7'], None),
+        ('GET', 205, [b'7'], b'0'),
+        ('GET', 200, [], b'0'),
+    ],
 )
-async def test_http2_content_length_is_omitted_only_for_statuses_that_forbid_it(
+async def test_http2_empty_response_content_length(
+    method: str,
     status: int,
+    declared: list[bytes],
     content_length: bytes | None,
 ) -> None:
     async def app(_scope, _receive, send):
         await send({
             'type': 'http.response.start',
             'status': status,
-            'headers': [(b'content-length', b'7')],
+            'headers': [(b'content-length', value) for value in declared],
         })
         await send({'type': 'http.response.body', 'body': b''})
 
     async with running_server(app, Config(port=0)) as server:
         response_status, response_headers, body = await asyncio.wait_for(
-            h2_request_with_headers(port=server_port(server)), timeout=5
+            h2_request_with_headers(port=server_port(server), method=method), timeout=5
         )
 
     assert response_status == status

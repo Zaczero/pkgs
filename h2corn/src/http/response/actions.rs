@@ -232,16 +232,25 @@ pub(crate) enum FinalResponseBody {
     Empty,
     Bytes(ResponseBody),
     File(FileSegment),
-    Suppressed { len: usize },
+    /// No bytes on the wire. The representation length may be unknown.
+    Suppressed {
+        content_length: Option<usize>,
+    },
 }
 
 impl FinalResponseBody {
-    pub(crate) fn len(&self) -> usize {
+    pub(crate) fn transmitted_len(&self) -> usize {
         match self {
-            Self::Empty => 0,
+            Self::Empty | Self::Suppressed { .. } => 0,
             Self::Bytes(body) => body.len(),
             Self::File(segment) => segment.len,
-            Self::Suppressed { len } => *len,
+        }
+    }
+
+    pub(crate) fn content_length(&self) -> Option<usize> {
+        match self {
+            Self::Suppressed { content_length } => *content_length,
+            Self::Empty | Self::Bytes(_) | Self::File(_) => Some(self.transmitted_len()),
         }
     }
 }
@@ -303,21 +312,23 @@ impl ResponseStart {
         }
     }
 
-    pub(crate) fn prepare_known_length(&mut self, config: &ResponseHeaderConfig, len: usize) {
-        if self.status().forbids_content_length() {
+    pub(crate) fn prepare_final(&mut self, config: &ResponseHeaderConfig, len: Option<usize>) {
+        if let Some(len) = len
+            && !self.status().forbids_content_length()
+        {
+            prepare_fixed_length_response_headers_with_scan(
+                &mut self.headers,
+                &mut self.scan,
+                config,
+                len,
+            );
+        } else {
             prepare_response_headers_without_content_length(
                 &mut self.headers,
                 &mut self.scan,
                 config,
             );
-            return;
         }
-        prepare_fixed_length_response_headers_with_scan(
-            &mut self.headers,
-            &mut self.scan,
-            config,
-            len,
-        );
     }
 
     /// Settle the framing of an indeterminate-length response.
@@ -405,7 +416,7 @@ mod tests {
             ),
         ]);
 
-        start.prepare_known_length(&ResponseHeaderConfig::default(), 7);
+        start.prepare_final(&ResponseHeaderConfig::default(), Some(7));
         let (_, headers) = start.into_status_headers();
 
         assert_eq!(
@@ -535,7 +546,7 @@ mod tests {
             Bytes::from_static(b"text/plain").into(),
         )]);
 
-        start.prepare_known_length(&ResponseHeaderConfig::default(), 5);
+        start.prepare_final(&ResponseHeaderConfig::default(), Some(5));
         let (_, headers) = start.into_status_headers();
 
         assert_eq!(
@@ -551,7 +562,7 @@ mod tests {
             Bytes::from_static(b"7").into(),
         )]);
 
-        start.prepare_known_length(&ResponseHeaderConfig::default(), 0);
+        start.prepare_final(&ResponseHeaderConfig::default(), Some(0));
         let (_, headers) = start.into_status_headers();
 
         assert!(
@@ -585,7 +596,7 @@ mod tests {
         ];
         for (name, values, declared) in cases {
             let mut known = ResponseStart::new(http::types::status_code::OK, headers(values));
-            known.prepare_known_length(&ResponseHeaderConfig::default(), 7);
+            known.prepare_final(&ResponseHeaderConfig::default(), Some(7));
             assert_eq!(known.declared_content_length(), Some(7), "{name}");
             let (_, known_headers) = known.into_status_headers();
             assert_eq!(
@@ -627,7 +638,7 @@ mod tests {
                 None
             );
         } else {
-            no_content.prepare_known_length(&ResponseHeaderConfig::default(), 7);
+            no_content.prepare_final(&ResponseHeaderConfig::default(), Some(7));
         }
         assert_eq!(no_content.declared_content_length(), None);
         let (_, headers) = no_content.into_status_headers();
@@ -648,7 +659,7 @@ mod tests {
                 Some(7)
             );
         } else {
-            not_modified.prepare_known_length(&ResponseHeaderConfig::default(), 7);
+            not_modified.prepare_final(&ResponseHeaderConfig::default(), Some(7));
         }
         assert_eq!(not_modified.declared_content_length(), Some(7));
     }

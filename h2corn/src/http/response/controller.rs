@@ -76,6 +76,7 @@ impl StreamLengthCheck {
 pub(crate) enum SuppressedLengthMode {
     Described,
     Absent,
+    Zero,
 }
 
 impl SuppressedLengthMode {
@@ -84,15 +85,13 @@ impl SuppressedLengthMode {
     /// A `HEAD` or 304 response names the representation a `GET` or a 200
     /// would have carried, so an application that declared that length keeps
     /// it: the transmitted length is necessarily zero and is not the value
-    /// being described. Without a declaration the suppressed body's own length
-    /// is the best description available.
-    const fn described_len(self, declared: Option<usize>, len: usize) -> usize {
+    /// being described. A nonempty body gives us a length to infer, but an
+    /// empty body may just mean the application already suppressed it.
+    fn described_len(self, declared: Option<usize>, len: usize) -> Option<usize> {
         match self {
-            Self::Described => match declared {
-                Some(declared) => declared,
-                None => len,
-            },
-            Self::Absent => 0,
+            Self::Described => declared.or((len != 0).then_some(len)),
+            Self::Absent => None,
+            Self::Zero => Some(0),
         }
     }
 }
@@ -114,7 +113,8 @@ pub(crate) enum ResponsePayload {
 impl ResponsePayload {
     const fn resolve(head_only: bool, status: http::types::HttpStatusCode) -> Self {
         match status.get() {
-            204 | 205 => Self::Suppressed(SuppressedLengthMode::Absent),
+            204 => Self::Suppressed(SuppressedLengthMode::Absent),
+            205 => Self::Suppressed(SuppressedLengthMode::Zero),
             304 => Self::Suppressed(SuppressedLengthMode::Described),
             _ if head_only => Self::Suppressed(SuppressedLengthMode::Described),
             _ => Self::Send,
@@ -355,24 +355,8 @@ impl ResponseController {
             return error::HttpResponseError::SuppressedBodyLengthOverflow.err();
         };
         self.state = if final_chunk {
-            // The response goes out complete here rather than opening a
-            // chunked body to carry trailers: HTTP/1 would write a
-            // terminator and trailer lines into a response the client
-            // reads as bodyless, and the next response on the connection
-            // would begin mid-frame. Declared trailers are still awaited
-            // — see `DiscardingTrailers` — so the application's own
-            // `send()` does not fail against a closed stream.
-            let described = start.declared_content_length();
-            let len = mode.described_len(described, len);
-            actions.push(actions::ResponseAction::Final {
-                start,
-                body: actions::FinalResponseBody::Suppressed { len },
-            });
-            if expects_trailers {
-                ResponseState::DiscardingTrailers
-            } else {
-                ResponseState::Complete
-            }
+            let content_length = mode.described_len(start.declared_content_length(), len);
+            finish_suppressed(actions, start, content_length, expects_trailers)
         } else {
             ResponseState::Started(StartedResponse {
                 expects_trailers,
@@ -428,17 +412,8 @@ impl ResponseController {
         let expects_trailers = started.expects_trailers;
 
         if let ResponsePayload::Suppressed(mode) = payload {
-            let described = start.declared_content_length();
-            let len = mode.described_len(described, len);
-            actions.push(actions::ResponseAction::Final {
-                start,
-                body: actions::FinalResponseBody::Suppressed { len },
-            });
-            self.state = if expects_trailers {
-                ResponseState::DiscardingTrailers
-            } else {
-                ResponseState::Complete
-            };
+            let content_length = mode.described_len(start.declared_content_length(), len);
+            self.state = finish_suppressed(actions, start, content_length, expects_trailers);
             return Ok(());
         }
 
@@ -597,11 +572,8 @@ impl ResponseController {
                 // carry one: a HEAD or 304 declaring `Content-Length: 7` keeps
                 // it here, exactly as it would had a body event followed.
                 let body = match payload {
-                    ResponsePayload::Suppressed(mode) => {
-                        let described = start.declared_content_length();
-                        actions::FinalResponseBody::Suppressed {
-                            len: mode.described_len(described, 0),
-                        }
+                    ResponsePayload::Suppressed(mode) => actions::FinalResponseBody::Suppressed {
+                        content_length: mode.described_len(start.declared_content_length(), 0),
                     },
                     ResponsePayload::Send => actions::FinalResponseBody::Empty,
                 };
@@ -615,12 +587,8 @@ impl ResponseController {
                 }),
                 Ok(()),
             ) => {
-                let described = start.declared_content_length();
-                let len = mode.described_len(described, len);
-                actions.push(actions::ResponseAction::Final {
-                    start,
-                    body: actions::FinalResponseBody::Suppressed { len },
-                });
+                let content_length = mode.described_len(start.declared_content_length(), len);
+                self.state = finish_suppressed(actions, start, content_length, false);
                 Ok(())
             },
             (ResponseState::Started(_) | ResponseState::WaitingForTrailers { .. }, Ok(())) => {
@@ -651,6 +619,25 @@ impl ResponseController {
                 err.err()
             },
         }
+    }
+}
+
+/// Complete on the wire even if the application still owes trailers. A
+/// chunk terminator or trailer fields would corrupt the next HTTP/1 response.
+fn finish_suppressed(
+    actions: &mut actions::ResponseActions,
+    start: actions::ResponseStart,
+    content_length: Option<usize>,
+    expects_trailers: bool,
+) -> ResponseState {
+    actions.push(actions::ResponseAction::Final {
+        start,
+        body: actions::FinalResponseBody::Suppressed { content_length },
+    });
+    if expects_trailers {
+        ResponseState::DiscardingTrailers
+    } else {
+        ResponseState::Complete
     }
 }
 
@@ -843,7 +830,9 @@ mod tests {
                 // The head still describes the length a GET would return.
                 assert!(matches!(
                     body,
-                    http::response::FinalResponseBody::Suppressed { len: 6 }
+                    http::response::FinalResponseBody::Suppressed {
+                        content_length: Some(6)
+                    }
                 ));
             },
             http::response::ResponseAction::Start { .. }
@@ -907,7 +896,9 @@ mod tests {
         assert!(matches!(
             actions.pop().expect("pathsend completes on the wire"),
             http::response::ResponseAction::Final {
-                body: http::response::FinalResponseBody::Suppressed { len: 6 },
+                body: http::response::FinalResponseBody::Suppressed {
+                    content_length: Some(6)
+                },
                 ..
             }
         ));
@@ -933,11 +924,11 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::http_types_status_code_no_content(http::types::status_code::NO_CONTENT, 0)]
-    #[case::http_types_status_code_not_modified(http::types::status_code::NOT_MODIFIED, 6)]
+    #[case::http_types_status_code_no_content(http::types::status_code::NO_CONTENT, None)]
+    #[case::http_types_status_code_not_modified(http::types::status_code::NOT_MODIFIED, Some(6))]
     fn bodyless_status_pathsend_with_declared_trailers_finishes_without_a_trailer_section(
         #[case] status: http::types::HttpStatusCode,
-        #[case] expected_len: usize,
+        #[case] expected_len: Option<usize>,
     ) {
         let mut controller = ResponseController::new(false, true);
         let mut actions = http::response::ResponseActions::new();
@@ -961,9 +952,9 @@ mod tests {
         assert!(matches!(
             actions.pop().expect("pathsend completes on the wire"),
             http::response::ResponseAction::Final {
-                body: http::response::FinalResponseBody::Suppressed { len },
+                body: http::response::FinalResponseBody::Suppressed { content_length },
                 ..
-            } if len == expected_len
+            } if content_length == expected_len
         ));
         controller
             .handle_trailers(&mut actions, http::types::ResponseTrailers::new(), false)

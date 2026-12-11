@@ -394,13 +394,14 @@ where
     W: WriteTarget,
 {
     match body {
-        FinalResponseBody::Empty => {
+        FinalResponseBody::Empty | FinalResponseBody::Suppressed { .. } => {
             write_response_head(
                 writer,
                 status,
                 &headers,
                 close_after,
-                BodyFraming::KnownLength(0),
+                body.content_length()
+                    .map_or(BodyFraming::None, BodyFraming::KnownLength),
             )
             .await?;
             writer.flush().await?;
@@ -469,18 +470,6 @@ where
                     W::send_file(writer, &mut file, &mut offset, len).await?;
                 },
             }
-            Ok(())
-        },
-        FinalResponseBody::Suppressed { len } => {
-            write_response_head(
-                writer,
-                status,
-                &headers,
-                close_after,
-                BodyFraming::KnownLength(len),
-            )
-            .await?;
-            writer.flush().await?;
             Ok(())
         },
     }

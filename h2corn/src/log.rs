@@ -16,7 +16,7 @@ use owo_colors::{OwoColorize as _, Style};
 
 use crate::config::LogFormat;
 use crate::http::digits;
-use crate::http::response::{FinalResponseBody, ResponseAction};
+use crate::http::response::ResponseAction;
 use crate::http::scope::{ScopeHost, forwarded_client};
 use crate::http::types::{BytesStr, HttpStatusCode, HttpVersion, RequestHead, status_code};
 pub(crate) use crate::log::event::Event;
@@ -417,12 +417,7 @@ impl ResponseLogState {
         match action {
             ResponseAction::Final { start, body } => {
                 self.started(start.status());
-                if !matches!(
-                    body,
-                    FinalResponseBody::Empty | FinalResponseBody::Suppressed { .. }
-                ) {
-                    self.sent_body(body.len());
-                }
+                self.sent_body(body.transmitted_len());
             },
             ResponseAction::Start { start, .. } => self.started(start.status()),
             ResponseAction::Body(body) => self.sent_body(body.len()),
@@ -490,7 +485,9 @@ mod observe_tests {
         let mut log = ResponseLogState::default();
         log.observe(&ResponseAction::Final {
             start: start(status_code::OK),
-            body: FinalResponseBody::Suppressed { len: 99 },
+            body: FinalResponseBody::Suppressed {
+                content_length: Some(99),
+            },
         });
         assert_eq!(log.status, Some(status_code::OK));
         assert_eq!(log.response_body_bytes, 0);

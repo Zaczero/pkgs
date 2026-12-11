@@ -341,7 +341,7 @@ fn push_final_response_commands(
     body: FinalResponseBody,
     defaults: &ResponseHeaderConfig,
 ) {
-    start.prepare_known_length(defaults, body.len());
+    start.prepare_final(defaults, body.content_length());
     let (status, headers) = start.into_status_headers();
     match body {
         FinalResponseBody::Empty | FinalResponseBody::Suppressed { .. } => {
