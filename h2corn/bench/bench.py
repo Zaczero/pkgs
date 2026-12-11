@@ -1404,6 +1404,6 @@ if __name__ == '__main__':
     # modules import `bench.bench`, and a second copy would define a distinct
     # `TrialError`, so a competitor's failed cell would escape their handlers
     # and abort the whole run instead of being recorded.
-    from bench.bench import main as package_main
+    from bench.bench import main as package_main  # ruff: ignore[import-self]
 
     raise SystemExit(package_main())

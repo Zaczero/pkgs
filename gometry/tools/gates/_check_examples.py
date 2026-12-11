@@ -321,7 +321,7 @@ def _check_file(page: _ParsedPage) -> tuple[int, int]:
         output = io.StringIO()
         try:
             with redirect_stdout(output):
-                exec(  # ruff: ignore[exec-builtin]
+                exec(  # ruff: ignore[exec]
                     compile(fence.code, f'{page.path}:{fence.line}', 'exec'),
                     namespace,
                 )

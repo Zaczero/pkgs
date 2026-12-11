@@ -741,9 +741,9 @@ class _PerfCounterWindow:
         self.ack_read: int | None = None
         self.ack_buffer = bytearray()
         # These logs span the counter window and close with its owner.
-        self.log = tempfile.TemporaryFile()  # ruff: ignore[open-file-with-context-handler]
+        self.log = tempfile.TemporaryFile()  # ruff: ignore[open-file-without-context-manager]
         try:
-            self.stderr = tempfile.TemporaryFile()  # ruff: ignore[open-file-with-context-handler]
+            self.stderr = tempfile.TemporaryFile()  # ruff: ignore[open-file-without-context-manager]
         except BaseException:
             self.log.close()
             raise

@@ -12,7 +12,7 @@ def standalone():
     section = readme.split('## Standalone implementation', 1)[1]
     code = section.split('```py\n', 1)[1].split('```', 1)[0]
     module = ModuleType('standalone_zid')
-    exec(compile(code, 'README.md', 'exec'), module.__dict__)  # ruff: ignore[exec-builtin] - Execute the public runnable example.
+    exec(compile(code, 'README.md', 'exec'), module.__dict__)  # ruff: ignore[exec] - Execute the public runnable example.
     return module
 
 

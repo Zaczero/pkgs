@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 
 
 # This is the narrow recoverable-admission signal, not a terminal error.
-class QualityPreparationRequired(Exception):  # ruff: ignore[error-suffix-on-exception-name]
+class QualityPreparationRequired(Exception):  # ruff: ignore[exception-class-without-error-suffix]
     """A known missing or stale local DEV artifact can be rebuilt once."""
 
 

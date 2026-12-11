@@ -316,7 +316,7 @@ def release(
                 f'/pgo/{phase}.toml',
             ]),
             'CIBW_BEFORE_TEST_LINUX': os.environ['CIBW_BEFORE_TEST_LINUX']
-            + ' && cd {package} && uv pip install -r /pgo/'  # ruff: ignore[missing-f-string-syntax] -- cibuildwheel expands the container path
+            + ' && cd {package} && uv pip install -r /pgo/'  # ruff: ignore[possibly-missing-f-string-prefix] -- cibuildwheel expands the container path
             + ('training.txt' if phase == 'generate' else 'tests.txt'),
             'CIBW_TEST_COMMAND': test,
         }

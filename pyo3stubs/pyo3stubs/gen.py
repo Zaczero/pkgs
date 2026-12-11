@@ -230,21 +230,21 @@ class DocInjector(cst.CSTTransformer):
         self._stack: list[str] = []
         self._indent_depth = 0
 
-    def visit_IndentedBlock(self, node: cst.IndentedBlock) -> None:  # ruff: ignore[invalid-function-name]
+    def visit_IndentedBlock(self, node: cst.IndentedBlock) -> None:  # ruff: ignore[non-lowercase-function-name]
         del node
         self._indent_depth += 1
 
-    def leave_IndentedBlock(  # ruff: ignore[invalid-function-name]
+    def leave_IndentedBlock(  # ruff: ignore[non-lowercase-function-name]
         self, original_node: cst.IndentedBlock, updated_node: cst.IndentedBlock
     ) -> cst.IndentedBlock:
         del original_node
         self._indent_depth -= 1
         return updated_node
 
-    def visit_ClassDef(self, node: cst.ClassDef) -> None:  # ruff: ignore[invalid-function-name]
+    def visit_ClassDef(self, node: cst.ClassDef) -> None:  # ruff: ignore[non-lowercase-function-name]
         self._stack.append(node.name.value)
 
-    def leave_ClassDef(  # ruff: ignore[invalid-function-name]
+    def leave_ClassDef(  # ruff: ignore[non-lowercase-function-name]
         self, original_node: cst.ClassDef, updated_node: cst.ClassDef
     ) -> cst.ClassDef:
         self._stack.pop()
@@ -267,7 +267,7 @@ class DocInjector(cst.CSTTransformer):
             return _apply(updated_node, doc, '    ' * (self._indent_depth + 1))
         return updated_node
 
-    def leave_FunctionDef(  # ruff: ignore[invalid-function-name]
+    def leave_FunctionDef(  # ruff: ignore[non-lowercase-function-name]
         self, original_node: cst.FunctionDef, updated_node: cst.FunctionDef
     ) -> cst.FunctionDef:
         name = original_node.name.value

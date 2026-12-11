@@ -75,7 +75,7 @@ class PairCase:
         self.compare(gometry_result, competitor_result, context)
 
 
-class OracleMismatch(Exception):  # ruff: ignore[error-suffix-on-exception-name] — spec name; not an Error suffix
+class OracleMismatch(Exception):  # ruff: ignore[exception-class-without-error-suffix] — spec name; not an Error suffix
     """Raised when a public competitive pair fails equivalence."""
 
     def __init__(

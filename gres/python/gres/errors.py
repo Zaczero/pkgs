@@ -282,43 +282,43 @@ class InternalError(ServerError):
     """PostgreSQL reported an internal error or invalid transaction state."""
 
 
-class UniqueViolation(IntegrityError):  # ruff: ignore[error-suffix-on-exception-name] - PostgreSQL condition name.
+class UniqueViolation(IntegrityError):  # ruff: ignore[exception-class-without-error-suffix] - PostgreSQL condition name.
     """A unique constraint rejected a duplicate key (`23505`)."""
 
 
-class ForeignKeyViolation(IntegrityError):  # ruff: ignore[error-suffix-on-exception-name] - PostgreSQL condition name.
+class ForeignKeyViolation(IntegrityError):  # ruff: ignore[exception-class-without-error-suffix] - PostgreSQL condition name.
     """A foreign key constraint would be violated (`23503`)."""
 
 
-class NotNullViolation(IntegrityError):  # ruff: ignore[error-suffix-on-exception-name] - PostgreSQL condition name.
+class NotNullViolation(IntegrityError):  # ruff: ignore[exception-class-without-error-suffix] - PostgreSQL condition name.
     """A `NULL` was rejected by a `NOT NULL` constraint (`23502`)."""
 
 
-class CheckViolation(IntegrityError):  # ruff: ignore[error-suffix-on-exception-name] - PostgreSQL condition name.
+class CheckViolation(IntegrityError):  # ruff: ignore[exception-class-without-error-suffix] - PostgreSQL condition name.
     """A `CHECK` constraint rejected the row (`23514`)."""
 
 
-class ExclusionViolation(IntegrityError):  # ruff: ignore[error-suffix-on-exception-name] - PostgreSQL condition name.
+class ExclusionViolation(IntegrityError):  # ruff: ignore[exception-class-without-error-suffix] - PostgreSQL condition name.
     """An exclusion constraint rejected a conflicting row (`23P01`)."""
 
 
-class SerializationFailure(OperationalError):  # ruff: ignore[error-suffix-on-exception-name] - PostgreSQL condition name.
+class SerializationFailure(OperationalError):  # ruff: ignore[exception-class-without-error-suffix] - PostgreSQL condition name.
     """PostgreSQL could not serialize the transaction (`40001`)."""
 
 
-class DeadlockDetected(OperationalError):  # ruff: ignore[error-suffix-on-exception-name] - PostgreSQL condition name.
+class DeadlockDetected(OperationalError):  # ruff: ignore[exception-class-without-error-suffix] - PostgreSQL condition name.
     """PostgreSQL aborted the operation to resolve a deadlock (`40P01`)."""
 
 
-class LockNotAvailable(OperationalError):  # ruff: ignore[error-suffix-on-exception-name] - PostgreSQL condition name.
+class LockNotAvailable(OperationalError):  # ruff: ignore[exception-class-without-error-suffix] - PostgreSQL condition name.
     """A `NOWAIT` lock request or `lock_timeout` could not obtain the lock (`55P03`)."""
 
 
-class QueryCanceled(OperationalError):  # ruff: ignore[error-suffix-on-exception-name] - PostgreSQL condition name.
+class QueryCanceled(OperationalError):  # ruff: ignore[exception-class-without-error-suffix] - PostgreSQL condition name.
     """PostgreSQL canceled the statement, for example at `statement_timeout` (`57014`)."""
 
 
-class ReadOnlySqlTransaction(InternalError):  # ruff: ignore[error-suffix-on-exception-name] - PostgreSQL condition name.
+class ReadOnlySqlTransaction(InternalError):  # ruff: ignore[exception-class-without-error-suffix] - PostgreSQL condition name.
     """A write was attempted in a read-only transaction or on a standby (`25006`)."""
 
 

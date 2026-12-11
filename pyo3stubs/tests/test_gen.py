@@ -32,7 +32,7 @@ Q = '"'
 
 def rendered(doc: str, indent: str = '    ') -> str:
     """The value a reader of the generated stub would see."""
-    return eval(cst.Module(body=[_docstring_statement(doc, indent)]).code.strip())  # ruff: ignore[suspicious-eval-usage]
+    return eval(cst.Module(body=[_docstring_statement(doc, indent)]).code.strip())  # ruff: ignore[eval]
 
 
 @pytest.mark.parametrize(
@@ -372,7 +372,7 @@ def test_the_constructor_falls_back_to_the_rust_doc_comment(tmp_path, newline):
         '    /// Widget\n'
         '    #[new]\n'
         '    #[pyo3(signature = (size = 3))]\n'
-        '    fn new(size: usize) -> Self { Self }\n'  # ruff: ignore[missing-f-string-syntax] - Rust fixture.
+        '    fn new(size: usize) -> Self { Self }\n'  # ruff: ignore[possibly-missing-f-string-prefix] - Rust fixture.
         '}\n'
     )
     src = src.replace('\n', newline)
@@ -457,7 +457,7 @@ def test_an_impl_inside_a_project_macro_is_still_scanned(tmp_path):
         'impl PyWidget {\n'
         '    /// Build a widget.\n'
         '    #[new]\n'
-        '    fn new() -> Self { Self }\n'  # ruff: ignore[missing-f-string-syntax] - Rust fixture.
+        '    fn new() -> Self { Self }\n'  # ruff: ignore[possibly-missing-f-string-prefix] - Rust fixture.
         '}\n'
         '}\n'
     )
@@ -608,7 +608,7 @@ h3_index_array_common! {
                 '#[pymethods]\n'
                 'impl PyWidget {\n'
                 '    #[new]\n'
-                '    fn new(size: usize) -> Self { Self }\n'  # ruff: ignore[missing-f-string-syntax] - Rust fixture.
+                '    fn new(size: usize) -> Self { Self }\n'  # ruff: ignore[possibly-missing-f-string-prefix] - Rust fixture.
                 '}\n'
                 'make_array! {\n'
                 '    /// Macro prose cannot replace the direct carrier.\n'

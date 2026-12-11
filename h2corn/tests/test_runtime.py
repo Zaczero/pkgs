@@ -452,7 +452,7 @@ async def test_lease_owned_fds_releases_child_descriptors_on_rejection(
     environment['PYTHONPATH'] = os.pathsep.join(
         filter(None, (python_path, environment.get('PYTHONPATH')))
     )
-    # ruff: ignore[missing-f-string-syntax] - Source executed by the child interpreter.
+    # ruff: ignore[possibly-missing-f-string-prefix] - Source executed by the child interpreter.
     child = textwrap.dedent(
         """
         import errno
@@ -2453,7 +2453,7 @@ async def test_max_requests_jitter_applied_once(
     captured_budgets: list[int | None] = []
 
     class FakeContext:
-        def Process(self, *, kwargs, **_ignored):  # ruff: ignore[invalid-function-name]
+        def Process(self, *, kwargs, **_ignored):  # ruff: ignore[non-lowercase-function-name]
             captured_budgets.append(kwargs['worker_max_requests'])
             assert kwargs['config'] is source_config
             assert kwargs['prepared_config'] is prepared_config

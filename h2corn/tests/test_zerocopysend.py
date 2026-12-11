@@ -374,12 +374,12 @@ async def test_descriptor_closed_immediately_after_send_still_transfers(
         # point of this test is a descriptor opened and closed *inside* the
         # handler, around the send, which is exactly the lifetime the extension
         # has to survive.
-        handle = open(path, 'rb')  # ruff: ignore[blocking-open-call-in-async-function, open-file-with-context-handler]
+        handle = open(path, 'rb')  # ruff: ignore[blocking-open-call-in-async-function, open-file-without-context-manager]
         await send({'type': 'http.response.zerocopysend', 'file': handle})
         handle.close()
         # Churn descriptors so a stale number would be reused by something else
         # rather than merely being closed.
-        spare = [open(os.devnull, 'rb') for _ in range(64)]  # ruff: ignore[blocking-open-call-in-async-function, open-file-with-context-handler]
+        spare = [open(os.devnull, 'rb') for _ in range(64)]  # ruff: ignore[blocking-open-call-in-async-function, open-file-without-context-manager]
         for entry in spare:
             entry.close()
 

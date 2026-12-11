@@ -270,7 +270,7 @@ def smoke_installed(*, expected_source_manifest: Path | None = None) -> None:
         previous = {name: os.environ.get(name) for name in names}
         try:
             os.environ.update({name: env[name] for name in names})
-            exec(  # ruff: ignore[exec-builtin]
+            exec(  # ruff: ignore[exec]
                 compile(textwrap.dedent(SMOKE), '<gometry-wheel-smoke>', 'exec'),
                 {'__name__': '__main__'},
             )

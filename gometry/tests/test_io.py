@@ -1760,7 +1760,7 @@ def test_quantize_results_serialize_identically_for_scalar_and_array() -> None:
     )
     array = gm.GeometryArray([
         geom,
-        gm.Point(3.14159, 2.71828, space=gm.Space(crs=4326)),  # ruff: ignore[math-constant] — decimal values exercise serialization rounding
+        gm.Point(3.14159, 2.71828, space=gm.Space(crs=4326)),  # ruff: ignore[hardcoded-math-constant] — decimal values exercise serialization rounding
     ])
     for precision in (-2, -1, 0, 1, 2, 5, 22, 10**100):
         quantized = geom.quantize(precision)
