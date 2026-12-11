@@ -2,7 +2,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use bytes::BytesMut;
+use bytes::{Buf as _, BytesMut};
 use http::Method;
 use tokio::io::{AsyncWriteExt as _, BufWriter, duplex, sink};
 use tokio::spawn;
@@ -732,12 +732,13 @@ async fn chunk_delivery_batch_allocates_only_for_small_decoded_fragments() {
     let mut tiny = ChunkDeliveryBatch::new();
     let prefix_len = super::CHUNK_DELIVERY_BATCH_BYTES - 3;
     let mut prefix = BytesMut::from(vec![b'c'; prefix_len].as_slice());
+    prefix.extend_from_slice(b"\r\n1\r\nc\r\n1\r\nc\r\n1\r\nc\r\n");
     tiny.push(&mut prefix, prefix_len, &tx, &mut body)
         .await
         .expect("partial batch is accepted");
     for _ in 0..2 {
-        let mut input = BytesMut::from(&b"c"[..]);
-        tiny.push(&mut input, 1, &tx, &mut body)
+        prefix.advance(b"\r\n1\r\n".len());
+        tiny.push(&mut prefix, 1, &tx, &mut body)
             .await
             .expect("one-byte fragment is accepted");
     }
@@ -745,8 +746,8 @@ async fn chunk_delivery_batch_allocates_only_for_small_decoded_fragments() {
         tiny.pending.capacity() >= super::CHUNK_DELIVERY_BATCH_BYTES,
         "many tiny fragments reuse the one full batch allocation"
     );
-    let mut input = BytesMut::from(&b"c"[..]);
-    tiny.push(&mut input, 1, &tx, &mut body)
+    prefix.advance(b"\r\n1\r\n".len());
+    tiny.push(&mut prefix, 1, &tx, &mut body)
         .await
         .expect("the final one-byte fragment is accepted");
     assert!(
@@ -756,6 +757,29 @@ async fn chunk_delivery_batch_allocates_only_for_small_decoded_fragments() {
         rx.try_recv().is_err(),
         "many tiny fragments retain one delivery call"
     );
+}
+
+#[tokio::test]
+async fn chunk_delivery_forwards_a_read_before_refill_without_copying() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut body = RequestBodyState::new(None, None, None);
+    let mut batch = ChunkDeliveryBatch::new();
+    for suffix in [b"".as_slice(), b"\r", b"\r\n"] {
+        let mut input = BytesMut::zeroed(super::CHUNK_BUFFER_SIZE);
+        input.extend_from_slice(suffix);
+        let start = input.as_ptr();
+        batch
+            .push(&mut input, super::CHUNK_BUFFER_SIZE, &tx, &mut body)
+            .await
+            .expect("read is accepted");
+        let StreamInput::Data { body: data, .. } = rx.try_recv().expect("direct delivery") else {
+            panic!("expected body data event");
+        };
+        assert_eq!(data.as_ptr(), start);
+        assert_eq!(data.len(), super::CHUNK_BUFFER_SIZE);
+        assert_eq!(input.as_ref(), suffix);
+        assert_eq!(batch.pending.capacity(), 0);
+    }
 }
 
 #[tokio::test]
@@ -841,10 +865,13 @@ async fn read_chunked_body_batches_tiny_wire_chunks_by_decoded_size() {
 #[tokio::test]
 async fn read_chunk_size_line_rejects_overlong_buffered_line() {
     let (_client, mut server) = duplex(1);
+    let (tx, _rx) = mpsc::channel(1);
+    let mut body = RequestBodyState::new(None, None, None);
+    let mut batch = ChunkDeliveryBatch::new();
     let mut buffer =
         BytesMut::from(format!("{}\r\n", "f".repeat(MAX_CHUNK_SIZE_LINE_BYTES + 1)).as_bytes());
 
-    let err = read_chunk_size_line(&mut server, &mut buffer, None)
+    let err = read_chunk_size_line(&mut server, &mut buffer, None, &mut batch, &tx, &mut body)
         .await
         .expect_err("overlong buffered chunk size line is rejected");
 
@@ -856,13 +883,16 @@ async fn read_chunk_size_line_rejects_overlong_buffered_line() {
 
 #[tokio::test]
 async fn read_chunk_size_line_accepts_the_exact_wire_boundary() {
+    let (tx, _rx) = mpsc::channel(1);
+    let mut body = RequestBodyState::new(None, None, None);
+    let mut batch = ChunkDeliveryBatch::new();
     let line = format!("1;{}\r\n", "a".repeat(MAX_CHUNK_SIZE_LINE_BYTES - 2));
     assert_eq!(line.len(), MAX_CHUNK_SIZE_LINE_BYTES + 2);
 
     let (_client, mut server) = duplex(1);
     let mut buffered = BytesMut::from(line.as_bytes());
     assert_eq!(
-        read_chunk_size_line(&mut server, &mut buffered, None)
+        read_chunk_size_line(&mut server, &mut buffered, None, &mut batch, &tx, &mut body)
             .await
             .expect("the exact limit is accepted"),
         1
@@ -881,7 +911,7 @@ async fn read_chunk_size_line_accepts_the_exact_wire_boundary() {
         }
     });
     assert_eq!(
-        read_chunk_size_line(&mut server, &mut split, None)
+        read_chunk_size_line(&mut server, &mut split, None, &mut batch, &tx, &mut body)
             .await
             .expect("the byte-split exact limit is accepted"),
         1

@@ -121,9 +121,8 @@ pub(super) struct FieldLimits {
 /// Coalesce decoded chunked-body bytes before handing them to Python.
 ///
 /// Chunk framing is a transport detail: exposing every legal one-byte chunk
-/// turns a small request into an unbounded stream of Python calls. Fixed-size
-/// bodies keep their existing direct path because they already arrive as a
-/// single framing unit.
+/// turns a small request into an unbounded stream of Python calls. Only batch
+/// bytes already buffered: a client can wait for the app before sending more.
 struct ChunkDeliveryBatch {
     pending: BytesMut,
 }
@@ -171,10 +170,15 @@ impl ChunkDeliveryBatch {
             return Ok(());
         }
 
-        // A large contiguous region is already a good application payload;
-        // preserve it without an intermediate copy when there is no partial
-        // batch to join first.
-        if self.pending.is_empty() && chunk_len >= CHUNK_DELIVERY_BATCH_BYTES {
+        // With at most the trailing CRLF left, a refill would flush this
+        // fragment alone. Forward substantial reads directly, but keep
+        // packing tiny reads into shared batch storage so each queued byte
+        // can't pin a separate socket buffer.
+        if self.pending.is_empty()
+            && (chunk_len >= CHUNK_DELIVERY_BATCH_BYTES
+                || (chunk_len >= CHUNK_BUFFER_SIZE / 2
+                    && buffer.len().saturating_sub(chunk_len) <= LINE_TERMINATOR.len()))
+        {
             let chunk = buffer.split_to(chunk_len).freeze();
             if !send_if_open(tx, StreamInput::data(chunk)).await {
                 body.stop_delivering();
@@ -182,12 +186,39 @@ impl ChunkDeliveryBatch {
             return Ok(());
         }
 
-        if self.pending.is_empty() {
+        // A partial flush leaves the tail of the allocation available. Reuse
+        // it instead of reserving a fresh 64 KiB for every short read.
+        if self.pending.capacity() == 0 {
             self.pending.reserve(CHUNK_DELIVERY_BATCH_BYTES);
         }
         self.pending.extend_from_slice(&buffer.split_to(chunk_len));
         if self.pending.len() >= CHUNK_DELIVERY_BATCH_BYTES {
             self.flush(tx, body).await;
+        }
+        Ok(())
+    }
+
+    /// Refill while reading a chunk's data or its trailing CRLF. Apply app
+    /// backpressure before starting the next network idle timeout.
+    async fn refill<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        buffer: &mut BytesMut,
+        tx: &mpsc::Sender<StreamInput>,
+        body: &mut RequestBodyState,
+        timeout_duration: Option<Duration>,
+    ) -> Result<(), H2CornError> {
+        self.flush(tx, body).await;
+        if !read_more(
+            reader,
+            buffer,
+            timeout_duration,
+            Http1Error::RequestBodyTimedOut,
+            None,
+        )
+        .await?
+        {
+            return Http1Error::ChunkClosed.err();
         }
         Ok(())
     }
@@ -865,21 +896,11 @@ where
 {
     let mut batch = ChunkDeliveryBatch::new();
     loop {
-        let size = match read_chunk_size_line(reader, buffer, timeout_duration).await {
-            Ok(size) => size,
-            Err(error) => {
-                batch.flush(tx, body).await;
-                return Err(error);
-            },
-        };
+        let size =
+            read_chunk_size_line(reader, buffer, timeout_duration, &mut batch, tx, body).await?;
         if size == 0 {
-            if let Err(error) =
-                drain_chunked_trailers(reader, buffer, timeout_duration, limits).await
-            {
-                batch.flush(tx, body).await;
-                return Err(error);
-            }
             batch.flush(tx, body).await;
+            drain_chunked_trailers(reader, buffer, timeout_duration, limits).await?;
             return match body.finish() {
                 RequestBodyFinish::Complete => Ok(()),
                 RequestBodyFinish::ContentLengthMismatch => Http1Error::RequestBodyClosed.err(),
@@ -899,18 +920,10 @@ where
 
         let mut remaining = size;
         while remaining > 0 {
-            if buffer.is_empty()
-                && !read_more(
-                    reader,
-                    buffer,
-                    timeout_duration,
-                    Http1Error::RequestBodyTimedOut,
-                    None,
-                )
-                .await?
-            {
-                batch.flush(tx, body).await;
-                return Http1Error::ChunkClosed.err();
+            if buffer.is_empty() {
+                batch
+                    .refill(reader, buffer, tx, body, timeout_duration)
+                    .await?;
             }
             let chunk_len = buffer.len().min(remaining);
             batch.push(buffer, chunk_len, tx, body).await?;
@@ -919,10 +932,16 @@ where
                 .expect("consumed bytes fit remaining chunk");
         }
 
-        if let Err(error) = consume_chunk_crlf(reader, buffer, timeout_duration).await {
-            batch.flush(tx, body).await;
-            return Err(error);
+        while buffer.len() < LINE_TERMINATOR.len() {
+            batch
+                .refill(reader, buffer, tx, body, timeout_duration)
+                .await?;
         }
+        if buffer.first_chunk::<2>() != Some(LINE_TERMINATOR) {
+            batch.flush(tx, body).await;
+            return Http1Error::ChunkMissingCrlf.err();
+        }
+        buffer.advance(LINE_TERMINATOR.len());
     }
 }
 
@@ -952,19 +971,24 @@ async fn read_chunk_size_line<R>(
     reader: &mut R,
     buffer: &mut BytesMut,
     timeout_duration: Option<Duration>,
+    batch: &mut ChunkDeliveryBatch,
+    tx: &mpsc::Sender<StreamInput>,
+    body: &mut RequestBodyState,
 ) -> Result<usize, H2CornError>
 where
     R: AsyncRead + Unpin,
 {
     let mut line_search =
         BufferedTerminatorFinder::new(&LINE_TERMINATOR_FINDER, LINE_TERMINATOR.len());
-    let line_end = loop {
+    loop {
         if let Some(end) = line_search.find(buffer) {
-            if end > MAX_CHUNK_SIZE_LINE_BYTES {
-                return Http1Error::InvalidChunkSize.err();
+            let size = consume_chunk_size_line(buffer, end);
+            if size.is_err() {
+                batch.flush(tx, body).await;
             }
-            break end;
+            return size;
         }
+        batch.flush(tx, body).await;
         let read_cap = MAX_CHUNK_SIZE_LINE_WIRE_BYTES.saturating_sub(buffer.len());
         if read_cap == 0 {
             return Http1Error::InvalidChunkSize.err();
@@ -980,7 +1004,13 @@ where
         {
             return Http1Error::ChunkedBodyClosed.err();
         }
-    };
+    }
+}
+
+fn consume_chunk_size_line(buffer: &mut BytesMut, line_end: usize) -> Result<usize, H2CornError> {
+    if line_end > MAX_CHUNK_SIZE_LINE_BYTES {
+        return Http1Error::InvalidChunkSize.err();
+    }
     let Some(line) = buffer.get(..line_end) else {
         return Http1Error::InvalidChunkSize.err();
     };
@@ -991,34 +1021,6 @@ where
             .expect("located chunk line terminator fits buffer"),
     );
     Ok(size)
-}
-
-async fn consume_chunk_crlf<R>(
-    reader: &mut R,
-    buffer: &mut BytesMut,
-    timeout_duration: Option<Duration>,
-) -> Result<(), H2CornError>
-where
-    R: AsyncRead + Unpin,
-{
-    while buffer.len() < 2 {
-        if !read_more(
-            reader,
-            buffer,
-            timeout_duration,
-            Http1Error::RequestBodyTimedOut,
-            None,
-        )
-        .await?
-        {
-            return Http1Error::ChunkClosed.err();
-        }
-    }
-    if buffer.first_chunk::<2>() != Some(b"\r\n") {
-        return Http1Error::ChunkMissingCrlf.err();
-    }
-    buffer.advance(2);
-    Ok(())
 }
 
 fn validate_trailer_line(line: &[u8], limits: FieldLimits) -> Result<(), H2CornError> {

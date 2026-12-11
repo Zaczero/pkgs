@@ -984,39 +984,40 @@ async def test_http1_chunked_request_body_can_be_consumed() -> None:
     assert trailers == []
 
 
-async def test_http1_chunked_request_body_can_be_consumed_from_slow_small_writes() -> (
-    None
-):
+async def test_http1_chunked_body_reaches_app_before_next_write() -> None:
+    received: asyncio.Queue[bytes] = asyncio.Queue()
+
     async def app(scope, receive, send):
-        body = await read_http_request_body(receive)
+        async def tracked_receive():
+            message = await receive()
+            if message.get('more_body'):
+                received.put_nowait(message['body'])
+            return message
+
+        body = await read_http_request_body(tracked_receive)
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': body})
 
-    config = Config(port=0)
+    config = Config(port=0, lifespan='off')
     async with running_server(app, config) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         try:
             writer.write(
-                (
-                    f'POST / HTTP/1.1\r\nHost: 127.0.0.1:{server_port(server)}\r\n'
-                    'Transfer-Encoding: chunked\r\n\r\n'
-                ).encode()
+                b'POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n'
             )
-            await writer.drain()
-            for part in (
-                b'1\r\np\r\n',
-                b'1\r\na\r\n',
-                b'1\r\ny\r\n',
-                b'1\r\nl\r\n',
-                b'1\r\no\r\n',
-                b'1\r\na\r\n',
-                b'1\r\nd\r\n',
-                b'0\r\n',
-                b'\r\n',
+            # Withhold the next write until the app sees each decoded byte.
+            for part, expected in (
+                (b'1\r\nb\r\n', b'b'),  # before the next chunk size
+                (b'1\r\ny\r\n2', b'y'),  # inside the size line
+                (b'\r\nt', b't'),  # inside a chunk
+                (b'e\r', b'e'),  # inside its terminator
+                (b'\n1\r\ns\r\n0\r\n', b's'),  # before the trailers
             ):
                 writer.write(part)
                 await writer.drain()
-                await asyncio.sleep(0.01)
+                assert await asyncio.wait_for(received.get(), timeout=5) == expected
+            writer.write(b'\r\n')
+            await writer.drain()
             status, headers, body, trailers = await asyncio.wait_for(
                 read_http1_response(reader),
                 timeout=5,
@@ -1026,9 +1027,9 @@ async def test_http1_chunked_request_body_can_be_consumed_from_slow_small_writes
             await writer.wait_closed()
 
     assert status == 200
-    assert body == b'payload'
+    assert body == b'bytes'
     assert trailers == []
-    assert headers[b'content-length'] == b'7'
+    assert headers[b'content-length'] == b'5'
 
 
 async def test_http1_chunked_request_extensions_and_trailers_are_accepted() -> None:
