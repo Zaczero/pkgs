@@ -227,8 +227,8 @@ declare const PYTHON_WORKER_URL: string;
             picture.removeAttribute("src");
             status.textContent = "Example reset.";
             status.hidden = false;
-            // The button hides once the code matches the original; keep focus in the example.
-            editor.focus();
+            // Reset disappears. Keep focus in the toolbar without reopening the keyboard.
+            run.focus({ preventScroll: true });
         };
         form.onsubmit = (event) => {
             event.preventDefault();
