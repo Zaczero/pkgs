@@ -1045,6 +1045,58 @@ def test_postgis_columns_stream_as_geoarrow(
                     ('geoarrow.point', 4326, 'spherical')
                 ] * 2
 
+            # Different columns resolve in different batches. nextval witnesses
+            # that lookahead never re-executes the target SQL.
+            await db.execute('CREATE TEMP SEQUENCE delivered')
+            query = (
+                "SELECT nextval('delivered') AS n, g, CASE WHEN id=1 THEN "
+                'ST_Point(3,4,3857) END AS h FROM sites ORDER BY id'
+            )
+            async with db.stream_arrow(query, fetch_size=1) as stream:
+                assert [geoarrow(stream.schema.field(i))[1] for i in (1, 2)] == [
+                    4326,
+                    3857,
+                ]
+                assert [batch.column(0).to_pylist() async for batch in stream] == [
+                    [1],
+                    [2],
+                ]
+            async with db.stream_arrow(
+                'SELECT NULL::geometry AS g FROM sites', fetch_size=1
+            ) as stream:
+                assert geoarrow(stream.schema.field(0))[1] is None
+                assert [batch.column(0).to_pylist() async for batch in stream] == [
+                    [None],
+                    [None],
+                ]
+            with monkeypatch.context() as tiny:
+                tiny.setattr('gres._arrow_schema._PREFIX_LIMIT', 1)
+                # Read-ahead stops, but the result can still stream past the limit.
+                async with db.stream_arrow(
+                    'SELECT id, NULL::geometry, NULL::geography FROM sites ORDER BY id',
+                    fetch_size=1,
+                ) as stream:
+                    assert [geoarrow(stream.schema.field(i))[1] for i in (1, 2)] == [
+                        None,
+                        4326,
+                    ]
+                    assert [batch.column(0).to_pylist() async for batch in stream] == [
+                        [1],
+                        [2],
+                    ]
+                # Never relabel a value arriving after the schema was fixed.
+                async with db.stream_arrow(query, fetch_size=1) as stream:
+                    assert [geoarrow(stream.schema.field(i))[1] for i in (1, 2)] == [
+                        None,
+                        3857,
+                    ]
+                    assert (await anext(stream)).column(0).to_pylist() == [3]
+                    with pytest.raises(
+                        errors.DecodingError, match='another CRS'
+                    ) as late:
+                        await anext(stream)
+                    assert late.value.dispatch_state == 'possibly_sent'
+
             # A mapping refines the defaults; a complete schema replaces them.
             wkb = Field(
                 'p',
@@ -1078,13 +1130,20 @@ def test_postgis_columns_stream_as_geoarrow(
                     await anext(stream)
             async with db.stream_arrow(mixed, fetch_size=1) as stream:
                 assert len((await anext(stream)).column(0)) == 1
-                with pytest.raises(errors.DecodingError, match='ST_Transform'):
+                with pytest.raises(
+                    errors.DecodingError, match='ST_Transform'
+                ) as mixed_crs:
                     await anext(stream)
+                assert mixed_crs.value.dispatch_state == 'possibly_sent'
             async with db.stream_arrow(mixed, geometry='exact') as stream:
                 assert len((await anext(stream)).column(0)) == 2
 
             # Without Gometry, exact transport and spatial arrays still stream.
             monkeypatch.setitem(sys.modules, 'gometry', None)
+            async with db.prepare(
+                'INSERT INTO mirror(id) VALUES (9) RETURNING g'
+            ) as stmt:
+                assert (await stmt.execute()).row_count == 1
             with pytest.raises(errors.UnsupportedTypeError, match="geometry='exact'"):
                 async with db.stream_arrow('SELECT p AS without_gometry FROM sites'):
                     pass

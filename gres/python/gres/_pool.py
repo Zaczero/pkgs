@@ -20,6 +20,7 @@ from gres._deadline import (
 )
 from gres._lib import PoolGate
 from gres._listener import _ListenSource
+from gres._resource import close_context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
@@ -447,11 +448,27 @@ class Pool(_ListenSource):
                     pass
                 return lease
             slot.release()
-        # Waiting for a slot is pool exhaustion, not a slow server: name it so.
-        async with deadline(budget, waiting='pool checkout'):
-            with self._phase_time('wait'):
-                slot = await self._gate.acquire()
-            return await self._checkout(slot)
+        # One timer covers both stages; only a caller still waiting for a slot
+        # should receive pool-exhaustion remediation.
+        connecting = False
+        try:
+            async with deadline(budget, waiting='pool checkout'):
+                with self._phase_time('wait'):
+                    slot = await self._gate.acquire()
+                connecting = True
+                return await self._checkout(slot)
+        except errors.TimeoutError as exc:
+            exc._phase = 'connect' if connecting else 'pool_wait'
+            if connecting:
+                exc.args = (
+                    f'while opening a physical connection for pool checkout: {exc}',
+                )
+            else:
+                exc.args = (
+                    'pool checkout deadline expired; if you already hold a lease, use the '
+                    'checked-out connection or transaction instead of calling the pool again',
+                )
+            raise
 
     @asynccontextmanager
     async def connection(
@@ -652,7 +669,7 @@ class Pool(_ListenSource):
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        await self.aclose()
+        await close_context(self.aclose, 'pool', exc)
 
 
 class _Lease(Connection):
@@ -701,10 +718,7 @@ class _Lease(Connection):
 
     async def _close_after(self, primary: BaseException) -> None:
         """Preserve the operation's failure while supervised release retains the physical slot."""
-        try:
-            await self.aclose()
-        except errors.Error as cleanup:
-            primary.add_note(f'pool connection cleanup: {cleanup}')
+        await close_context(self.aclose, 'pool connection', primary)
 
     async def aclose(self) -> None:
         self._check_loop()

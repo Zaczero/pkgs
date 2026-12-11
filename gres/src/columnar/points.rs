@@ -1,13 +1,35 @@
-//! Transpose uniform, finite PostGIS XY points to GeoArrow without constructing row geometries.
+//! Inspect PostGIS binary columns and transpose uniform, finite XY points without constructing row geometries.
 //! The caller admits the local coordinate frame through Gometry before exposing the buffers.
 use std::sync::Arc;
 
-use arrow_array::{Array as _, Float64Array, LargeBinaryArray, StructArray};
+use arrow_array::{Array as _, BinaryArray, Float64Array, LargeBinaryArray, StructArray};
 use arrow_schema::{DataType, Field};
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 
 use super::interop::{Capsules, capsules, take_column};
+
+/// Inspect the first present Arrow binary slice without copying its payload.
+#[pyfunction]
+pub(crate) fn first_srid(
+    schema: &Bound<'_, PyCapsule>,
+    array: &Bound<'_, PyCapsule>,
+) -> PyResult<Option<u32>> {
+    let (_, values) = take_column(schema, array)?;
+    if values.null_count() == values.len() {
+        return Ok(None);
+    }
+    let bytes = if let Some(source) = values.as_any().downcast_ref::<LargeBinaryArray>() {
+        source.iter().flatten().next()
+    } else if let Some(source) = values.as_any().downcast_ref::<BinaryArray>() {
+        source.iter().flatten().next()
+    } else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "expected binary EWKB storage",
+        ));
+    };
+    bytes.map(crate::ewkb::srid).transpose()
+}
 
 /// Return native coordinates and a representative row for frame admission. Mixed SRIDs,
 /// missing SRIDs, different dimensions or non-finite values require the full reader.

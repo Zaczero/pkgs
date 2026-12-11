@@ -57,9 +57,7 @@ fn input<T: Component>(value: &Bound<'_, PyAny>) -> PyResult<Arc<[T]>> {
     }
     // Ask buffer exporters for a snapshot in logical order. A memoryview can own a strided
     // or non-native-endian view whose Python scalar indexing is not implemented (notably float16).
-    // SAFETY: value owns a live Python object for the duration of the capability check.
-    if unsafe { ffi::PyObject_CheckBuffer(value.as_ptr()) } != 0 {
-        let view = crate::buffer::Buffer::new(value)?;
+    if let Some(view) = crate::buffer::Buffer::from_exporter(value)? {
         if view.dimensions()? != 1 {
             return Err(PyValueError::new_err(
                 "expected a one-dimensional numeric buffer",
@@ -113,10 +111,7 @@ fn input<T: Component>(value: &Bound<'_, PyAny>) -> PyResult<Arc<[T]>> {
             _ => Err(PyTypeError::new_err("expected a real numeric buffer")),
         };
     }
-    value
-        .try_iter()?
-        .map(|v| finite(v?.extract::<f64>()?))
-        .collect()
+    crate::value_protocol::collect_items(value, |v| finite(v.extract::<f64>()?))
 }
 /// Export the immutable slice, using only owner-backed or static layout metadata.
 ///
@@ -200,11 +195,9 @@ macro_rules! dense {
         #[pymethods]
         impl $name {
             fn __repr__(&self) -> String {
-                let values = crate::value_protocol::items(
-                    self.data
-                        .iter()
-                        .map(|&v| crate::value_protocol::float(f64::from(v))),
-                );
+                let values = crate::value_protocol::items(self.data.iter(), |&v| {
+                    crate::value_protocol::float(f64::from(v))
+                });
                 format!(concat!(stringify!($name), "([{}])"), values)
             }
             const fn __copy__(slf: Py<Self>) -> Py<Self> {
@@ -249,6 +242,10 @@ macro_rules! dense {
                     .collect::<PyResult<Arc<[_]>>>()?;
                 Ok(Self::from_data(values))
             }
+            /// Build an immutable vector at its native component precision.
+            ///
+            /// Args:
+            ///     values: Finite components from a numeric iterable or supported numeric buffer.
             #[new]
             pub(super) fn new(values: &Bound<'_, PyAny>) -> PyResult<Self> {
                 if let Ok(existing) = values.cast::<Self>() {
@@ -297,11 +294,16 @@ macro_rules! dense {
                 let py = key.py();
                 if let Ok(slice) = key.cast::<PySlice>() {
                     let s = slice.indices(self.len)?;
-                    let selected =
-                        std::iter::successors(Some(s.start), |&x| Some(x.wrapping_add(s.step)))
-                            .take(s.slicelength)
-                            .map(|i| *self.data.get(i as usize).expect("normalized slice"))
-                            .collect();
+                    let selected = if s.step == 1 {
+                        let start = s.start.cast_unsigned();
+                        Arc::from(
+                            self.data
+                                .get(start..start.wrapping_add(s.slicelength))
+                                .expect("normalized slice"),
+                        )
+                    } else {
+                        crate::value_protocol::slice_items(&self.data, &s).collect()
+                    };
                     return Ok(Bound::new(py, Self::from_data(selected))?.into_any());
                 }
                 let i = key.extract::<isize>()?;

@@ -63,21 +63,13 @@ def deadline(
     return _UNTIMED if value is None else _timed(value, backend, waiting)
 
 
-_POOL_CHECKOUT_EXPIRED = (
-    'pool checkout deadline expired; if you already hold a lease, use the '
-    'checked-out connection or transaction instead of calling the pool again'
-)
-
-
 @asynccontextmanager
 async def _timed(
     value: float, backend: SessionHandle | None, waiting: str
 ) -> AsyncGenerator[asyncio.Timeout, None]:
     if value == 0:
         raise errors.TimeoutError(
-            _POOL_CHECKOUT_EXPIRED
-            if waiting == 'pool checkout'
-            else 'deadline expired before dispatch',
+            'deadline expired before dispatch',
             sent=False,
         )
     clock = asyncio.timeout(value)
@@ -89,8 +81,6 @@ async def _timed(
             raise
         if backend is not None:
             message = 'operation deadline expired'
-        elif waiting == 'pool checkout':
-            message = _POOL_CHECKOUT_EXPIRED
         else:
             message = f'{waiting} deadline expired'
         raise errors.TimeoutError(

@@ -124,19 +124,28 @@ impl PgDate {
     const fn __match_args__() -> (&'static str, &'static str, &'static str) {
         ("year", "month", "day")
     }
+    /// Build a finite date in the proleptic Gregorian calendar.
+    ///
+    /// Args:
+    ///     year: Astronomical year; zero denotes 1 BC.
+    ///     month: Calendar month from 1 to 12.
+    ///     day: Day of the month, starting at 1.
     #[new]
     fn new(year: i32, month: u8, day: u8) -> PyResult<Self> {
         Self::civil(year, month, day)
             .ok_or_else(|| PyValueError::new_err("invalid or out-of-range PostgreSQL date"))
     }
+    /// Astronomical year; zero denotes 1 BC.
     #[getter]
     fn year(&self) -> i32 {
         self.components().0
     }
+    /// Calendar month from 1 to 12.
     #[getter]
     fn month(&self) -> u8 {
         self.components().1
     }
+    /// Day of the month, starting at 1.
     #[getter]
     fn day(&self) -> u8 {
         self.components().2

@@ -37,12 +37,12 @@ def file_sha256(path):
 
 
 def resident_kib(field):
-    for line in Path('/proc/self/status').read_text().splitlines():
-        if line.startswith(field + ':'):
-            value, unit = line.split()[1:]
-            if unit == 'kB':
-                return int(value)
-    raise ValueError(f'missing Linux resident memory field: {field}')
+    from benchroom.procfs import read_memory_kib
+
+    value = read_memory_kib(Path('/proc/self/status'), field, require_kib_unit=True)
+    if value is None:
+        raise ValueError(f'missing Linux resident memory field: {field}')
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,8 +315,10 @@ async def sample(driver: str, case: str):
                 case == 'large-fetch' and iteration == 0 and sys.platform == 'linux'
             )
             if measure_memory:
+                from benchroom.procfs import reset_peak_rss
+
                 try:
-                    Path('/proc/self/clear_refs').write_text('5\n')
+                    reset_peak_rss()
                 except OSError:
                     measure_memory = False
                 else:

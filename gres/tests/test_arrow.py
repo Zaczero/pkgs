@@ -1932,3 +1932,28 @@ def test_empty_arrow_schema_rejected_without_pull(postgres: Postgres) -> None:
             assert await db.fetch_all('SELECT n FROM empty_target') == []
 
     asyncio.run(run())
+
+
+def test_arrow_schema_error_dispatch_boundary(postgres: Postgres) -> None:
+    from arro3.core import DataType, Field
+    from gres import errors
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute('CREATE TEMP TABLE arrow_dispatch(n int)')
+            sql = 'INSERT INTO arrow_dispatch VALUES (NULL) RETURNING n'
+            with pytest.raises(errors.QueryShapeError) as before:
+                async with db.stream_arrow(sql, schema={'absent': DataType.int32()}):
+                    pytest.fail('invalid selector admitted')
+            assert before.value.dispatch_state == 'not_sent'
+            async with db.stream_arrow(
+                sql, schema={'n': Field('n', DataType.int32(), nullable=False)}
+            ) as stream:
+                with pytest.raises(errors.DecodingError) as after:
+                    await anext(stream)
+            assert after.value.dispatch_state == 'possibly_sent'
+            assert await db.fetch_one(
+                'SELECT count(*) FROM arrow_dispatch', row=tuple
+            ) == (1,)
+
+    asyncio.run(run())

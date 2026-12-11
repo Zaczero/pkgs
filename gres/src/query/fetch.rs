@@ -239,6 +239,11 @@ impl Fetch {
             None,
             &mut buf,
             wire.max_value_bytes,
+            if matches!(self.mode, ResultMode::Discard) {
+                super::ResultCodecs::Discard
+            } else {
+                super::ResultCodecs::Rows(None)
+            },
         ) {
             Ok(codecs) => codecs,
             Err(e) => {

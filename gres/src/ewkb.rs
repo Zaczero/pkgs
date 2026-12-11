@@ -45,6 +45,47 @@ struct Header {
     kind: Kind,
     id: Option<u32>,
 }
+/// Read just the header of a present geometry; a present unframed value has SRID zero.
+pub(crate) fn srid(bytes: &[u8]) -> PyResult<u32> {
+    Cursor(bytes)
+        .header()
+        .map(|header| header.id.unwrap_or(0))
+        .map_err(|why| crate::failure::Failure::Decoding(why).python(true, false))
+}
+/// Empty schema template for Gometry's native or WKB exporter.
+#[pyfunction]
+pub(crate) fn empty_ewkb(
+    py: Python<'_>,
+    kind: u32,
+    z: bool,
+    m: bool,
+    srid: u32,
+) -> PyResult<Bound<'_, PyBytes>> {
+    let kind = Kind::from_code(kind)
+        .filter(|k| (*k as u32) <= 7)
+        .ok_or_else(|| PyValueError::new_err("expected a simple geometry kind"))?;
+    let prefix = Prefix {
+        order: ByteOrder::LittleEndian,
+        ty: TypeWord::new(kind, z, m, true),
+    };
+    let mut bytes = prefix
+        .encode((srid != 0).then_some(srid))
+        .as_slice()
+        .to_vec();
+    if kind == Kind::Point {
+        let dimensions = match (z, m) {
+            (true, true) => 4,
+            (false, false) => 2,
+            _ => 3,
+        };
+        for _ in 0..dimensions {
+            bytes.extend_from_slice(&f64::NAN.to_le_bytes());
+        }
+    } else {
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+    }
+    Ok(PyBytes::new(py, &bytes))
+}
 /// Decode only a finite XY point carrying an explicit local SRID. A different layout,
 /// empty point or malformed value goes to the full geometry reader, never to a lossy cast.
 pub(crate) fn xy_point(bytes: &[u8]) -> Option<(u32, f64, f64)> {
@@ -245,6 +286,16 @@ macro_rules! ewkb_value {
                     self.srid()
                 )
             }
+            /// Construct an exact PostGIS carrier from EWKB or ISO WKB bytes.
+            ///
+            /// Args:
+            ///     wkb: EWKB or ISO WKB bytes, any byte buffer, or another carrier.
+            ///     srid: SRID to record when `wkb` has none or has SRID 0.
+            ///
+            /// Raises:
+            ///     ValueError: The bytes are not a well-formed PostGIS value, nested
+            ///         parts carry different SRIDs, or `srid` conflicts with a nonzero
+            ///         SRID already in `wkb`.
             #[new]
             #[pyo3(signature=(wkb,/,*,srid=None))]
             fn new(wkb: &Bound<'_, PyAny>, srid: Option<u32>) -> PyResult<Self> {

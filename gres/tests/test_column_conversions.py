@@ -4,13 +4,15 @@ import asyncio
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum, Flag, auto
-from typing import TYPE_CHECKING, Literal, LiteralString
+from typing import TYPE_CHECKING, Literal, LiteralString, NamedTuple, TypedDict
 
 import pytest
 from gres import Adapter, Identifier, errors, scalar
 
 if TYPE_CHECKING:
     from conftest import Postgres
+
+    UnavailableAtRuntime = object
 
 
 class Money:
@@ -194,5 +196,35 @@ def test_active_fetch_keeps_the_plan_across_cache_eviction(
     async def run() -> None:
         async with postgres.connect() as db:
             assert await db.fetch_one("SELECT '42'", row=scalar(int)) == 42
+
+    asyncio.run(run())
+
+
+def test_missing_field_hint_does_not_erase_sibling_conversions(
+    postgres: 'Postgres',
+) -> None:
+    class Named(NamedTuple):
+        n: int
+        meta: 'UnavailableAtRuntime'
+
+    class MappingRow(TypedDict):
+        n: int
+        meta: 'UnavailableAtRuntime'
+
+    @dataclass
+    class Data:
+        n: int
+        meta: 'UnavailableAtRuntime'
+
+    async def run() -> None:
+        sql = "SELECT '17'::text AS n, 'meta'::text AS meta"
+        async with postgres.connect() as db:
+            assert await db.fetch_one(sql, row=Named) == Named(17, 'meta')
+            assert await db.fetch_one(sql, row=MappingRow) == {'n': 17, 'meta': 'meta'}
+            assert await db.fetch_one(sql, row=Data) == Data(17, 'meta')
+            await db.execute('CREATE TYPE pg_temp.hinted AS (n text, meta text)')
+            assert await db.fetch_one(
+                "SELECT ROW('17','meta')::pg_temp.hinted", row=scalar(Data)
+            ) == Data(17, 'meta')
 
     asyncio.run(run())

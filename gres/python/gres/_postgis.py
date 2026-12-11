@@ -1,6 +1,6 @@
 """Plan PostGIS scalar codecs against the current session's visible catalog, before execution."""
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from functools import cache
 from importlib import import_module
 from types import ModuleType
@@ -11,7 +11,6 @@ from gres import errors
 from gres._identifier import Identifier
 from gres._lib import (
     ArrayCodec,
-    Description,
     EwkbGeography,
     EwkbGeometry,
     SessionHandle,
@@ -171,8 +170,9 @@ class SpatialPlan:
         backend: SessionHandle,
         families: dict[int, str],
         namespace: str,
-        desc: Description,
+        param_oids: Sequence[int],
         params: Sequence[object],
+        columns: Iterable[tuple[int, int]],
         exact: bool,
         arrays: dict[int, ArrayCodec],
         wire_inputs: Collection[int],
@@ -184,9 +184,7 @@ class SpatialPlan:
     ) -> 'SpatialPlan':
         if not exact:
             requirements.lookup_all |= nested_output
-            for i, (oid, modifier) in enumerate(
-                zip(desc.columns, desc.column_modifiers, strict=True)
-            ):
+            for i, (oid, modifier) in enumerate(columns):
                 if (
                     oid in families
                     and i not in wire_outputs
@@ -195,7 +193,7 @@ class SpatialPlan:
                     requirements.require_modifier(
                         -1 if oid in arrays else modifier, lookup_unconstrained=True
                     )
-        for oid, value in zip(desc.params, params, strict=True):
+        for oid, value in zip(param_oids, params, strict=True):
             if (
                 oid not in families
                 or oid in wire_inputs

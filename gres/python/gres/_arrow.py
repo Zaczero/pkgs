@@ -9,6 +9,8 @@ from gres import errors
 from gres._resource import SessionResource
 
 if TYPE_CHECKING:
+    from collections import deque
+
     from arro3.core import RecordBatch, Schema
     from arro3.core.types import ArrowArrayExportable
 
@@ -16,23 +18,22 @@ if TYPE_CHECKING:
 
 
 class Prefetched(AsyncIterator['ArrowArrayExportable']):
-    """Deliver a batch read ahead of the consumer, then continue with its source.
-
-    `None` stands for an empty result; the source is not read again after it ends.
-    """
+    """Replay the original batches in portal order, releasing each as it is delivered."""
 
     def __init__(
-        self, first: RecordBatch | None, rest: AsyncIterator[ArrowArrayExportable]
+        self,
+        batches: deque[RecordBatch],
+        rest: AsyncIterator[ArrowArrayExportable],
+        check: Callable[[], None],
     ) -> None:
-        self._first = first
-        self._rest = None if first is None else rest
+        self._batches = batches
+        self._rest = rest
+        self._check = check
 
     async def __anext__(self) -> ArrowArrayExportable:
-        if (first := self._first) is not None:
-            self._first = None
-            return first
-        if self._rest is None:
-            raise StopAsyncIteration
+        if self._batches:
+            self._check()
+            return self._batches.popleft()
         return await anext(self._rest)
 
 
@@ -75,7 +76,11 @@ class ArrowStream(SessionResource, AsyncIterator['RecordBatch']):
             raise errors.InterfaceError('result stream is closed')
         record = self._import(batch)
         if self._conversion is not None:
-            record = self._conversion.convert(record)
+            try:
+                record = self._conversion.convert(record)
+            except errors.Error as exc:
+                exc._mark_dispatch('possibly_sent')
+                raise
         if self._first_result is not None:
             self._first_result()
             self._first_result = None

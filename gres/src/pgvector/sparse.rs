@@ -191,12 +191,10 @@ impl fmt::Display for SparseVector {
 #[pymethods]
 impl SparseVector {
     fn __repr__(&self) -> String {
-        let entries = crate::value_protocol::items(
-            self.indices
-                .iter()
-                .zip(self.values.iter())
-                .map(|(i, &v)| format!("{i}: {}", crate::value_protocol::float(f64::from(v)))),
-        );
+        let entries =
+            crate::value_protocol::items(self.indices.iter().zip(self.values.iter()), |(i, &v)| {
+                format!("{i}: {}", crate::value_protocol::float(f64::from(v)))
+            });
         format!(
             "SparseVector({{{entries}}}, dimensions={})",
             self.dimensions
@@ -235,6 +233,12 @@ impl SparseVector {
     fn _from_binary(data: &[u8]) -> PyResult<Self> {
         Self::unpack(data).map_err(|e| PyValueError::new_err(e.to_string()))
     }
+    /// Build a sparse vector from a mapping or parallel sequences.
+    ///
+    /// Args:
+    ///     indices: Zero-based indices, or a mapping of indices to components.
+    ///     values: Corresponding components when indices are supplied separately.
+    ///     dimensions: Total dimension count, including implicit zero components.
     #[new]
     #[pyo3(signature=(indices,values=None,*,dimensions))]
     fn new(

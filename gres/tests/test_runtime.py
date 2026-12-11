@@ -287,7 +287,7 @@ def test_native_prepared_close_does_not_clear_admitted_state(
 
             projection = Projection(description, None, False, None, str, False)
             statement = prepared_statement(
-                backend, description, slots, projection, Scope(), PgValue, True
+                backend, description, slots, projection, Scope(), PgValue
             )
             assert (
                 await statement._exchange(backend, 'execute', Bindings(number=42))

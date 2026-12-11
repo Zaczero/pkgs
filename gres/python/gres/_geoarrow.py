@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import struct
 from typing import TYPE_CHECKING
+
+from gres._lib import empty_ewkb
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -50,7 +51,7 @@ def column_field(
     if family == 'geography' and not srid:
         srid = _GEOGRAPHY_SRID
     # An empty GeometryCollection selects WKB under automatic schema export.
-    template = _empty_ewkb(kind if native else 7, z and native, m and native, srid)
+    template = empty_ewkb(kind if native else 7, z and native, m and native, srid)
     values = gm.from_wkb(
         Array([template], type=DataType.binary()),
         srids=srids,
@@ -68,25 +69,6 @@ def typmod_shape(modifier: int) -> tuple[int, bool, bool]:
     if modifier < 0:
         return 0, False, False
     return (modifier >> 2) & 0x3F, bool(modifier & 2), bool(modifier & 1)
-
-
-def ewkb_srid(value: bytes) -> int:
-    """The SRID in an EWKB header, or 0 when the value carries none."""
-    order = '<' if value[0] == 1 else '>'
-    (code,) = struct.unpack_from(f'{order}I', value, 1)
-    return struct.unpack_from(f'{order}i', value, 5)[0] if code & 0x2000_0000 else 0
-
-
-def _empty_ewkb(kind: int, z: bool, m: bool, srid: int) -> bytes:
-    code = kind | (0x8000_0000 if z else 0) | (0x4000_0000 if m else 0)
-    header = struct.pack('<BI', 1, code | (0x2000_0000 if srid else 0))
-    if srid:
-        header += struct.pack('<i', srid)
-    # An empty point stores NaN coordinates; every other kind stores zero parts.
-    if kind == 1:
-        dimensions = 2 + z + m
-        return header + struct.pack(f'<{dimensions}d', *[float('nan')] * dimensions)
-    return header + struct.pack('<I', 0)
 
 
 def declared(gm: ModuleType, field: Field, family: str, failure: type[errors.Error]):

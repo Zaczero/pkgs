@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -13,17 +14,16 @@ from gres._geoarrow import (
     WKB,
     column_field,
     declared,
-    ewkb_srid,
     spatial_field,
 )
-from gres._lib import ArrowLayout, null_column, point_column
+from gres._lib import ArrowLayout, first_srid, null_column, point_column
 from gres._postgis import fixed_srid
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
 
     from arro3.core import Array, DataType, Field, RecordBatch, Schema
-    from arro3.core.types import ArrowSchemaExportable
+    from arro3.core.types import ArrowArrayExportable, ArrowSchemaExportable
 
     from gres._lib import Description
     from gres._postgis import SpatialPlan
@@ -68,7 +68,7 @@ def arrow_result(
         if conversion.native_storage:
             layout = layout.with_storage(conversion.storage_schema.__arrow_c_schema__())
     # An undeclared SRID comes from the first values, read on context entry.
-    finish = defaults.resolve if defaults and defaults.pending else None
+    finish = defaults if defaults and defaults.pending else None
     return layout, result, conversion, finish
 
 
@@ -118,9 +118,9 @@ def spatial_columns(
 class GeoArrowDefaults:
     """GeoArrow fields for the top-level PostGIS columns a caller leaves to the default.
 
-    A column's type modifier fixes its layout and, when it names one, its SRID. A geometry
-    column without an SRID takes the CRS of its first non-NULL value, as GeoPandas'
-    `read_postgis` does; a later value in another CRS is rejected, never relabelled. Arrays
+    A column's type modifier fixes its layout and, when it names one, its SRID. Otherwise
+    use the first non-NULL value seen during read-ahead, or the family's default CRS.
+    A later value in another CRS is rejected, never relabelled. Arrays
     and composite fields keep exact EWKB unless a schema requests GeoArrow for them.
     """
 
@@ -160,17 +160,17 @@ class GeoArrowDefaults:
             and (family := field.metadata.get(FAMILY)) is not None
             and field.type in binary
         }
-        # Only geometry can lack an SRID; geography without one is EPSG:4326.
-        self.pending = any(
-            family == 'geometry' and fixed_srid(modifier) is None
-            for family, modifier in self._columns.values()
+        self.pending = frozenset(
+            i
+            for i, (_, modifier) in self._columns.items()
+            if fixed_srid(modifier) is None
         )
 
     def __bool__(self) -> bool:
         return bool(self._columns)
 
-    def schema(self, first: RecordBatch | None = None) -> Schema:
-        """The requested schema, reading each undeclared SRID from `first`'s values."""
+    def schema(self, inferred: Mapping[int, int] | None = None) -> Schema:
+        """The requested schema, using the inferred SRIDs for unconstrained columns."""
         from arro3.core import Schema
 
         gm = self._catalog.gm
@@ -178,7 +178,7 @@ class GeoArrowDefaults:
         fields = list(self._fields)
         for i, (family, modifier) in self._columns.items():
             srid = fixed_srid(modifier) or (
-                0 if first is None else _first_srid(first, i)
+                0 if inferred is None else inferred.get(i, 0)
             )
             fields[i] = column_field(
                 gm,
@@ -191,22 +191,37 @@ class GeoArrowDefaults:
             )
         return Schema(fields, metadata=self._metadata)
 
-    def resolve(self, first: RecordBatch | None) -> ResultSchema:
-        """The conversion once the first batch has supplied each undeclared SRID.
+    async def resolve(
+        self, reader: AsyncIterator[ArrowArrayExportable]
+    ) -> tuple[ResultSchema, deque[RecordBatch]]:
+        """Infer each unframed column independently from this portal, preserving batch order."""
+        from arro3.core import RecordBatch
 
-        Only field metadata changes; the native storage layout stays as planned.
-        """
-        resolved = ResultSchema(self._native, self.schema(first))
+        batches: deque[RecordBatch] = deque()
+        missing = set(self.pending)
+        inferred: dict[int, int] = {}
+        buffered = 0
+        async for chunk in reader:
+            batch = RecordBatch.from_arrow(chunk)
+            for i in tuple(missing):
+                srid = first_srid(*batch.column(i).__arrow_c_array__())
+                if srid is not None:
+                    inferred[i] = srid
+                    missing.remove(i)
+            batches.append(batch)
+            if not missing:
+                break
+            buffered += batch.nbytes
+            if buffered >= _PREFIX_LIMIT:
+                # Bound read-ahead, not the result. Unresolved fields use the
+                # same defaults as at EOF; conversion checks every later CRS.
+                break
+        resolved = ResultSchema(self._native, self.schema(inferred))
         resolved.bind(self._catalog)
-        return resolved
+        return resolved, batches
 
 
-def _first_srid(batch: RecordBatch, index: int) -> int:
-    column = batch.column(index)
-    for row in range(len(column)):
-        if (value := column[row].as_py()) is not None:
-            return ewkb_srid(value)
-    return 0
+_PREFIX_LIMIT = 64 * 1024 * 1024
 
 
 class ResultSchema:
@@ -523,6 +538,6 @@ if TYPE_CHECKING:
         ArrowLayout,
         Schema,
         ResultSchema | None,
-        Callable[[RecordBatch | None], ResultSchema] | None,
+        GeoArrowDefaults | None,
     ]
-    """Native layout, result schema, its conversion, and a first-batch completion if needed."""
+    """Native layout, result schema, its conversion, and a per-stream CRS inference step if needed."""

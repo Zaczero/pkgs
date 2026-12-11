@@ -1,6 +1,10 @@
 //! Python value protocols shared by Gres's frozen value types: size accounting, `repr`
 //! spelling, hashing consistent with float equality, unpacking and `copy.replace`.
+use std::alloc::Layout;
+use std::sync::Arc;
+
 use pyo3::prelude::*;
+use pyo3::types::slice::PySliceIndices;
 use pyo3::types::{PyIterator, PyTuple};
 
 use crate::geometric::{PgPath, PgPolygon};
@@ -84,22 +88,85 @@ pub(crate) fn float(value: f64) -> String {
     }
 }
 
-/// Join element reprs, eliding the middle of a long sequence so a repr stays readable.
-pub(crate) fn items(values: impl ExactSizeIterator<Item = String>) -> String {
-    const SHOWN: usize = 6;
-    let len = values.len();
+/// Render only the displayed items, taking the tail directly from the back.
+pub(crate) fn items<I>(mut values: I, mut render: impl FnMut(I::Item) -> String) -> String
+where
+    I: DoubleEndedIterator + ExactSizeIterator,
+{
+    const EDGE: usize = 3;
+    let elide = values.len() > 2 * EDGE;
+    let head = if elide { EDGE } else { values.len() };
     let mut out = String::new();
-    for (index, value) in values.enumerate() {
-        if len > SHOWN && index == SHOWN / 2 {
-            out.push_str("..., ");
-        }
-        if len > SHOWN && (SHOWN / 2..len.wrapping_sub(SHOWN / 2)).contains(&index) {
-            continue;
-        }
-        out.push_str(&value);
-        if index.wrapping_add(1) != len {
+    for (index, value) in values.by_ref().take(head).enumerate() {
+        if index != 0 {
             out.push_str(", ");
+        }
+        out.push_str(&render(value));
+    }
+    if elide {
+        out.push_str(", ...");
+        let tail: [_; EDGE] = std::array::from_fn(|_| values.next_back().expect("elided tail"));
+        for value in tail.into_iter().rev() {
+            out.push_str(", ");
+            out.push_str(&render(value));
         }
     }
     out
+}
+
+/// Copy the elements selected by a Python slice normalized against this same `data`.
+pub(crate) fn slice_items<T: Copy>(
+    data: &[T],
+    s: &PySliceIndices,
+) -> impl ExactSizeIterator<Item = T> {
+    let start = s.start;
+    let step = s.step;
+    (0..s.slicelength).map(move |offset| {
+        let index = start.wrapping_add(offset.cast_signed().wrapping_mul(step));
+        *data
+            .get(index.cast_unsigned())
+            .expect("normalized slice index")
+    })
+}
+
+/// Collect immutable sequence storage, borrowing exact tuple items and using a generic
+/// iterable's reported length only for capacity, never to limit or validate its contents.
+pub(crate) fn collect_items<'py, T>(
+    source: &Bound<'py, PyAny>,
+    convert: impl Fn(&Bound<'py, PyAny>) -> PyResult<T>,
+) -> PyResult<Arc<[T]>> {
+    let mut items;
+    if let Ok(tuple) = source.cast_exact::<PyTuple>() {
+        items = Vec::with_capacity(tuple.len());
+        for item in tuple.iter_borrowed() {
+            items.push(convert(&item)?);
+        }
+    } else {
+        let iter = source.try_iter()?;
+        // An unrepresentable layout cannot be reserved, but the iterator may yield fewer items.
+        let capacity = pyo3_extra::iter::optional_len(source)?
+            .filter(|&n| Layout::array::<T>(n).is_ok())
+            .unwrap_or_default();
+        items = Vec::with_capacity(capacity);
+        for item in iter {
+            items.push(convert(&item?)?);
+        }
+    }
+    Ok(items.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::items;
+
+    #[test]
+    fn preview_renders_only_displayed_items() {
+        let mut calls = 0_usize;
+        let rendered = items(0..10_000_usize, |i| {
+            calls = calls.wrapping_add(1);
+            i.to_string()
+        });
+        assert_eq!(calls, 6);
+        assert_eq!(rendered, "0, 1, 2, ..., 9997, 9998, 9999");
+    }
 }

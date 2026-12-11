@@ -52,7 +52,9 @@ class Error(Exception):
     _sqlstate: str | None = None
     _batch_index: int | None = None
     _transaction_aborted: bool | None = None
-    _phase: Literal['bind', 'describe', 'encode', 'decode'] | None = None
+    _phase: (
+        Literal['pool_wait', 'connect', 'bind', 'describe', 'encode', 'decode'] | None
+    ) = None
     _parameter_position: int | None = None
     _parameter_name: str | None = None
     _column_index: int | None = None
@@ -64,6 +66,13 @@ class Error(Exception):
     _transaction_outcome: (
         Literal['committed', 'rolled_back', 'released', 'unknown'] | None
     ) = None
+
+    def _mark_dispatch(self, state: Literal['not_sent', 'possibly_sent']) -> None:
+        """Add local boundary information only when the error has no native status."""
+        if self.dispatch_state is None:
+            self._dispatch_state = state
+            if self._connection_invalidated is None:
+                self._connection_invalidated = False
 
     @property
     def sqlstate(self) -> str | None:
@@ -85,9 +94,13 @@ class Error(Exception):
         return self._transaction_aborted
 
     @property
-    def phase(self) -> Literal['bind', 'describe', 'encode', 'decode'] | None:
-        """Local step that failed, or `None` for server and connection failures.
+    def phase(
+        self,
+    ) -> Literal['pool_wait', 'connect', 'bind', 'describe', 'encode', 'decode'] | None:
+        """Local step that failed, or `None` when no local stage is identified.
 
+        For a pool checkout timeout, `'pool_wait'` means no slot was acquired and
+        `'connect'` means the slot was reserved but a physical session was not ready.
         `'bind'` is placeholder lookup, `'describe'` type resolution, `'encode'`
         parameter conversion and `'decode'` result conversion.
         """

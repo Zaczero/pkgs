@@ -134,10 +134,8 @@ impl Group {
             .wrapping_add(usize::from(first.is_some()))..sets.len()?;
         loop {
             let mut extract = |values: Vec<Py<PyAny>>| {
-                Ok(desc.extract_group_params(
-                    values.into_iter().map(|v| v.into_bound(py)),
-                    &mut params,
-                ))
+                Ok(desc
+                    .extract_group_params(values.iter().map(|v| v.bind_borrowed(py)), &mut params))
             };
             let extracted = if let Some(values) = first.take() {
                 extract(values)
@@ -148,7 +146,7 @@ impl Group {
                     && let Ok(tuple) = row.cast_exact::<PyTuple>()
                     && tuple.len() == n
                 {
-                    Ok(desc.extract_group_params(tuple.iter().take(n), &mut params))
+                    Ok(desc.extract_group_params(tuple.iter_borrowed(), &mut params))
                 } else {
                     if !(row.is_exact_instance_of::<PyTuple>()
                         || row.is_exact_instance_of::<PyList>()

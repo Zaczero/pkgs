@@ -366,36 +366,7 @@ impl ArrayElement {
             value,
             tuple_axes.unwrap_or(self.tuple_axes) && adapt.is_none(),
         )?;
-        let mut out = write::TextWriter::new(&input, self.wire.delimiter, limit)?;
-        let mut scratch = String::new();
-        input.visit(|v| {
-            let lowered;
-            let v = if let Some(f) = adapt
-                && !v.is_none()
-            {
-                lowered = f.call1((v,))?;
-                &lowered
-            } else {
-                v
-            };
-            if v.is_none() {
-                out.push(None)?;
-            } else if let Some(f) = convert {
-                let bytes = f.call1((v,))?;
-                let b = bytes.cast::<pyo3::types::PyBytes>()?.as_bytes();
-                out.push(Some(
-                    str::from_utf8(b)
-                        .map_err(|_| input_error("text codec did not produce UTF-8"))?,
-                ))?;
-            } else {
-                scratch.clear();
-                crate::literal::element_text(v, self.wire.base, self.wire.codec(), &mut scratch)?;
-                out.push(Some(&scratch))?;
-            }
-            Ok(())
-        })?;
-        let nulls = out.nulls;
-        Ok((out.finish(), nulls))
+        encode_text(&input, self.wire, convert, adapt, limit)
     }
     #[pyo3(signature=(limit=None))]
     fn codec(&self, limit: Option<u32>) -> Option<ArrayCodec> {
@@ -419,15 +390,53 @@ fn input_error(message: &'static str) -> PyErr {
     crate::failure::Failure::Encoding(message).python(false, false)
 }
 
+fn encode_text<'py>(
+    input: &ArrayInput<'py>,
+    element: ElementType,
+    convert: Option<&Bound<'py, PyAny>>,
+    adapt: Option<&Bound<'py, PyAny>>,
+    limit: Option<u32>,
+) -> PyResult<(String, bool)> {
+    let mut out = write::TextWriter::new(input, element.delimiter, limit)?;
+    let mut scratch = String::new();
+    input.visit(|v| {
+        let lowered;
+        let v = if let Some(f) = adapt
+            && !v.is_none()
+        {
+            lowered = f.call1((v,))?;
+            &lowered
+        } else {
+            v
+        };
+        if v.is_none() {
+            out.push(None)?;
+        } else if let Some(f) = convert {
+            let bytes = f.call1((v,))?;
+            let b = bytes.cast::<pyo3::types::PyBytes>()?.as_bytes();
+            out.push(Some(
+                str::from_utf8(b).map_err(|_| input_error("text codec did not produce UTF-8"))?,
+            ))?;
+        } else {
+            scratch.clear();
+            crate::literal::element_text(v, element.base, element.codec(), &mut scratch)?;
+            out.push(Some(&scratch))?;
+        }
+        Ok(())
+    })?;
+    let nulls = out.nulls;
+    Ok((out.finish(), nulls))
+}
+
 impl ArrayCodec {
     fn encode_binary<'py>(
         &self,
-        value: &Bound<'py, PyAny>,
+        py: Python<'py>,
+        input: &ArrayInput<'py>,
         convert: Option<&Bound<'py, PyAny>>,
         adapt: Option<&Bound<'py, PyAny>>,
         defer_text: bool,
     ) -> PyResult<Option<Bound<'py, pyo3::types::PyBytes>>> {
-        let input = ArrayInput::admit(value, self.tuple_axes && adapt.is_none())?;
         let defer_text = defer_text && !self.codec.text_payload();
         let native = adapt.is_none() && convert.is_none();
         // A flat int4 axis has an exact cell count and a fixed maximum cell width.
@@ -438,19 +447,19 @@ impl ArrayCodec {
             && input.dimensions.len() == 1
             && matches!(self.codec, Codec::Integer(Integer::I32))
         {
-            write::fixed_payload_capacity(&input, 4)
+            write::fixed_payload_capacity(input, 4)
         } else {
             None
         };
         let size = if size.is_some() {
             size
         } else {
-            self.measure(&input, native)?
+            self.measure(input, native)?
         };
         let binary_only = size.is_some() || !defer_text;
         // A byte-limited native value can fall back to text with less framing.
         // Avoid applying the binary budget to a prefix of that value.
-        if native && !binary_only && self.limit.is_some() {
+        if !binary_only && (self.limit.is_some() || convert.is_some()) {
             let mut text = false;
             input.visit(|v| {
                 text |= v.is_instance_of::<PyString>();
@@ -461,7 +470,7 @@ impl ArrayCodec {
             }
         }
         let mut out =
-            write::binary_header(&input, self.element.declared, self.limit, size, binary_only)?;
+            write::binary_header(input, self.element.declared, self.limit, size, binary_only)?;
         let mut null = false;
         let mut deferred = false;
         let mut scratch = Default::default();
@@ -502,7 +511,7 @@ impl ArrayCodec {
         }
         visited?;
         write::finish_binary(&mut out, null);
-        Ok(Some(pyo3::types::PyBytes::new(value.py(), &out)))
+        Ok(Some(pyo3::types::PyBytes::new(py, &out)))
     }
     // Native int4 and text have sizes that can be obtained without detaching any
     // Python objects. For converters and other variable-sized codecs, reserve the
@@ -637,20 +646,31 @@ impl ArrayCodec {
         convert: Option<&Bound<'py, PyAny>>,
         adapt: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
-        self.encode_binary(value, convert, adapt, false)
+        let input = ArrayInput::admit(value, self.tuple_axes && adapt.is_none())?;
+        self.encode_binary(value.py(), &input, convert, adapt, false)
             .map(|encoded| encoded.expect("text elements are parsed, not deferred"))
     }
-    /// Encode a parameter in binary, or return None when an element is the text form of a
-    /// non-text type; the caller then sends the whole array as a PostgreSQL array literal so
-    /// the server's input function reads every element.
-    #[pyo3(signature=(value,convert=None,adapt=None))]
+    /// Lower each application element once and return the final payload, binary flag,
+    /// and whether the PostgreSQL text reader must recognize unquoted NULL elements.
+    #[pyo3(signature=(value,convert=None,adapt=None,text_convert=None))]
     fn encode_parameter<'py>(
         &self,
         value: &Bound<'py, PyAny>,
         convert: Option<&Bound<'py, PyAny>>,
         adapt: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Option<Bound<'py, pyo3::types::PyBytes>>> {
-        self.encode_binary(value, convert, adapt, true)
+        text_convert: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<(Bound<'py, PyAny>, bool, bool)> {
+        let py = value.py();
+        let input = ArrayInput::admit(value, self.tuple_axes && adapt.is_none())?;
+        let (input, adapt) = match adapt {
+            Some(f) if !self.codec.text_payload() => (input.lower(py, f)?, None),
+            _ => (input, adapt),
+        };
+        if let Some(bytes) = self.encode_binary(py, &input, convert, adapt, true)? {
+            return Ok((bytes.into_any(), true, false));
+        }
+        let (literal, nulls) = encode_text(&input, self.element, text_convert, None, self.limit)?;
+        Ok((PyString::new(py, &literal).into_any(), false, nulls))
     }
 
     #[pyo3(signature=(payload,exact,carrier,convert=None,temporal_exact=false,*,reject_null=false))]

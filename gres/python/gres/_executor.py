@@ -29,6 +29,7 @@ from gres import errors
 from gres._adapters import Binding, ColumnBindings
 from gres._arrow import ArrowStream, Prefetched
 from gres._arrow_schema import (
+    GeoArrowDefaults,
     ResultSchema,
     arrow_result,
     requested_schema,
@@ -868,24 +869,30 @@ class Executor(SessionResource):
 
         The schema is available when you enter the context. PostGIS columns
         arrive as GeoArrow: a column declared with one geometry kind uses
-        that kind's native layout, any other column `geoarrow.wkb`, with the CRS of the
-        column's SRID (or of its first non-NULL value when the column declares none).
+        that kind's native layout, any other column `geoarrow.wkb`. For columns
+        without a declared SRID, Gres uses the first non-NULL value seen during
+        read-ahead. Once batches total 64 MiB or the result ends, unresolved
+        `geometry` fields have no CRS and `geography` fields use WGS 84.
         A value in another CRS raises `DecodingError`. `geometry='exact'` keeps each
         value's EWKB and SRID and needs neither gometry nor `spatial_ref_sys`. `schema`
         replaces the whole result schema or, as a mapping, individual columns.
         """
-        requested = requested_schema(schema)
         with self._observe('stream_arrow', sql) as observation:
-            from arro3.core import RecordBatch, Schema
+            from arro3.core import Schema
 
-            if temporal not in ('standard', 'exact'):
-                raise errors.ConfigurationError(
-                    'Arrow temporal mode must be standard or exact'
-                )
-            if geometry not in ('geoarrow', 'exact'):
-                raise errors.ConfigurationError(
-                    'Arrow geometry mode must be geoarrow or exact'
-                )
+            try:
+                requested = requested_schema(schema)
+                if temporal not in ('standard', 'exact'):
+                    raise errors.ConfigurationError(
+                        'Arrow temporal mode must be standard or exact'
+                    )
+                if geometry not in ('geoarrow', 'exact'):
+                    raise errors.ConfigurationError(
+                        'Arrow geometry mode must be geoarrow or exact'
+                    )
+            except errors.Error as exc:
+                exc._mark_dispatch('not_sent')
+                raise
             count = fetch_count(fetch_size)
 
             async def start(
@@ -895,7 +902,7 @@ class Executor(SessionResource):
                 tuple[
                     Schema,
                     ResultSchema | None,
-                    Callable[[RecordBatch | None], ResultSchema] | None,
+                    GeoArrowDefaults | None,
                 ],
             ]:
                 selected = actor._connection._adapters.select(adapters)
@@ -955,11 +962,13 @@ class Executor(SessionResource):
             ):
                 source: AsyncIterator[ArrowArrayExportable] = reader
                 if finish is not None:
-                    first = await anext(reader, None)
-                    batch = None if first is None else RecordBatch.from_arrow(first)
-                    conversion = finish(batch)
+                    try:
+                        conversion, batches = await finish.resolve(reader)
+                    except errors.Error as exc:
+                        exc._mark_dispatch('possibly_sent')
+                        raise
                     result = conversion.schema
-                    source = Prefetched(batch, reader)
+                    source = Prefetched(batches, reader, reader.check_readable)
                 stream = ArrowStream(
                     source,
                     result,
@@ -1242,7 +1251,7 @@ class _SessionExecutor(Executor):
                 prepare,
             )
         if completed is None:
-            plan, values, rules = await target.admit(
+            plan, values = await target.plan(
                 backend,
                 desc,
                 bound,
@@ -1251,6 +1260,7 @@ class _SessionExecutor(Executor):
                 db._max_value_bytes,
                 column_adapters,
             )
+            rules = target.rules(plan, policy, desc)
         else:
             plan, values = None, bound
         return desc, values, plan, target, policy, rules, completed

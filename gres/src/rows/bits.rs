@@ -97,6 +97,11 @@ impl BitString {
     fn __sizeof__(slf: &Bound<'_, Self>) -> PyResult<usize> {
         crate::value_protocol::sizeof(slf.as_any(), slf.get().packed.len())
     }
+    /// Pack binary digits or copy the significant bits of a buffer.
+    ///
+    /// Args:
+    ///     value: String of 0 and 1 digits, or a packed buffer in most-significant-bit order.
+    ///     bit_length: Number of significant bits in a buffer; omitted means all bits.
     #[new]
     #[pyo3(signature=(value,/,*,bit_length=None))]
     fn new(value: &Bound<'_, PyAny>, bit_length: Option<usize>) -> PyResult<Self> {

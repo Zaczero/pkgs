@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from gres._lib import Description, Projection, RowBatch, SessionHandle
     from gres._query import Bindings, Query, Source
     from gres._rows import RowTarget
+    from gres._type_plan import TypePlan
 
 
 async def _closed() -> Any:  # pyright: ignore[reportUnusedFunction] - invoked by the native PreparedStatement after context exit.
@@ -55,6 +56,11 @@ class _Scope:
         self.target = target
         self.sql: Source | Query = sql
         self.parameterized = parameterized
+        # Policies and signature belong to this statement. Parameter encodings and
+        # input CRS lookups are per call; they never invalidate a result projection.
+        self.generation: int | None = None
+        self.output: TypePlan | None = None
+        self.make: Projection | None = None
 
     async def guard(
         self,
@@ -93,7 +99,11 @@ class _Scope:
     ) -> Any:
         discard = mode == 'execute'
         singular = mode in ('fetch_one', 'fetch_optional')
-        plan, encoded, rules = await self.target.admit(
+        # Snapshot the generation before any await. An invalidation during a
+        # catalog read must make the next call miss, not bless stale output.
+        generation = self.backend.metadata_generation
+        cached = generation == self.generation and not self.backend.transaction_writes
+        plan, encoded = await self.target.plan(
             self.backend,
             desc,
             bound,
@@ -101,15 +111,27 @@ class _Scope:
             self.bindings,
             self.actor._connection._max_value_bytes,
             self.columns,
-            discard=discard,
+            discard=discard or cached,
         )
-        make = (
-            None
-            if discard
-            else self.target.projection(self.row, desc, plan, self.policy, rules)
-        )
+        make = result_wire = None
+        if not discard:
+            output = self.output if cached else plan
+            result_wire = None if output is None else output.wire
+            make = self.make if cached else None
+            if make is None:
+                rules = self.target.rules(output, self.policy, desc)
+                make = self.target.projection(
+                    self.row, desc, output, self.policy, rules
+                )
+                if not self.backend.transaction_writes:
+                    self.generation, self.output, self.make = generation, output, make
         tag, batch = await self.backend.fetch(
-            desc, encoded, None if plan is None else plan.wire, singular, discard
+            desc,
+            encoded,
+            None if plan is None else plan.wire,
+            singular,
+            discard,
+            result_plan=result_wire,
         )
         if make is None:
             return Command(tag)
@@ -150,9 +172,21 @@ async def prepare_query(
             cleanup = backend, desc
             policy = db._decoding._with(decoding)
             builtin = not (desc.unknown or bindings.by_name or columns)
+            scope = _Scope(
+                actor,
+                backend,
+                row,
+                policy,
+                bindings,
+                dict(columns) if columns is not None else None,
+                target,
+                sql,
+                slots.parameterized,
+            )
             plan = None
             if target.check is not None and not builtin:
-                plan, _, rules = await target.admit(
+                generation = backend.metadata_generation
+                plan, _ = await target.plan(
                     backend,
                     desc,
                     [None] * len(desc.params),
@@ -161,26 +195,19 @@ async def prepare_query(
                     db._max_value_bytes,
                     columns,
                 )
+                rules = target.rules(plan, policy, desc)
+                if not backend.transaction_writes:
+                    scope.output = plan
+                    scope.generation = generation
             else:
                 rules = target.rules(plan, policy, desc)
             statement = prepared_statement(
                 backend,
                 desc,
                 slots,
-                target.projection(row, desc, plan, policy, rules),
-                _Scope(
-                    actor,
-                    backend,
-                    row,
-                    policy,
-                    bindings,
-                    columns,
-                    target,
-                    sql,
-                    slots.parameterized,
-                ),
+                target.projection(row, desc, plan, policy, rules) if builtin else None,
+                scope,
                 PgValue,
-                builtin,
             )
         yield statement
     except BaseException as exc:

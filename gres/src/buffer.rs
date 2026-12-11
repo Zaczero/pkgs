@@ -27,15 +27,22 @@ impl Drop for Export<'_> {
 }
 impl<'a, 'py> Buffer<'a, 'py> {
     pub(crate) fn new(value: &'a Bound<'py, PyAny>) -> PyResult<Self> {
+        if let Some(buffer) = Self::from_exporter(value)? {
+            return Ok(buffer);
+        }
+        // Preserve the established memoryview error for non-buffer inputs.
+        PyMemoryView::from(value).map(|view| Self::View(Cow::Owned(view)))
+    }
+
+    /// None means no buffer slot, not a failed export.
+    pub(crate) fn from_exporter(value: &'a Bound<'py, PyAny>) -> PyResult<Option<Self>> {
         // Exact memoryviews already hold the export. Don't acquire a sibling view
         // or increase the export count of a concurrently read view.
         if let Ok(view) = value.cast_exact::<PyMemoryView>() {
-            return Ok(Self::View(Cow::Borrowed(view)));
+            return Ok(Some(Self::View(Cow::Borrowed(view))));
         }
-        // SAFETY: value owns a live Python object on the attached thread.
-        if unsafe { ffi::PyObject_CheckBuffer(value.as_ptr()) } == 0 {
-            // Preserve the established memoryview error for non-buffer inputs.
-            return PyMemoryView::from(value).map(|view| Self::View(Cow::Owned(view)));
+        if !pyo3_extra::protocol::supports_buffer(value) {
+            return Ok(None);
         }
         let mut raw = Box::<ffi::Py_buffer>::new_uninit();
         // SAFETY: the uninitialized box is writable and address-stable, and value
@@ -47,10 +54,10 @@ impl<'a, 'py> Buffer<'a, 'py> {
         }
         // SAFETY: a successful buffer acquisition initializes the descriptor.
         let raw = unsafe { raw.assume_init() };
-        Ok(Self::Native(Export {
+        Ok(Some(Self::Native(Export {
             raw,
             py: value.py(),
-        }))
+        })))
     }
     pub(crate) fn dimensions(&self) -> PyResult<usize> {
         match self {

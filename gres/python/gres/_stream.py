@@ -193,7 +193,11 @@ class Rows(SessionResource, AsyncIterator[Any]):
             if self.plan is None:  # pyright: ignore[reportUnnecessaryComparison] - context exit can release it during await.
                 raise errors.InterfaceError('result stream is closed')
             self.pending = batch
-        row = self.pending.take_one(self.plan)
+        try:
+            row = self.pending.take_one(self.plan)
+        except errors.Error as exc:
+            exc._mark_dispatch('possibly_sent')
+            raise
         if self.first_result is not None:
             self.first_result()
             self.first_result = None
@@ -229,7 +233,11 @@ async def open_stream(
             parent = db._owner._expires
             expires = parent if expires is None else min(expires, parent)
         async with db._use(actor, None, expires=start_by) as (_, backend):
-            output, plan = await start(actor, backend)
+            try:
+                output, plan = await start(actor, backend)
+            except errors.Error as exc:
+                exc._mark_dispatch('not_sent')
+                raise
             # No Python task timeout crosses yield into application code. A scope
             # timer only closes admission and wakes any in-flight native reader.
             if db._clock is not None:

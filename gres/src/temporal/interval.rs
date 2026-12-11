@@ -11,8 +11,11 @@ use crate::failure::Failure;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[pyclass(frozen, module = "gres", eq, hash, get_all)]
 pub(crate) struct Interval {
+    /// Signed calendar months.
     pub(crate) months: i32,
+    /// Signed calendar days.
     pub(crate) days: i32,
+    /// Signed elapsed microseconds.
     pub(crate) microseconds: i64,
 }
 impl Interval {
@@ -100,6 +103,12 @@ impl Interval {
     reason = "PyO3 borrows Python method receivers."
 )]
 impl Interval {
+    /// Build an interval without converting between calendar and elapsed units.
+    ///
+    /// Args:
+    ///     months: Signed calendar months.
+    ///     days: Signed calendar days.
+    ///     microseconds: Signed elapsed microseconds.
     #[new]
     #[pyo3(signature=(*,months=0,days=0,microseconds=0))]
     fn new(months: i32, days: i32, microseconds: i64) -> PyResult<Self> {

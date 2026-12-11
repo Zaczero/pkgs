@@ -934,7 +934,7 @@ impl SessionHandle {
             .await?;
         Ok((desc, rows, rules))
     }
-    #[pyo3(signature=(description,params,plan,singular,discard=false,reset_after=false))]
+    #[pyo3(signature=(description,params,plan,singular,discard=false,reset_after=false,*,result_plan=None))]
     async fn fetch(
         &self,
         description: Py<query::Description>,
@@ -943,8 +943,10 @@ impl SessionHandle {
         singular: bool,
         discard: bool,
         reset_after: bool,
+        result_plan: Option<Py<query::WirePlan>>,
     ) -> PyResult<query::Rows> {
-        let query = query::Query::extract(description, params, plan)?;
+        let mut query = query::Query::extract(description, params, plan)?;
+        query.result_plan = result_plan;
         let retain = if discard {
             query::Retention::Discard
         } else {

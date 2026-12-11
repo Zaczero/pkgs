@@ -93,7 +93,7 @@ class RowTarget:
     def named(self) -> bool:
         return not self.scalar and self.factory is not tuple
 
-    async def admit(
+    async def plan(
         self,
         backend: 'SessionHandle',
         desc: 'Description',
@@ -104,9 +104,9 @@ class RowTarget:
         columns: 'ColumnBindings | None',
         *,
         discard: bool = False,
-    ) -> 'tuple[TypePlan | None, Sequence[object], RowChecks | None]':
-        """Resolve codecs and check the shape before the statement can execute."""
-        plan, values = await TypePlan.prepare(
+    ) -> 'tuple[TypePlan | None, Sequence[object]]':
+        """Resolve the input codecs and, unless discarding, the output declarations."""
+        return await TypePlan.prepare(
             backend,
             desc,
             params,
@@ -118,7 +118,6 @@ class RowTarget:
             overrides=None if discard else columns,
             row_check=self.check if not discard and policy.geometry is None else None,
         )
-        return plan, values, None if discard else self.rules(plan, policy, desc)
 
     def rules(
         self, plan: 'TypePlan | None', policy: Decoding, desc: 'Description'
@@ -559,7 +558,34 @@ def _hints(cls: Any) -> dict[str, Any]:
         return get_type_hints(cls, include_extras=True)
     except NameError:
         # Forward references to types imported only for type checking may be unavailable.
-        return {}
+        pass
+
+    # Evaluate a single annotation with typing's normal recursive handling of
+    # strings, ForwardRef, Annotated, etc., in its declaring namespace.
+    def field() -> None:
+        pass
+
+    resolved: dict[str, Any] = {}
+    for owner in reversed(cls.__mro__) if isinstance(cls, type) else (cls,):
+        if sys.version_info >= (3, 14):
+            from annotationlib import Format, get_annotations
+
+            annotations = get_annotations(owner, format=Format.FORWARDREF)
+        else:
+            from inspect import get_annotations
+
+            annotations = get_annotations(owner)
+        namespace = vars(sys.modules[owner.__module__])
+        local = dict(vars(owner)) if isinstance(owner, type) else None
+        for name, annotation in annotations.items():
+            field.__annotations__ = {name: annotation}
+            try:
+                resolved[name] = get_type_hints(
+                    field, namespace, local, include_extras=True
+                )[name]
+            except NameError:
+                resolved[name] = Any
+    return resolved
 
 
 def _key_required(annotation: Any, default: bool) -> bool:
@@ -574,7 +600,12 @@ def _constructor_fields(row: type) -> _RowFields:
     from inspect import Parameter, signature
 
     try:
-        params = signature(row).parameters
+        if sys.version_info >= (3, 14):
+            from annotationlib import Format
+
+            params = signature(row, annotation_format=Format.FORWARDREF).parameters
+        else:
+            params = signature(row).parameters
     except (TypeError, ValueError):
         # An application can provide an opaque constructor, like any row factory.
         return lambda _: ((), None)
@@ -636,7 +667,7 @@ def _row_fields(row: Any) -> _RowFields | None:
         )
     if is_typeddict(row):
         hints = _hints(row)
-        fields = {key: _field(hints.get(key, Any)) for key in row.__annotations__}
+        fields = {key: _field(annotation) for key, annotation in hints.items()}
         return _named_fields(
             row.__name__,
             frozenset(

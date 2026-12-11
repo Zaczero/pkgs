@@ -32,6 +32,8 @@ const TSQUERY: u32 = 3615;
 pub(crate) struct Query {
     pub(crate) description: pyo3::Py<Description>,
     pub(crate) plan: Option<pyo3::Py<WirePlan>>,
+    /// A prepared projection admitted independently of this call's parameter formats.
+    pub(crate) result_plan: Option<Py<WirePlan>>,
     pub(crate) params: Vec<Option<Value<pyo3::pybacked::PyBackedBytes>>>,
 }
 /// Bound the work admitted to the opt-in caller poll before it builds a packet.
@@ -85,6 +87,12 @@ fn caller_bind_fits(
             left.checked_sub(payload)
         })
         .is_some()
+}
+
+#[derive(Clone, Copy)]
+enum ResultCodecs<'a> {
+    Discard,
+    Rows(Option<&'a WirePlan>),
 }
 
 /// How much of a completed execution to keep. A singular read needs two rows
@@ -375,6 +383,7 @@ impl Query {
         Ok(Self {
             description,
             plan,
+            result_plan: None,
             params: extracted,
         })
     }
@@ -384,6 +393,7 @@ impl Query {
     pub(crate) async fn prepare_bind(
         &self,
         wire: &mut Wire,
+        discard: bool,
     ) -> Result<(BytesMut, Cow<'_, [Codec]>), Failure> {
         let mut buf = BytesMut::new();
         let admitted = self.description.get();
@@ -418,6 +428,16 @@ impl Query {
             self.plan.as_ref().map(Py::get),
             &mut buf,
             wire.max_value_bytes,
+            if discard {
+                ResultCodecs::Discard
+            } else {
+                ResultCodecs::Rows(
+                    self.result_plan
+                        .as_ref()
+                        .or(self.plan.as_ref())
+                        .map(Py::get),
+                )
+            },
         )?;
         let statement = match &admitted.target {
             Target::Cached(hit) => stale.then(|| Statement::Unnamed(hit.sql())),
@@ -456,7 +476,9 @@ impl Query {
         sent: &mut bool,
         retain: Retention,
     ) -> Result<Rows, Failure> {
-        let (buf, codecs) = self.prepare_bind(wire).await?;
+        let (buf, codecs) = self
+            .prepare_bind(wire, matches!(retain, Retention::Discard))
+            .await?;
         self.description
             .get()
             .execute_bound(wire, sent, buf, &codecs, retain)
@@ -511,9 +533,9 @@ impl Description {
     /// Try the built-in path without running user conversions. A rejected row goes
     /// back through ordinary admission, which discovers carriers across the whole row
     /// before extracting values (and so owns same-row failure precedence).
-    pub(crate) fn extract_group_params<'py>(
+    pub(crate) fn extract_group_params<'a, 'py>(
         &self,
-        values: impl ExactSizeIterator<Item = Bound<'py, PyAny>>,
+        values: impl ExactSizeIterator<Item = Borrowed<'a, 'py, PyAny>>,
         out: &mut Vec<Option<Value<pyo3::pybacked::PyBackedBytes>>>,
     ) -> bool {
         if self.params.len() != values.len() {
@@ -540,9 +562,16 @@ impl Description {
         buf: &mut BytesMut,
         max_value_bytes: Option<u32>,
     ) -> PyResult<()> {
-        self.encode_bind(self.target.bind_name(), params, None, buf, max_value_bytes)
-            .map(drop)
-            .map_err(|e| e.python(false, false))
+        self.encode_bind(
+            self.target.bind_name(),
+            params,
+            None,
+            buf,
+            max_value_bytes,
+            ResultCodecs::Discard,
+        )
+        .map(drop)
+        .map_err(|e| e.python(false, false))
     }
     /// Encode one Bind against the admitted parameter and output formats, without dispatch.
     fn encode_bind(
@@ -552,6 +581,7 @@ impl Description {
         plan: Option<&WirePlan>,
         buf: &mut BytesMut,
         max_value_bytes: Option<u32>,
+        results: ResultCodecs<'_>,
     ) -> Result<Cow<'_, [Codec]>, Failure> {
         let description = self;
         let layout = &description.layout;
@@ -560,7 +590,14 @@ impl Description {
             plan.map_or_else(|| Codec::from_oid(id), |p| p.codec(id))
                 .ok_or(Failure::Unsupported(id))
         };
-        let codecs = if let Some(plan) = plan {
+        let discard = matches!(results, ResultCodecs::Discard);
+        let output = match results {
+            ResultCodecs::Discard => None,
+            ResultCodecs::Rows(p) => p,
+        };
+        let codecs = if discard {
+            Cow::Borrowed(&[][..])
+        } else if let Some(plan) = output {
             Cow::Owned(
                 layout
                     .oids
@@ -570,7 +607,7 @@ impl Description {
                         if plan.raw_outputs.contains_key(&i) {
                             Ok(Codec::Bytea)
                         } else {
-                            codec(id)
+                            plan.codec(id).ok_or(Failure::Unsupported(id))
                         }
                     })
                     .collect::<Result<Vec<_>, _>>()?,
@@ -604,12 +641,12 @@ impl Description {
             }))
         };
         let result_code = |(i, &oid): (usize, &u32)| {
-            if let Some(binary) = plan.and_then(|p| p.raw_outputs.get(&i)) {
+            if let Some(binary) = output.and_then(|p| p.raw_outputs.get(&i)) {
                 return i16::from(*binary);
             }
             i16::from(
-                binary_result(plan.map_or(oid, |p| p.storage(oid)))
-                    && !plan.is_some_and(|p| {
+                binary_result(output.map_or(oid, |p| p.storage(oid)))
+                    && !output.is_some_and(|p| {
                         p.opaque.contains_key(&oid)
                             || p.scalar_codec(oid).is_some_and(Codec::text_only)
                             || p.arrays
@@ -628,7 +665,9 @@ impl Description {
                     .map(parameter_code)
                     .collect::<Vec<_>>()
             });
-        let mixed = if plan.is_some() {
+        let mixed = if discard {
+            false
+        } else if output.is_some() {
             layout
                 .oids
                 .iter()
@@ -697,7 +736,11 @@ impl Description {
                     Ok(IsNull::Yes)
                 }
             },
-            result_formats.as_deref().unwrap_or(&[1]).iter().copied(),
+            result_formats
+                .as_deref()
+                .unwrap_or(if discard { &[] } else { &[1] })
+                .iter()
+                .copied(),
             buf,
         )
         .map_err(|e| match e {

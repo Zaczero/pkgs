@@ -87,6 +87,14 @@ impl PgTime {
     const fn __match_args__() -> (&'static str, &'static str, &'static str, &'static str) {
         ("hour", "minute", "second", "microsecond")
     }
+    /// Build a wall-clock reading, optionally with a fixed offset.
+    ///
+    /// Args:
+    ///     hour: Hour from 0 to 24; hour 24 requires zero minutes, seconds and microseconds.
+    ///     minute: Minute within the hour.
+    ///     second: Second within the minute.
+    ///     microsecond: Microsecond within the second.
+    ///     utc_offset: Fixed offset east of UTC, or None for a time without a zone.
     #[new]
     #[pyo3(signature=(hour=0,minute=0,second=0,microsecond=0,*,utc_offset=None))]
     fn new(
@@ -104,22 +112,27 @@ impl PgTime {
             utc_offset.map(offset_seconds).transpose()?,
         )
     }
+    /// Hour from 0 to 24; hour 24 requires zero minutes, seconds and microseconds.
     #[getter]
     pub(super) const fn hour(&self) -> u8 {
         (self.micros / (3600 * USECS_PER_SECOND)) as u8
     }
+    /// Minute within the hour.
     #[getter]
     pub(super) const fn minute(&self) -> u8 {
         ((self.micros / (60 * USECS_PER_SECOND)) % 60) as u8
     }
+    /// Second within the minute.
     #[getter]
     pub(super) const fn second(&self) -> u8 {
         ((self.micros / USECS_PER_SECOND) % 60) as u8
     }
+    /// Microsecond within the second.
     #[getter]
     pub(super) const fn microsecond(&self) -> u32 {
         (self.micros % USECS_PER_SECOND) as u32
     }
+    /// Fixed offset east of UTC, or None for a time without a zone.
     #[getter]
     fn utc_offset<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDelta>>> {
         self.offset

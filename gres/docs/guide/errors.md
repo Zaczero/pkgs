@@ -67,7 +67,7 @@ Local errors identify where conversion or binding failed without retaining sensi
 
 | Attribute | Meaning |
 | --- | --- |
-| `phase` | `'bind'` (placeholder lookup), `'describe'` (type resolution), `'encode'` (parameter conversion), or `'decode'` (result conversion) |
+| `phase` | `'pool_wait'` (waiting for a pool slot), `'connect'` (opening a pooled session), `'bind'` (placeholder lookup), `'describe'` (type resolution), `'encode'` (parameter conversion), or `'decode'` (result conversion) |
 | `parameter_position`, `parameter_name` | One-based `$1` position or `$name` of the rejected parameter |
 | `column_index`, `column_name` | Zero-based result column, or Arrow source field in a `COPY` |
 | `python_type`, `postgres_type` | Rejected Python type and expected PostgreSQL type, when known |

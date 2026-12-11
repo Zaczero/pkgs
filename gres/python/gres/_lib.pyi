@@ -82,6 +82,8 @@ __all__ = [
     'WirePlan',
     'array_dimensions',
     'array_to_list',
+    'empty_ewkb',
+    'first_srid',
     'null_column',
     'pack_group',
     'parent_selection',
@@ -92,6 +94,8 @@ __all__ = [
     'sql_summary',
 ]
 
+def empty_ewkb(kind: int, z: bool, m: bool, srid: int) -> bytes: ...
+def first_srid(schema: object, array: object) -> int | None: ...
 def point_column(
     schema: object, array: object
 ) -> tuple[tuple[Any, Any], int, int] | None: ...
@@ -112,11 +116,19 @@ class PgPoint:
     """A PostgreSQL point: two float8 ordinates, without an SRID or an implicit transformation."""
 
     __match_args__ = ('x', 'y')
-    def __new__(cls, x: float, y: float) -> Self: ...
+    def __new__(cls, x: float, y: float) -> Self:
+        """Build a point without attaching a coordinate reference system.
+
+        Args:
+            x: First coordinate.
+            y: Second coordinate.
+        """
     @property
-    def x(self) -> float: ...
+    def x(self) -> float:
+        """First coordinate."""
     @property
-    def y(self) -> float: ...
+    def y(self) -> float:
+        """Second coordinate."""
     def __iter__(self) -> Iterator[float]: ...
     def __replace__(self, /, *, x: float = ..., y: float = ...) -> PgPoint: ...
     def __copy__(self, /) -> Self: ...
@@ -129,13 +141,23 @@ class PgLine:
     """A PostgreSQL line: coefficients of Ax + By + C = 0, stored without rescaling."""
 
     __match_args__ = ('a', 'b', 'c')
-    def __new__(cls, a: float, b: float, c: float) -> Self: ...
+    def __new__(cls, a: float, b: float, c: float) -> Self:
+        """Build a line from the coefficients of Ax + By + C = 0.
+
+        Args:
+            a: Coefficient of x.
+            b: Coefficient of y.
+            c: Constant term.
+        """
     @property
-    def a(self) -> float: ...
+    def a(self) -> float:
+        """Coefficient of x."""
     @property
-    def b(self) -> float: ...
+    def b(self) -> float:
+        """Coefficient of y."""
     @property
-    def c(self) -> float: ...
+    def c(self) -> float:
+        """Constant term."""
     def __iter__(self) -> Iterator[float]: ...
     def __replace__(
         self, /, *, a: float = ..., b: float = ..., c: float = ...
@@ -148,11 +170,19 @@ class PgLineSegment:
     """A PostgreSQL lseg: ordered endpoints. Coincident points still represent a segment."""
 
     __match_args__ = ('start', 'end')
-    def __new__(cls, start: _PointLike, end: _PointLike) -> Self: ...
+    def __new__(cls, start: _PointLike, end: _PointLike) -> Self:
+        """Build a directed pair of endpoints without reordering them.
+
+        Args:
+            start: First endpoint.
+            end: Last endpoint.
+        """
     @property
-    def start(self) -> PgPoint: ...
+    def start(self) -> PgPoint:
+        """First endpoint."""
     @property
-    def end(self) -> PgPoint: ...
+    def end(self) -> PgPoint:
+        """Last endpoint."""
     def __iter__(self) -> Iterator[PgPoint]: ...
     def __replace__(
         self, /, *, start: _PointLike = ..., end: _PointLike = ...
@@ -165,11 +195,19 @@ class PgBox:
     """A PostgreSQL box: opposite corners, ordered independently on each axis with `NaN` above finite ordinates."""
 
     __match_args__ = ('lower', 'upper')
-    def __new__(cls, lower: _PointLike, upper: _PointLike) -> Self: ...
+    def __new__(cls, lower: _PointLike, upper: _PointLike) -> Self:
+        """Build a bounding box, sorting the two coordinates on each axis.
+
+        Args:
+            lower: One corner of the box.
+            upper: Opposite corner of the box.
+        """
     @property
-    def lower(self) -> PgPoint: ...
+    def lower(self) -> PgPoint:
+        """Corner with the smaller coordinate on each axis."""
     @property
-    def upper(self) -> PgPoint: ...
+    def upper(self) -> PgPoint:
+        """Corner with the larger coordinate on each axis."""
     def __iter__(self) -> Iterator[PgPoint]: ...
     def __replace__(
         self, /, *, lower: _PointLike = ..., upper: _PointLike = ...
@@ -185,11 +223,19 @@ class PgPath(Sequence[PgPoint]):
     """
 
     __match_args__ = ('points', 'closed')
-    def __new__(cls, points: Iterable[_PointLike], *, closed: bool = False) -> Self: ...
+    def __new__(cls, points: Iterable[_PointLike], *, closed: bool = False) -> Self:
+        """Build a path from its ordered vertices.
+
+        Args:
+            points: Nonempty iterable of points or coordinate pairs.
+            closed: Whether the last vertex connects back to the first.
+        """
     @property
-    def points(self) -> tuple[PgPoint, ...]: ...
+    def points(self) -> tuple[PgPoint, ...]:
+        """Tuple of vertices in stored order."""
     @property
-    def closed(self) -> bool: ...
+    def closed(self) -> bool:
+        """Whether the last vertex connects back to the first."""
     def __len__(self) -> int: ...
     @overload
     def __getitem__(self, index: SupportsIndex, /) -> PgPoint: ...
@@ -212,9 +258,15 @@ class PgPolygon(Sequence[PgPoint]):
     """
 
     __match_args__ = ('points',)
-    def __new__(cls, points: Iterable[_PointLike]) -> Self: ...
+    def __new__(cls, points: Iterable[_PointLike]) -> Self:
+        """Build a polygon without normalizing or closing the vertex sequence.
+
+        Args:
+            points: Nonempty iterable of points or coordinate pairs.
+        """
     @property
-    def points(self) -> tuple[PgPoint, ...]: ...
+    def points(self) -> tuple[PgPoint, ...]:
+        """Tuple of vertices in stored order."""
     def __len__(self) -> int: ...
     @overload
     def __getitem__(self, index: SupportsIndex, /) -> PgPoint: ...
@@ -232,11 +284,19 @@ class PgCircle:
     """A PostgreSQL circle: center and nonnegative radius in the native coordinate units."""
 
     __match_args__ = ('center', 'radius')
-    def __new__(cls, center: _PointLike, radius: float) -> Self: ...
+    def __new__(cls, center: _PointLike, radius: float) -> Self:
+        """Build a circle in the coordinate units of its center.
+
+        Args:
+            center: Center point.
+            radius: Distance from center to circumference; cannot be negative.
+        """
     @property
-    def center(self) -> PgPoint: ...
+    def center(self) -> PgPoint:
+        """Center point."""
     @property
-    def radius(self) -> float: ...
+    def radius(self) -> float:
+        """Distance from center to circumference; cannot be negative."""
     def __replace__(
         self, /, *, center: _PointLike = ..., radius: float = ...
     ) -> PgCircle: ...
@@ -251,7 +311,12 @@ class Vector(Sequence[float], Buffer):
     (at `float32` precision) and raw `bytes`/`bytearray` inputs.
     """
 
-    def __new__(cls, values: Iterable[float] | Buffer) -> Self: ...
+    def __new__(cls, values: Iterable[float] | Buffer) -> Self:
+        """Build an immutable vector at its native component precision.
+
+        Args:
+            values: Finite components from a numeric iterable or supported numeric buffer.
+        """
     def __len__(self) -> int: ...
     @overload
     def __getitem__(self, index: SupportsIndex, /) -> float: ...
@@ -273,7 +338,12 @@ class HalfVector(Sequence[float], Buffer):
     (at `float16` precision) and raw `bytes`/`bytearray` inputs.
     """
 
-    def __new__(cls, values: Iterable[float] | Buffer) -> Self: ...
+    def __new__(cls, values: Iterable[float] | Buffer) -> Self:
+        """Build an immutable vector at its native component precision.
+
+        Args:
+            values: Finite components from a numeric iterable or supported numeric buffer.
+        """
     def __len__(self) -> int: ...
     @overload
     def __getitem__(self, index: SupportsIndex, /) -> float: ...
@@ -302,7 +372,14 @@ class SparseVector:
         values: Iterable[float] | Buffer,
         *,
         dimensions: int,
-    ) -> Self: ...
+    ) -> Self:
+        """Build a sparse vector from a mapping or parallel sequences.
+
+        Args:
+            indices: Zero-based indices, or a mapping of indices to components.
+            values: Corresponding components when indices are supplied separately.
+            dimensions: Total dimension count, including implicit zero components.
+        """
     @property
     def dimensions(self) -> int:
         """Total number of dimensions in the sparse vector."""
@@ -322,7 +399,13 @@ class BitString(Sequence[bool]):
     @overload
     def __new__(cls, value: str, /) -> Self: ...
     @overload
-    def __new__(cls, value: Buffer, /, *, bit_length: int | None = None) -> Self: ...
+    def __new__(cls, value: Buffer, /, *, bit_length: int | None = None) -> Self:
+        """Pack binary digits or copy the significant bits of a buffer.
+
+        Args:
+            value: String of 0 and 1 digits, or a packed buffer in most-significant-bit order.
+            bit_length: Number of significant bits in a buffer; omitted means all bits.
+        """
     @property
     def data(self) -> bytes:
         """Packed bytes, most-significant bit first, with unused trailing bits zeroed."""
@@ -347,15 +430,23 @@ class Interval:
     """A finite PostgreSQL interval of months, days, and microseconds, with no normalization between them."""
 
     __match_args__ = ('months', 'days', 'microseconds')
-    def __new__(
-        cls, *, months: int = 0, days: int = 0, microseconds: int = 0
-    ) -> Self: ...
+    def __new__(cls, *, months: int = 0, days: int = 0, microseconds: int = 0) -> Self:
+        """Build an interval without converting between calendar and elapsed units.
+
+        Args:
+            months: Signed calendar months.
+            days: Signed calendar days.
+            microseconds: Signed elapsed microseconds.
+        """
     @property
-    def months(self) -> int: ...
+    def months(self) -> int:
+        """Signed calendar months."""
     @property
-    def days(self) -> int: ...
+    def days(self) -> int:
+        """Signed calendar days."""
     @property
-    def microseconds(self) -> int: ...
+    def microseconds(self) -> int:
+        """Signed elapsed microseconds."""
     def __replace__(
         self, /, *, months: int = ..., days: int = ..., microseconds: int = ...
     ) -> Interval: ...
@@ -378,13 +469,23 @@ class PgDate:
     """A finite PostgreSQL date, independent of Python's year limits."""
 
     __match_args__ = ('year', 'month', 'day')
-    def __new__(cls, year: int, month: int, day: int) -> Self: ...
+    def __new__(cls, year: int, month: int, day: int) -> Self:
+        """Build a finite date in the proleptic Gregorian calendar.
+
+        Args:
+            year: Astronomical year; zero denotes 1 BC.
+            month: Calendar month from 1 to 12.
+            day: Day of the month, starting at 1.
+        """
     @property
-    def year(self) -> int: ...
+    def year(self) -> int:
+        """Astronomical year; zero denotes 1 BC."""
     @property
-    def month(self) -> int: ...
+    def month(self) -> int:
+        """Calendar month from 1 to 12."""
     @property
-    def day(self) -> int: ...
+    def day(self) -> int:
+        """Day of the month, starting at 1."""
     @staticmethod
     def from_date(value: date, /) -> PgDate:
         """Construct from a `datetime.date`. Rejects `datetime.datetime` with `TypeError` to avoid silent truncation."""
@@ -407,17 +508,31 @@ class PgTime:
         microsecond: int = 0,
         *,
         utc_offset: timedelta | None = None,
-    ) -> Self: ...
+    ) -> Self:
+        """Build a wall-clock reading, optionally with a fixed offset.
+
+        Args:
+            hour: Hour from 0 to 24; hour 24 requires zero minutes, seconds and microseconds.
+            minute: Minute within the hour.
+            second: Second within the minute.
+            microsecond: Microsecond within the second.
+            utc_offset: Fixed offset east of UTC, or None for a time without a zone.
+        """
     @property
-    def hour(self) -> int: ...
+    def hour(self) -> int:
+        """Hour from 0 to 24; hour 24 requires zero minutes, seconds and microseconds."""
     @property
-    def minute(self) -> int: ...
+    def minute(self) -> int:
+        """Minute within the hour."""
     @property
-    def second(self) -> int: ...
+    def second(self) -> int:
+        """Second within the minute."""
     @property
-    def microsecond(self) -> int: ...
+    def microsecond(self) -> int:
+        """Microsecond within the second."""
     @property
-    def utc_offset(self) -> timedelta | None: ...
+    def utc_offset(self) -> timedelta | None:
+        """Fixed offset east of UTC, or None for a time without a zone."""
     @staticmethod
     def from_time(value: time, /) -> PgTime:
         """Construct from a `datetime.time`. A fixed-offset `tzinfo` becomes `utc_offset`; a zone without a fixed offset raises `ValueError`."""
@@ -440,11 +555,19 @@ class PgTimestamp:
     """A finite PostgreSQL `timestamp` or `timestamptz` outside or inside Python's `datetime` range."""
 
     __match_args__ = ('date', 'time')
-    def __new__(cls, date: PgDate, time: PgTime) -> Self: ...
+    def __new__(cls, date: PgDate, time: PgTime) -> Self:
+        """Combine a date and time, normalizing a zoned reading to UTC.
+
+        Args:
+            date: Calendar date of the reading.
+            time: Clock reading, with or without an offset.
+        """
     @property
-    def date(self) -> PgDate: ...
+    def date(self) -> PgDate:
+        """Calendar date, in UTC for a zoned timestamp."""
     @property
-    def time(self) -> PgTime: ...
+    def time(self) -> PgTime:
+        """Clock reading, in UTC for a zoned timestamp."""
     @staticmethod
     def from_datetime(value: datetime, /) -> PgTimestamp:
         """Construct from a `datetime.datetime`. Aware values are normalized to UTC; naive values stay naive."""
@@ -614,8 +737,8 @@ class ArrayCodec:
         value: object,
         convert: Callable[[object], bytes] | None = None,
         adapt: Callable[[object], object] | None = None,
-    ) -> bytes | None:
-        """Encode in binary, or return None when an element is a non-text type's text form."""
+        text_convert: Callable[[object], bytes] | None = None,
+    ) -> tuple[bytes | str, bool, bool]: ...
     def decode(
         self,
         payload: bytes,
@@ -638,7 +761,7 @@ class Description:
     @property
     def returns_rows(self) -> bool: ...
     def discovery(
-        self, values: Sequence[object], carrier: type
+        self, values: Sequence[object], carrier: type, results: bool, force: bool
     ) -> tuple[list[int], list[int]] | None: ...
     @property
     def names(self) -> list[str]: ...
@@ -750,10 +873,9 @@ def prepared_statement(
     backend: SessionHandle,
     desc: Description,
     slots: BatchSlots,
-    projection: Projection,
+    projection: Projection | None,
     scope: object,
     carrier: type,
-    builtin: bool,
 ) -> PreparedStatement[Any]: ...
 
 @final
@@ -831,13 +953,23 @@ class Notification:
     """A committed notification as delivered by PostgreSQL. The PID identifies the sending backend."""
 
     __match_args__ = ('channel', 'payload', 'pid')
-    def __new__(cls, channel: str, payload: str, pid: int) -> Self: ...
+    def __new__(cls, channel: str, payload: str, pid: int) -> Self:
+        """Build a notification value without sending it to the database.
+
+        Args:
+            channel: Name of the notification channel.
+            payload: Text supplied by the sender.
+            pid: Process ID of the sending PostgreSQL backend.
+        """
     @property
-    def channel(self) -> str: ...
+    def channel(self) -> str:
+        """Name of the notification channel."""
     @property
-    def payload(self) -> str: ...
+    def payload(self) -> str:
+        """Text supplied by the sender."""
     @property
-    def pid(self) -> int: ...
+    def pid(self) -> int:
+        """Process ID of the sending PostgreSQL backend."""
     def __copy__(self, /) -> Self: ...
     def __deepcopy__(self, /, _memo: Any) -> Self: ...
 
@@ -1133,6 +1265,8 @@ class SessionHandle:
         singular: bool,
         discard: bool = False,
         reset_after: bool = False,
+        *,
+        result_plan: WirePlan | None = None,
     ) -> tuple[str, RowBatch]: ...
     @property
     def in_transaction(self) -> bool: ...
@@ -1186,7 +1320,7 @@ class EwkbGeometry(Buffer):
         *,
         srid: int | None = None,
     ) -> Self:
-        """Construct a PostGIS `geometry` carrier from EWKB or ISO WKB bytes.
+        """Construct an exact PostGIS carrier from EWKB or ISO WKB bytes.
 
         Args:
             wkb: EWKB or ISO WKB bytes, any byte buffer, or another carrier.
@@ -1237,7 +1371,7 @@ class EwkbGeography(Buffer):
         *,
         srid: int | None = None,
     ) -> Self:
-        """Construct a PostGIS `geography` carrier from EWKB or ISO WKB bytes.
+        """Construct an exact PostGIS carrier from EWKB or ISO WKB bytes.
 
         Args:
             wkb: EWKB or ISO WKB bytes, any byte buffer, or another carrier.

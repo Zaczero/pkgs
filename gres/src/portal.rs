@@ -223,7 +223,10 @@ pub(crate) async fn run<S: Sink, H>(
     let (sender, requests) = mpsc::channel(1);
     let mut body = None;
     let next = exchange(reply, stop, async {
-        let (mut buf, codecs) = query.prepare_bind(wire).await.map_err(|e| (e, false))?;
+        let (mut buf, codecs) = query
+            .prepare_bind(wire, false)
+            .await
+            .map_err(|e| (e, false))?;
         let sink = plan(codecs);
         let description = query.into_description();
         fe::execute("", count, &mut buf).map_err(|e| (Failure::from(e), false))?;

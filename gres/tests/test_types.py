@@ -791,8 +791,24 @@ def test_enum_binding_scope_and_members(postgres: Postgres) -> None:
                     ('complete', [None, 'pending']),
                     ('later', []),
                 ]
-                with pytest.raises(errors.DecodingError, match='unmapped'):
-                    await pool.fetch_one("SELECT 'later'::binding_phase", row=tuple)
+                unmapped = "SELECT 'later'::binding_phase"
+                async with pool.connection() as conn:
+                    with pytest.raises(
+                        errors.DecodingError, match='unmapped'
+                    ) as direct:
+                        await conn.fetch_one(unmapped, row=tuple)
+                    async with conn.prepare(unmapped, row=tuple) as stmt:
+                        with pytest.raises(
+                            errors.DecodingError, match='unmapped'
+                        ) as prepared:
+                            await stmt.fetch_one()
+                    async with conn.stream(unmapped, row=tuple) as rows:
+                        with pytest.raises(
+                            errors.DecodingError, match='unmapped'
+                        ) as streamed:
+                            await anext(rows)
+                    for failure in (direct, prepared, streamed):
+                        assert failure.value.dispatch_state == 'possibly_sent'
                 async with pool.stream_arrow(
                     'SELECT $1::binding_phase AS p', (Phase.DONE,)
                 ) as stream:
@@ -1786,6 +1802,53 @@ def test_sequence_values_bind_as_one_value(postgres: Postgres) -> None:
             assert PgPoint(1, 1) in path
 
     asyncio.run(run())
+
+
+def test_frozen_value_slices_match_tuple_indexing() -> None:
+    from gres import HalfVector, PgPath, PgPoint, PgPolygon, Vector
+
+    numbers = (0, 1, 2, 3, 4)
+    points = tuple(PgPoint(i, -i) for i in numbers)
+    for value, expected, slice_type in (
+        (Vector(numbers), numbers, Vector),
+        (HalfVector(numbers), numbers, HalfVector),
+        (PgPath(points), points, tuple),
+        (PgPolygon(points), points, tuple),
+    ):
+        for key in (
+            slice(1, 4),
+            slice(-4, None, 2),
+            slice(None, None, -2),
+            slice(-2, None, -(10**100)),
+            slice(4, 1),
+            slice(-10, -20, -1),
+        ):
+            result = value[key]
+            assert type(result) is slice_type
+            assert tuple(result) == expected[key]
+
+
+def test_frozen_values_use_iterable_length_only_for_capacity() -> None:
+    from gres import HalfVector, PgPath, PgPolygon, Vector
+
+    calls: list[str] = []
+
+    class SizedTuple(tuple[Any, ...]):
+        __slots__ = ()
+
+        def __iter__(self) -> Iterator[Any]:
+            calls.append('iter')
+            return super().__iter__()
+
+        def __len__(self) -> int:
+            calls.append('len')
+            return 1
+
+    for dense in (Vector, HalfVector):
+        assert dense(SizedTuple((2, 4))) == dense((2, 4))
+    for shape in (PgPath, PgPolygon):
+        assert shape(SizedTuple(((1, 2), (3, 4)))) == shape(((1, 2), (3, 4)))
+    assert calls == ['iter', 'len'] * 4
 
 
 def test_value_reprs_and_patterns() -> None:

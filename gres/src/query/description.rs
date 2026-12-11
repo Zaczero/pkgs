@@ -72,6 +72,22 @@ impl std::ops::Deref for Description {
     }
 }
 impl Description {
+    fn unknown_oids(&self, results: bool) -> Vec<u32> {
+        let mut ids = self
+            .params
+            .iter()
+            .chain(if results {
+                self.layout.oids.as_slice()
+            } else {
+                &[]
+            })
+            .copied()
+            .filter(|&id| Codec::from_oid(id).is_none())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
     pub(crate) fn scalar_shape(&self) -> Result<(), Failure> {
         if self.layout.oids.len() == 1 {
             Ok(())
@@ -169,13 +185,15 @@ impl Description {
         &self,
         values: &Bound<'_, PyList>,
         carrier: &Bound<'_, PyType>,
+        results: bool,
+        force: bool,
     ) -> PyResult<Option<(Vec<u32>, Vec<usize>)>> {
         if self.params.len() != values.len() {
             return Err(
                 Failure::Encoding("parameter count does not match SQL").python(false, false)
             );
         }
-        let unknown = self.unknown();
+        let unknown = self.unknown_oids(results);
         let mut slots = Vec::new();
         for (i, v) in values.iter().enumerate() {
             if v.is_instance(carrier)? {
@@ -184,9 +202,10 @@ impl Description {
         }
         // A NULL built-in array binds without an element codec. This matters
         // on a cold typed fetch: row acceptance split Describe from Bind.
-        if !unknown.is_empty()
+        if !force
+            && !unknown.is_empty()
             && slots.is_empty()
-            && self.outputs.is_ok()
+            && (!results || self.outputs.is_ok())
             && self.params.iter().zip(values.iter()).all(|(&oid, value)| {
                 Codec::from_oid(oid).is_some()
                     || (value.is_none() && crate::array::builtin_binary_null(oid))
@@ -194,20 +213,11 @@ impl Description {
         {
             return Ok(None);
         }
-        Ok((!unknown.is_empty() || !slots.is_empty()).then_some((unknown, slots)))
+        Ok((force || !unknown.is_empty() || !slots.is_empty()).then_some((unknown, slots)))
     }
     #[getter]
     fn unknown(&self) -> Vec<u32> {
-        let mut ids = self
-            .params
-            .iter()
-            .chain(&self.layout.oids)
-            .copied()
-            .filter(|&id| Codec::from_oid(id).is_none())
-            .collect::<Vec<_>>();
-        ids.sort_unstable();
-        ids.dedup();
-        ids
+        self.unknown_oids(true)
     }
     /// Only known built-in arrays need discovery. Their declarations cannot refer to
     /// temporary types, so a clean pool scrub need not force another catalog dispatch.

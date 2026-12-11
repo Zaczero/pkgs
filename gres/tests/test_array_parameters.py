@@ -305,6 +305,24 @@ def test_text_fallback_is_not_charged_for_binary_array_framing(
             assert await db.fetch_one(
                 'SELECT array_dims($1::int4[])', (('1', '2', '3', '4'),), row=tuple
             ) == ('[1:4]',)
+            from gres import Adapter, Identifier
+
+            seen: list[int] = []
+
+            def encode(v: int) -> int | str:
+                seen.append(v)
+                return str(v) if v == 4 else v
+
+            adapter = Adapter(Identifier('pg_catalog', 'int4'), int, encode=encode)
+            # The binary prefix exceeds the limit before the last leaf requests
+            # text. Switching formats must not repeat even one application callback.
+            assert await db.fetch_one(
+                'SELECT array_to_string($1::int4[], $$,$$)',
+                ([1, 2, 3, 4],),
+                adapters=[adapter],
+                row=tuple,
+            ) == ('1,2,3,4',)
+            assert seen == [1, 2, 3, 4]
             with pytest.raises(errors.EncodingError, match='max_value_bytes'):
                 await db.execute('SELECT $1::int4[]', ((1, 2, 3, 4),))
 

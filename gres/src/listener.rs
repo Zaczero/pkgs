@@ -13,8 +13,11 @@ use crate::wire::{Wire, packet};
 #[derive(PartialEq, Eq, Hash)]
 #[pyclass(frozen, eq, hash, get_all, module = "gres")]
 pub(crate) struct Notification {
+    /// Name of the notification channel.
     channel: String,
+    /// Text supplied by the sender.
     payload: String,
+    /// Process ID of the sending PostgreSQL backend.
     pid: u32,
 }
 #[pymethods]
@@ -31,6 +34,12 @@ impl Notification {
             self.pid
         ))
     }
+    /// Build a notification value without sending it to the database.
+    ///
+    /// Args:
+    ///     channel: Name of the notification channel.
+    ///     payload: Text supplied by the sender.
+    ///     pid: Process ID of the sending PostgreSQL backend.
     #[new]
     const fn new(channel: String, payload: String, pid: u32) -> Self {
         Self {

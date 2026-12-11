@@ -21,7 +21,9 @@ use crate::value_protocol::{float_key, replace_fields, unpack};
 #[derive(Clone, Copy, PartialEq)]
 #[pyclass(frozen, eq, hash, get_all, module = "gres")]
 pub(crate) struct PgPoint {
+    /// First coordinate.
     pub(crate) x: f64,
+    /// Second coordinate.
     pub(crate) y: f64,
 }
 impl Hash for PgPoint {
@@ -75,6 +77,11 @@ impl PgPoint {
     const fn __getnewargs__(&self) -> (f64, f64) {
         (self.x, self.y)
     }
+    /// Build a point without attaching a coordinate reference system.
+    ///
+    /// Args:
+    ///     x: First coordinate.
+    ///     y: Second coordinate.
     #[new]
     const fn new(x: f64, y: f64) -> Self {
         Self { x, y }
@@ -99,8 +106,11 @@ impl fmt::Display for PgPoint {
 #[derive(Clone, Copy, PartialEq)]
 #[pyclass(frozen, eq, hash, get_all, module = "gres")]
 pub(crate) struct PgLine {
+    /// Coefficient of x.
     pub(crate) a: f64,
+    /// Coefficient of y.
     pub(crate) b: f64,
+    /// Constant term.
     pub(crate) c: f64,
 }
 impl Hash for PgLine {
@@ -158,6 +168,12 @@ impl PgLine {
     const fn __getnewargs__(&self) -> (f64, f64, f64) {
         (self.a, self.b, self.c)
     }
+    /// Build a line from the coefficients of Ax + By + C = 0.
+    ///
+    /// Args:
+    ///     a: Coefficient of x.
+    ///     b: Coefficient of y.
+    ///     c: Constant term.
     #[new]
     fn new(a: f64, b: f64, c: f64) -> PyResult<Self> {
         Self::coefficients(a, b, c).map_err(PyValueError::new_err)
@@ -167,7 +183,9 @@ impl PgLine {
 #[derive(Clone, Copy, PartialEq, Hash)]
 #[pyclass(frozen, eq, hash, get_all, module = "gres")]
 pub(crate) struct PgLineSegment {
+    /// First endpoint.
     pub(crate) start: PgPoint,
+    /// Last endpoint.
     pub(crate) end: PgPoint,
 }
 #[pymethods]
@@ -206,6 +224,11 @@ impl PgLineSegment {
     const fn __getnewargs__(&self) -> (PgPoint, PgPoint) {
         (self.start, self.end)
     }
+    /// Build a directed pair of endpoints without reordering them.
+    ///
+    /// Args:
+    ///     start: First endpoint.
+    ///     end: Last endpoint.
     #[new]
     fn new(start: &Bound<'_, PyAny>, end: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self {
@@ -218,7 +241,9 @@ impl PgLineSegment {
 #[derive(Clone, Copy, PartialEq, Hash)]
 #[pyclass(frozen, eq, hash, get_all, module = "gres")]
 pub(crate) struct PgBox {
+    /// Corner with the smaller coordinate on each axis.
     pub(crate) lower: PgPoint,
+    /// Corner with the larger coordinate on each axis.
     pub(crate) upper: PgPoint,
 }
 impl PgBox {
@@ -273,6 +298,11 @@ impl PgBox {
     const fn __getnewargs__(&self) -> (PgPoint, PgPoint) {
         (self.lower, self.upper)
     }
+    /// Build a bounding box, sorting the two coordinates on each axis.
+    ///
+    /// Args:
+    ///     lower: One corner of the box.
+    ///     upper: Opposite corner of the box.
     #[new]
     fn new(lower: &Bound<'_, PyAny>, upper: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self::corners(
@@ -285,7 +315,9 @@ impl PgBox {
 #[derive(Clone, Copy, PartialEq)]
 #[pyclass(frozen, eq, hash, get_all, module = "gres")]
 pub(crate) struct PgCircle {
+    /// Center point.
     pub(crate) center: PgPoint,
+    /// Distance from center to circumference; cannot be negative.
     pub(crate) radius: f64,
 }
 impl Hash for PgCircle {
@@ -336,16 +368,18 @@ impl PgCircle {
     const fn __getnewargs__(&self) -> (PgPoint, f64) {
         (self.center, self.radius)
     }
+    /// Build a circle in the coordinate units of its center.
+    ///
+    /// Args:
+    ///     center: Center point.
+    ///     radius: Distance from center to circumference; cannot be negative.
     #[new]
     fn new(center: &Bound<'_, PyAny>, radius: f64) -> PyResult<Self> {
         Self::checked(PgPoint::from_python(center)?, radius)
     }
 }
 fn point_sequence(v: &Bound<'_, PyAny>) -> PyResult<Arc<[PgPoint]>> {
-    let p: Arc<[_]> = v
-        .try_iter()?
-        .map(|v| PgPoint::from_python(&v?))
-        .collect::<PyResult<_>>()?;
+    let p = crate::value_protocol::collect_items(v, PgPoint::from_python)?;
     if p.is_empty() {
         return Err(PyValueError::new_err(
             "a PostgreSQL path or polygon requires at least one point",
@@ -371,13 +405,7 @@ mod vertices {
         let len = points.len().cast_signed();
         if let Ok(slice) = key.cast::<PySlice>() {
             let s = slice.indices(len)?;
-            let selected = std::iter::successors(Some(s.start), |&i| Some(i.wrapping_add(s.step)))
-                .take(s.slicelength)
-                .map(|i| {
-                    *points
-                        .get(i.cast_unsigned())
-                        .expect("normalized slice index")
-                });
+            let selected = crate::value_protocol::slice_items(points, &s);
             return Ok(PyTuple::new(py, selected)?.into_any());
         }
         let i = key.extract::<isize>()?;
@@ -435,13 +463,14 @@ mod vertices {
 #[pyclass(frozen, eq, hash, sequence, module = "gres")]
 pub(crate) struct PgPath {
     pub(crate) points: Arc<[PgPoint]>,
+    /// Whether the last vertex connects back to the first.
     #[pyo3(get)]
     pub(crate) closed: bool,
 }
 #[pymethods]
 impl PgPath {
     fn __repr__(&self) -> String {
-        let points = crate::value_protocol::items(self.points.iter().map(PgPoint::__repr__));
+        let points = crate::value_protocol::items(self.points.iter(), PgPoint::__repr__);
         format!(
             "PgPath([{points}], closed={})",
             if self.closed { "True" } else { "False" }
@@ -520,6 +549,11 @@ impl PgPath {
         };
         Ok(value)
     }
+    /// Build a path from its ordered vertices.
+    ///
+    /// Args:
+    ///     points: Nonempty iterable of points or coordinate pairs.
+    ///     closed: Whether the last vertex connects back to the first.
     #[new]
     #[pyo3(signature=(points,*,closed=false))]
     fn new(points: &Bound<'_, PyAny>, closed: bool) -> PyResult<Self> {
@@ -528,6 +562,7 @@ impl PgPath {
             closed,
         })
     }
+    /// Tuple of vertices in stored order.
     #[getter]
     fn points<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         PyTuple::new(py, self.points.iter().copied())
@@ -544,7 +579,7 @@ pub(crate) struct PgPolygon {
 #[pymethods]
 impl PgPolygon {
     fn __repr__(&self) -> String {
-        let points = crate::value_protocol::items(self.points.iter().map(PgPoint::__repr__));
+        let points = crate::value_protocol::items(self.points.iter(), PgPoint::__repr__);
         format!("PgPolygon([{points}])")
     }
     #[classattr]
@@ -617,12 +652,17 @@ impl PgPolygon {
         };
         Ok(value)
     }
+    /// Build a polygon without normalizing or closing the vertex sequence.
+    ///
+    /// Args:
+    ///     points: Nonempty iterable of points or coordinate pairs.
     #[new]
     fn new(points: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self {
             points: point_sequence(points)?,
         })
     }
+    /// Tuple of vertices in stored order.
     #[getter]
     fn points<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         PyTuple::new(py, self.points.iter().copied())

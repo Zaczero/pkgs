@@ -133,7 +133,8 @@ coverage = gm.box(*extent, space=WGS84)
 | Single point, line, or polygon kind (or multi form), e.g. `geometry(Point,4326)` or `geography(MultiPolygonZ)` | Native layout (`geoarrow.point`, etc.) with the column's dimensions |
 | Curves, surfaces, geometry collections, or untyped columns | `geoarrow.wkb` |
 
-- **CRS:** resolved from the column's SRID via `spatial_ref_sys` and gometry. Expressions without a declared SRID (such as `ST_Transform(geom, 3857)`) take the first non-`NULL` value's SRID; a later row with a different SRID raises `DecodingError`.
+- **CRS:** Gres resolves the column's SRID via `spatial_ref_sys` and gometry. For expressions without a declared SRID (such as `ST_Transform(geom, 3857)`), Gres uses the first non-`NULL` value it sees during read-ahead.
+- **Read-ahead:** to fix the schema at context entry, Gres reads batches until each CRS is known, the result ends, or the batches total at least 64 MiB. It replays those batches in order and continues streaming. Unresolved `geometry` fields have no CRS; unresolved `geography` fields use WGS 84. A later value in a different CRS raises `DecodingError`. For long `NULL` prefixes, provide the CRS in `schema=` or use `geometry='exact'`.
 - **Edges:** `geometry` uses planar edges; `geography` uses spherical edges (polygon interiors on the left of rings).
 - **Overrides and nested fields:** pass a GeoArrow field in `schema=` (e.g. `geoarrow.wkb`) to override one column. PostGIS arrays and composite fields stay exact EWKB unless overridden in `schema=`.
 - **Layout:** native output uses separated coordinate arrays and 32-bit list offsets (interleaved coordinates and 64-bit offsets are accepted on import); WKB supports 32-bit and 64-bit binary offsets.

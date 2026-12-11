@@ -1087,6 +1087,7 @@ dependencies = [
  "pkcs8",
  "postgres-protocol",
  "pyo3",
+ "pyo3-extra",
  "rand",
  "rustix",
  "rustls",

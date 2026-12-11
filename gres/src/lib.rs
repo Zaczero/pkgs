@@ -70,6 +70,8 @@ fn gres_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<pool::PoolSlot>()?;
     m.add_class::<portal::Portal>()?;
     m.add_function(wrap_pyfunction!(columnar::null_column, m)?)?;
+    m.add_function(wrap_pyfunction!(ewkb::empty_ewkb, m)?)?;
+    m.add_function(wrap_pyfunction!(columnar::points::first_srid, m)?)?;
     m.add_function(wrap_pyfunction!(columnar::points::point_column, m)?)?;
     m.add_function(wrap_pyfunction!(columnar::interop::parent_selection, m)?)?;
     m.add_class::<columnar::records::RecordTypes>()?;

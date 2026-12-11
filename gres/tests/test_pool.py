@@ -1257,6 +1257,7 @@ def test_query_spends_one_deadline_across_checkout(postgres: Postgres) -> None:
             with pytest.raises(errors.TimeoutError) as expired:
                 await task
             # The statement was cancelled on the server and the session kept.
+            assert expired.value.phase is None
             assert expired.value.dispatch_state == 'possibly_sent'
             assert not expired.value.connection_invalidated
             assert await pool.fetch_one('SELECT 7 AS n') == {'n': 7}
@@ -1319,6 +1320,75 @@ def test_pool_checkout_deadline_explains_nested_pool_operations(
             ) as expired:
                 await pool.fetch_one('SELECT 1', timeout=0.05)
             assert expired.value.dispatch_state == 'not_sent'
+            assert expired.value.phase == 'pool_wait'
             assert await conn.fetch_one('SELECT 1', row=scalar(int)) == 1
+
+    asyncio.run(run())
+
+
+def test_pool_connect_timeout_is_not_queue_exhaustion(postgres: Postgres) -> None:
+    async def run() -> None:
+        calls = 0
+
+        async def password(_: PasswordRequest) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                await asyncio.Future[None]()
+            return postgres.password
+
+        async with (
+            Pool(
+                host='localhost',
+                port=postgres.port,
+                user='gres_test',
+                dbname='postgres',
+                sslrootcert=postgres.cert,
+                password=password,
+                max_size=2,
+            ) as pool,
+            pool.connection(),
+        ):
+            with pytest.raises(errors.TimeoutError) as expired:
+                await pool.execute('SELECT 1', timeout=0.15)
+            assert calls == 2
+            assert isinstance(expired.value, TimeoutError)
+            assert (expired.value.phase, expired.value.dispatch_state) == (
+                'connect',
+                'not_sent',
+            )
+            assert 'checked-out connection' not in str(expired.value)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('pooled', [False, True])
+def test_resource_exit_preserves_body_failure(
+    postgres: Postgres, monkeypatch: pytest.MonkeyPatch, pooled: bool
+) -> None:
+    async def run() -> None:
+        resource = postgres.pool() if pooled else postgres.connect()
+        close = resource.aclose
+
+        async def fail() -> None:
+            await close()
+            raise errors.InterfaceError('cleanup failed')
+
+        monkeypatch.setattr(resource, 'aclose', fail)
+        primary = asyncio.CancelledError('body cancelled')
+        with pytest.raises(asyncio.CancelledError) as raised:
+            async with resource:
+                raise primary
+        assert raised.value is primary
+        assert any('cleanup failed' in note for note in primary.__notes__)
+        with pytest.raises(errors.InterfaceError, match='cleanup failed'):
+            await resource.__aexit__(None, None, None)
+
+        async def cancel() -> None:
+            raise asyncio.CancelledError('fresh cancellation')
+
+        monkeypatch.setattr(resource, 'aclose', cancel)
+        with pytest.raises(asyncio.CancelledError, match='fresh cancellation'):
+            await resource.__aexit__(ValueError, ValueError('body'), None)
 
     asyncio.run(run())

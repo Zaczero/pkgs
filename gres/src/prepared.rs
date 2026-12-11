@@ -32,10 +32,9 @@ struct State {
     backend: Py<SessionHandle>,
     desc: Py<Description>,
     slots: Py<BatchSlots>,
-    projection: Py<Projection>,
+    projection: Option<Py<Projection>>,
     scope: Py<PyAny>,
     carrier: Py<PyType>,
-    builtin: bool,
 }
 #[pymethods]
 impl State {
@@ -119,16 +118,15 @@ impl PreparedStatement {
         }
     }
 }
-#[pyfunction]
+#[pyfunction(signature=(backend,desc,slots,projection,scope,carrier))]
 pub(crate) fn prepared_statement(
     py: Python<'_>,
     backend: Py<SessionHandle>,
     desc: Py<Description>,
     slots: Py<BatchSlots>,
-    projection: Py<Projection>,
+    projection: Option<Py<Projection>>,
     scope: Py<PyAny>,
     carrier: Py<PyType>,
-    builtin: bool,
 ) -> PyResult<PreparedStatement> {
     Ok(PreparedStatement {
         state: Some(Py::new(py, State {
@@ -138,7 +136,6 @@ pub(crate) fn prepared_statement(
             projection,
             scope,
             carrier,
-            builtin,
         })?),
     })
 }
@@ -242,7 +239,7 @@ impl PreparedStatement {
                 Some(params) => slots.bind(params.bind(py))?,
                 None => slots.defaults(py)?,
             };
-            let mut builtin = s.builtin;
+            let mut builtin = s.projection.is_some();
             if builtin {
                 for value in &values {
                     if value.bind(py).is_instance(s.carrier.bind(py))? {
@@ -269,7 +266,11 @@ impl PreparedStatement {
         let (tag, mut batch) = backend.get().run_query(q, op.retention(), false).await?;
         Python::attach(|py| {
             let scope = s.scope.bind(py);
-            let make = s.projection.bind(py);
+            let make = s
+                .projection
+                .as_ref()
+                .expect("native projection admitted")
+                .bind(py);
             match op {
                 Operation::Execute => {
                     Ok(scope.call_method1(intern!(py, "command"), (tag,))?.unbind())

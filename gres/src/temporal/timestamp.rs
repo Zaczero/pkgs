@@ -67,6 +67,11 @@ impl PgTimestamp {
     const fn __match_args__() -> (&'static str, &'static str) {
         ("date", "time")
     }
+    /// Combine a date and time, normalizing a zoned reading to UTC.
+    ///
+    /// Args:
+    ///     date: Calendar date of the reading.
+    ///     time: Clock reading, with or without an offset.
     #[new]
     fn new(date: &PgDate, time: &PgTime) -> PyResult<Self> {
         Self::normalized(
@@ -76,10 +81,12 @@ impl PgTimestamp {
                 .map(|s| i64::from(s).wrapping_mul(USECS_PER_SECOND)),
         )
     }
+    /// Calendar date, in UTC for a zoned timestamp.
     #[getter]
     const fn date(&self) -> PgDate {
         PgDate::from_days(self.micros.div_euclid(END_OF_DAY) as i32).expect("finite timestamp date")
     }
+    /// Clock reading, in UTC for a zoned timestamp.
     #[getter]
     fn time(&self) -> PgTime {
         PgTime::from_counts(self.micros.rem_euclid(END_OF_DAY), self.utc.then_some(0))

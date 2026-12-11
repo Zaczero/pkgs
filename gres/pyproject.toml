@@ -69,7 +69,7 @@ cache-keys = [
   { file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "src/**/*.rs" },
   { file = "python/gres/**/*" }, { file = "LICENSE*.md" },
   { file = "../Cargo.toml" }, { file = "../Cargo.lock" }, { file = "../.cargo/config.toml" },
-  { file = "../wkb/**/*" },
+  { file = "../pyo3-extra/**/*" }, { file = "../wkb/**/*" },
   { file = "../vendor/pyo3/**/*" }, { env = "MATURIN_PEP517_ARGS" },
   { env = "CARGO_BUILD_TARGET" }, { env = "RUSTFLAGS" }, { env = "CARGO_ENCODED_RUSTFLAGS" },
   { env = "PYO3_PYTHON" }, { env = "PYO3_CONFIG_FILE" },
@@ -83,7 +83,10 @@ pyo3stubs = { path = "../pyo3stubs", editable = true }
 builds = ["cp315-manylinux_x86_64", "cp315-manylinux_aarch64"]
 adapter = "bench.pgo.adapter"
 test-groups = ["pgo"]
-native-inputs = ["wkb/Cargo.toml", "wkb/src/**/*.rs"]
+native-inputs = [
+  "pyo3-extra/Cargo.toml", "pyo3-extra/build.rs", "pyo3-extra/src/**/*.rs",
+  "wkb/Cargo.toml", "wkb/src/**/*.rs",
+]
 
 [tool.pyright]
 include = ["python/gres", "tests"]

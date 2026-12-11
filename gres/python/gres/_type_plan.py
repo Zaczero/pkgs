@@ -60,7 +60,7 @@ class _Fields:
 
 async def _fields(
     backend: SessionHandle,
-    desc: Description,
+    column_oids: list[int],
     bindings: BindingsByType,
     oids: list[int],
     unknown: list[int],
@@ -70,11 +70,11 @@ async def _fields(
 ) -> _Fields:
     needed = set(unknown).union(oids[i] for i in slots)
     if bindings.by_name:
-        needed.update(oids, desc.columns if row_output else ())
-    needed.update(desc.columns[i] for i in columns)
+        needed.update(oids, column_oids if row_output else ())
+    needed.update(column_oids[i] for i in columns)
     catalog = await describe_types(backend, sorted(needed)) if needed else {}
     if columns:
-        await check_column_types(backend, columns, desc.columns, catalog)
+        await check_column_types(backend, columns, column_oids, catalog)
     inputs: dict[int, FieldBinding] = {}
     if bindings.by_name:
         for oid in set(oids):
@@ -82,7 +82,7 @@ async def _fields(
                 inputs[oid] = selected
     outputs: dict[int, FieldBinding] = {}
     if row_output and (bindings.by_name or columns):
-        for i, oid in enumerate(desc.columns):
+        for i, oid in enumerate(column_oids):
             if (i in columns or bindings.by_name) and (
                 selected := bindings.field(
                     catalog[oid], output=True, override=columns.get(i)
@@ -330,13 +330,19 @@ class TypePlan:
         overrides: ColumnBindings | None = None,
         row_check: RowCheck | None = None,
     ) -> tuple[TypePlan | None, Sequence[object]]:
-        admission = desc.discovery(params, PgValue)
-        if admission is None and not bindings.by_name and not overrides:
+        results = row_output or arrow_output
+        admission = desc.discovery(
+            params, PgValue, results, bool(bindings.by_name or overrides)
+        )
+        if admission is None:
             return None, params
         oids = desc.params
-        unknown, slots = admission or (desc.unknown, [])
-        if row_check is not None and unknown:
-            geo_columns = row_check.declaration(desc).model_columns
+        unknown, slots = admission
+        declared = (
+            row_check.declaration(desc) if row_check is not None and unknown else None
+        )
+        if declared is not None:
+            geo_columns = declared.model_columns
         # Reuse declarations, or the whole plan if it has no value-dependent encoding.
         # Writes in this transaction may have changed spatial_ref_sys rows it relies on.
         key: _PlanKey | None = None
@@ -360,6 +366,9 @@ class TypePlan:
                     if isinstance(candidate, TypePlan):
                         return candidate, params
                     cached = candidate
+        column_oids = (
+            declared.oids if declared is not None else desc.columns if results else []
+        )
         carriers = {i: cast('PgValue', params[i]) for i in slots}
         try:
             columns = column_bindings(overrides, desc.names) if overrides else {}
@@ -367,7 +376,14 @@ class TypePlan:
                 cached
                 if cached is not None
                 else await _fields(
-                    backend, desc, bindings, oids, unknown, slots, columns, row_output
+                    backend,
+                    column_oids,
+                    bindings,
+                    oids,
+                    unknown,
+                    slots,
+                    columns,
+                    row_output,
                 )
             )
             catalog, inputs, outputs = fields.catalog, fields.inputs, fields.outputs
@@ -385,7 +401,7 @@ class TypePlan:
                 # composite fields stay exact EWKB unless the schema selects them.
                 geo_columns = (geo_columns or set()) | {
                     i
-                    for i, oid in enumerate(desc.columns)
+                    for i, oid in enumerate(column_oids)
                     if oid in families and oid not in arrays
                 }
                 exact = not geo_columns
@@ -416,7 +432,7 @@ class TypePlan:
             }
             record_output_types = {
                 oid
-                for i, oid in enumerate(desc.columns)
+                for i, oid in enumerate(column_oids)
                 if (row_output or arrow_output)
                 and i not in readers
                 and oid in catalog
@@ -486,7 +502,7 @@ class TypePlan:
                 and oid not in text_arrays
                 and oid not in record_roots
             }
-            for i, oid in enumerate(desc.columns):
+            for i, oid in enumerate(column_oids):
                 if i in readers or oid in record_roots:
                     continue
                 if oid in text_arrays and (
@@ -503,7 +519,7 @@ class TypePlan:
                     raise _unsupported_column(
                         desc, i, opaque[oid]._sql(), 'no permitted result codec'
                     )
-            # Non-spatial native arrays can transform each leaf directly into the final buffer.
+            # Native array encoders own leaf conversion and the final parameter format.
             inline_leaves = {
                 oid: f.leaf
                 for oid, f in inputs.items()
@@ -619,7 +635,7 @@ class TypePlan:
                     if geo_columns is None
                     else {
                         oid
-                        for i, oid in enumerate(desc.columns)
+                        for i, oid in enumerate(column_oids)
                         if i in geo_columns and oid in record_output_types
                     },
                     output_bindings,
@@ -647,9 +663,12 @@ class TypePlan:
                         backend,
                         families,
                         namespace,
-                        desc,
+                        oids,
                         params,
-                        exact,
+                        zip(column_oids, desc.column_modifiers, strict=True)
+                        if results and not exact
+                        else (),
+                        exact or not results,
                         arrays,
                         writers,
                         readers,
@@ -717,24 +736,13 @@ class TypePlan:
                                 if spatial is not None and oid in families
                                 else None
                             )
-                            binary = array.encode_parameter(
-                                v, convert, inline_leaves.get(oid)
+                            values[i], formats[i], nulls = array.encode_parameter(
+                                v,
+                                convert,
+                                inline_leaves.get(oid),
+                                None if convert is None else _hex(convert),
                             )
-                            if binary is None:
-                                # A str element is PostgreSQL text: send the whole array
-                                # as an array literal for the server's input function.
-                                element = catalog[oid].element
-                                assert element is not None
-                                values[i], nulls = element.encode_text(
-                                    v,
-                                    None if convert is None else _hex(convert),
-                                    inline_leaves.get(oid),
-                                    max_value_bytes,
-                                )
-                                formats[i] = False
-                                needs_array_nulls |= nulls
-                            else:
-                                values[i] = binary
+                            needs_array_nulls |= nulls
                         elif (
                             v is not None
                             and spatial is not None
@@ -776,7 +784,7 @@ class TypePlan:
                 },
                 {
                     i: record_outputs[oid]
-                    for i, oid in enumerate(desc.columns)
+                    for i, oid in enumerate(column_oids)
                     if oid in record_outputs
                 }
                 | {i: r.binary for i, r in readers.items()},
@@ -791,7 +799,7 @@ class TypePlan:
                 outputs,
                 {
                     oid
-                    for oid in desc.columns
+                    for oid in column_oids
                     if oid in (114, 3802)
                     or (oid in scalars and catalog[oid].scalar_oid in (114, 3802))
                 },

@@ -30,6 +30,7 @@ from gres._endpoints import endpoints
 from gres._executor import _SessionExecutor
 from gres._lib import Parameters, Route, SessionHandle, TcpOptions
 from gres._listener import _ListenSource
+from gres._resource import close_context
 from gres._tls import resolve_tls
 from gres._transaction import _Scope
 
@@ -839,4 +840,4 @@ class Connection(_SessionExecutor, _ListenSource):
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        await self.aclose()
+        await close_context(self.aclose, 'connection', exc)

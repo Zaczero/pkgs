@@ -122,6 +122,21 @@ impl<'py> ArrayInput<'py> {
         }
         Err(input_error(ARRAY_INPUT))
     }
+    /// Snapshot application conversions before deciding the wire format. Keep axes and
+    /// bounds from admission; a lowered list/tuple can itself be a scalar value.
+    pub(crate) fn lower(mut self, py: Python<'py>, adapt: &Bound<'py, PyAny>) -> PyResult<Self> {
+        let mut values = Vec::new();
+        self.visit(|v| {
+            values.push(if v.is_none() {
+                v.clone()
+            } else {
+                adapt.call1((v,))?
+            });
+            Ok(())
+        })?;
+        self.storage = Storage::Flat(PyTuple::new(py, values)?);
+        Ok(self)
+    }
     fn nested(value: Bound<'py, PyAny>, tuple_axes: bool) -> PyResult<Self> {
         let dimensions = axis_dimensions(&value, tuple_axes)?;
         let count = dimensions.iter().try_fold(1_usize, |n, &axis| {

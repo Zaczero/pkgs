@@ -363,7 +363,7 @@ impl Projection {
                 );
             Shape::Named { factory, keys }
         };
-        let decoders = decoders.unwrap_or_else(|| {
+        let mut decoders = decoders.unwrap_or_else(|| {
             let mut decoders = Vec::new();
             for (i, &oid) in layout.oids.iter().enumerate() {
                 if Codec::from_oid(oid).is_some_and(Codec::json_document) {
@@ -373,6 +373,12 @@ impl Projection {
             }
             decoders
         });
+        decoders.truncate(
+            decoders
+                .iter()
+                .rposition(Option::is_some)
+                .map_or(0, |i| i.wrapping_add(1)),
+        );
         Self {
             shape,
             decoders,

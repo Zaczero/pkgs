@@ -9,7 +9,7 @@ import pytest
 from gres import Decoding, JsonDocument, Pool, Query, errors, raw_sql, scalar
 
 if TYPE_CHECKING:
-    from conftest import Postgres
+    from conftest import Postgres, RecordedMetrics
 
 
 def test_automatic_reuse_after_string_mode_change(postgres: Postgres) -> None:
@@ -601,5 +601,54 @@ def test_interrupt_dispatched_prepared_write(
                 )
             finally:
                 await monitor.execute('DROP TABLE prepared_receipts')
+
+    asyncio.run(run())
+
+
+def test_execute_discards_unknown_returning_without_discovery(
+    postgres: Postgres, recorded_metrics: RecordedMetrics
+) -> None:
+    async def run() -> None:
+        async with postgres.connect(
+            decoding=Decoding(unknown='error'), meter_provider=recorded_metrics.provider
+        ) as db:
+            await db.execute('CREATE TEMP TABLE saved(n int)')
+            sql = 'INSERT INTO saved VALUES ($1) RETURNING n::numeric::money'
+            async with db.prepare(sql) as stmt:
+                assert (await stmt.execute((17,))).row_count == 1
+                assert not recorded_metrics.counts(
+                    'gres.type_cache.lookups', 'gres.cache.result'
+                )
+                with pytest.raises(errors.UnsupportedTypeError) as err:
+                    await stmt.fetch_one((18,))
+                assert err.value.dispatch_state == 'not_sent'
+            assert await db.fetch_all('SELECT n FROM saved', row=scalar(int)) == [17]
+
+    asyncio.run(run())
+
+
+def test_prepared_output_codec_survives_input_format_changes(
+    postgres: Postgres,
+) -> None:
+    from gres import Codec, Identifier
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute("CREATE TYPE pg_temp.phase AS ENUM ('ready')")
+            column = Codec(
+                Identifier('pg_temp', 'phase'),
+                str,
+                format='text',
+                decode=lambda b: bytes(b).decode().upper(),
+            )
+            async with db.prepare(
+                "SELECT ($1::int4[])[1]::text AS n, 'ready'::pg_temp.phase AS p",
+                row=tuple[int, str],
+                column_adapters={'p': column},
+            ) as stmt:
+                assert await stmt.fetch_one(([1],)) == (1, 'READY')
+                assert await stmt.fetch_one((['2'],)) == (2, 'READY')
+                db.invalidate_types()
+                assert await stmt.fetch_one(([3],)) == (3, 'READY')
 
     asyncio.run(run())
