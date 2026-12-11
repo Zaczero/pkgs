@@ -13,7 +13,9 @@
 </p>
 
 <p align="center">
+<!-- benchmark:hero -->
   Up to <strong>36× the throughput</strong> of Uvicorn, Hypercorn, and Gunicorn.
+<!-- /benchmark:hero -->
   <a href="https://h2corn.monicz.dev/benchmarks/">Explore the benchmarks</a>.
 </p>
 
@@ -78,7 +80,9 @@ For production, place h2corn behind a TLS-terminating reverse proxy over a priva
 
 ## Benchmarks
 
-Serving the same [Starlette](https://www.starlette.io/) application on one worker, h2corn delivered **116,913 req/s** — **10×** [Gunicorn](https://gunicorn.org/), **15×** [Uvicorn](https://www.uvicorn.org/), and **36×** [Hypercorn](https://hypercorn.readthedocs.io/).
+<!-- benchmark:comparison -->
+Serving the same [Starlette](https://www.starlette.io/) application on one worker, h2corn delivered **116,913 req/s**: **10×** [Gunicorn](https://gunicorn.org/), **15×** [Uvicorn](https://www.uvicorn.org/), and **36×** [Hypercorn](https://hypercorn.readthedocs.io/).
+<!-- /benchmark:comparison -->
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="bench/results/plots/benchmark_http_1_get_1_worker-loopback-narrow-dark.svg">

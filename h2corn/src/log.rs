@@ -14,10 +14,10 @@ use anstream::{AutoStream, ColorChoice};
 use http::Method;
 use owo_colors::{OwoColorize as _, Style};
 
-use crate::config::{BindTarget, LogFormat, ServerConfig};
+use crate::config::LogFormat;
 use crate::http::digits;
 use crate::http::response::{FinalResponseBody, ResponseAction};
-use crate::http::scope::{ScopeHost, resolve_scope_view};
+use crate::http::scope::{ScopeHost, forwarded_client};
 use crate::http::types::{BytesStr, HttpStatusCode, HttpVersion, RequestHead, status_code};
 pub(crate) use crate::log::event::Event;
 use crate::proxy_protocol::ConnectionInfo;
@@ -247,34 +247,23 @@ fn write_escaped(out: &mut impl fmt::Write, value: &str) -> fmt::Result {
     out.write_str(rest)
 }
 
-struct HostDisplay<T>(T);
-
-impl<T> fmt::Display for HostDisplay<T>
-where
-    T: AsRef<str> + fmt::Display,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.as_ref().contains(':') && !self.0.as_ref().starts_with('[') {
-            write!(f, "[{}]", self.0)
-        } else {
-            write!(f, "{}", self.0)
-        }
-    }
-}
-
-fn format_client_label(ctx: &RequestContext) -> String {
+fn format_client_label(format: LogFormat, append: impl FnOnce(&mut String)) -> String {
     let mut label = String::with_capacity(MAX_IPV6_CLIENT.len());
-    append_log_client(&mut label, ctx);
+    append(&mut label);
     // Column alignment is a property of the human-readable line. JSON must
     // carry the label verbatim: a forwarded host can legitimately end in a
     // space, so padding here and trimming there would silently rewrite
     // peer-supplied content.
-    if ctx.connection.config.log_format != LogFormat::Json && !label.starts_with('[') {
+    if format != LogFormat::Json && !label.starts_with('[') {
         while label.len() < IPV4_CLIENT_WIDTH {
             label.push(' ');
         }
     }
     label
+}
+
+pub(crate) fn format_peer_label(format: LogFormat, info: &ConnectionInfo) -> Box<str> {
+    format_client_label(format, |out| append_connection_client_label(out, info)).into_boxed_str()
 }
 
 struct ActiveAccessLog {
@@ -283,7 +272,7 @@ struct ActiveAccessLog {
     connection: Arc<ConnectionShared>,
     request: AccessLogRequest,
     /// Per-request label only when trusted proxy headers can vary the client per request;
-    /// `None` borrows `connection.client_label` directly with zero copy.
+    /// `None` borrows `connection.default_client_label()` directly with zero copy.
     per_request_client_label: Option<String>,
     started_at: Instant,
     format: LogFormat,
@@ -291,31 +280,29 @@ struct ActiveAccessLog {
 
 impl ActiveAccessLog {
     fn new(ctx: &RequestContext) -> Self {
-        let per_request_client_label = if ctx.connection.info.proxy_headers_trusted {
-            Some(format_client_label(ctx))
-        } else {
-            let _ = ctx
-                .connection
-                .client_label(|| Box::from(format_client_label(ctx)));
-            None
-        };
+        let connection = &ctx.connection;
+        let format = connection.config.log_format;
+        let per_request_client_label =
+            forwarded_client(&ctx.request, &connection.config, &connection.info).map(
+                |(host, port)| {
+                    format_client_label(format, |out| {
+                        host.with_text(|host| append_client_label(out, host, port));
+                    })
+                },
+            );
         Self {
             connection: Arc::clone(&ctx.connection),
             request: AccessLogRequest::from_request(&ctx.request),
             per_request_client_label,
             started_at: Instant::now(),
-            format: ctx.connection.config.log_format,
+            format,
         }
     }
 
     fn client_label(&self) -> &str {
-        self.per_request_client_label.as_deref().unwrap_or_else(|| {
-            self.connection.client_label(|| {
-                unreachable!(
-                    "non-proxy connection client label is initialized in ActiveAccessLog::new"
-                )
-            })
-        })
+        self.per_request_client_label
+            .as_deref()
+            .unwrap_or_else(|| self.connection.default_client_label())
     }
 }
 
@@ -552,19 +539,21 @@ mod observe_tests {
     }
 }
 
-pub(crate) fn emit_banner(config: &ServerConfig, tls: bool) {
+pub(crate) fn emit_banner(addresses: Vec<String>, format: LogFormat, http1: bool, tls: bool) {
     const LISTENING_PREFIX: &str = "Listening on ";
     const LISTENING_INDENT: &str = "             ";
 
-    if config.log_format == LogFormat::Json {
+    let mut urls = addresses
+        .into_iter()
+        .map(|address| format_listen_target(address, tls));
+    if format == LogFormat::Json {
         // The aligned, styled banner is a human artifact; a machine stream
         // gets the same facts as events instead.
         Event::Starting.emit_json(|f| f.str("version", env!("CARGO_PKG_VERSION")));
-        for bind in &config.binds {
-            let url = format_listen_target(bind, tls);
+        for url in urls {
             Event::Listening.emit_json(|f| f.str("url", &url));
         }
-        if config.http1.enabled {
+        if http1 {
             Event::Http1Enabled.emit_json(|_| {});
         }
         return;
@@ -578,18 +567,14 @@ pub(crate) fn emit_banner(config: &ServerConfig, tls: bool) {
         env!("CARGO_PKG_VERSION"),
     ));
 
-    let mut binds = config
-        .binds
-        .iter()
-        .map(|bind| format_listen_target(bind, tls));
-    if let Some(first) = binds.next() {
+    if let Some(first) = urls.next() {
         write_listen_target_line(&mut stderr, LISTENING_PREFIX, &first);
-        for bind in binds {
+        for bind in urls {
             write_listen_target_line(&mut stderr, LISTENING_INDENT, &bind);
         }
     }
 
-    if config.http1.enabled {
+    if http1 {
         drop(writeln!(
             stderr,
             "HTTP/1 compatibility is enabled; disable with http1=False (--no-http1)",
@@ -683,15 +668,11 @@ fn emit_access_log(
     sink::write_line(format, line.as_slice());
 }
 
-fn format_listen_target(bind: &BindTarget, tls: bool) -> String {
-    match bind {
-        BindTarget::Tcp { host, port } => format!(
-            "{}://{}:{port}",
-            if tls { "https" } else { "http" },
-            HostDisplay(host.as_ref())
-        ),
-        BindTarget::Unix { path } => format!("unix:{path}"),
-        BindTarget::Fd { fd } => format!("fd://{fd}"),
+fn format_listen_target(address: String, tls: bool) -> String {
+    if address.starts_with("unix:") || address.starts_with("fd://") {
+        address
+    } else {
+        format!("{}://{address}", if tls { "https" } else { "http" })
     }
 }
 
@@ -797,16 +778,6 @@ fn append_connection_client_label(out: &mut String, info: &ConnectionInfo) {
             ScopeHost::Ip(&client.ip).with_text(|host| append_client_label(out, host, client.port));
         },
         None => out.push_str("unix"),
-    }
-}
-
-fn append_log_client(out: &mut String, ctx: &RequestContext) {
-    let connection = &ctx.connection;
-    let view = resolve_scope_view(&ctx.request, &connection.config, &connection.info);
-    if let Some((host, port)) = view.client {
-        host.with_text(|host| append_client_label(out, host, port));
-    } else {
-        append_connection_client_label(out, &connection.info);
     }
 }
 
@@ -1052,6 +1023,7 @@ mod tests {
     };
     use crate::config::{ForwardedFields, ProxyConfig, ServerConfig};
     use crate::http::header_meta::RequestHeaderMeta;
+    use crate::http::scope::resolve_scope_view_for_asgi;
     use crate::http::types::{
         BytesStr, H1RequestHeaders, HttpVersion, RequestHead, RequestHeaders, RequestTarget,
     };
@@ -1247,7 +1219,7 @@ mod tests {
                 proxy: ProxyConfig {
                     trust_headers: true,
                     trusted_peers: Box::new([parse_trusted_peer("127.0.0.1").unwrap()]),
-                    forwarded_fields: ForwardedFields::default(),
+                    forwarded_fields: ForwardedFields::all(),
                     protocol: ProxyProtocolMode::Off,
                 },
                 ..test_fixtures::server_config_parts()
@@ -1265,40 +1237,48 @@ mod tests {
                 ConnectionSecurity::Plaintext,
             );
 
-            let label_for = |client: &str| {
-                let head = Bytes::from(format!("X-Forwarded-For: {client}\r\n"));
-                let mut headers = H1RequestHeaders::new(head.clone());
-                let value = &head[b"X-Forwarded-For: ".len()..head.len() - 2];
-                let known_header = headers
-                    .push(b"X-Forwarded-For", value)
-                    .unwrap()
-                    .expect("X-Forwarded-For is a known header");
-                let mut header_meta = RequestHeaderMeta::default();
-                header_meta.observe_known_header_slice(known_header, value, 0, true);
-                let request = RequestHead {
-                    http_version: HttpVersion::Http1_1,
-                    method: Method::GET,
-                    target: RequestTarget::normal(
-                        BytesStr::from_static("http"),
-                        BytesStr::from_static("/"),
-                    ),
-                    headers: RequestHeaders::from_h1(headers),
-                    header_meta,
+            let label_for =
+                |name: &[u8], value: &'static [u8], expected: &str, overridden: bool| {
+                    let head = Bytes::from_static(value);
+                    let mut headers = H1RequestHeaders::new(head.clone());
+                    let mut header_meta = RequestHeaderMeta::default();
+                    if !name.is_empty() {
+                        let known = headers.push(name, &head).unwrap().expect("known field");
+                        header_meta.observe_known_header_slice(known, &head, 0, true);
+                    }
+                    let request = RequestHead {
+                        http_version: HttpVersion::Http1_1,
+                        method: Method::GET,
+                        target: RequestTarget::normal(
+                            BytesStr::from_static("http"),
+                            BytesStr::from_static("/"),
+                        ),
+                        headers: RequestHeaders::from_h1(headers),
+                        header_meta,
+                    };
+                    let context = RequestContext::new(Arc::clone(&connection), request);
+                    let resolved = resolve_scope_view_for_asgi(
+                        &context.request,
+                        &connection.config,
+                        &connection.info,
+                    );
+                    assert_eq!(resolved.client_overridden, overridden);
+                    let (host, port) = resolved.view.client.expect("peer client");
+                    host.with_text(|host| assert_eq!(host, expected));
+                    let log = ActiveAccessLog::new(&context);
+                    drop(context);
+                    assert_eq!(log.per_request_client_label.is_some(), overridden);
+                    assert_eq!(log.client_label().trim_end(), format!("{expected}:{port}"));
                 };
-                let context = RequestContext::new(Arc::clone(&connection), request);
-                ActiveAccessLog::new(&context)
-                    .client_label()
-                    .trim_end()
-                    .to_owned()
-            };
-
-            let first = label_for("198.51.100.9");
-            let second = label_for("203.0.113.7");
-            assert!(first.starts_with("198.51.100.9"), "got {first}");
-            assert!(
-                second.starts_with("203.0.113.7"),
-                "the second request on this connection reported {second}, \
-                 which is the first request's client"
+            label_for(b"", b"", "127.0.0.1", false);
+            label_for(b"x-forwarded-for", b"not an ip", "127.0.0.1", false);
+            label_for(b"x-forwarded-prefix", b"/edge", "127.0.0.1", false);
+            label_for(b"x-forwarded-for", b"198.51.100.9", "198.51.100.9", true);
+            label_for(
+                b"forwarded",
+                b"for=203.0.113.7;proto=https",
+                "203.0.113.7",
+                true,
             );
         });
     }

@@ -447,8 +447,8 @@ def check_python_fences(paths: list[Path] | None = None) -> None:
 
 
 def main() -> int:
-    sys.path.insert(0, str(ROOT.parent / 'tools' / 'docs'))
     from check_discovery import collect_discovery_errors
+    from site_config import require_site_url
 
     rendered = _rendered_site()
     check_rendered_anchors(rendered)
@@ -457,7 +457,9 @@ def main() -> int:
     check_benchmark_results()
     check_readme_benchmark_figures()
     check_python_fences()
-    discovery_errors = collect_discovery_errors(SITE, 'https://h2corn.monicz.dev/')
+    discovery_errors = collect_discovery_errors(
+        SITE, require_site_url(ROOT / 'properdocs.yml')
+    )
     if discovery_errors:
         raise AssertionError(
             'discovery/caching checks failed:\n' + '\n'.join(discovery_errors)

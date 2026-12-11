@@ -135,6 +135,7 @@ test-command = "python {package}/examples/embedded.py"
 
 [tool.ci]
 test-tools = ["rust"]
+test-once = ["tests/test_public_docs.py"]
 
 [tool.ci.pgo]
 builds = ["cp315-manylinux_x86_64", "cp315-manylinux_aarch64"]
@@ -161,9 +162,6 @@ SendAfterCloseError = "PyO3 create_exception! subclass of OSError has no inspect
 
 [tool.ruff]
 extend = "../ruff.toml"
-
-[tool.ruff.lint]
-extend-select = ["non-capitalized-section-name", "missing-new-line-after-section-name", "missing-dashed-underline-after-section", "missing-section-underline-after-name", "mismatched-section-underline-length", "no-blank-line-after-section", "no-blank-line-before-section", "blank-lines-between-header-and-content", "empty-docstring-section", "missing-section-name-colon"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["examples"]

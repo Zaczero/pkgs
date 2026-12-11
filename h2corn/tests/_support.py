@@ -486,8 +486,7 @@ async def stop_serving(server: Server, task: asyncio.Task) -> None:
         if not done:
             task.cancel()
             await asyncio.wait((task,), timeout=HANG_BOUND)
-    if (generation := server._generation) is not None:
-        await asyncio.wait((generation.released,), timeout=HANG_BOUND)
+    await asyncio.wait_for(server.wait_closed(), timeout=HANG_BOUND)
     if task.done() and not task.cancelled() and (error := task.exception()) is not None:
         raise error
 

@@ -1,5 +1,5 @@
 use std::mem::{swap, take};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -165,18 +165,17 @@ struct WorkerRetirement {
 
 impl RuntimeLimits {
     pub(crate) fn new(
-        config: &ServerConfig,
+        limit_concurrency: Option<NonZeroUsize>,
+        max_requests: Option<NonZeroU64>,
         shard: &Shard,
         retire_trigger: Option<Py<PyAny>>,
     ) -> Option<Self> {
-        if config.limit_concurrency.is_none() && config.max_requests.is_none() {
+        if limit_concurrency.is_none() && max_requests.is_none() {
             return None;
         }
         Some(Self {
-            concurrency: config
-                .limit_concurrency
-                .map(|limit| Arc::new(Semaphore::new(limit.get()))),
-            request_limit: config.max_requests.map(|max_requests| RequestLimit {
+            concurrency: limit_concurrency.map(|limit| Arc::new(Semaphore::new(limit.get()))),
+            request_limit: max_requests.map(|max_requests| RequestLimit {
                 max_requests,
                 completed_tasks: AtomicU64::new(0),
                 retirement: Mutex::new(retire_trigger.map(|trigger| WorkerRetirement {
@@ -420,7 +419,7 @@ pub(crate) struct ConnectionShared {
     scope_cache: ConnectionScopeCache,
     /// The access-log client label for this connection's socket peer, built on
     /// first use. Only requests that do not override the client with trusted
-    /// proxy headers may read it -- see `ConnectionShared::client_label`.
+    /// proxy headers may read it -- see `ConnectionShared::default_client_label`.
     default_client_label: OnceLock<Box<str>>,
     /// Last field: settles the tracker only after `app` above has released,
     /// covering every context clone — including request children hard-aborted
@@ -453,20 +452,11 @@ impl ConnectionShared {
         })
     }
 
-    /// The access-log client label for this connection's socket peer.
-    ///
-    /// The peer address is fixed for the life of the connection, but
-    /// `Forwarded` / `X-Forwarded-For` name a different client per *request*
-    /// when they are trusted -- a proxy multiplexes many end clients over one
-    /// upstream keep-alive connection. Caching across that would stamp one
-    /// request's log line with another client's address, so callers must only
-    /// reach this when no per-request override is possible.
-    pub(crate) fn client_label(&self, build: impl FnOnce() -> Box<str>) -> &str {
-        debug_assert!(
-            !self.info.proxy_headers_trusted,
-            "a trusted proxy names the client per request, so its label cannot be cached"
-        );
-        self.default_client_label.get_or_init(build)
+    /// Format only the connection peer here. A trusted per-request override
+    /// must never enter this connection-wide cache.
+    pub(crate) fn default_client_label(&self) -> &str {
+        self.default_client_label
+            .get_or_init(|| crate::log::format_peer_label(self.config.log_format, &self.info))
     }
 
     /// The ASGI TLS extension for this connection, or `None` on plaintext.

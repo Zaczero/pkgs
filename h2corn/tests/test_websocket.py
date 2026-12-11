@@ -18,6 +18,7 @@ from tests._support import (
     finish_h2_connection,
     h2_request,
     open_h2_connection,
+    read_h2_response,
     read_http1_response,
     read_raw_h2_frames,
     running_server,
@@ -993,7 +994,7 @@ async def test_http1_websocket_idle_session_ignores_timeout_request_body_idle() 
     assert _decode_ws_close_payload(frames[1][1])[0] == 1000
 
 
-async def test_h2_websocket_idle_session_ignores_timeout_request_body_idle() -> None:
+async def test_h2_websocket_tunnel_ignores_http_body_limits() -> None:
     from fastapi import FastAPI, WebSocket
 
     websocket_app = FastAPI()
@@ -1001,21 +1002,16 @@ async def test_h2_websocket_idle_session_ignores_timeout_request_body_idle() -> 
     @websocket_app.websocket('/ws')
     async def websocket_endpoint(websocket: WebSocket) -> None:
         await websocket.accept()
-        message = await websocket.receive_text()
-        await websocket.send_text(f'echo:{message}')
+        for _ in range(3):
+            message = await websocket.receive_text()
+            await websocket.send_text(f'echo:{message}')
         await websocket.close()
 
     config = Config(
         port=0,
         timeout_request_body_idle=0.05,
-        request_policies=(
-            RequestPolicy(
-                path='/*',
-                limit_request_body_size=0,
-                timeout_request_body_idle=0.01,
-                timeout_h2_response_stall=0,
-            ),
-        ),
+        limit_request_body_size=16,
+        request_policies=(RequestPolicy(path='/ws', timeout_request_body_idle=0.01),),
     )
     async with running_server(websocket_app, config) as server:
         reader, writer, conn, stream_id, handshake = await _h2_open_websocket_stream(
@@ -1025,9 +1021,8 @@ async def test_h2_websocket_idle_session_ignores_timeout_request_body_idle() -> 
         try:
             assert handshake.terminal is None
             await asyncio.sleep(0.2)
-            conn.send_data(
-                stream_id, _encode_ws_client_frame(0x1, b'hello'), end_stream=False
-            )
+            for _ in range(3):
+                conn.send_data(stream_id, _encode_ws_client_frame(0x1, b'hello!'))
             writer.write(conn.data_to_send())
             await writer.drain()
             terminal, detail, frames = await _read_ws_server_result(
@@ -1037,14 +1032,33 @@ async def test_h2_websocket_idle_session_ignores_timeout_request_body_idle() -> 
                 stream_id,
                 handshake,
             )
+            assert terminal == 'ended'
+            http_stream = conn.get_next_available_stream_id()
+            conn.send_headers(
+                http_stream,
+                [
+                    (b':method', b'POST'),
+                    (b':scheme', b'http'),
+                    (b':authority', b'localhost'),
+                    (b':path', b'/upload'),
+                    (b'content-length', b'17'),
+                ],
+            )
+            conn.send_data(http_stream, b'x' * 17, end_stream=True)
+            writer.write(conn.data_to_send())
+            await writer.drain()
+            status, _, _ = await asyncio.wait_for(
+                read_h2_response(reader, writer, conn, http_stream), timeout=5
+            )
+            assert status == 413
         finally:
             writer.close()
             await writer.wait_closed()
 
     assert terminal == 'ended'
     assert detail is None
-    assert frames[0] == (0x1, b'echo:hello')
-    assert _decode_ws_close_payload(frames[1][1])[0] == 1000
+    assert frames[:-1] == [(0x1, b'echo:hello!')] * 3
+    assert _decode_ws_close_payload(frames[-1][1])[0] == 1000
 
 
 @pytest.mark.parametrize(

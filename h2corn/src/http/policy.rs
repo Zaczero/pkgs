@@ -62,7 +62,12 @@ impl RequestPolicies {
         head: &RequestHead,
     ) -> Result<ResolvedRequestPolicy, HttpStatusCode> {
         let grpc = head.is_grpc();
-        if (!grpc && self.rules.is_empty()) || head.protocol_is_websocket() {
+        if head.protocol_is_websocket() {
+            // DATA belongs to the tunnel, not an HTTP message body. The
+            // connection writer still enforces the default stall timeout.
+            return Ok(self.stream_default());
+        }
+        if !grpc && self.rules.is_empty() {
             return Ok(self.default);
         }
         if grpc && !self.grpc_enabled {
@@ -83,13 +88,13 @@ impl RequestPolicies {
             }
         }
         Ok(if grpc {
-            self.grpc_stream_default()
+            self.stream_default()
         } else {
             self.default
         })
     }
 
-    const fn grpc_stream_default(&self) -> ResolvedRequestPolicy {
+    const fn stream_default(&self) -> ResolvedRequestPolicy {
         ResolvedRequestPolicy {
             limit_request_body_size: None,
             timeout_request_body_idle: None,
@@ -332,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn websocket_candidate_keeps_the_ordinary_policy() {
+    fn websocket_candidate_keeps_only_the_default_writer_policy() {
         let selected = policy(NonZeroU64::new(1), Some(2), Some(3));
         let fallback = policy(NonZeroU64::new(4), Some(5), Some(6));
         let policies = RequestPolicies::new(false, fallback, vec![("/*".to_owned(), selected)])
@@ -350,7 +355,8 @@ mod tests {
             header_meta: RequestHeaderMeta::default(),
         };
 
-        assert_eq!(policies.resolve(&websocket), Ok(fallback));
+        let tunnel = policy(None, None, Some(6));
+        assert_eq!(policies.resolve(&websocket), Ok(tunnel));
 
         let mut grpc_labeled_websocket = websocket;
         grpc_labeled_websocket
@@ -363,7 +369,7 @@ mod tests {
             );
         let no_rules =
             RequestPolicies::new(false, fallback, Vec::new()).expect("empty policy table");
-        assert_eq!(no_rules.resolve(&grpc_labeled_websocket), Ok(fallback));
+        assert_eq!(no_rules.resolve(&grpc_labeled_websocket), Ok(tunnel));
     }
 
     #[test]

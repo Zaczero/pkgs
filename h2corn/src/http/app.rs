@@ -21,7 +21,7 @@ use crate::http::response::{
     HttpResponseTransport, ResponseActions, ResponseController, apply_admitted_http_event,
     finalize_response,
 };
-use crate::log::ResponseLogState;
+use crate::log::{HttpAccessLogState, ResponseLogState};
 use crate::runtime::{RequestAdmission, RequestContext, StreamInput, start_app_call};
 
 pub(crate) enum HttpRequestBody {
@@ -31,16 +31,6 @@ pub(crate) enum HttpRequestBody {
         rx: mpsc::Receiver<StreamInput>,
         disconnect: Arc<RequestInputShared>,
     },
-}
-
-pub(crate) struct HttpRequestState {
-    response: ResponseController,
-    send_buffer: HttpSendBuffer,
-}
-
-pub(crate) struct RunningHttpRequest<F> {
-    pub(crate) state: HttpRequestState,
-    pub(crate) app_task: F,
 }
 
 /// Poll an app driver exactly once without yielding to the scheduler.
@@ -57,111 +47,55 @@ where
     task.as_mut().poll(&mut cx)
 }
 
-pub(crate) fn start_asgi_http_request(
-    ctx: Box<RequestContext>,
-    request_body: HttpRequestBody,
-    admission: RequestAdmission,
-    send: (HttpSendState, HttpSendBuffer),
-) -> RunningHttpRequest<impl Future<Output = Result<(), H2CornError>> + Send> {
-    let (send_state, send_buffer) = send;
-    let head_only = ctx.request.method == Method::HEAD;
-    let supports_response_trailers = ctx.request.accepts_trailers();
-    // The guard keeps the connection alive, which keeps the app runtime and
-    // the teardown tracker alive with it.
-    let connection = Arc::clone(&ctx.connection);
-
-    let failure = send_state.failure_notification();
-    let app_task = start_app_call(
-        connection,
-        AppCallArgs::http(ctx, request_body, send_state),
-        admission,
-        failure,
-    );
-
-    RunningHttpRequest {
-        state: HttpRequestState {
-            response: ResponseController::new(head_only, supports_response_trailers),
-            send_buffer,
-        },
-        app_task,
-    }
-}
-
-pub(crate) async fn run_asgi_http_request<T>(
+/// Own the application, response and cancellation log through request teardown.
+/// H1 watches the peer; H2 delegates peer loss to stream-task cancellation
+/// and specializes this with a never-ready future.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "access_log and app_task deliberately stay alive across response driving so drop order logs and cancels on teardown"
+)]
+pub(crate) async fn run_http_request<T: HttpResponseTransport>(
     ctx: Box<RequestContext>,
     request_body: HttpRequestBody,
     admission: RequestAdmission,
     transport: &mut T,
-    response_log: &mut ResponseLogState,
+    read_body_bytes: impl Fn() -> u64,
     peer_lost: impl Future<Output = io::Error> + Send,
-) -> Result<(), H2CornError>
-where
-    T: HttpResponseTransport,
-{
-    let send_state = transport.new_http_send_state();
-    let RunningHttpRequest { state, app_task } =
-        start_asgi_http_request(ctx, request_body, admission, send_state);
+) -> Result<(), H2CornError> {
+    let mut access_log = HttpAccessLogState::new(&ctx, read_body_bytes);
+    let response_log = &mut access_log.response;
+    let mut controller = ResponseController::new(
+        ctx.request.method == Method::HEAD,
+        ctx.request.accepts_trailers(),
+    );
+    let (send_state, mut send_buffer) = transport.new_http_send_state();
+    let failure = send_state.failure_notification();
+    let app_task = start_app_call(
+        Arc::clone(&ctx.connection),
+        AppCallArgs::http(ctx, request_body, send_state),
+        admission,
+        failure,
+    );
     tokio::pin!(app_task);
-    // The response future owns the send buffer. On peer loss its drop
-    // resolves pending no-body/single-body receives before the app future
-    // goes out of scope and queues Python task cancellation.
-    let response = drive_pinned_http_request(state, app_task.as_mut(), transport, response_log);
+    let app = app_task.as_mut();
+    // Dropping the response first closes pending receives before the app
+    // guard queues Task.cancel() on its Python loop.
+    let response = async move {
+        drive_response(
+            &mut controller,
+            &mut send_buffer,
+            &mut ResponseActions::new(),
+            app,
+            transport,
+            response_log,
+        )
+        .await
+    };
     tokio::pin!(response, peer_lost);
     poll_fn(|cx| match response.as_mut().poll(cx) {
         Poll::Ready(result) => Poll::Ready(result),
         Poll::Pending => peer_lost.as_mut().poll(cx).map(|err| Err(err.into())),
     })
-    .await
-}
-
-pub(crate) async fn drive_pinned_http_request<T, F>(
-    state: HttpRequestState,
-    app_task: Pin<&mut F>,
-    transport: &mut T,
-    response_log: &mut ResponseLogState,
-) -> Result<(), H2CornError>
-where
-    T: HttpResponseTransport,
-    F: Future<Output = Result<(), H2CornError>> + Send,
-{
-    let HttpRequestState {
-        mut response,
-        mut send_buffer,
-    } = state;
-    let mut actions = ResponseActions::new();
-    drive_response(
-        &mut response,
-        &mut send_buffer,
-        &mut actions,
-        app_task,
-        transport,
-        response_log,
-    )
-    .await
-}
-
-pub(crate) async fn try_complete_http_request<T>(
-    state: HttpRequestState,
-    transport: &mut T,
-    response_log: &mut ResponseLogState,
-    app_result: Result<(), H2CornError>,
-) -> Result<(), H2CornError>
-where
-    T: HttpResponseTransport,
-{
-    let HttpRequestState {
-        mut response,
-        mut send_buffer,
-    } = state;
-    let mut actions = ResponseActions::new();
-    finish_response(
-        &mut response,
-        &mut send_buffer,
-        &mut actions,
-        app_result,
-        transport,
-        response_log,
-    )
     .await
 }
 

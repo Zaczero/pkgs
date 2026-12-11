@@ -7,10 +7,10 @@ from h2corn._server import TlsMaterial
 
 __all__ = [
     'SendAfterCloseError',
-    '_PreparedTls',
+    '_PreparedConfig',
     'duration_fits_monotonic_clock',
     'emit_banner',
-    'prepare_tls',
+    'prepare_config',
     'serve_fds',
     'validate_response_headers',
 ]
@@ -19,8 +19,8 @@ class SendAfterCloseError(OSError):
     """Raised when an application sends on an HTTP or WebSocket stream the server has already closed."""
 
 @final
-class _PreparedTls:
-    """Validated, immutable TLS acceptor state prepared once from PEM bytes.
+class _PreparedConfig:
+    """Validated native settings and optional TLS acceptor shared by workers.
 
     Built while the process can still read the key files; workers reuse the
     same value after privilege drop and never reopen the paths.
@@ -48,11 +48,11 @@ def validate_response_headers(headers: tuple[str, ...]) -> None:
         ValueError: A header has an invalid or reserved name or a malformed value.
     """
 
-def prepare_tls(
+def prepare_config(
     config: Config,
     tls_material: TlsMaterial | None = None,
-) -> _PreparedTls:
-    """Convert PEM material into an immutable native TLS acceptor, or plaintext.
+) -> _PreparedConfig:
+    """Prepare native settings and optional TLS material once, before forking.
 
     Runs the same `server_config` extraction serving uses so `--check-config`
     rejects bad cert/key/CA bytes before any worker starts.
@@ -62,7 +62,7 @@ def prepare_tls(
         tls_material: PEM certificate, key and CA bytes; `None` serves plaintext.
 
     Returns:
-        The prepared acceptor, to be handed to every worker.
+        Native configuration to share with every worker.
 
     Raises:
         ValueError: If `config` contains an invalid native setting or
@@ -70,27 +70,25 @@ def prepare_tls(
             CA bundle data.
     """
 
-def emit_banner(config: Config, tls: _PreparedTls) -> None:
-    """Print the startup banner for a validated server configuration.
+def emit_banner(addresses: Sequence[str], config: _PreparedConfig) -> None:
+    """Print the actual bound endpoints using the prepared server's presentation settings.
 
     Args:
-        config: The validated server configuration.
-        tls: The prepared acceptor, which decides whether the banner says HTTPS.
-
-    Raises:
-        ValueError: If `config` contains an invalid native setting.
+        addresses: Resolved listener addresses in Config.bind string form.
+        config: Prepared configuration; no files or configuration are reopened.
     """
 
 def serve_fds(
     prepared_application: PreparedApplication,
     fds: Sequence[int],
-    config: Config,
+    config: _PreparedConfig,
     shutdown_trigger: Awaitable[str],
     retire_trigger: Callable[[], None] | None = None,
     ready_trigger: Callable[[BaseException | None], None] | None = None,
     quiesce_fd: int | None = None,
     *,
-    prepared_tls: _PreparedTls,
+    worker_max_requests: int | None = None,
+    drain_trigger: Callable[[BaseException | None], None] | None = None,
 ) -> Awaitable[None]:
     """Adopt listener file descriptors and run one worker until shutdown.
 
@@ -99,7 +97,7 @@ def serve_fds(
     close the sources immediately after return; native duplicates are closed
     when serving ends or startup fails.
 
-    `prepared_tls` is required: PEM is converted once in `prepare_tls` and
+    Native settings and TLS are extracted once by `prepare_config` and
     reused here. There is no path that reopens certificate files in a worker.
 
     Args:
@@ -111,7 +109,8 @@ def serve_fds(
         ready_trigger: Called with `None` when the worker accepts connections,
             or a startup error before retained rollback.
         quiesce_fd: Descriptor signalling quiesce; borrowed and duplicated on Unix.
-        prepared_tls: The acceptor built once by `prepare_tls`.
+        worker_max_requests: Retirement budget including per-worker jitter.
+        drain_trigger: Called after requests release, before secondary lifespan shutdown.
 
     Returns:
         Completes when the worker has stopped serving.

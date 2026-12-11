@@ -7,8 +7,8 @@ use atoi_simd::parse_pos;
 
 use crate::config::{BindTarget, ForwardedFields, ServerConfig};
 use crate::http::header::{
-    header_value_text, last_csv_token, normalize_scheme, parse_forwarded_value, parse_host_port,
-    parse_x_forwarded_for_value,
+    ForwardedView, header_value_text, last_csv_token, normalize_scheme, parse_forwarded_value,
+    parse_host_port, parse_x_forwarded_for_value,
 };
 use crate::http::header_meta::{ProxyHeaderIndex, ProxyHeaderSlots};
 use crate::http::types::{RequestHead, RequestHeaders};
@@ -77,8 +77,6 @@ pub(crate) struct ScopeView<'a> {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct ProxyHeaderView<'a> {
-    forwarded: Option<&'a str>,
-    x_forwarded_for: Option<&'a str>,
     x_forwarded_proto: Option<&'a str>,
     x_forwarded_host: Option<&'a str>,
     x_forwarded_port: Option<&'a str>,
@@ -104,7 +102,7 @@ fn default_server<'a>(
     match config.binds.first() {
         Some(BindTarget::Tcp { host, port }) => (ScopeHost::Text(Cow::Borrowed(host)), Some(*port)),
         Some(BindTarget::Unix { path }) => (ScopeHost::Text(Cow::Borrowed(path)), None),
-        Some(BindTarget::Fd { .. }) | None => (ScopeHost::Text(Cow::Borrowed("")), None),
+        Some(BindTarget::Fd) | None => (ScopeHost::Text(Cow::Borrowed("")), None),
     }
 }
 
@@ -133,6 +131,68 @@ pub(crate) struct ResolvedScopeView<'a> {
     pub server_overridden: bool,
     pub client_overridden: bool,
     pub consumed_fields: ForwardedFields,
+}
+
+/// Parse only headers that can identify the client. ASGI also consumes the
+/// other parts of the same Forwarded element; the access log needs neither
+/// the default scope nor a reconstructed scheme, server, or mounted path.
+struct ClientForwarding<'a> {
+    host: Option<Cow<'a, str>>,
+    forwarded: Option<ForwardedView<'a>>,
+    consumed: ForwardedFields,
+}
+
+fn client_forwarding<'a>(
+    request: &'a RequestHead,
+    config: &ServerConfig,
+    slots: &ProxyHeaderSlots,
+) -> ClientForwarding<'a> {
+    let fields = config.proxy.forwarded_fields;
+    let mut consumed = ForwardedFields::empty();
+    let mut forwarded = fields
+        .contains(ForwardedFields::FORWARDED)
+        .then(|| {
+            parse_forwarded_value(
+                proxy_header_value(&request.headers, slots.forwarded.single_index())?,
+                config,
+            )
+        })
+        .flatten();
+    let host = if fields.contains(ForwardedFields::FOR)
+        && let Some(client) = proxy_header_value(&request.headers, slots.x_forwarded_for)
+            .and_then(|value| parse_x_forwarded_for_value(value, config))
+    {
+        if forwarded.is_some() {
+            consumed.insert(ForwardedFields::FORWARDED);
+        }
+        consumed.insert(ForwardedFields::FOR);
+        Some(Cow::Borrowed(client))
+    } else {
+        forwarded.as_mut().and_then(|value| {
+            consumed.insert(ForwardedFields::FORWARDED);
+            value.client_host.take()
+        })
+    };
+    ClientForwarding {
+        host,
+        forwarded,
+        consumed,
+    }
+}
+
+pub(crate) fn forwarded_client<'a>(
+    request: &'a RequestHead,
+    config: &ServerConfig,
+    info: &ConnectionInfo,
+) -> Option<(ScopeHost<'a>, u16)> {
+    if !info.proxy_headers_trusted {
+        return None;
+    }
+    let host = client_forwarding(request, config, request.header_meta.proxy_headers()?).host?;
+    Some((
+        ScopeHost::Text(host),
+        info.client.as_ref().map_or(0, |client| client.port),
+    ))
 }
 
 /// Resolve the request's scope view and record whether trusted proxy headers
@@ -165,20 +225,21 @@ pub(crate) fn resolve_scope_view_for_asgi<'a>(
     };
 
     let mut view = defaults.clone();
-    let mut consumed_fields = ForwardedFields::empty();
-
+    let ClientForwarding {
+        host,
+        forwarded,
+        consumed: mut consumed_fields,
+    } = client_forwarding(request, config, slots);
+    let client_overridden = host.is_some();
+    if let Some(host) = host {
+        view.client = Some((
+            ScopeHost::Text(host),
+            info.client.as_ref().map_or(0, |client| client.port),
+        ));
+    }
     let proxy_headers = request_proxy_headers(&request.headers, slots);
     let forwarded_fields = config.proxy.forwarded_fields;
-    if forwarded_fields.contains(ForwardedFields::FORWARDED)
-        && let Some(forwarded) = proxy_headers
-            .forwarded
-            .and_then(|value| parse_forwarded_value(value, config))
-    {
-        consumed_fields.insert(ForwardedFields::FORWARDED);
-        if let Some(host) = forwarded.client_host {
-            let port = view.client.as_ref().map_or(0, |(_, port)| *port);
-            view.client = Some((ScopeHost::Text(host), port));
-        }
+    if let Some(forwarded) = forwarded {
         if let Some(proto) = forwarded.proto {
             view.scheme = match proto {
                 Cow::Borrowed(proto) => normalize_scheme(proto),
@@ -194,15 +255,6 @@ pub(crate) fn resolve_scope_view_for_asgi<'a>(
         }
     }
 
-    if forwarded_fields.contains(ForwardedFields::FOR)
-        && let Some(host) = proxy_headers
-            .x_forwarded_for
-            .and_then(|value| parse_x_forwarded_for_value(value, config))
-    {
-        consumed_fields.insert(ForwardedFields::FOR);
-        let port = view.client.as_ref().map_or(0, |(_, port)| *port);
-        view.client = Some((ScopeHost::Text(Cow::Borrowed(host)), port));
-    }
     if forwarded_fields.contains(ForwardedFields::PROTO)
         && let Some(proto) = proxy_headers
             .x_forwarded_proto
@@ -247,7 +299,6 @@ pub(crate) fn resolve_scope_view_for_asgi<'a>(
     }
 
     let server_overridden = view.server != defaults.server;
-    let client_overridden = view.client != defaults.client;
     ResolvedScopeView {
         view,
         server_overridden,
@@ -257,7 +308,8 @@ pub(crate) fn resolve_scope_view_for_asgi<'a>(
 }
 
 /// The request's scope view alone, for callers with no use for the defaults.
-pub(crate) fn resolve_scope_view<'a>(
+#[cfg(test)]
+fn resolve_scope_view<'a>(
     request: &'a RequestHead,
     config: &'a ServerConfig,
     info: &'a ConnectionInfo,
@@ -270,8 +322,6 @@ fn request_proxy_headers<'a>(
     slots: &ProxyHeaderSlots,
 ) -> ProxyHeaderView<'a> {
     ProxyHeaderView {
-        forwarded: proxy_header_value(headers, slots.forwarded.single_index()),
-        x_forwarded_for: proxy_header_value(headers, slots.x_forwarded_for),
         x_forwarded_proto: proxy_header_value(headers, slots.x_forwarded_proto),
         x_forwarded_host: proxy_header_value(headers, slots.x_forwarded_host),
         x_forwarded_port: proxy_header_value(headers, slots.x_forwarded_port),

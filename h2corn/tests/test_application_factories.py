@@ -220,10 +220,7 @@ async def test_startup_failure_is_published_before_primary_cleanup_settles() -> 
             await serving
         with pytest.raises(RuntimeError, match='acquisition failed'):
             await ready
-        generation = server._generation
-        if generation is not None:
-            with pytest.raises(RuntimeError, match='acquisition failed'):
-                await asyncio.wait_for(asyncio.shield(generation.released), HANG_BOUND)
+        await asyncio.wait_for(server.wait_closed(), HANG_BOUND)
     assert returned_before_cleanup
     assert readiness_before_cleanup
 
@@ -312,10 +309,7 @@ async def test_failed_factory_startup_retains_peer_cleanup_without_readiness() -
         await asyncio.sleep(0)
     finally:
         release_cleanup.set()
-        generation = server._generation
-        if generation is not None:
-            with pytest.raises(RuntimeError, match='peer failed'):
-                await asyncio.wait_for(asyncio.shield(generation.released), HANG_BOUND)
+        await asyncio.wait_for(server.wait_closed(), HANG_BOUND)
         if not ready.done():
             ready.cancel()
     assert primary_closed.is_set()
@@ -385,4 +379,55 @@ async def test_private_loop_settles_async_generators_and_default_executor() -> N
         await stop_serving(server, serving)
     assert executor_finished.is_set()
     assert len(private_loops) == 1
+    assert private_loops[0].is_closed()
+
+
+@pytest.mark.skipif(not gil_is_disabled(), reason='requires a private secondary loop')
+@pytest.mark.parametrize('ack', [False, True])
+async def test_secondary_shutdown_timeout_retains_private_loop(ack: bool) -> None:
+    primary = asyncio.get_running_loop()
+    cancelled = threading.Event()
+    release = threading.Event()
+    private_loops = []
+
+    async def app(_scope, receive, send):
+        loop = asyncio.get_running_loop()
+        assert (await receive())['type'] == 'lifespan.startup'
+        await send({'type': 'lifespan.startup.complete'})
+        assert (await receive())['type'] == 'lifespan.shutdown'
+        if loop is primary or ack:
+            await send({'type': 'lifespan.shutdown.complete'})
+        if loop is not primary:
+            private_loops.append(loop)
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await asyncio.to_thread(release.wait, HANG_BOUND)
+
+    server = Server(
+        app,
+        Config(
+            port=0,
+            loop_threads=2,
+            lifespan='on',
+            timeout_lifespan_shutdown=0.1,
+            timeout_graceful_shutdown=1,
+        ),
+    )
+    serving = asyncio.create_task(server.serve())
+    try:
+        await wait_for_server(server, serving)
+        server.shutdown()
+        with pytest.raises(RuntimeError, match='lifespan shutdown timed out'):
+            await asyncio.wait_for(asyncio.shield(serving), HANG_BOUND)
+        assert await asyncio.to_thread(cancelled.wait, HANG_BOUND)
+        assert server.is_draining
+        assert not private_loops[0].is_closed()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(server.wait_closed(), 0.01)
+    finally:
+        release.set()
+        server.shutdown()
+        await asyncio.wait_for(server.wait_closed(), HANG_BOUND)
     assert private_loops[0].is_closed()

@@ -78,7 +78,9 @@ Any ASGI 3 application runs unchanged; cleartext HTTP/2 and HTTP/1.1 share the l
 
 <div class="proof" markdown>
 
+<!-- benchmark:comparison -->
 Serving the same [Starlette](https://www.starlette.io/) application on one worker, h2corn delivered **116,913 req/s**: **10×** [Gunicorn](https://gunicorn.org/), **15×** [Uvicorn](https://www.uvicorn.org/), and **36×** [Hypercorn](https://hypercorn.readthedocs.io/).
+<!-- /benchmark:comparison -->
 
 </div>
 

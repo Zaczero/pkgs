@@ -122,15 +122,40 @@ async def test_shutdown_during_lifespan_startup_is_not_lost() -> None:
     task = asyncio.create_task(server.serve())
     await asyncio.wait_for(startup_entered.wait(), timeout=2)
     assert server.addresses
-    generation = server._generation
-    assert generation is not None
 
     await asyncio.to_thread(server.shutdown)
     finish_startup.set()
 
     await asyncio.wait_for(task, timeout=2)
-    await asyncio.wait_for(asyncio.shield(generation.released), timeout=2)
+    await asyncio.wait_for(server.wait_closed(), timeout=2)
     assert server.addresses == ()
+
+
+async def test_wait_closed_observes_captured_generation_and_port_zero_banner(
+    capfd,
+) -> None:
+    async def app(*_args):
+        raise AssertionError('no requests')
+
+    async with running_server(
+        app, Config(port=0, lifespan='off', log_format='json')
+    ) as server:
+        previous = server.wait_closed()
+        assert server.addresses[0] != '127.0.0.1:0'
+        records = [json.loads(line) for line in capfd.readouterr().err.splitlines()]
+        assert [r['url'] for r in records if r['event'] == 'listening'] == [
+            f'http://{server.addresses[0]}'
+        ]
+    idle = server.wait_closed()
+    serving = asyncio.create_task(server.serve())
+    try:
+        await wait_for_server(server, serving)
+        await asyncio.wait_for(idle, HANG_BOUND)
+        await asyncio.wait_for(previous, HANG_BOUND)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(server.wait_closed(), timeout=0.01)
+    finally:
+        await stop_serving(server, serving)
 
 
 async def test_cancelled_startup_releases_public_caller_before_lifespan_cleanup() -> (
@@ -183,15 +208,12 @@ async def test_cancelled_startup_releases_public_caller_before_lifespan_cleanup(
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(first, timeout=2)
 
-    retained_generation = server._generation
-    assert retained_generation is not None
     assert server.is_draining is True
-    assert not retained_generation.released.done()
     with pytest.raises(RuntimeError, match='still releasing a previous serve'):
         await server.serve()
 
     release_cleanup.set()
-    await asyncio.wait_for(asyncio.shield(retained_generation.released), timeout=2)
+    await asyncio.wait_for(server.wait_closed(), timeout=2)
 
     assert cleanup_finished.is_set()
     assert active_lifespans == 0
@@ -242,19 +264,18 @@ async def test_startup_timeout_returns_before_retained_lifespan_cleanup() -> Non
     with pytest.raises(RuntimeError, match='lifespan startup timed out'):
         await asyncio.wait_for(asyncio.shield(serving), timeout=0.05)
 
-    generation = server._generation
-    assert generation is not None
     assert server.is_draining is True
-    assert not generation.released.done()
 
     release_cleanup.set()
-    with pytest.raises(RuntimeError, match='lifespan startup timed out'):
-        await asyncio.wait_for(asyncio.shield(generation.released), timeout=2)
+    await asyncio.wait_for(server.wait_closed(), timeout=2)
     assert server.is_draining is False
     await assert_serve_reusable(server)
 
 
-async def test_shutdown_timeout_returns_before_retained_lifespan_cleanup() -> None:
+@pytest.mark.parametrize('ack', [False, True])
+async def test_shutdown_timeout_returns_before_retained_lifespan_cleanup(
+    ack: bool,
+) -> None:
     shutdown_entered = asyncio.Event()
     cleanup_started = asyncio.Event()
     release_cleanup = asyncio.Event()
@@ -270,6 +291,8 @@ async def test_shutdown_timeout_returns_before_retained_lifespan_cleanup() -> No
         if lifespan_runs > 1:
             await send({'type': 'lifespan.shutdown.complete'})
             return
+        if ack:
+            await send({'type': 'lifespan.shutdown.complete'})
         shutdown_entered.set()
         try:
             await asyncio.Future()
@@ -290,20 +313,21 @@ async def test_shutdown_timeout_returns_before_retained_lifespan_cleanup() -> No
     serving = asyncio.create_task(server.serve())
     await wait_for_server(server, serving)
     server.shutdown()
-    await asyncio.wait_for(shutdown_entered.wait(), timeout=2)
-    await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+    try:
+        await asyncio.wait_for(shutdown_entered.wait(), timeout=2)
+        await asyncio.wait_for(cleanup_started.wait(), timeout=2)
 
-    with pytest.raises(RuntimeError, match='lifespan shutdown timed out'):
-        await asyncio.wait_for(asyncio.shield(serving), timeout=0.05)
+        with pytest.raises(RuntimeError, match='lifespan shutdown timed out'):
+            await asyncio.wait_for(asyncio.shield(serving), timeout=0.05)
 
-    generation = server._generation
-    assert generation is not None
-    assert server.is_draining is True
-    assert not generation.released.done()
+        assert server.is_draining is True
 
-    release_cleanup.set()
-    with pytest.raises(RuntimeError, match='lifespan shutdown timed out'):
-        await asyncio.wait_for(asyncio.shield(generation.released), timeout=2)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(server.wait_closed(), timeout=0.01)
+        assert server.is_draining
+    finally:
+        release_cleanup.set()
+    await asyncio.wait_for(server.wait_closed(), timeout=2)
     assert server.is_draining is False
     await assert_serve_reusable(server)
 
@@ -675,11 +699,9 @@ async def test_shutdown_waits_for_cancelled_request_cleanup_before_reuse() -> No
 
     # Reuse unblocks by itself once the straggler settles; wait for generation
     # release rather than polling private drain state.
-    generation = server._generation
-    assert generation is not None
     release_cleanup.set()
     await asyncio.wait_for(cleanup_done.wait(), timeout=5)
-    await asyncio.wait_for(asyncio.shield(generation.released), timeout=5)
+    await asyncio.wait_for(server.wait_closed(), timeout=5)
     await asyncio.gather(request, return_exceptions=True)
     assert server.is_draining is False
 
@@ -747,10 +769,8 @@ async def test_lifespan_shutdown_runs_only_after_request_releases_the_app() -> N
     with pytest.raises(RuntimeError, match='still releasing a previous serve'):
         await server.serve()
 
-    generation = server._generation
-    assert generation is not None
     release_cleanup.set()
-    await asyncio.wait_for(asyncio.shield(generation.released), timeout=5)
+    await asyncio.wait_for(server.wait_closed(), timeout=5)
     await asyncio.gather(request, return_exceptions=True)
     assert order == ['request-cleanup-done', 'lifespan-shutdown']
     assert server.is_draining is False
@@ -985,7 +1005,7 @@ async def test_worker_fds_rejected_generation_releases_transferred_descriptors(
     async def app(*_args: object) -> None:
         pass
 
-    from h2corn._lib import prepare_tls
+    from h2corn._lib import prepare_config
 
     config = Config(bind=('127.0.0.1:0',), access_log=False, lifespan='off')
     server = Server(app, config)
@@ -1003,7 +1023,7 @@ async def test_worker_fds_rejected_generation_releases_transferred_descriptors(
             await server._serve_worker_fds(
                 [listener_fd],
                 quiesce_fd=quiesce_read if with_quiesce else None,
-                prepared_tls=prepare_tls(config),
+                prepared_config=prepare_config(config),
             )
         listener_peer.settimeout(1)
         assert listener_peer.recv(1) == b''
@@ -1021,7 +1041,7 @@ async def test_worker_fds_rejected_generation_releases_transferred_descriptors(
 
 async def test_worker_fds_success_releases_transferred_descriptors(monkeypatch) -> None:
     from h2corn import _lib
-    from h2corn._lib import prepare_tls
+    from h2corn._lib import prepare_config
 
     listener_peer, listener_endpoint = socket.socketpair()
     quiesce_peer, quiesce_endpoint = socket.socketpair()
@@ -1032,15 +1052,17 @@ async def test_worker_fds_success_releases_transferred_descriptors(monkeypatch) 
     async def fake_serve_fds(
         _app,
         _fds,
-        _config,
+        prepared_config,
         shutdown,
         _retire_trigger,
         mark_started,
         _quiesce_fd,
         *,
-        prepared_tls,
+        worker_max_requests,
+        drain_trigger,
     ):
-        assert prepared_tls is not None
+        assert prepared_config is native_config
+        assert worker_max_requests == 18
         mark_started()
         started.set()
         await shutdown
@@ -1050,12 +1072,16 @@ async def test_worker_fds_success_releases_transferred_descriptors(monkeypatch) 
     async def app(*_args: object) -> None:
         pass
 
-    config = Config(lifespan='off')
+    config = Config(lifespan='off', max_requests=11, max_requests_jitter=7)
+    native_config = prepare_config(config)
     server = Server(app, config)
     try:
         serving = asyncio.create_task(
             server._serve_worker_fds(
-                [listener_fd], quiesce_fd=quiesce_fd, prepared_tls=prepare_tls(config)
+                [listener_fd],
+                quiesce_fd=quiesce_fd,
+                prepared_config=native_config,
+                worker_max_requests=18,
             )
         )
         await asyncio.wait_for(started.wait(), timeout=2)
@@ -1102,7 +1128,7 @@ async def test_worker_startup_failure_releases_owned_resources_once(
     async def app(*_args):
         raise AssertionError('startup runner is replaced')
 
-    from h2corn._lib import prepare_tls
+    from h2corn._lib import prepare_config
 
     config = Config(lifespan='on')
     server = Server(app, config)
@@ -1110,7 +1136,7 @@ async def test_worker_startup_failure_releases_owned_resources_once(
 
     with pytest.raises(RuntimeError) as error:
         await server._serve_worker_fds(
-            [11, 12], quiesce_fd=quiesce_fd, prepared_tls=prepare_tls(config)
+            [11, 12], quiesce_fd=quiesce_fd, prepared_config=prepare_config(config)
         )
 
     assert error.value is sentinel
@@ -1292,7 +1318,7 @@ async def test_worker_fd_construction_failure_closes_listeners_and_quiesce(
     async def app(*_args: object) -> None:
         pass
 
-    from h2corn._lib import prepare_tls
+    from h2corn._lib import prepare_config
 
     config = Config(bind=('127.0.0.1:0',), access_log=False, lifespan='off')
     server = Server(app, config)
@@ -1301,7 +1327,7 @@ async def test_worker_fd_construction_failure_closes_listeners_and_quiesce(
             await server._serve_worker_fds(
                 listeners,
                 quiesce_fd=quiesce_fd.detach(),
-                prepared_tls=prepare_tls(config),
+                prepared_config=prepare_config(config),
             )
         for peer in listener_peers:
             peer.settimeout(1)
@@ -1314,7 +1340,7 @@ async def test_worker_fd_construction_failure_closes_listeners_and_quiesce(
 
 
 async def test_serve_fds_count_mismatch_leaves_caller_handles_open() -> None:
-    from h2corn._lib import prepare_tls, serve_fds
+    from h2corn._lib import prepare_config, serve_fds
     from h2corn._lifespan import PreparedApplication
 
     async def app(scope, receive, send):
@@ -1340,12 +1366,11 @@ async def test_serve_fds_count_mismatch_leaves_caller_handles_open() -> None:
                 await serve_fds(
                     prepared,
                     raw_fds,
-                    config,
+                    prepare_config(config),
                     shutdown,
                     None,
                     None,
                     quiesce_read_fd,
-                    prepared_tls=prepare_tls(config),
                 )
         finally:
             os.close(quiesce_write_fd)
@@ -1386,7 +1411,7 @@ async def test_serve_fds_rejects_unsafe_descriptor_ownership(
     listener_fds: list[int],
     quiesce_fd: int | None,
 ) -> None:
-    from h2corn._lib import prepare_tls, serve_fds
+    from h2corn._lib import prepare_config, serve_fds
     from h2corn._lifespan import PreparedApplication
 
     async def app(scope, receive, send):
@@ -1405,18 +1430,17 @@ async def test_serve_fds_rejects_unsafe_descriptor_ownership(
         serve_fds(
             prepared,
             listener_fds,
-            config,
+            prepare_config(config),
             shutdown,
             None,
             None,
             quiesce_fd,
-            prepared_tls=prepare_tls(config),
         )
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows ingress regression')
 async def test_serve_fds_negative_handle_is_value_error() -> None:
-    from h2corn._lib import prepare_tls, serve_fds
+    from h2corn._lib import prepare_config, serve_fds
     from h2corn._lifespan import PreparedApplication
 
     async def app(*_args: object) -> None:
@@ -1429,9 +1453,8 @@ async def test_serve_fds_negative_handle_is_value_error() -> None:
         serve_fds(
             prepared,
             [-1],
-            config,
+            prepare_config(config),
             asyncio.get_running_loop().create_future(),
-            prepared_tls=prepare_tls(config),
         )
 
 
@@ -1441,7 +1464,7 @@ async def test_serve_fds_closed_positive_sources_raise_oserror(
 ) -> None:
     import resource
 
-    from h2corn._lib import prepare_tls, serve_fds
+    from h2corn._lib import prepare_config, serve_fds
     from h2corn._lifespan import PreparedApplication
 
     async def app(*_args: object) -> None:
@@ -1463,17 +1486,16 @@ async def test_serve_fds_closed_positive_sources_raise_oserror(
             serve_fds(
                 prepared,
                 [invalid_fd] if closed_source == 'listener' else [listener_fd],
-                config,
+                prepare_config(config),
                 asyncio.get_running_loop().create_future(),
                 quiesce_fd=invalid_fd if closed_source == 'quiesce' else None,
-                prepared_tls=prepare_tls(config),
             )
         if closed_source == 'quiesce':
             os.fstat(listener_fd)
 
 
 async def test_serve_fds_returns_awaitable_and_duplicates_sources() -> None:
-    from h2corn._lib import prepare_tls, serve_fds
+    from h2corn._lib import prepare_config, serve_fds
     from h2corn._lifespan import PreparedApplication
 
     listener = socket.socket()
@@ -1497,10 +1519,9 @@ async def test_serve_fds_returns_awaitable_and_duplicates_sources() -> None:
         result = serve_fds(
             prepared,
             [listener_fd],
-            config,
+            prepare_config(config),
             shutdown,
             quiesce_fd=quiesce_read,
-            prepared_tls=prepare_tls(config),
         )
         os.fstat(listener_fd)
         os.fstat(quiesce_read)
@@ -2395,7 +2416,7 @@ async def test_max_requests_jitter_applied_once(
 ) -> None:
     """Only a positive retirement budget draws jitter, and exactly once."""
     from h2corn import _server, _supervisor
-    from h2corn._lib import prepare_tls
+    from h2corn._lib import prepare_config
 
     class FakeWorker:
         next_pid = 10_000
@@ -2429,11 +2450,13 @@ async def test_max_requests_jitter_applied_once(
                 with suppress(OSError):
                     os.close(fd)
 
-    captured_configs: list[Config] = []
+    captured_budgets: list[int | None] = []
 
     class FakeContext:
         def Process(self, *, kwargs, **_ignored):  # ruff: ignore[invalid-function-name]
-            captured_configs.append(kwargs['config'])
+            captured_budgets.append(kwargs['worker_max_requests'])
+            assert kwargs['config'] is source_config
+            assert kwargs['prepared_config'] is prepared_config
             return FakeWorker()
 
     from h2corn import _log
@@ -2446,14 +2469,20 @@ async def test_max_requests_jitter_applied_once(
     async def app(*_args: object) -> None:
         pass
 
+    source_config: Config
+    prepared_config = None
+
     def spawn_with(config: Config, randint) -> int:
+        nonlocal source_config, prepared_config
+        source_config = config
+        prepared_config = prepare_config(config)
         monkeypatch.setattr(_supervisor.random, 'randint', randint)
         supervisor = _supervisor._Supervisor(
             app=app,
             config=config,
             fds=(),
             identity=_server.ProcessIdentity(),
-            prepared_tls=prepare_tls(config),
+            prepared_config=prepared_config,
         )
         try:
             return supervisor.spawn_worker()
@@ -2475,14 +2504,14 @@ async def test_max_requests_jitter_applied_once(
         )
         != -1
     )
-    assert captured_configs[-1].max_requests == 18
+    assert captured_budgets[-1] == 18
     assert draws == [(0, 7)]
 
     def rng_must_not_run(*_args: object) -> int:
         raise AssertionError('zero budget or zero jitter must not draw randomness')
 
     assert spawn_with(Config(workers=1, max_requests=None), rng_must_not_run) != -1
-    assert captured_configs[-1].max_requests is None
+    assert captured_budgets[-1] is None
     # A nonzero jitter without a budget is rejected at configuration ingress,
     # so no worker path can draw randomness for that illegal state.
     with pytest.raises(ValueError, match='jitter requires max_requests'):
@@ -2493,7 +2522,7 @@ async def test_max_requests_jitter_applied_once(
         )
         != -1
     )
-    assert captured_configs[-1].max_requests == 11
+    assert captured_budgets[-1] == 11
 
 
 async def test_rolling_reload_waits_for_replacement_readiness(tmp_path: Path) -> None:

@@ -140,7 +140,7 @@ pub(crate) struct WebSocketConfig {
 pub(crate) enum BindTarget {
     Tcp { host: Box<str>, port: u16 },
     Unix { path: Box<str> },
-    Fd { fd: i64 },
+    Fd,
 }
 
 #[derive(Debug, Default)]

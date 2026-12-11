@@ -17,6 +17,7 @@ For startup, readiness, and shutdown examples, see [Embedding](../guide/embeddin
         - is_draining
         - serve
         - shutdown
+        - wait_closed
         - wait_started
 
 ::: h2corn.SendAfterCloseError

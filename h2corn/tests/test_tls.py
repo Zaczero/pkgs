@@ -1213,9 +1213,9 @@ async def test_tls_extension_reaches_a_websocket_scope(tmp_path: Path) -> None:
     assert tls['client_cert_chain'] == ()
 
 
-async def test_prepare_tls_rejects_empty_and_malformed_pem(tmp_path: Path) -> None:
-    """``prepare_tls`` is the same ingress ``--check-config`` uses for PEM bytes."""
-    from h2corn._lib import prepare_tls
+async def test_prepare_config_rejects_empty_and_malformed_pem(tmp_path: Path) -> None:
+    """``prepare_config`` is the same ingress ``--check-config`` uses for PEM bytes."""
+    from h2corn._lib import prepare_config
     from h2corn._server import TlsMaterial
 
     ok_dir = tmp_path / 'ok'
@@ -1226,7 +1226,7 @@ async def test_prepare_tls_rejects_empty_and_malformed_pem(tmp_path: Path) -> No
     junk = b'not-a-pem'
 
     with pytest.raises(ValueError, match=r'certfile|no certificates'):
-        prepare_tls(
+        prepare_config(
             Config(certfile=certfile, keyfile=keyfile),
             TlsMaterial(certificate=b'', private_key=good_key, client_ca=None),
         )
@@ -1234,24 +1234,24 @@ async def test_prepare_tls_rejects_empty_and_malformed_pem(tmp_path: Path) -> No
     with pytest.raises(
         ValueError, match=r'certfile|could not be parsed|no certificates'
     ):
-        prepare_tls(
+        prepare_config(
             Config(certfile=certfile, keyfile=keyfile),
             TlsMaterial(certificate=junk, private_key=good_key, client_ca=None),
         )
     with pytest.raises(ValueError, match='keyfile'):
-        prepare_tls(
+        prepare_config(
             Config(certfile=certfile, keyfile=keyfile),
             TlsMaterial(certificate=good_cert, private_key=b'', client_ca=None),
         )
     with pytest.raises(ValueError, match='keyfile'):
-        prepare_tls(
+        prepare_config(
             Config(certfile=certfile, keyfile=keyfile),
             TlsMaterial(certificate=good_cert, private_key=junk, client_ca=None),
         )
     ca_path = tmp_path / 'ca.pem'
     ca_path.write_bytes(b'')
     with pytest.raises(ValueError, match='cafile'):
-        prepare_tls(
+        prepare_config(
             Config(
                 certfile=certfile,
                 keyfile=keyfile,
@@ -1328,7 +1328,7 @@ async def test_check_config_validates_tls_in_subprocess(tmp_path: Path) -> None:
         assert result.returncode != 0, (args, result.stdout, result.stderr)
 
 
-async def test_prepared_tls_survives_source_file_removal(tmp_path: Path) -> None:
+async def test_prepared_config_survives_source_file_removal(tmp_path: Path) -> None:
     """Workers reuse the prepared acceptor; PEM paths need not remain readable."""
     certfile, keyfile = write_self_signed_cert(tmp_path)
 

@@ -24,12 +24,11 @@ use crate::h1::http::{
 use crate::h1::parse::read_request;
 use crate::h2::frame::PeerSettings;
 use crate::h2::{UpgradedH2Request, serve_h2_upgraded_connection};
-use crate::http::app::{HttpRequestBody, poll_app_task_once};
+use crate::http::app::{HttpRequestBody, poll_app_task_once, run_http_request};
 use crate::http::body::RequestBodyState;
 use crate::http::execution::StreamRequestInput;
 use crate::http::planner::{RejectedResponse, reject_before_launch};
 use crate::http::policy::ResolvedRequestPolicy;
-use crate::http::run_request::run_http_request;
 use crate::http::types::{HttpVersion, RequestHead, status_code};
 use crate::runtime::{
     ConnectionContext, RequestAdmission, RequestContext, ShutdownState, StreamInput,

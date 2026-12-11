@@ -588,10 +588,7 @@ async def test_secondary_lifespan_failure_rolls_back_started_loops() -> None:
     )
     with pytest.raises(RuntimeError, match='lifespan startup failed: secondary'):
         await server.serve()
-    generation = server._generation
-    if generation is not None:
-        with pytest.raises(RuntimeError, match='lifespan startup failed: secondary'):
-            await asyncio.shield(generation.released)
+    await asyncio.wait_for(server.wait_closed(), timeout=2)
 
     assert startups[0] == main_loop_id
     assert len(set(startups)) == 4
@@ -686,12 +683,7 @@ async def test_secondary_lifespan_failure_awaits_cancelled_startup_cleanup() -> 
     ):
         await server.serve()
 
-    generation = server._generation
-    if generation is not None:
-        with pytest.raises(
-            RuntimeError, match=r'lifespan startup (failed: secondary|timed out)'
-        ):
-            await asyncio.shield(generation.released)
+    await asyncio.wait_for(server.wait_closed(), timeout=2)
     assert cancelled_cleanup_done.is_set()
     assert len(secondary_shutdowns) == 2
     assert len(set(secondary_shutdowns)) == 2
@@ -750,10 +742,7 @@ async def test_secondary_startup_retains_its_loop_until_cancelled_task_settles()
         not loop.is_closed() for loop in secondary_loops
     )
     release_secondary_cleanup.set()
-    generation = server._generation
-    assert generation is not None
-    with pytest.raises(RuntimeError, match='lifespan startup timed out'):
-        await asyncio.wait_for(asyncio.shield(generation.released), timeout=2)
+    await asyncio.wait_for(server.wait_closed(), timeout=2)
     assert loops_remain_open
     assert all(loop.is_closed() for loop in secondary_loops)
 

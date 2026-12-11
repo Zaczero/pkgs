@@ -206,10 +206,13 @@ def _validate_trusted_peer(value: str) -> str:
     if value in {'*', 'unix'}:
         return value
     try:
+        # A scoped IPv6 address cannot be matched against the native IP-only
+        # peer. Never discard a scope identifier during network normalization.
+        if '%' in value:
+            raise ValueError('scoped addresses are not supported')
         if '/' in value:
-            ipaddress.ip_network(value, strict=False)
-        else:
-            ipaddress.ip_address(value)
+            return str(ipaddress.ip_network(value, strict=False))
+        ipaddress.ip_address(value)
     except ValueError as exc:
         raise ValueError(
             f'invalid {option_name("trusted_peers")} entry: {value!r}; '

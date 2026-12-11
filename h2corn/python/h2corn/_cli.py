@@ -586,7 +586,7 @@ def run_cli(
         _print_config(config)
         return
     if cli_settings.check_config:
-        from h2corn._lib import prepare_tls
+        from h2corn._lib import prepare_config
         from h2corn._server import load_tls_material, resolve_process_identity
 
         # `parse_cli` routes every configuration failure through
@@ -596,10 +596,10 @@ def run_cli(
         # fault raised while *serving* is not a usage error and keeps its
         # traceback.
         try:
-            # Same native path as serving: PEM bytes → prepare_tls → server_config.
+            # Same native path as serving: PEM bytes → prepare_config → server_config.
             with config_source_names(cli_settings.option_names or {}):
                 resolve_process_identity(config)
-                prepare_tls(config, load_tls_material(config))
+                prepare_config(config, load_tls_material(config))
         except (
             OSError,
             TypeError,

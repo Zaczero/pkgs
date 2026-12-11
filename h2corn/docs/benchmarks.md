@@ -9,6 +9,7 @@ hide:
 These results describe the builds listed under [Environment](#environment) and
 [gRPC Environment](#grpc-environment).
 
+<!-- benchmark:results -->
 **h2corn delivered 10–36× the throughput of Gunicorn, Uvicorn, and Hypercorn**
 on one worker over loopback TCP (**116,913 req/s** median; **6.7–22×** at 4
 workers, **271,624 req/s**), and **8.5–33×** over Unix sockets
@@ -18,13 +19,14 @@ h2corn reached **108,974 req/s** (**44×** Hypercorn on one worker; **26×** at
 application on standard asyncio.
 
 **Connect on h2corn delivered 1.1–2.1× the throughput of
-[grpc.aio](https://grpc.io/docs/languages/python/)** across seven
+[grpc.aio](https://grpc.io/docs/languages/python/)** across 7
 direction-resolved gRPC workloads (**2.0–2.1×** on U32, Duplex, and TLS) and
-**2.5–4.6×** Connect on Hypercorn across all eight. On Upload, Connect on
+**2.5–4.6×** Connect on Hypercorn across all 8. On Upload, Connect on
 h2corn used less than half the memory of `grpc.aio` (68.8 MB vs 164.9 MB PSS),
 with similar measured throughput (1,067 vs 1,072 RPC/s). The throughput
 comparison was inconclusive. These compare complete stacks using common
 Python handlers and protobuf codecs, not the host server in isolation.
+<!-- /benchmark:results -->
 
 --8<-- "bench/results/_generated/benchmark-results.md"
 

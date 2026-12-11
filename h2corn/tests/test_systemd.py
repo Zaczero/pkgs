@@ -116,14 +116,14 @@ def _fleet(config, ready_flags):
     """A supervisor whose worker readiness the test sets by hand."""
     from h2corn import _server, _supervisor
     from h2corn._cli import ImportSettings
-    from h2corn._lib import prepare_tls
+    from h2corn._lib import prepare_config
 
     supervisor = _supervisor._Supervisor(
         app=ImportSettings(target='example:app'),
         config=config,
         fds=(),
         identity=_server.ProcessIdentity(),
-        prepared_tls=prepare_tls(config),
+        prepared_config=prepare_config(config),
     )
     for index, ready in enumerate(ready_flags):
         read_fd, write_fd = os.pipe()

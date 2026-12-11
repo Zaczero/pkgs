@@ -94,7 +94,7 @@ import threading
 from h2corn import Config, _lib
 
 config = Config(port=0, log_format=sys.argv[1], access_log=False)
-tls = _lib.prepare_tls(config)
+tls = _lib.prepare_config(config)
 read_fd, write_fd = os.pipe()
 saved_stderr = os.dup(2)
 captured = bytearray()
@@ -122,7 +122,7 @@ try:
     # being scheduled between opening its gate and entering emit_banner.
     sys.setswitchinterval(1000)
     go.set()
-    _lib.emit_banner(config, tls)
+    _lib.emit_banner(config.bind, tls)
 finally:
     os.dup2(saved_stderr, 2)
     os.close(saved_stderr)
@@ -332,10 +332,9 @@ def test_native_serve_completion_releases_its_event_loop_readers() -> None:
             serving = _lib.serve_fds(
                 prepared,
                 [listener.fileno()],
-                config,
+                _lib.prepare_config(config),
                 shutdown,
                 ready_trigger=lambda _error: ready.set(),
-                prepared_tls=_lib.prepare_tls(config),
             )
             stopping = asyncio.create_task(stop_when_ready())
             try:
@@ -844,14 +843,14 @@ def test_worker_entry_imports_after_privilege_drop(
     inherited_control_fd, inherited_control_peer = os.pipe()
     inherited_quiesce_peer, inherited_quiesce_fd = os.pipe()
     try:
-        from h2corn._lib import prepare_tls
+        from h2corn._lib import prepare_config
 
         _supervisor._worker_entry(
             import_settings,
             config=config,
             fds=(),
             identity=_server.ProcessIdentity(),
-            prepared_tls=prepare_tls(config),
+            prepared_config=prepare_config(config),
             expected_supervisor_pid=os.getppid(),
             inherited_supervisor_fds=(inherited_control_fd, inherited_quiesce_fd),
         )
@@ -912,14 +911,14 @@ def test_worker_ready_is_emitted_only_by_serve_fds_ready_callback(
 
     monkeypatch.setattr(_supervisor.os, 'write', _write)
     try:
-        from h2corn._lib import prepare_tls
+        from h2corn._lib import prepare_config
 
         _supervisor._worker_entry(
             app,
             config=config,
             fds=(),
             identity=_server.ProcessIdentity(),
-            prepared_tls=prepare_tls(config),
+            prepared_config=prepare_config(config),
             expected_supervisor_pid=os.getppid(),
             control_write_fd=control_write_fd,
             quiesce_read_fd=quiesce_read_fd,
@@ -1240,14 +1239,14 @@ def _supervisor_state(config: Config):
     """A `_Supervisor` whose worker state the test populates by hand."""
     from h2corn import _server, _supervisor
     from h2corn._cli import ImportSettings
-    from h2corn._lib import prepare_tls
+    from h2corn._lib import prepare_config
 
     return _supervisor._Supervisor(
         app=ImportSettings(target='example:app'),
         config=config,
         fds=(),
         identity=_server.ProcessIdentity(),
-        prepared_tls=prepare_tls(config),
+        prepared_config=prepare_config(config),
     )
 
 
@@ -2967,7 +2966,7 @@ async def test_pre_native_release_attempts_all_and_preserves_startup_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from h2corn import Server
-    from h2corn._lib import prepare_tls
+    from h2corn._lib import prepare_config
 
     sentinel = RuntimeError('sentinel startup failure')
     released: list[str] = []
@@ -2999,7 +2998,7 @@ async def test_pre_native_release_attempts_all_and_preserves_startup_error(
         await server._serve_with_primary_lifespan(
             generation,
             cast('list[ListenerLease]', [first, second]),
-            prepared_tls=prepare_tls(config),
+            prepared_config=prepare_config(config),
         )
 
     serving = asyncio.create_task(
@@ -3047,9 +3046,7 @@ async def test_shutdown_wins_startup_and_waits_for_retained_lifespan() -> None:
             await server.serve()
     finally:
         release_retained.set()
-        generation = server._generation
-        if generation is not None:
-            await asyncio.wait_for(asyncio.shield(generation.released), HANG_BOUND)
+        await asyncio.wait_for(server.wait_closed(), HANG_BOUND)
     assert cleanup_finished.is_set()
     assert not server.is_draining
 
@@ -3443,7 +3440,7 @@ def test_supervisor_prepares_tls_before_workers_with_mtls_files(
     order: list[str] = []
     prepared_seen: list[object] = []
 
-    from h2corn._lib import prepare_tls as real_prepare
+    from h2corn._lib import prepare_config as real_prepare
 
     def tracking_prepare(config, tls_material=None):
         order.append('prepare')
@@ -3477,7 +3474,7 @@ def test_supervisor_prepares_tls_before_workers_with_mtls_files(
     class FakeSupervisor:
         def __init__(self, **kwargs):
             order.append('supervisor')
-            prepared_seen.append(kwargs['prepared_tls'])
+            prepared_seen.append(kwargs['prepared_config'])
             self.fatal_error = None
             # Seal the files as if privileges dropped after prepare.
             certfile.chmod(0o000)
@@ -3489,13 +3486,13 @@ def test_supervisor_prepares_tls_before_workers_with_mtls_files(
 
     monkeypatch.setattr(_supervisor, 'bound_sockets', fake_bound_sockets)
     monkeypatch.setattr(
-        'h2corn._lib.prepare_tls',
+        'h2corn._lib.prepare_config',
         tracking_prepare,
     )
-    # prepare_tls is imported inside serve_with_supervisor from ._lib
+    # prepare_config is imported inside serve_with_supervisor from ._lib
     from h2corn import _lib
 
-    monkeypatch.setattr(_lib, 'prepare_tls', tracking_prepare)
+    monkeypatch.setattr(_lib, 'prepare_config', tracking_prepare)
     monkeypatch.setattr(_supervisor, '_Supervisor', FakeSupervisor)
 
     config = Config(
@@ -3635,7 +3632,7 @@ def test_borrowed_release_detaches_never_closes() -> None:
 def test_child_discard_fds_lists_explicit_provenance_set() -> None:
     """Workers close only the tagged discard set — never a broad scan."""
     from h2corn import _supervisor
-    from h2corn._lib import prepare_tls
+    from h2corn._lib import prepare_config
     from h2corn._server import ProcessIdentity
     from h2corn._socket import SignalWakeupPipe
 
@@ -3647,7 +3644,7 @@ def test_child_discard_fds_lists_explicit_provenance_set() -> None:
         config=Config(workers=2),
         fds=(),
         identity=ProcessIdentity(),
-        prepared_tls=prepare_tls(Config()),
+        prepared_config=prepare_config(Config()),
         pid_fd=42,
         parent_liveness_fd=43,
     )
@@ -3674,7 +3671,7 @@ def test_supervisor_uses_poll_selector() -> None:
     import selectors
 
     from h2corn import _supervisor
-    from h2corn._lib import prepare_tls
+    from h2corn._lib import prepare_config
     from h2corn._server import ProcessIdentity
 
     async def _unused_app(*_args: object):
@@ -3685,7 +3682,7 @@ def test_supervisor_uses_poll_selector() -> None:
         config=Config(),
         fds=(),
         identity=ProcessIdentity(),
-        prepared_tls=prepare_tls(Config()),
+        prepared_config=prepare_config(Config()),
     )
     assert isinstance(supervisor.selector, selectors.PollSelector)
 

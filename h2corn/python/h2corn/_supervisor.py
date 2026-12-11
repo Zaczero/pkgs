@@ -55,7 +55,7 @@ if TYPE_CHECKING:
         def close(self) -> None: ...
 
     from h2corn._config import Config
-    from h2corn._lib import _PreparedTls
+    from h2corn._lib import _PreparedConfig
     from h2corn._server import ProcessIdentity
     from h2corn.types import Application, ApplicationFactory
 
@@ -201,9 +201,10 @@ def _worker_entry(
     *,
     config: Config,
     factory: bool = False,
+    worker_max_requests: int | None = None,
     fds: tuple[int, ...],
     identity: ProcessIdentity,
-    prepared_tls: _PreparedTls,
+    prepared_config: _PreparedConfig,
     expected_supervisor_pid: int,
     inherited_supervisor_fds: tuple[int, ...] = (),
     control_write_fd: int | None = None,
@@ -250,11 +251,10 @@ def _worker_entry(
         if isinstance(app, ImportSettings):
             factory = app.factory
             app = import_target(app)
-        worker_config = replace(config, workers=1)
         server = (
-            Server(cast('ApplicationFactory', app), worker_config, factory=True)
+            Server(cast('ApplicationFactory', app), config, factory=True)
             if factory
-            else Server(cast('Application', app), worker_config)
+            else Server(cast('Application', app), config)
         )
         ready = False
         native_drain_complete = False
@@ -319,7 +319,8 @@ def _worker_entry(
                     ready_trigger=_mark_ready,
                     drain_complete_trigger=_mark_native_drain_complete,
                     quiesce_fd=quiesce_read_fd,
-                    prepared_tls=prepared_tls,
+                    prepared_config=prepared_config,
+                    worker_max_requests=worker_max_requests,
                 )
             finally:
                 # While the loop is still open: closing it first closes the
@@ -399,7 +400,7 @@ class _Supervisor:
     config: Config
     fds: tuple[int, ...]
     identity: ProcessIdentity
-    prepared_tls: _PreparedTls
+    prepared_config: _PreparedConfig
     factory: bool = False
     pid_fd: int | None = None
     parent_liveness_fd: int | None = None
@@ -547,11 +548,6 @@ class _Supervisor:
         worker_max_requests = self.config.max_requests
         if worker_max_requests is not None and self.config.max_requests_jitter > 0:
             worker_max_requests += random.randint(0, self.config.max_requests_jitter)
-        worker_config = replace(
-            self.config,
-            max_requests=worker_max_requests,
-            max_requests_jitter=0,
-        )
         control_read_fd, control_write_fd = nonblocking_pipe()
         try:
             quiesce_read_fd, quiesce_write_fd = nonblocking_pipe()
@@ -569,11 +565,12 @@ class _Supervisor:
                 target=_worker_entry,
                 args=(self.app,),
                 kwargs={
-                    'config': worker_config,
+                    'config': self.config,
+                    'worker_max_requests': worker_max_requests,
                     'factory': self.factory,
                     'fds': self.fds,
                     'identity': self.identity,
-                    'prepared_tls': self.prepared_tls,
+                    'prepared_config': self.prepared_config,
                     'expected_supervisor_pid': self.supervisor_pid,
                     'inherited_supervisor_fds': inherited_supervisor_fds,
                     'control_write_fd': control_write_fd,
@@ -1156,17 +1153,17 @@ def serve_with_supervisor(
     # Read PEM and build the acceptor once, while the supervisor still holds
     # the starting user's privileges: every forked worker reuses the same
     # prepared state and none of them reopen a key they may no longer read.
-    from h2corn._lib import emit_banner, prepare_tls
+    from h2corn._lib import emit_banner, prepare_config
 
-    prepared_tls = prepare_tls(config, load_tls_material(config))
+    prepared_config = prepare_config(config, load_tls_material(config))
     with bound_sockets(config, socket_owner=(identity.uid, identity.gid)) as leases:
         sockets = tuple(sock for lease in leases if (sock := lease.socket) is not None)
         if len(sockets) != len(leases):
             raise RuntimeError('listener already transferred before serve')
         # Banner shows the RESOLVED addresses (meaningful when binding port 0).
         emit_banner(
-            replace(config, bind=bound_addresses(sockets)),
-            prepared_tls,
+            bound_addresses(sockets),
+            prepared_config,
         )
         listener_fds = tuple(sock.fileno() for sock in sockets)
         supervisor = _Supervisor(
@@ -1174,7 +1171,7 @@ def serve_with_supervisor(
             config=config,
             fds=listener_fds,
             identity=identity,
-            prepared_tls=prepared_tls,
+            prepared_config=prepared_config,
             factory=factory,
             pid_fd=pid_fd,
             parent_liveness_fd=parent_liveness_fd,

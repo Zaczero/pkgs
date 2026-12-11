@@ -42,41 +42,23 @@ use crate::tls::{TlsMaterial, build_tls_config};
 const TOKIO_EVENT_INTERVAL: u32 = 31;
 const TOKIO_GLOBAL_QUEUE_INTERVAL: u32 = 31;
 
-/// Validated, immutable TLS acceptor state prepared once from PEM bytes.
+/// Validated native settings and optional TLS acceptor shared by workers.
 ///
 /// Built while the process can still read the key files; workers reuse the
 /// same value after privilege drop and never reopen the paths.
-#[pyclass(frozen, immutable_type, name = "_PreparedTls")]
+#[pyclass(frozen, immutable_type, name = "_PreparedConfig")]
 #[derive(Clone)]
-pub(crate) struct PreparedTls(Option<TlsConfig>);
+pub(crate) struct PreparedConfig {
+    server: Arc<ServerConfig>,
+    startup_timeout: Option<f64>,
+    shutdown_timeout: Option<f64>,
+}
 
 struct PyConfig<'py>(&'py Bound<'py, PyAny>);
 
 #[derive(Clone, Copy)]
-enum LifespanMode {
-    Off,
-    Auto,
-    On,
-}
-
-impl LifespanMode {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Auto => "auto",
-            Self::On => "on",
-        }
-    }
-
-    const fn required(self) -> bool {
-        matches!(self, Self::On)
-    }
-}
-
-#[derive(Clone, Copy)]
 struct ApplicationPreparationConfig {
-    mode: LifespanMode,
-    factory: bool,
+    required: bool,
     startup_timeout: Option<f64>,
     shutdown_timeout: Option<f64>,
 }
@@ -102,7 +84,8 @@ struct ServeTask {
     ready_trigger: Option<Py<PyAny>>,
     quiesce_fd: Option<QuiesceFd>,
     preparation_config: ApplicationPreparationConfig,
-    secondary_sources: Vec<Py<PyAny>>,
+    secondary_factories: Vec<Py<PyAny>>,
+    drain_trigger: Option<Py<PyAny>>,
     shard_threads: Vec<ShardThread>,
 }
 
@@ -476,7 +459,7 @@ fn parse_bind_target(raw: &str) -> PyResult<BindTarget> {
                 "must be non-negative",
             )));
         }
-        return Ok(BindTarget::Fd { fd });
+        return Ok(BindTarget::Fd);
     }
     let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
         let (host, port) = rest.rsplit_once("]:").ok_or_else(|| {
@@ -528,7 +511,7 @@ fn init_tokio_runtime(worker_threads: usize) -> Result<(), ConfigError> {
 
 #[pyfunction]
 #[pyo3(signature = (config, tls_material=None))]
-/// Convert PEM material into an immutable native TLS acceptor, or plaintext.
+/// Prepare native settings and optional TLS material once, before forking.
 ///
 /// Runs the same `server_config` extraction serving uses so `--check-config`
 /// rejects bad cert/key/CA bytes before any worker starts.
@@ -538,41 +521,39 @@ fn init_tokio_runtime(worker_threads: usize) -> Result<(), ConfigError> {
 ///     tls_material: PEM certificate, key and CA bytes; `None` serves plaintext.
 ///
 /// Returns:
-///     The prepared acceptor, to be handed to every worker.
+///     Native configuration to share with every worker.
 ///
 /// Raises:
 ///     ValueError: If `config` contains an invalid native setting or
 ///         `tls_material` contains invalid PEM certificates, private key, or
 ///         CA bundle data.
-pub(crate) fn prepare_tls(
+pub(crate) fn prepare_config(
     config: &Bound<'_, PyAny>,
     tls_material: Option<TlsMaterial>,
-) -> PyResult<PreparedTls> {
+) -> PyResult<PreparedConfig> {
     let py_config = PyConfig(config);
     let tls = match tls_material {
         Some(material) => Some(py_config.tls(&material, py_config.get("http1")?)?),
         None => None,
     };
-    // Discard the full config: the goal is to exercise extraction. The
-    // prepared acceptor is what survives into workers.
-    drop(py_config.server_config(tls.clone())?);
-    Ok(PreparedTls(tls))
+    Ok(PreparedConfig {
+        server: Arc::new(py_config.server_config(tls)?),
+        startup_timeout: py_config.get("timeout_lifespan_startup")?,
+        shutdown_timeout: py_config.get("timeout_lifespan_shutdown")?,
+    })
 }
 
 #[pyfunction]
-/// Print the startup banner for a validated server configuration.
+/// Print the actual bound endpoints using the prepared server's presentation settings.
 ///
 /// Args:
-///     config: The validated server configuration.
-///     tls: The prepared acceptor, which decides whether the banner says HTTPS.
-///
-/// Raises:
-///     ValueError: If `config` contains an invalid native setting.
-pub(crate) fn emit_banner(config: &Bound<'_, PyAny>, tls: &PreparedTls) -> PyResult<()> {
-    let py = config.py();
-    let config = PyConfig(config).server_config(None)?;
-    py.detach(|| emit_access_banner(&config, tls.0.is_some()));
-    Ok(())
+///     addresses: Resolved listener addresses in Config.bind string form.
+///     config: Prepared configuration; no files or configuration are reopened.
+pub(crate) fn emit_banner(py: Python<'_>, addresses: Vec<String>, config: &PreparedConfig) {
+    let format = config.server.log_format;
+    let http1 = config.server.http1.enabled;
+    let tls = config.server.tls.is_some();
+    py.detach(|| emit_access_banner(addresses, format, http1, tls));
 }
 
 fn effective_loop_count(
@@ -605,17 +586,13 @@ fn install_prepared_application(
 
 fn start_secondary_application(
     shard: Shard,
-    app: Py<PyAny>,
+    new_owner: Py<PyAny>,
     config: ApplicationPreparationConfig,
 ) -> ApplicationStart {
     let (owner_tx, owner_rx) = oneshot::channel();
     let start = call_awaitable(shard, move |py, _shard| {
         let module = py.import("h2corn._lifespan")?;
-        let runner = module.getattr("PreparedApplication")?.call1((
-            app,
-            config.factory,
-            config.mode.as_str(),
-        ))?;
+        let runner = new_owner.call0(py)?.into_bound(py);
         // Cross the runner into Rust ownership before its startup awaitable
         // begins, so rollback can stop/discard it even when startup fails or
         // outlives a peer failure.
@@ -626,7 +603,7 @@ fn start_secondary_application(
             ));
         }
         let kwargs = PyDict::new(py);
-        kwargs.set_item("required", config.mode.required())?;
+        kwargs.set_item("required", config.required)?;
         kwargs.set_item("startup_timeout", config.startup_timeout)?;
         module
             .getattr("start_prepared_application")?
@@ -642,12 +619,9 @@ async fn stop_secondary_application(
     shutdown_timeout: Option<f64>,
 ) -> Result<(), H2CornError> {
     call_awaitable(shard, move |py, _| {
-        let module = py.import("h2corn._lifespan")?;
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("shutdown_timeout", shutdown_timeout)?;
-        module
-            .getattr("stop_prepared_application")?
-            .call((runner,), Some(&kwargs))
+        runner
+            .bind(py)
+            .call_method1("stop", (shutdown_timeout,))
             .map(Bound::unbind)
     })
     .await
@@ -925,7 +899,8 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
         mut ready_trigger,
         quiesce_fd,
         preparation_config,
-        secondary_sources,
+        secondary_factories,
+        drain_trigger,
         shard_threads,
     } = task;
     let main_shard = app.main_shard();
@@ -934,7 +909,7 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
     // Bind secondary owners where startup runs, not via declare-then-reassign.
     let (secondary_runners, startup_error, stopped) = start_secondary_applications(
         &app.shards,
-        secondary_sources,
+        secondary_factories,
         preparation_config,
         startup_shutdown,
     )
@@ -979,6 +954,24 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
     // acknowledging completion.
     app.wait_for_scoped_owners().await;
     crate::log::flush_log_sink();
+    // A secondary lifespan may outlive its public timeout. Switch the
+    // supervisor and embedded deadlines before entering that phase, not
+    // when its loop can finally be destroyed. Preserve an earlier failure.
+    if let Some(trigger) = drain_trigger {
+        result = call_awaitable(Arc::clone(&main_shard), move |py, shard| {
+            let result = result.into_pyresult();
+            if let Err(notification_error) = trigger
+                .bind(py)
+                .call1((result.as_ref().err().map(|error| error.value(py)),))
+            {
+                notification_error.write_unraisable(py, Some(trigger.bind(py)));
+            }
+            result.map(|()| shard.ready_none().clone_ref(py).into_any())
+        })
+        .await
+        .map(drop)
+        .map_err(H2CornError::from);
+    }
     {
         let shutdown_error = stop_secondary_applications(
             secondary_runners,
@@ -1090,7 +1083,7 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
 }
 
 #[pyfunction]
-#[pyo3(signature = (prepared_application, fds, config, shutdown_trigger, retire_trigger=None, ready_trigger=None, quiesce_fd=None, *, prepared_tls))]
+#[pyo3(signature = (prepared_application, fds, config, shutdown_trigger, retire_trigger=None, ready_trigger=None, quiesce_fd=None, *, worker_max_requests=None, drain_trigger=None))]
 /// Adopt listener file descriptors and run one worker until shutdown.
 ///
 /// Borrows every descriptor in `fds` and `quiesce_fd` for this synchronous call,
@@ -1098,7 +1091,7 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
 /// close the sources immediately after return; native duplicates are closed
 /// when serving ends or startup fails.
 ///
-/// `prepared_tls` is required: PEM is converted once in `prepare_tls` and
+/// Native settings and TLS are extracted once by `prepare_config` and
 /// reused here. There is no path that reopens certificate files in a worker.
 ///
 /// Args:
@@ -1110,7 +1103,8 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
 ///     ready_trigger: Called with `None` when the worker accepts connections,
 ///         or a startup error before retained rollback.
 ///     quiesce_fd: Descriptor signalling quiesce; borrowed and duplicated on Unix.
-///     prepared_tls: The acceptor built once by `prepare_tls`.
+///     worker_max_requests: Retirement budget including per-worker jitter.
+///     drain_trigger: Called after requests release, before secondary lifespan shutdown.
 ///
 /// Returns:
 ///     Completes when the worker has stopped serving.
@@ -1124,23 +1118,20 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
 ///     RuntimeError: If no asyncio event loop is running, loop-thread startup
 ///         fails, or the server task panics.
 #[expect(
-    clippy::needless_pass_by_value,
-    reason = "PyO3 requires PyRef by value for class arguments"
-)]
-#[expect(
     clippy::significant_drop_tightening,
     reason = "startup owners transfer together into ServeTask, while each fallible exit releases them before detaching the loop"
 )]
 pub(crate) fn serve_fds<'py>(
     py: Python<'py>,
-    prepared_application: Py<PyAny>,
+    prepared_application: &Bound<'py, PyAny>,
     fds: Vec<PythonRawHandle>,
-    config: &Bound<'py, PyAny>,
+    config: &PreparedConfig,
     shutdown_trigger: Py<PyAny>,
     retire_trigger: Option<Py<PyAny>>,
     ready_trigger: Option<Py<PyAny>>,
     quiesce_fd: Option<PythonRawHandle>,
-    prepared_tls: PyRef<'_, PreparedTls>,
+    worker_max_requests: Option<NonZeroU64>,
+    drain_trigger: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     // Acquire RAII ownership before any fallible parsing/runtime setup. Every
     // early return and partial listener adoption now closes the remainder.
@@ -1148,39 +1139,38 @@ pub(crate) fn serve_fds<'py>(
         OwnFdsError::Structural(message) => PyValueError::new_err(message),
         OwnFdsError::Io(error) => PyOSError::new_err(error),
     })?;
-    let py_config = PyConfig(config);
-    let config = py_config.server_config(prepared_tls.0.clone())?;
+    let startup_timeout = config.startup_timeout;
+    let shutdown_timeout = config.shutdown_timeout;
+    let config = Arc::clone(&config.server);
     py.detach(|| init_tokio_runtime(config.runtime_threads))
         .map_err(into_pyerr)?;
-    let config = Arc::new(config);
 
     let (main_shard, loop_factory) = ShardHandle::from_running_loop(py, config.log_format)?;
     let preparation = (|| {
-        let prepared = prepared_application.bind(py);
-        install_prepared_application(py, prepared, &main_shard)?;
-        let mode = match prepared.getattr("mode")?.extract::<String>()?.as_str() {
-            "off" => LifespanMode::Off,
-            "on" => LifespanMode::On,
-            _ => LifespanMode::Auto,
-        };
+        install_prepared_application(py, prepared_application, &main_shard)?;
         Ok::<_, PyErr>((
-            prepared.getattr("source")?.unbind(),
+            prepared_application.getattr("secondary")?.unbind(),
             ApplicationPreparationConfig {
-                mode,
-                factory: prepared.getattr("factory")?.extract()?,
-                startup_timeout: py_config.get("timeout_lifespan_startup")?,
-                shutdown_timeout: py_config.get("timeout_lifespan_shutdown")?,
+                required: prepared_application.getattr("mode")?.extract::<String>()? == "on",
+                startup_timeout,
+                shutdown_timeout,
             },
         ))
     })();
-    let (source, preparation_config) = match preparation {
+    let (new_owner, preparation_config) = match preparation {
         Ok(preparation) => preparation,
         Err(error) => {
             main_shard.detach(py);
             return Err(error);
         },
     };
-    let limits = RuntimeLimits::new(&config, &main_shard, retire_trigger).map(Arc::new);
+    let limits = RuntimeLimits::new(
+        config.limit_concurrency,
+        worker_max_requests.or(config.max_requests),
+        &main_shard,
+        retire_trigger,
+    )
+    .map(Arc::new);
 
     // Extra loop shards only run on free-threaded builds; on a GIL build the
     // loop_threads setting is a no-op (the GIL would serialize the loops
@@ -1214,9 +1204,9 @@ pub(crate) fn serve_fds<'py>(
     } else {
         Vec::new()
     };
-    let secondary_sources = shard_threads
+    let secondary_factories = shard_threads
         .iter()
-        .map(|_| source.clone_ref(py))
+        .map(|_| new_owner.clone_ref(py))
         .collect::<Vec<_>>();
     let app: AppRuntimeHandle = Arc::new(AppRuntime::new(
         std::iter::once(Arc::clone(&main_shard))
@@ -1261,7 +1251,8 @@ pub(crate) fn serve_fds<'py>(
         ready_trigger,
         quiesce_fd,
         preparation_config,
-        secondary_sources,
+        secondary_factories,
+        drain_trigger,
         shard_threads,
     };
     let resolve_fut = server_done.clone_ref(py);

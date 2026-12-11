@@ -33,14 +33,13 @@ use crate::h2::request::{
     parse_header_block_fragment, resolve_request_head,
 };
 use crate::h2::state::{
-    ClientPrefaceState, ConnectionDrainState, H2ConnectionState, InboundStream, RequestInputClose,
-    RequestInputDeadline, RequestSpawnContext, StreamLifecycle,
+    ClientPrefaceState, ConnectionDrainState, H2ConnectionState, InboundStream, Ingress,
+    RequestInputClose, RequestInputDeadline, RequestSpawnContext, StreamLifecycle,
 };
 use crate::h2::writer::{
     H2WriterHandle, ResponseClose, WindowOverflow, WindowTarget, WriterState, init_writer,
 };
 use crate::hpack::DecoderError;
-use crate::http::body::RequestBodyProgress;
 use crate::http::policy::ResolvedRequestPolicy;
 use crate::http::types::{HttpStatusCode, RequestHead, ResponseHeaders};
 use crate::proxy_protocol::read_h2_preface;
@@ -303,10 +302,7 @@ impl<R, W> H2ConnectionState<R, W> {
             .flatten();
 
         if !data.is_empty() {
-            if matches!(
-                stream.body.record_chunk(data.len() as u64),
-                RequestBodyProgress::SizeLimitExceeded | RequestBodyProgress::ContentLengthExceeded
-            ) {
+            if !stream.ingress.accepts_chunk(data.len()) {
                 self.connection_window.release(data_len);
                 stream.receive_window.release(data_len);
                 stream
@@ -321,9 +317,8 @@ impl<R, W> H2ConnectionState<R, W> {
                         .take_update(connection_window_threshold),
                 };
             }
-            if stream.is_http
-                && !stream.delivery.is_stopped()
-                && let Some(timeout) = stream.timeout_request_body_idle
+            if !stream.delivery.is_stopped()
+                && let Some(timeout) = stream.ingress.idle()
             {
                 self.request_deadlines.reschedule_after(
                     state::RequestInputDeadlineKey::body(stream_id),
@@ -560,11 +555,8 @@ where
         stream_id,
         InboundStream::new(
             None,
-            true,
+            Ingress::http(content_length, None, ResolvedRequestPolicy::default()),
             end_stream,
-            content_length,
-            None,
-            ResolvedRequestPolicy::default(),
             ctx.spawn
                 .connection
                 .config
@@ -796,13 +788,7 @@ where
     if !body.is_empty()
         && let Some(stream) = connection.streams.get_mut(stream_id)
     {
-        let progress = stream.body.record_chunk(body.len() as u64);
-        if matches!(
-            progress,
-            RequestBodyProgress::SizeLimitExceeded | RequestBodyProgress::ContentLengthExceeded
-        ) {
-            connection.reset_request_stream(stream_id, ErrorCode::PROTOCOL_ERROR)?;
-        } else {
+        if stream.ingress.accepts_chunk(body.len()) {
             stream.delivery.push(StreamInput::data(body));
             if matches!(
                 connection.finish_request_input(stream_id),
@@ -810,6 +796,8 @@ where
             ) {
                 connection.reset_request_stream(stream_id, ErrorCode::PROTOCOL_ERROR)?;
             }
+        } else {
+            connection.reset_request_stream(stream_id, ErrorCode::PROTOCOL_ERROR)?;
         }
     }
     connection.refresh_body_deadline(stream_id);
@@ -2135,7 +2123,7 @@ fn stop_retired_request<R, W: WriteTarget>(
     stream_id: StreamId,
 ) -> Result<(), H2CornError> {
     let stop = state.streams.get(stream_id).is_some_and(|stream| {
-        stream.is_http
+        matches!(stream.ingress, Ingress::Http { .. })
             && stream.delivery.is_stopped()
             && stream.state == StreamLifecycle::ResponseClosed
     });
@@ -2247,11 +2235,8 @@ mod tests {
             id,
             InboundStream::new(
                 Some(tx),
-                true,
+                Ingress::http(None, None, ResolvedRequestPolicy::default()),
                 false,
-                None,
-                None,
-                ResolvedRequestPolicy::default(),
                 8 << 20,
             ),
         );
@@ -2373,11 +2358,8 @@ mod tests {
             failed,
             InboundStream::new(
                 None,
-                true,
+                Ingress::http(None, None, ResolvedRequestPolicy::default()),
                 false,
-                None,
-                None,
-                ResolvedRequestPolicy::default(),
                 8 << 20,
             ),
         );

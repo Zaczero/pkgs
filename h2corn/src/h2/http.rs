@@ -1,5 +1,3 @@
-use std::task::Poll;
-
 use bytes::Bytes;
 use tokio::sync::mpsc;
 
@@ -7,14 +5,13 @@ use crate::bridge::{HttpOutboundEvent, RequestBodyCounter};
 use crate::config::{ResponseHeaderConfig, ServerConfig};
 use crate::error::{ErrorExt as _, H2CornError, H2Error, HttpResponseError};
 use crate::h2::frame::{ErrorCode, StreamId};
-use crate::h2::state::RequestTaskCancellation;
+use crate::h2::state::{Ingress, RequestTaskCancellation};
 use crate::h2::websocket::handle_request as handle_websocket_request;
 use crate::h2::writer::{WriterCommand, WriterCommandBatch};
 use crate::h2::{H2WriterHandle, InboundStream, RequestSpawnContext};
 use crate::http::app::{
-    AdmittedHttpOutboundEvent, HttpRequestBody, HttpSendBuffer, HttpSendState, RunningHttpRequest,
-    drive_pinned_http_request, outbound_charge, poll_app_task_once, start_asgi_http_request,
-    try_complete_http_request,
+    AdmittedHttpOutboundEvent, HttpRequestBody, HttpSendBuffer, HttpSendState, outbound_charge,
+    run_http_request,
 };
 use crate::http::execution::{AppRequestInput, RequestExecution, prepare_request_execution};
 use crate::http::planner::{RejectedResponse, plan_request};
@@ -22,9 +19,7 @@ use crate::http::policy::ResolvedRequestPolicy;
 use crate::http::response::{
     FinalResponseBody, HttpResponseTransport, ResponseAction, ResponseActions, ResponseStart,
 };
-use crate::http::run_request::run_http_request;
 use crate::http::types::{RequestHead, ResponseHeaders, status_code};
-use crate::log::HttpAccessLogState;
 use crate::runtime::{RequestAdmission, RequestContext, StreamInput};
 use crate::websocket::{WebSocketContext, validate_websocket_request};
 
@@ -177,14 +172,11 @@ pub(super) fn spawn_request_stream(
                 stream_id,
                 InboundStream::new(
                     None,
-                    true,
-                    end_stream,
-                    content_length,
-                    None,
-                    ResolvedRequestPolicy {
+                    Ingress::http(content_length, None, ResolvedRequestPolicy {
                         limit_request_body_size: None,
                         ..policy
-                    },
+                    }),
+                    end_stream,
                     config.http2.initial_stream_window_size.get(),
                 ),
             );
@@ -208,11 +200,8 @@ pub(super) fn spawn_request_stream(
                 stream_id,
                 InboundStream::new(
                     input_tx,
-                    true,
+                    Ingress::http(content_length, app_input.body_bytes_read(), policy),
                     end_stream,
-                    content_length,
-                    app_input.body_bytes_read(),
-                    policy,
                     config.http2.initial_stream_window_size.get(),
                 ),
             );
@@ -240,11 +229,8 @@ pub(super) fn spawn_request_stream(
                 stream_id,
                 InboundStream::new(
                     Some(input_tx),
-                    false,
+                    Ingress::WebSocket,
                     end_stream,
-                    content_length,
-                    None,
-                    policy,
                     config.http2.initial_stream_window_size.get(),
                 ),
             );
@@ -329,55 +315,23 @@ async fn handle_http_request(
     task: H2HttpRequestContext,
 ) -> Result<(), H2CornError> {
     let mut transport = H2HttpTransport::new(&task.connection, stream_id);
-    let AppRequestInput::Stream {
-        rx: request_body_rx,
-        body_bytes_read,
-        disconnect,
-    } = task.input
-    else {
-        return run_no_body_http_request(task.ctx, task.admission, &mut transport).await;
+    let (body, counter) = match task.input {
+        AppRequestInput::Stream {
+            rx,
+            body_bytes_read,
+            disconnect,
+        } => (HttpRequestBody::Stream { rx, disconnect }, body_bytes_read),
+        AppRequestInput::None => (HttpRequestBody::NoBody, None),
     };
     run_http_request(
         task.ctx,
-        HttpRequestBody::Stream {
-            rx: request_body_rx,
-            disconnect,
-        },
+        body,
         task.admission,
         &mut transport,
-        move || body_bytes_read.as_ref().map_or(0, RequestBodyCounter::load),
+        move || counter.as_ref().map_or(0, RequestBodyCounter::load),
         std::future::pending(),
     )
     .await
-}
-
-async fn run_no_body_http_request(
-    ctx: Box<RequestContext>,
-    admission: RequestAdmission,
-    transport: &mut H2HttpTransport<'_>,
-) -> Result<(), H2CornError> {
-    let mut access_log = HttpAccessLogState::new(&ctx, || 0);
-    let RunningHttpRequest { state, app_task } = start_asgi_http_request(
-        ctx,
-        HttpRequestBody::NoBody,
-        admission,
-        transport.new_http_send_state(),
-    );
-    tokio::pin!(app_task);
-    match poll_app_task_once(app_task.as_mut()) {
-        Poll::Ready(app_result) => {
-            try_complete_http_request(state, transport, &mut access_log.response, app_result).await
-        },
-        Poll::Pending => {
-            drive_pinned_http_request(
-                state,
-                app_task.as_mut(),
-                transport,
-                &mut access_log.response,
-            )
-            .await
-        },
-    }
 }
 
 fn push_final_response_commands(

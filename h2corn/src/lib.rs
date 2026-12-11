@@ -56,11 +56,11 @@ use pyo3::prelude::*;
 fn init_lib_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(h2corn_pgo_collect)]
     pyo3_extra::add_functions!(m; pgo::begin, pgo::finish);
-    m.add_class::<pyapi::PreparedTls>()?;
+    m.add_class::<pyapi::PreparedConfig>()?;
     m.add(
         "SendAfterCloseError",
         m.py().get_type::<pyapi::errors::SendAfterCloseError>(),
     )?;
-    pyo3_extra::add_functions!(m; pyapi::prepare_tls, pyapi::emit_banner, pyapi::serve_fds, pyapi::duration_fits_monotonic_clock, pyapi::validate_response_headers);
+    pyo3_extra::add_functions!(m; pyapi::prepare_config, pyapi::emit_banner, pyapi::serve_fds, pyapi::duration_fits_monotonic_clock, pyapi::validate_response_headers);
     Ok(())
 }

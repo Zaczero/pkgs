@@ -37,6 +37,8 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict
 import h2.config
 import h2.connection
 import h2.events
+from benchroom.procfs import read_memory_kib
+from benchroom.stats import percentiles
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
@@ -393,16 +395,8 @@ def write_json(path: Path, value: object) -> None:
 # ---------------------------------------------------------------- statistics
 
 
-def percentile(values: Sequence[float], fraction: float) -> float:
-    ordered = sorted(values)
-    if not ordered:
-        raise ValueError('percentile of an empty sample')
-    position = fraction * (len(ordered) - 1)
-    low = math.floor(position)
-    high = math.ceil(position)
-    if low == high:
-        return ordered[low]
-    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+def _interpolate_delta(low: float, high: float, weight: float) -> float:
+    return low + (high - low) * weight
 
 
 def rotations(names: Sequence[str], rounds: int, seed: int) -> list[list[str]]:
@@ -461,13 +455,16 @@ def bootstrap_trimmed_mean_ci(
     """Percentile bootstrap 95 % confidence interval for the trimmed mean."""
     if not values:
         raise ValueError('bootstrap requires at least one value')
+    if samples < 1:
+        raise ValueError('percentile of an empty sample')
     rng = random.Random(seed)
     size = len(values)
     estimates = [
         trimmed_mean([values[rng.randrange(size)] for _ in range(size)])
         for _ in range(samples)
     ]
-    return percentile(estimates, 0.025), percentile(estimates, 0.975)
+    low, high = percentiles(estimates, 0.025, 0.975, interpolate=_interpolate_delta)
+    return low, high
 
 
 def paired_comparison(
@@ -717,17 +714,14 @@ class ServerRun:
         total = 0
         for pid in sorted(self.process_pids()):
             try:
-                rollup = Path(f'/proc/{pid}/smaps_rollup').read_text()
+                pss = read_memory_kib(Path(f'/proc/{pid}/smaps_rollup'), 'Pss')
             except OSError as error:
                 raise BenchmarkError(
                     f'PSS unavailable for required process {pid}'
                 ) from error
-            for line in rollup.splitlines():
-                if line.startswith('Pss:'):
-                    total += int(line.split()[1]) * 1024
-                    break
-            else:
+            if pss is None:
                 raise BenchmarkError(f'PSS missing for required process {pid}')
+            total += pss * 1024
         return total
 
 

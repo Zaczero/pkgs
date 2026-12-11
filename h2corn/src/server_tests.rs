@@ -199,7 +199,7 @@ fn tls_adoption_rejects_unix_listeners_at_the_ownership_boundary() {
     let path = directory.path().join("listener.sock");
     let listener = UnixListener::bind(&path).expect("temporary Unix listener binds");
     let fd: OwnedFd = listener.into();
-    let binds = [BindTarget::Fd { fd: 0 }];
+    let binds = [BindTarget::Fd];
 
     let Err(error) = adopt_listeners(&binds, vec![fd].into_boxed_slice(), true) else {
         panic!("TLS must not adopt a Unix listener");

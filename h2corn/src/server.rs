@@ -774,11 +774,11 @@ fn adopt_listeners(
                 path: Some(Arc::from(path.as_ref())),
             }),
             #[cfg(unix)]
-            BindTarget::Fd { .. } if is_unix => Ok(ListenerSource::Unix {
+            BindTarget::Fd if is_unix => Ok(ListenerSource::Unix {
                 listener: adopt_unix_listener(fd)?,
                 path: None,
             }),
-            BindTarget::Fd { .. } => Ok(ListenerSource::Tcp(adopt_tcp_listener(fd)?)),
+            BindTarget::Fd => Ok(ListenerSource::Tcp(adopt_tcp_listener(fd)?)),
             BindTarget::Unix { .. } => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "configured Unix bind received a TCP listener",

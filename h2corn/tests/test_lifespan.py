@@ -10,7 +10,6 @@ from h2corn._lifespan import (
     await_with_timeout,
     cancel_task,
     start_prepared_application,
-    stop_prepared_application,
 )
 
 from tests._support import wait_for_server
@@ -75,7 +74,7 @@ async def test_cancelled_startup_rolls_back_published_completion() -> None:
     startup.cancel()
     with pytest.raises(asyncio.CancelledError):
         await startup
-    await stop_prepared_application(owner, shutdown_timeout=1)
+    await owner.stop(shutdown_timeout=1)
 
     assert events == ['lifespan.startup', 'lifespan.shutdown']
 
@@ -111,7 +110,7 @@ async def test_cancelled_startup_waits_for_rollback_completion() -> None:
     finish.set()
     with pytest.raises(asyncio.CancelledError):
         await startup
-    await stop_prepared_application(owner, shutdown_timeout=1)
+    await owner.stop(shutdown_timeout=1)
 
     assert events == ['lifespan.startup', 'lifespan.shutdown', 'released']
 

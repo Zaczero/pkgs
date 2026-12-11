@@ -7,7 +7,7 @@ from typing import cast
 TYPE_CHECKING = False
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, MutableMapping
+    from collections.abc import Awaitable, Callable, MutableMapping
     from typing import Any
 
     from h2corn.types import (
@@ -97,6 +97,19 @@ async def cancel_task(
         raise deferred_cancellation
 
 
+async def _wait_until_settled(task: asyncio.Future[Any]) -> None:
+    """Keep the owner alive through caller cancellation; never cancel the child."""
+    while True:
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.done():
+                continue
+        except Exception:
+            pass
+        return
+
+
 async def await_with_timeout(
     awaitable: Awaitable[None],
     timeout_seconds: float | None,
@@ -153,13 +166,8 @@ class LifespanRunner:
         task = self._task
         if task is None:
             return
-        try:
-            await asyncio.shield(task)
-        except (Exception, asyncio.CancelledError):
-            pass
-        finally:
-            if task.done():
-                self._task = None
+        await _wait_until_settled(task)
+        self._task = None
 
     async def wait_failed_startup(self) -> None:
         if not self._active:
@@ -289,9 +297,12 @@ class LifespanRunner:
         task = self._task
         assert task is not None
         try:
-            await task
+            # The exchange owns the timeout, not the application. Cancelling
+            # a direct await can park it forever in user cancellation cleanup.
+            await asyncio.shield(task)
         finally:
-            self._task = None
+            if task.done():
+                self._task = None
             self._active = False
 
 
@@ -303,13 +314,21 @@ class PreparedApplication:
         source: Application | ApplicationFactory,
         factory: bool,
         mode: str,
+        publish_shutdown_error: Callable[[BaseException], None] | None = None,
     ) -> None:
+        self._publish_shutdown_error = publish_shutdown_error
         self.source = source
         self.factory = factory
         self.mode = mode
         self.app: Application | None = None
         self._runner: LifespanRunner | None = None
         self._startup_task: asyncio.Task[Any] | None = None
+
+    def secondary(self) -> PreparedApplication:
+        """Construct an independent owner on the private loop, sharing only inputs."""
+        return PreparedApplication(
+            self.source, self.factory, self.mode, self._publish_shutdown_error
+        )
 
     @property
     def state(self) -> State | None:
@@ -372,20 +391,27 @@ class PreparedApplication:
     async def wait_retained_task(self) -> None:
         startup = self._startup_task
         if startup is not None and startup is not asyncio.current_task():
-            try:
-                await asyncio.shield(startup)
-            except (Exception, asyncio.CancelledError):
-                pass
-            finally:
-                if startup.done():
-                    self._startup_task = None
+            await _wait_until_settled(startup)
+            self._startup_task = None
         if self._runner is not None:
             await self._runner.wait_retained_task()
 
-    async def shutdown(self) -> None:
-        await self._cancel_startup()
-        if self._runner is not None:
-            await self._runner.shutdown()
+    async def stop(self, shutdown_timeout: float | None) -> None:
+        """Publish shutdown failure at its deadline; retain ownership until release."""
+        try:
+            await self._cancel_startup()
+            if self._runner is not None:
+                await await_with_timeout(
+                    self._runner.shutdown(),
+                    shutdown_timeout,
+                    'lifespan shutdown timed out',
+                )
+        except BaseException as error:
+            if self._publish_shutdown_error is not None:
+                self._publish_shutdown_error(error)
+            if not await self.discard_task(shutdown_timeout):
+                await self.wait_retained_task()
+            raise
 
 
 async def start_prepared_application(
@@ -408,22 +434,3 @@ async def start_prepared_application(
         await runner.discard_task(startup_timeout)
         raise
     return runner
-
-
-async def stop_prepared_application(
-    runner: PreparedApplication,
-    *,
-    shutdown_timeout: float | None,
-) -> None:
-    """Stop one secondary-loop runner, always cleaning up its app task."""
-    try:
-        await await_with_timeout(
-            runner.shutdown(),
-            shutdown_timeout,
-            'lifespan shutdown timed out',
-        )
-    except BaseException:
-        if await runner.discard_task(shutdown_timeout):
-            await runner.wait_retained_task()
-        raise
-    await runner.wait_retained_task()

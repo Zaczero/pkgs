@@ -7,7 +7,7 @@ import sys
 import threading
 import warnings
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast, overload
@@ -32,9 +32,16 @@ from h2corn._socket import (
 from h2corn._systemd import notify_ready, notify_stopping
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
+    from collections.abc import (
+        Awaitable,
+        Callable,
+        Coroutine,
+        Generator,
+        Iterable,
+        Sequence,
+    )
 
-    from h2corn._lib import _PreparedTls
+    from h2corn._lib import _PreparedConfig
     from h2corn.types import Application, ApplicationFactory
 
 
@@ -365,6 +372,9 @@ class _ServeGeneration:
     shutdown: asyncio.Future[_ShutdownKind]
     returned: asyncio.Future[None]
     released: asyncio.Task[None]
+    closed_waiters: set[asyncio.Future[None]] = field(
+        default_factory=set[asyncio.Future[None]]
+    )
     quiesce_write_fd: int | None = None
 
 
@@ -520,13 +530,36 @@ class Server:
         waiter.add_done_callback(self._forget_started_waiter)
         await waiter
 
+    def wait_closed(self) -> Coroutine[None, None, None]:
+        """Wait for the current serve generation to release its resources.
+
+        Returns immediately when idle. May be awaited on another event loop.
+        Cancelling the wait does not stop cleanup; errors belong to `serve()`.
+        """
+        with self._state_lock:
+            generation = self._generation
+        return self._wait_released(generation)
+
+    async def _wait_released(self, generation: _ServeGeneration | None) -> None:
+        loop = asyncio.get_running_loop()
+        with self._state_lock:
+            if generation is None or self._generation is not generation:
+                return
+            waiter = loop.create_future()
+            generation.closed_waiters.add(waiter)
+        try:
+            await waiter
+        finally:
+            with self._state_lock:
+                generation.closed_waiters.discard(waiter)
+
     @property
     def is_draining(self) -> bool:
         """
         Whether a previous `serve()` is still draining and releasing application resources.
 
         A startup error or shutdown timeout can end `serve()` before cleanup
-        finishes. Wait for this property to become false before calling
+        finishes. Await [`wait_closed()`][h2corn.Server.wait_closed] before calling
         `serve()` again. Lifespan shutdown waits for outstanding requests.
         """
         with self._state_lock:
@@ -641,6 +674,10 @@ class Server:
         with self._state_lock:
             if self._generation is generation:
                 self._generation = None
+            waiters = tuple(generation.closed_waiters)
+            generation.closed_waiters.clear()
+        for waiter in waiters:
+            _resolve_on_owning_loop(waiter, None)
         if not task.cancelled():
             error = task.exception()
             if error is not None and error is not generation.returned.exception():
@@ -731,8 +768,8 @@ class Server:
 
         Binds listeners, runs lifespan startup, serves requests, drains
         in-flight work, and then runs lifespan shutdown. Call again only once
-        the previous call has returned and [`is_draining`][h2corn.Server.is_draining]
-        is false. Concurrent calls raise `RuntimeError`.
+        the previous call has returned and [`wait_closed()`][h2corn.Server.wait_closed]
+        has completed. Concurrent calls raise `RuntimeError`.
 
         Cancelling the `serve()` task triggers the same bounded graceful drain
         as `shutdown()` and re-raises `CancelledError` once the drain settles
@@ -768,7 +805,8 @@ class Server:
         ready_trigger: Callable[[], None] | None = None,
         drain_complete_trigger: Callable[[], None] | None = None,
         quiesce_fd: int | None = None,
-        prepared_tls: _PreparedTls,
+        prepared_config: _PreparedConfig,
+        worker_max_requests: int | None = None,
     ) -> None:
         """Run one worker lifecycle from already-owned listener fds.
 
@@ -810,7 +848,8 @@ class Server:
                     drain_complete_trigger=drain_complete_trigger,
                     quiesce_fd=quiesce_fd,
                     release_pre_native_listeners=_release_owned,
-                    prepared_tls=prepared_tls,
+                    prepared_config=prepared_config,
+                    worker_max_requests=worker_max_requests,
                 )
             except BaseException:
                 _release_owned()
@@ -882,10 +921,10 @@ class Server:
         # the TLS key, which is routinely root-owned and mode 0600.
         # Read PEM → prepare acceptor → banner, all before the drop so workers
         # never reopen certificate paths.
-        from h2corn._lib import emit_banner, prepare_tls
+        from h2corn._lib import emit_banner, prepare_config
 
         tls_material = load_tls_material(self.config)
-        prepared_tls = prepare_tls(self.config, tls_material)
+        prepared_config = prepare_config(self.config, tls_material)
         with (
             _process_umask(self.config),
             bound_sockets(
@@ -903,14 +942,14 @@ class Server:
                 # writable only by the starting user.
                 with _pidfile(self.config):
                     emit_banner(
-                        replace(self.config, bind=self.addresses),
-                        prepared_tls,
+                        self.addresses,
+                        prepared_config,
                     )
                     drop_process_privileges(identity)
                     await self._serve_with_primary_lifespan(
                         generation,
                         leases,
-                        prepared_tls=prepared_tls,
+                        prepared_config=prepared_config,
                     )
             finally:
                 with self._state_lock:
@@ -926,7 +965,8 @@ class Server:
         drain_complete_trigger: Callable[[], None] | None = None,
         quiesce_fd: int | None = None,
         release_pre_native_listeners: Callable[[], BaseException | None] | None = None,
-        prepared_tls: _PreparedTls,
+        prepared_config: _PreparedConfig,
+        worker_max_requests: int | None = None,
     ) -> None:
         """Run primary lifespan around the native server for one generation."""
         mode = self.config.lifespan
@@ -951,7 +991,15 @@ class Server:
 
             release_pre_native_listeners = _release_bound_listeners
 
-        lifespan = PreparedApplication(self.app, self.factory, mode)
+        def publish_shutdown_error(error: BaseException) -> None:
+            # Secondary lifespans run on their own Python threads.
+            generation.loop.call_soon_threadsafe(
+                self._finish_returned, generation, error
+            )
+
+        lifespan = PreparedApplication(
+            self.app, self.factory, mode, publish_shutdown_error
+        )
         try:
             await self._run_primary_startup(
                 generation,
@@ -981,10 +1029,12 @@ class Server:
                 generation,
                 listeners,
                 prepared_application=lifespan,
+                drain_complete_trigger=drain_complete_trigger,
                 retire_trigger=retire_trigger,
                 ready_trigger=ready_trigger,
                 quiesce_fd=quiesce_fd,
-                prepared_tls=prepared_tls,
+                prepared_config=prepared_config,
+                worker_max_requests=worker_max_requests,
             )
         except BaseException as exc:
             release_pre_native_listeners()
@@ -997,19 +1047,7 @@ class Server:
             # A supervised worker reports this exact boundary before starting
             # lifespan shutdown, so the supervisor can give that separate
             # phase its own hard-stop deadline.
-            if drain_complete_trigger is not None:
-                drain_complete_trigger()
-            try:
-                await await_with_timeout(
-                    lifespan.shutdown(),
-                    shutdown_timeout,
-                    'lifespan shutdown timed out',
-                )
-            except BaseException as exc:
-                await self._retain_until_lifespan_settles(
-                    generation, lifespan, shutdown_timeout, exc
-                )
-                raise
+            await lifespan.stop(shutdown_timeout)
 
     async def _run_primary_startup(
         self,
@@ -1096,10 +1134,12 @@ class Server:
         listeners: Sequence[ListenerLease],
         *,
         prepared_application: PreparedApplication,
+        drain_complete_trigger: Callable[[], None] | None,
         retire_trigger: Callable[[], None] | None,
         ready_trigger: Callable[[], None] | None,
         quiesce_fd: int | None,
-        prepared_tls: _PreparedTls,
+        prepared_config: _PreparedConfig,
+        worker_max_requests: int | None = None,
     ) -> None:
         """Drive one native serve lifecycle owned by `generation`."""
         from h2corn._lib import serve_fds
@@ -1160,18 +1200,31 @@ class Server:
         # The drain's budget is an instant, not a task: it starts when shutdown
         # is requested, and whether it has passed is a question for the clock.
         drain_expires_at: float | None = None
+        requests_drained = False
+
+        def mark_drained(error: BaseException | None) -> None:
+            nonlocal requests_drained
+            if requests_drained:
+                return
+            requests_drained = True
+            if error is not None:
+                self._finish_returned(generation, error)
+            if drain_complete_trigger is not None:
+                drain_complete_trigger()
+
         try:
             # Native duplication is synchronous. Keep the leases alive while
             # it runs, then the caller may close them without affecting native.
             native_result = serve_fds(
                 prepared_application,
                 [listener.raw_handle() for listener in listeners],
-                self.config,
+                prepared_config,
                 shutdown_task,
                 retire_trigger,
                 _mark_started,
                 quiesce_fd,
-                prepared_tls=prepared_tls,
+                worker_max_requests=worker_max_requests,
+                drain_trigger=mark_drained,
             )
             native_serve = asyncio.ensure_future(native_result)
             while True:
@@ -1204,7 +1257,7 @@ class Server:
                             with suppress(TimeoutError):
                                 async with asyncio.timeout_at(drain_expires_at):
                                     await shielded
-                        if native_serve.done():
+                        if native_serve.done() or requests_drained:
                             await asyncio.shield(native_serve)
                             break
                         # Budget spent with the native server still releasing.
@@ -1238,6 +1291,7 @@ class Server:
                     continue
         finally:
             try:
+                mark_drained(None)
                 await cancel_task(shutdown_task)
             finally:
                 with self._state_lock:

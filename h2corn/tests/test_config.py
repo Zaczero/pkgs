@@ -980,9 +980,19 @@ def test_config_allows_ping_timeout_with_disabled_interval() -> None:
     assert config.websocket_ping_interval is None
     assert config.timeout_websocket_ping == 1.0
     # Construction and preparation succeed; no cross-field rejection.
-    from h2corn._lib import prepare_tls
+    from h2corn._lib import prepare_config
 
-    prepare_tls(config)
+    prepare_config(config)
+
+
+def test_trusted_peer_netmask_is_normalized_before_native_extraction() -> None:
+    from h2corn._lib import prepare_config
+
+    config = Config(trusted_peers=('192.0.2.0/255.255.255.0',))
+    assert config.trusted_peers == ('192.0.2.0/24',)
+    prepare_config(config)
+    with pytest.raises(ValueError, match='trusted_peers'):
+        Config(trusted_peers=('fe80::1%eth0/64',))
 
 
 def test_config_normalizes_numeric_user_and_group_strings() -> None:

@@ -13,8 +13,7 @@ use crate::ascii;
 use crate::config::{ForwardedFields, ServerConfig};
 use crate::http::header_meta::{ProxyHeaderSlots, proxy_header_kind};
 pub(crate) use crate::http::scope::forwarded::{
-    ResolvedScopeView, ScopeHost, default_scope_view, resolve_scope_view,
-    resolve_scope_view_for_asgi,
+    ResolvedScopeView, ScopeHost, default_scope_view, forwarded_client, resolve_scope_view_for_asgi,
 };
 use crate::http::types::{
     BytesStr, HttpVersion, KnownRequestHeaderName, RequestHeaderNameRef, RequestHeaderRef,

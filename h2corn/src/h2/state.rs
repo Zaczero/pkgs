@@ -22,7 +22,7 @@ use crate::h2::request::{HeaderBlockTarget, HeaderLimits, PendingHeaderBlock};
 use crate::h2::stream_map::InlineStreamMap;
 use crate::h2::writer::{H2WriterHandle, WriterState};
 use crate::hpack::Decoder;
-use crate::http::body::{RequestBodyFinish, RequestBodyState};
+use crate::http::body::{RequestBodyFinish, RequestBodyProgress, RequestBodyState};
 use crate::http::policy::ResolvedRequestPolicy;
 use crate::runtime::{
     ConnectionContext, H2InputCredit, H2InputCreditQueue, ReleasedH2InputCredit, RequestAdmission,
@@ -42,13 +42,49 @@ const INPUT_COPY_MAX_FRAGMENT_BYTES: usize = 128;
 #[derive(Debug)]
 pub(super) struct InboundStream {
     pub(super) delivery: InputDelivery,
-    /// WebSocket input shutdown remains owned by its session, not HTTP's
-    /// early-response retirement.
-    pub(super) is_http: bool,
-    pub(super) timeout_request_body_idle: Option<Duration>,
+    pub(super) ingress: Ingress,
     pub(super) receive_window: ReceiveWindowState,
     pub(super) state: StreamLifecycle,
-    pub(super) body: RequestBodyState,
+}
+
+/// Tunnel DATA consumes flow credit like a body, but is bounded per WebSocket
+/// message, never by HTTP's cumulative request size or body idle deadline.
+#[derive(Debug)]
+pub(super) enum Ingress {
+    Http {
+        body: RequestBodyState,
+        idle: Option<Duration>,
+    },
+    WebSocket,
+}
+
+impl Ingress {
+    pub(super) const fn http(
+        length: Option<u64>,
+        counter: Option<RequestBodyCounter>,
+        policy: ResolvedRequestPolicy,
+    ) -> Self {
+        Self::Http {
+            body: RequestBodyState::new(length, counter, policy.limit_request_body_size),
+            idle: policy.timeout_request_body_idle,
+        }
+    }
+
+    pub(super) fn accepts_chunk(&mut self, length: usize) -> bool {
+        match self {
+            Self::Http { body, .. } => {
+                body.record_chunk(length as u64) == RequestBodyProgress::Continue
+            },
+            Self::WebSocket => true,
+        }
+    }
+
+    pub(super) const fn idle(&self) -> Option<Duration> {
+        match self {
+            Self::Http { idle, .. } => *idle,
+            Self::WebSocket => None,
+        }
+    }
 }
 
 /// App-input delivery state for one stream. Every input — including the
@@ -796,11 +832,8 @@ impl InboundStream {
 
     pub(super) fn new(
         input: Option<mpsc::Sender<StreamInput>>,
-        is_http: bool,
+        ingress: Ingress,
         end_stream: bool,
-        expected_content_length: Option<u64>,
-        body_bytes: Option<RequestBodyCounter>,
-        policy: ResolvedRequestPolicy,
         initial_window: u32,
     ) -> Self {
         let mut delivery = InputDelivery::new(input);
@@ -809,23 +842,13 @@ impl InboundStream {
         }
         Self {
             delivery,
-            is_http,
-            timeout_request_body_idle: if is_http {
-                policy.timeout_request_body_idle
-            } else {
-                None
-            },
+            ingress,
             receive_window: ReceiveWindowState::new(initial_window),
             state: if end_stream {
                 StreamLifecycle::RequestClosed
             } else {
                 StreamLifecycle::Open
             },
-            body: RequestBodyState::new(
-                expected_content_length,
-                body_bytes,
-                policy.limit_request_body_size,
-            ),
         }
     }
 
@@ -862,7 +885,9 @@ impl InboundStream {
     }
 
     fn finish_request_input(&mut self) -> RequestInputClose {
-        if self.body.finish() == RequestBodyFinish::ContentLengthMismatch {
+        if let Ingress::Http { body, .. } = &self.ingress
+            && body.finish() == RequestBodyFinish::ContentLengthMismatch
+        {
             return RequestInputClose::ContentLengthMismatch;
         }
 
@@ -989,7 +1014,7 @@ impl<R, W> H2ConnectionState<R, W> {
         let key = RequestInputDeadlineKey::body(stream_id);
         let timeout = self.streams.get(stream_id).and_then(|stream| {
             (!stream.state.request_is_closed() && !stream.delivery.is_stopped())
-                .then_some(stream.timeout_request_body_idle)
+                .then_some(stream.ingress.idle())
                 .flatten()
         });
         match timeout {
@@ -1161,7 +1186,7 @@ mod tests {
 
     use super::{
         ClosedStreamDisposition, ConnectionDrainState, INPUT_CHUNK_MAX_BYTES,
-        INPUT_COPY_MAX_FRAGMENT_BYTES, InboundStream, InputDelivery, ReceiveWindowState,
+        INPUT_COPY_MAX_FRAGMENT_BYTES, InboundStream, Ingress, InputDelivery, ReceiveWindowState,
         RequestInputClose, RequestInputDeadline, RequestInputDeadlineKey, RequestTaskCancellation,
         RequestTasks,
     };
@@ -1461,11 +1486,8 @@ mod tests {
             let (tx, rx) = mpsc::channel(1);
             let mut stream = InboundStream::new(
                 Some(tx),
-                true,
+                Ingress::http(None, None, ResolvedRequestPolicy::default()),
                 false,
-                None,
-                None,
-                ResolvedRequestPolicy::default(),
                 0xFFFF,
             );
             stream.delivery.push(data(b"a"));
@@ -1506,11 +1528,8 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let mut stream = InboundStream::new(
             Some(tx),
-            true,
+            Ingress::http(None, None, ResolvedRequestPolicy::default()),
             false,
-            None,
-            None,
-            ResolvedRequestPolicy::default(),
             0xFFFF,
         );
 
@@ -1668,7 +1687,7 @@ mod tests {
         assert_eq!(bodies[1].as_ptr(), second.as_ptr());
     }
 
-    async fn fragmented_backlog_is_byte_bounded(is_http: bool) {
+    async fn fragmented_backlog_is_byte_bounded(ingress: Ingress) {
         const FRAME_BYTES: usize = 128;
         const FRAME_COUNT: usize = 2 * INPUT_CHUNK_MAX_BYTES / FRAME_BYTES + 3;
         const BODY_BYTES: usize = FRAME_COUNT * FRAME_BYTES;
@@ -1676,15 +1695,7 @@ mod tests {
         let flow = Arc::new(H2InputCreditQueue::default());
         let stream_id = StreamId::new(1).expect("non-zero stream id");
         let (tx, mut rx) = mpsc::channel(1);
-        let mut stream = InboundStream::new(
-            Some(tx),
-            is_http,
-            false,
-            None,
-            None,
-            ResolvedRequestPolicy::default(),
-            0x7FFF_FFFF,
-        );
+        let mut stream = InboundStream::new(Some(tx), ingress, false, 0x7FFF_FFFF);
 
         for index in 0..FRAME_COUNT {
             let body = if index & 1 == 0 {
@@ -1744,12 +1755,17 @@ mod tests {
 
     #[tokio::test]
     async fn fragmented_http_backlog_has_bounded_nodes_and_exact_credit() {
-        fragmented_backlog_is_byte_bounded(true).await;
+        fragmented_backlog_is_byte_bounded(Ingress::http(
+            None,
+            None,
+            ResolvedRequestPolicy::default(),
+        ))
+        .await;
     }
 
     #[tokio::test]
     async fn fragmented_websocket_backlog_has_bounded_nodes_and_exact_credit() {
-        fragmented_backlog_is_byte_bounded(false).await;
+        fragmented_backlog_is_byte_bounded(Ingress::WebSocket).await;
     }
 
     /// A fully protocol-closed stream remains addressable by released-credit
@@ -1759,11 +1775,8 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let mut stream = InboundStream::new(
             Some(tx),
-            true,
+            Ingress::http(None, None, ResolvedRequestPolicy::default()),
             false,
-            None,
-            None,
-            ResolvedRequestPolicy::default(),
             0xFFFF,
         );
         stream.mark_response_closed();
@@ -1792,11 +1805,8 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let mut stream = InboundStream::new(
             Some(tx),
-            true,
+            Ingress::http(None, None, ResolvedRequestPolicy::default()),
             false,
-            None,
-            None,
-            ResolvedRequestPolicy::default(),
             0xFFFF,
         );
 
