@@ -1,8 +1,5 @@
-from typing import Literal, TypeAlias
-
 from totp_rs._lib import counter, generate, verify
-
-Algorithm: TypeAlias = Literal['sha1', 'sha256', 'sha512']
+from totp_rs._types import Algorithm
 
 __all__ = [
     'Algorithm',

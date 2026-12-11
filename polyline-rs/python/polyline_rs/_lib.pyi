@@ -1,13 +1,15 @@
 from collections.abc import Iterable
-from typing import Literal, SupportsIndex
+from typing import Literal, SupportsIndex, TypeAlias
 
 __all__ = ['decode', 'encode']
+
+_Order: TypeAlias = Literal['lonlat', 'latlon']
 
 def encode(
     coordinates: Iterable[Iterable[float]],
     *,
     precision: SupportsIndex = 5,
-    order: Literal['lonlat', 'latlon'] = 'lonlat',
+    order: _Order = 'lonlat',
 ) -> str:
     """Encode coordinate pairs into a Google Encoded Polyline string.
 
@@ -51,7 +53,7 @@ def decode(
     polyline: str,
     *,
     precision: SupportsIndex = 5,
-    order: Literal['lonlat', 'latlon'] = 'lonlat',
+    order: _Order = 'lonlat',
 ) -> list[tuple[float, float]]:
     """Decode a Google Encoded Polyline string into coordinate pairs.
 

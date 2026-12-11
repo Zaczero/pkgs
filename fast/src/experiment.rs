@@ -181,23 +181,32 @@ pub(crate) struct Plan {
 }
 
 impl Result {
-    /// Runs in which every command succeeded, chronologically, each with one command
-    /// invocation per candidate in candidate order.
+    /// Runs in which every scheduled hook and command succeeded, chronologically,
+    /// each with one command invocation per candidate in candidate order.
     fn complete_runs(&self) -> impl Iterator<Item = (Phase, Vec<&Invocation>)> {
         self.invocations
             .chunk_by(|left, right| left.run == right.run)
             .filter_map(|run| {
                 let phase = run.first()?.phase;
+                let mut records = run.iter();
                 let mut slots: Vec<Option<&Invocation>> = vec![None; self.candidates.len()];
-                for invocation in run.iter().filter(|i| i.role == Role::Command) {
-                    if invocation
-                        .observation()
-                        .is_some_and(|o| o.outcome.success())
-                    {
-                        *slots
-                            .get_mut(invocation.candidate)
-                            .expect("recorded command") = Some(invocation);
+                // Interruption can stop the schedule before the next invocation is recorded.
+                for position in 0..self.candidates.len() {
+                    for role in self.protocol.roles() {
+                        let invocation = records.next()?;
+                        if invocation.position != position
+                            || invocation.role != role
+                            || !invocation.observation()?.outcome.success()
+                        {
+                            return None;
+                        }
+                        if role == Role::Command {
+                            *slots.get_mut(invocation.candidate)? = Some(invocation);
+                        }
                     }
+                }
+                if records.next().is_some() {
+                    return None;
                 }
                 slots
                     .into_iter()
@@ -352,6 +361,19 @@ pub(crate) struct Protocol {
     pub check: Option<f64>,
 }
 
+impl Protocol {
+    /// The invocation sequence scheduled for each candidate in a run.
+    fn roles(&self) -> impl Iterator<Item = Role> + use<> {
+        [
+            self.prepare.is_some().then_some(Role::Prepare),
+            Some(Role::Command),
+            self.verify.is_some().then_some(Role::Verify),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 struct Experiment<'a> {
     options: &'a Cli,
     runner: Runner,
@@ -503,18 +525,10 @@ impl Experiment<'_> {
         let mut order: Vec<_> = (0..self.commands.len()).collect();
         self.rng.shuffle(&mut order);
         for (position, candidate) in order.into_iter().enumerate() {
-            if self.options.prepare.is_some()
-                && !self.invoke(candidate, phase, run, position, Role::Prepare)
-            {
-                return false;
-            }
-            if !self.invoke(candidate, phase, run, position, Role::Command) {
-                return false;
-            }
-            if self.options.verify.is_some()
-                && !self.invoke(candidate, phase, run, position, Role::Verify)
-            {
-                return false;
+            for role in self.result.protocol.roles() {
+                if !self.invoke(candidate, phase, run, position, role) {
+                    return false;
+                }
             }
         }
         self.costs.push(started.elapsed().as_secs_f64());

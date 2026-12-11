@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 [dependencies]
 hmac = "0.13.0"
 pyo3.workspace = true
+pyo3-extra.workspace = true
 sha1 = "0.11.0"
 sha2.workspace = true
 subtle = "2.6.1"

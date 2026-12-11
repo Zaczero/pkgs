@@ -133,7 +133,8 @@ is a strict budget, so the plan may stop after the first run.
 
 Planning uses run costs and the pilot's variation, never a comparison's outcome.
 The automatic-plan calibration includes this selection step. An interrupted experiment analyzes
-its completed runs. No estimates are shown while runs continue, but stopping
+its completed runs: every candidate's command and any scheduled hooks must have succeeded.
+No estimates are shown while runs continue, but stopping
 because of an externally observed result can still bias the comparison. A failed
 run can depend on the measured behavior, so a failure leaves the completed runs
 descriptive.

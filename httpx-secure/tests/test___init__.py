@@ -166,7 +166,13 @@ def test_ssrf_protection_error_copy_and_pickle():
     'kwargs',
     [
         {'dns_cache_size': -1},
+        {'dns_cache_size': False},
         {'dns_cache_size': True},
+        {'dns_cache_size': 0.5},
+        {'dns_cache_size': 1.0},
+        {'dns_cache_size': float('nan')},
+        {'dns_cache_size': float('inf')},
+        {'dns_cache_size': float('-inf')},
         {'dns_cache_ttl': -1.0},
         {'dns_cache_ttl': float('nan')},
         {'happy_eyeballs_delay': -0.1},

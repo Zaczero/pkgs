@@ -67,6 +67,7 @@ builds = ["cp315-manylinux_x86_64", "cp315-manylinux_aarch64"]
 adapter = "tools.pgo"
 preinline = false
 test-groups = ["freethreaded"]
+native-inputs = ["pyo3-extra/Cargo.toml", "pyo3-extra/build.rs", "pyo3-extra/src/**/*.rs"]
 
 [tool.pyright]
 extraPaths = ["python"]

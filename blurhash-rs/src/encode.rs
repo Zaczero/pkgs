@@ -5,7 +5,7 @@ use std::hint::unlikely;
 
 use crate::color::{ComponentVectors, LANES, MAX_COMPONENTS, V4, component_vectors, row_vectors};
 use crate::errors::{Axis, BlurhashError};
-use crate::{RgbDimensions, base83, cos, srgb};
+use crate::{ComponentArg, RgbDimensions, base83, cos, srgb};
 
 /// Native cosine coefficients and their grid layout.
 struct Factors {
@@ -88,12 +88,12 @@ pub(crate) struct RgbEncoder<'a> {
 }
 
 impl<'a> RgbEncoder<'a> {
-    /// Admits the packed RGB buffer, component counts and native working layout.
+    /// Admits the packed RGB buffer, component counts and native working layout in that order.
     pub(crate) fn new(
         rgb: &'a [u8],
         dimensions: &'a RgbDimensions,
-        x_components: u8,
-        y_components: u8,
+        x_components: ComponentArg,
+        y_components: ComponentArg,
     ) -> Result<Self, BlurhashError> {
         let rgb_len = dimensions.rgb_len();
         if unlikely(rgb.len() != rgb_len) {
@@ -102,8 +102,8 @@ impl<'a> RgbEncoder<'a> {
                 got: rgb.len(),
             });
         }
-        validate_component_count(Axis::X, x_components)?;
-        validate_component_count(Axis::Y, y_components)?;
+        let x_components = x_components.into_count(Axis::X)?;
+        let y_components = y_components.into_count(Axis::Y)?;
         if x_components > 1 || y_components > 1 {
             dimensions
                 .validate_working_storage(usize::from(x_components), usize::from(y_components))?;
@@ -136,16 +136,6 @@ impl<'a> RgbEncoder<'a> {
         );
         encode_factors(&factors, output);
     }
-}
-
-fn validate_component_count(axis: Axis, count: u8) -> Result<(), BlurhashError> {
-    if unlikely(count == 0 || usize::from(count) > MAX_COMPONENTS) {
-        return Err(BlurhashError::InvalidComponentCount {
-            axis,
-            got: count.to_string(),
-        });
-    }
-    Ok(())
 }
 
 fn encode_rgb_impl(

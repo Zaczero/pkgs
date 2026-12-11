@@ -391,8 +391,9 @@ def httpx_ssrf_protection(
         custom_validator: Optional sync or async ``(hostname, ip, port) -> bool``
             hook run after the global check. Required when
             ``check_globally_reachable`` is ``False``.
-        dns_cache_size: Maximum cached address selections or denials. Entries
-            distinguish hostname, port, and local bind address.
+        dns_cache_size: Maximum cached address selections or denials, as a
+            nonnegative integer. Zero disables retention. Entries distinguish
+            hostname, port, and local bind address.
         dns_cache_ttl: Cache lifetime in seconds. Expiry does not revoke
             established connections.
         happy_eyeballs_delay: Probe connection-attempt delay in seconds.
@@ -421,7 +422,11 @@ def httpx_ssrf_protection(
         raise ValueError(
             'custom_validator must be provided when check_globally_reachable is False'
         )
-    if isinstance(dns_cache_size, bool) or dns_cache_size < 0:
+    if (
+        not isinstance(dns_cache_size, int)  # pyright: ignore[reportUnnecessaryIsInstance]
+        or isinstance(dns_cache_size, bool)
+        or dns_cache_size < 0
+    ):
         raise ValueError(
             f'dns_cache_size must be a non-negative int, got {dns_cache_size!r}'
         )

@@ -27,6 +27,7 @@ _MUTABLE_RESPONSE_HEADERS = frozenset({
     b'vary',
 })
 _INTEGRITY_DIGEST_HEADERS = frozenset({
+    b'content-digest',
     b'content-md5',
     b'digest',
     b'repr-digest',

@@ -7,10 +7,9 @@ import hashlib
 import json
 from pathlib import Path
 
-import pyperf
 from benchroom import Report, Series
 from benchroom.plot import save
-from benchroom.pyperf import load
+from benchroom.pyperf import load_with_metadata
 from matplotlib.ticker import EngFormatter
 
 from benchmark_cases import case_definitions
@@ -42,8 +41,7 @@ def _time(value: float) -> str:
 
 
 def _read(path: str, implementation: str) -> tuple[dict, tuple[Series, ...]]:
-    suite = pyperf.BenchmarkSuite.load(path)
-    metadata = suite.get_metadata()
+    metadata, loaded = load_with_metadata(path)
     if metadata.get('implementation_name') != implementation:
         raise ValueError(
             f'{path}: expected {implementation!r}, got '
@@ -77,7 +75,6 @@ def _read(path: str, implementation: str) -> tuple[dict, tuple[Series, ...]]:
     expected = case_definitions(implementation)
     if definitions != list(expected):
         raise ValueError(f'{path}: benchmark cases do not match the current suite')
-    loaded = load(path)
     by_name = {item.case: item for item in loaded}
     expected_names = {case['name'] for case in expected}
     if set(by_name) != expected_names or len(loaded) != len(expected_names):

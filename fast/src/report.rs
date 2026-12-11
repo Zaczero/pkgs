@@ -399,7 +399,7 @@ fn partial_timing(out: &mut impl io::Write, result: &Result, width: usize) -> io
     writeln!(out)?;
     wrapped(
         out,
-        "No run completed for every command; these are the individual observations:",
+        "No run completed all commands and scheduled hooks; these are the individual observations:",
         width,
     )?;
     for invocation in result

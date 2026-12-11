@@ -158,6 +158,15 @@ def test_encode_rejects_invalid_component_count(bad: int) -> None:
         encode_rgb(rgb, 1, 1, 1, bad)
 
 
+def test_encode_rgb_reports_dimension_then_buffer_then_component_errors() -> None:
+    with pytest.raises(ValueError, match=r'^width and height must be positive, got 0x1$'):
+        encode_rgb(b'x', 0, 1, 0, 10)
+    with pytest.raises(ValueError, match=r'^RGB buffer must contain 3 bytes, got 1$'):
+        encode_rgb(b'x', 1, 1, 0, 10)
+    with pytest.raises(ValueError, match=r'^x component count must be between 1 and 9, got 0$'):
+        encode_rgb(b'xxx', 1, 1, 0, 10)
+
+
 def test_decode_known_hash_matches_reference_bytes() -> None:
     hash_ = 'LEHV6nWB2yk8pyo0adR*.7kCMdnj'
     img = decode(hash_, 8, 8)

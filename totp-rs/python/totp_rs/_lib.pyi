@@ -1,12 +1,12 @@
 import sys
-from typing import Literal, SupportsIndex, TypeAlias, overload
+from typing import SupportsIndex, overload
+
+from totp_rs._types import Algorithm
 
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
 else:
     from typing_extensions import Buffer
-
-_Algorithm: TypeAlias = Literal['sha1', 'sha256', 'sha512']
 
 __all__ = ['counter', 'generate', 'verify']
 
@@ -54,7 +54,7 @@ def generate(
     secret: Buffer | str,
     *,
     digits: SupportsIndex = 6,
-    algorithm: _Algorithm = 'sha1',
+    algorithm: Algorithm = 'sha1',
     time: float | None = None,
     counter: None = None,
     step_seconds: SupportsIndex = 30,
@@ -65,7 +65,7 @@ def generate(
     secret: Buffer | str,
     *,
     digits: SupportsIndex = 6,
-    algorithm: _Algorithm = 'sha1',
+    algorithm: Algorithm = 'sha1',
     time: None = None,
     counter: SupportsIndex,
     step_seconds: SupportsIndex = 30,
@@ -76,7 +76,7 @@ def generate(
     secret: Buffer | str,
     *,
     digits: SupportsIndex = 6,
-    algorithm: _Algorithm = 'sha1',
+    algorithm: Algorithm = 'sha1',
     time: None = None,
     counter: SupportsIndex | None = None,
     step_seconds: SupportsIndex = 30,
@@ -136,7 +136,7 @@ def verify(
     code: str | int,
     *,
     digits: SupportsIndex = 6,
-    algorithm: _Algorithm = 'sha1',
+    algorithm: Algorithm = 'sha1',
     time: float | None = None,
     counter: None = None,
     step_seconds: SupportsIndex = 30,
@@ -149,7 +149,7 @@ def verify(
     code: str | int,
     *,
     digits: SupportsIndex = 6,
-    algorithm: _Algorithm = 'sha1',
+    algorithm: Algorithm = 'sha1',
     time: None = None,
     counter: SupportsIndex,
     step_seconds: SupportsIndex = 30,
@@ -162,7 +162,7 @@ def verify(
     code: str | int,
     *,
     digits: SupportsIndex = 6,
-    algorithm: _Algorithm = 'sha1',
+    algorithm: Algorithm = 'sha1',
     time: None = None,
     counter: SupportsIndex | None = None,
     step_seconds: SupportsIndex = 30,

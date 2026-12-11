@@ -7,10 +7,9 @@ import hashlib
 import json
 from pathlib import Path
 
-import pyperf
 from benchroom import Report, Series
 from benchroom.plot import curves, save
-from benchroom.pyperf import load
+from benchroom.pyperf import load_with_metadata
 from matplotlib.ticker import EngFormatter
 
 from benchmark import CASE_DEFINITIONS
@@ -38,8 +37,7 @@ _WORKER_RUNS = 12
 
 
 def _metadata(path: str) -> tuple[dict, tuple[Series, ...]]:
-    suite = pyperf.BenchmarkSuite.load(path)
-    metadata = suite.get_metadata()
+    metadata, loaded = load_with_metadata(path)
     try:
         definitions = json.loads(metadata['case_definitions'])
     except (KeyError, TypeError, json.JSONDecodeError) as exc:
@@ -63,7 +61,6 @@ def _metadata(path: str) -> tuple[dict, tuple[Series, ...]]:
     if actual != expected or len(definitions) != len(expected):
         raise ValueError(f'{path}: benchmark cases do not match the current suite')
 
-    loaded = load(path)
     by_name = {item.case: item for item in loaded}
     if set(by_name) != set(expected) or len(loaded) != len(expected):
         raise ValueError(f'{path}: result file does not contain every benchmark case')

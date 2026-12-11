@@ -4,8 +4,10 @@ import asyncio
 import copy
 import random
 import sys
+from base64 import b64encode
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from threading import Barrier
 from typing import TYPE_CHECKING, Any
 
@@ -2167,5 +2169,18 @@ def test_vary_wildcard_strong_etag_206_no_transform_and_digests():
         ):
             out = await run_case(200, req_h, resp_h)
             assert b'content-encoding' not in {k.lower() for k, _ in out[0]['headers']}
+
+        # RFC 9530's Content-Digest covers the actual message content bytes.
+        request = [(b'accept-encoding', b'gzip')]
+        content_type = [(b'content-type', b'text/plain')]
+        digest = b'sha-256=:' + b64encode(sha256(payload).digest()) + b':'
+        protected = [*content_type, (b'Content-Digest', digest)]
+        sent = await run_case(200, request, protected)
+        assert sent[0]['headers'] == protected
+        assert sent[1]['body'] == payload
+
+        sent = await run_case(200, request, content_type)
+        assert dict(sent[0]['headers'])[b'content-encoding'] == b'gzip'
+        assert sent[1]['body'] != payload
 
     asyncio.run(run_all())

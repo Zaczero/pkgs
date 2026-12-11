@@ -15,7 +15,6 @@ use std::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
 
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyInt, PyString};
 
@@ -46,10 +45,6 @@ impl<'a, 'py> FromPyObject<'a, 'py> for TimeInput {
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "CPython buffer-slot detection preserves exporter errors"
-)]
 fn parse_secret<'a>(py: Python<'_>, secret: &'a Bound<'_, PyAny>) -> PyResult<Secret<'a>> {
     if let Ok(value) = secret.cast::<PyBytes>() {
         return Ok(Secret::Raw(value.as_bytes()));
@@ -57,8 +52,7 @@ fn parse_secret<'a>(py: Python<'_>, secret: &'a Bound<'_, PyAny>) -> PyResult<Se
     if let Ok(value) = secret.cast::<PyString>() {
         return Ok(Secret::Base32(value.to_str()?));
     }
-    // SAFETY: `secret` is a live object bound to the attached Python thread.
-    if unsafe { ffi::PyObject_CheckBuffer(secret.as_ptr()) } == 0 {
+    if !pyo3_extra::protocol::supports_buffer(secret) {
         return Err(PyTypeError::new_err(
             "secret must be a bytes-like object or a Base32 string",
         ));

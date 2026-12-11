@@ -343,13 +343,27 @@ fn verify_runs_once_and_failure_aborts() {
         "3",
         "--json",
         "--verify",
-        "test \"$FAST_COMMAND_ID:$FAST_PHASE:$FAST_RUN_INDEX\" = 'A:production:1'; exit 7",
+        "test \"$FAST_COMMAND_ID:$FAST_PHASE:$FAST_RUN_INDEX\" = 'A:production:1' || exit 7",
         "true",
     ]);
     assert_eq!(output.status.code(), Some(1));
     let result = json(&output);
-    assert_eq!(result["invocations"].as_array().expect("array").len(), 2);
-    assert_eq!(result["invocations"][1]["role"], "verify");
+    let records = result["invocations"].as_array().expect("array");
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[1]["role"], "verify");
+    assert_eq!(records[1]["observation"]["outcome"]["kind"], "success");
+    assert_eq!(records[2]["role"], "command");
+    assert_eq!(records[2]["observation"]["outcome"]["kind"], "success");
+    assert_eq!(records[3]["role"], "verify");
+    assert_eq!(records[3]["observation"]["outcome"]["kind"], "exit");
+    assert_eq!(result["analysis"]["runs"], 1);
+    let first_timing = records[0]["observation"]["elapsed_ns"]
+        .as_str()
+        .expect("elapsed nanoseconds")
+        .parse::<u64>()
+        .expect("decimal nanoseconds");
+    assert_eq!(result["analysis"]["summaries"][0]["min_ns"], first_timing);
+    assert_eq!(result["analysis"]["summaries"][0]["max_ns"], first_timing);
 }
 
 #[test]

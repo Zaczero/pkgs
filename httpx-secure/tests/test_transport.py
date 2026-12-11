@@ -402,7 +402,8 @@ async def test_ipv6_literal_keeps_bracketed_authority(server_factory):
         assert server.requests[0].headers['host'] == f'[::1]:{server.port}'
 
 
-async def test_cache_eviction_revalidates_new_connections(server_factory):
+@pytest.mark.parametrize('cache_size', [0, 1])
+async def test_cache_size_controls_revalidation(server_factory, cache_size):
     calls = []
 
     def allow(host, ip, port):
@@ -414,13 +415,14 @@ async def test_cache_eviction_revalidates_new_connections(server_factory):
             httpx.AsyncClient(trust_env=False),
             check_globally_reachable=False,
             custom_validator=allow,
-            dns_cache_size=1,
+            dns_cache_size=cache_size,
         ) as client:
-            for host in ['localhost', '127.0.0.1', 'localhost']:
+            hosts = ['localhost', 'localhost', '127.0.0.1', 'localhost']
+            for host in hosts:
                 await client.get(
                     f'http://{host}:{server.port}/', headers={'Connection': 'close'}
                 )
-        assert calls == ['localhost', '127.0.0.1', 'localhost']
+        assert calls == (hosts if cache_size == 0 else hosts[1:])
 
 
 async def test_custom_validator_raising_ssrf_error_propagates_uncached(server_factory):

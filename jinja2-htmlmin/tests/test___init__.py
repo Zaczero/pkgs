@@ -14,6 +14,7 @@ from jinja2 import (
     PrefixLoader,
     TemplateSyntaxError,
 )
+from jinja2.ext import Extension
 
 import jinja2_htmlmin
 from jinja2_htmlmin import _restore_placeholders_checked, minify_loader
@@ -196,16 +197,36 @@ def test_raw_block_content_is_not_minified():
     assert rendered == '<b>  {{ literal }}  </b>'
 
 
+def test_extension_preprocessor_receives_raw_source_once():
+    # This syntax is not valid until the extension rewrites it.
+    source = '<p>  {{ @name }}  </p>'
+    received = []
+
+    class Rewrite(Extension):
+        def preprocess(self, source, name, filename=None):
+            received.append(source)
+            return source.replace('@name', 'name')
+
+    env = Environment(autoescape=True, extensions=[Rewrite])
+    rendered = render_template_with_environment(env, source, name='ok')
+
+    assert rendered == '<p>  ok  </p>'
+    assert received == [source]
+
+
 def test_custom_variable_delimiters_are_preserved():
     env = Environment(
         variable_start_string='[[',
         variable_end_string=']]',
         autoescape=True,
+        extensions=['jinja2.ext.do'],
     )
 
-    rendered = render_template_with_environment(env, '<p>[[ value ]]</p>', value='ok')
+    rendered = render_template_with_environment(
+        env, '<p>[[ value ]]</p>\n\n<p>next</p>', value='ok'
+    )
 
-    assert rendered == '<p>ok</p>'
+    assert rendered == '<p>ok</p><p>next</p>'
 
 
 def test_line_statement_and_comment_prefixes_are_preserved():

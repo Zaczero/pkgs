@@ -73,6 +73,9 @@ configured custom delimiters while htmlmin2 minifies the surrounding HTML.
 Raw-block content is preserved. Values inserted during rendering are not
 subsequently minified.
 
+If an environment has an extension that overrides `preprocess`, the wrapper
+passes the original source to Jinja without minifying it.
+
 Pass htmlmin2 options as keyword arguments to `minify_loader`. The
 [function reference](jinja2_htmlmin/__init__.py) lists the options;
 [htmlmin2's Minifier reference](https://htmlmin.readthedocs.io/en/latest/reference.html)

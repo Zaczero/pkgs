@@ -188,15 +188,6 @@ fn encode_rgb<'py>(
     y_components: ComponentArg,
 ) -> PyResult<Bound<'py, PyString>> {
     let dimensions = RgbDimensions::new(width, height)?;
-    if rgb.len() != dimensions.rgb_len() {
-        return Err(BlurhashError::InvalidRGBBufferLength {
-            expected: dimensions.rgb_len(),
-            got: rgb.len(),
-        }
-        .into());
-    }
-    let x_components = x_components.into_count(Axis::X)?;
-    let y_components = y_components.into_count(Axis::Y)?;
     let encoder = encode::RgbEncoder::new(rgb, &dimensions, x_components, y_components)?;
     PyString::new_ascii_with(py, encoder.len(), |characters| {
         py.detach(|| encoder.write(characters));

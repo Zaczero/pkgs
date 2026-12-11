@@ -5,6 +5,7 @@ from html import unescape
 from random import getrandbits
 
 from htmlmin import Minifier
+from jinja2.ext import Extension
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -134,6 +135,7 @@ def minify_loader(
     before Jinja2 compilation. Each source load owns its parser; cached renders
     do not repeat minification. Wrap source-backed children of ChoiceLoader or
     PrefixLoader. ModuleLoader and Environment.from_string bypass this boundary.
+    Environments with a custom extension preprocessor load unminified source.
     Dynamic rendered values are not minified or sanitized.
 
     Args:
@@ -162,6 +164,13 @@ def minify_loader(
         template: str,
     ) -> tuple[str, str | None, Callable[[], bool] | None]:
         source, path, up_to_date = super_get_source(environment, template)
+        # Jinja compiles preprocessed source, but Environment.lex reads it as-is.
+        # Leave preprocessors the original source and let Jinja run them once.
+        if any(
+            type(extension).preprocess is not Extension.preprocess
+            for extension in environment.extensions.values()
+        ):
+            return source, path, up_to_date
         protected = _protect_jinja_syntax(source, environment, template, path)
         if protected is None:
             return source, path, up_to_date
