@@ -170,9 +170,9 @@ pub(crate) fn optional_float64_array(
     )
 }
 
-pub(crate) fn float64_matrix(
+pub(crate) fn numeric_matrix<T: Element>(
     py: Python<'_>,
-    values: Vec<f64>,
+    values: Vec<T>,
     rows: usize,
     columns: usize,
 ) -> PyResult<Py<PyAny>> {
@@ -185,7 +185,7 @@ pub(crate) fn float64_matrix(
 pub(crate) fn bounds_array(py: Python<'_>, values: Vec<f64>) -> PyResult<Py<PyAny>> {
     debug_assert_eq!(values.len() % 4, 0);
     let rows = values.len() / 4;
-    float64_matrix(py, values, rows, 4)
+    numeric_matrix(py, values, rows, 4)
 }
 
 // Production seal lives in a std-only module so compile-fail fixtures can

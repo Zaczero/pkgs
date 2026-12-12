@@ -22,7 +22,9 @@ fn constrained_source_plan_keeps_first_full_signed_zero_point_and_source_ordinal
         (RingOwner::new(7, 0), &zero_edge_ring),
         (RingOwner::new(7, 1), &source_ring),
     ];
-    let plan = constrained_source_plan(&rings).unwrap();
+    let mut ordinals = Vec::new();
+    let plan = super::super::source::collect_source_sites(&rings, Some(&mut ordinals)).unwrap();
+    assert_eq!(ordinals, [8, 7, 0, 5, 6]);
     assert_eq!(
         plan.vertices
             .iter()

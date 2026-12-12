@@ -11,7 +11,7 @@ use crate::py::classes::coordinate_methods::{
     coordinates,
 };
 use crate::py::errors::{GeometryError, InvalidGeometryError};
-use crate::py::numpy::{float64_matrix, numpy_module, reject_masked_array};
+use crate::py::numpy::{numeric_matrix, numpy_module, reject_masked_array};
 
 fn replacement_len_error(expected: usize, got: usize) -> PyErr {
     InvalidGeometryError::new_err(format!(
@@ -348,7 +348,7 @@ pub(crate) fn map_coordinate_sequence_callback(
             cells.push(m);
         }
     }
-    let matrix = float64_matrix(py, cells, coords.len(), coords.axes().dimension())?;
+    let matrix = numeric_matrix(py, cells, coords.len(), coords.axes().dimension())?;
     let result = func.call1((matrix.bind(py),))?;
     let replacement = replacement_from_matrix(py, &result, coords.axes(), None)?;
     let axis = |axis: ReplacementAxis| -> PyResult<Option<SharedSlice<f64>>> {

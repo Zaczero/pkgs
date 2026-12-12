@@ -1582,7 +1582,7 @@ def test_exported_namedtuple_forms_match_runtime_and_construct(
         if name in gm.__all__
         and any(model._stub_base_name(base) == 'NamedTuple' for base in node.bases)
     }
-    assert set(namedtuple_classes) == {'Extremes', 'PolygonizeResult'}
+    assert set(namedtuple_classes) == {'Extremes', 'PolygonizeResult', 'TriangleMesh'}
 
     classifications = {}
     for name in gm.__all__:

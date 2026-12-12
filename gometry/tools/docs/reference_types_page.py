@@ -235,11 +235,10 @@ def render_type_page(graph: TypeGraph) -> str:
         'Each entry links to the operations that use it. The descriptive labels',
         'are not Python import names.',
         '',
-        'The named result records `Cell`, `Extremes`, `Features`, and',
-        '`PolygonizeResult` are importable with:',
+        'Import public protocols and result records directly:',
         '',
         '```python',
-        'from gometry import Cell, Extremes, Features, PolygonizeResult',
+        'from gometry import Cell, Extremes, Features, PolygonizeResult, TriangleMesh',
         '```',
         '',
     ]

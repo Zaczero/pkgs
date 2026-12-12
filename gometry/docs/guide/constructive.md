@@ -708,8 +708,13 @@ Indexing, iteration, and geometry projections retain that distinction.
 
 ## Tessellation: triangulate, Voronoi, polygonize
 
-[`triangulate`][gometry.Geometry.triangulate] makes the triangulation choice
-explicit: `method='delaunay'` triangulates input vertices,
+Use [`triangulate()`][gometry.Geometry.triangulate] for triangle geometries.
+For vertex and index buffers from Planar polygons, use
+[`triangle_mesh()`](#draw-polygon-interiors-with-indexed-triangles). It keeps
+the original rings alongside the triangles, so you can draw the outline
+without drawing the interior diagonals.
+
+`triangulate()` requires an algorithm: `method='delaunay'` triangulates input vertices,
 `method='earcut'` triangulates polygon interiors, and `method='constrained'`
 keeps input edges as constraints. For point-site Delaunay and Voronoi, Planar
 Space uses Cartesian distance and Spherical Space uses great-circle distance.
@@ -823,12 +828,72 @@ print(
     `method='constrained'` accepts `min_angle` and `max_area` for
     constrained refinement; `method='earcut'` is the direct polygon-interior
     triangulation; `method='delaunay'` needs only the input vertices.
+    A valid hole can touch the shell at one point. Earcut rejects this
+    contact. Use `method='constrained'` to keep the hole, rather than
+    repairing or deleting it.
     Constrained `min_angle`/`max_area` refinement is bounded at 16,000,000 generated
     vertices. A request whose estimated work exceeds that limit, or whose
     quality cannot be satisfied within it, raises a
     [`ResourceLimitError`][gometry.ResourceLimitError] naming the limit rather than
     returning an unconstrained result; relax the refinement targets when that
     happens.
+
+### Draw polygon interiors with indexed triangles
+
+Use [`triangle_mesh()`][gometry.Geometry.triangle_mesh] when a renderer needs
+vertex and index buffers rather than a Polygon object for each triangle.
+For example, fill a floor while leaving its courtyard open:
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+floor = gm.Polygon(
+    [(0, 0), (0, 6), (6, 6), (6, 0)],
+    holes=[[(2, 2), (4, 2), (4, 4), (2, 4)]],
+)
+mesh = floor.triangle_mesh()
+xy = mesh.vertices[:, :2]
+print("vertices:", len(xy), "triangles:", len(mesh.triangles))
+print("courtyard:", xy[mesh.ring_offsets[1]:mesh.ring_offsets[2]].tolist())
+```
+
+The mesh keeps the original ring order and drops each ring's final closing
+coordinate. Each row of `triangles` gives three zero-based vertex indices in
+counterclockwise XY order. No new vertices are added. Z and M travel with
+the source vertices; check `coordinate_axes` for the column order. Absent
+ordinates in a mixed batch are `NaN`.
+
+[`GeometryArray.triangle_mesh()`][gometry.GeometryArray.triangle_mesh] packs
+all rows into one mesh. Slice the triangles for a row **before** gathering
+coordinates. The indices still refer to the full vertex buffer:
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+rooms = gm.GeometryArray([gm.box(0, 0, 3, 4), None, gm.box(5, 0, 7, 4)])
+mesh = rooms.triangle_mesh()
+start, stop = mesh.triangle_offsets[2:4]
+faces = mesh.triangles[start:stop]
+print("last room's triangle coordinates:", mesh.vertices[faces].shape)
+```
+
+A scalar is one row. Missing and empty rows both have zero triangles;
+`is_missing` distinguishes them. To recover the boundaries, follow
+`geometry_offsets` from rows to polygons, `polygon_offsets` from polygons to
+rings and `ring_offsets` from rings to vertices. An explicit empty member of
+a MultiPolygon has a polygon slot but no rings.
+
+By default, each hole-free Polygon uses Earcut; polygons with holes and
+MultiPolygons use constrained triangulation. `method='earcut'` can skip
+collinear vertices and rejects ring contacts within a polygon.
+With `method='constrained'`, indices at a shared XY site use its first
+occurrence within the row. If each polygon needs its own vertex buffer,
+expand MultiPolygon parts into separate rows before triangulation.
+
+Meshes use the raw Planar coordinate plane, equivalent to `metric='cartesian'`
+even with a geographic CRS (angular units, not meters). Chart and Spherical
+inputs raise `GeometryError`. Use `triangulate()` instead for those Spaces
+or for refinement with `min_angle` or `max_area`.
 
 ### Polygonize diagnostics
 

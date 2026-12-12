@@ -4,6 +4,7 @@
 
 #[macro_use]
 mod unary_method_macro;
+mod triangle_mesh;
 mod unary_constructive_methods;
 mod unary_io_methods;
 mod unary_linref_methods;

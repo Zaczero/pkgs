@@ -9,7 +9,7 @@ and is imported here eagerly for precise ``ndarray`` spellings
 Do not redeclare these types elsewhere. Public users receive them through
 precise signatures rather than a separate annotation catalog. Public re-exports from this module are the cross-grid protocol ``Cell``,
 the single-feature record ``Feature``, and the structured result records
-``Extremes``, ``Features``, and ``PolygonizeResult``.
+``Extremes``, ``Features``, ``PolygonizeResult``, and ``TriangleMesh``.
 """
 
 # Features must remain explicitly unhashable; mypy needs a narrow assignment
@@ -384,6 +384,8 @@ __all__ = [
     'SymmetricTopologicalPredicate',
     'TopologicalPredicate',
     'TransformDirection',
+    'TriangleMesh',
+    'TriangleMeshMethod',
     'TriangulationMethod',
     'VoronoiOutput',
     'WktAxisRule',
@@ -410,6 +412,8 @@ SimplifyMethod: TypeAlias = Literal['vw', 'dp']
 #: Line and polygon boundary smoothing algorithm: ``'chaikin'`` (corner-cutting
 #: quadratic B-spline) or ``'catmull_rom'`` (centripetal interpolating cubic).
 SmoothMethod: TypeAlias = Literal['chaikin', 'catmull_rom']
+#: Triangulation policy for indexed planar faces from ``triangle_mesh``.
+TriangleMeshMethod: TypeAlias = Literal['auto', 'earcut', 'constrained']
 #: Triangulation kernel selected by ``Geometry.triangulate``.
 TriangulationMethod: TypeAlias = Literal['earcut', 'delaunay', 'constrained']
 #: Space-filling curve selected by ``GeometryArray.spatial_key`` and ``sort_by_spatial_key``.
@@ -2637,6 +2641,100 @@ def _restore_polygonize_result_v1(
     invalid_rings: ListArray[GeometryArray[LineString] | _GroupMissingT_co],
 ) -> PolygonizeResult[_GroupMissingT_co]:
     return PolygonizeResult(polygons, cut_edges, dangles, invalid_rings)
+
+
+class TriangleMesh(NamedTuple):  # ruff: ignore[eq-without-hash] — set after NamedTuple creation
+    """Indexed triangles and source rings for one or more planar geometries.
+
+    `Geometry.triangle_mesh()` returns the same layout as a one-row call to
+    `GeometryArray.triangle_mesh()`. Use ``mesh.vertices[mesh.triangles]`` to
+    gather the three vertices of every triangle. All arrays are fresh,
+    writable NumPy arrays. Editing them does not change the source geometry.
+
+    Each offset array contains cumulative int64 counts starting at zero.
+    Consecutive offsets bound a half-open slice: for input row ``i``, take
+    ``start, stop = mesh.triangle_offsets[i:i + 2]`` and index
+    ``mesh.triangles[start:stop]``. Empty and missing rows have no triangles.
+    Explicit empty MultiPolygon members keep their polygon slots but have
+    no rings. Only missing rows have ``is_missing[i]`` set.
+    """
+
+    vertices: np.ndarray[tuple[int, int], np.dtype[np.float64]]
+    """Float64 coordinates in source order, omitting only each ring's final
+    closing coordinate. Shape ``(V, D)``, with one column per axis in
+    ``coordinate_axes`` and NaN for absent Z or M values.
+    """
+
+    triangles: np.ndarray[tuple[int, int], np.dtype[np.int64]]
+    """Int64 array of shape ``(T, 3)``. Each triple indexes ``vertices`` from
+    zero across the whole mesh, in counterclockwise XY order. Earcut may
+    skip collinear vertices. Constrained triangulation uses the first
+    occurrence of a repeated XY position within the input row.
+    """
+
+    ring_offsets: np.ndarray[tuple[int], np.dtype[np.int64]]
+    """Vertex ranges for each ring."""
+
+    polygon_offsets: np.ndarray[tuple[int], np.dtype[np.int64]]
+    """Ring ranges for each polygon, exterior first, then holes."""
+
+    geometry_offsets: np.ndarray[tuple[int], np.dtype[np.int64]]
+    """Polygon ranges for each input row."""
+
+    triangle_offsets: np.ndarray[tuple[int], np.dtype[np.int64]]
+    """Triangle ranges for each input row, not each polygon."""
+
+    is_missing: np.ndarray[tuple[int], np.dtype[np.bool_]]
+    """One boolean per input row, true for ``None``."""
+
+    coordinate_axes: CoordinateAxes
+    """Vertex column order: XY, XYZ, XYM or XYZM. Takes the union of axes
+    declared by present geometries, including empty ones. Defaults to XY
+    if there are no present geometries.
+    """
+
+    # Tuple comparisons would ask NumPy for the truth of entire arrays.
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, TriangleMesh)
+            and self.coordinate_axes == other.coordinate_axes
+            and all(
+                np.array_equal(a, b, equal_nan=True)
+                for a, b in zip(self[:-1], other[:-1], strict=True)
+            )
+        )
+
+    def __ne__(self, other: object) -> bool:
+        return not self == other
+
+    def __reduce__(self) -> tuple[Callable[..., TriangleMesh], tuple[Any, ...]]:
+        return _restore_triangle_mesh_v1, tuple(self)
+
+
+# NamedTuple would treat an annotated __hash__ inside the class as a field.
+TriangleMesh.__hash__ = None  # type: ignore[assignment]
+
+
+def _restore_triangle_mesh_v1(
+    vertices: np.ndarray[tuple[int, int], np.dtype[np.float64]],
+    triangles: np.ndarray[tuple[int, int], np.dtype[np.int64]],
+    ring_offsets: np.ndarray[tuple[int], np.dtype[np.int64]],
+    polygon_offsets: np.ndarray[tuple[int], np.dtype[np.int64]],
+    geometry_offsets: np.ndarray[tuple[int], np.dtype[np.int64]],
+    triangle_offsets: np.ndarray[tuple[int], np.dtype[np.int64]],
+    is_missing: np.ndarray[tuple[int], np.dtype[np.bool_]],
+    coordinate_axes: CoordinateAxes,
+) -> TriangleMesh:
+    return TriangleMesh(
+        vertices,
+        triangles,
+        ring_offsets,
+        polygon_offsets,
+        geometry_offsets,
+        triangle_offsets,
+        is_missing,
+        coordinate_axes,
+    )
 
 
 class SupportsGeoInterface(Protocol[_GeoJsonInterfaceT_co]):

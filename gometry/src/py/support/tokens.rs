@@ -1,4 +1,4 @@
-use crate::geometry::OffsetMode;
+use crate::geometry::{OffsetMode, TriangleMeshMethod};
 use crate::py::arrow::ArrowEncoding;
 use crate::py::cells::CellRule;
 use crate::py::support::{
@@ -16,6 +16,7 @@ crate::tokens::token_from_pyobject!(
     RepairMethod,
     SimplifyMethod,
     SmoothMethod,
+    TriangleMeshMethod,
 );
 
 crate::tokens::token_enum! {
@@ -131,6 +132,11 @@ pub(crate) fn _token_vocabulary() -> Vec<(&'static str, Option<&'static str>, Ve
             "SmoothMethod",
             Some("SmoothMethod"),
             SmoothMethod::TOKENS.to_vec(),
+        ),
+        (
+            "TriangleMeshMethod",
+            Some("TriangleMeshMethod"),
+            TriangleMeshMethod::TOKENS.to_vec(),
         ),
         (
             "TriangulationMethod",

@@ -916,6 +916,7 @@ def test_public_all_exports_every_curated_facade_symbol() -> None:
         'TileBounds',
         'TransformError',
         'Triangle',
+        'TriangleMesh',
         'ValidationReport',
         'area',
         'bearing',

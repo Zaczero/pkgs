@@ -460,10 +460,10 @@ pub(in crate::geometry) use tessellation::mesh_publication_array_receipt;
 use tessellation::point_in_ccw_triangle;
 pub(crate) use tessellation::{
     CdtGroupsDrawingWriter, CdtRefinement, PreparedCdtDrawing, PreparedMeshPublication,
-    PreparedSampling, SamplingMetric, VoronoiArcTarget, finish_mesh_publication_array,
-    finish_mesh_publication_groups, prepare_geographic_subdivision_drawing,
-    prepare_physical_cdt_drawing, publish_cdt_array, publish_sampling_array,
-    publish_sampling_groups, row_sample_seed,
+    PreparedSampling, SamplingMetric, TriangleMeshMethod, VoronoiArcTarget,
+    finish_mesh_publication_array, finish_mesh_publication_groups,
+    prepare_geographic_subdivision_drawing, prepare_physical_cdt_drawing, publish_cdt_array,
+    publish_sampling_array, publish_sampling_groups, row_sample_seed,
 };
 #[expect(
     unused_imports,

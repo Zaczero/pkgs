@@ -378,6 +378,7 @@ PAGES: tuple[Page, ...] = (
                 'ValidationReport',
                 'Extremes',
                 'PolygonizeResult',
+                'TriangleMesh',
             ),
         ),
         (('Constructive operations', '../guide/constructive.md'),),

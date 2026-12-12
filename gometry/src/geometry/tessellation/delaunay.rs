@@ -74,7 +74,7 @@ pub(crate) use hull::delaunay_triangulation;
 pub(super) use hull::{exact_corner_hull_cycle_with, exact_hull_cycle_with};
 pub(crate) use publication::publish_constrained_plan;
 pub(super) use publication::{
-    prepare_constrained_triangle_plan, prepare_raw_delaunay_publication,
+    append_constrained_faces, prepare_constrained_triangle_plan, prepare_raw_delaunay_publication,
     prepare_retained_delaunay_publication, selected_triangle_points,
 };
 pub(crate) use refinement::CdtRefinement;

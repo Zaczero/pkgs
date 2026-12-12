@@ -142,7 +142,7 @@ fn interleave_runs(
     data
 }
 
-fn interleave_column_slices(
+pub(crate) fn interleave_column_slices(
     xs: &[f64],
     ys: &[f64],
     zs: Option<&[f64]>,

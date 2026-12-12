@@ -130,6 +130,8 @@ from gometry._types import (
     SymmetricTopologicalPredicate,
     TopologicalPredicate,
     TransformDirection,
+    TriangleMesh,
+    TriangleMeshMethod,
     WktAxisRule,
     WktVersion,
     _EpochInput,
@@ -2286,6 +2288,56 @@ class Geometry:
         'LINESTRING (0 0, 2 0, 2 2, 0 2, 0 0)'
         """
 
+    def triangle_mesh(self, *, method: TriangleMeshMethod = 'auto') -> TriangleMesh:
+        """Build indexed triangles and outlines for planar polygons.
+
+        Use ``triangulate()`` instead for triangle geometries, point sites or
+        refinement. XY is read literally, even for a geographic CRS. No
+        projection, snapping, repair or refinement is performed. The vertices keep
+        source ring order and Z/M columns; only the last closing coordinate of each
+        ring is omitted. Triangle corners index this vertex matrix across all rows.
+        The columns use the union of declared axes of present geometries, including
+        typed empties. Absent ordinates are NaN. No present rows means XY.
+
+        Parameters
+        ----------
+        method : {'auto', 'earcut', 'constrained'}, default 'auto'
+            ``'auto'`` chooses per row: Earcut for a hole-free Polygon, constrained
+            Delaunay for a Polygon with holes or a MultiPolygon. Explicit Earcut
+            triangulates each polygon separately and rejects contacts between its
+            rings. Earcut faces can skip repeated or collinear vertices, which stay
+            in the outlines. Constrained Delaunay uses the first occurrence of each
+            XY in a row, including contacts between polygon parts.
+
+        Returns
+        -------
+        TriangleMesh
+            Fresh NumPy columns with counterclockwise index triples. Offsets group
+            triangles and polygons by input row, rings by polygon and vertices by
+            ring. A scalar has one row. Missing and empty rows have no triangles;
+            only missing rows are marked in ``is_missing``. An explicit empty
+            MultiPolygon member keeps its polygon slot but has no rings.
+
+        Raises
+        ------
+        GeometryTypeError
+            If a present input is not a Polygon or MultiPolygon, even if empty.
+        TypeError
+            If ``method`` is not a string.
+        GeometryError
+            If the Space is not planar or the method string is unknown.
+        InvalidGeometryError
+            If the selected algorithm cannot triangulate an input polygon.
+        ResourceLimitError
+            If a row exceeds the triangulation budget.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> mesh = gm.box(0, 0, 2, 1).triangle_mesh()
+        >>> mesh.vertices.shape, mesh.triangles.shape
+        ((4, 2), (2, 3))
+        """
     @overload
     def triangulate(
         self,
@@ -2317,6 +2369,9 @@ class Geometry:
         max_area: _FloatScalarInput | None = None,
     ) -> GeometryArray[Polygon]:
         """Triangulate geometry with an explicit algorithm.
+
+        This returns triangle geometries. For vertex indices and source rings from
+        Planar polygons, use ``triangle_mesh()`` instead.
 
         Point-site Delaunay uses the Planar coordinate plane or Spherical
         great-circle model; Chart point sites must be converted to Planar or Spherical
@@ -4313,11 +4368,12 @@ class Geometry:
             A grid node anchoring the lattice.
 
         repair : bool
-            If ``True``, guarantee a valid result: snap, linework-repair, and re-
-            snap to a fixpoint. The geometry kind may change (a ``Polygon`` whose
-            snapped shell pinches splits into a ``MultiPolygon``). Geographic
-            ``repair=True`` validates the exact quotient result; projected and
-            CRS-free geometry remains planar.
+            If ``True``, return a valid result or raise. Repair snapped linework
+            and snap again until the result is valid. If this stalls on a valid
+            planar XY polygon, also try routing its original edges through nearby
+            grid nodes to separate pinches. Both attempts are bounded. The kind
+            may change: a pinched ``Polygon`` can split into a ``MultiPolygon``.
+            Chart and Spherical geometries are validated in their own topology.
 
         Returns
         -------
@@ -4332,7 +4388,7 @@ class Geometry:
             cannot be represented as a finite float.
         InvalidGeometryError
             If ``repair=True`` and repair would have to invent Z/M ordinates, or
-            the snap-repair loop cannot converge.
+            repair cannot establish a valid grid-aligned result.
 
         Examples
         --------
@@ -10109,6 +10165,56 @@ class GeometryArray(Sequence[_GeometryT_co]):
         'LINESTRING (0 0, 2 0, 2 2, 0 2, 0 0)'
         """
 
+    def triangle_mesh(self, *, method: TriangleMeshMethod = 'auto') -> TriangleMesh:
+        """Build indexed triangles and outlines for planar polygons.
+
+        Use ``triangulate()`` instead for triangle geometries, point sites or
+        refinement. XY is read literally, even for a geographic CRS. No
+        projection, snapping, repair or refinement is performed. The vertices keep
+        source ring order and Z/M columns; only the last closing coordinate of each
+        ring is omitted. Triangle corners index this vertex matrix across all rows.
+        The columns use the union of declared axes of present geometries, including
+        typed empties. Absent ordinates are NaN. No present rows means XY.
+
+        Parameters
+        ----------
+        method : {'auto', 'earcut', 'constrained'}, default 'auto'
+            ``'auto'`` chooses per row: Earcut for a hole-free Polygon, constrained
+            Delaunay for a Polygon with holes or a MultiPolygon. Explicit Earcut
+            triangulates each polygon separately and rejects contacts between its
+            rings. Earcut faces can skip repeated or collinear vertices, which stay
+            in the outlines. Constrained Delaunay uses the first occurrence of each
+            XY in a row, including contacts between polygon parts.
+
+        Returns
+        -------
+        TriangleMesh
+            Fresh NumPy columns with counterclockwise index triples. Offsets group
+            triangles and polygons by input row, rings by polygon and vertices by
+            ring. A scalar has one row. Missing and empty rows have no triangles;
+            only missing rows are marked in ``is_missing``. An explicit empty
+            MultiPolygon member keeps its polygon slot but has no rings.
+
+        Raises
+        ------
+        GeometryTypeError
+            If a present input is not a Polygon or MultiPolygon, even if empty.
+        TypeError
+            If ``method`` is not a string.
+        GeometryError
+            If the Space is not planar or the method string is unknown.
+        InvalidGeometryError
+            If the selected algorithm cannot triangulate an input polygon.
+        ResourceLimitError
+            If a row exceeds the triangulation budget.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> mesh = gm.box(0, 0, 2, 1).triangle_mesh()
+        >>> mesh.vertices.shape, mesh.triangles.shape
+        ((4, 2), (2, 3))
+        """
     @overload
     def triangulate(
         self: GeometryArray[Geometry],
@@ -10170,6 +10276,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
         max_area: FloatInput | None = None,
     ) -> ListArray[GeometryArray[Polygon] | None]:
         """Triangulate each geometry with an explicit algorithm.
+
+        This returns triangle geometries. For vertex indices and source rings from
+        Planar polygons, use ``triangle_mesh()`` instead.
 
         Point-site Delaunay uses the Planar coordinate plane or Spherical
         great-circle model; Chart point sites must be converted to Planar or Spherical
@@ -12933,11 +13042,12 @@ class GeometryArray(Sequence[_GeometryT_co]):
             A grid node anchoring the lattice.
 
         repair : bool
-            If ``True``, guarantee a valid result: snap, linework-repair, and re-
-            snap to a fixpoint. The geometry kind may change (a ``Polygon`` whose
-            snapped shell pinches splits into a ``MultiPolygon``). Geographic
-            ``repair=True`` validates the exact quotient result; projected and
-            CRS-free geometry remains planar.
+            If ``True``, return a valid result or raise. Repair snapped linework
+            and snap again until the result is valid. If this stalls on a valid
+            planar XY polygon, also try routing its original edges through nearby
+            grid nodes to separate pinches. Both attempts are bounded. The kind
+            may change: a pinched ``Polygon`` can split into a ``MultiPolygon``.
+            Chart and Spherical geometries are validated in their own topology.
 
         Returns
         -------
@@ -12952,7 +13062,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
             cannot be represented as a finite float.
         InvalidGeometryError
             If ``repair=True`` and repair would have to invent Z/M ordinates, or
-            the snap-repair loop cannot converge.
+            repair cannot establish a valid grid-aligned result.
 
         Examples
         --------

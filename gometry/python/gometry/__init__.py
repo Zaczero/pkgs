@@ -209,13 +209,14 @@ from gometry._types import (
     Feature,
     Features,
     PolygonizeResult,
+    TriangleMesh,
 )
 from gometry._vector_tile import TileBounds
 from gometry._viz import explore
 
 # Public Python-defined types have the same canonical identity users import
 # and document; the private module is only their implementation home.
-for _public_type in (Cell, Extremes, Feature, Features, PolygonizeResult):
+for _public_type in (Cell, Extremes, Feature, Features, PolygonizeResult, TriangleMesh):
     # Resolve class annotations while their real implementation module still
     # owns the private aliases.  After publishing the canonical module name,
     # `typing.get_type_hints()` must not need fake private globals on gometry.
@@ -315,6 +316,7 @@ __all__ = [  # ruff: ignore[unsorted-dunder-all] - public API order follows Pyth
     'TileBounds',
     'TransformError',
     'Triangle',
+    'TriangleMesh',
     'ValidationReport',
     'area',
     'bearing',

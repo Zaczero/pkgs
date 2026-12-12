@@ -156,6 +156,10 @@ TEXT_SIGNATURE_DEFAULT_ALIASES = {
         value='centroid',
         reason='The centroid anchor is exposed as the public origin token.',
     ),
+    'TriangleMeshMethod::Auto': TextSignatureDefault(
+        value='auto',
+        reason='The TriangleMeshMethod variant is exposed as its public token.',
+    ),
     'RepairMethod::Linework': TextSignatureDefault(
         value='linework',
         reason='The RepairMethod variant is exposed as its public token.',

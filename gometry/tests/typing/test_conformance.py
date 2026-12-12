@@ -1386,6 +1386,18 @@ assert_type(
     POLYS.triangulate(method='constrained', min_angle=[25.0], max_area=[1.0]),
     gm.ListArray[gm.GeometryArray[gm.Polygon]],
 )
+assert_type(POLY.triangle_mesh(), gm.TriangleMesh)
+assert_type(MULTIPOLYGON.triangle_mesh(method='constrained'), gm.TriangleMesh)
+assert_type(POLYS.triangle_mesh(method='earcut'), gm.TriangleMesh)
+mesh = assert_type(NULLABLE_POLYGONS.triangle_mesh(method='auto'), gm.TriangleMesh)
+assert_type(mesh.vertices, np.ndarray[tuple[int, int], np.dtype[np.float64]])
+assert_type(mesh.triangles, np.ndarray[tuple[int, int], np.dtype[np.int64]])
+assert_type(mesh.ring_offsets, _Int64Array1D)
+assert_type(mesh.polygon_offsets, _Int64Array1D)
+assert_type(mesh.geometry_offsets, _Int64Array1D)
+assert_type(mesh.triangle_offsets, _Int64Array1D)
+assert_type(mesh.is_missing, np.ndarray[tuple[int], np.dtype[np.bool_]])
+assert_type(mesh.coordinate_axes, sht.CoordinateAxes)
 buffered = POINTS.buffer(1.0)[0]
 assert buffered is not None
 assert_type(buffered.area, float)

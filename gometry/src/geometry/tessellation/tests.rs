@@ -29,3 +29,5 @@ include!("tests/public_triangulation.rs");
 include!("tests/constrained_triangulation.rs");
 include!("tests/retained_mesh.rs");
 include!("tests/earcut.rs");
+
+mod triangle_indices;

@@ -4,7 +4,7 @@
 //! coordinate storage and helpers via `use super::*`.
 use pyo3::types::{PyAny, PyDict, PyList};
 
-use crate::py::numpy::{ImmutableSliceOwner, float64_matrix, frozen_i64_owner};
+use crate::py::numpy::{ImmutableSliceOwner, frozen_i64_owner, numeric_matrix};
 use crate::py::row::{RowIndexOrSlice, parse_row_index_or_slice};
 use crate::py::sizeof::python_sizeof;
 use crate::{
@@ -75,7 +75,7 @@ impl PyCoordinates {
         };
         let (_, dims) = coordinate_axis_order(layout);
         let (rows, data) = coordinate_matrix_data(py, &self.view, layout, missing)?;
-        float64_matrix(py, data, rows, dims)
+        numeric_matrix(py, data, rows, dims)
     }
 }
 
@@ -182,6 +182,7 @@ mod types;
 
 pub(crate) use helpers::{
     column_axis_to_py, coordinate_axis_order, coordinate_matrix_data, coordinate_tuple,
+    interleave_column_slices,
 };
 pub(crate) use set_coords::{
     map_coordinate_sequence_callback, map_coordinates_callback, parse_coordinate_replacement,

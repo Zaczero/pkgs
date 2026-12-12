@@ -9,7 +9,7 @@ use crate::py::crs::{
 };
 use crate::py::errors;
 use crate::py::errors::{AccuracyWarning, GeometryError};
-use crate::py::numpy::{float64_array, float64_matrix, reject_masked_array};
+use crate::py::numpy::{float64_array, numeric_matrix, reject_masked_array};
 
 /// Drain the one diagnostic published by the shared PROJ pipeline seam.
 ///
@@ -667,7 +667,7 @@ pub(crate) fn crs_transform_bounds(
                 };
                 Ok::<_, PyErr>((out, execution))
             })?;
-            Ok((float64_matrix(py, out, len, columns)?, execution))
+            Ok((numeric_matrix(py, out, len, columns)?, execution))
         },
     })?;
     drain_accuracy_warning(py, &execution)?;

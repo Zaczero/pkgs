@@ -13,6 +13,7 @@ import pickle
 from importlib import import_module
 
 import gometry as gm
+import numpy as np
 import pytest
 from numpy.testing import assert_array_equal
 
@@ -263,6 +264,30 @@ def test_v1_python_records_keep_field_meanings() -> None:
     assert result.cut_edges == groups
     assert result.dangles == groups
     assert result.invalid_rings == groups
+
+
+def test_v1_triangle_mesh_keeps_vertex_and_row_index_spaces() -> None:
+    vertices = np.array([[0, 0, 1], [1, 0, 2], [1, 1, 3], [0, 1, 4]], dtype=np.float64)
+    triangles = np.array([[0, 1, 2], [2, 3, 0]], dtype=np.int64)
+    mesh = _restore(
+        'gometry._types._restore_triangle_mesh_v1',
+        vertices,
+        triangles,
+        np.array([0, 4], dtype=np.int64),
+        np.array([0, 1], dtype=np.int64),
+        np.array([0, 0, 1], dtype=np.int64),
+        np.array([0, 0, 2], dtype=np.int64),
+        np.array([True, False]),
+        'XYM',
+    )
+    assert_array_equal(mesh.vertices, vertices)
+    assert_array_equal(mesh.triangles, triangles)
+    assert_array_equal(mesh.ring_offsets, [0, 4])
+    assert_array_equal(mesh.polygon_offsets, [0, 1])
+    assert_array_equal(mesh.geometry_offsets, [0, 0, 1])
+    assert_array_equal(mesh.triangle_offsets, [0, 0, 2])
+    assert_array_equal(mesh.is_missing, [True, False])
+    assert mesh.coordinate_axes == 'XYM'
 
 
 def test_v1_validation_report_recomputes_the_verdict() -> None:

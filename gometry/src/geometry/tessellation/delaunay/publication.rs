@@ -3,12 +3,12 @@ use super::{
     ExpansionBudget, GeographicFrame, GeometryErrorKind, HasM, HasZ, MOrdinate, MeshEdgeRole,
     MeshProducer, MeshSiteLocation, MeshUseId, Point, PointSelectionChart, PreparedMeshBoundaryUse,
     PreparedMeshFace, PreparedMeshPublication, PreparedMeshSite, Result, RetainedPointCoordinates,
-    Ring, RingOwner, Site, ZOrdinate, cdt, certified_delaunay,
-    certified_delaunay_for_retained_points, constrained_source_plan, effective_refinement,
-    exact_delaunay,
+    Site, ZOrdinate, cdt, certified_delaunay, certified_delaunay_for_retained_points,
+    constrained_source_plan, effective_refinement, exact_delaunay,
 };
 #[cfg(test)]
 use super::{note_constrained_output_reserve, note_delaunay_output_reserve};
+use crate::geometry::Shape;
 use crate::geometry::numerics::product::ExactSign;
 
 pub(in crate::geometry::tessellation) fn prepare_retained_delaunay_publication(
@@ -170,32 +170,29 @@ fn prepare_delaunay_publication<C: exact_delaunay::MeshCoordinates>(
     ))
 }
 
-/// Build the constrained mesh plan shared by scalar and packed publication.
-///
-/// `rings` contains every shell and hole as a closed coordinate sequence.
-/// Source sites retain the first full `Point` for each XY key, while each
-/// nonzero constraint keeps those selected endpoint sites and its stable source
-/// identity for exact refinement certificates.
-pub(crate) fn prepare_constrained_triangle_plan<'a>(
-    rings: impl Iterator<Item = (RingOwner, &'a Ring)>,
-    area: f64,
+/// Build the constrained mesh used by scalar, packed and indexed publication.
+/// Only an unrefined index sink needs the original ordinal at each selected site.
+pub(in crate::geometry::tessellation) fn prepare_constrained_triangle_plan(
+    shape: &Shape,
     refinement: CdtRefinement,
     remaining_output: usize,
-) -> Result<cdt::ConstrainedMeshPlan> {
-    let mut ring_list = Vec::new();
-    for ring in rings {
-        ring_list.push(ring);
-    }
-    let rings = ring_list;
-    let force_xy = refinement.active();
-    let ConstrainedSourcePlan {
+    open_ordinals: Option<&mut Vec<usize>>,
+) -> Result<Option<cdt::ConstrainedMeshPlan>> {
+    let Some(ConstrainedSourcePlan {
         mut vertices,
         sources,
         source_rings,
         coordinates,
-    } = constrained_source_plan(&rings)?;
-    drop(rings);
-    let refinement = effective_refinement(area, refinement);
+    }) = constrained_source_plan(shape, open_ordinals)?
+    else {
+        return Ok(None);
+    };
+    let force_xy = refinement.active();
+    let refinement = if force_xy {
+        effective_refinement(shape.area(), refinement)
+    } else {
+        refinement
+    };
     let Some(mut cdt) =
         cdt::ConstrainedMesh::build_with_sources(&vertices, &sources, source_rings, coordinates)?
     else {
@@ -227,36 +224,57 @@ pub(crate) fn prepare_constrained_triangle_plan<'a>(
             limit,
         )?;
     }
-    cdt.finish_plan(vertices, force_xy)
+    cdt.finish_plan(vertices, force_xy).map(Some)
+}
+
+/// Both output formats consume the same certificate and canonical face order.
+/// Admit the equivalent closed triangle rings before reserving either stream;
+/// discard any emitted prefix on error.
+pub(in crate::geometry::tessellation) fn append_constrained_faces<T: Copy, const N: usize>(
+    plan: &cdt::ConstrainedMeshPlan,
+    budget: &mut ExpansionBudget,
+    output: &mut Vec<T>,
+    publish: impl Fn([usize; 3]) -> Result<[T; N]>,
+) -> Result<()> {
+    plan.validate_certificate()?;
+    let faces = &plan.faces;
+    let charge = faces
+        .len()
+        .checked_mul(4)
+        .ok_or(crate::error::ResourceError::SizeOverflow)?;
+    budget.check_additional(charge)?;
+    #[cfg(test)]
+    note_constrained_output_reserve();
+    output.reserve(
+        faces
+            .len()
+            .checked_mul(N)
+            .ok_or(crate::error::ResourceError::SizeOverflow)?,
+    );
+    for &face in faces {
+        if plan.triangle_orientation(face)? != ExactSign::Positive {
+            return Err(GeometryErrorKind::triangulation(
+                "constrained triangulation produced a non-counter-clockwise face",
+            ));
+        }
+        output.extend_from_slice(&publish(face)?);
+    }
+    budget.add(charge)?;
+    Ok(())
 }
 
 pub(crate) fn publish_constrained_plan(
     plan: &cdt::ConstrainedMeshPlan,
     budget: &mut ExpansionBudget,
 ) -> Result<Vec<Point>> {
-    plan.validate_certificate()?;
-    let faces = &plan.faces;
-    let capacity = faces
-        .len()
-        .checked_mul(4)
-        .ok_or(crate::error::ResourceError::SizeOverflow)?;
-    budget.check_additional(capacity)?;
-    #[cfg(test)]
-    note_constrained_output_reserve();
-    let mut output = Vec::with_capacity(capacity);
-    for &[a, b, c] in faces {
-        let face_orientation = plan.triangle_orientation([a, b, c])?;
-        let [a, b, c, _] = selected_triangle_points(&plan.vertices, [a, b, c], plan.force_xy);
-        match face_orientation {
-            ExactSign::Positive => output.extend_from_slice(&[a, b, c, a]),
-            ExactSign::Negative | ExactSign::Zero => {
-                return Err(GeometryErrorKind::triangulation(
-                    "constrained triangulation produced a non-counter-clockwise face",
-                ));
-            },
-        }
-    }
-    budget.add(capacity)?;
+    let mut output = Vec::new();
+    append_constrained_faces(plan, budget, &mut output, |face| {
+        Ok(selected_triangle_points(
+            &plan.vertices,
+            face,
+            plan.force_xy,
+        ))
+    })?;
     Ok(output)
 }
 

@@ -1,7 +1,11 @@
+use smallvec::SmallVec;
+
+use super::super::{TriangleMeshMethod, delaunay, earcut_polygon_with_ids};
 use super::{
     CdtRefinement, CoordSeq, CoordinateAxes, ExpansionBudget, GeometryErrorKind, Point, Polygon,
-    Polygonal, Result, Ring, RingOwner, Shape, earcut_polygon_with, try_triangle_shape,
+    Polygonal, Result, Ring, Shape, earcut_polygon_with, try_triangle_shape,
 };
+use crate::error::ResourceError;
 
 /// The ear-cut emitter owns the admission-before-allocation invariant: every
 /// closed triangle ring is charged before its `Shape` is built.
@@ -217,45 +221,91 @@ impl Shape {
         refinement: CdtRefinement,
         budget: &mut crate::geometry::ExpansionBudget,
     ) -> Result<Vec<Point>> {
-        let Some(plan) = self.prepare_constrained_delaunay_plan(refinement, budget)? else {
+        let Some(plan) = delaunay::prepare_constrained_triangle_plan(
+            self,
+            refinement,
+            budget.remaining(),
+            None,
+        )?
+        else {
             return Ok(Vec::new());
         };
-        super::super::delaunay::publish_constrained_plan(&plan, budget)
+        delaunay::publish_constrained_plan(&plan, budget)
     }
 
-    pub(crate) fn prepare_constrained_delaunay_plan(
-        &self,
-        refinement: CdtRefinement,
-        budget: &ExpansionBudget,
-    ) -> Result<Option<super::super::delaunay::ConstrainedMeshPlan>> {
-        let polygonal = self.polygonal().ok_or(GeometryErrorKind::PolygonRequired)?;
-        match polygonal {
-            Polygonal::Polygon(polygon) => Ok(Some(
-                super::super::delaunay::prepare_constrained_triangle_plan(
-                    polygon
-                        .rings()
-                        .enumerate()
-                        .map(|(ring, value)| (RingOwner::new(0, ring), value)),
-                    self.area(),
-                    refinement,
-                    budget.remaining(),
-                )?,
-            )),
-            Polygonal::MultiPolygon(polygons) => Ok(Some(
-                super::super::delaunay::prepare_constrained_triangle_plan(
-                    polygons.iter().enumerate().flat_map(|(polygon, value)| {
-                        value
-                            .rings()
-                            .enumerate()
-                            .map(move |(ring, value)| (RingOwner::new(polygon, ring), value))
-                    }),
-                    self.area(),
-                    refinement,
-                    budget.remaining(),
-                )?,
-            )),
-            Polygonal::Empty => Ok(None),
+    /// Polygon components in source order. Explicit EMPTY members contribute
+    /// neither vertices nor faces, even in a multipart made entirely of them.
+    pub(in crate::geometry::tessellation) fn mesh_polygons(&self) -> Result<&[Polygon]> {
+        match self.polygonal().ok_or(GeometryErrorKind::PolygonRequired)? {
+            Polygonal::Polygon(polygon) => Ok(std::slice::from_ref(polygon)),
+            Polygonal::MultiPolygon(polygons) => Ok(polygons.as_slice()),
+            Polygonal::Empty => Ok(&[]),
         }
+    }
+
+    /// Append CCW triplets into the source vertex stream starting at `base`.
+    /// Each ring omits exactly its closing record. On failure discard the row:
+    /// Earcut can already have emitted and charged a prefix of complete faces.
+    pub(crate) fn append_triangle_indices(
+        &self,
+        method: TriangleMeshMethod,
+        base: usize,
+        triangles: &mut Vec<i64>,
+        budget: &mut ExpansionBudget,
+    ) -> Result<()> {
+        let earcut = match method {
+            TriangleMeshMethod::Auto => {
+                matches!(self, Self::Polygon(polygon) if polygon.rings().len() == 1)
+            },
+            TriangleMeshMethod::Earcut => true,
+            TriangleMeshMethod::Constrained => false,
+        };
+        if !earcut {
+            let mut ordinals = Vec::new();
+            let Some(plan) = delaunay::prepare_constrained_triangle_plan(
+                self,
+                CdtRefinement::Off,
+                budget.remaining(),
+                Some(&mut ordinals),
+            )?
+            else {
+                return Ok(());
+            };
+            return delaunay::append_constrained_faces(&plan, budget, triangles, |face| {
+                let [a, b, c] = face.map(|site| {
+                    let ordinal = ordinals
+                        .get(site)
+                        .expect("unrefined faces contain only selected source sites");
+                    vertex_index(base, *ordinal)
+                });
+                Ok([a?, b?, c?])
+            });
+        }
+
+        let mut ring_starts = SmallVec::<[usize; 1]>::new();
+        let mut next = base;
+        for polygon in self.mesh_polygons()? {
+            ring_starts.clear();
+            for ring in polygon.rings() {
+                ring_starts.push(next);
+                next = next
+                    .checked_add(ring.len().wrapping_sub(1))
+                    .ok_or(ResourceError::SizeOverflow)?;
+            }
+            earcut_polygon_with_ids(polygon, &mut |triangle| {
+                let [a, b, c] = triangle.corners.map(|corner| {
+                    let start = ring_starts
+                        .get(corner.site.ring)
+                        .expect("each Earcut site belongs to this polygon");
+                    vertex_index(*start, corner.site.vertex)
+                });
+                let face = [a?, b?, c?];
+                budget.add(4)?;
+                triangles.extend_from_slice(&face);
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     pub fn polygon_triangles(&self) -> Result<Vec<Self>> {
@@ -335,15 +385,16 @@ impl Shape {
     }
 
     fn earcut_with(&self, emit: &mut impl FnMut(Point, Point, Point) -> Result<()>) -> Result<()> {
-        match self.polygonal().ok_or(GeometryErrorKind::PolygonRequired)? {
-            Polygonal::Polygon(polygon) => earcut_polygon_with(polygon, emit),
-            Polygonal::MultiPolygon(polygons) => {
-                for polygon in polygons {
-                    earcut_polygon_with(polygon, emit)?;
-                }
-                Ok(())
-            },
-            Polygonal::Empty => Ok(()),
+        for polygon in self.mesh_polygons()? {
+            earcut_polygon_with(polygon, emit)?;
         }
+        Ok(())
     }
+}
+
+fn vertex_index(base: usize, vertex: usize) -> Result<i64> {
+    let index = base
+        .checked_add(vertex)
+        .ok_or(ResourceError::SizeOverflow)?;
+    i64::try_from(index).map_err(|_| ResourceError::SizeOverflow.into())
 }

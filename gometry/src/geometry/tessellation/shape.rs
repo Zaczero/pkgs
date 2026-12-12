@@ -1,7 +1,7 @@
 use crate::error::Result;
 use crate::geographic::GeographicFrame;
 use crate::geometry::tessellation::{
-    CdtRefinement, CertifiedDelaunay, GeographicSampleSegment, PreparedSampling, RingOwner,
+    CdtRefinement, CertifiedDelaunay, GeographicSampleSegment, PreparedSampling,
     SampleOccurrenceId, SampleRecipe, SampleSupport, Site, certified_delaunay,
     collect_sample_atoms, collect_sample_triangles, earcut_polygon_with, sample_weighted,
     try_triangle_shape, uniform_f64, voronoi_dcel, weight_scale,

@@ -1188,9 +1188,12 @@ Examples
 3";
 }
 
-macro_rules! doc_geographic_triangulation {
+macro_rules! doc_triangulation_output {
     () => {
-        r"Point-site Delaunay uses the Planar coordinate plane or Spherical
+        r"This returns triangle geometries. For vertex indices and source rings from
+Planar polygons, use ``triangle_mesh()`` instead.
+
+Point-site Delaunay uses the Planar coordinate plane or Spherical
 great-circle model; Chart point sites must be converted to Planar or Spherical
 Space. Region Earcut and constrained triangulation retain the source Space and
 edge model. Selecting a Sphere for a geographic region does not reinterpret its
@@ -1206,7 +1209,7 @@ macro_rules! doc_triangulate {
             r"Triangulate geometry with an explicit algorithm.
 
 ",
-            doc_geographic_triangulation!(),
+            doc_triangulation_output!(),
             r#"Parameters
 ----------
 method : {'earcut', 'delaunay', 'constrained'}
@@ -1286,7 +1289,7 @@ Examples
             r"Triangulate each geometry with an explicit algorithm.
 
 ",
-            doc_geographic_triangulation!(),
+            doc_triangulation_output!(),
             r#"Parameters
 ----------
 method : {'earcut', 'delaunay', 'constrained'}

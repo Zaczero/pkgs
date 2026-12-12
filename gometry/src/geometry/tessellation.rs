@@ -42,6 +42,16 @@ pub(in crate::geometry) use voronoi_receipt::{
     VoronoiCellReceipt, VoronoiDiagramReceipt, VoronoiRingEdgeRole, VoronoiSiteReceipt,
 };
 
+crate::tokens::token_enum! {
+    /// A planar polygon mesh with corners drawn only from the input rings.
+    pub(crate) enum TriangleMeshMethod("triangle mesh method", param = "method") {
+        /// Use Earcut for one hole-free Polygon, constrained Delaunay otherwise.
+        Auto = "auto",
+        Earcut = "earcut",
+        Constrained = "constrained",
+    }
+}
+
 /// A constrained mesh halfedge's source span and its direction on that span.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirectedSourceSpan {

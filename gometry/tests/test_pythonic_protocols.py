@@ -1518,6 +1518,7 @@ def test_every_geometry_leaf_and_result_container_supports_match() -> None:
     containers = [
         gm.Extremes,
         gm.PolygonizeResult,
+        gm.TriangleMesh,
         gm.Features,
         gm.ValidationReport,
     ]
@@ -1539,6 +1540,24 @@ def test_python_result_types_pickle_preserves_fields() -> None:
         restored = pickle.loads(pickle.dumps(value))
         assert type(restored) is type(value)
         assert restored == value
+
+
+def test_triangle_mesh_pickle_preserves_arrays_and_axes() -> None:
+    mesh = gm.GeometryArray([
+        gm.box(0, 0, 2, 2),
+        None,
+        gm.from_wkt('POLYGON M EMPTY'),
+    ]).triangle_mesh()
+    restored = pickle.loads(pickle.dumps(mesh))
+    assert type(restored) is gm.TriangleMesh
+    assert not isinstance(mesh, cabc.Hashable)
+    assert np.isnan(mesh.vertices[:, 2]).all()
+    assert restored == mesh
+    assert restored.coordinate_axes == mesh.coordinate_axes
+    for actual, expected in zip(restored[:-1], mesh[:-1], strict=True):
+        np.testing.assert_array_equal(actual, expected, strict=True)
+    restored.triangles[0, 0] = -1
+    assert restored != mesh
 
 
 def test_linestring_and_nearestpoints_structural_match() -> None:

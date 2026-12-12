@@ -70,6 +70,8 @@ if TYPE_CHECKING:
     POINT.triangulate(method='delaunay', min_angle=10.0)  # type: ignore[call-overload]
     POINT.triangulate(method='earcut', max_area=1.0)  # type: ignore[call-overload]
     POINT.triangulate(method='not_a_method')  # type: ignore[call-overload]
+    POLY.triangle_mesh(method='delaunay')  # type: ignore[arg-type]
+    GEOMS.triangle_mesh(method='constrained', max_area=1.0)  # type: ignore[call-arg]
     gm.Features(POINTS).to_geojson(drop_epoch=True)  # type: ignore[call-arg]
     POINTS.spatial_key(curve='zorder')  # type: ignore[arg-type]
     POINTS.sort_by_spatial_key(curve='zorder')  # type: ignore[arg-type]

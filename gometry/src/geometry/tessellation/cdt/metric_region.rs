@@ -22,11 +22,10 @@ use crate::collections::IndexHasher;
 use crate::crs::GeodesicMetric;
 use crate::error::{ErrorKind, ResourceError, Result};
 use crate::geometry::numerics::product::ExactSign;
-use crate::geometry::tessellation::RingOwner;
 use crate::geometry::types::{SurfaceRing, SurfaceSide};
 use crate::geometry::{
     CdtRefinement, ChartMetric as _, CoordSeq, ExactDyadic, ExactRational, ExpansionBudget,
-    GeometryErrorKind, Point, Polygon, Polygonal, Ring, Shape, XY,
+    GeometryErrorKind, Point, Polygon, Ring, Shape, XY,
 };
 
 /// One literal-coordinate incumbent, including source proof and selected faces.
@@ -49,37 +48,15 @@ pub(in crate::geometry::tessellation) fn prepare_planar_metric_region(
     refinement: CdtRefinement,
     budget: &ExpansionBudget,
 ) -> Result<Option<ConstrainedMeshPlan>> {
-    let mut rings = Vec::new();
-    match shape
-        .polygonal()
-        .ok_or(GeometryErrorKind::PolygonRequired)?
-    {
-        Polygonal::Polygon(polygon) => rings.extend(
-            polygon
-                .rings()
-                .enumerate()
-                .map(|(ring, value)| (RingOwner::new(0, ring), value)),
-        ),
-        Polygonal::MultiPolygon(polygons) => {
-            for (polygon, value) in polygons.iter().enumerate() {
-                rings.extend(
-                    value
-                        .rings()
-                        .enumerate()
-                        .map(|(ring, value)| (RingOwner::new(polygon, ring), value)),
-                );
-            }
-        },
-        Polygonal::Empty => return Ok(None),
-    }
-    let source = constrained_source_plan(&rings)?;
-    drop(rings);
-    let ConstrainedSourcePlan {
+    let Some(ConstrainedSourcePlan {
         vertices,
         sources,
         source_rings,
         coordinates,
-    } = source;
+    }) = constrained_source_plan(shape, None)?
+    else {
+        return Ok(None);
+    };
     for point in &vertices {
         metric
             .frame

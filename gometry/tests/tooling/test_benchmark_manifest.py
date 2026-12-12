@@ -133,6 +133,7 @@ def test_public_inventory_includes_type_only_exports() -> None:
         'Extremes',
         'Features',
         'PolygonizeResult',
+        'TriangleMesh',
     } <= PUBLIC_API_SYMBOLS
     assert {
         'Cell.children_count',
@@ -143,6 +144,10 @@ def test_public_inventory_includes_type_only_exports() -> None:
         'Extremes.west',
         'Extremes.north',
         'PolygonizeResult.polygons',
+        'TriangleMesh.triangles',
+        'TriangleMesh.vertices',
+        'Geometry.triangle_mesh',
+        'GeometryArray.triangle_mesh',
     } <= PUBLIC_API_SYMBOLS
     assert 'GeometryArray._replace_at' not in PUBLIC_API_SYMBOLS
 
