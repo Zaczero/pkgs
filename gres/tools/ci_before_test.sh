@@ -49,6 +49,9 @@ EOF
     echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
     ;;
   Windows)
+    # Keep the opening tests on one worker: work stealing starts overlapping
+    # pg_basebackup copies even with a module-scoped standby fixture.
+    echo "PYTEST_ADDOPTS=${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }--dist=loadfile" >> "$GITHUB_ENV"
     # Use the EDB server and its matching Windows PostGIS distribution.
     root="$(cygpath -u "$RUNNER_TEMP")/gres-pg$major"
     mkdir -p "$root"

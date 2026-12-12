@@ -434,7 +434,9 @@ def standby_port(
             'PGSSLROOTCERT': str(postgres.cert),
         },
         check=True,
-        timeout=40,
+        # Cold Windows runners can take over 40s to copy the cluster. Bound
+        # the setup subprocess separately from the driver's own deadlines.
+        timeout=120 if os.environ.get('RUNNER_OS') == 'Windows' else 40,
     )
     with socket.socket() as reserved:
         reserved.bind(('127.0.0.1', 0))
