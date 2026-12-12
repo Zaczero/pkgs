@@ -284,15 +284,16 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Require non-empty dist
+      - name: Require wheels and one source archive
         env:
           PACKAGE: ${{ needs.detect.outputs.release-package }}
         run: |
           set -u
           shopt -s nullglob
-          files=(dist/*)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "no artifacts under dist/ for $PACKAGE" >&2
+          wheels=(dist/*.whl)
+          sources=(dist/*.tar.gz)
+          if (( ${#wheels[@]} == 0 || ${#sources[@]} != 1 )); then
+            echo "$PACKAGE: expected wheels and one source archive; found ${#wheels[@]} wheels and ${#sources[@]} sources" >&2
             exit 1
           fi
           ls -la dist/
