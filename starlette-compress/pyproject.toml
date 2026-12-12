@@ -73,6 +73,9 @@ build-backend = "hatchling.build"
 [tool.coverage.run]
 source = ["starlette_compress"]
 
+[tool.hatch.build.targets.sdist]
+exclude = ["/pytest.toml"]
+
 [tool.hatch.version]
 path = "starlette_compress/__init__.py"
 
