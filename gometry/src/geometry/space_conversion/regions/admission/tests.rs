@@ -491,9 +491,15 @@ fn forward_source_partition_bounds_native_work_before_target_staging() {
                     },
                     held,
                     &targets,
-                    &context,
-                    transform.precision()?,
-                    &mut accounts,
+                    &mut |native, windows| {
+                        native.prepare_source_windows(
+                            windows,
+                            CoordinateAxes::XY,
+                            &context,
+                            transform.precision()?,
+                            &mut accounts,
+                        )
+                    },
                     &mut probes,
                 )?
             else {
@@ -3273,6 +3279,7 @@ fn current_bank_admission_does_not_reintroduce_original_outside_support() {
             let context = SourceArcContext::<GeodesicMetric>::new(TopologyDomain::Cartesian, None);
             let requested =
                 RequestedImage::Bounded(vec![Bounds::new_raw(-1.0, -1.0, 1.0, 1.0)].into());
+            let mut budget = ExpansionBudget::new("to_space", "current input restriction");
             let admission = obligations.admit(
                 RegionAdmissionInput {
                     source: &current,
@@ -3282,10 +3289,17 @@ fn current_bank_admission_does_not_reintroduce_original_outside_support() {
                 },
                 held,
                 &requested,
-                super::super::RegionGeometry::operation(held, None),
-                &context,
+                &super::super::RegionGeometry::operation(held, None),
                 transform.precision()?,
-                &mut ExpansionBudget::new("to_space", "current input restriction"),
+                &mut |native, windows| {
+                    native.prepare_source_windows(
+                        windows,
+                        CoordinateAxes::XY,
+                        &context,
+                        transform.precision()?,
+                        &mut budget,
+                    )
+                },
             )?;
             assert!(matches!(admission, SourceAdmission::Reinspect { .. }));
             assert!(matches!(

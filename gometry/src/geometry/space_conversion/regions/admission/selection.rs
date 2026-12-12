@@ -5,7 +5,6 @@
 //! and common banks before any continuous interface is sewn.
 
 use super::super::bank_accuracy;
-use super::super::coordinates::RegionPosition as _;
 use super::super::sampling::SourceSiteSampler as _;
 use super::super::source_view::{
     BankAssembly, BankPiece, BankPieceBindings, DerivedBankView, InterfaceAxis, SourceReplacement,
@@ -13,8 +12,8 @@ use super::super::source_view::{
 use super::super::window::WindowSource;
 use super::observed::AdmissionProbes;
 use super::{
-    ConversionPrecision, Error, RegionMapping, RegionSource, Result, SourceAdmission,
-    SourceObligations, SourceView, SpaceCoordinateRequest, TargetAdmission,
+    ConversionPrecision, RegionSource, Result, SourceAdmission, SourceObligations, SourceView,
+    SpaceCoordinateRequest, TargetAdmission,
 };
 use crate::crs::{CoordinateMapUse, SourceNominationCell};
 use crate::geometry::graph::selected_layout;
@@ -40,19 +39,15 @@ struct GeometryUse {
 
 impl SourceObligations {
     /// Partition actual adaptive inputs without predicting or freezing a winner.
-    pub(super) fn try_selection<'map, 'request, C, G>(
+    pub(super) fn try_selection<'map, 'request, C: RegionSource>(
         &self,
         source: &SourceView<C>,
         coordinates: &'map SpaceCoordinateRequest<'request>,
         fields: Option<&super::super::field_interest::PolygonFieldInterest>,
-        geometry: G,
+        geometry: &dyn super::corridors::GuardProjection,
         precision: &ConversionPrecision,
         probes: &mut AdmissionProbes<'map, 'request>,
-    ) -> Result<Option<SourceAdmission>>
-    where
-        C: RegionSource,
-        G: RegionMapping<Error = Error>,
-    {
+    ) -> Result<Option<SourceAdmission>> {
         let SourceView::Native(native) = source else {
             return Ok(None);
         };
@@ -135,7 +130,7 @@ impl SourceObligations {
                     product,
                     geometry,
                     precision,
-                    |cover, _, position| {
+                    &|cover, _, position| {
                         let Some(image) = branch.image(cover)? else {
                             return Ok(None);
                         };
@@ -150,7 +145,7 @@ impl SourceObligations {
                             Some(image),
                             Some(&represented),
                             precision,
-                            G::Position::NATIVE_WORLD_BOUNDS && geometry.native_world_frame(),
+                            geometry.native_world_bounds(),
                         )
                     },
                 )?

@@ -9,9 +9,8 @@ use super::super::sampling::SourceSiteSampler as _;
 use super::super::source_view::{BankAssembly, BankPiece, DerivedBankView, SourceReplacement};
 use super::interior::observe_selected_interior_in_stratum;
 use super::{
-    ConversionPrecision, Error, RegionMapping, RegionSource, RequestedImage, Result,
-    SourceAdmission, SourceObligations, SourceView, SpaceCoordinateRequest, TargetAdmission,
-    corridors,
+    ConversionPrecision, RegionSource, RequestedImage, Result, SourceAdmission, SourceObligations,
+    SourceView, SpaceCoordinateRequest, TargetAdmission, corridors,
 };
 use crate::geometry::graph::{ArealLayout, CellSelection, selected_layout};
 use crate::geometry::{Bounds, TopologyDomain};
@@ -28,13 +27,13 @@ impl SourceObligations {
     /// This first driver handles the original Cartesian carrier model, including
     /// independent active field linework on those same native cells. Other source
     /// models/families remain with the residual controller, not public rejection.
-    pub(super) fn try_grid<'map, 'request, C, G>(
+    pub(super) fn try_grid<'map, 'request, C: RegionSource>(
         &self,
         source: &SourceView<C>,
         coordinates: &'map SpaceCoordinateRequest<'request>,
         requested_image: &RequestedImage,
         fields: Option<&super::super::field_interest::PolygonFieldInterest>,
-        geometry: G,
+        geometry: &dyn super::corridors::GuardProjection,
         precision: &ConversionPrecision,
         observed_seed: Option<(
             super::DemandRole,
@@ -42,11 +41,7 @@ impl SourceObligations {
             crate::geometry::Point,
             super::observed::SourceProbeView<'_, 'map, 'request>,
         )>,
-    ) -> Result<Option<SourceAdmission>>
-    where
-        C: RegionSource,
-        G: RegionMapping<Error = Error>,
-    {
+    ) -> Result<Option<SourceAdmission>> {
         let SourceView::Native(native) = source else {
             return Ok(None);
         };
@@ -1003,7 +998,7 @@ mod tests {
                                 &tie_partition,
                                 cell.input_product(),
                                 tie_partition.working_cell(&cell).reader,
-                                super::super::super::RegionGeometry::operation(held, None),
+                                &super::super::super::RegionGeometry::operation(held, None),
                                 operation.precision()?,
                             )?
                             .is_some(),
@@ -1162,7 +1157,7 @@ mod tests {
                         held,
                         &RequestedImage::Whole,
                         None,
-                        super::super::super::RegionGeometry::operation(held, None),
+                        &super::super::super::RegionGeometry::operation(held, None),
                         transform.precision()?,
                         None,
                     )?;
@@ -1214,7 +1209,7 @@ mod tests {
                         held,
                         &RequestedImage::Whole,
                         Some(&seed.recipients.fields),
-                        super::super::super::RegionGeometry::operation(held, None),
+                        &super::super::super::RegionGeometry::operation(held, None),
                         transform.precision()?,
                         None,
                     )?;
@@ -1253,7 +1248,7 @@ mod tests {
                         held,
                         &RequestedImage::Whole,
                         None,
-                        super::super::super::RegionGeometry::operation(held, None),
+                        &super::super::super::RegionGeometry::operation(held, None),
                         transform.precision()?,
                         None,
                     )?;
@@ -1328,7 +1323,7 @@ mod tests {
                         held,
                         &RequestedImage::Whole,
                         None,
-                        super::super::super::RegionGeometry::operation(held, None),
+                        &super::super::super::RegionGeometry::operation(held, None),
                         transform.precision()?,
                         None,
                     )?;

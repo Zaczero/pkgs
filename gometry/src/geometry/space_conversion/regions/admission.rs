@@ -65,6 +65,11 @@ pub(super) struct RegionAdmissionInput<'a, C> {
     pub(super) fields: Option<&'a super::field_interest::PolygonFieldInterest>,
 }
 
+/// The only admission step that can spend generation credit is building a
+/// native restriction. Keep that loan with the constructor, not the controller.
+type PrepareWindows<'a, C> =
+    dyn FnMut(&C, &[Bounds]) -> Result<Option<super::source_view::SourceRestrictionDrawing>> + 'a;
+
 /// Discharge source obligations before the mapper executes the selected live sites.
 ///
 /// The representation-specific geometry is a sampling capability, not an eager
@@ -159,10 +164,11 @@ where
         input,
         coordinates,
         requested_image,
-        geometry,
-        context,
+        &geometry,
         precision,
-        budget,
+        &mut |native, windows| {
+            native.prepare_source_windows(windows, CoordinateAxes::XY, context, precision, budget)
+        },
     )
 }
 
@@ -1109,7 +1115,7 @@ impl SourceObligations {
     /// actual required-site observations can propagate errors only for Whole.
     /// No successful point or unavailable family query discharges a pending
     /// interior, common-bank, source restriction or field obligation.
-    fn admit<C, G, Accounts>(
+    fn admit<C: RegionSource>(
         &self,
         RegionAdmissionInput {
             source,
@@ -1119,16 +1125,10 @@ impl SourceObligations {
         }: RegionAdmissionInput<'_, C>,
         coordinates: &SpaceCoordinateRequest<'_>,
         requested_image: &RequestedImage,
-        geometry: G,
-        context: &SourceArcContext<'_, '_, GeodesicMetric>,
+        geometry: &dyn corridors::GuardProjection,
         precision: &ConversionPrecision,
-        budget: &mut Accounts,
-    ) -> Result<SourceAdmission>
-    where
-        C: RegionSource,
-        G: RegionMapping<Error = Error>,
-        Accounts: RegionAccounts,
-    {
+        prepare_windows: &mut PrepareWindows<'_, C>,
+    ) -> Result<SourceAdmission> {
         if matches!(requested_image, RequestedImage::Whole)
             && matches!(source, SourceView::Native(_))
             && coordinates.is_coordinate_identity()
@@ -1415,13 +1415,7 @@ impl SourceObligations {
                             return Ok(admission);
                         }
                         if let SourceView::Native(native) = source
-                            && let Some(drawing) = native.prepare_source_windows(
-                                &windows,
-                                CoordinateAxes::XY,
-                                context,
-                                precision,
-                                budget,
-                            )?
+                            && let Some(drawing) = prepare_windows(native, &windows)?
                         {
                             // Conditional preimages already selected this
                             // source domain. Inspect its actual guards and
@@ -1974,9 +1968,7 @@ impl SourceObligations {
                             },
                             coordinates,
                             targets,
-                            context,
-                            precision,
-                            budget,
+                            prepare_windows,
                             &mut probes,
                         )?
                     {
@@ -2091,9 +2083,7 @@ impl SourceObligations {
                         coordinates,
                         requested_image,
                         fields,
-                        context,
-                        precision,
-                        budget,
+                        prepare_windows,
                         &pending,
                     );
                 },
@@ -2107,14 +2097,12 @@ impl SourceObligations {
     /// when their old rectangular common-bank query declined: reinspection owns
     /// the replacement's actual geometry, guards and independent fields. Missing
     /// covers never become permission to discard a sibling or its failed probe.
-    fn refine_pending_source_demands<C: RegionSource, Accounts: RegionAccounts>(
+    fn refine_pending_source_demands<C: RegionSource>(
         source: &SourceView<C>,
         coordinates: &SpaceCoordinateRequest<'_>,
         requested_image: &RequestedImage,
         fields: Option<&super::field_interest::PolygonFieldInterest>,
-        context: &SourceArcContext<'_, '_, GeodesicMetric>,
-        precision: &ConversionPrecision,
-        budget: &mut Accounts,
+        prepare_windows: &mut PrepareWindows<'_, C>,
         pending: &[PendingDemand],
     ) -> Result<SourceAdmission> {
         let complete_preimages = matches!(requested_image, RequestedImage::Bounded(_))
@@ -2185,14 +2173,7 @@ impl SourceObligations {
                             .iter()
                             .any(|demand| matches!(demand, PendingDemand::RetainedWindows(_))) =>
                     {
-                        native
-                            .prepare_source_windows(
-                                &windows,
-                                CoordinateAxes::XY,
-                                context,
-                                precision,
-                                budget,
-                            )?
+                        prepare_windows(native, &windows)?
                             .map(super::source_view::SourceReplacement::NativeDrawing)
                     },
                     // WindowBank already attempted this same native construction;
@@ -3617,9 +3598,7 @@ impl SourceObligations {
         }: RegionAdmissionInput<'_, C>,
         coordinates: &'map SpaceCoordinateRequest<'request>,
         targets: &[Bounds],
-        context: &SourceArcContext<'_, '_, GeodesicMetric>,
-        precision: &ConversionPrecision,
-        budget: &mut impl RegionAccounts,
+        prepare_windows: &mut PrepareWindows<'_, C>,
         probes: &mut observed::AdmissionProbes<'map, 'request>,
     ) -> Result<Option<SourceAdmission>> {
         let (Self::Inspect { selection, .. }, SourceView::Native(native)) = (self, source) else {
@@ -3800,14 +3779,7 @@ impl SourceObligations {
         if !removed || hull == search {
             return Ok(Some(SourceAdmission::Admitted(admitted)));
         }
-        let Some(drawing) = native.prepare_source_windows(
-            &[hull],
-            CoordinateAxes::XY,
-            context,
-            precision,
-            budget,
-        )?
-        else {
+        let Some(drawing) = prepare_windows(native, &[hull])? else {
             return Ok(None);
         };
         Ok(Some(SourceAdmission::Reinspect {

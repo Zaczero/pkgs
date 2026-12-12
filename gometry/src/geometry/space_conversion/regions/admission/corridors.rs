@@ -23,6 +23,36 @@ use crate::geometry::{Bounds, ExactRational, Point};
 /// Exact source coordinates in the original Cartesian model's declared units.
 type Position = [ExactRational; 2];
 
+/// Source admission needs a guard's position in the actual target frame,
+/// not a full mapper or its representation-specific image. Only a displaced
+/// guard crosses this boundary; ordinary region mapping stays specialized.
+pub(super) trait GuardProjection {
+    fn project_guard(
+        &self,
+        guard: &dyn SourceSiteSampler,
+        precision: &ConversionPrecision,
+    ) -> Result<Position>;
+    fn native_world_bounds(&self) -> bool;
+}
+
+impl<G: RegionMapping<Error = Error>> GuardProjection for G {
+    fn project_guard(
+        &self,
+        guard: &dyn SourceSiteSampler,
+        precision: &ConversionPrecision,
+    ) -> Result<Position> {
+        let quality = std::cell::Cell::new(PositioningQuality::default());
+        map_site_with_geometry(&guard, *self, precision, &quality)?.positioning_coordinates()
+    }
+
+    fn native_world_bounds(&self) -> bool {
+        G::Position::NATIVE_WORLD_BOUNDS && self.native_world_frame()
+    }
+}
+
+/// The issued bank bounds this one-sided image, independently of the source carrier.
+type ConditionalError<'a> = dyn Fn(Bounds, Point, &Position) -> Result<Option<ExactRational>> + 'a;
+
 /// Native work which a smaller source motion can, or cannot yet, change.
 #[derive(PartialEq)]
 struct GuardSignature {
@@ -49,13 +79,13 @@ enum GuardAssessment {
 ///
 /// A coalesced product retains the same reader across independently qualified
 /// C0 interfaces; the original partition still owns each stratum's domain.
-pub(super) fn bind_grid<C: RegionSource, G: RegionMapping<Error = Error>>(
+pub(super) fn bind_grid<C: RegionSource>(
     source: &C,
     window: &WindowSource<impl RegionSource>,
     partition: &ForwardGridPartition<'_, '_>,
     product: NativeInputProduct,
     reader: Option<i32>,
-    geometry: G,
+    geometry: &dyn GuardProjection,
     precision: &ConversionPrecision,
 ) -> Result<Option<BankPieceBindings>> {
     bind(
@@ -64,7 +94,7 @@ pub(super) fn bind_grid<C: RegionSource, G: RegionMapping<Error = Error>>(
         product,
         geometry,
         precision,
-        |cover, input, position| {
+        &|cover, input, position| {
             // The source enclosure includes the logical cut's rounding cell,
             // whose closed endpoint can execute the neighboring stratum. This
             // is a conditional ONE-SIDED image query: only native inputs in
@@ -99,7 +129,7 @@ pub(super) fn bind_grid<C: RegionSource, G: RegionMapping<Error = Error>>(
                     position,
                     bound,
                     precision,
-                    G::Position::NATIVE_WORLD_BOUNDS && geometry.native_world_frame(),
+                    geometry.native_world_bounds(),
                 )?
                 else {
                     return Ok(None);
@@ -122,13 +152,13 @@ pub(super) fn bind_grid<C: RegionSource, G: RegionMapping<Error = Error>>(
 /// The callback bounds this same one-sided bank; it supplies no coordinates or
 /// original fields. Source motion, refinement and complete corridor clearance
 /// have one owner for grid strata and native nomination products.
-pub(super) fn bind<C: RegionSource, G: RegionMapping<Error = Error>>(
+pub(super) fn bind<C: RegionSource>(
     source: &C,
     window: &WindowSource<impl RegionSource>,
     product: NativeInputProduct,
-    geometry: G,
+    geometry: &dyn GuardProjection,
     precision: &ConversionPrecision,
-    mut conditional_error: impl FnMut(Bounds, Point, &Position) -> Result<Option<ExactRational>>,
+    conditional_error: &ConditionalError<'_>,
 ) -> Result<Option<BankPieceBindings>> {
     let mut result = BankPieceBindings::default();
     for node in 0..window.node_count() {
@@ -158,7 +188,7 @@ pub(super) fn bind<C: RegionSource, G: RegionMapping<Error = Error>>(
                 &inside,
                 geometry,
                 precision,
-                &mut conditional_error,
+                conditional_error,
             )?
             else {
                 return Ok(None);
@@ -174,7 +204,7 @@ pub(super) fn bind<C: RegionSource, G: RegionMapping<Error = Error>>(
         } else {
             let input = product.guard_input(&point)?;
             let position = [input.x, input.y].map(ExactRational::from_f64);
-            let bounds = SourcePositionBounds::from_points([point.clone(), position.clone()])?;
+            let bounds = SourcePositionBounds::from_points([point, position.clone()])?;
             let guard = GuardSiteSample::at(position, Some(bounds));
             BankSite::Guard(guard)
         };
@@ -201,7 +231,7 @@ pub(super) fn bind<C: RegionSource, G: RegionMapping<Error = Error>>(
             if !product.contains(sampler.sample_xy()?) {
                 return Ok(None);
             }
-            match assess_guard(&sampler, geometry, precision, &mut conditional_error)? {
+            match assess_guard(&sampler, geometry, precision, conditional_error)? {
                 GuardAssessment::Qualified => {
                     unresolved.remove(&node);
                 },
@@ -283,15 +313,15 @@ fn sample_node(
     )
 }
 
-fn carrier_approach<C: RegionSource, G: RegionMapping<Error = Error>>(
+fn carrier_approach<C: RegionSource>(
     source: &C,
     product: NativeInputProduct,
     dart: u32,
     logical: &Position,
     inside: &Position,
-    geometry: G,
+    geometry: &dyn GuardProjection,
     precision: &ConversionPrecision,
-    conditional_error: &mut impl FnMut(Bounds, Point, &Position) -> Result<Option<ExactRational>>,
+    conditional_error: &ConditionalError<'_>,
 ) -> Result<Option<BankSiteBinding>> {
     let ends = [
         source.sample_native_fraction(dart, &ExactRational::zero())?,
@@ -344,18 +374,16 @@ fn carrier_approach<C: RegionSource, G: RegionMapping<Error = Error>>(
     }
 }
 
-fn assess_guard<G: RegionMapping<Error = Error>>(
+fn assess_guard(
     guard: &impl SourceSiteSampler,
-    geometry: G,
+    geometry: &dyn GuardProjection,
     precision: &ConversionPrecision,
-    conditional_error: &mut impl FnMut(Bounds, Point, &Position) -> Result<Option<ExactRational>>,
+    conditional_error: &ConditionalError<'_>,
 ) -> Result<GuardAssessment> {
     let Some(cover) = positioning_cover(guard)? else {
         return Ok(GuardAssessment::Unavailable);
     };
-    let quality = std::cell::Cell::new(PositioningQuality::default());
-    let position =
-        map_site_with_geometry(guard, geometry, precision, &quality)?.positioning_coordinates()?;
+    let position = geometry.project_guard(guard, precision)?;
     let input = guard.sample_xy()?;
     let tolerance = ExactRational::from_f64(precision.tolerance());
     let goal = tolerance.try_product(&tolerance)?;
