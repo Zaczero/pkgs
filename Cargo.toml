@@ -263,14 +263,11 @@ opt-level = 2
 debug = false
 trim-paths = "all"
 
-# Local optimized builds use thin LTO and default codegen-units. Ordinary
-# development builds use the dev profile, including its assertions and checks.
-# `strip` is deliberately absent — with `debug` set, Cargo already defaults to
-# "none", so naming it would restate a default. Line tables plus the symbol table
-# are what turn a panic into a backtrace with names and file:line.
+# Plain pip builds use release. Keep thin LTO and Cargo's default codegen
+# units, without DWARF in every installed extension. Function names remain;
+# for local file:line backtraces set CARGO_PROFILE_RELEASE_DEBUG=line-tables-only.
 [profile.release]
 lto = "thin"
-debug = "line-tables-only"
 trim-paths = "all"
 
 [profile.release.package."*"]

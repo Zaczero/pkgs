@@ -542,7 +542,7 @@ def release_build_env(*, target: str | None = None) -> dict[str, str]:
             env.pop(variable)
     # The developer shell may select `dev` through MATURIN_PEP517_ARGS. The
     # published wheel uses the distribution profile instead of inheriting that
-    # override or falling through to maturin's unstripped local `release` profile.
+    # override or falling through to maturin's thin-LTO `release` profile.
     env['MATURIN_PEP517_ARGS'] = RELEASE_MATURIN_ARGS
     if source_date_epoch := _source_date_epoch():
         env['SOURCE_DATE_EPOCH'] = source_date_epoch
