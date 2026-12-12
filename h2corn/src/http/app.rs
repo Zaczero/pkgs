@@ -68,7 +68,11 @@ pub(crate) async fn run_http_request<T: HttpResponseTransport>(
         ctx.request.method == Method::HEAD,
         ctx.request.accepts_trailers(),
     );
-    let (send_state, mut send_buffer) = transport.new_http_send_state();
+    let input = match &request_body {
+        HttpRequestBody::Stream { disconnect, .. } => Some(Arc::clone(disconnect)),
+        HttpRequestBody::NoBody | HttpRequestBody::Single(_) => None,
+    };
+    let (send_state, mut send_buffer) = transport.new_http_send_state(input);
     let failure = send_state.failure_notification();
     let app_task = start_app_call(
         Arc::clone(&ctx.connection),

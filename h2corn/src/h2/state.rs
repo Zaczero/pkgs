@@ -460,6 +460,8 @@ enum RequestTask {
     Live {
         task: JoinHandle<()>,
         cancellation: CancellationProgress,
+        /// END_STREAM reached the wire while ASGI still owed a terminal send.
+        waiting_for_response: Option<StreamId>,
     },
     /// Native joining finished; admission completion remains separately tracked.
     Joined,
@@ -482,7 +484,10 @@ pub(super) enum RequestTaskCancellation {
 
 impl RequestTask {
     fn begin_cancel(&mut self) {
-        let Self::Live { task, cancellation } = self else {
+        let Self::Live {
+            task, cancellation, ..
+        } = self
+        else {
             return;
         };
         let policy = match replace(cancellation, CancellationProgress::AbortRequested) {
@@ -494,7 +499,7 @@ impl RequestTask {
             },
         };
         if let RequestTaskCancellation::AfterPendingReceive(disconnect) = policy {
-            disconnect.retire();
+            disconnect.finish_response();
             if let Some(pending) = disconnect.pending_resolution() {
                 *cancellation = CancellationProgress::WaitingForReceive(Box::pin(pending.wait()));
             }
@@ -504,10 +509,28 @@ impl RequestTask {
         }
     }
 
-    fn poll_cancellation(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        let Self::Live { task, cancellation } = self else {
+    fn poll_progress(
+        &mut self,
+        cx: &mut Context<'_>,
+        retired_inputs: &mut Vec<StreamId>,
+    ) -> Poll<()> {
+        let Self::Live {
+            task,
+            cancellation,
+            waiting_for_response,
+        } = self
+        else {
             return Poll::Pending;
         };
+        if let Some(id) = *waiting_for_response
+            && let CancellationProgress::Armed(RequestTaskCancellation::AfterPendingReceive(input)) =
+                cancellation
+        {
+            std::task::ready!(input.poll_response_finished(cx));
+            *waiting_for_response = None;
+            retired_inputs.push(id);
+            return Poll::Ready(());
+        }
         let CancellationProgress::WaitingForReceive(pending) = cancellation else {
             return Poll::Pending;
         };
@@ -519,7 +542,10 @@ impl RequestTask {
 
     async fn settle_cancellation(&mut self, log_format: crate::config::LogFormat) {
         self.begin_cancel();
-        if let Self::Live { task, cancellation } = self {
+        if let Self::Live {
+            task, cancellation, ..
+        } = self
+        {
             if let CancellationProgress::WaitingForReceive(pending) = cancellation {
                 pending.await;
                 *cancellation = CancellationProgress::AbortRequested;
@@ -530,14 +556,22 @@ impl RequestTask {
         *self = Self::Joined;
     }
 
-    fn retire_input(&self) {
+    fn input(&self) -> Option<&RequestInputShared> {
         if let Self::Live {
             cancellation:
                 CancellationProgress::Armed(RequestTaskCancellation::AfterPendingReceive(input)),
             ..
         } = self
         {
-            input.retire();
+            Some(input)
+        } else {
+            None
+        }
+    }
+
+    fn retire_input(&self) {
+        if let Some(input) = self.input() {
+            input.finish_response();
         }
     }
 
@@ -607,6 +641,7 @@ impl RequestTasks {
         let previous = self.active.insert(stream_id, RequestTask::Live {
             task,
             cancellation: CancellationProgress::Armed(cancellation),
+            waiting_for_response: None,
         });
         debug_assert!(previous.is_none(), "HTTP/2 stream ids are never reused");
     }
@@ -686,14 +721,14 @@ impl RequestTasks {
 
     pub(super) async fn wait_for_completion(&mut self) {
         let stream_id = std::future::poll_fn(|cx| {
-            let mut cancelled = false;
+            let mut progressed = false;
             for task in self.active.values_mut() {
-                cancelled |= task.poll_cancellation(cx).is_ready();
+                progressed |= task.poll_progress(cx, &mut self.retired_inputs).is_ready();
             }
             match self.completed_rx.poll_recv(cx) {
                 Poll::Ready(Some(id)) => Poll::Ready(Some(id)),
                 Poll::Ready(None) => unreachable!("RequestTasks retains the completion sender"),
-                Poll::Pending if cancelled => Poll::Ready(None),
+                Poll::Pending if progressed => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             }
         })
@@ -713,6 +748,29 @@ impl RequestTasks {
 
     pub(super) fn take_retired_inputs(&mut self) -> Vec<StreamId> {
         std::mem::take(&mut self.retired_inputs)
+    }
+
+    pub(super) fn response_pending(&self, stream_id: StreamId) -> bool {
+        self.active
+            .get(stream_id)
+            .is_some_and(|task| task.input().is_none_or(|input| !input.response_finished()))
+    }
+
+    /// Once the wire response closes, recheck the application side during
+    /// the task poll. Completion racing the first poll is sticky.
+    pub(super) fn defer_input_retirement(&mut self, stream_id: StreamId) -> bool {
+        if let Some(RequestTask::Live {
+            cancellation:
+                CancellationProgress::Armed(RequestTaskCancellation::AfterPendingReceive(input)),
+            waiting_for_response,
+            ..
+        }) = self.active.get_mut(stream_id)
+            && !input.response_finished()
+        {
+            *waiting_for_response = Some(stream_id);
+            return true;
+        }
+        false
     }
 
     pub(super) fn retire_input(&self, stream_id: StreamId) {
@@ -818,6 +876,17 @@ impl ReceiveWindowState {
 }
 
 impl InboundStream {
+    /// Dropping `receive` can stop delivery before the app even starts its
+    /// response. In that case the peer still owes this request body.
+    pub(super) fn body_idle_timeout(
+        &self,
+        stream_id: StreamId,
+        tasks: &RequestTasks,
+    ) -> Option<Duration> {
+        let timeout = self.ingress.idle()?;
+        (!self.delivery.is_stopped() || tasks.response_pending(stream_id)).then_some(timeout)
+    }
+
     fn closed_disposition(&self, was_closed: bool) -> ClosedStreamDisposition {
         if self.state != StreamLifecycle::Closed {
             ClosedStreamDisposition::Keep
@@ -1012,11 +1081,11 @@ impl<R, W> H2ConnectionState<R, W> {
 
     pub(super) fn refresh_body_deadline(&mut self, stream_id: StreamId) {
         let key = RequestInputDeadlineKey::body(stream_id);
-        let timeout = self.streams.get(stream_id).and_then(|stream| {
-            (!stream.state.request_is_closed() && !stream.delivery.is_stopped())
-                .then_some(stream.ingress.idle())
-                .flatten()
-        });
+        let timeout = self
+            .streams
+            .get(stream_id)
+            .filter(|stream| !stream.state.request_is_closed())
+            .and_then(|stream| stream.body_idle_timeout(stream_id, &self.request_tasks));
         match timeout {
             Some(timeout) => {
                 self.request_deadlines

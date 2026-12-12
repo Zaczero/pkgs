@@ -117,12 +117,11 @@ def test_retained_http_callbacks_report_disconnect_after_shutdown():
             )
             assert status == 204
 
-        assert (await asyncio.wait_for(callbacks['receive'](), 2))[
-            'type'
-        ] == 'http.request'
-        assert (await asyncio.wait_for(callbacks['receive'](), 2))[
-            'type'
-        ] == 'http.disconnect'
+        # No request was consumed before shutdown. Even the first call must
+        # report the completed exchange without a live event loop pump.
+        for _ in range(2):
+            event = await asyncio.wait_for(callbacks['receive'](), 2)
+            assert event == {'type': 'http.disconnect'}
         with pytest.raises(OSError, match='ASGI send called after the stream closed'):
             await callbacks['send']({'type': 'http.response.body'})
 

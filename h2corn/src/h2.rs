@@ -317,9 +317,7 @@ impl<R, W> H2ConnectionState<R, W> {
                         .take_update(connection_window_threshold),
                 };
             }
-            if !stream.delivery.is_stopped()
-                && let Some(timeout) = stream.ingress.idle()
-            {
+            if let Some(timeout) = stream.body_idle_timeout(stream_id, &self.request_tasks) {
                 self.request_deadlines.reschedule_after(
                     state::RequestInputDeadlineKey::body(stream_id),
                     TokioInstant::now(),
@@ -1475,8 +1473,11 @@ where
             state.peer_failure(header_block_abandoned())?;
         },
         RequestInputDeadline::Body(stream_id, _) => {
-            if let Some(stream) = state.streams.get_mut(stream_id)
+            // ASGI can have finished while the wire response still waits for
+            // WINDOW_UPDATE. Only the response-stall timer governs that wait.
+            if let Some(stream) = state.streams.get(stream_id)
                 && !stream.state.request_is_closed()
+                && state.request_tasks.response_pending(stream_id)
             {
                 state.reset_request_stream(stream_id, ErrorCode::CANCEL)?;
             }
@@ -2124,10 +2125,9 @@ fn stop_retired_request<R, W: WriteTarget>(
 ) -> Result<(), H2CornError> {
     let stop = state.streams.get(stream_id).is_some_and(|stream| {
         matches!(stream.ingress, Ingress::Http { .. })
-            && stream.delivery.is_stopped()
             && stream.state == StreamLifecycle::ResponseClosed
     });
-    if stop {
+    if stop && !state.request_tasks.defer_input_retirement(stream_id) {
         state.remove_stream(stream_id);
         state.writer.stop_request(stream_id)?;
     }

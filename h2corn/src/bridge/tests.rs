@@ -1,8 +1,4 @@
 use std::ffi::CString;
-use std::future::pending;
-use std::num::NonZeroU32;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use pyo3::ffi::c_str;
@@ -11,16 +7,14 @@ use pyo3::types::{
 };
 use pyo3::{Py, PyResult, Python};
 use pyo3_extra::dict;
-use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::{
-    AsgiMessage, EventSource, HttpInboundEvent, HttpOutboundType, ReadyAwaitable, ReadyNone,
-    ReceiveResolve, Requeueable, ResolveOp, WebSocketOutboundEvent, WebSocketOutboundType,
-    build_http_inbound_event, parse_http_outbound_event, parse_websocket_outbound_event,
+    AsgiMessage, HttpInboundEvent, HttpOutboundType, ReadyAwaitable, ReadyNone,
+    WebSocketOutboundEvent, WebSocketOutboundType, build_http_inbound_event,
+    parse_http_outbound_event, parse_websocket_outbound_event,
 };
 use crate::config::{ConfiguredResponseHeader, ResponseHeaderConfig};
 use crate::error::{AsgiContainer, AsgiError, ErrorKind, HttpResponseError, WebSocketError};
-use crate::h2::frame::StreamId;
 use crate::http::app::HttpSendState;
 use crate::http::header::{
     ResponseConnectionDirective, inspect_response_headers,
@@ -28,44 +22,6 @@ use crate::http::header::{
 };
 use crate::http::types::status_code;
 use crate::pyloop::ShardHandle;
-use crate::runtime::H2InputCreditQueue;
-
-#[derive(Debug)]
-struct NeverEventSource;
-
-impl EventSource for NeverEventSource {
-    type Event = HttpInboundEvent;
-
-    fn try_pull(&mut self) -> Option<Self::Event> {
-        None
-    }
-
-    async fn pull(&mut self) -> Self::Event {
-        pending().await
-    }
-}
-
-#[derive(Debug)]
-struct CountingEventSource {
-    rx: mpsc::Receiver<HttpInboundEvent>,
-    pulls: Arc<AtomicUsize>,
-}
-
-impl EventSource for CountingEventSource {
-    type Event = HttpInboundEvent;
-
-    fn try_pull(&mut self) -> Option<Self::Event> {
-        let event = self.rx.try_recv().ok()?;
-        self.pulls.fetch_add(1, Ordering::Relaxed);
-        Some(event)
-    }
-
-    async fn pull(&mut self) -> Self::Event {
-        let event = self.rx.recv().await.expect("test input remains open");
-        self.pulls.fetch_add(1, Ordering::Relaxed);
-        event
-    }
-}
 
 fn init_python() {
     Python::initialize();
@@ -89,8 +45,8 @@ fn finished_http_receive_does_not_need_a_live_pump() {
 import asyncio
 
 async def check():
-    assert (await receive())['type'] == 'http.request'
-    assert (await receive())['type'] == 'http.disconnect'
+    for _ in range(2):
+        assert await receive() == {'type': 'http.disconnect'}
 
 asyncio.run(check())
 "#
@@ -1139,138 +1095,4 @@ fn batched_http_request_materializes_one_contiguous_python_body() {
         Ok(())
     })
     .unwrap();
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
-fn cancelled_receive_requeue_retains_h2_credit_until_conversion() {
-    init_python();
-    let flow = Arc::new(H2InputCreditQueue::default());
-    let stream_id = StreamId::new(1).expect("non-zero stream id");
-    let mut receive = Requeueable::new(NeverEventSource);
-    receive.requeue(HttpInboundEvent::Request {
-        body: Bytes::from_static(b"body"),
-        more_body: true,
-        credit: Some(flow.credit(stream_id, NonZeroU32::new(4).unwrap())),
-    });
-
-    assert!(!flow.has_pending(), "requeue must retain receive credit");
-    let event = receive
-        .try_next()
-        .expect("requeued event is returned first");
-    assert!(
-        !flow.has_pending(),
-        "pulling alone must retain receive credit"
-    );
-    Python::attach(|py| build_http_inbound_event(py, event)).expect("event converts");
-
-    assert!(flow.has_pending(), "conversion commits receive credit");
-    let mut released = Vec::new();
-    flow.drain_into(&mut released);
-    assert_eq!(released.len(), 1);
-    assert_eq!(released[0].stream_id, stream_id);
-    assert_eq!(released[0].bytes.get(), 4);
-}
-
-#[tokio::test]
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "the test deliberately retains the owned receive guard until cancellation resolution"
-)]
-#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
-async fn cancelled_in_flight_receive_requeues_before_a_concurrent_waiter() {
-    init_python();
-    let flow = Arc::new(H2InputCreditQueue::default());
-    let stream_id = StreamId::new(1).expect("non-zero stream id");
-    let pulls = Arc::new(AtomicUsize::new(0));
-    let (tx, rx) = mpsc::channel(2);
-    tx.send(HttpInboundEvent::Request {
-        body: Bytes::from_static(b"first"),
-        more_body: true,
-        credit: Some(flow.credit(stream_id, NonZeroU32::new(5).unwrap())),
-    })
-    .await
-    .expect("first input is queued");
-    tx.send(HttpInboundEvent::Request {
-        body: Bytes::from_static(b"second"),
-        more_body: true,
-        credit: None,
-    })
-    .await
-    .expect("second input is queued");
-
-    let state = Arc::new(Mutex::new(Requeueable::new(CountingEventSource {
-        rx,
-        pulls: Arc::clone(&pulls),
-    })));
-    let mut first_guard = Arc::clone(&state).lock_owned().await;
-    let first = first_guard.next().await;
-    // Model the interval after the Tokio waiter consumed the event but
-    // before the Python-loop pump resolves its RustFuture.
-    let resolution: Box<dyn ResolveOp + Send> = Box::new(ReceiveResolve {
-        event: first,
-        guard: first_guard,
-        build_event: super::build_http_inbound_event_ref,
-    });
-    assert_eq!(pulls.load(Ordering::Relaxed), 1);
-    assert!(!flow.has_pending(), "consumption alone retains H2 credit");
-    Python::attach(|py| resolution.convert(py)).expect("event converts before publication");
-    assert!(
-        !flow.has_pending(),
-        "unpublished conversion retains H2 credit"
-    );
-
-    let second_state = Arc::clone(&state);
-    let (attempted_tx, attempted_rx) = oneshot::channel();
-    let second = tokio::spawn(async move {
-        attempted_tx
-            .send(())
-            .expect("the main test waits for the concurrent receive");
-        let mut guard = second_state.lock_owned().await;
-        guard.next().await
-    });
-    attempted_rx
-        .await
-        .expect("the concurrent receive attempted the state lock");
-    tokio::task::yield_now().await;
-    assert!(
-        !second.is_finished(),
-        "one consumed event stays exclusively owned until pump resolution"
-    );
-    assert_eq!(
-        pulls.load(Ordering::Relaxed),
-        1,
-        "the concurrent receive cannot consume the following source event"
-    );
-
-    // Cancellation wins at pump resolution. Requeue is synchronous while
-    // the resolver still owns the mutex, so the next waiter must observe
-    // the exact consumed event before touching the source again.
-    resolution.requeue();
-    let first_again = second.await.expect("concurrent receive completes");
-    assert_eq!(pulls.load(Ordering::Relaxed), 1);
-    let HttpInboundEvent::Request { body, .. } = &first_again else {
-        panic!("the first request event is preserved")
-    };
-    assert_eq!(body.as_ref(), b"first");
-    assert!(!flow.has_pending(), "requeue still retains H2 credit");
-
-    Python::attach(|py| build_http_inbound_event(py, first_again))
-        .expect("the requeued event converts");
-    assert!(flow.has_pending(), "conversion releases H2 credit once");
-    let mut released = Vec::new();
-    flow.drain_into(&mut released);
-    assert_eq!(released.len(), 1);
-    assert_eq!(released[0].stream_id, stream_id);
-    assert_eq!(released[0].bytes.get(), 5);
-    assert!(!flow.has_pending());
-
-    let mut guard = state.lock().await;
-    let second_event = guard.next().await;
-    drop(guard);
-    assert_eq!(pulls.load(Ordering::Relaxed), 2);
-    let HttpInboundEvent::Request { body, .. } = second_event else {
-        panic!("the following request event is preserved")
-    };
-    assert_eq!(body.as_ref(), b"second");
 }

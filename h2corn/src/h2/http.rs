@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use tokio::sync::mpsc;
 
-use crate::bridge::{HttpOutboundEvent, RequestBodyCounter};
+use crate::bridge::{HttpOutboundEvent, RequestBodyCounter, RequestInputShared};
 use crate::config::{ResponseHeaderConfig, ServerConfig};
 use crate::error::{ErrorExt as _, H2CornError, H2Error, HttpResponseError};
 use crate::h2::frame::{ErrorCode, StreamId};
@@ -49,9 +49,13 @@ impl HttpResponseTransport for H2HttpTransport<'_> {
         self.connection.config().log_format
     }
 
-    fn new_http_send_state(&self) -> (HttpSendState, HttpSendBuffer) {
-        HttpSendState::with_response_failure(
-            self.connection.response_byte_budget(),
+    fn new_http_send_state(
+        &self,
+        input: Option<std::sync::Arc<RequestInputShared>>,
+    ) -> (HttpSendState, HttpSendBuffer) {
+        HttpSendState::with_control(
+            input,
+            Some(self.connection.response_byte_budget()),
             self.connection.failure_notification(self.stream_id),
         )
     }
@@ -494,7 +498,7 @@ mod tests {
         writer.register_stream(id, None);
         let (send, buffer) = {
             let mut transport = H2HttpTransport::new(&connection, id);
-            let (send, buffer) = transport.new_http_send_state();
+            let (send, buffer) = transport.new_http_send_state(None);
             for event in [
                 HttpOutboundEvent::Start {
                     status: FinalResponseStatus::new(status_code::OK).unwrap(),

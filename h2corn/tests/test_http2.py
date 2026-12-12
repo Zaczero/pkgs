@@ -1266,6 +1266,8 @@ async def test_response_trailers_are_sent_when_request_accepts_them() -> None:
             'headers': [(b'x-checksum', b'ok')],
             'more_trailers': True,
         })
+        # A final body with trailers outstanding does not finish the exchange.
+        assert await read_http_request_body(receive) == b'upload'
         await send({
             'type': 'http.response.trailers',
             'headers': [(b'x-finished', b'yes')],
@@ -1276,6 +1278,8 @@ async def test_response_trailers_are_sent_when_request_accepts_them() -> None:
         status, body, trailers = await asyncio.wait_for(
             h2_request_details(
                 port=server_port(server),
+                method='POST',
+                body=b'upload',
                 extra_headers=[(b'te', b'trailers')],
             ),
             timeout=5,

@@ -284,6 +284,7 @@ impl WebSocketSendBuffer {
 struct WebSocketReceiveState {
     rx: WebSocketInboundReceiver,
     phase: WebSocketReceivePhase,
+    requeued: Option<WebSocketInboundEvent>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -355,7 +356,15 @@ impl EventSource for WebSocketReceiveState {
         self.rx.receive_signal.clone()
     }
 
+    fn requeue(&mut self, event: Self::Event) {
+        debug_assert!(self.requeued.is_none(), "at most one receive in flight");
+        self.requeued = Some(event);
+    }
+
     fn try_pull(&mut self) -> Option<Self::Event> {
+        if let Some(event) = self.requeued.take() {
+            return Some(event);
+        }
         match self.phase {
             WebSocketReceivePhase::PendingConnect => {
                 self.phase = WebSocketReceivePhase::Open;
@@ -372,7 +381,7 @@ impl EventSource for WebSocketReceiveState {
 
     async fn pull(&mut self) -> Self::Event {
         loop {
-            if let Some(event) = self.try_open_event() {
+            if let Some(event) = self.try_pull() {
                 return event;
             }
 
@@ -415,6 +424,7 @@ impl PyWebSocketReceive {
             driver: ReceiveDriver::new(WebSocketReceiveState {
                 rx,
                 phase: WebSocketReceivePhase::PendingConnect,
+                requeued: None,
             }),
         }
     }
@@ -547,12 +557,42 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{
-        WebSocketDisconnect, WebSocketInboundMessage, WebSocketSendState, websocket_inbound_channel,
+        EventSource as _, WebSocketDisconnect, WebSocketInboundEvent, WebSocketInboundMessage,
+        WebSocketReceivePhase, WebSocketReceiveState, WebSocketSendState,
+        websocket_inbound_channel,
     };
     use crate::bridge::{PayloadBytes, WebSocketOutboundEvent};
     use crate::error::WebSocketFrameKind;
     use crate::http::types::BytesStr;
     use crate::websocket::close_code;
+
+    #[tokio::test]
+    async fn cancelled_receive_replays_before_the_next_websocket_phase() {
+        let (tx, rx) = websocket_inbound_channel(4, None);
+        let mut state = WebSocketReceiveState {
+            rx,
+            phase: WebSocketReceivePhase::PendingConnect,
+            requeued: None,
+        };
+        tx.disconnect(WebSocketDisconnect {
+            code: close_code::NORMAL,
+            reason: BytesStr::from("done"),
+        });
+
+        let connect = state.try_pull().unwrap();
+        state.requeue(connect);
+        assert!(matches!(state.pull().await, WebSocketInboundEvent::Connect));
+        let disconnect = state.pull().await;
+        state.requeue(disconnect);
+        assert!(matches!(
+            state.try_pull(),
+            Some(WebSocketInboundEvent::Disconnect {
+                code: close_code::NORMAL,
+                reason: Some(reason),
+            }) if reason.as_str() == "done"
+        ));
+        drop(state);
+    }
 
     #[test]
     fn dropped_text_message_is_reported_as_text() {

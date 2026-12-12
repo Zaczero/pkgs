@@ -1,11 +1,13 @@
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use tokio::sync::{mpsc, watch};
 
 use crate::async_util::{TryPush, try_push};
-use crate::bridge::{HTTP_ASGI_QUEUE_CAPACITY, HttpOutboundEvent};
+use crate::bridge::{
+    DisconnectWaiter, DisconnectWaiters, HTTP_ASGI_QUEUE_CAPACITY, HttpOutboundEvent,
+    RequestInputShared,
+};
 use crate::buffered_events::BufferedState;
 #[cfg(unix)]
 use crate::config::QUEUED_FILE_SEGMENT_MIN_CHARGE;
@@ -125,38 +127,54 @@ impl HttpSendPhase {
     }
 }
 
-/// Run once when the request finishes. Opaque so this layer stays free of
-/// Python types; the bridge registers one that resolves an awaitable.
-type FinishedWaiter = Box<dyn FnOnce() + Send + pyo3::marker::Ungil>;
-
 struct HttpSendControl {
     mode: HttpSendMode,
     phase: HttpSendPhase,
     close_signal: Option<watch::Sender<()>>,
-    finished_waiters: BTreeMap<usize, FinishedWaiter>,
-    next_finished_waiter: usize,
+    input: RequestInput,
+}
+
+/// The ASGI input lifetime is independent of send permission and wire progress.
+/// Only buffered requests use finish callbacks. A streamed body already has
+/// its own receiver, waiter and credit accounting.
+enum RequestInput {
+    Buffered(Option<Box<DisconnectWaiters>>),
+    Stream(Arc<RequestInputShared>),
+    Finished,
 }
 
 struct HttpSendShared {
     events: BufferedState<HttpSendControl, AdmittedHttpOutboundEvent, 2>,
     failure: Option<Arc<dyn ApplicationFailure>>,
+    buffered_request_available: AtomicBool,
 }
 
-/// A request-finish observer, removed when its awaiting future is discarded.
+/// A pending future only needs to unregister its ticket. Do not couple the
+/// loop's future state to the HTTP exchange and its transport owners.
+trait FinishRegistry: Send + Sync + pyo3::marker::Ungil {
+    fn unregister(&self, slot: usize);
+}
+
 pub(crate) struct FinishedRegistration {
-    shared: Weak<HttpSendShared>,
+    registry: Weak<dyn FinishRegistry>,
     slot: usize,
 }
 
 impl Drop for FinishedRegistration {
     fn drop(&mut self) {
-        let Some(shared) = self.shared.upgrade() else {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.unregister(self.slot);
+        }
+    }
+}
+
+impl FinishRegistry for HttpSendShared {
+    fn unregister(&self, slot: usize) {
+        let mut inner = self.events.lock();
+        let RequestInput::Buffered(Some(waiters)) = &mut inner.state.input else {
             return;
         };
-        let mut inner = shared.events.lock();
-        // Closing drains all registrations and forbids new ones, so a
-        // drained slot cannot be reused before its old guard is dropped.
-        let waiter = inner.state.finished_waiters.remove(&self.slot);
+        let waiter = waiters.remove(slot);
         drop(inner);
         drop(waiter);
     }
@@ -241,23 +259,12 @@ pub(crate) struct HttpSendBuffer {
 impl HttpSendState {
     #[cfg(test)]
     pub(crate) fn new() -> (Self, HttpSendBuffer) {
-        Self::unbounded()
-    }
-
-    pub(crate) fn unbounded() -> (Self, HttpSendBuffer) {
-        Self::with_control(None, None)
+        Self::with_control(None, None, None)
     }
 
     #[cfg(test)]
     pub(crate) fn with_response_budget(budget: ResponseByteBudget) -> (Self, HttpSendBuffer) {
-        Self::with_control(Some(budget), None)
-    }
-
-    pub(crate) fn with_response_failure(
-        budget: ResponseByteBudget,
-        failure: Option<Arc<dyn ApplicationFailure>>,
-    ) -> (Self, HttpSendBuffer) {
-        Self::with_control(Some(budget), failure)
+        Self::with_control(None, Some(budget), None)
     }
 
     pub(crate) fn failure_notification(&self) -> Option<Arc<dyn ApplicationFailure>> {
@@ -271,7 +278,8 @@ impl HttpSendState {
     /// minted again: they share one inline queue and one streaming receiver,
     /// and a second buffer would both compete for those and close the outbound
     /// side out from under the first when it dropped.
-    fn with_control(
+    pub(crate) fn with_control(
+        input: Option<Arc<RequestInputShared>>,
         budget: Option<ResponseByteBudget>,
         failure: Option<Arc<dyn ApplicationFailure>>,
     ) -> (Self, HttpSendBuffer) {
@@ -282,10 +290,10 @@ impl HttpSendState {
                 },
                 phase: HttpSendPhase::AwaitingStart,
                 close_signal: None,
-                finished_waiters: BTreeMap::new(),
-                next_finished_waiter: 0,
+                input: input.map_or(RequestInput::Buffered(None), RequestInput::Stream),
             }),
             failure,
+            buffered_request_available: AtomicBool::new(true),
         });
         let buffer = HttpSendBuffer {
             shared: Arc::clone(&shared),
@@ -314,9 +322,17 @@ impl HttpSendState {
         self.try_forward(admitted)
     }
 
-    /// Resolve once this request is finished — the response has been fully
-    /// sent, or the transport tore the exchange down. The driver closes the
-    /// outbound side at exactly that point.
+    /// Either the first receive or ASGI completion claims the sole request
+    /// event for a buffered body (including an empty one). No data is
+    /// published by this flag; the bridge already owns the body.
+    pub(crate) fn take_buffered_request(&self) -> bool {
+        self.shared
+            .buffered_request_available
+            .swap(false, Ordering::Relaxed)
+    }
+
+    /// Resolve at the last successful ASGI admission or driver teardown.
+    /// A completed send is not an acknowledgment from the peer.
     ///
     /// This is what ASGI's `http.disconnect` names. Running out of *request
     /// body* is a different event and does not belong here: a bodyless GET
@@ -328,24 +344,16 @@ impl HttpSendState {
     /// finished, return `None` without invoking the callback.
     pub(crate) fn register_finish_waiter(
         &self,
-        waiter: impl FnOnce() + Send + pyo3::marker::Ungil + 'static,
+        waiter: DisconnectWaiter,
     ) -> Option<FinishedRegistration> {
         let mut inner = self.shared.events.lock();
-        if matches!(inner.state.mode, HttpSendMode::Closed) {
+        let RequestInput::Buffered(waiters) = &mut inner.state.input else {
             return None;
-        }
-        let mut slot = inner.state.next_finished_waiter;
-        loop {
-            if let Entry::Vacant(entry) = inner.state.finished_waiters.entry(slot) {
-                entry.insert(Box::new(waiter));
-                break;
-            }
-            slot = slot.wrapping_add(1);
-        }
-        inner.state.next_finished_waiter = slot.wrapping_add(1);
+        };
+        let slot = waiters.get_or_insert_with(Box::default).insert(waiter);
         drop(inner);
         Some(FinishedRegistration {
-            shared: Arc::downgrade(&self.shared),
+            registry: Arc::downgrade(&self.shared) as Weak<dyn FinishRegistry>,
             slot,
         })
     }
@@ -379,44 +387,62 @@ impl HttpSendState {
     /// Owns the inline-to-streaming transition: installing the channel and
     /// publishing the consumer wakeup happen together under this lock.
     fn admit(&self, event: AdmittedHttpOutboundEvent) -> Admission {
-        let mut inner = self.shared.events.lock();
-        if matches!(inner.state.phase, HttpSendPhase::Terminal) {
-            return Admission::Closed;
-        }
-        let next_phase = inner.state.phase.after(&event.event);
-        let accepted = match &inner.state.mode {
-            HttpSendMode::Inline { accepted } => *accepted,
-            HttpSendMode::Streaming { tx, .. } => {
-                let admission = match try_push(tx, event) {
-                    TryPush::Sent => Admission::Sent,
-                    TryPush::Full(event) => Admission::Full(tx.clone(), event),
-                    TryPush::Closed(_) => Admission::Closed,
-                };
-                if matches!(admission, Admission::Sent) {
-                    Self::publish_phase(&mut inner.state, next_phase);
-                }
-                return admission;
-            },
-            HttpSendMode::Closed => return Admission::Closed,
+        let (admission, input) = {
+            let mut inner = self.shared.events.lock();
+            if matches!(inner.state.phase, HttpSendPhase::Terminal) {
+                return Admission::Closed;
+            }
+            let next_phase = inner.state.phase.after(&event.event);
+            let accepted = match &inner.state.mode {
+                HttpSendMode::Inline { accepted } => *accepted,
+                HttpSendMode::Streaming { tx, .. } => {
+                    let admission = match try_push(tx, event) {
+                        TryPush::Sent => Admission::Sent,
+                        TryPush::Full(event) => Admission::Full(tx.clone(), event),
+                        TryPush::Closed(_) => Admission::Closed,
+                    };
+                    if matches!(admission, Admission::Sent) {
+                        let input = self.publish_admission(&mut inner.state, next_phase);
+                        drop(inner);
+                        input.finish();
+                    }
+                    return admission;
+                },
+                HttpSendMode::Closed => return Admission::Closed,
+            };
+            let admission = if let Some(accepted) = accepted.after_admission() {
+                inner.queue.push_back(event);
+                inner.state.mode = HttpSendMode::Inline { accepted };
+                Admission::Buffered
+            } else {
+                let (tx, rx) = mpsc::channel(HTTP_ASGI_QUEUE_CAPACITY);
+                // A fresh bounded channel cannot be full. Keeping the first two
+                // values in the inline FIFO preserves its cheap fast path; this
+                // third accepted event is the first queue admission.
+                tx.try_send(event)
+                    .expect("a newly created outbound channel has capacity");
+                inner.state.mode = HttpSendMode::Streaming { tx, rx: Some(rx) };
+                Admission::Started
+            };
+            let completion = self.publish_admission(&mut inner.state, next_phase);
+            drop(inner);
+            (admission, completion)
         };
-        let admission = if let Some(accepted) = accepted.after_admission() {
-            inner.queue.push_back(event);
-            inner.state.mode = HttpSendMode::Inline { accepted };
-            Admission::Buffered
-        } else {
-            let (tx, rx) = mpsc::channel(HTTP_ASGI_QUEUE_CAPACITY);
-            // A fresh bounded channel cannot be full. Keeping the first two
-            // values in the inline FIFO preserves its cheap fast path; this
-            // third accepted event is the first queue admission.
-            tx.try_send(event)
-                .expect("a newly created outbound channel has capacity");
-            inner.state.mode = HttpSendMode::Streaming { tx, rx: Some(rx) };
-            Admission::Started
-        };
-        Self::publish_phase(&mut inner.state, next_phase);
-        drop(inner);
+        input.finish();
         self.shared.events.notify_ready();
         admission
+    }
+
+    /// All successful placements publish under the queue lock, including a
+    /// sender resuming with a reserved channel slot. Merely shutting the
+    /// gate on error is not a successful final send.
+    fn publish_admission(&self, state: &mut HttpSendControl, phase: HttpSendPhase) -> RequestInput {
+        Self::publish_phase(state, phase);
+        if phase == HttpSendPhase::Terminal {
+            self.shared.take_input(state)
+        } else {
+            RequestInput::Finished
+        }
     }
 
     fn publish_phase(state: &mut HttpSendControl, phase: HttpSendPhase) {
@@ -511,10 +537,37 @@ impl HttpSendState {
                 }
                 let next_phase = inner.state.phase.after(&event.event);
                 permit.send(event);
-                Self::publish_phase(&mut inner.state, next_phase);
+                let input = self.publish_admission(&mut inner.state, next_phase);
+                drop(inner);
+                input.finish();
                 true
             },
             Admission::Closed => false,
+        }
+    }
+}
+
+impl HttpSendShared {
+    /// Claim input once without closing the FIFO or releasing output credit.
+    fn take_input(&self, state: &mut HttpSendControl) -> RequestInput {
+        let mut input = std::mem::replace(&mut state.input, RequestInput::Finished);
+        if let RequestInput::Buffered(waiters) = &mut input {
+            self.buffered_request_available
+                .store(false, Ordering::Relaxed);
+            if let Some(waiters) = waiters {
+                waiters.enqueue();
+            }
+        }
+        input
+    }
+}
+
+impl RequestInput {
+    fn finish(self) {
+        match self {
+            Self::Buffered(Some(waiters)) => waiters.notify(),
+            Self::Stream(input) => input.finish_response(),
+            Self::Buffered(None) | Self::Finished => {},
         }
     }
 }
@@ -568,27 +621,28 @@ impl HttpSendBuffer {
     }
 
     fn close(&mut self, discard_queued: bool) {
-        let mut inner = self.shared.events.lock();
-        inner.state.phase = HttpSendPhase::Terminal;
-        let state = std::mem::replace(&mut inner.state.mode, HttpSendMode::Closed);
-        let close_signal = inner.state.close_signal.take();
-        let finished_waiters = std::mem::take(&mut inner.state.finished_waiters);
-        let queued =
-            (discard_queued && !inner.queue.is_empty()).then(|| std::mem::take(&mut inner.queue));
-        if let HttpSendMode::Streaming { rx, .. } = state
-            && self.stream_rx.is_none()
-        {
-            self.stream_rx = rx;
-        }
-        drop(inner);
+        let (input, close_signal, queued) = {
+            let mut inner = self.shared.events.lock();
+            inner.state.phase = HttpSendPhase::Terminal;
+            let state = std::mem::replace(&mut inner.state.mode, HttpSendMode::Closed);
+            let close_signal = inner.state.close_signal.take();
+            let queued = (discard_queued && !inner.queue.is_empty())
+                .then(|| std::mem::take(&mut inner.queue));
+            if let HttpSendMode::Streaming { rx, .. } = state
+                && self.stream_rx.is_none()
+            {
+                self.stream_rx = rx;
+            }
+            let completion = self.shared.take_input(&mut inner.state);
+            drop(inner);
+            (completion, close_signal, queued)
+        };
+        input.finish();
         if let Some(rx) = &mut self.stream_rx {
             rx.close();
         }
         if let Some(close_signal) = close_signal {
             close_signal.send_replace(());
-        }
-        for (_, waiter) in finished_waiters {
-            waiter();
         }
         self.shared.events.notify_ready();
         drop(queued);
@@ -665,7 +719,9 @@ mod tests {
     use tokio::time::{Duration, timeout};
 
     use super::{HttpSendDisposition, HttpSendState};
-    use crate::bridge::{HTTP_ASGI_QUEUE_CAPACITY, HttpOutboundEvent, PayloadBytes};
+    use crate::bridge::{
+        DisconnectWaiter, HTTP_ASGI_QUEUE_CAPACITY, HttpOutboundEvent, PayloadBytes,
+    };
     use crate::http::header::ResponseConnectionDirective;
     use crate::http::response::ResponseByteBudget;
     use crate::http::types::{FinalResponseStatus, ResponseHeaders, ResponseTrailers, status_code};
@@ -717,8 +773,9 @@ mod tests {
         }
 
         let signal = Arc::new(FailureSignal(AtomicBool::new(false)));
-        let (send, _buffer) = HttpSendState::with_response_failure(
-            ResponseByteBudget::new(64),
+        let (send, _buffer) = HttpSendState::with_control(
+            None,
+            Some(ResponseByteBudget::new(64)),
             Some(Arc::clone(&signal) as Arc<dyn ApplicationFailure>),
         );
         assert!(matches!(
@@ -1230,6 +1287,7 @@ mod tests {
         let (inline_state, mut inline_buffer) = HttpSendState::new();
         assert_admitted(inline_state.push_or_forward(start_event(false)));
         assert_admitted(inline_state.push_or_forward(final_body(b"done")));
+        assert!(!inline_state.take_buffered_request());
         assert!(inline_buffer.take_ready().is_some());
         assert!(inline_buffer.take_ready().is_some());
         assert!(matches!(
@@ -1241,6 +1299,7 @@ mod tests {
         assert_admitted(stream_state.push_or_forward(start_event(false)));
         assert_admitted(stream_state.push_or_forward(body_event(b"one")));
         assert_admitted(stream_state.push_or_forward(final_body(b"done")));
+        assert!(!stream_state.take_buffered_request());
         for _ in 0..3 {
             assert!(stream_buffer.take_ready().is_some());
         }
@@ -1277,14 +1336,24 @@ mod tests {
     #[test]
     fn declared_trailers_keep_gate_open_until_final_trailers() {
         let (send_state, _send_buffer) = HttpSendState::new();
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&fired);
+        let _registration = send_state.register_finish_waiter(DisconnectWaiter::Flag(flag));
         for event in [
             start_event(true),
             final_body(b"done"),
             trailers_event(true),
             trailers_event(false),
         ] {
+            assert!(!fired.load(Ordering::SeqCst));
             assert_admitted(send_state.push_or_forward(event));
         }
+        assert!(fired.load(Ordering::SeqCst));
+        assert!(
+            send_state
+                .register_finish_waiter(DisconnectWaiter::Flag(Arc::default()))
+                .is_none()
+        );
         for event in [trailers_event(false), final_body(b"late")] {
             assert!(matches!(
                 send_state.push_or_forward(event),
@@ -1360,6 +1429,7 @@ mod tests {
             assert!(send_buffer.take_ready().is_some());
         }
         assert!(terminal.await.expect("terminal waiter joins"));
+        assert!(!send_state.take_buffered_request());
         assert!(matches!(
             send_state.push_or_forward(body_event(b"late")),
             HttpSendDisposition::Closed
@@ -1382,6 +1452,7 @@ mod tests {
         for _ in 0..3 {
             assert!(send_buffer.take_ready().is_some());
         }
+        assert!(send_state.take_buffered_request());
         assert_admitted(send_state.push_or_forward(body_event(b"still open")));
     }
 
@@ -1410,6 +1481,7 @@ mod tests {
             assert!(send_buffer.take_ready().is_some());
         }
         assert!(terminal.await.expect("terminal waiter joins"));
+        assert!(!send_state.take_buffered_request());
         for waiter in later {
             assert!(
                 !timeout(Duration::from_secs(1), waiter)
@@ -1461,20 +1533,21 @@ mod tests {
 
     #[tokio::test]
     async fn logical_close_does_not_resolve_the_request_finished_waiters() {
-        // `http.disconnect` means the exchange reached the peer, not that the
-        // application ran out of legal sends. Keeping `register_finish_waiter` on
-        // physical closure is what separates the two; collapsing the phase into
-        // the mode would fire it as soon as a terminal body was accepted.
+        // An error may close the send gate without any terminal ASGI event.
+        // In that case only driver teardown can complete the exchange.
         let (send_state, mut send_buffer) = HttpSendState::new();
         send_buffer.close_send_gate();
         assert!(send_state.is_closed(), "the gate is shut");
+        assert!(
+            send_state.take_buffered_request(),
+            "closing send admission must not retire buffered input"
+        );
 
         // Registered *after* logical closure: this is the arm that decides
         // whether `Terminal` counts as "finished". It must not.
         let fired = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&fired);
-        let _registration =
-            send_state.register_finish_waiter(move || flag.store(true, Ordering::SeqCst));
+        let _registration = send_state.register_finish_waiter(DisconnectWaiter::Flag(flag));
         assert!(
             !fired.load(Ordering::SeqCst),
             "a closed send gate is not a finished request"
@@ -1493,10 +1566,10 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancelled);
-        let first = send_state.register_finish_waiter(move || flag.store(true, Ordering::SeqCst));
+        let first = send_state.register_finish_waiter(DisconnectWaiter::Flag(flag));
         drop(first);
         let flag = Arc::clone(&active);
-        let second = send_state.register_finish_waiter(move || flag.store(true, Ordering::SeqCst));
+        let second = send_state.register_finish_waiter(DisconnectWaiter::Flag(flag));
 
         send_buffer.close_outbound();
         drop(second);
@@ -1510,9 +1583,9 @@ mod tests {
             let (send_state, mut send_buffer) = HttpSendState::new();
             let active = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&active);
-            let retained =
-                send_state.register_finish_waiter(move || flag.store(true, Ordering::SeqCst));
-            let discarded = send_state.register_finish_waiter(|| {});
+            let retained = send_state.register_finish_waiter(DisconnectWaiter::Flag(flag));
+            let discarded =
+                send_state.register_finish_waiter(DisconnectWaiter::Flag(Arc::default()));
             let barrier = Arc::new(Barrier::new(2));
             std::thread::scope(|scope| {
                 let other_barrier = Arc::clone(&barrier);
@@ -1539,7 +1612,7 @@ mod tests {
                 let other_barrier = Arc::clone(&barrier);
                 let registration = scope.spawn(move || {
                     other_barrier.wait();
-                    send_state.register_finish_waiter(move || flag.store(true, Ordering::SeqCst))
+                    send_state.register_finish_waiter(DisconnectWaiter::Flag(flag))
                 });
                 barrier.wait();
                 send_buffer.close_outbound();
@@ -1572,6 +1645,7 @@ mod tests {
         drop(send);
         drop(retained);
 
+        assert!(send_state.take_buffered_request());
         assert_admitted(send_state.push_or_forward(body_event(b"still open")));
     }
 

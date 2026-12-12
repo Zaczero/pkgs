@@ -549,6 +549,17 @@ impl ShardHandle {
     /// `call_soon_threadsafe(pump)` per empty→non-empty transition.
     pub(crate) fn push(&self, event: PumpEvent) {
         self.queue.lock().push_back(event);
+        self.notify_pump();
+    }
+
+    /// Publish an entire batch ahead of any later cancellation. The queue is
+    /// a leaf lock: do not run callbacks or enter Python while extending it.
+    /// Call `notify_pump` after releasing the caller's ordering lock.
+    pub(crate) fn enqueue_resolutions(&self, events: impl Iterator<Item = PumpEvent>) {
+        self.queue.lock().extend(events);
+    }
+
+    pub(crate) fn notify_pump(&self) {
         if !self.armed.swap(true, Ordering::AcqRel) {
             self.ring();
         }
@@ -944,6 +955,49 @@ mod tests {
     use std::sync::Arc;
 
     use super::SecondaryLoopFactory;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    fn disconnect_batch_precedes_teardown_even_before_the_doorbell() {
+        use pyo3::prelude::*;
+        use pyo3::types::PyWeakrefReference;
+
+        use super::{PumpEvent, ShardHandle, new_rust_future};
+        use crate::bridge::{DisconnectWaiter, DisconnectWaiters};
+
+        Python::initialize();
+        Python::attach(|py| {
+            let shard = ShardHandle::test_stub(py);
+            let mut waiters = DisconnectWaiters::default();
+            let future = new_rust_future(py, &shard).unwrap();
+            for _ in 0..2 {
+                waiters.insert(DisconnectWaiter::Future {
+                    shard: std::sync::Arc::downgrade(&shard),
+                    fut: PyWeakrefReference::new(future.bind(py).as_any())
+                        .unwrap()
+                        .unbind(),
+                });
+            }
+            waiters.enqueue();
+            // Simulate teardown winning the race to wake the loop. The
+            // resolutions must already be in the queue, not waiting on a ring.
+            assert!(!shard.armed.load(std::sync::atomic::Ordering::Relaxed));
+            shard
+                .armed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            shard.push(PumpEvent::CancelTask { task: py.None() });
+            waiters.notify();
+            drop(waiters);
+            let mut batch = Vec::new();
+            assert!(!shard.drain_batch(&mut batch));
+            drop(shard);
+            assert!(matches!(batch.pop(), Some(PumpEvent::Resolve { .. })));
+            assert!(matches!(batch.pop(), Some(PumpEvent::Resolve { .. })));
+            assert!(matches!(batch.pop(), Some(PumpEvent::CancelTask { .. })));
+            assert!(batch.is_empty());
+            drop(batch);
+        });
+    }
 
     #[test]
     fn module_family_selection_is_explicit_and_conservative() {

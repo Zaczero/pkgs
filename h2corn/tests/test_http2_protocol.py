@@ -232,12 +232,14 @@ def _h2_response_status(frames: list[tuple[int, int, int, bytes]]) -> int | None
     return None
 
 
-def _normal_h2_request(authority: bytes) -> list[tuple[bytes, bytes]]:
+def _normal_h2_request(
+    authority: bytes, *, method: bytes = b'GET', path: bytes = b'/'
+) -> list[tuple[bytes, bytes]]:
     return [
-        (b':method', b'GET'),
+        (b':method', method),
         (b':scheme', b'http'),
         (b':authority', authority),
-        (b':path', b'/'),
+        (b':path', path),
     ]
 
 
@@ -1181,7 +1183,27 @@ async def test_max_concurrent_stream_limit_is_enforced() -> None:
     }
 
 
+async def _queue_request_backlog(reader, writer, conn, stream_id):
+    # Fill the 32-entry channel before the response retires it. A client
+    # cannot count on sending DATA after END_STREAM: the server can stop an
+    # unfinished upload with RST_STREAM(NO_ERROR) in that same read.
+    for index in range(40):
+        conn.send_data(stream_id, b'x', end_stream=index == 39)
+    conn.ping(b'backlog!')
+    writer.write(conn.data_to_send())
+    await writer.drain()
+    while True:
+        data = await asyncio.wait_for(reader.read(65535), timeout=5)
+        assert data
+        if any(
+            isinstance(event, h2.events.PingAckReceived)
+            for event in conn.receive_data(data)
+        ):
+            return
+
+
 async def test_closed_stream_backlog_does_not_consume_concurrency_quota() -> None:
+    backlog_ready = asyncio.Event()
     release_apps = asyncio.Event()
     app_cancelled = asyncio.Event()
     second_started = asyncio.Event()
@@ -1189,10 +1211,10 @@ async def test_closed_stream_backlog_does_not_consume_concurrency_quota() -> Non
 
     async def app(scope, receive, send):
         if scope['path'] == '/first':
+            await backlog_ready.wait()
             await send({'type': 'http.response.start', 'status': 204, 'headers': []})
             await send({'type': 'http.response.body', 'body': b''})
-            # Keep the request-input receiver alive without draining it so the
-            # protocol-closed stream retains delivery backlog.
+            # The task stays alive even after the response retires its input.
             try:
                 await release_apps.wait()
             except asyncio.CancelledError:
@@ -1233,12 +1255,8 @@ async def test_closed_stream_backlog_does_not_consume_concurrency_quota() -> Non
                 (b':path', b'/first'),
             ],
         )
-        writer.write(conn.data_to_send())
-        await writer.drain()
-
-        # Force response-close-first ordering before filling the app's bounded
-        # request-input channel. More than its 32 entries is required to create
-        # the retained backlog this regression is about.
+        await _queue_request_backlog(reader, writer, conn, first)
+        backlog_ready.set()
         first_ended = False
         while not first_ended:
             data = await asyncio.wait_for(reader.read(65535), timeout=5)
@@ -1247,11 +1265,6 @@ async def test_closed_stream_backlog_does_not_consume_concurrency_quota() -> Non
                 isinstance(event, h2.events.StreamEnded) and event.stream_id == first
                 for event in conn.receive_data(data)
             )
-        for index in range(40):
-            conn.send_data(first, b'x', end_stream=index == 39)
-        writer.write(conn.data_to_send())
-        await writer.drain()
-
         second = conn.get_next_available_stream_id()
         conn.send_headers(
             second,
@@ -1323,10 +1336,12 @@ async def test_closed_stream_backlog_does_not_consume_concurrency_quota() -> Non
     assert not app_cancelled.is_set()
 
 
-async def test_keep_alive_bounds_post_response_app_with_retained_body_backlog() -> None:
+async def test_keep_alive_bounds_post_response_app_with_body_backlog() -> None:
+    backlog_ready = asyncio.Event()
     app_cancelled = asyncio.Event()
 
     async def app(scope, receive, send):
+        await backlog_ready.wait()
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
         try:
@@ -1355,9 +1370,8 @@ async def test_keep_alive_bounds_post_response_app_with_retained_body_backlog() 
                 (b':path', b'/'),
             ],
         )
-        writer.write(conn.data_to_send())
-        await writer.drain()
-
+        await _queue_request_backlog(reader, writer, conn, stream_id)
+        backlog_ready.set()
         response_ended = False
         while not response_ended:
             data = await asyncio.wait_for(reader.read(65535), timeout=2)
@@ -1367,11 +1381,6 @@ async def test_keep_alive_bounds_post_response_app_with_retained_body_backlog() 
                 and event.stream_id == stream_id
                 for event in conn.receive_data(data)
             )
-
-        for index in range(40):
-            conn.send_data(stream_id, b'x', end_stream=index == 39)
-        writer.write(conn.data_to_send())
-        await writer.drain()
 
         # The awaited cancellation alone proves keep-alive bounds the retained
         # app; probing "not yet cancelled" first would race the 0.1 s timer.
@@ -1808,6 +1817,126 @@ async def test_request_body_idle_timeout_only_resets_stalled_stream(
     assert fast_body == b'fast'
     assert b'late' not in slow_bodies
     assert slow_disconnects == [None]
+
+
+async def test_body_idle_timeout_spares_flow_controlled_final_response() -> None:
+    release = asyncio.Event()
+
+    async def app(scope, receive, send):
+        if scope['path'] == '/idle':
+            # Abandoning receive without a response must not defeat the timer.
+            del receive
+        else:
+            await send({'type': 'http.response.start', 'status': 200})
+            await send({'type': 'http.response.body', 'body': b'ok'})
+        await release.wait()
+
+    config = Config(
+        port=0,
+        lifespan='off',
+        timeout_request_body_idle=0.2,
+        timeout_h2_response_stall=10,
+    )
+    async with running_server(app, config) as server:
+        reader, writer, conn, authority = await open_h2_connection(
+            port=server_port(server), initial_window_size=0
+        )
+        try:
+            conn.send_headers(1, _normal_h2_request(authority, method=b'POST'))
+            writer.write(conn.data_to_send())
+            await writer.drain()
+            headers = await read_raw_h2_frames(
+                reader, until=lambda frame: frame[0] in (0x01, 0x03)
+            )
+            assert _h2_response_status(headers) == 200
+
+            # This later deadline is a fence for stream 1's original body
+            # deadline. Keep all DATA credit withheld until it has expired.
+            conn.send_headers(
+                3, _normal_h2_request(authority, method=b'POST', path=b'/idle')
+            )
+            writer.write(conn.data_to_send())
+            await writer.drain()
+            reset = await read_raw_h2_frames(
+                reader, until=lambda frame: frame[0] == 0x03
+            )
+            assert reset[-1] == (
+                0x03,
+                0,
+                3,
+                h2.errors.ErrorCodes.CANCEL.to_bytes(4, 'big'),
+            )
+
+            conn.increment_flow_control_window(2, stream_id=1)
+            writer.write(conn.data_to_send())
+            await writer.drain()
+            response = await _read_until_stream_end(reader)
+            assert response[-1] == (0x00, 0x01, 1, b'ok')
+            stopped = await _read_until_stream_end(reader)
+            assert stopped[-1] == (0x03, 0, 1, b'\x00' * 4)  # NO_ERROR after END_STREAM
+        finally:
+            release.set()
+            writer.close()
+            await writer.wait_closed()
+
+
+async def test_suppressed_trailers_retire_half_open_request_after_wire_end() -> None:
+    release = asyncio.Event()
+    handled = []
+    received = []
+
+    async def app(scope, receive, send):
+        handled.append(scope['method'])
+        upload = scope['method'] == 'POST'
+        await send({'type': 'http.response.start', 'status': 204, 'trailers': upload})
+        await send({'type': 'http.response.body'})
+        if upload:
+            received.append(await receive())
+            await send({'type': 'http.response.trailers', 'headers': []})
+            await release.wait()
+
+    config = Config(
+        port=0,
+        lifespan='off',
+        h2_max_concurrent_streams=1,
+        timeout_request_body_idle=None,
+    )
+    async with running_server(app, config) as server:
+        reader, writer, conn, authority = await open_h2_connection(
+            port=server_port(server)
+        )
+        try:
+            conn.send_headers(
+                1,
+                [*_normal_h2_request(authority, method=b'POST'), (b'te', b'trailers')],
+            )
+            writer.write(conn.data_to_send())
+            await writer.drain()
+            response = await _read_until_stream_end(reader)
+            assert _h2_response_status(response) == 204
+            assert response[-1][0] == 0x01  # END_STREAM on HEADERS
+
+            # ASGI still owes trailers, so input remains readable. No further
+            # client traffic or task exit should be needed to stop this upload.
+            conn.send_data(1, b'a')
+            writer.write(conn.data_to_send())
+            await writer.drain()
+            stopped = await _read_until_stream_end(reader)
+            assert stopped[-1] == (0x03, 0, 1, b'\x00' * 4)
+            assert received == [
+                {'type': 'http.request', 'body': b'a', 'more_body': True}
+            ]
+
+            conn.send_headers(3, _normal_h2_request(authority), end_stream=True)
+            writer.write(conn.data_to_send())
+            await writer.drain()
+            sibling = await _read_until_stream_end(reader, stream_id=3)
+            assert sibling[-1][0] == 0x01
+            assert handled == ['POST', 'GET']
+        finally:
+            release.set()
+            writer.close()
+            await writer.wait_closed()
 
 
 async def test_disabled_grpc_rejects_before_policy_and_keeps_h2_sibling_usable() -> (

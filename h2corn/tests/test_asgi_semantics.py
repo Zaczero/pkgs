@@ -22,6 +22,8 @@ from tests._support import (
     http1_request,
     open_h2_connection,
     read_h2_response,
+    read_http1_response,
+    read_http_request_body,
     running_server,
     server_port,
 )
@@ -578,7 +580,9 @@ async def test_receive_after_body_eof_waits_for_a_real_disconnect(
                 http1_request(port=server_port(server), request=request), timeout=10
             )
         else:
-            await asyncio.wait_for(h2_request(port=server_port(server)), timeout=10)
+            await asyncio.wait_for(
+                h2_request(port=server_port(server), body=body), timeout=10
+            )
 
     assert second['type'] == 'pending', (
         'a receive() after body EOF reported '
@@ -639,57 +643,125 @@ async def test_split_cookie_lines_reach_the_application_as_one_field(
     )
 
 
-@pytest.mark.parametrize('protocol', ['h1', 'h2'])
-@pytest.mark.parametrize('body', [b'', b'payload'], ids=['no-body', 'single-body'])
+@pytest.mark.parametrize(
+    ('protocol', 'framing'),
+    [
+        ('h1', 'none'),
+        ('h1', 'buffered'),
+        ('h1', 'fixed'),
+        ('h1', 'chunked'),
+        ('h1', 'open'),
+        ('h2', 'none'),
+        ('h2', 'complete'),
+        ('h2', 'open'),
+    ],
+)
+@pytest.mark.parametrize('unread', [False, True], ids=['pending', 'unread'])
 async def test_receive_reports_disconnect_once_the_response_is_complete(
-    protocol: str, body: bytes
+    protocol: str, framing: str, unread: bool
 ) -> None:
-    """
-    The other half of the disconnect contract.
-
-    Its sibling above pins that `http.disconnect` is *not* delivered at request
-    body EOF.  Nothing pinned that it is delivered at all, so a waiter that was
-    registered and never run would have looked exactly like correct behaviour:
-    the pending assertion stays true forever.
-    """
-    seen: dict[str, str] = {}
+    """Neither a pending nor a new receive needs a peer close or another byte."""
+    entered = asyncio.Event()
+    response_read = asyncio.Event()
+    observed = asyncio.Event()
+    seen = []
+    body = b'' if framing == 'none' else b'x'
 
     async def app(scope, receive, send):
-        if scope['type'] != 'http':
+        if scope['path'] == '/next':
+            await _respond(send, b'next')
             return
-        while True:
-            message = await receive()
-            if not message.get('more_body', False):
-                break
-        await send({'type': 'http.response.start', 'status': 200, 'headers': []})
-        await send({'type': 'http.response.body', 'body': b''})
-        try:
-            event = await asyncio.wait_for(receive(), timeout=5)
-            seen['type'] = event['type']
-        except TimeoutError:
-            seen['type'] = 'never-arrived'
+        entered.set()
+        pending = None
+        if not unread:
+            if framing == 'open':
+                assert await receive() == {
+                    'type': 'http.request',
+                    'body': body,
+                    'more_body': True,
+                }
+            else:
+                assert await read_http_request_body(receive) == body
+            pending = receive()
+        await _respond(send, b'ok')
+        # A final send ends ASGI input even before the client reads the
+        # response. Both a new call and an outstanding one must observe it.
+        seen.append(await receive() if pending is None else await pending)
+        await response_read.wait()
+        seen.append(await receive())
+        observed.set()
+
+    async def check_receives():
+        response_read.set()
+        await asyncio.wait_for(observed.wait(), timeout=5)
+        assert seen == [{'type': 'http.disconnect'}] * 2
 
     async with running_server(app, _config()) as server:
+        port = server_port(server)
         if protocol == 'h1':
-            request = (
-                b'POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n'
-                b'Content-Length: %d\r\n\r\n%s' % (len(body), body)
-                if body
-                else b'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'
-            )
-            await asyncio.wait_for(
-                http1_request(port=server_port(server), request=request), timeout=10
-            )
+            reader, writer = await asyncio.open_connection('127.0.0.1', port)
+            try:
+                head = (b'POST' if body else b'GET') + b' / HTTP/1.1\r\nHost: x\r\n'
+                if framing == 'chunked':
+                    head += b'Transfer-Encoding: chunked\r\n'
+                elif framing == 'open':
+                    head += b'Content-Length: 2\r\n'
+                elif body:
+                    head += b'Content-Length: 1\r\n'
+                writer.write(head + b'\r\n' + (body if framing == 'buffered' else b''))
+                await writer.drain()
+                if framing in ('fixed', 'chunked', 'open'):
+                    await asyncio.wait_for(entered.wait(), timeout=5)
+                    writer.write(
+                        b'1\r\nx\r\n0\r\n\r\n' if framing == 'chunked' else body
+                    )
+                    await writer.drain()
+                status, _, reply, _ = await read_http1_response(reader)
+                assert (status, reply) == (200, b'ok')
+                await check_receives()
+                # The parser still drains the rest of an unfinished upload.
+                if framing == 'open':
+                    writer.write(b'y')
+                writer.write(b'GET /next HTTP/1.1\r\nHost: x\r\n\r\n')
+                await writer.drain()
+                status, _, reply, _ = await read_http1_response(reader)
+                assert (status, reply) == (200, b'next')
+            finally:
+                writer.close()
+                await writer.wait_closed()
         else:
-            await asyncio.wait_for(
-                h2_request(port=server_port(server), body=body), timeout=10
-            )
-        # The app resolves its second receive() after the response completes.
-        for _ in range(100):
-            if seen:
-                break
-            await asyncio.sleep(0.05)
-
-    assert seen.get('type') == 'http.disconnect', (
-        f'the completed response reported {seen.get("type")!r}'
-    )
+            reader, writer, conn, authority = await open_h2_connection(port=port)
+            try:
+                target = [(b':scheme', b'http'), (b':authority', authority)]
+                conn.send_headers(
+                    1,
+                    [
+                        (b':method', b'POST' if body else b'GET'),
+                        *target,
+                        (b':path', b'/'),
+                    ],
+                    end_stream=not body,
+                )
+                if body:
+                    conn.send_data(1, body, end_stream=framing == 'complete')
+                writer.write(conn.data_to_send())
+                await writer.drain()
+                status, reply, _ = await asyncio.wait_for(
+                    read_h2_response(reader, writer, conn, 1), timeout=5
+                )
+                assert (status, reply) == (200, b'ok')
+                await check_receives()
+                conn.send_headers(
+                    3,
+                    [(b':method', b'GET'), *target, (b':path', b'/next')],
+                    end_stream=True,
+                )
+                writer.write(conn.data_to_send())
+                await writer.drain()
+                status, reply, _ = await asyncio.wait_for(
+                    read_h2_response(reader, writer, conn, 3), timeout=5
+                )
+                assert (status, reply) == (200, b'next')
+            finally:
+                writer.close()
+                await writer.wait_closed()

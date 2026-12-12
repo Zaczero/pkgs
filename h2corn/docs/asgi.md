@@ -77,11 +77,22 @@ shared, while keys added during a request stay local to that request.
 
 ## HTTP disconnects
 
+HTTP/1.1 wire chunks are not ASGI message boundaries. h2corn can combine
+buffered chunks, but delivers available body bytes before waiting for
+the next network read. Check `more_body` rather than the size of `body`
+to tell when the request ends.
+
 After the last `http.request` event, `receive()` waits until the response
 finishes or h2corn detects that the client has gone away. When the client
 disconnects, h2corn delivers `http.disconnect` to a pending `receive()` before
 canceling the application task. The task is also canceled if it is not
 waiting on `receive()`.
+
+Once the final `send()` succeeds, `receive()` returns `http.disconnect`
+even if the application has not read the entire request. This ends the
+ASGI exchange, not necessarily the connection. It does not confirm that
+the client received the bytes. Read any input you still need before
+sending the final body or promised trailers.
 
 On HTTP/1.1, a client that closes its sending half after the request, such as a
 piped `ncat` or `nc` invocation that shuts down on input EOF, is treated as
@@ -89,6 +100,16 @@ disconnected; use `ncat --no-shutdown` for scripted probes. Pipelined bytes
 belong to the next request, not to the current one. On HTTP/2, a stream reset
 disconnects only that request; closing the connection disconnects all its
 streams.
+
+## Bodyless responses
+
+On `HEAD` or `304`, `Content-Length` describes the selected representation,
+not the number of bytes sent. If your application suppresses the body,
+send the actual length when known or omit the field. An empty ASGI body
+alone does not imply a length of zero. For `pathsend`, h2corn uses the
+measured file size. If the application promised trailers on a bodyless
+response, send the trailer event as usual; h2corn consumes it without
+writing a trailer section.
 
 ## What `send()` raises
 

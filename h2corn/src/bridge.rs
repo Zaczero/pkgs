@@ -4,7 +4,7 @@ mod websocket;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::{fmt, future, ptr};
+use std::{future, ptr};
 
 use bytes::Bytes;
 use parking_lot::Mutex as SyncMutex;
@@ -32,7 +32,8 @@ use {
 use crate::async_util::{TryPush, try_push};
 use crate::bridge::http::HttpReceiveWaitGuard;
 pub(crate) use crate::bridge::http::{
-    PyHttpReceive, PyHttpSend, RequestBodyCounter, RequestInputShared,
+    DisconnectWaiter, DisconnectWaiters, PyHttpReceive, PyHttpSend, RequestBodyCounter,
+    RequestInputShared,
 };
 #[cfg(test)]
 pub(crate) use crate::bridge::websocket::WebSocketSendDisposition;
@@ -766,8 +767,8 @@ impl ReadyNone {
     }
 }
 
-/// Protocol-specific event pull. The cancel-race requeue invariant lives in
-/// [`Requeueable`], not in implementations of this trait.
+/// A receive guard covers one pull through publication or cancellation.
+/// Both pull paths must serve a returned event before consuming new input.
 pub(crate) trait EventSource: Send + pyo3::marker::Ungil + 'static {
     type Event: Send + pyo3::marker::Ungil + 'static;
 
@@ -775,8 +776,12 @@ pub(crate) trait EventSource: Send + pyo3::marker::Ungil + 'static {
 
     fn try_pull(&mut self) -> Option<Self::Event>;
 
-    fn is_retired(&self) -> bool {
-        false
+    /// Return the unpublished event to its input owner unless already retired.
+    fn requeue(&mut self, event: Self::Event);
+
+    /// If input has been retired, this event supersedes any undelivered data.
+    fn retired_event(&self) -> Option<Self::Event> {
+        None
     }
 
     /// Mark a slow-path waiter as live. Request ownership uses this to
@@ -787,70 +792,20 @@ pub(crate) trait EventSource: Send + pyo3::marker::Ungil + 'static {
     }
 }
 
-/// Wraps an [`EventSource`] with the requeued-event slot: an event consumed
-/// for a future that got cancelled before resolution (`wait_for(receive())`
-/// and friends) is handed back and must be served before any new event —
-/// the no-event-loss invariant lives here, once.
-pub(crate) struct Requeueable<S: EventSource> {
-    source: S,
-    requeued: Option<S::Event>,
-}
-
-impl<S: EventSource + fmt::Debug> fmt::Debug for Requeueable<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Requeueable")
-            .field("source", &self.source)
-            .field("requeued", &self.requeued.is_some())
-            .finish()
-    }
-}
-
-impl<S: EventSource> Requeueable<S> {
-    pub(crate) const fn new(source: S) -> Self {
-        Self {
-            source,
-            requeued: None,
-        }
-    }
-
-    fn try_next(&mut self) -> Option<S::Event> {
-        if self.source.is_retired() {
-            self.requeued = None;
-        }
-        self.requeued.take().or_else(|| self.source.try_pull())
-    }
-
-    async fn next(&mut self) -> S::Event {
-        match self.try_next() {
-            Some(event) => event,
-            None => self.source.pull().await,
-        }
-    }
-
-    fn requeue(&mut self, event: S::Event) {
-        if self.source.is_retired() {
-            return;
-        }
-        debug_assert!(self.requeued.is_none(), "at most one receive in flight");
-        self.requeued = Some(event);
-    }
-
-    fn wait_signal(&self) -> Option<Arc<RequestInputShared>> {
-        self.source.wait_signal()
-    }
-}
-
 /// Resolve payload for a consumed receive event: convert on the loop thread,
 /// or give the event back after a cancellation race.
 struct ReceiveResolve<S: EventSource> {
     event: S::Event,
-    guard: OwnedMutexGuard<Requeueable<S>>,
+    guard: OwnedMutexGuard<S>,
     build_event: fn(Python<'_>, &S::Event) -> PyResult<Py<PyAny>>,
 }
 
 impl<S: EventSource> ResolveOp for ReceiveResolve<S> {
     fn convert(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        (self.build_event)(py, &self.event)
+        // The worker can pull data just before retirement but the loop may
+        // not run until afterwards. The original event still owns its credit.
+        let terminal = self.guard.retired_event();
+        (self.build_event)(py, terminal.as_ref().unwrap_or(&self.event))
     }
 
     fn requeue(self: Box<Self>) {
@@ -901,7 +856,7 @@ impl ReceiveWaiterQueue {
 }
 
 struct ReceiveDriverShared<S: EventSource> {
-    source: Arc<Mutex<Requeueable<S>>>,
+    source: Arc<Mutex<S>>,
     waiter: SyncMutex<ReceiveWaiterQueue>,
     wake: Notify,
     cancel_notify: Notify,
@@ -936,7 +891,7 @@ impl<S: EventSource> ReceiveDriver<S> {
     pub(crate) fn new(source: S) -> Self {
         Self {
             shared: Arc::new(ReceiveDriverShared {
-                source: Arc::new(Mutex::new(Requeueable::new(source))),
+                source: Arc::new(Mutex::new(source)),
                 waiter: SyncMutex::new(ReceiveWaiterQueue::default()),
                 wake: Notify::new(),
                 cancel_notify: Notify::new(),
@@ -1006,7 +961,7 @@ async fn run_receive_worker<S: EventSource>(
                 let mut guard = Arc::clone(&shared.source).lock_owned().await;
                 let wait_guard =
                     wait_guard.or_else(|| guard.wait_signal().map(|signal| signal.begin_wait()));
-                let event = guard.next().await;
+                let event = guard.pull().await;
                 let payload = ResolvePayload::Op(Box::new(ReceiveResolve {
                     event,
                     guard,
@@ -1073,7 +1028,7 @@ where
 {
     let wait_signal = if let Ok(mut guard) = driver.shared.source.try_lock() {
         if driver.shared.waiter.lock().is_idle()
-            && let Some(event) = guard.try_next()
+            && let Some(event) = guard.try_pull()
         {
             return ready_awaitable(py, build_event(py, &event)?);
         }

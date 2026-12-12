@@ -1,4 +1,6 @@
-use crate::bridge::HttpOutboundEvent;
+use std::sync::Arc;
+
+use crate::bridge::{HttpOutboundEvent, RequestInputShared};
 use crate::error::H2CornError;
 use crate::http::app::{AdmittedHttpOutboundEvent, HttpSendBuffer, HttpSendState};
 use crate::http::response::actions::{ResponseAction, ResponseActions};
@@ -8,8 +10,11 @@ pub(crate) trait HttpResponseTransport {
 
     /// HTTP/1 has no cross-stream body backlog. HTTP/2 overrides this with a
     /// connection-wide byte ledger before the ASGI callable is constructed.
-    fn new_http_send_state(&self) -> (HttpSendState, HttpSendBuffer) {
-        HttpSendState::unbounded()
+    fn new_http_send_state(
+        &self,
+        input: Option<Arc<RequestInputShared>>,
+    ) -> (HttpSendState, HttpSendBuffer) {
+        HttpSendState::with_control(input, None, None)
     }
 
     /// Charge an event that did not come through `HttpSendState` to the

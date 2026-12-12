@@ -1,5 +1,6 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -24,27 +25,32 @@ const HTTP_RECEIVE_COALESCE_MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 struct HttpReceiveState {
-    input: HttpReceiveInput,
     disconnect: Arc<RequestInputShared>,
-}
-
-#[derive(Debug)]
-enum HttpReceiveInput {
-    Open,
-    Disconnected,
 }
 
 #[derive(Debug, Default)]
 struct HttpInputQueue {
-    receiver: Option<mpsc::Receiver<StreamInput>>,
+    // A cancelled delivery precedes even the lookahead saved by coalescing.
+    // Allocate its storage only when cancellation wins the delivery race.
+    requeued: Option<Box<HttpInboundEvent>>,
     pending: Option<StreamInput>,
-    waker: Option<std::task::Waker>,
+    receiver: Option<mpsc::Receiver<StreamInput>>,
+    waker: Option<Waker>,
+    response_waker: Option<Waker>,
+}
+
+// Zero is open. Finishing the response always retires delivery, but not vice versa.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum InputClosure {
+    Retired = 1,
+    ResponseFinished = 2,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct RequestInputShared {
     input: Mutex<HttpInputQueue>,
-    retired: AtomicBool,
+    closure: AtomicU8,
     app_started: OnceLock<()>,
     started: AtomicU64,
     queued: AtomicU64,
@@ -62,27 +68,71 @@ pub(crate) struct RequestBodyCounter {
 impl RequestInputShared {
     fn bind_input(&self, receiver: mpsc::Receiver<StreamInput>) {
         let mut input = self.input.lock();
-        if !self.retired.load(Ordering::Acquire) {
+        if !self.is_retired() {
             input.receiver = Some(receiver);
         }
     }
 
     pub(crate) fn retire(&self) {
-        self.retired.store(true, Ordering::Release);
+        self.close_input(InputClosure::Retired);
+    }
+
+    /// Dropping `receive` alone retires delivery, but does not complete the
+    /// ASGI response or release a half-open HTTP/2 request from its deadline.
+    pub(crate) fn finish_response(&self) {
+        self.close_input(InputClosure::ResponseFinished);
+    }
+
+    fn close_input(&self, target: InputClosure) {
+        if self.closure.load(Ordering::Acquire) >= target as u8 {
+            return;
+        }
         let mut input = self.input.lock();
+        // All writers hold this lock. Recheck so a retire that waited for
+        // a competing finish cannot move the state backwards.
+        if self.closure.load(Ordering::Relaxed) >= target as u8 {
+            return;
+        }
+        let response_waker = match target {
+            InputClosure::Retired => None,
+            InputClosure::ResponseFinished => input.response_waker.take(),
+        };
         let receiver = input.receiver.take();
         let pending = input.pending.take();
+        let requeued = input.requeued.take();
         let waker = input.waker.take();
+        // Publish only after detaching every owner. Return credit and wake
+        // waiters outside the lock, even if the app keeps receive alive.
+        self.closure.store(target as u8, Ordering::Release);
         drop(input);
+        drop(requeued);
         drop(pending);
         drop(receiver);
         if let Some(waker) = waker {
             waker.wake();
         }
+        if let Some(waker) = response_waker {
+            waker.wake();
+        }
+    }
+
+    pub(crate) fn response_finished(&self) -> bool {
+        self.closure.load(Ordering::Acquire) == InputClosure::ResponseFinished as u8
+    }
+
+    /// Only the HTTP/2 connection owner waits, and only if its END_STREAM
+    /// preceded the final ASGI send (e.g. suppressed response trailers).
+    pub(crate) fn poll_response_finished(&self, cx: &Context<'_>) -> Poll<()> {
+        let mut input = self.input.lock();
+        if self.response_finished() {
+            return Poll::Ready(());
+        }
+        register_waiter(&mut input.response_waker, cx.waker());
+        Poll::Pending
     }
 
     fn is_retired(&self) -> bool {
-        self.retired.load(Ordering::Acquire)
+        self.closure.load(Ordering::Acquire) >= InputClosure::Retired as u8
     }
 
     pub(crate) fn mark_app_started(&self) {
@@ -122,6 +172,14 @@ impl RequestInputShared {
             signal: Arc::clone(self),
             ticket,
         }
+    }
+}
+
+fn register_waiter(slot: &mut Option<Waker>, current: &Waker) {
+    if let Some(waker) = slot {
+        waker.clone_from(current);
+    } else {
+        *slot = Some(current.clone());
     }
 }
 
@@ -174,14 +232,9 @@ impl Drop for HttpReceiveWaitGuard {
 }
 
 enum HttpReceiveKind {
-    /// The body is known up front, so there is no channel to await. `finished`
-    /// carries the request's terminal signal instead, so a second `receive()`
-    /// waits for the response to complete or the peer to leave — the same
-    /// thing the streaming kind learns from its channel closing.
-    NoBody {
-        delivered: AtomicBool,
-        finished: HttpSendState,
-    },
+    /// There is no channel for a known body. The send owner instead retires
+    /// its one request event and wakes any receivers waiting beyond EOF.
+    NoBody(HttpSendState),
     Single {
         body: Mutex<Option<Bytes>>,
         finished: HttpSendState,
@@ -248,12 +301,41 @@ impl HttpReceiveState {
         }
     }
 
-    fn map_input(&mut self, input: Option<StreamInput>) -> HttpInboundEvent {
-        match input {
-            Some(StreamInput::Data { body, credit }) => HttpInboundEvent::Request {
-                body,
-                more_body: true,
-                credit,
+    // The synchronous path never registers a waiter. A worker poll holds the
+    // same lock through registration or coalescing, but not through retire().
+    fn next_event(&self, cx: Option<&mut Context<'_>>) -> Option<HttpInboundEvent> {
+        if let Some(terminal) = self.retired_event() {
+            return Some(terminal);
+        }
+        let mut queue = self.disconnect.input.lock();
+        if let Some(event) = queue.requeued.take() {
+            return Some(*event);
+        }
+        let input = if let Some(pending) = queue.pending.take() {
+            Some(pending)
+        } else {
+            match (queue.receiver.as_mut(), cx) {
+                (Some(receiver), Some(cx)) => match receiver.poll_recv(cx) {
+                    Poll::Ready(input) => {
+                        queue.waker = None;
+                        input
+                    },
+                    Poll::Pending => {
+                        register_waiter(&mut queue.waker, cx.waker());
+                        return None;
+                    },
+                },
+                (Some(receiver), None) => match receiver.try_recv() {
+                    Ok(input) => Some(input),
+                    Err(TryRecvError::Empty) => return None,
+                    Err(TryRecvError::Disconnected) => None,
+                },
+                (None, _) => None,
+            }
+        };
+        Some(match input {
+            Some(StreamInput::Data { body, credit }) => {
+                Self::coalesce_data_locked(&mut queue, body, credit)
             },
             Some(StreamInput::BufferedData { body, credit }) => HttpInboundEvent::Request {
                 body: body.freeze(),
@@ -275,15 +357,11 @@ impl HttpReceiveState {
                 credit: None,
             },
             Some(StreamInput::Reset(_)) | None => {
-                // Dropping the receiver here releases queued body owners and
-                // their HTTP/2 credits immediately. A separate boolean left
-                // an unreachable "disconnected but still retaining input"
-                // state until the Python receive object itself was dropped.
-                self.input = HttpReceiveInput::Disconnected;
+                drop(queue);
                 self.disconnect.retire();
                 HttpInboundEvent::HttpDisconnect
             },
-        }
+        })
     }
 }
 
@@ -296,63 +374,33 @@ impl Drop for HttpReceiveState {
 impl EventSource for HttpReceiveState {
     type Event = HttpInboundEvent;
 
+    fn requeue(&mut self, event: Self::Event) {
+        // Retirement either takes this event with the receiver or has
+        // already won. Never install a credit after the queue is drained.
+        let mut queue = self.disconnect.input.lock();
+        if !self.disconnect.is_retired() {
+            debug_assert!(queue.requeued.is_none(), "at most one receive in flight");
+            queue.requeued = Some(Box::new(event));
+        }
+    }
+
     fn try_pull(&mut self) -> Option<Self::Event> {
-        let input = match &mut self.input {
-            HttpReceiveInput::Disconnected => return Some(HttpInboundEvent::HttpDisconnect),
-            HttpReceiveInput::Open => {
-                let mut queue = self.disconnect.input.lock();
-                let first = if let Some(pending) = queue.pending.take() {
-                    Some(pending)
-                } else {
-                    match queue.receiver.as_mut().map(mpsc::Receiver::try_recv) {
-                        Some(Ok(input)) => Some(input),
-                        Some(Err(TryRecvError::Empty)) => return None,
-                        None | Some(Err(TryRecvError::Disconnected)) => None,
-                    }
-                };
-                if let Some(StreamInput::Data { body, credit }) = first {
-                    return Some(Self::coalesce_data_locked(&mut queue, body, credit));
-                }
-                first
-            },
-        };
-        Some(self.map_input(input))
+        self.next_event(None)
     }
 
     async fn pull(&mut self) -> Self::Event {
-        let input = match &mut self.input {
-            HttpReceiveInput::Disconnected => return HttpInboundEvent::HttpDisconnect,
-            HttpReceiveInput::Open => {
-                std::future::poll_fn(|cx| {
-                    let mut input = self.disconnect.input.lock();
-                    if let Some(pending) = input.pending.take() {
-                        return std::task::Poll::Ready(Some(pending));
-                    }
-                    let Some(receiver) = &mut input.receiver else {
-                        return std::task::Poll::Ready(None);
-                    };
-                    let result = receiver.poll_recv(cx);
-                    if result.is_pending() {
-                        input.waker = Some(cx.waker().clone());
-                    }
-                    result
-                })
-                .await
-            },
-        };
-        if let Some(StreamInput::Data { body, credit }) = input {
-            let mut queue = self.disconnect.input.lock();
-            return Self::coalesce_data_locked(&mut queue, body, credit);
-        }
-        self.map_input(input)
+        std::future::poll_fn(|cx| self.next_event(Some(cx)).map_or(Poll::Pending, Poll::Ready))
+            .await
     }
 
     fn wait_signal(&self) -> Option<Arc<RequestInputShared>> {
         Some(Arc::clone(&self.disconnect))
     }
 
-    fn is_retired(&self) -> bool {
-        self.disconnect.is_retired()
+    fn retired_event(&self) -> Option<Self::Event> {
+        self.disconnect
+            .is_retired()
+            .then_some(HttpInboundEvent::HttpDisconnect)
     }
 }
 
@@ -366,10 +414,7 @@ impl PyHttpReceive {
     pub(crate) fn new_no_body(shard: &Shard, finished: HttpSendState) -> Self {
         Self {
             shard: Arc::downgrade(shard),
-            kind: HttpReceiveKind::NoBody {
-                delivered: AtomicBool::new(false),
-                finished,
-            },
+            kind: HttpReceiveKind::NoBody(finished),
         }
     }
 
@@ -381,10 +426,7 @@ impl PyHttpReceive {
         disconnect.bind_input(rx);
         Self {
             shard: Arc::downgrade(shard),
-            kind: HttpReceiveKind::Stream(ReceiveDriver::new(HttpReceiveState {
-                input: HttpReceiveInput::Open,
-                disconnect,
-            })),
+            kind: HttpReceiveKind::Stream(ReceiveDriver::new(HttpReceiveState { disconnect })),
         }
     }
 
@@ -403,13 +445,16 @@ impl PyHttpReceive {
 mod tests {
     use std::num::NonZeroU32;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
 
     use bytes::{Bytes, BytesMut};
-    use tokio::sync::mpsc;
+    use pyo3::prelude::*;
+    use tokio::sync::{Mutex, mpsc};
 
-    use super::{
-        EventSource as _, HttpInboundEvent, HttpReceiveInput, HttpReceiveState, RequestInputShared,
+    use super::{EventSource as _, HttpInboundEvent, HttpReceiveState, RequestInputShared};
+    use crate::bridge::{
+        ReceiveResolve, ResolveOp as _, build_http_inbound_event, build_http_inbound_event_ref,
     };
     use crate::h2::frame::{ErrorCode, StreamId};
     use crate::runtime::{H2InputCreditQueue, StreamInput};
@@ -417,10 +462,78 @@ mod tests {
     fn receive_state(rx: mpsc::Receiver<StreamInput>) -> HttpReceiveState {
         let disconnect = Arc::new(RequestInputShared::default());
         disconnect.bind_input(rx);
-        HttpReceiveState {
-            input: HttpReceiveInput::Open,
-            disconnect,
+        HttpReceiveState { disconnect }
+    }
+
+    fn assert_released(flow: &H2InputCreditQueue, stream_id: StreamId, bytes: u32) {
+        assert!(flow.has_pending(), "release must notify the connection");
+        let mut released = Vec::new();
+        flow.drain_into(&mut released);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].stream_id, stream_id);
+        assert_eq!(released[0].bytes.get(), bytes);
+    }
+
+    #[derive(Default)]
+    struct Observer(AtomicBool);
+    impl Wake for Observer {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
         }
+    }
+
+    #[rstest::rstest]
+    #[case::still_waiting(false)]
+    #[case::data_received(true)]
+    fn response_finish_wakes_only_a_pending_receive(#[case] data_received: bool) {
+        let (tx, rx) = mpsc::channel(1);
+        let mut state = receive_state(rx);
+        let signal = Arc::clone(&state.disconnect);
+        let observer = Arc::new(Observer::default());
+        let waker = Waker::from(Arc::clone(&observer));
+        let mut cx = Context::from_waker(&waker);
+        let mut pull = std::pin::pin!(state.pull());
+        assert!(
+            pull.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(pull.as_mut().poll(&mut cx).is_pending());
+        if data_received {
+            tx.try_send(StreamInput::data(Bytes::from_static(b"x")))
+                .unwrap();
+            assert!(observer.0.swap(false, Ordering::Relaxed));
+            assert!(matches!(
+                pull.as_mut().poll(&mut cx),
+                Poll::Ready(HttpInboundEvent::Request { .. })
+            ));
+        }
+        signal.finish_response();
+        assert_eq!(observer.0.load(Ordering::Relaxed), !data_received);
+        if !data_received {
+            assert!(matches!(
+                pull.as_mut().poll(&mut cx),
+                Poll::Ready(HttpInboundEvent::HttpDisconnect)
+            ));
+        }
+    }
+
+    #[test]
+    fn response_wait_survives_receive_drop_and_releases_the_observer() {
+        let input = RequestInputShared::default();
+        let observer = Arc::new(Observer::default());
+        let waker = Waker::from(Arc::clone(&observer));
+        let cx = Context::from_waker(&waker);
+        assert!(input.poll_response_finished(&cx).is_pending());
+        input.retire();
+        assert!(!observer.0.load(Ordering::Relaxed));
+        assert!(!input.response_finished());
+        input.finish_response();
+        input.retire();
+        assert!(observer.0.load(Ordering::Relaxed));
+        assert!(input.poll_response_finished(&cx).is_ready());
+        drop(waker);
+        assert_eq!(Arc::strong_count(&observer), 1);
     }
 
     #[test]
@@ -460,12 +573,7 @@ mod tests {
         assert_eq!(body.as_ref(), b"coalesced-body");
         assert!(!flow.has_pending(), "mapping retains the receive credit");
         drop(credit);
-
-        let mut released = Vec::new();
-        flow.drain_into(&mut released);
-        assert_eq!(released.len(), 1);
-        assert_eq!(released[0].stream_id, stream_id);
-        assert_eq!(released[0].bytes.get(), 14);
+        assert_released(&flow, stream_id, 14);
     }
 
     #[test]
@@ -498,12 +606,7 @@ mod tests {
         assert_eq!(bodies[1].as_ref(), b"body");
         assert!(!flow.has_pending(), "mapping retains the receive credit");
         drop(credit);
-
-        let mut released = Vec::new();
-        flow.drain_into(&mut released);
-        assert_eq!(released.len(), 1);
-        assert_eq!(released[0].stream_id, stream_id);
-        assert_eq!(released[0].bytes.get(), 14);
+        assert_released(&flow, stream_id, 14);
     }
 
     #[test]
@@ -522,46 +625,180 @@ mod tests {
             tx.is_closed(),
             "terminal input must drop the receiver immediately"
         );
-        assert!(matches!(state.input, HttpReceiveInput::Disconnected));
+        assert!(state.disconnect.is_retired());
     }
 
     #[test]
-    fn input_retirement_releases_queued_and_compensated_credit_once() {
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    fn cancelled_receive_requeue_retains_h2_credit_until_conversion() {
+        let flow = Arc::new(H2InputCreditQueue::default());
+        let stream_id = StreamId::new(1).unwrap();
+        let (tx, rx) = mpsc::channel(2);
+        tx.try_send(StreamInput::h2_data(
+            Bytes::from_static(b"body"),
+            flow.credit(stream_id, NonZeroU32::new(4).unwrap()),
+        ))
+        .unwrap();
+        tx.try_send(StreamInput::EndStream).unwrap();
+        let mut state = receive_state(rx);
+        let event = state.try_pull().unwrap();
+        state.requeue(event);
+        assert!(!flow.has_pending(), "requeue must retain receive credit");
+
+        let event = state
+            .try_pull()
+            .expect("replay precedes coalescing lookahead");
+        assert!(
+            !flow.has_pending(),
+            "pulling alone must retain receive credit"
+        );
+        Python::initialize();
+        Python::attach(|py| build_http_inbound_event(py, event)).expect("event converts");
+        assert_released(&flow, stream_id, 4);
+        assert!(matches!(
+            state.try_pull(),
+            Some(HttpInboundEvent::Request {
+                more_body: false,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the guard must span conversion and a competing receive until requeue consumes it"
+    )]
+    async fn cancelled_in_flight_receive_requeues_before_a_concurrent_waiter() {
+        let flow = Arc::new(H2InputCreditQueue::default());
+        let stream_id = StreamId::new(1).unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(StreamInput::h2_data(
+            Bytes::from_static(b"first"),
+            flow.credit(stream_id, NonZeroU32::new(5).unwrap()),
+        ))
+        .unwrap();
+        let state = Arc::new(Mutex::new(receive_state(rx)));
+        let mut guard = Arc::clone(&state).lock_owned().await;
+        let resolution = Box::new(ReceiveResolve {
+            event: guard.pull().await,
+            guard,
+            build_event: build_http_inbound_event_ref,
+        });
+        assert!(!flow.has_pending(), "consumption alone retains H2 credit");
+        Python::initialize();
+        Python::attach(|py| resolution.convert(py)).expect("event converts before publication");
+        assert!(
+            !flow.has_pending(),
+            "unpublished conversion retains H2 credit"
+        );
+
+        tx.try_send(StreamInput::data(Bytes::from_static(b"second")))
+            .unwrap();
+        let mut waiter = std::pin::pin!(async { state.lock().await.pull().await });
+        assert!(
+            waiter
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(tx.capacity(), 0, "the next event remains queued");
+
+        // Cancellation wins after conversion but before the loop publishes it.
+        resolution.requeue();
+        let first = waiter.await;
+        assert_eq!(tx.capacity(), 0, "replay did not consume the next event");
+        let HttpInboundEvent::Request { body, .. } = &first else {
+            panic!("the first request event is preserved")
+        };
+        assert_eq!(body.as_ref(), b"first");
+        assert!(!flow.has_pending(), "requeue still retains H2 credit");
+        Python::attach(|py| build_http_inbound_event(py, first))
+            .expect("the requeued event converts");
+        assert_released(&flow, stream_id, 5);
+        assert!(matches!(
+            state.lock().await.try_pull(),
+            Some(HttpInboundEvent::Request { body, .. }) if body.as_ref() == b"second"
+        ));
+        assert!(!flow.has_pending());
+    }
+
+    #[rstest::rstest]
+    #[case::cancel_before_retire(true)]
+    #[case::cancel_after_retire(false)]
+    fn input_retirement_releases_queued_and_compensated_credit_once(#[case] cancel_first: bool) {
         let flow = Arc::new(H2InputCreditQueue::default());
         let id = StreamId::new(1).unwrap();
-        let (tx, rx) = mpsc::channel(2);
-        for body in [b"first".as_slice(), b"second".as_slice()] {
+        let (tx, rx) = mpsc::channel(1);
+        let send = |body: &'static [u8]| {
             tx.try_send(StreamInput::h2_data(
-                Bytes::copy_from_slice(body),
+                Bytes::from_static(body),
                 flow.credit(id, NonZeroU32::new(body.len() as u32).unwrap()),
             ))
             .unwrap();
+        };
+        let mut source = receive_state(rx);
+        let signal = Arc::clone(&source.disconnect);
+        send(b"first");
+        let raw = source.try_pull().unwrap();
+        send(b"second"); // Still queued, not coalesced with the first event.
+        if cancel_first {
+            source.requeue(raw);
+            assert!(!flow.has_pending());
+            signal.retire();
+        } else {
+            signal.retire();
+            source.requeue(raw);
         }
-        let state = receive_state(rx);
-        let signal = Arc::clone(&state.disconnect);
-        let mut source = crate::bridge::Requeueable::new(state);
-        let raw = source.try_next().unwrap();
-        assert!(!flow.has_pending());
-        signal.retire();
         assert!(tx.is_closed());
-        source.requeue(raw);
+
+        // The application can keep receive alive without ever calling it again.
+        assert_released(&flow, id, 11);
         signal.retire();
         assert!(matches!(
-            source.try_next(),
+            source.try_pull(),
             Some(HttpInboundEvent::HttpDisconnect)
         ));
-        let mut released = Vec::new();
-        flow.drain_into(&mut released);
-        assert_eq!(
-            released
-                .iter()
-                .map(|credit| credit.bytes.get())
-                .sum::<u32>(),
-            11
-        );
-        released.clear();
-        flow.drain_into(&mut released);
-        assert!(released.is_empty());
+        drop(source);
+        assert!(!flow.has_pending());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    fn retirement_supersedes_body_awaiting_pump_delivery() {
+        let flow = Arc::new(H2InputCreditQueue::default());
+        let stream_id = StreamId::new(1).unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(StreamInput::h2_data(
+            Bytes::from_static(b"x"),
+            flow.credit(stream_id, NonZeroU32::MIN),
+        ))
+        .unwrap();
+        let state = receive_state(rx);
+        let signal = Arc::clone(&state.disconnect);
+        let delivery = {
+            let mut guard = Arc::new(Mutex::new(state)).try_lock_owned().unwrap();
+            ReceiveResolve {
+                event: guard.try_pull().unwrap(),
+                guard,
+                build_event: build_http_inbound_event_ref,
+            }
+        };
+        signal.retire();
+        Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
+            let event = delivery.convert(py)?;
+            assert_eq!(
+                event.bind(py).get_item("type")?.extract::<String>()?,
+                "http.disconnect"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(!flow.has_pending());
+        drop(delivery);
+        assert_released(&flow, stream_id, 1);
     }
 
     #[test]
@@ -645,29 +882,13 @@ mod tests {
 #[pymethods]
 impl PyHttpReceive {
     fn __call__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let event = match &self.kind {
-            HttpReceiveKind::NoBody {
-                delivered,
-                finished,
-            } => {
-                if delivered.swap(true, Ordering::Relaxed) {
-                    return disconnect_when_finished(py, &self.shard, finished);
-                }
-                HttpInboundEvent::Request {
-                    body: Bytes::new(),
-                    more_body: false,
-                    credit: None,
-                }
-            },
+        let (body, finished) = match &self.kind {
+            HttpReceiveKind::NoBody(finished) => (Bytes::new(), finished),
             HttpReceiveKind::Single { body, finished } => {
                 let Some(body) = body.lock().take() else {
                     return disconnect_when_finished(py, &self.shard, finished);
                 };
-                HttpInboundEvent::Request {
-                    body,
-                    more_body: false,
-                    credit: None,
-                }
+                (body, finished)
             },
             HttpReceiveKind::Stream(state) => {
                 return receive_or_await(
@@ -678,6 +899,14 @@ impl PyHttpReceive {
                     || HttpInboundEvent::HttpDisconnect,
                 );
             },
+        };
+        if !finished.take_buffered_request() {
+            return disconnect_when_finished(py, &self.shard, finished);
+        }
+        let event = HttpInboundEvent::Request {
+            body,
+            more_body: false,
+            credit: None,
         };
         ready_awaitable(py, build_http_inbound_event(py, event)?)
     }
@@ -744,7 +973,7 @@ impl PyHttpSend {
 
 /// A `receive()` made after the request body is exhausted.
 ///
-/// ASGI sends `http.disconnect` when the response has been fully sent or the
+/// ASGI sends `http.disconnect` after the final ASGI send or when the
 /// client goes away — never merely because the body ran out. Answering at body
 /// EOF told an application watching for a departed peer that it had one.
 fn disconnect_when_finished<'py>(
@@ -763,16 +992,9 @@ fn disconnect_when_finished<'py>(
     };
     let fut = new_rust_future(py, &shard)?;
     let waiter_fut = PyWeakrefReference::new(fut.bind(py).as_any())?.unbind();
-    let waiter_shard = Arc::downgrade(&shard);
-    let Some(registration) = finished.register_finish_waiter(move || {
-        if let Some(shard) = waiter_shard.upgrade() {
-            shard.push(PumpEvent::Resolve {
-                fut: waiter_fut,
-                payload: ResolvePayload::Simple(Box::new(|py| {
-                    build_http_inbound_event(py, HttpInboundEvent::HttpDisconnect)
-                })),
-            });
-        }
+    let Some(registration) = finished.register_finish_waiter(DisconnectWaiter::Future {
+        shard: Arc::downgrade(&shard),
+        fut: waiter_fut,
     }) else {
         // A shard may still have owners after its pump has detached. Once
         // the exchange is finished no pump turn is needed or guaranteed.
@@ -780,4 +1002,77 @@ fn disconnect_when_finished<'py>(
     };
     fut.get().set_finished_registration(registration);
     Ok(fut.into_bound(py).into_any())
+}
+
+/// Every buffered receive for one request belongs to the same loop. Only
+/// pending post-EOF receives need a registration, never a bodyless GET itself.
+pub(crate) enum DisconnectWaiter {
+    Future {
+        shard: WeakShard,
+        fut: Py<PyWeakrefReference>,
+    },
+    #[cfg(test)]
+    Flag(Arc<std::sync::atomic::AtomicBool>),
+}
+
+#[derive(Default)]
+pub(crate) struct DisconnectWaiters {
+    slots: std::collections::BTreeMap<usize, DisconnectWaiter>,
+    next: usize,
+    notify: Option<Shard>,
+}
+
+impl DisconnectWaiters {
+    pub(crate) fn insert(&mut self, waiter: DisconnectWaiter) -> usize {
+        loop {
+            let slot = self.next;
+            self.next = slot.wrapping_add(1);
+            if let std::collections::btree_map::Entry::Vacant(entry) = self.slots.entry(slot) {
+                entry.insert(waiter);
+                return slot;
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, slot: usize) -> Option<DisconnectWaiter> {
+        self.slots.remove(&slot)
+    }
+
+    /// Order disconnect ahead of task cancellation while the send lock still
+    /// excludes driver teardown. Never ring the Windows doorbell or drop a
+    /// Python reference here, including when the loop has already gone away.
+    pub(crate) fn enqueue(&mut self) {
+        #[cfg(test)]
+        for waiter in self.slots.values() {
+            if let DisconnectWaiter::Flag(flag) = waiter {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        let Some((_, DisconnectWaiter::Future { shard, .. })) = self.slots.first_key_value() else {
+            return;
+        };
+        let Some(shard) = shard.upgrade() else { return };
+        shard.enqueue_resolutions(std::mem::take(&mut self.slots).into_values().map(|waiter| {
+            let fut = match waiter {
+                DisconnectWaiter::Future { fut, .. } => fut,
+                #[cfg(test)]
+                DisconnectWaiter::Flag(_) => {
+                    unreachable!("test waiters do not share live requests")
+                },
+            };
+            PumpEvent::Resolve {
+                fut,
+                payload: ResolvePayload::Simple(Box::new(|py| {
+                    build_http_inbound_event(py, HttpInboundEvent::HttpDisconnect)
+                })),
+            }
+        }));
+        self.notify = Some(shard);
+    }
+
+    pub(crate) fn notify(&self) {
+        if let Some(shard) = &self.notify {
+            shard.notify_pump();
+        }
+    }
 }
