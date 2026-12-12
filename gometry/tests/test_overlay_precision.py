@@ -18,6 +18,18 @@ def test_aligned_endpoints_still_reconstruct_an_off_grid_crossing() -> None:
         assert (hit.x, hit.y) == (2.0, 2.0)
 
 
+def test_tile_tip_retains_an_exact_half_cell_turn_in_batch() -> None:
+    tip = gm.Polygon([(1, 3), (3, 1), (1, 2)])
+    box = gm.box(2, -8, 4, 4)
+    expected = gm.Polygon([(2, 2), (3, 1), (3, 2)])
+    assert tip.is_valid and gm.intersection(tip, box).area == 0.25
+    rows = gm.GeometryArray([None, tip, tip.reverse()])
+    result = gm.intersection(rows, box, grid_size=1)
+    assert result[0] is None
+    for hit in [result[1], result[2], gm.intersection_all([box, tip], grid_size=1)]:
+        assert hit.is_valid and hit.area == 0.5 and gm.equals(hit, expected)
+
+
 def test_joint_reconstruction_induces_a_contact_not_found_by_separate_rounding() -> (
     None
 ):

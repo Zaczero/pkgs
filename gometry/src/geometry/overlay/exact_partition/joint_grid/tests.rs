@@ -964,6 +964,180 @@ fn tip_recovery_does_not_subdivide_a_remote_axial_wall() {
 }
 
 #[test]
+fn forced_tip_turn_shares_the_wall_and_preserves_both_lobes() {
+    let parse = |wkt| crate::io::parse_wkt(wkt).unwrap();
+    let grid = PlanarGrid::new((1., 1.), (0., 0.));
+    let inside = parse("POLYGON((1 1,2 1,2 2,1 1))").normalize().unwrap();
+    let outside = parse("POLYGON((2 2,3 2,3 3,2 2))").normalize().unwrap();
+    // Unlike the falling tip, the diagonal here has no intermediate
+    // literal. The other arm can turn only at (2,1), on the wall.
+    for (tip, wall, area) in [
+        (
+            "POLYGON((3 3,1 1,3 2,3 3))",
+            "POLYGON((2 0,0 0,0 4,2 4,2 0))",
+            8.,
+        ),
+        (
+            "POLYGON((3 3,3 2,1 1,3 3))",
+            "POLYGON((2 -8,2 4,0 4,0 -8,2 -8))",
+            24.,
+        ),
+    ] {
+        let (tip, wall) = (parse(tip), parse(wall));
+        let run = |pair: [&Shape; 2], op| {
+            LITERAL_STEPS.with(|n| n.set(0));
+            let result = overlay(&pair, grid, op, CoordinateAxes::XY)
+                .unwrap()
+                .unwrap();
+            assert!(LITERAL_STEPS.with(std::cell::Cell::get) < 32);
+            result.normalize().unwrap()
+        };
+        for pair in [[&tip, &wall], [&wall, &tip]] {
+            assert_eq!(run(pair, OverlayOp::Intersection), inside);
+            assert!(same_topological_coordinate(
+                run(pair, OverlayOp::Union).area(),
+                area + 0.5
+            ));
+            assert!(same_topological_coordinate(
+                run(pair, OverlayOp::SymmetricDifference).area(),
+                area
+            ));
+        }
+        assert_eq!(run([&tip, &wall], OverlayOp::Difference), outside);
+        assert!(same_topological_coordinate(
+            run([&wall, &tip], OverlayOp::Difference).area(),
+            area - 0.5
+        ));
+    }
+}
+
+#[test]
+fn separate_tip_turns_keep_distinct_wall_contacts() {
+    let parse = |wkt| crate::io::parse_wkt(wkt).unwrap();
+    let tips = parse("MULTIPOLYGON(((3 3,1 1,3 2,3 3)),((3 7,1 5,3 6,3 7)))");
+    let wall = parse("LINESTRING(2 0,2 8)");
+    let expected = parse("MULTILINESTRING((2 1,2 2),(2 5,2 6))")
+        .normalize()
+        .unwrap();
+    let grid = PlanarGrid::new((1., 1.), (0., 0.));
+    for pair in [[&tips, &wall], [&wall, &tips]] {
+        let result = overlay(&pair, grid, OverlayOp::Intersection, CoordinateAxes::XY)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.normalize().unwrap(), expected);
+    }
+}
+
+#[test]
+fn private_and_paired_tip_turns_compose() {
+    let parse = |wkt| crate::io::parse_wkt(wkt).unwrap();
+    let wall = parse("LINESTRING(2 -4,2 8)");
+    let grid = PlanarGrid::new((1., 1.), (0., 0.));
+    for (tips, expected) in [
+        (
+            "MULTIPOLYGON(((3 3,1 1,3 2,3 3)),((1 7,3 5,1 6,1 7)))",
+            "GEOMETRYCOLLECTION(LINESTRING(2 1,2 2),POINT(2 6))",
+        ),
+        (
+            "MULTIPOLYGON(((3 3,1 1,3 2,3 3)),((3 -3,1 -1,3 -2,3 -3)))",
+            "MULTILINESTRING((2 -2,2 -1),(2 1,2 2))",
+        ),
+    ] {
+        let tips = parse(tips);
+        for pair in [[&tips, &wall], [&wall, &tips]] {
+            let result = overlay(&pair, grid, OverlayOp::Intersection, CoordinateAxes::XY)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                result.normalize().unwrap(),
+                parse(expected).normalize().unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn private_cut_rolls_back_the_later_paired_turn() {
+    let parse = |wkt| crate::io::parse_wkt(wkt).unwrap();
+    // The failed left detour reaches the wall. The other unbacked run
+    // is processed before that cut, so backing up must undo both visits.
+    let tips = parse("MULTIPOLYGON(((3 1,1 3,2 1,3 1)),((7 3,5 1,6 3,7 3)))");
+    let wall = parse("LINESTRING(-4 2,8 2)");
+    let expected = parse("GEOMETRYCOLLECTION(POINT(2 2),LINESTRING(5 2,6 2))")
+        .normalize()
+        .unwrap();
+    let grid = PlanarGrid::new((1., 1.), (0., 0.));
+    INITIAL_WORD_ASSESSMENTS.set(0);
+    for pair in [[&tips, &wall], [&wall, &tips]] {
+        let result = overlay(&pair, grid, OverlayOp::Intersection, CoordinateAxes::XY)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.normalize().unwrap(), expected);
+        assert_eq!(INITIAL_WORD_ASSESSMENTS.get(), 0);
+    }
+}
+
+#[test]
+fn forced_tip_turn_uses_both_original_clocks() {
+    let parse = |wkt| crate::io::parse_wkt(wkt).unwrap();
+    let grid = PlanarGrid::new((1., 1.), (0., 0.));
+    // At (2,1) the shallow arm contributes Z=6 at t=3/8, not 8 at
+    // the crossing. The line contributes Z=16 at its own inverse visit.
+    let expected = parse("LINESTRING ZM(2 1 11 5,2 2 12 5)")
+        .normalize()
+        .unwrap();
+    for tip in [
+        parse("POLYGON ZM((3 3 16 5,1 1 0 5,3 2 16 5,3 3 16 5))"),
+        parse("POLYGON ZM((3 3 16 5,3 2 16 5,1 1 0 5,3 3 16 5))"),
+    ] {
+        let wall = parse("LINESTRING ZM(2 0 12 5,2 4 28 5)");
+        for pair in [[&tip, &wall], [&wall, &tip]] {
+            let shape = overlay(&pair, grid, OverlayOp::Intersection, CoordinateAxes::XYZM)
+                .unwrap()
+                .unwrap();
+            assert_eq!(shape.normalize().unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn extra_uses_of_a_tip_arm_do_not_add_another_route() {
+    let parse = |wkt| crate::io::parse_wkt(wkt).unwrap();
+    let tip = parse("POLYGON((3 3,2 2,1 1,2 1.5,3 2,3 3))");
+    let expected = parse("LINESTRING(1 1,2 2,2 1)").normalize().unwrap();
+    let grid = PlanarGrid::new((1., 1.), (0., 0.));
+    for wall in [
+        parse("MULTILINESTRING((2 0,2 2),(1 1,2 2))"),
+        parse("GEOMETRYCOLLECTION(POLYGON((1 1,2 2,1 2,1 1)),LINESTRING(2 0,2 2))"),
+    ] {
+        for pair in [[&tip, &wall], [&wall, &tip]] {
+            let result = overlay(&pair, grid, OverlayOp::Intersection, CoordinateAxes::XY)
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.normalize().unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn rounded_wall_endpoint_is_not_an_original_tip_crossing() {
+    let parse = |wkt| crate::io::parse_wkt(wkt).unwrap();
+    let tip = parse("POLYGON((3 3,2 2,1 1,2 1.5,3 2,3 3))");
+    // The line stops below the shallow arm but also rounds to (2,2).
+    let wall = parse("LINESTRING(2.375 0,2.375 1.625)");
+    let source = ExactSourceInventory::from_shapes(&[&tip, &wall]).unwrap();
+    let grid = PlanarGrid::new((1., 1.), (0., 0.));
+    let op = OverlayOp::Intersection;
+    let plan = Plan::build(&source, grid, op).unwrap().unwrap();
+    let Err(DrawingConflict::UnbackedRun(work)) =
+        plan.draw(&source, op, CoordinateAxes::XY).unwrap()
+    else {
+        panic!("the two arms must retract onto the same chord");
+    };
+    assert!(plan.forced_tip_detour(&source, &work).unwrap().is_none());
+}
+
+#[test]
 fn two_cuts_on_one_atom_need_both_source_supported_repairs() {
     let base = 4_503_599_627_370_496.0;
     let xy = |x, y| XY::new(base + x, base + y);

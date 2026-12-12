@@ -76,6 +76,8 @@ struct Visit {
 enum ContactId {
     Mark(PointKey),
     Atom(usize, PointKey),
+    /// Only the arm and its matching wall visit, identified by arm atom.
+    Detour(usize),
 }
 
 impl Visit {
@@ -358,14 +360,22 @@ struct Knot {
     source: KnotSource,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum KnotSource {
     Original(NodeId),
     ForeignMark,
     Recovery,
+    PairedRecovery(usize),
 }
 
 impl Knot {
+    const fn mandatory(&self) -> bool {
+        matches!(
+            self.source,
+            KnotSource::Original(_) | KnotSource::ForeignMark
+        )
+    }
+
     fn contact(&self, atom: usize) -> ContactId {
         let key = PointKey::new(self.site);
         match self.source {
@@ -375,6 +385,7 @@ impl Knot {
             },
             KnotSource::ForeignMark => ContactId::Mark(key),
             KnotSource::Recovery => ContactId::Atom(atom, key),
+            KnotSource::PairedRecovery(arm) => ContactId::Detour(arm),
         }
     }
 }
@@ -894,7 +905,7 @@ impl Placement {
 struct Decision {
     links: std::vec::IntoIter<LinkCursor>,
     current: Option<LinkCursor>,
-    incoming: Option<Placement>,
+    restore_len: usize,
     nominated: std::vec::IntoIter<(Placement, Knot)>,
 }
 
@@ -2569,10 +2580,7 @@ impl<'source> Plan<'source> {
     }
 
     fn atom_chain_is_fixed(&self, atom: &Atom) -> Result<bool> {
-        let mandatory = atom
-            .knots
-            .iter()
-            .filter(|knot| !matches!(knot.source, KnotSource::Recovery));
+        let mandatory = atom.knots.iter().filter(|knot| knot.mandatory());
         for (a, b) in mandatory.clone().zip(mandatory.skip(1)) {
             if !fixed_link(self.grid, atom.carrier, atom.interval.each_ref(), [
                 a.site, b.site,
@@ -2777,7 +2785,7 @@ impl<'source> Plan<'source> {
                     self.points.contains(&knot.site)
                         || authored.is_some_and(|own| own.contains(&PointKey::new(knot.site)))
                 },
-                KnotSource::Recovery => false,
+                KnotSource::Recovery | KnotSource::PairedRecovery(_) => false,
             };
             while let Some(index) = tail.iter().position(owns) {
                 let (skipped, [knot, rest @ ..]) = tail.split_at(index) else {
@@ -2812,8 +2820,8 @@ impl<'source> Plan<'source> {
         let Some(([a, b], [first, last])) = matching.next() else {
             return Ok(false);
         };
-        // Both ends are independently bound to operation marks. A recovery
-        // site cannot license accidental overlap or create a new shared mark.
+        // A private recovery cannot license an accidental overlap. A paired
+        // visit binds the contact but still needs this occurrence's proof.
         if matching.next().is_some()
             || matches!(a.source, KnotSource::Recovery)
             || matches!(b.source, KnotSource::Recovery)
@@ -2824,6 +2832,123 @@ impl<'source> Plan<'source> {
         let hi = transport(&atom.interval, last)?;
         self.grid
             .forces_link(atom.carrier, [&lo, &hi], [a.site, b.site])
+    }
+
+    /// Two arms of one rim retrace an unbacked chord. If there is exactly
+    /// one intermediate literal across both arms, every resolution in this
+    /// inventory must use it. When it lies inside an axial link at the
+    /// original crossing, that link cannot move aside. Try the two visits
+    /// together, without promoting either to a mandatory mark.
+    fn forced_tip_detour(
+        &self,
+        source: &ExactSourceInventory,
+        work: &[Nomination],
+    ) -> Result<Option<[(Placement, Knot); 2]>> {
+        if self.cleaned_ancestry().is_some() {
+            return Ok(None);
+        }
+        // A line or a neighboring rim can carry the same arm. Each
+        // occurrence contributes field votes, not another choice of route.
+        let mut atoms = work.iter().map(|item| item.occurrence.link.atom);
+        let Some(left) = atoms.next() else {
+            return Ok(None);
+        };
+        let Some(right) = atoms.find(|&id| id != left) else {
+            return Ok(None);
+        };
+        if atoms.any(|id| id != left && id != right) {
+            return Ok(None);
+        }
+        let rings = |atom| {
+            work.iter().filter_map(move |item| {
+                let occurrence = &item.occurrence;
+                if occurrence.link.atom != atom {
+                    return None;
+                }
+                source.source_ring_at(occurrence.root)
+            })
+        };
+        let owners = rings(left).collect::<std::collections::BTreeSet<_>>();
+        if !rings(right).any(|ring| owners.contains(&ring)) {
+            return Ok(None);
+        }
+        if self.atom(left).knots.len() != 2 || self.atom(right).knots.len() != 2 {
+            return Ok(None);
+        }
+        let mut left = LinkCursor::new(self, left, 0)?;
+        let mut right = LinkCursor::new(self, right, 0)?;
+        let (mut arm, fixed, mut knot) = match (left.advance(self)?, right.advance(self)?) {
+            (Some(knot), None) => (left, right.atom, knot),
+            (None, Some(knot)) => (right, left.atom, knot),
+            _ => return Ok(None),
+        };
+        if arm.advance(self)?.is_some() {
+            return Ok(None);
+        }
+        knot.source = KnotSource::PairedRecovery(arm.atom);
+        // Both whole atoms have original endpoints. Require an exact common
+        // tip and bind the other end of the moving arm to the wall.
+        let fixed_ends = self.atom(fixed).ends().map(|end| end.source);
+        let [a, b] = self.atom(arm.atom).ends().map(|end| end.source);
+        let crossing = match (fixed_ends.contains(&a), fixed_ends.contains(&b)) {
+            (true, false) => b,
+            (false, true) => a,
+            _ => return Ok(None),
+        };
+        let mut wall = None;
+        for (atom, route) in self.atoms.iter().enumerate() {
+            let [start, end] = route.ends();
+            if start.source != crossing && end.source != crossing {
+                continue;
+            }
+            let offset = route.endpoint_link_offset(start.source == crossing);
+            let [a, b] = route.link(offset);
+            if LiteralAxis::common(a.site, b.site).is_none()
+                || knot.site == a.site
+                || knot.site == b.site
+                || !contact::point_on_segment(knot.site, a.site, b.site)
+            {
+                continue;
+            }
+            // The current link may start or end at a previous trial
+            // station. Only its original marked span can force a wall.
+            let from_start = start.source == crossing;
+            let mut marks = route.knots.iter().filter(|knot| knot.mandatory());
+            let ends = if from_start {
+                [marks.next(), marks.next()]
+            } else {
+                [marks.next_back(), marks.next_back()]
+            };
+            let [Some(first), Some(last)] = ends else {
+                unreachable!("both original atom endpoints are mandatory");
+            };
+            if LiteralAxis::common(first.site, last.site).is_none() || wall.is_some() {
+                return Ok(None);
+            }
+            let Some(walls) =
+                self.grid
+                    .literal_interval(route.carrier, ordered(&route.interval)?, knot.site)?
+            else {
+                return Ok(None);
+            };
+            let station = Knot {
+                site: knot.site,
+                clock: KnotClock::from_carrier(&route.interval, walls)?,
+                source: knot.source,
+            };
+            wall = Some((
+                Placement {
+                    atom,
+                    index: offset.wrapping_add(1),
+                },
+                station,
+            ));
+        }
+        let turn = Placement {
+            atom: arm.atom,
+            index: arm.after,
+        };
+        Ok(wall.map(|other| [(turn, knot), other]))
     }
 
     /// A local capacity negative for an initial unbacked run. Count only
@@ -3349,7 +3474,7 @@ impl<'source> Plan<'source> {
     /// Search insertions forced by actual cuts. A conforming extension of a
     /// fixed cut must move that link. A paired cut admits moving either
     /// link; a station needn't clear the cut all by itself. Undo precisely the
-    /// last insertion on return to a sibling drawing.
+    /// applied edit on return to a sibling drawing.
     ///
     /// Unfinished overlap or attachment names optional work. Its descendants
     /// may certify a drawing, but exhausting them cannot prove absence or
@@ -3364,36 +3489,51 @@ impl<'source> Plan<'source> {
     ) -> Candidate<Shape> {
         let mut authority_missing = false;
         let mut stack = Vec::new();
-        let mut trial = Some((conflict, None));
+        let mut placed: Vec<Placement> = Vec::new();
+        let mut trial = Some(conflict);
         loop {
-            if let Some((conflict, incoming)) = trial.take() {
+            let mut paired = None;
+            if let Some(conflict) = trial.take() {
                 authority_missing |= conflict.needs_authority();
-                if let Some(next) = self.decision(conflict, incoming)? {
+                if let DrawingConflict::UnbackedRun(work) = &conflict {
+                    paired = self.forced_tip_detour(source, work)?;
+                }
+                if let Some(next) = self.decision(conflict, placed.len())? {
                     stack.push(next);
-                } else if let Some(placed) = incoming {
-                    placed.undo(self);
                 }
             }
-            let Some(decision) = stack.last_mut() else {
-                break;
-            };
-            let Some((placed, knot)) = decision.advance(self)? else {
-                if let Some(placed) = decision.incoming {
-                    placed.undo(self);
+            if let Some(pair) = paired {
+                // The two visits have independent clocks but form one edit.
+                for (placement, knot) in pair {
+                    placement.apply(self, knot);
+                    placed.push(placement);
                 }
-                stack.pop();
-                continue;
-            };
-            placed.apply(self, knot);
+            } else {
+                // Restore the exact word that issued the cursors, including
+                // when a child had no decisions or edited the same wall.
+                let keep = stack.last().map_or(0, |decision| decision.restore_len);
+                for placement in placed.drain(keep..).rev() {
+                    placement.undo(self);
+                }
+                let Some(decision) = stack.last_mut() else {
+                    break;
+                };
+                let Some((placement, knot)) = decision.advance(self)? else {
+                    stack.pop();
+                    continue;
+                };
+                placement.apply(self, knot);
+                placed.push(placement);
+            }
             match self.draw(source, operation, axes)? {
                 Ok(shape) => return Ok(Ok(shape)),
                 Err(DrawingConflict::PairedLossProfiles(trials)) => {
                     if let Some(shape) = refine(trials)? {
                         return Ok(Ok(shape));
                     }
-                    trial = Some((DrawingConflict::Uncertified, Some(placed)));
+                    trial = Some(DrawingConflict::Uncertified);
                 },
-                Err(conflict) => trial = Some((conflict, Some(placed))),
+                Err(conflict) => trial = Some(conflict),
             }
         }
         if authority_missing {
@@ -3472,11 +3612,7 @@ impl<'source> Plan<'source> {
         )))
     }
 
-    fn decision(
-        &self,
-        conflict: DrawingConflict,
-        incoming: Option<Placement>,
-    ) -> Result<Option<Decision>> {
+    fn decision(&self, conflict: DrawingConflict, restore_len: usize) -> Result<Option<Decision>> {
         let mut participants = Vec::new();
         let mut nominations = Vec::new();
         match conflict {
@@ -3590,7 +3726,7 @@ impl<'source> Plan<'source> {
         Ok(Some(Decision {
             links: links.into_iter(),
             current: None,
-            incoming,
+            restore_len,
             nominated: nominations
                 .into_iter()
                 .map(|(_, p, k)| (p, k))
