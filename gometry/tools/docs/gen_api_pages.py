@@ -167,7 +167,7 @@ with mkdocs_gen_files.open('api/index.md', 'w') as file:
         '| Need | Start here | What to expect |\n'
         '|---|---|---|\n'
         '| One scalar geometry or scalar fact | [Geometry](geometry.md) | A scalar input returns a scalar value or geometry. |\n'
-        '| Packed array and dense numeric result | [GeometryArray](geometry-array.md) | Array operations return row-aligned read-only NumPy arrays or a `GeometryArray`. |\n'
+        '| Packed array and dense numeric result | [GeometryArray](geometry-array.md) | Fresh NumPy results are writable. Zero-copy views of gometry storage are read-only. |\n'
         '| Missing rows | [Missing rows](../guide/arrays.md#missing-rows) | Array results keep missing rows in place. Use `.is_missing` to distinguish them from valid values in fixed-width columns. |\n'
         '| Coordinate axes | [Coordinates & dimensions](coordinates.md) | Scalar `coordinate_axes` is one layout; array `coordinate_axes` is per row and `common_coordinate_axes` is shared-or-`None`. |\n'
         '| Geometry with attributes and IDs | [Feature and Features](features.md) | Immutable snapshots keep geometry, sparse or typed properties, and explicit IDs aligned. |\n'

@@ -691,15 +691,24 @@ missing = gm.GeometryArray([point, None])
 assert missing.is_missing.tolist() == [False, True]
 assert missing[1] is None
 
-mask = gm.contains(gm.box(20, 51, 22, 53), x=[21.0, 30.0], y=[52.0, 52.0])
+# Computed results are writable. Only borrowed coordinate columns are read-only.
+window = gm.box(20, 51, 22, 53)
+mask = gm.contains(window, x=[21.0, 30.0], y=[52.0, 52.0])
 assert isinstance(mask, np.ndarray)
-assert mask.flags.writeable is False
 np.testing.assert_array_equal(mask, [True, False])
-coords = point.coords
+mask[:] = False
+np.testing.assert_array_equal(
+    gm.contains(window, x=[21.0, 30.0], y=[52.0, 52.0]), [True, False]
+)
+rows = gm.GeometryArray([point, other])
+coords = rows.coords
 assert coords.x.flags.writeable is False and coords.y.flags.writeable is False
-assert np.asarray(coords).flags.writeable is False
-bounds = gm.GeometryArray([point]).bounds
-assert bounds.flags.writeable is False
+matrix = np.asarray(coords)
+matrix[:] = 0
+np.testing.assert_array_equal(np.asarray(coords), [[21.0, 52.0], [22.0, 52.0]])
+bounds = rows.bounds
+bounds[:] = 0
+np.testing.assert_array_equal(rows.bounds, [[21, 52, 21, 52], [22, 52, 22, 52]])
 """
 
 
