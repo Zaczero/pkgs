@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify that built distributions ship required licenses, typing files, and no bytecode."""
+"""Check built package contents and the defaults delivered to source installers."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import argparse
 import os
 import sys
 import tarfile
+import tomllib
 import zipfile
 from email import message_from_bytes
 from pathlib import Path, PurePosixPath
@@ -16,7 +17,7 @@ from ci_lib import package_source_roots
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def check_licenses(metadata: bytes, prefix: str, files: set[str]) -> None:
+def check_licenses(metadata: bytes, prefix: str, files: set[str]) -> list[str]:
     licenses = message_from_bytes(metadata).get_all('License-File', [])
     if not licenses:
         raise ValueError('metadata declares no license files')
@@ -26,6 +27,7 @@ def check_licenses(metadata: bytes, prefix: str, files: set[str]) -> None:
             raise ValueError(f'invalid License-File path: {name!r}')
         if f'{prefix}/{name}' not in files:
             raise ValueError(f'missing declared license file: {name}')
+    return licenses
 
 
 def check_no_bytecode(files: set[str]) -> None:
@@ -98,11 +100,20 @@ def check_wheel_typing(
         raise ValueError('wheel missing py.typed marker')
 
 
-def _source_files(archive: tarfile.TarFile) -> tuple[str, set[str]]:
-    """Pip removes the outer directory. Ship plain files, never checkout links."""
+_NATIVE_INPUTS = {
+    'Cargo.toml',
+    'Cargo.lock',
+    '.cargo/config.toml',
+    'rust-toolchain.toml',
+}
+
+
+def _source_files(archive: tarfile.TarFile) -> tuple[str, set[str], dict[str, bytes]]:
+    """Check the tree pip will unpack and read build metadata in one gzip pass."""
     files: set[str] = set()
     roots: set[str] = set()
-    for member in archive.getmembers():
+    inputs: dict[str, bytes] = {}
+    for member in archive:
         path = PurePosixPath(member.name)
         if (
             not path.parts
@@ -119,13 +130,54 @@ def _source_files(archive: tarfile.TarFile) -> tuple[str, set[str]]:
         if member.name in files:
             raise ValueError(f'duplicate source file: {member.name!r}')
         files.add(member.name)
+        relative = member.name.partition('/')[2]
+        if relative == 'PKG-INFO' or relative in _NATIVE_INPUTS:
+            stream = archive.extractfile(member)
+            assert stream is not None
+            inputs[relative] = stream.read()
     if len(roots) != 1:
         raise ValueError('expected one top-level source directory')
     root = roots.pop()
     for required in ('PKG-INFO', 'pyproject.toml'):
         if f'{root}/{required}' not in files:
             raise ValueError(f'source archive missing top-level {required}')
-    return root, files
+    return root, files, inputs
+
+
+def _check_native_source(inputs: dict[str, bytes], package: Path) -> None:
+    if missing := _NATIVE_INPUTS - inputs.keys():
+        raise ValueError(f'native source archive missing top-level {sorted(missing)}')
+    # CI selects Rust explicitly. A stock install relies on the extracted root.
+    if inputs['rust-toolchain.toml'] != (package / 'rust-toolchain.toml').read_bytes():
+        raise ValueError('source archive Rust toolchain differs from package')
+    if inputs['.cargo/config.toml'] != (ROOT / '.cargo/config.toml').read_bytes():
+        raise ValueError('source archive Cargo configuration differs from workspace')
+
+    # Plain pip builds use release, not the distribution or test overrides.
+    crate = tomllib.loads((package / 'Cargo.toml').read_text(encoding='utf-8'))[
+        'package'
+    ]['name']
+    for name in ('Cargo.toml', '.cargo/config.toml'):
+        release = (
+            tomllib.loads(inputs[name].decode()).get('profile', {}).get('release', {})
+        )
+        override = release.get('package', {}).get(crate, {})
+        if any(
+            table.get('debug', False) not in (False, 0, 'none')
+            for table in (release, override)
+        ):
+            raise ValueError(
+                f'{name}: profile.release enables debug data for {crate} source installs; '
+                'use the profiling profile instead'
+            )
+
+    # Even unused Git patches can force a network fetch during metadata lookup.
+    lock = tomllib.loads(inputs['Cargo.lock'].decode())
+    for patch in lock.get('patch', {}).get('unused', ()):
+        if patch.get('source', '').startswith('git+'):
+            raise ValueError(
+                f'unused Git patch in standalone Cargo.lock: {patch["name"]}'
+            )
 
 
 def check_distribution(
@@ -146,11 +198,15 @@ def check_distribution(
                 raise ValueError('expected one wheel METADATA file')
             metadata = archive.read(metadata_paths[0])
             if require_licenses:
-                check_licenses(
+                licenses = check_licenses(
                     metadata,
                     f'{metadata_paths[0].rsplit("/", 1)[0]}/licenses',
                     files,
                 )
+                # Top-level copies install into a shared site-packages directory.
+                for name in licenses:
+                    if '/' not in name and name in files:
+                        raise ValueError(f'declared license also in wheel root: {name}')
             check_no_bytecode(files)
             check_wheel_typing(
                 metadata,
@@ -159,34 +215,15 @@ def check_distribution(
                 require_py_typed=require_licenses,
             )
     else:
-        with tarfile.open(path, 'r:gz') as archive:
-            root, files = _source_files(archive)
-            stream = archive.extractfile(f'{root}/PKG-INFO')
-            assert stream is not None
-            metadata = stream.read()
-            if require_licenses:
-                check_licenses(metadata, root, files)
-            # CI sets RUSTUP_TOOLCHAIN. A pip user with stable as the default
-            # relies on rustup seeing the selector in the unpacked build root.
-            package = _resolve_package_dir(metadata, package_dir)
-            if package is not None and (package / 'Cargo.toml').is_file():
-                for name in (
-                    'Cargo.toml',
-                    'Cargo.lock',
-                    '.cargo/config.toml',
-                    'rust-toolchain.toml',
-                ):
-                    if f'{root}/{name}' not in files:
-                        raise ValueError(
-                            f'native source archive missing top-level {name}'
-                        )
-                toolchain = archive.extractfile(f'{root}/rust-toolchain.toml')
-                assert toolchain is not None
-                if toolchain.read() != (package / 'rust-toolchain.toml').read_bytes():
-                    raise ValueError(
-                        'source archive Rust toolchain differs from package'
-                    )
-            check_no_bytecode(files)
+        with tarfile.open(path, 'r|gz') as archive:
+            root, files, inputs = _source_files(archive)
+        metadata = inputs['PKG-INFO']
+        if require_licenses:
+            check_licenses(metadata, root, files)
+        package = _resolve_package_dir(metadata, package_dir)
+        if package is not None and (package / 'Cargo.toml').is_file():
+            _check_native_source(inputs, package)
+        check_no_bytecode(files)
 
 
 def main() -> int:

@@ -9,6 +9,7 @@ import runpy
 import subprocess
 import sys
 import tarfile
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -473,24 +474,27 @@ def test_source_archive_stands_alone(tmp_path: Path, link: bytes | None) -> None
             )
 
 
-@pytest.mark.parametrize('selector', [None, b'stable', b'nightly'])
-def test_native_sdist_selects_toolchain_at_root(
-    tmp_path: Path, selector: bytes | None
-) -> None:
-    (tmp_path / 'Cargo.toml').touch()
+def _native_source(
+    tmp_path: Path,
+    *,
+    selector: bytes | None = b'nightly',
+    config: bytes | None = None,
+    manifest: bytes = b'',
+    lock: bytes = b'',
+) -> Path:
+    (tmp_path / 'Cargo.toml').write_text('[package]\nname = "native_lib"\n')
     (tmp_path / 'rust-toolchain.toml').write_bytes(b'nightly')
     path = tmp_path / 'native-1.tar.gz'
-    members = dict.fromkeys(
-        (
-            'PKG-INFO',
-            'pyproject.toml',
-            'Cargo.toml',
-            'Cargo.lock',
-            '.cargo/config.toml',
-        ),
-        b'',
-    )
-    members['native/rust-toolchain.toml'] = b'nightly'
+    members = {
+        'PKG-INFO': b'',
+        'pyproject.toml': b'',
+        'Cargo.toml': manifest,
+        'Cargo.lock': lock,
+        '.cargo/config.toml': (REPO_ROOT / '.cargo/config.toml').read_bytes()
+        if config is None
+        else config,
+        'native/rust-toolchain.toml': b'nightly',
+    }
     if selector is not None:
         members['rust-toolchain.toml'] = selector
     with tarfile.open(path, 'w:gz') as archive:
@@ -498,6 +502,14 @@ def test_native_sdist_selects_toolchain_at_root(
             member = tarfile.TarInfo(f'native-1/{name}')
             member.size = len(data)
             archive.addfile(member, io.BytesIO(data))
+    return path
+
+
+@pytest.mark.parametrize('selector', [None, b'stable', b'nightly'])
+def test_native_sdist_selects_toolchain_at_root(
+    tmp_path: Path, selector: bytes | None
+) -> None:
+    path = _native_source(tmp_path, selector=selector)
     if selector == b'nightly':
         check_distributions.check_distribution(
             path, package_dir=tmp_path, require_licenses=False
@@ -507,6 +519,91 @@ def test_native_sdist_selects_toolchain_at_root(
             check_distributions.check_distribution(
                 path, package_dir=tmp_path, require_licenses=False
             )
+
+
+@pytest.mark.parametrize(
+    'debug', ['false', '0', '"none"', '"line-tables-only"', '1', 'true']
+)
+def test_native_sdist_checks_default_install_not_profiling(
+    tmp_path: Path, debug: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv('CARGO_PROFILE_RELEASE_DEBUG', 'false')
+    path = _native_source(
+        tmp_path,
+        manifest=(
+            f'[profile.release]\ndebug = {debug}\n'
+            '[profile.release-dist]\ninherits = "release"\ndebug = false\n'
+            '[profile.release.package.unrelated]\ndebug = true\n'
+            '[profile.profiling]\ninherits = "release"\ndebug = "full"\n'
+        ).encode(),
+    )
+    if debug in {'false', '0', '"none"'}:
+        check_distributions.check_distribution(
+            path, package_dir=tmp_path, require_licenses=False
+        )
+    else:
+        with pytest.raises(ValueError, match=r'profile.release.*debug'):
+            check_distributions.check_distribution(
+                path, package_dir=tmp_path, require_licenses=False
+            )
+
+
+def test_native_sdist_preserves_compiler_policy(tmp_path: Path) -> None:
+    path = _native_source(tmp_path, config=b'[build]\n')
+    with pytest.raises(ValueError, match='Cargo configuration differs'):
+        check_distributions.check_distribution(
+            path, package_dir=tmp_path, require_licenses=False
+        )
+
+
+def test_native_sdist_checks_extension_debug_override(tmp_path: Path) -> None:
+    path = _native_source(
+        tmp_path, manifest=b'[profile.release.package.native_lib]\ndebug = true\n'
+    )
+    with pytest.raises(ValueError, match='native_lib'):
+        check_distributions.check_distribution(
+            path, package_dir=tmp_path, require_licenses=False
+        )
+
+
+@pytest.mark.parametrize('entry', ['package', 'patch.unused'])
+def test_native_sdist_only_rejects_unused_git_patches(
+    tmp_path: Path, entry: str
+) -> None:
+    path = _native_source(
+        tmp_path,
+        lock=(
+            f'[[{entry}]]\nname = "parking_lot_core"\nsource = "git+https://example.invalid/repo"\n'
+        ).encode(),
+    )
+    if entry == 'package':
+        check_distributions.check_distribution(
+            path, package_dir=tmp_path, require_licenses=False
+        )
+    else:
+        with pytest.raises(ValueError, match=r'unused Git patch.*parking_lot_core'):
+            check_distributions.check_distribution(
+                path, package_dir=tmp_path, require_licenses=False
+            )
+
+
+@pytest.mark.parametrize('extra', ['example/LICENSE.md', 'LICENSE.md'])
+def test_wheel_keeps_declared_notices_out_of_site_packages_root(
+    tmp_path: Path, extra: str
+) -> None:
+    wheel = tmp_path / 'example-1-py3-none-any.whl'
+    with zipfile.ZipFile(wheel, 'w') as archive:
+        archive.writestr(
+            'example-1.dist-info/METADATA', 'Name: example\nLicense-File: LICENSE.md\n'
+        )
+        archive.writestr('example-1.dist-info/licenses/LICENSE.md', 'notice')
+        archive.writestr('example/py.typed', '')
+        archive.writestr(extra, 'notice')
+    if extra == 'LICENSE.md':
+        with pytest.raises(ValueError, match=r'wheel root.*LICENSE.md'):
+            check_distributions.check_distribution(wheel, package_dir=tmp_path)
+    else:
+        check_distributions.check_distribution(wheel, package_dir=tmp_path)
 
 
 def test_standalone_manifest_drops_only_the_resolved_unused_patch() -> None:
