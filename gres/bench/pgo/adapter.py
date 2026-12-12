@@ -1,12 +1,16 @@
 """Train the installed Gres driver on application calls, never on a protocol mock."""
 
-import hashlib
 import json
 import subprocess
 import sys
 from pathlib import Path
 
-from pgo_process import known_profile_diagnostic, stage_generator, verify_runtime
+from pgo_process import (
+    digest,
+    known_profile_diagnostic,
+    stage_generator,
+    verify_runtime,
+)
 
 from bench.pgo.database import client_env, endpoint, server
 
@@ -28,10 +32,6 @@ CASES = (
 
 def release_service(work: Path):
     return server(work / 'socket')
-
-
-def digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def sample(case, env, log):

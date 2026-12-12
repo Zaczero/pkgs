@@ -17,13 +17,20 @@ from typing import Any
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / 'tools'))
 
-from wheels import build_wheel, file_identity, installed_wheel, source_identity
+from wheels import (
+    build_wheel,
+    file_identity,
+    installed_wheel,
+    source_identity,
+    wheel_member_sha256,
+)
 
 __all__ = (
     'build_wheel',
     'file_identity',
     'run_identity',
     'verify_workers',
+    'wheel_member_sha256',
     'worker_identity',
 )
 

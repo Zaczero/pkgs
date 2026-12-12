@@ -30,12 +30,14 @@ def collect_worker(function):
         token = f'{pid}-{time.monotonic_ns()}'
         image = Path(_lib.__file__).resolve()
         raw = root / f'worker-{token}.profraw'
+        with image.open('rb') as stream:
+            image_sha256 = hashlib.file_digest(stream, 'sha256').hexdigest()
         record = {
             'pid': pid,
             'ppid': os.getppid(),
             'generation': token,
             'image': str(image),
-            'image_sha256': hashlib.sha256(image.read_bytes()).hexdigest(),
+            'image_sha256': image_sha256,
             'python': sys.version,
             'executable': sys.executable,
             'gil_enabled': getattr(sys, '_is_gil_enabled', lambda: False)(),

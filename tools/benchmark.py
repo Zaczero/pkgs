@@ -528,7 +528,8 @@ def main() -> None:
             if file.suffix in {'.py', '.so', '.pyd'}:
                 digest.update(file.relative_to(package_path).as_posix().encode())
                 digest.update(b'\0')
-                digest.update(file.read_bytes())
+                with file.open('rb') as stream:
+                    hashlib.file_digest(stream, lambda: digest)
                 digest.update(b'\0')
         runner.metadata['implementation'] = f'{args.package} {package.version}'
         runner.metadata['package_code_sha256'] = digest.hexdigest()

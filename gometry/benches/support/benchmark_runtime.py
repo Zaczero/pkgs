@@ -132,12 +132,15 @@ def load_subject(
                     'benchmark wheel must contain one native extension'
                 )
             member = members[0]
-            extension_digest = hashlib.sha256(archive.read(member)).hexdigest()
+            extension = hashlib.sha256()
+            with archive.open(member) as stream:
+                while chunk := stream.read(256 * 1024):
+                    extension.update(chunk)
         wheel = {
             'filename': selected_path.name,
             'sha256': digest,
             'extension_member': member,
-            'extension_sha256': extension_digest,
+            'extension_sha256': extension.hexdigest(),
         }
         target = next(
             line.removeprefix('host: ')

@@ -13,6 +13,11 @@ from struct import pack
 from gres import Connection, _lib
 
 
+def native_sha256() -> str:
+    with Path(_lib.__file__).open('rb') as image:
+        return hashlib.file_digest(image, 'sha256').hexdigest()
+
+
 async def sample():
     reads = 0
     async with Connection() as db:
@@ -59,10 +64,7 @@ async def sample():
             if i != 4097:
                 raise ValueError('spatial stream lost rows')
             reads += 1
-    return {
-        'units': reads,
-        'native_sha256': hashlib.sha256(Path(_lib.__file__).read_bytes()).hexdigest(),
-    }
+    return {'units': reads, 'native_sha256': native_sha256()}
 
 
 if __name__ == '__main__':

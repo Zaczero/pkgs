@@ -23,13 +23,22 @@ class SourceSnapshot:
     source: dict
 
 
-def file_identity(path: Path) -> dict:
+def file_sha256(path: Path) -> str:
     with path.open('rb') as stream:
-        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-    return {
-        'path': str(path.resolve()),
-        'sha256': digest,
-    }
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def file_identity(path: Path) -> dict:
+    digest = file_sha256(path)
+    return {'path': str(path.resolve()), 'sha256': digest}
+
+
+def wheel_member_sha256(archive: zipfile.ZipFile, name: str) -> str:
+    digest = hashlib.sha256()
+    with archive.open(name) as stream:
+        while chunk := stream.read(256 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def snapshot_source(package: Path) -> SourceSnapshot:
@@ -220,7 +229,7 @@ def installed_wheel(wheel: Path, module_name: str) -> dict:
     package = Path(package_file).parent
     with zipfile.ZipFile(wheel) as archive:
         members = {
-            name: hashlib.sha256(archive.read(name)).hexdigest()
+            name: wheel_member_sha256(archive, name)
             for name in archive.namelist()
             if name.startswith((package_name + '/', package_name + '.libs/'))
             and not name.endswith('/')

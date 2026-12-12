@@ -12,6 +12,8 @@ from fractions import Fraction
 from functools import reduce
 from pathlib import Path
 
+from wheels import file_sha256
+
 
 def integer_weights(shares: list[Fraction]) -> list[int]:
     if not shares or any(share <= 0 for share in shares):
@@ -100,7 +102,7 @@ def merge(receipt: Path, output: Path, *, build: dict) -> Path:
             if path in seen or path.parent != root / name:
                 raise RuntimeError(f'duplicate or misplaced profile input: {path}')
             seen.add(path)
-            if hashlib.sha256(path.read_bytes()).hexdigest() != raw['sha256']:
+            if file_sha256(path) != raw['sha256']:
                 raise RuntimeError(f'worker profile changed after joining: {path}')
             covered = checked(
                 tool, ['show', '--covered', str(path)], path.with_suffix('.covered.txt')
@@ -171,11 +173,11 @@ def merge(receipt: Path, output: Path, *, build: dict) -> Path:
         ],
         merged / 'mixture.merge.txt',
     )
-    digest = hashlib.sha256(pending.read_bytes()).hexdigest()
+    digest = file_sha256(pending)
     accepted = output / digest
     accepted.mkdir(parents=True)
     profile = accepted / 'profile.profdata'
-    profile.write_bytes(pending.read_bytes())
+    shutil.copyfile(pending, profile)
     profile.chmod(0o444)
     (accepted / 'profile.json').write_text(
         json.dumps(
@@ -183,14 +185,14 @@ def merge(receipt: Path, output: Path, *, build: dict) -> Path:
                 **build,
                 'sha256': digest,
                 'generator_image_sha256': image,
-                'collection_sha256': hashlib.sha256(receipt.read_bytes()).hexdigest(),
+                'collection_sha256': file_sha256(receipt),
                 'plan_sha256': collection['plan_sha256'],
                 'compiler': subprocess.check_output(
                     ['rustc', '-vV'], text=True, timeout=15
                 ),
                 'merger': {
                     'path': str(tool),
-                    'sha256': hashlib.sha256(tool.read_bytes()).hexdigest(),
+                    'sha256': file_sha256(tool),
                     'version': subprocess.check_output(
                         [str(tool), '--version'], text=True, timeout=15
                     ),

@@ -563,6 +563,48 @@ def test_grpc_benchmark_wheel_verification_rejects_changed_runtime_bytes(
         verify_wheel(wheel, 'benchmark-fixture')
 
 
+@pytest.mark.parametrize('consumer', ['pgo', 'grpc'])
+def test_wheel_verification_streams_native_members(tmp_path, monkeypatch, consumer):
+    import hashlib
+    import zipfile
+    from types import SimpleNamespace
+
+    from wheels import installed_wheel
+
+    from bench.grpc import verify_wheel
+
+    package = tmp_path / 'fixture'
+    package.mkdir()
+    native = package / '_lib.so'
+    payload = b'\0' * (2 * 1024 * 1024) + b'end'
+    native.write_bytes(payload)
+    wheel = tmp_path / 'fixture.whl'
+    with zipfile.ZipFile(wheel, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.write(native, 'fixture/_lib.so')
+
+    read = zipfile.ZipExtFile.read
+
+    def bounded_read(stream, n=-1):
+        assert 0 <= n < len(payload), 'unbounded wheel member read'
+        return read(stream, n)
+
+    monkeypatch.setattr(zipfile.ZipExtFile, 'read', bounded_read)
+    if consumer == 'pgo':
+        monkeypatch.setitem(
+            sys.modules, 'fixture', SimpleNamespace(__file__=str(native))
+        )
+        identity = installed_wheel(wheel, 'fixture')
+    else:
+        metadata = tmp_path / 'fixture-1.0.dist-info'
+        metadata.mkdir()
+        (metadata / 'METADATA').write_text('Name: fixture\nVersion: 1.0\n')
+        monkeypatch.syspath_prepend(str(tmp_path))
+        identity = verify_wheel(wheel, 'fixture')
+    assert identity['members'] == {
+        'fixture/_lib.so': hashlib.sha256(payload).hexdigest()
+    }
+
+
 def test_grpc_publication_requires_qualification_receipts(tmp_path):
     from bench.grpc import assert_rpc_publishable
 

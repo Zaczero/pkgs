@@ -33,7 +33,12 @@ from bench._core import (
     running_server,
     write_json,
 )
-from bench.evidence import file_identity, run_identity, verify_workers
+from bench.evidence import (
+    file_identity,
+    run_identity,
+    verify_workers,
+    wheel_member_sha256,
+)
 from bench.sampling import (
     CalibrationPoint,
     calibration_record,
@@ -121,7 +126,7 @@ def verify_wheel(
     with zipfile.ZipFile(wheel) as archive:
         for name in archive.namelist():
             if name.endswith(('.py', '.so', '.pyd')) and '.dist-info/' not in name:
-                digest = hashlib.sha256(archive.read(name)).hexdigest()
+                digest = wheel_member_sha256(archive, name)
                 path = Path(str(installed.locate_file(name)))
                 if not path.is_file() or file_identity(path)['sha256'] != digest:
                     raise BenchmarkError(
@@ -129,7 +134,7 @@ def verify_wheel(
                     )
                 members[name] = digest
             elif allow_metapackage and name.endswith('.dist-info/METADATA'):
-                digest = hashlib.sha256(archive.read(name)).hexdigest()
+                digest = wheel_member_sha256(archive, name)
                 path = Path(str(installed.locate_file(name)))
                 if not path.is_file() or file_identity(path)['sha256'] != digest:
                     raise BenchmarkError(
