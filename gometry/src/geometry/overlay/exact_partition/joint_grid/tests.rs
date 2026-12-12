@@ -746,7 +746,7 @@ fn common_optional_visit_is_not_a_source_contact() {
         &[],
         &[],
         &SourceArcContext::cartesian(),
-        |_, _| Ok(false),
+        Some(|_, _| Ok(false)),
         |_, _, _, _| Ok(None),
     )
     .unwrap()
@@ -4044,7 +4044,7 @@ fn split_proof_settles_independent_loss_before_publication() {
         &plan.boundaries,
         &plan.active_rings,
         &SourceArcContext::cartesian(),
-        |atom, link| plan.forces_link(atom, link, clocks.for_atom(atom)),
+        Some(|atom, link| plan.forces_link(atom, link, clocks.for_atom(atom))),
         |drawing, support, _, _| {
             plan.cleaned_ancestry()
                 .unwrap()

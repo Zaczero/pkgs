@@ -150,6 +150,8 @@ enum DrawingConflict {
     UnboundContact,
     Unfinished(Vec<Nomination>),
     UnbackedRun(Vec<Nomination>),
+    /// All coincident link pairs in a standalone cleanup drawing.
+    Pinches(Vec<[DrawnLink; 2]>),
     UnsupportedContact,
     ContactCut(Vec<DrawnLink>),
     AreaLoss(AreaLoss),
@@ -169,7 +171,7 @@ impl DrawingConflict {
     const fn needs_authority(&self) -> bool {
         matches!(
             self,
-            Self::Uncertified | Self::Unfinished(_) | Self::LayoutLoss { .. }
+            Self::Uncertified | Self::Unfinished(_) | Self::Pinches(_) | Self::LayoutLoss { .. }
         )
     }
 }
@@ -574,6 +576,8 @@ enum CleanedPublication {
 /// Which per-piece certificate may admit this drawing.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PieceReview {
+    /// Strict placement, without shared-link search or member readmission.
+    Standalone,
     /// Attempt strict placement of every dormant proof vertex.
     Ordered,
     /// Also use equivalent relative chains on collapsed axes.
@@ -1724,7 +1728,10 @@ impl<'source> Plan<'source> {
             &self.boundaries,
             &self.active_rings,
             &SourceArcContext::cartesian(),
-            |atom, link| self.forces_link(atom, link, clocks.for_atom(atom)),
+            // Proving a forced shared stroke may walk its entire literal
+            // interval. Standalone cleanup only accepts separated strokes.
+            (review != PieceReview::Standalone)
+                .then_some(|atom, link| self.forces_link(atom, link, clocks.for_atom(atom))),
             |drawing, support, partition, uses| {
                 if review == PieceReview::CertifiedLoss {
                     Ok(None)
@@ -1768,6 +1775,9 @@ impl<'source> Plan<'source> {
                 }
             },
         )?;
+        if review == PieceReview::Standalone {
+            return Ok(drawing);
+        }
         match drawing {
             Err(DrawingConflict::WithdrawPolygons(retired)) => self.readmit(
                 source,
@@ -3682,6 +3692,7 @@ impl<'source> Plan<'source> {
                 }
             },
             DrawingConflict::WithdrawPolygons(_)
+            | DrawingConflict::Pinches(_)
             | DrawingConflict::PairedLossProfiles(_)
             | DrawingConflict::Uncertified
             | DrawingConflict::OpposedFan
@@ -3703,10 +3714,24 @@ impl<'source> Plan<'source> {
             }
             Ok(std::cmp::Ordering::Equal)
         })?;
+        Ok(Some(Decision {
+            links: self.ranked_links(&participants)?.into_iter(),
+            current: None,
+            restore_len,
+            nominated: nominations
+                .into_iter()
+                .map(|(_, p, k)| (p, k))
+                .collect::<Vec<_>>()
+                .into_iter(),
+        }))
+    }
+
+    /// Rank competing departures by the original interval, not storage order.
+    fn ranked_links(&self, participants: &[(usize, usize)]) -> Result<Vec<LinkCursor>> {
         let mut links = Vec::new();
         let mut ranked = participants
-            .into_iter()
-            .map(|(atom, i)| {
+            .iter()
+            .map(|&(atom, i)| {
                 let interval = self.interval_key(atom, i)?;
                 Ok((interval, atom, i))
             })
@@ -3723,16 +3748,7 @@ impl<'source> Plan<'source> {
         for (_, atom, i) in ranked {
             links.push(LinkCursor::new(self, atom, i)?);
         }
-        Ok(Some(Decision {
-            links: links.into_iter(),
-            current: None,
-            restore_len,
-            nominated: nominations
-                .into_iter()
-                .map(|(_, p, k)| (p, k))
-                .collect::<Vec<_>>()
-                .into_iter(),
-        }))
+        Ok(links)
     }
 }
 
@@ -3747,6 +3763,86 @@ fn overlay(
 ) -> Candidate<Shape> {
     let source = ExactSourceInventory::from_shapes(operands)?;
     overlay_inventory(&source, grid, operation, axes)
+}
+
+/// Offer standalone Cartesian cleanup the original marked drawing. Separate
+/// disjoint pinches in parallel: try the first literal from either end of
+/// either link, in the same ranked order at every pinch. Each of at most
+/// four complete proposals must satisfy the original face and contact proofs;
+/// never enumerate intervening cells or combinations of local choices.
+pub(in crate::geometry) fn snap_polygon(source: &Shape, grid: PlanarGrid) -> Result<Option<Shape>> {
+    use std::collections::BTreeSet;
+
+    let source = ExactSourceInventory::from_shapes(&[source])?;
+    let Ok(mut plan) = Plan::build(&source, grid, OverlayOp::Union)? else {
+        return Ok(None);
+    };
+    // Standalone cleanup has no mandate to reconsider withdrawn ring roles.
+    if plan.active_rings.contains(&false) {
+        return Ok(None);
+    }
+    let draw = |plan: &Plan<'_>| {
+        let mut word = ClockWord::new(&plan.atoms, &plan.critical)?;
+        let Some(clocks) = word.advance()? else {
+            return Ok(Err(DrawingConflict::Uncertified));
+        };
+        plan.draw_with_clocks(
+            &source,
+            OverlayOp::Union,
+            CoordinateAxes::XY,
+            PieceReview::Standalone,
+            clocks,
+        )
+    };
+    let pinches = match draw(&plan)? {
+        Ok(shape) => return Ok(Some(shape)),
+        Err(DrawingConflict::Pinches(pairs)) => pairs,
+        Err(_) => return Ok(None),
+    };
+    let mut participants = BTreeSet::new();
+    let mut trials = [const { Vec::new() }; 4];
+    for &pair in &pinches {
+        // Two edits on the same atom would invalidate the link offsets.
+        if pair.iter().any(|link| !participants.insert(link.atom)) {
+            return Ok(None);
+        }
+        let links = plan.ranked_links(&pair.map(|link| (link.atom, link.offset)))?;
+        let departures = links.into_iter().flat_map(|link| {
+            let reverse = LinkCursor {
+                site: link.end,
+                end: link.site,
+                forward: !link.forward,
+                ..link
+            };
+            [link, reverse]
+        });
+        for (trial, cursor) in trials.iter_mut().zip(departures) {
+            trial.push(cursor);
+        }
+    }
+    for trial in trials {
+        let mut applied = Vec::with_capacity(trial.len());
+        for mut cursor in trial {
+            let Some(knot) = cursor.advance(&plan)? else {
+                break;
+            };
+            let placement = Placement {
+                atom: cursor.atom,
+                index: cursor.after,
+            };
+            placement.apply(&mut plan, knot);
+            applied.push(placement);
+        }
+        if applied.len() == pinches.len()
+            && let Ok(shape) = draw(&plan)?
+        {
+            return Ok(Some(shape));
+        }
+        for placement in applied {
+            placement.undo(&mut plan);
+        }
+    }
+    Ok(None)
 }
 
 pub(in crate::geometry::overlay) fn overlay_inventory(

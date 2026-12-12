@@ -331,6 +331,8 @@ fn authorize_contacts_with<'a, L: Iterator<Item = Segment> + 'a>(
 /// every required event; an optional unbound visit cannot share a literal site.
 /// A coincident link needs original overlap or independently forced support
 /// from every original atom. Matching endpoint events alone is insufficient.
+/// Without a shared-link prover, report every pair that needs separation
+/// instead of accepting any coincidence between different atoms.
 /// Polygon faces are selected only by the original shell-minus-hole program.
 pub(super) fn select_routed<M: ChartMetric>(
     source: &ExactSourceInventory,
@@ -341,7 +343,7 @@ pub(super) fn select_routed<M: ChartMetric>(
     boundaries: &[(u32, PointKey)],
     active_rings: &[bool],
     context: &SourceArcContext<'_, '_, M>,
-    mut forces_link: impl FnMut(usize, Segment) -> Result<bool>,
+    mut forces_link: Option<impl FnMut(usize, Segment) -> Result<bool>>,
     preserve: impl FnOnce(
         &RetainedDrawing,
         &OriginalSupport,
@@ -424,6 +426,7 @@ pub(super) fn select_routed<M: ChartMetric>(
     };
     let next_link = |id| input_link(id).next_link();
     let mut first_unbacked = None;
+    let mut pinches = Vec::new();
     let mut atom_uses = Vec::with_capacity(unique.len());
     for (&segment, group) in unique.iter().zip(provenance_input.iter()) {
         if let [first, _, ..] = group {
@@ -433,6 +436,16 @@ pub(super) fn select_routed<M: ChartMetric>(
                     .iter()
                     .any(|&(link, _)| next_link(link).map(|use_| use_.link.atom) != original)
             {
+                let Some(forces_link) = forces_link.as_mut() else {
+                    let [(a, _), (b, _)] = group else {
+                        return Ok(Err(DrawingConflict::Uncertified));
+                    };
+                    let (Some(a), Some(b)) = (next_link(*a), next_link(*b)) else {
+                        return Ok(Err(DrawingConflict::Uncertified));
+                    };
+                    pinches.push([a.link, b.link]);
+                    continue;
+                };
                 for &(link, _) in group {
                     let Some(atom) = next_link(link).map(|use_| use_.link.atom) else {
                         return Ok(Err(DrawingConflict::Uncertified));
@@ -461,6 +474,9 @@ pub(super) fn select_routed<M: ChartMetric>(
         bindings.sort_unstable();
         bindings.dedup();
         atom_uses.push(bindings);
+    }
+    if !pinches.is_empty() {
+        return Ok(Err(DrawingConflict::Pinches(pinches)));
     }
     if let Some((_, group)) = first_unbacked {
         return Ok(Err(DrawingConflict::UnbackedRun(

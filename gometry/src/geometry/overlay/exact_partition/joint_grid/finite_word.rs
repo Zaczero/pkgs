@@ -328,6 +328,7 @@ impl Plan<'_> {
                 Err(
                     DrawingConflict::WithdrawPolygons(_)
                     | DrawingConflict::Uncertified
+                    | DrawingConflict::Pinches(_)
                     | DrawingConflict::Unfinished(_),
                 ) => unknown = true,
                 Err(DrawingConflict::PairedLossProfiles(trials)) => {

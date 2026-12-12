@@ -4,12 +4,13 @@ use super::{PlanarGrid, dedup_ring};
 use crate::error::Result;
 use crate::geographic::admit_coordinates;
 use crate::geographic::lonlat::geographic_admission_error;
+use crate::geometry::overlay::cartesian_grid::snap_polygon;
 use crate::geometry::space::{GeometryModel, SmallerRegionAdmission};
 use crate::geometry::types::{SurfaceRing, SurfaceSide};
 use crate::geometry::{
-    Coordinates as _, Dimension, GeometryErrorKind, GeometryKind, MultiMember, MultiPolygon,
-    Polygon, RepairMethod, Ring, Shape, SourceArcContext, TopologyDomain, repair_shape_in_frame,
-    same_point, topology, validate_shape_in_frame,
+    CoordinateAxes, Coordinates as _, Dimension, GeometryErrorKind, GeometryKind, MultiMember,
+    MultiPolygon, Polygon, RepairMethod, Ring, Shape, SourceArcContext, TopologyDomain,
+    repair_shape_in_frame, same_point, topology, validate_shape_in_frame,
 };
 
 impl Shape {
@@ -81,12 +82,33 @@ impl GridCleanup<'_, '_, '_> {
             let repaired = retain_dimension(repaired, source)?;
             state = self.quantize(GridInput::Reconstructed(&repaired))?;
             if matches!(&state, Quantized::Invalid(next) if next == &candidate) {
-                return Err(unresolved());
+                return self.recover_pinch(source);
             }
         }
         match state {
             Quantized::Valid(shape) => Ok(shape),
-            Quantized::Invalid(_) => Err(unresolved()),
+            Quantized::Invalid(_) => self.recover_pinch(source),
+        }
+    }
+
+    /// Repeatedly repairing a rounded crossing can move it along a thin
+    /// spike one cell at a time. Only after linework stalls or exhausts its
+    /// attempts, ask the original polygon for a bounded, source-backed draw.
+    fn recover_pinch(&self, source: &Shape) -> Result<Shape> {
+        if self.domain == TopologyDomain::Cartesian
+            && matches!(source, Shape::Polygon(_))
+            && source.axes() == CoordinateAxes::XY
+            && validate_shape_in_frame(source, self.domain)?.is_none()
+            && let Some(shape) = snap_polygon(source, self.grid)?
+            && matches!(shape, Shape::Polygon(_) | Shape::MultiPolygon(_))
+            && !shape.is_empty()
+            && shape.axes() == source.axes()
+            && shape.snap_to_grid(self.grid)? == shape
+            && validate_shape_in_frame(&shape, self.domain)?.is_none()
+        {
+            Ok(shape)
+        } else {
+            Err(unresolved())
         }
     }
 

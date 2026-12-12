@@ -1310,6 +1310,61 @@ def test_snap_to_grid_cleans_packed_lines_and_preserves_missing_rows() -> None:
     assert lines[2].coords.to_nested() == [(0.0, 0.0), (1.0, 1.0)]
 
 
+def test_snap_to_grid_repairs_a_pinched_shell_and_hole_from_original_edges() -> None:
+    # The crossing of the two rounded flanks moves one cell per linework
+    # pass. Both lobes fit when the long edge visits the tip's return cell.
+    ring = [(1.3, -0.2), (-63, 14), (0.4, 0.2), (-47, 21), (10, 20)]
+    shell = gm.Polygon(ring)
+    hole = gm.Polygon([(-100, -100), (100, -100), (100, 100), (-100, 100)], [ring])
+    assert shell.is_valid and hole.is_valid
+    assert not shell.snap_to_grid(1).is_valid and not hole.snap_to_grid(1).is_valid
+
+    fixed = shell.snap_to_grid(1, repair=True)
+    assert isinstance(fixed, gm.MultiPolygon) and fixed.is_valid
+    assert sorted(part.area for part in fixed) == [7, 585]
+    assert fixed.snap_to_grid(1) == fixed
+
+    rows = gm.GeometryArray([None, hole]).snap_to_grid(1, repair=True)
+    assert rows[0] is None
+    repaired = rows[1]
+    assert isinstance(repaired, gm.Polygon) and repaired.is_valid
+    assert len(repaired.interiors) == 2 and repaired.area == 40_000 - fixed.area
+    assert repaired.snap_to_grid(1) == repaired
+
+
+def test_snap_to_grid_repairs_an_inward_spike_without_adding_an_island() -> None:
+    outer = [(-100, -100), (100, -100), (100, 100), (-100, 100)]
+    ring = [
+        (1.3, -0.2),
+        (-63, 14),
+        (0.4, 0.2),
+        (-47, 21),
+        (-80, 21),
+        (-80, -10),
+        (10, -10),
+    ]
+    polygon = gm.Polygon(outer, [ring])
+    assert polygon.is_valid and not polygon.snap_to_grid(1).is_valid
+    fixed = polygon.snap_to_grid(1, repair=True)
+    expected = gm.Polygon(
+        outer, [[(1, 0), (0, 0), (-47, 21), (-80, 21), (-80, -10), (10, -10)]]
+    )
+    assert (
+        isinstance(fixed, gm.Polygon) and fixed.is_valid and gm.equals(fixed, expected)
+    )
+
+
+def test_snap_to_grid_separates_two_disjoint_pinches_together() -> None:
+    outer = [(-100, -100), (100, -100), (100, 100), (-100, 100)]
+    spike = [(1.3, -0.2), (-63, 14), (0.4, 0.2), (-47, 21), (10, 20)]
+    polygon = gm.Polygon(outer, [spike, [(x, y + 40) for x, y in spike]])
+    assert polygon.is_valid and not polygon.snap_to_grid(1).is_valid
+    fixed = polygon.snap_to_grid(1, repair=True)
+    assert isinstance(fixed, gm.Polygon) and fixed.is_valid
+    assert len(fixed.interiors) == 4 and fixed.area == 40_000 - 2 * (585 + 7)
+    assert fixed.snap_to_grid(1) == fixed
+
+
 def test_snap_to_grid_drops_a_collapsed_packed_polygon() -> None:
     polygons = gm.GeometryArray([gm.box(0.1, 0.1, 0.4, 0.4), gm.box(2, 2, 3, 3)])
     snapped = polygons.snap_to_grid(1)

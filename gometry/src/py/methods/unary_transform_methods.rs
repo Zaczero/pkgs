@@ -388,11 +388,12 @@ origin : tuple of float, default (0.0, 0.0)
     A grid node anchoring the lattice.
 
 repair : bool
-    If ``True``, guarantee a valid result: snap, linework-repair, and re-
-    snap to a fixpoint. The geometry kind may change (a ``Polygon`` whose
-    snapped shell pinches splits into a ``MultiPolygon``). Geographic
-    ``repair=True`` validates the exact quotient result; projected and
-    CRS-free geometry remains planar.";
+    If ``True``, return a valid result or raise. Repair snapped linework
+    and snap again until the result is valid. If this stalls on a valid
+    planar XY polygon, also try routing its original edges through nearby
+    grid nodes to separate pinches. Both attempts are bounded. The kind
+    may change: a pinched ``Polygon`` can split into a ``MultiPolygon``.
+    Chart and Spherical geometries are validated in their own topology.";
     scalar: r"
 
 Returns
@@ -417,7 +418,7 @@ GeometryError
     cannot be represented as a finite float.
 InvalidGeometryError
     If ``repair=True`` and repair would have to invent Z/M ordinates, or
-    the snap-repair loop cannot converge.
+    repair cannot establish a valid grid-aligned result.
 
 Examples
 --------

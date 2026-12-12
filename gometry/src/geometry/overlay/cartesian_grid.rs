@@ -1,6 +1,7 @@
 //! Operation-scoped joint grid reconstruction and atomic result assembly.
 
 use super::ExactSourceInventory;
+pub(in crate::geometry) use super::exact_partition::joint_grid::snap_polygon;
 use super::exact_partition::joint_grid::{Unresolved, overlay_inventory};
 use super::operation_rows::{OverlayGroups, paired_rows};
 use crate::error::{BatchError, BatchResult, Result};
