@@ -547,7 +547,8 @@ def filter_changed_paths(paths: Iterable[str]) -> list[str]:
     filtered: list[str] = []
     for raw in paths:
         path = raw.strip()
-        if path and not IGNORED_PATHS.search(path):
+        # Vendored crates use include_str! on Markdown, including their README.
+        if path and (path.startswith('vendor/') or not IGNORED_PATHS.search(path)):
             filtered.append(path)
     return filtered
 

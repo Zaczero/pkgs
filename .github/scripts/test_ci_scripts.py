@@ -98,6 +98,42 @@ def test_pure_rust_routing_and_indirect_native_propagation() -> None:
     assert 'gres' in native_routed
 
 
+def test_route_vendored_markdown_compiled_by_rust() -> None:
+    # Both files are read with include_str! even though their suffix is .md.
+    for crate, name in [
+        ('vendor/pyo3/pyo3', 'guide/pyclass-parameters.md'),
+        ('vendor/rust-numpy', 'README.md'),
+    ]:
+        affected = ci_lib.route_paths([f'{crate}/{name}'])
+        assert 'gometry' in affected
+        assert affected == ci_lib.route_paths([f'{crate}/src/lib.rs'])
+    assert ci_lib.route_paths(['h2corn/docs/configuration.md']) == []
+
+
+def test_pgo_snapshots_include_workspace_path_crates() -> None:
+    # Check the real fingerprint, not the spelling of the native-inputs globs.
+    identity = runpy.run_path(str(REPO_ROOT / 'tools/wheels.py'))[
+        'compilation_identity'
+    ]
+    consumers = ci_lib.reverse_rust_consumers()
+    workspace = ci_lib.rust_packages()
+    for name in ci_lib.list_packages('python'):
+        if not ci_lib.package_info(name).get('pgo'):
+            continue
+        files = identity(REPO_ROOT / name)['files']
+        for member in workspace:
+            if name not in consumers.get(member, set()):
+                continue
+            root = Path(member)
+            sources = [
+                root / 'Cargo.toml',
+                *root.glob('*.rs'),
+                *(root / 'src').rglob('*.rs'),
+            ]
+            missing = {path.as_posix() for path in sources} - files.keys()
+            assert not missing, f'{name} PGO omits {sorted(missing)}'
+
+
 def test_path_classification_and_codeql_languages_stay_in_sync() -> None:
     assert ci_lib.classify_paths(['pyproject.toml'])['python'] is True
     assert ci_lib.classify_paths(['vendor/pyo3/src/lib.rs'])['rust'] is True
