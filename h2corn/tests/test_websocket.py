@@ -10,7 +10,7 @@ import h2.connection
 import h2.events
 import h2.settings
 import pytest
-from h2corn import Config, RequestPolicy
+from h2corn import Config, RequestPolicy, SendAfterCloseError
 from h2corn.types import WebSocketScope
 
 from tests._support import (
@@ -3022,6 +3022,59 @@ async def test_websocket_client_close_is_acknowledged_and_stream_ends(
     assert disconnects == [
         {'type': 'websocket.disconnect', 'code': expected_disconnect_code}
     ]
+
+
+@pytest.mark.parametrize('transport', ['h2', 'http1'])
+async def test_websocket_local_close_wakes_the_reader(transport: str) -> None:
+    disconnects = []
+
+    async def app(scope, receive, send):
+        assert scope['type'] == 'websocket'
+        assert await receive() == {'type': 'websocket.connect'}
+        await send({'type': 'websocket.accept'})
+
+        async def close():
+            await send({'type': 'websocket.close', 'code': 1008, 'reason': 'done'})
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(close())
+            disconnects.append(await receive())
+        with pytest.raises(SendAfterCloseError):
+            await send({'type': 'websocket.send', 'text': 'late'})
+
+    await _assert_websocket_close_code(
+        transport,
+        app,
+        expected_code=1008,
+        config=Config(port=0, timeout_graceful_shutdown=1),
+    )
+    assert disconnects == [
+        {'type': 'websocket.disconnect', 'code': 1008, 'reason': 'done'}
+    ]
+
+
+@pytest.mark.parametrize(
+    'handshake', [_h2_websocket_handshake, _http1_websocket_handshake]
+)
+@pytest.mark.parametrize('custom', [False, True])
+async def test_websocket_denial_ends_receive(handshake, custom: bool) -> None:
+    disconnects = []
+
+    async def app(scope, receive, send):
+        assert scope['type'] == 'websocket'
+        assert await receive() == {'type': 'websocket.connect'}
+        if custom:
+            await send({'type': 'websocket.http.response.start', 'status': 429})
+            await send({'type': 'websocket.http.response.body', 'body': b'busy'})
+        else:
+            await send({'type': 'websocket.close'})
+        disconnects.append(await receive())
+
+    config = Config(port=0, timeout_graceful_shutdown=1)
+    async with running_server(app, config) as server:
+        status, _, _ = await handshake(port=server_port(server), path='/ws')
+    assert status == (429 if custom else 403)
+    assert disconnects == [{'type': 'websocket.disconnect', 'code': 1005}]
 
 
 @pytest.mark.parametrize('transport', ['h2', 'http1'])

@@ -1789,7 +1789,9 @@ class Config:
         default=5.0,
         doc=(
             'Maximum time from accepting a connection to a finished PROXY '
-            'preamble, TLS handshake and protocol preface, in seconds. Use None '
+            'preamble, TLS handshake and protocol preface, in seconds. A separate '
+            'timer of the same duration bounds the first application decision on '
+            'each WebSocket handshake, not the subsequent denial body. Use None '
             '(or "none") to disable.'
         ),
         env_parse=_parse_optional_float,

@@ -9,8 +9,8 @@ use tokio::sync::watch;
 use tokio::time::{Instant as TokioInstant, sleep_until};
 
 use crate::bridge::{
-    PayloadBytes, WEBSOCKET_OUTBOUND_QUEUE_CAPACITY, WebSocketDisconnect, WebSocketInboundMessage,
-    WebSocketInboundSender, WebSocketInboundTrySendError, WebSocketOutboundEvent,
+    PayloadBytes, WEBSOCKET_OUTBOUND_QUEUE_CAPACITY, WebSocketInboundMessage,
+    WebSocketInboundTrySendError, WebSocketOutboundEvent,
 };
 use crate::config::WebSocketKeepAlive;
 use crate::error::{ErrorExt as _, FailureDomain, H2CornError, WebSocketError, WebSocketFrameKind};
@@ -151,7 +151,6 @@ impl PingState {
 struct AcceptedSession<'a, T, M: PerMessageDeflateMode> {
     transport: &'a mut T,
     running_app: &'a mut RunningWebSocketApp,
-    recv_tx: WebSocketInboundSender,
     shutdown: watch::Receiver<ShutdownState>,
     codec: WebSocketCodec,
     inflater: M::Inflater,
@@ -177,12 +176,10 @@ where
         running_app: &'a mut RunningWebSocketApp,
         config: AcceptedSessionConfig,
     ) -> Self {
-        let recv_tx = running_app.recv_tx.clone();
         let codec = transport.websocket_codec(config.max_message_size);
         Self {
             transport,
             running_app,
-            recv_tx,
             shutdown: config.shutdown,
             codec,
             inflater: M::new_inflater(),
@@ -232,7 +229,7 @@ where
         // Only the backpressure case needs the sender, so only it pays the
         // refcount traffic; cloning unconditionally cost an atomic pair per
         // message for a branch that is normally not taken.
-        let pending_waiter = pending_inbound_len.map(|len| (self.recv_tx.clone(), len));
+        let pending_waiter = pending_inbound_len.map(|len| (self.running_app.recv_tx.clone(), len));
         let pending_capacity = async move {
             match pending_waiter {
                 Some((tx, len)) => tx.acquire_bytes(len).await,
@@ -278,7 +275,7 @@ where
             permit = pending_capacity, if pending_inbound_len.is_some() => {
                 let message = self.pending_inbound.take().expect("capacity wait requires a pending message");
                 let frame_kind = message.frame_kind();
-                self.recv_tx.send_reserved(message, permit.map_err(|()| {
+                self.running_app.recv_tx.send_reserved(message, permit.map_err(|()| {
                     WebSocketError::receive_channel_closed(frame_kind).into_error()
                 })?).map_err(|_| {
                     WebSocketError::receive_channel_closed(frame_kind).into_error()
@@ -425,13 +422,12 @@ where
                 Ok(ControlFlow::Continue(()))
             },
             AcceptedOutboundEvent::Close { code, reason } => {
-                match self
-                    .state
-                    .queue_close_if_open(code, reason.as_ref().map_or("", AsRef::as_ref))
-                {
-                    Ok(()) => Ok(ControlFlow::Break(Ok(()))),
-                    Err(err) => self.fail_session(err),
+                let reason = reason.as_ref().map_or("", AsRef::as_ref);
+                if let Err(err) = self.state.queue_close_if_open(code, reason) {
+                    return self.fail_session(err);
                 }
+                self.running_app.disconnect(code, BytesStr::from(reason));
+                Ok(ControlFlow::Break(Ok(())))
             },
         }
     }
@@ -477,12 +473,11 @@ where
     }
 
     fn abort_for_ping_timeout(&mut self) {
-        self.running_app.close_outbound();
         self.state.mark_peer_reset(close_code::ABNORMAL_CLOSURE);
-        self.recv_tx.disconnect(WebSocketDisconnect {
-            code: close_code::ABNORMAL_CLOSURE,
-            reason: BytesStr::from("ping timeout"),
-        });
+        self.running_app.disconnect(
+            close_code::ABNORMAL_CLOSURE,
+            BytesStr::from_static("ping timeout"),
+        );
         self.running_app.task.abort();
     }
 
@@ -492,7 +487,7 @@ where
         })
     }
 
-    /// Stop accepting app sends, advance close state, then publish terminal
+    /// Advance close state, stop accepting app sends and publish terminal
     /// disconnect. Publication is synchronous so a full inbound data queue
     /// cannot block peer Close, ping timeout, or transport end.
     fn terminate_session(
@@ -504,12 +499,9 @@ where
             WebSocketCloseCode,
         ) -> Result<(), H2CornError>,
     ) -> Result<(), H2CornError> {
-        self.running_app.close_outbound();
         update_state(&mut self.state, code)?;
-        self.recv_tx.disconnect(WebSocketDisconnect {
-            code,
-            reason: reason.unwrap_or_default(),
-        });
+        self.running_app
+            .disconnect(code, reason.unwrap_or_default());
         Ok(())
     }
 
@@ -626,12 +618,9 @@ where
                 Ok(ControlFlow::Break(Ok(())))
             },
             DecodedFrame::Close(DecodedPeerClose::Empty) => {
-                self.running_app.close_outbound();
-                self.recv_tx.disconnect(WebSocketDisconnect {
-                    code: close_code::NO_STATUS_RECEIVED,
-                    reason: BytesStr::default(),
-                });
                 self.state.queue_empty_close_if_open();
+                self.running_app
+                    .disconnect(close_code::NO_STATUS_RECEIVED, BytesStr::default());
                 Ok(ControlFlow::Break(Ok(())))
             },
         }
@@ -642,7 +631,7 @@ where
         message: WebSocketInboundMessage,
         kind: WebSocketFrameKind,
     ) -> Result<ControlFlow<Result<(), H2CornError>>, H2CornError> {
-        match self.recv_tx.try_send(message) {
+        match self.running_app.recv_tx.try_send(message) {
             Ok(()) => Ok(ControlFlow::Continue(())),
             Err(WebSocketInboundTrySendError::Full(message)) => {
                 debug_assert!(self.pending_inbound.is_none());

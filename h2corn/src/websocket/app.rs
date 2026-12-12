@@ -7,12 +7,14 @@ use tokio::time::timeout;
 
 use crate::app_call::AppCallArgs;
 use crate::bridge::{
-    WEBSOCKET_OUTBOUND_QUEUE_CAPACITY, WebSocketInboundSender, WebSocketOutboundEvent,
-    WebSocketSendBuffer, WebSocketSendState, websocket_inbound_channel,
+    WEBSOCKET_OUTBOUND_QUEUE_CAPACITY, WebSocketDisconnect, WebSocketInboundSender,
+    WebSocketOutboundEvent, WebSocketSendBuffer, WebSocketSendState, websocket_inbound_channel,
 };
 use crate::error::H2CornError;
+use crate::http::types::BytesStr;
 use crate::pyloop::SlotFuture;
 use crate::runtime::{RequestTaskGuard, start_app_call};
+use crate::websocket::WebSocketCloseCode;
 use crate::websocket::session::WebSocketContext;
 
 /// The app task, encapsulated so session code can never race or misuse the
@@ -126,6 +128,14 @@ impl RunningWebSocketApp {
     pub(super) fn close_outbound(&mut self) {
         self.send_state.close();
         self.send_rx.close();
+    }
+
+    /// End both directions before waiting for the application. An ASGI
+    /// reader may be the very task we need to finish, including on denial.
+    pub(super) fn disconnect(&mut self, code: WebSocketCloseCode, reason: BytesStr) {
+        self.close_outbound();
+        self.recv_tx
+            .disconnect(WebSocketDisconnect { code, reason });
     }
 
     /// Order a channel event behind the buffered first event.

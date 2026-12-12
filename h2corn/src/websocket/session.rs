@@ -388,11 +388,7 @@ where
             },
         },
         error = transport.watch_handshake_peer() => {
-            running_app.close_outbound();
-            running_app.recv_tx.disconnect(crate::bridge::WebSocketDisconnect {
-                code: close_code::ABNORMAL_CLOSURE,
-                reason: BytesStr::default(),
-            });
+            running_app.disconnect(close_code::ABNORMAL_CLOSURE, BytesStr::default());
             if let Some(signal) = &receive_signal
                 && let Some(pending) = signal.pending_resolution()
             {
@@ -417,8 +413,8 @@ where
         HandshakeEvent::Close => {
             transport.send_forbidden_response().await?;
             access_log.emit_http_response(status_code::FORBIDDEN, 0);
-            running_app.task.settle(timeout_graceful_shutdown).await?;
-            return Ok(());
+            running_app.disconnect(close_code::NO_STATUS_RECEIVED, BytesStr::default());
+            return running_app.task.settle(timeout_graceful_shutdown).await;
         },
         HandshakeEvent::DenialStart {
             status,
@@ -429,8 +425,8 @@ where
                 drive_denial_response(transport, status, headers, directive, &mut running_app)
                     .await?;
             access_log.emit_http_response(status.get(), tx_bytes);
-            running_app.task.settle(timeout_graceful_shutdown).await?;
-            return Ok(());
+            running_app.disconnect(close_code::NO_STATUS_RECEIVED, BytesStr::default());
+            return running_app.task.settle(timeout_graceful_shutdown).await;
         },
     }
 

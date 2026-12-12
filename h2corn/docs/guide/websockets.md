@@ -10,6 +10,8 @@ h2corn serves WebSockets over both [RFC 6455](https://datatracker.ietf.org/doc/h
 
 Once the peer closes or the session ends, `send()` raises [`SendAfterCloseError`][h2corn.SendAfterCloseError] (subclass of `OSError`; see [What `send()` raises](../asgi.md#what-send-raises)). Frameworks such as [Starlette](https://www.starlette.io/) and [FastAPI](https://fastapi.tiangolo.com/) translate this into `WebSocketDisconnect`.
 
+When your application closes an accepted socket, a reader waiting in `receive()` gets `websocket.disconnect` with the local close code and reason after any messages already queued. This lets a sender stop a quiet reader without waiting for a peer reply. It does not confirm delivery. If you deny the handshake instead, the HTTP response ends the exchange and a waiting reader gets `1005` (no WebSocket close status). That code never goes on the wire.
+
 ## Limits and keep-alives
 
 Defaults and flags live in [WebSocket configuration](../configuration.md#websocket):
