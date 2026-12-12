@@ -1,5 +1,7 @@
 //! Per-message raw DEFLATE state, bounded output windows and extension negotiation.
 
+use std::cell::Cell;
+
 use bytes::{BufMut as _, Bytes, BytesMut};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
@@ -9,6 +11,9 @@ use crate::http::header::protocol_token_is_valid;
 
 const PERMESSAGE_DEFLATE: &[u8] = b"permessage-deflate";
 const TAIL: &[u8; 4] = b"\x00\x00\xff\xff";
+// Do not give a queued frame an input-sized allocation just because the
+// original message was large. Grow with the actual compressed output.
+const INITIAL_COMPRESSED_CAPACITY: usize = 64 * 1024;
 const FLATE_INITIAL_GROWTH_SLACK: usize = 16;
 const FLATE_MIN_GROWTH: usize = 256;
 
@@ -17,20 +22,12 @@ pub(crate) const PERMESSAGE_DEFLATE_RESPONSE: &[u8] =
 
 pub(crate) trait PerMessageDeflateMode {
     type Inflater;
-    type Deflater;
 
     const ENABLED: bool;
 
     fn new_inflater() -> Self::Inflater;
 
-    fn new_deflater() -> Self::Deflater;
-
-    fn compress(
-        deflater: &mut Self::Deflater,
-        payload: &[u8],
-    ) -> Result<Option<Bytes>, flate2::CompressError>;
-
-    fn begin_decompress(inflater: &mut Self::Inflater);
+    fn compress(payload: &[u8]) -> Result<Option<Bytes>, flate2::CompressError>;
 
     fn push_decompress(
         inflater: &mut Self::Inflater,
@@ -50,10 +47,13 @@ pub(super) struct PerMessageDeflateEnabled;
 #[derive(Debug)]
 pub(super) struct PerMessageDeflateDisabled;
 
-#[derive(Debug)]
-pub(super) struct MessageDeflater {
-    compressor: Compress,
-    out: BytesMut,
+// Both directions negotiate no context takeover. Cache one spare codec per
+// runtime thread, not per connection. Only the unfinished message owns a
+// decoder across reads; a missing spare never blocks another session.
+// Output buffers travel with their messages and never enter either cache.
+thread_local! {
+    static ENCODER: Cell<Option<Compress>> = const { Cell::new(None) };
+    static DECODER: Cell<Option<Decompress>> = const { Cell::new(None) };
 }
 
 #[derive(Debug)]
@@ -62,89 +62,73 @@ pub(super) struct MessageInflater {
     out: BytesMut,
 }
 
-impl MessageDeflater {
-    pub(crate) fn new() -> Self {
-        Self {
-            compressor: Compress::new(Compression::fast(), false),
-            out: BytesMut::new(),
-        }
-    }
-
-    pub(crate) fn compress(
-        &mut self,
-        payload: &[u8],
-    ) -> Result<Option<Bytes>, flate2::CompressError> {
-        if payload.is_empty() {
-            return Ok(None);
-        }
-
-        self.compressor.reset();
-        self.out.clear();
-        self.out.reserve(
+fn compress_message(
+    compressor: &mut Compress,
+    payload: &[u8],
+) -> Result<Option<Bytes>, flate2::CompressError> {
+    let initial = payload.len().saturating_add(FLATE_INITIAL_GROWTH_SLACK);
+    let mut out = BytesMut::with_capacity(initial.min(INITIAL_COMPRESSED_CAPACITY));
+    loop {
+        let before = compressor.total_out();
+        let status = compressor.compress_uninit(
             payload
-                .len()
-                .checked_add(FLATE_INITIAL_GROWTH_SLACK)
-                .unwrap_or(payload.len()),
-        );
-
-        loop {
-            let before = self.compressor.total_out();
-            let status = self.compressor.compress_uninit(
-                payload
-                    .get(self.compressor.total_in() as usize..)
-                    .expect("compressor consumes only supplied payload"),
-                self.out.spare_capacity_mut(),
-                FlushCompress::Sync,
-            )?;
-            let written = usize::try_from(
-                self.compressor
-                    .total_out()
-                    .checked_sub(before)
-                    .expect("per-message compressor output is monotonic"),
-            )
-            .expect("produced bytes fit the supplied spare capacity");
-            // SAFETY: `compress_uninit` writes exactly `written` initialized
-            // bytes into the spare capacity returned by `BytesMut`.
-            unsafe {
-                self.out.advance_mut(written);
-            }
-            if self.compressor.total_in() as usize == payload.len() && status != Status::BufError {
-                break;
-            }
-            self.out.reserve(self.out.len().max(FLATE_MIN_GROWTH));
+                .get(compressor.total_in() as usize..)
+                .expect("compressor consumes only supplied payload"),
+            out.spare_capacity_mut(),
+            FlushCompress::Sync,
+        )?;
+        let written = usize::try_from(
+            compressor
+                .total_out()
+                .checked_sub(before)
+                .expect("per-message compressor output is monotonic"),
+        )
+        .expect("produced bytes fit the supplied spare capacity");
+        // SAFETY: `compress_uninit` writes exactly `written` initialized
+        // bytes into the spare capacity returned by `BytesMut`.
+        unsafe {
+            out.advance_mut(written);
         }
-
-        if let Some(prefix) = self.out.strip_suffix(TAIL) {
-            let len = prefix.len();
-            self.out.truncate(len);
-        }
-        if self.out.len() >= payload.len() {
+        // A full window need not contain the whole sync flush. Once even
+        // stripping its four-byte tail cannot save space, send plain bytes.
+        if out.len().saturating_sub(TAIL.len()) >= payload.len() {
             return Ok(None);
         }
-        Ok(Some(self.out.split().freeze()))
+        if out.len() < out.capacity()
+            && compressor.total_in() as usize == payload.len()
+            && status != Status::BufError
+        {
+            break;
+        }
+        out.reserve(out.len().max(FLATE_MIN_GROWTH));
     }
-}
 
-impl Default for MessageDeflater {
-    fn default() -> Self {
-        Self::new()
+    if let Some(prefix) = out.strip_suffix(TAIL) {
+        let len = prefix.len();
+        out.truncate(len);
     }
+    if out.len() >= payload.len() {
+        return Ok(None);
+    }
+    Ok(Some(out.freeze()))
 }
 
 impl MessageInflater {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
+        let decoder = DECODER.take().map_or_else(
+            || Decompress::new(false),
+            |mut decoder| {
+                decoder.reset(false);
+                decoder
+            },
+        );
         Self {
-            decoder: Decompress::new(false),
+            decoder,
             out: BytesMut::new(),
         }
     }
 
-    pub(crate) fn begin(&mut self) {
-        self.decoder.reset(false);
-        self.out.clear();
-    }
-
-    pub(crate) fn push(
+    fn push(
         &mut self,
         mut input: &[u8],
         max_message_size: Option<usize>,
@@ -153,16 +137,14 @@ impl MessageInflater {
         Ok(())
     }
 
-    pub(crate) fn finish(
-        &mut self,
-        max_message_size: Option<usize>,
-    ) -> Result<Bytes, WebSocketProtocolError> {
+    fn finish(mut self, max_message_size: Option<usize>) -> Result<Bytes, WebSocketProtocolError> {
         let mut tail = TAIL.as_slice();
         let status = self.inflate(&mut tail, FlushDecompress::Finish, max_message_size)?;
         if status != Status::StreamEnd && !tail.is_empty() {
             return Err(WebSocketProtocolError::InvalidCompressedPayload);
         }
-        Ok(self.out.split().freeze())
+        DECODER.set(Some(self.decoder));
+        Ok(self.out.freeze())
     }
 
     fn inflate(
@@ -223,15 +205,8 @@ impl MessageInflater {
     }
 }
 
-impl Default for MessageInflater {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl PerMessageDeflateMode for PerMessageDeflateEnabled {
     type Inflater = Option<MessageInflater>;
-    type Deflater = Option<MessageDeflater>;
 
     const ENABLED: bool = true;
 
@@ -239,24 +214,20 @@ impl PerMessageDeflateMode for PerMessageDeflateEnabled {
         None
     }
 
-    fn new_deflater() -> Self::Deflater {
-        None
-    }
-
-    fn compress(
-        deflater: &mut Self::Deflater,
-        payload: &[u8],
-    ) -> Result<Option<Bytes>, flate2::CompressError> {
+    fn compress(payload: &[u8]) -> Result<Option<Bytes>, flate2::CompressError> {
         if payload.is_empty() {
             return Ok(None);
         }
-        deflater
-            .get_or_insert_with(MessageDeflater::new)
-            .compress(payload)
-    }
-
-    fn begin_decompress(inflater: &mut Self::Inflater) {
-        inflater.get_or_insert_with(MessageInflater::new).begin();
+        let mut encoder = ENCODER.take().map_or_else(
+            || Compress::new(Compression::fast(), false),
+            |mut encoder| {
+                encoder.reset();
+                encoder
+            },
+        );
+        let result = compress_message(&mut encoder, payload)?;
+        ENCODER.set(Some(encoder));
+        Ok(result)
     }
 
     fn push_decompress(
@@ -273,27 +244,24 @@ impl PerMessageDeflateMode for PerMessageDeflateEnabled {
         inflater: &mut Self::Inflater,
         max_message_size: Option<usize>,
     ) -> Result<Bytes, WebSocketProtocolError> {
+        // An empty compressed message can reach FIN without a payload chunk.
         inflater
-            .get_or_insert_with(MessageInflater::new)
+            .take()
+            .unwrap_or_else(MessageInflater::new)
             .finish(max_message_size)
     }
 }
 
 impl PerMessageDeflateMode for PerMessageDeflateDisabled {
     type Inflater = ();
-    type Deflater = ();
 
     const ENABLED: bool = false;
 
     fn new_inflater() -> Self::Inflater {}
 
-    fn new_deflater() -> Self::Deflater {}
-
-    fn compress((): &mut Self::Deflater, _: &[u8]) -> Result<Option<Bytes>, flate2::CompressError> {
+    fn compress(_: &[u8]) -> Result<Option<Bytes>, flate2::CompressError> {
         Ok(None)
     }
-
-    fn begin_decompress((): &mut Self::Inflater) {}
 
     fn push_decompress(
         (): &mut Self::Inflater,
@@ -585,10 +553,7 @@ mod tests {
 
         let payload = compressed_zeroes(LIMIT * 4);
         let mut inflater = MessageInflater::new();
-        inflater.begin();
-        let outcome = inflater
-            .push(&payload, Some(LIMIT))
-            .and_then(|()| inflater.finish(Some(LIMIT)).map(|_| ()));
+        let outcome = inflater.push(&payload, Some(LIMIT));
 
         assert!(matches!(
             outcome,
@@ -609,7 +574,6 @@ mod tests {
 
         let payload = compressed_zeroes(LIMIT);
         let mut inflater = MessageInflater::new();
-        inflater.begin();
         inflater
             .push(&payload, Some(LIMIT))
             .expect("a message at the limit inflates");
@@ -627,27 +591,57 @@ mod tests {
 
     #[test]
     fn negotiated_codec_state_is_lazy_and_directional() {
-        let inflater = PerMessageDeflateEnabled::new_inflater();
-        let mut deflater = PerMessageDeflateEnabled::new_deflater();
-        assert!(inflater.is_none());
-        assert!(deflater.is_none());
-
+        super::ENCODER.set(None);
+        super::DECODER.set(None);
+        assert!(PerMessageDeflateEnabled::compress(b"").unwrap().is_none());
+        assert!(super::ENCODER.take().is_none());
         assert!(
-            PerMessageDeflateEnabled::compress(&mut deflater, b"")
+            PerMessageDeflateEnabled::compress(b"compressible compressible")
                 .unwrap()
-                .is_none()
+                .is_some()
         );
-        assert!(deflater.is_none(), "empty sends do not need zlib state");
+        assert!(super::ENCODER.take().is_some());
+        assert!(super::DECODER.take().is_none());
+    }
 
-        drop(
-            PerMessageDeflateEnabled::compress(&mut deflater, b"compressible compressible")
-                .unwrap(),
-        );
-        assert!(deflater.is_some());
-        assert!(
-            inflater.is_none(),
-            "outbound traffic does not allocate an inflater"
-        );
+    #[test]
+    fn only_a_partial_message_keeps_an_inflater() {
+        type Mode = PerMessageDeflateEnabled;
+        let mut first = Mode::new_inflater();
+        let mut second = Mode::new_inflater();
+        let source = [b'a'; 1024];
+        let encoded = Mode::compress(&source).unwrap().unwrap();
+        let (start, end) = encoded.split_at(2);
+        Mode::push_decompress(&mut first, start, None).unwrap();
+        assert!(first.is_some());
+        let other = [b'b'; 4096];
+        let unrelated = Mode::compress(&other).unwrap().unwrap();
+        Mode::push_decompress(&mut second, &unrelated, None).unwrap();
+        let held = Mode::finish_decompress(&mut second, None).unwrap();
+        assert!(second.is_none());
+        Mode::push_decompress(&mut first, end, None).unwrap();
+        let completed = Mode::finish_decompress(&mut first, None).unwrap();
+        assert!(first.is_none());
+        Mode::push_decompress(&mut second, &encoded, Some(source.len())).unwrap();
+        let reused = Mode::finish_decompress(&mut second, Some(source.len())).unwrap();
+        assert!(second.is_none());
+        assert_eq!(&held[..], &other);
+        assert_eq!(&completed[..], &source);
+        assert_eq!(completed, reused);
+    }
+
+    #[test]
+    fn large_messages_grow_past_the_first_compression_window() {
+        // A fixed column of consecutive little-endian IDs. The output spans
+        // multiple compressor output windows.
+        let source: Vec<_> = (0..100_000_u64).flat_map(u64::to_le_bytes).collect();
+        let encoded = PerMessageDeflateEnabled::compress(&source)
+            .unwrap()
+            .unwrap();
+        assert!(encoded.len() > super::INITIAL_COMPRESSED_CAPACITY);
+        let mut decoder = MessageInflater::new();
+        decoder.push(&encoded, None).unwrap();
+        assert_eq!(&decoder.finish(None).unwrap()[..], source);
     }
 
     #[test]
@@ -689,8 +683,7 @@ mod tests {
         // RFC 7692 message with trailing 00 00 ff ff stripped whose compressed
         // length is tiny compared to its decompressed size (4 KiB of 'a').
         let original = vec![b'a'; 4096];
-        let mut deflater = None;
-        let compressed = PerMessageDeflateEnabled::compress(&mut deflater, &original)
+        let compressed = PerMessageDeflateEnabled::compress(&original)
             .unwrap()
             .expect("highly compressible payload compresses");
         assert!(compressed.len() < 64);

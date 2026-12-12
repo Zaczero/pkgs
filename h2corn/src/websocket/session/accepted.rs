@@ -155,7 +155,6 @@ struct AcceptedSession<'a, T, M: PerMessageDeflateMode> {
     shutdown: watch::Receiver<ShutdownState>,
     codec: WebSocketCodec,
     inflater: M::Inflater,
-    deflater: M::Deflater,
     state: AcceptedWebSocketState,
     rx_bytes: u64,
     tx_bytes: u64,
@@ -187,7 +186,6 @@ where
             shutdown: config.shutdown,
             codec,
             inflater: M::new_inflater(),
-            deflater: M::new_deflater(),
             state: AcceptedWebSocketState::default(),
             rx_bytes: 0,
             tx_bytes: 0,
@@ -449,7 +447,7 @@ where
         opcode: crate::websocket::DataOpcode,
         payload: PayloadBytes,
     ) -> Result<(), H2CornError> {
-        let compressed: Option<Bytes> = M::compress(&mut self.deflater, payload.as_ref())
+        let compressed: Option<Bytes> = M::compress(payload.as_ref())
             .map_err(|_| WebSocketError::CompressionFailed.into_error())?;
         let (payload, compressed) =
             compressed.map_or((payload, false), |compressed| (compressed.into(), true));

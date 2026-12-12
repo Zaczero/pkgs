@@ -74,7 +74,7 @@ impl WebSocketCodec {
         inflater: &mut M::Inflater,
     ) -> Result<Option<DecodedFrame>, WebSocketProtocolError> {
         let max_message_size = self.max_message_size.map(NonZeroUsize::get);
-        self.start_current_frame::<M>(inflater, max_message_size)?;
+        self.start_current_frame::<M>(max_message_size)?;
         let Some(mut current) = self.current.take() else {
             return Ok(None);
         };
@@ -106,7 +106,6 @@ impl WebSocketCodec {
 
     fn start_current_frame<M: PerMessageDeflateMode>(
         &mut self,
-        inflater: &mut M::Inflater,
         max_message_size: Option<usize>,
     ) -> Result<(), WebSocketProtocolError> {
         if self.current.is_some() || self.segmented.len() < 2 {
@@ -147,20 +146,17 @@ impl WebSocketCodec {
             | FrameOpcode::Ping
             | FrameOpcode::Pong => None,
         };
-        if let Some(opcode) = data_opcode {
-            if !header.fin {
-                self.fragmented = if header.compressed {
-                    FragmentState::Compressed { opcode }
-                } else {
-                    FragmentState::Plain {
-                        opcode,
-                        data: BytesMut::new(),
-                    }
-                };
-            }
-            if header.compressed {
-                M::begin_decompress(inflater);
-            }
+        if let Some(opcode) = data_opcode
+            && !header.fin
+        {
+            self.fragmented = if header.compressed {
+                FragmentState::Compressed { opcode }
+            } else {
+                FragmentState::Plain {
+                    opcode,
+                    data: BytesMut::new(),
+                }
+            };
         }
         self.current = Some(CurrentFrame {
             fin: header.fin,
@@ -739,10 +735,37 @@ mod tests {
     }
 
     #[test]
+    fn empty_compressed_fragment_waits_for_data_before_acquiring_a_decoder() {
+        let mut codec = WebSocketCodec::default();
+        let mut inflater = PerMessageDeflateEnabled::new_inflater();
+        codec.push_segment(Bytes::from(encode_masked_client_frame_with_flags(
+            opcode::BINARY,
+            b"",
+            false,
+            wire::RSV1,
+        )));
+        assert!(
+            codec
+                .decode_next_with_inflater::<PerMessageDeflateEnabled>(&mut inflater)
+                .unwrap()
+                .is_none()
+        );
+        assert!(inflater.is_none());
+        codec.push_segment(Bytes::from(encode_masked_client_frame(
+            opcode::CONTINUATION,
+            b"\x00",
+            true,
+        )));
+        assert!(
+            matches!(codec.decode_next_with_inflater::<PerMessageDeflateEnabled>(&mut inflater).unwrap(), Some(DecodedFrame::Binary(data)) if data.is_empty())
+        );
+        assert!(inflater.is_none());
+    }
+
+    #[test]
     fn compressed_input_is_released_one_transport_segment_at_a_time() {
         let source = vec![b'a'; 16 * 1024];
-        let mut deflater = PerMessageDeflateEnabled::new_deflater();
-        let compressed = PerMessageDeflateEnabled::compress(&mut deflater, &source)
+        let compressed = PerMessageDeflateEnabled::compress(&source)
             .expect("compression succeeds")
             .expect("repetitive input compresses");
         let frame =
@@ -800,8 +823,7 @@ mod tests {
     fn websocket_codec_rejects_fragmented_compressed_message_over_limit() {
         let mut codec = WebSocketCodec::with_options(NonZeroUsize::new(8));
         let mut inflater = PerMessageDeflateEnabled::new_inflater();
-        let mut deflater = PerMessageDeflateEnabled::new_deflater();
-        let compressed = PerMessageDeflateEnabled::compress(&mut deflater, &[b'a'; 64])
+        let compressed = PerMessageDeflateEnabled::compress(&[b'a'; 64])
             .expect("compression succeeds")
             .expect("repetitive input compresses");
         let split = compressed.len() / 2;
