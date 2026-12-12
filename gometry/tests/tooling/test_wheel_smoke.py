@@ -237,7 +237,10 @@ def _quality_wheel(
     members = {
         **python_members,
         extension: extension_payload,
-        f'{dist_info}/METADATA': (f'Name: gometry\nVersion: {version}\n'.encode()),
+        f'{dist_info}/METADATA': (
+            f'Name: gometry\nVersion: {version}\n'
+            + ''.join(f'License-File: {name}\n' for name in licenses)
+        ).encode(),
         f'{dist_info}/WHEEL': (
             b'Wheel-Version: 1.0\n'
             b'Generator: maturin (1.15.0)\n'
@@ -1099,6 +1102,33 @@ def test_record_inspection_hashes_members_and_retains_only_needed_payloads(
     }
     assert result['payloads']['gometry/_api.py'] == b'value = 17\n'
     assert 'fixture-1.dist-info/RECORD' not in result['payloads']
+
+
+def test_wheel_licenses_belong_only_to_dist_info(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    licenses = {
+        'LICENSE-APACHE.md': b'apache\n',
+        'LICENSE-MIT.md': b'mit\n',
+        'LICENSE-THIRD-PARTY.md': b'third-party\n',
+    }
+    wheel = _quality_wheel(
+        tmp_path,
+        version='1.0.0',
+        python_members={'gometry/_lib.pyi': b'', 'gometry/py.typed': b'', **licenses},
+        licenses=licenses,
+        extension_payload=b'fixture',
+    )
+    monkeypatch.setattr(artifact_content, 'native_image_facts', lambda *_args: {})
+    expected = {
+        name: hashlib.sha256(data).hexdigest() for name, data in licenses.items()
+    }
+    with pytest.raises(
+        AssertionError, match='wheel licenses outside dist-info/licenses'
+    ):
+        artifact_content.inspect_wheel(
+            wheel, release=False, expected_prepared_inputs=expected
+        )
 
 
 def test_absolute_build_paths_are_allowed_only_in_dev_wheels(

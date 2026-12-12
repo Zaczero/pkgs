@@ -193,12 +193,10 @@ exclude_also = ["if _?TYPE_CHECKING:", "@overload"]
 module-name = "gometry._lib"
 python-source = "python"
 include = [
+  # Maturin already installs these under the wheel's .dist-info/licenses/.
   { path = "LICENSE-APACHE.md", format = "sdist" },
   { path = "LICENSE-MIT.md", format = "sdist" },
   { path = "LICENSE-THIRD-PARTY.md", format = "sdist" },
-  { path = "LICENSE-APACHE.md", format = "wheel" },
-  { path = "LICENSE-MIT.md", format = "wheel" },
-  { path = "LICENSE-THIRD-PARTY.md", format = "wheel" },
   { path = "rust-toolchain.toml", format = "sdist" },
   { path = ".cargo/config.toml", format = "sdist" },
   { path = "tools/wheel_smoke.py", format = "sdist" },

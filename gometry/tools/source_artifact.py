@@ -880,6 +880,7 @@ def inspect_sdist(
         name
         for name in names
         if forbidden_parts.intersection(Path(name).parts)
+        or name.startswith(f'{root}/gometry/LICENSE-')
         or Path(name).suffix in {'.pyc', '.pyo'}
         or any(
             part == 'target' or part.startswith('target-') for part in Path(name).parts

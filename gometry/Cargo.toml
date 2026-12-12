@@ -12,7 +12,6 @@ include = [
   "/src/**",
   "/Cargo.toml",
   "/README.md",
-  "/LICENSE-*",
   "/rust-toolchain.toml",
   "/native/*.rs",
   "/native/source_roots.txt",

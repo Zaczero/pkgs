@@ -13,6 +13,7 @@ import re
 import struct
 import tarfile
 import zipfile
+from email import message_from_string
 from itertools import chain
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
@@ -23,6 +24,7 @@ from _artifact_common import (
     IDENTIFIER,
     LIBTIFF,
     LICENSE_SCRIPT,
+    PREPARED_OUTPUT_FILES,
     ROOT,
     SOURCE_TOOL_MEMBERS,
     _sha256_bytes,
@@ -1291,18 +1293,14 @@ def inspect_wheel(
         if _is_native_library_member(name)
     }
     package = {name for name in names if name.startswith('gometry/')}
-    dist_info = {
-        name for name in names if name.startswith(f'{inspected["dist_info"]}/')
-    }
     has_extension = bool(binary_members)
     required = {'gometry/_lib.pyi', 'gometry/py.typed'}
     missing = sorted(required - names)
-    required_licenses = {
-        'LICENSE-APACHE.md',
-        'LICENSE-MIT.md',
-        'LICENSE-THIRD-PARTY.md',
+    license_members = {
+        name: f'{inspected["dist_info"]}/licenses/{name}'
+        for name in PREPARED_OUTPUT_FILES
+        if name.startswith('LICENSE-')
     }
-    bundled_licenses = {Path(name).name for name in dist_info if '/licenses/' in name}
     pth_files = [name for name in names if name.endswith('.pth')]
     generated_members = sorted(
         name
@@ -1322,15 +1320,19 @@ def inspect_wheel(
             _verify_native_debug_sections(payload, Path(f'{path}!{name}'))
     if missing:
         raise AssertionError(f'wheel missing required files: {missing}')
-    if missing_licenses := sorted(required_licenses - bundled_licenses):
+    misplaced = {
+        name for name in names if PurePosixPath(name).name in license_members
+    } - set(license_members.values())
+    if misplaced:
+        raise AssertionError(
+            f'wheel licenses outside dist-info/licenses: {sorted(misplaced)}'
+        )
+    if missing_licenses := sorted(set(license_members.values()) - names):
         raise AssertionError(f'wheel missing dist-info licenses: {missing_licenses}')
-    third_party = [
-        name for name in dist_info if name.endswith('/licenses/LICENSE-THIRD-PARTY.md')
-    ]
-    if len(third_party) != 1:
-        raise AssertionError(f'expected one third-party license file: {third_party!r}')
     try:
-        third_party_text = payloads[third_party[0]].decode('utf-8')
+        third_party_text = payloads[license_members['LICENSE-THIRD-PARTY.md']].decode(
+            'utf-8'
+        )
     except UnicodeDecodeError as error:
         raise AssertionError(
             f'wheel third-party license is not UTF-8: {path}'
@@ -1338,28 +1340,15 @@ def inspect_wheel(
     if expected_prepared_inputs is None:
         verify_native_notice_texts(third_party_text, path)
     else:
-        for license_name in required_licenses:
+        for license_name, member in license_members.items():
             expected_hash = expected_prepared_inputs.get(license_name)
-            members_for_license = [
-                name for name in dist_info if name.endswith(f'/licenses/{license_name}')
-            ]
             if (
                 not isinstance(expected_hash, str)
                 or HEX_DIGEST.fullmatch(expected_hash) is None
-                or len(members_for_license) != 1
-                or inspected['members'][members_for_license[0]]['sha256']
-                != expected_hash
+                or inspected['members'][member]['sha256'] != expected_hash
             ):
                 raise AssertionError(
                     f'wheel license identity differs from staged source: {license_name}'
-                )
-            root_copies = [name for name in names if name == license_name]
-            if (
-                root_copies
-                and inspected['members'][root_copies[0]]['sha256'] != expected_hash
-            ):
-                raise AssertionError(
-                    f'wheel root license differs from staged source: {license_name}'
                 )
     if generated_members:
         raise AssertionError(
@@ -1380,16 +1369,11 @@ def inspect_wheel(
         raise AssertionError(
             f'wheel dist-info contains invalid UTF-8: {path}'
         ) from error
-    name_lines = [
-        line.removeprefix('Name: ').strip()
-        for line in metadata.splitlines()
-        if line.startswith('Name: ')
-    ]
-    version_lines = [
-        line.removeprefix('Version: ').strip()
-        for line in metadata.splitlines()
-        if line.startswith('Version: ')
-    ]
+    headers = message_from_string(metadata)
+    if sorted(headers.get_all('License-File', [])) != sorted(license_members):
+        raise AssertionError(f'wheel METADATA must declare each license once: {path}')
+    name_lines = headers.get_all('Name', [])
+    version_lines = headers.get_all('Version', [])
     if len(name_lines) != 1 or name_lines[0].lower() != 'gometry':
         raise AssertionError(f'wheel METADATA does not identify gometry: {path}')
     if len(version_lines) != 1:
