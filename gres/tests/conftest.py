@@ -399,10 +399,15 @@ def _postgres_server(log: Path, *leaf_signature: str) -> Iterator[Postgres]:
             )
 
 
-@pytest.fixture
-def standby_port(postgres: Postgres, tmp_path: Path) -> Iterator[int]:
-    """A hot standby streaming from this worker's primary; no external replication setup."""
-    data = tmp_path / 'replica'
+@pytest.fixture(scope='module')
+def standby_port(
+    postgres: Postgres, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[int]:
+    """Share one read-only replica of this worker's primary across the opening tests."""
+    # The copy lives only as long as the test cluster. Don't sync the entire
+    # backup to disk here or again at recovery startup. Keep the primary durable.
+    directory = tmp_path_factory.mktemp('standby')
+    data = directory / 'replica'
     subprocess.run(
         [
             'pg_basebackup',
@@ -416,6 +421,9 @@ def standby_port(postgres: Postgres, tmp_path: Path) -> Iterator[int]:
             'gres_test',
             '-w',
             '--checkpoint=fast',
+            '--no-estimate-size',
+            '--no-sync',
+            '--verbose',
             '--write-recovery-conf',
         ],
         env={
@@ -426,15 +434,21 @@ def standby_port(postgres: Postgres, tmp_path: Path) -> Iterator[int]:
             'PGSSLROOTCERT': str(postgres.cert),
         },
         check=True,
-        capture_output=True,
-        timeout=30,
+        timeout=40,
     )
     with socket.socket() as reserved:
         reserved.bind(('127.0.0.1', 0))
         port = reserved.getsockname()[1]
     ctl = ['pg_ctl', '-D', str(data), '-w', '-t', '15']
     subprocess.run(
-        [*ctl, '-l', str(tmp_path / 'standby.log'), '-o', f'-p {port}', 'start'],
+        [
+            *ctl,
+            '-l',
+            str(directory / 'standby.log'),
+            '-o',
+            f'-F -p {port}',
+            'start',
+        ],
         check=True,
         timeout=20,
     )
