@@ -10,6 +10,11 @@ Written in Rust, for Python 3.11+.
 pip install blurhash-rs
 ```
 
+If pip needs to build from source, install Rust nightly with
+`rustup toolchain install nightly --profile minimal` and a native linker
+(`build-essential` on Debian or Ubuntu), then retry the install. On x86-64,
+both wheels and source builds target `x86-64-v2`.
+
 ## Encode and decode an image
 
 ```py

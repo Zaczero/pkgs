@@ -10,6 +10,11 @@ SHA-256, or SHA-512. Python 3.11+.
 pip install totp-rs
 ```
 
+If pip needs to build from source, install Rust nightly with
+`rustup toolchain install nightly --profile minimal` and a native linker
+(`build-essential` on Debian or Ubuntu), then retry the install. On x86-64,
+both wheels and source builds target `x86-64-v2`.
+
 ## Usage
 
 ```py
