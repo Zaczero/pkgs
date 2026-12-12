@@ -63,11 +63,17 @@ enum ExactClassifiedSegmentProjection {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ExactSegmentProjection {
+struct ProjectionRatio {
     numerator: ExactDyadic,
     denominator: ExactDyadic,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ExactSegmentProjection {
+    ratio: ProjectionRatio,
     fraction: f64,
     // This is an emitted-witness override only; source calculations use N/D.
+    #[cfg(test)]
     emitted_foot: Option<XY>,
 }
 
@@ -76,6 +82,7 @@ pub(crate) struct CertifiedSegmentProjection {
     point: XY,
     segment: Segment,
     fraction: f64,
+    #[cfg(test)]
     foot: XY,
 }
 
@@ -100,8 +107,7 @@ pub(crate) enum SegmentProjection {
 }
 
 struct ExactProjectionTerms {
-    numerator: ExactDyadic,
-    denominator: ExactDyadic,
+    ratio: ProjectionRatio,
     determinant: ExactDyadic,
 }
 

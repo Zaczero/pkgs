@@ -12,38 +12,38 @@ fn assert_projection_ratio(
 ) {
     let expected_numerator = ExactDyadic::from_f64(numerator);
     let expected_denominator = ExactDyadic::from_f64(denominator);
-    match projection {
-        super::SegmentProjection::CertifiedInterior(certified) => {
-            let exact = certified.exact().unwrap();
-            assert_eq!(
-                compare_ratios(
-                    &exact.numerator,
-                    &exact.denominator,
-                    &expected_numerator,
-                    &expected_denominator,
-                )
-                .unwrap(),
-                std::cmp::Ordering::Equal,
-            );
-        },
-        super::SegmentProjection::ExactInterior(exact) => {
-            assert_eq!(
-                compare_ratios(
-                    &exact.numerator,
-                    &exact.denominator,
-                    &expected_numerator,
-                    &expected_denominator,
-                )
-                .unwrap(),
-                std::cmp::Ordering::Equal,
-            );
-        },
-        other @ (super::SegmentProjection::Start
-        | super::SegmentProjection::Interior(_)
-        | super::SegmentProjection::End) => {
-            panic!("expected a source-bound interior, got {other:?}")
-        },
-    }
+    assert!(projection.uses_exact_ratio());
+    let exact = projection.exact_ratio().unwrap();
+    assert_eq!(
+        compare_ratios(
+            &exact.numerator,
+            &exact.denominator,
+            &expected_numerator,
+            &expected_denominator,
+        )
+        .unwrap(),
+        std::cmp::Ordering::Equal,
+    );
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn interpolation_rounds_the_coordinates_without_rounding_the_parameter() {
+    use crate::test_support::exact_operation_counts::measure;
+
+    // The projected parameter is 29/100. Multiplying its rounded binary64
+    // value by 100 would produce the predecessor of 29 on both axes.
+    let start = Point::new_raw_xy(0.0, 0.0);
+    let end = Point::new_raw_xy(100.0, 100.0);
+    let projection = segment_projection(XY::new(28.0, 30.0), Segment {
+        start: start.xy(),
+        end: end.xy(),
+    })
+    .unwrap();
+    assert!(matches!(projection, super::SegmentProjection::Interior(_)));
+    let (result, counts) = measure(|| projection.interpolate_point(start, end));
+    assert_eq!(result.unwrap(), Point::new_raw_xy(29.0, 29.0));
+    assert_eq!(counts.ratio_roundings, 2);
 }
 
 #[test]
@@ -166,8 +166,8 @@ fn exact_clamp_classification_wins_around_one_plus_two_to_the_minus_fifty_four()
         .unwrap();
     assert_eq!(
         compare_ratios(
-            &terms.numerator,
-            &terms.denominator,
+            &terms.ratio.numerator,
+            &terms.ratio.denominator,
             &expected_numerator,
             &ExactDyadic::from_f64(1.0),
         )

@@ -12,9 +12,9 @@ use super::{
     CertifiedSegmentProjection, ClassifiedSegmentProjection, DdInterval,
     ExactClassifiedSegmentProjection, ExactDistanceWitness, ExactProjectionTerms,
     ExactSegmentProjection, ExactSquaredDistance, FilteredInteriorProjection, PointSegmentMetric,
-    PointSegmentSelection, PointSegmentWitnessKind, SegmentProjection, SelectionProjectionSource,
-    SourceInteriorProjection, SourcePair, SquaredDistanceFilter, SquaredDistanceKey, WitnessRole,
-    certified_projection,
+    PointSegmentSelection, PointSegmentWitnessKind, ProjectionRatio, SegmentProjection,
+    SelectionProjectionSource, SourceInteriorProjection, SourcePair, SquaredDistanceFilter,
+    SquaredDistanceKey, WitnessRole, certified_projection,
 };
 use crate::error::{ErrorKind, Result};
 use crate::geometry::numerics::product::ExactSign;
@@ -76,15 +76,7 @@ pub(super) fn source_product(left: f64, right: f64) -> Option<f64> {
     (product.is_normal() || (product == 0.0 && (left == 0.0 || right == 0.0))).then_some(product)
 }
 
-impl CertifiedSegmentProjection {
-    fn exact(self) -> Result<ExactSegmentProjection> {
-        let mut exact = exact_interior_projection(self.point, self.segment)?;
-        exact.emitted_foot = Some(self.foot);
-        Ok(exact)
-    }
-}
-
-impl ExactSegmentProjection {
+impl ProjectionRatio {
     fn interpolate(&self, start: f64, end: f64) -> Result<f64> {
         let numerator = ExactDyadic::from_f64(start)
             .try_product(&self.denominator)?
@@ -96,23 +88,16 @@ impl ExactSegmentProjection {
         let numerator = ExactDyadic::from_f64(value).try_product(&self.numerator)?;
         round_ratio(&numerator, &self.denominator)
     }
+}
 
-    fn squared_distance(&self, point: XY, segment: Segment) -> Result<ExactSquaredDistance> {
-        ExactSquaredDistance::from_projection(point, segment, self)
-    }
-
-    fn distance(&self, point: XY, segment: Segment) -> Result<f64> {
-        let squared = self.squared_distance(point, segment)?;
-        round_sqrt_ratio(&squared.numerator, &squared.denominator)
-    }
-
-    #[cfg(test)]
+#[cfg(test)]
+impl ExactSegmentProjection {
     fn emitted_xy(&self, segment: Segment) -> Result<XY> {
         Ok(match self.emitted_foot {
             Some(foot) => foot,
             None => XY::new(
-                self.interpolate(segment.start.x, segment.end.x)?,
-                self.interpolate(segment.start.y, segment.end.y)?,
+                self.ratio.interpolate(segment.start.x, segment.end.x)?,
+                self.ratio.interpolate(segment.start.y, segment.end.y)?,
             ),
         })
     }
@@ -157,8 +142,8 @@ impl SegmentProjection {
             Self::Start => Ok(ExactRational::zero()),
             Self::End => Ok(ExactRational::one()),
             Self::Interior(_) | Self::CertifiedInterior(_) | Self::ExactInterior(_) => {
-                let (numerator, denominator) = self.exact_ratio()?;
-                ExactRational::new(numerator, denominator)
+                let ratio = self.exact_ratio()?;
+                ExactRational::new(ratio.numerator, ratio.denominator)
             },
         }
     }
@@ -169,8 +154,10 @@ impl SegmentProjection {
             Self::Interior(projection) => {
                 source_projection_distance(projection.point, projection.segment)
             },
-            Self::CertifiedInterior(projection) => projection.exact()?.distance(point, segment),
-            Self::ExactInterior(projection) => projection.distance(point, segment),
+            Self::CertifiedInterior(_) | Self::ExactInterior(_) => {
+                let squared = exact_source_squared(point, segment)?;
+                round_sqrt_ratio(&squared.numerator, &squared.denominator)
+            },
             Self::End => Ok(point_distance(point, segment.end)),
         }
     }
@@ -181,12 +168,8 @@ impl SegmentProjection {
             Self::Interior(projection) => {
                 source_projection_squared(projection.point, projection.segment)
             },
-            Self::CertifiedInterior(projection) => projection
-                .exact()?
-                .squared_distance(point, segment)?
-                .rounded(),
-            Self::ExactInterior(projection) => {
-                projection.squared_distance(point, segment)?.rounded()
+            Self::CertifiedInterior(_) | Self::ExactInterior(_) => {
+                exact_source_squared(point, segment)?.rounded()
             },
             Self::End => Ok(point_distance(point, segment.end).powi(2)),
         }
@@ -198,13 +181,13 @@ impl SegmentProjection {
             (Self::Start, _) | (_, Self::End) => Ok(Ordering::Less),
             (Self::End, _) | (_, Self::Start) => Ok(Ordering::Greater),
             _ => {
-                let (left_numerator, left_denominator) = self.exact_ratio()?;
-                let (right_numerator, right_denominator) = other.exact_ratio()?;
+                let left = self.exact_ratio()?;
+                let right = other.exact_ratio()?;
                 compare_ratios(
-                    &left_numerator,
-                    &left_denominator,
-                    &right_numerator,
-                    &right_denominator,
+                    &left.numerator,
+                    &left.denominator,
+                    &right.numerator,
+                    &right.denominator,
                 )
             },
         }
@@ -224,19 +207,13 @@ impl SegmentProjection {
         })
     }
 
-    fn exact_ratio(&self) -> Result<(ExactDyadic, ExactDyadic)> {
-        let projection = match self {
-            Self::Interior(projection) => {
-                return exact_interior_projection(projection.point, projection.segment)
-                    .map(|projection| (projection.numerator, projection.denominator));
-            },
-            Self::CertifiedInterior(projection) => projection.exact()?,
-            Self::ExactInterior(projection) => {
-                return Ok((projection.numerator.clone(), projection.denominator.clone()));
-            },
+    fn exact_ratio(&self) -> Result<ProjectionRatio> {
+        match self {
+            Self::Interior(p) => interior_ratio(p.point, p.segment),
+            Self::CertifiedInterior(p) => interior_ratio(p.point, p.segment),
+            Self::ExactInterior(p) => Ok(p.ratio.clone()),
             Self::Start | Self::End => unreachable!("endpoint ratio has no interior recipe"),
-        };
-        Ok((projection.numerator, projection.denominator))
+        }
     }
 
     pub(in crate::geometry) fn interpolate_point(&self, start: Point, end: Point) -> Result<Point> {
@@ -244,13 +221,9 @@ impl SegmentProjection {
         let projection = match self {
             Self::Start => return Ok(start),
             Self::End => return Ok(end),
-            Self::Interior(projection) => {
-                exact = exact_interior_projection(projection.point, projection.segment)?;
-                &exact
-            },
-            Self::ExactInterior(projection) => projection.as_ref(),
-            Self::CertifiedInterior(certified) => {
-                exact = certified.exact()?;
+            Self::ExactInterior(projection) => &projection.ratio,
+            Self::Interior(_) | Self::CertifiedInterior(_) => {
+                exact = self.exact_ratio()?;
                 &exact
             },
         };
@@ -260,27 +233,26 @@ impl SegmentProjection {
                 _ => Ok(None),
             }
         };
-        Ok(Point::new_axes(
+        if let Ok(point) = Point::new_axes(
             projection.interpolate(start.x, end.x)?,
             projection.interpolate(start.y, end.y)?,
             ZOrdinate(interpolate_optional(start.z(), end.z())?),
             MOrdinate(interpolate_optional(start.m(), end.m())?),
-        )
-        .unwrap_or(if projection.fraction <= 0.5 {
-            start
+        ) {
+            Ok(point)
         } else {
-            end
-        }))
+            // Preserve the original nearest-endpoint fallback. Only a failed
+            // point needs a rounded fraction; the filtered estimate can differ.
+            let fraction = round_ratio(&projection.numerator, &projection.denominator)?;
+            Ok(if fraction <= 0.5 { start } else { end })
+        }
     }
 
     pub(in crate::geometry) fn scale(&self, value: f64) -> Result<f64> {
         Ok(match self {
             Self::Start => 0.0,
-            Self::Interior(projection) => {
-                exact_interior_projection(projection.point, projection.segment)?.scale(value)?
-            },
-            Self::CertifiedInterior(projection) => projection.exact()?.scale(value)?,
-            Self::ExactInterior(projection) => projection.scale(value)?,
+            Self::Interior(_) | Self::CertifiedInterior(_) => self.exact_ratio()?.scale(value)?,
+            Self::ExactInterior(projection) => projection.ratio.scale(value)?,
             Self::End => value,
         })
     }
@@ -373,13 +345,13 @@ pub(super) fn classify_segment_projection_exact(
     segment: Segment,
 ) -> Result<ExactClassifiedSegmentProjection> {
     let terms = exact_projection_terms(point, segment)?;
-    if terms.denominator.is_zero() {
+    if terms.ratio.denominator.is_zero() {
         return Ok(ExactClassifiedSegmentProjection::Start);
     }
-    if terms.numerator.sign() != ExactSign::Positive {
+    if terms.ratio.numerator.sign() != ExactSign::Positive {
         return Ok(ExactClassifiedSegmentProjection::Start);
     }
-    if terms.numerator.cmp(&terms.denominator) != Ordering::Less {
+    if terms.ratio.numerator.cmp(&terms.ratio.denominator) != Ordering::Less {
         return Ok(ExactClassifiedSegmentProjection::End);
     }
     Ok(ExactClassifiedSegmentProjection::Interior(terms))
@@ -403,11 +375,14 @@ fn projection_from_classification(
         ClassifiedSegmentProjection::FilteredInterior(filtered) => {
             if let Some((fraction, foot)) = certified_projection(point, segment, filtered.fraction)
             {
+                #[cfg(not(test))]
+                let _ = foot;
                 return Ok(SegmentProjection::CertifiedInterior(
                     CertifiedSegmentProjection {
                         point,
                         segment,
                         fraction,
+                        #[cfg(test)]
                         foot,
                     },
                 ));
@@ -425,47 +400,76 @@ fn projection_from_classification(
             }
         },
     };
-    let fraction = round_ratio(&terms.numerator, &terms.denominator)?;
+    let fraction = round_ratio(&terms.ratio.numerator, &terms.ratio.denominator)?;
+    #[cfg(not(test))]
+    let _ = historical_fraction;
+    #[cfg(test)]
     let emitted_foot = historical_fraction
         .filter(|historical| historical.to_bits() == fraction.to_bits())
         .map(|historical| interpolate_segment_point(segment.start, segment.end, historical));
     Ok(SegmentProjection::ExactInterior(Box::new(
         ExactSegmentProjection {
-            numerator: terms.numerator,
-            denominator: terms.denominator,
+            ratio: terms.ratio,
             fraction,
+            #[cfg(test)]
             emitted_foot,
         },
     )))
 }
 
+#[cfg(test)]
 fn exact_interior_projection(point: XY, segment: Segment) -> Result<ExactSegmentProjection> {
-    let terms = exact_projection_terms(point, segment)?;
-    debug_assert!(!terms.denominator.is_zero());
-    debug_assert_eq!(terms.numerator.sign(), ExactSign::Positive);
-    debug_assert!(terms.numerator.cmp(&terms.denominator).is_lt());
-    let fraction = round_ratio(&terms.numerator, &terms.denominator)?;
+    let ratio = interior_ratio(point, segment)?;
+    let fraction = round_ratio(&ratio.numerator, &ratio.denominator)?;
     Ok(ExactSegmentProjection {
-        numerator: terms.numerator,
-        denominator: terms.denominator,
+        ratio,
         fraction,
         emitted_foot: None,
     })
 }
 
+/// The clamping decision already established 0 < N < D. Interpolation and
+/// along-segment order need only dot products, not a perpendicular distance.
+fn interior_ratio(point: XY, segment: Segment) -> Result<ProjectionRatio> {
+    let ratio = ProjectionVectors::new(point, segment)?.ratio()?;
+    debug_assert!(!ratio.denominator.is_zero());
+    debug_assert_eq!(ratio.numerator.sign(), ExactSign::Positive);
+    debug_assert!(ratio.numerator.cmp(&ratio.denominator).is_lt());
+    Ok(ratio)
+}
+
+struct ProjectionVectors {
+    dx: ExactDyadic,
+    dy: ExactDyadic,
+    qx: ExactDyadic,
+    qy: ExactDyadic,
+}
+
+impl ProjectionVectors {
+    fn new(point: XY, segment: Segment) -> Result<Self> {
+        Ok(Self {
+            dx: projection_difference(segment.end.x, segment.start.x)?,
+            dy: projection_difference(segment.end.y, segment.start.y)?,
+            qx: projection_difference(point.x, segment.start.x)?,
+            qy: projection_difference(point.y, segment.start.y)?,
+        })
+    }
+
+    fn ratio(&self) -> Result<ProjectionRatio> {
+        let Self { dx, dy, qx, qy } = self;
+        Ok(ProjectionRatio {
+            numerator: qx.try_product(dx)?.try_add(qy.try_product(dy)?)?,
+            denominator: dx.try_product(dx)?.try_add(dy.try_product(dy)?)?,
+        })
+    }
+}
+
 pub(super) fn exact_projection_terms(point: XY, segment: Segment) -> Result<ExactProjectionTerms> {
-    let dx = projection_difference(segment.end.x, segment.start.x)?;
-    let dy = projection_difference(segment.end.y, segment.start.y)?;
-    let qx = projection_difference(point.x, segment.start.x)?;
-    let qy = projection_difference(point.y, segment.start.y)?;
-    let numerator = qx.try_product(&dx)?.try_add(qy.try_product(&dy)?)?;
-    let denominator = dx.try_product(&dx)?.try_add(dy.try_product(&dy)?)?;
+    let vectors = ProjectionVectors::new(point, segment)?;
+    let ratio = vectors.ratio()?;
+    let ProjectionVectors { dx, dy, qx, qy } = vectors;
     let determinant = dx.try_product(&qy)?.try_subtract(dy.try_product(&qx)?)?;
-    Ok(ExactProjectionTerms {
-        numerator,
-        denominator,
-        determinant,
-    })
+    Ok(ExactProjectionTerms { ratio, determinant })
 }
 
 impl ExactSquaredDistance {
@@ -477,16 +481,7 @@ impl ExactSquaredDistance {
     }
 
     pub(super) fn interior(terms: &ExactProjectionTerms) -> Result<Self> {
-        Self::from_operands(&terms.determinant, &terms.denominator)
-    }
-
-    fn from_projection(
-        point: XY,
-        segment: Segment,
-        _projection: &ExactSegmentProjection,
-    ) -> Result<Self> {
-        let terms = exact_projection_terms(point, segment)?;
-        Self::from_operands(&terms.determinant, &terms.denominator)
+        Self::from_operands(&terms.determinant, &terms.ratio.denominator)
     }
 
     pub(super) fn rounded(&self) -> Result<f64> {
@@ -764,11 +759,11 @@ fn point_segment_metric_exact(point: XY, segment: Segment) -> Result<PointSegmen
         ExactClassifiedSegmentProjection::Interior(terms) => {
             let squared = ExactSquaredDistance::interior(&terms)?;
             let rounded = squared.rounded_trustworthy()?;
-            let fraction = round_ratio(&terms.numerator, &terms.denominator)?;
+            let fraction = round_ratio(&terms.ratio.numerator, &terms.ratio.denominator)?;
             let projection = SegmentProjection::ExactInterior(Box::new(ExactSegmentProjection {
-                numerator: terms.numerator,
-                denominator: terms.denominator,
+                ratio: terms.ratio,
                 fraction,
+                #[cfg(test)]
                 emitted_foot: None,
             }));
             match rounded {
