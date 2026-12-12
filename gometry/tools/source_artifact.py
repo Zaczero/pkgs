@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import runpy
 import shutil
 import stat
 import subprocess
@@ -76,6 +77,7 @@ _PRODUCER_FIXED_INPUTS = frozenset({
     '.github/scripts/about.hbs',
     '.github/scripts/about.toml',
     '.github/scripts/gen_licenses.py',
+    '.github/scripts/standalone_cargo.py',
     '.github/scripts/render_pypi_readme.py',
     *RELEASE_BUILD_INPUTS,
     *(f'gometry/{member}' for member in SOURCE_TOOL_MEMBERS),
@@ -437,48 +439,6 @@ def _rewrite_sdist(
             raise
 
 
-def _without_unused_workspace_patch(
-    payload: bytes, normalized_lock: bytes
-) -> bytes | None:
-    """Remove the inherited Tokio patch only if Cargo proved this revision unused."""
-    name = 'parking_lot_core'
-    text = payload.decode('utf-8')
-    original = tomllib.loads(text)
-    patches = original.get('patch', {}).get('crates-io', {})
-    patch = patches.get(name)
-    if not isinstance(patch, dict) or not {'git', 'rev'} <= patch.keys():
-        return None
-    lock = tomllib.loads(normalized_lock.decode('utf-8'))
-    source = f'git+{patch["git"]}?rev={patch["rev"]}#{patch["rev"]}'
-    if not any(
-        entry['name'] == name and entry.get('source') == source
-        for entry in lock.get('patch', {}).get('unused', ())
-    ):
-        return None
-
-    # Maturin preserves the workspace's inline patch declarations. Prove that
-    # the localized edit removes exactly the unused entry after parsing.
-    section = re.search(r'(?ms)^\[patch\.crates-io\][^\S\n]*\n.*?(?=^\[|\Z)', text)
-    if section is None:
-        raise AssertionError('cannot locate the standalone Cargo patch table')
-    if len(patches) == 1:
-        replacement = ''
-        del original['patch']['crates-io']
-        if not original['patch']:
-            del original['patch']
-    else:
-        replacement, count = re.subn(
-            rf'(?m)^{name}\s*=\s*\{{[^\n]*\}}[^\n]*\n', '', section[0]
-        )
-        if count != 1:
-            raise AssertionError('cannot locate the inline unused Cargo patch')
-        del patches[name]
-    updated = text[: section.start()] + replacement + text[section.end() :]
-    if tomllib.loads(updated) != original:
-        raise AssertionError('pruning the unused patch changed other Cargo settings')
-    return updated.encode('utf-8')
-
-
 def _prepare_source_outputs(root: Path = ROOT) -> dict[str, str]:
     readme_script = root.parent / '.github' / 'scripts' / 'render_pypi_readme.py'
     license_script = root.parent / '.github' / 'scripts' / 'gen_licenses.py'
@@ -655,7 +615,10 @@ def stage_sdist(
                 raise AssertionError('Maturin did not include the producer Cargo.lock')
             evidence = _sdist_cargo_evidence(source_root, preimage, locked=False)
             cargo_manifest = source_root / 'Cargo.toml'
-            standalone = _without_unused_workspace_patch(
+            # This workspace transformation belongs to the producer only.
+            standalone = runpy.run_path(
+                str(ROOT.parent / '.github/scripts/standalone_cargo.py')
+            )['without_unused_workspace_patch'](
                 cargo_manifest.read_bytes(), evidence['normalized_lock_bytes']
             )
             if standalone is not None:

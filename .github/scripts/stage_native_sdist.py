@@ -17,6 +17,7 @@ from pathlib import Path
 
 from ci_lib import package_info, write_outputs
 from distribution_metadata import read_verified_metadata
+from standalone_cargo import without_unused_workspace_patch
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -53,6 +54,26 @@ def finalize(archive: Path) -> None:
                 raise ValueError(
                     'normalizing the standalone lock changed a dependency identity'
                 )
+            # Cargo fetches Git patches even when the standalone package does
+            # not use them. Let Cargo prove non-use, then recheck the full graph.
+            manifest = root / 'Cargo.toml'
+            standalone = without_unused_workspace_patch(
+                manifest.read_bytes(), normalized
+            )
+            if standalone is not None:
+                manifest.write_bytes(standalone)
+                lock.write_bytes(original)
+                subprocess.run(command, cwd=root, stdout=subprocess.DEVNULL, check=True)
+                updated = lock.read_bytes()
+                before = tomllib.loads(normalized.decode())
+                after = tomllib.loads(updated.decode())
+                before.pop('patch', None)
+                after.pop('patch', None)
+                if before != after:
+                    raise ValueError(
+                        'removing an unused patch changed the standalone graph'
+                    )
+                normalized = updated
             subprocess.run(
                 [*command, '--locked'], cwd=root, stdout=subprocess.DEVNULL, check=True
             )
@@ -60,6 +81,8 @@ def finalize(archive: Path) -> None:
                 f'{root.name}/Cargo.lock': normalized,
                 f'{root.name}/.cargo/config.toml': config,
             }
+            if standalone is not None:
+                patched[f'{root.name}/Cargo.toml'] = standalone
             output = dest / archive.name
             with (
                 output.open('wb') as raw,
