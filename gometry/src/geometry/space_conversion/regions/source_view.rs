@@ -1358,12 +1358,19 @@ impl<C: RegionSource> DerivedBankView<C> {
         source: Arc<C>,
         build: impl FnOnce(&Arc<C>) -> Result<BankAssembly<C>>,
     ) -> Result<Self> {
+        let assembly = build(&source)?;
+        Self::from_assembly(source, assembly)
+    }
+
+    // Keep sewing independent of the producer closure: only the source type
+    // determines how to interpret the completed bank assembly.
+    fn from_assembly(source: Arc<C>, assembly: BankAssembly<C>) -> Result<Self> {
         let BankAssembly {
             pieces: parts,
             nodes: node_pairs,
             spans: span_pairs,
             collapsed,
-        } = build(&source)?;
+        } = assembly;
         let mut nodes = 0_usize;
         let mut spans = 0_usize;
         let mut faces = 1_usize;
