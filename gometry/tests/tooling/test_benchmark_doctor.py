@@ -120,7 +120,9 @@ def test_private_runtime_build_info_matches_current_source() -> None:
     )
     extension = doctor._extension_identity()
     path = Path(extension['path'])
-    assert extension['sha256'] == hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open('rb') as stream:
+        assert extension['sha256'] == hashlib.file_digest(stream, 'sha256').hexdigest()
+    assert extension['size_bytes'] == path.stat().st_size
     assert 'tied_to_checkout' not in extension
 
 

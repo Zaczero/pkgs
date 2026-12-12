@@ -32,6 +32,7 @@ for _path in (_TOOLS, _DRIVERS):
 from _artifact_common import _runtime_interpreter, sha256_file
 from bench_doctor import (
     PACKAGES,
+    _content_digest,
     _package_identity,
     _distribution_owned_paths,
     _ENGINE_LIBRARY_TOKENS,
@@ -57,11 +58,8 @@ from benchmark_evidence import identity_digest as identity_sha256
 
 def _file_identity(path: Path) -> dict[str, Any]:
     resolved = path.resolve()
-    return {
-        'path': str(resolved),
-        'sha256': sha256_file(resolved),
-        'size_bytes': resolved.stat().st_size,
-    }
+    sha256, size = _content_digest(resolved)
+    return {'path': str(resolved), 'sha256': sha256, 'size_bytes': size}
 
 
 def _distribution_identity(distribution: Any) -> dict[str, Any]:
@@ -79,7 +77,7 @@ def _distribution_identity(distribution: Any) -> dict[str, Any]:
 
 
 def _benchmark_libraries(
-    packages: dict[str, Any], extension_path: Path
+    packages: dict[str, Any], extension: dict[str, Any]
 ) -> list[dict[str, Any]]:
     owned_paths = {
         path
@@ -89,15 +87,17 @@ def _benchmark_libraries(
     engine_tokens = tuple(
         token for name in packages for token in _ENGINE_LIBRARY_TOKENS.get(name, ())
     )
-    libraries = [
-        _file_identity(path)
-        for path in _native_library_paths()
-        if str(path.resolve()) in owned_paths
-        or path.resolve() == extension_path
-        or any(token in path.name.lower() for token in engine_tokens)
-    ]
-    if not any(item['path'] == str(extension_path) for item in libraries):
-        libraries.append(_file_identity(extension_path))
+    libraries = []
+    for path in _native_library_paths():
+        resolved = str(path.resolve())
+        if resolved == extension['path']:
+            libraries.append(extension)
+        elif resolved in owned_paths or any(
+            token in path.name.lower() for token in engine_tokens
+        ):
+            libraries.append(_file_identity(path))
+    if extension not in libraries:
+        libraries.append(extension)
     return libraries
 
 
@@ -323,11 +323,7 @@ class BenchmarkRuntime:
         ):
             raise AssertionError('quality package root differs from runtime admission')
 
-        native_libraries = _benchmark_libraries(packages, extension_path)
-        native_libraries = [
-            extension if item.get('path') == extension['path'] else item
-            for item in native_libraries
-        ]
+        native_libraries = _benchmark_libraries(packages, extension)
         harness_commit = (
             self.run_admission['harness_commit']
             if self.run_admission is not None
@@ -443,7 +439,7 @@ class BenchmarkRuntime:
                     f'benchmark package changed during measurement: {name}'
                 )
         libraries = _benchmark_libraries(
-            self.identity['packages'], self.admission.extension_path
+            self.identity['packages'], _file_identity(self.admission.extension_path)
         )
         expected_libraries = [
             {key: item[key] for key in ('path', 'sha256', 'size_bytes')}
@@ -766,7 +762,7 @@ def run_controlled_process(
     child_environment['GOMETRY_BENCH_ROW'] = row
     expected_case = {
         'path': row,
-        'sha256': hashlib.sha256(case.read_bytes()).hexdigest(),
+        'sha256': sha256_file(case),
     }
     process = subprocess.Popen(
         command,

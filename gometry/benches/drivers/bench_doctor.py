@@ -151,18 +151,20 @@ def _uv_lock_identity() -> dict[str, Any]:
     candidates = (REPO_ROOT / 'uv.lock', GOMETRY_ROOT / 'uv.lock')
     for path in candidates:
         if path.is_file():
-            return {
-                'path': str(path),
-                'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
-                'size_bytes': path.stat().st_size,
-            }
+            sha256, size = _content_digest(path)
+            return {'path': str(path), 'sha256': sha256, 'size_bytes': size}
     return {'path': None, 'sha256': None, 'size_bytes': None}
 
 
 def _content_digest(path: Path) -> tuple[str, int]:
-    """Identify current bytes, including replacements preserving file metadata."""
-    payload = path.read_bytes()
-    return hashlib.sha256(payload).hexdigest(), len(payload)
+    """Count the bytes hashed from the open file, not a separate path stat."""
+    digest = hashlib.sha256()
+    size = 0
+    with path.open('rb') as stream:
+        while chunk := stream.read(256 * 1024):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
 
 
 def _file_identity(path: Path | None) -> dict[str, Any] | None:
@@ -314,13 +316,8 @@ def implementation_identity(
     )
     module = package_info.get('module') if package_info else None
     distribution = package_info.get('distribution') if package_info else None
-    libraries = (
-        loaded_native_libraries
-        if loaded_native_libraries is not None
-        else _loaded_native_libraries()
-    )
     if runtime == 'gometry':
-        extension_file = {
+        extension_file: dict[str, Any] = {
             key: extension[key]
             for key in ('path', 'sha256', 'size_bytes')
             if key in extension
@@ -328,15 +325,16 @@ def implementation_identity(
         libraries = [extension_file]
         status = 'identified'
     else:
-        owned_paths = set()
-        distribution_info = package_info.get('distribution') if package_info else None
-        if isinstance(distribution_info, dict):
-            owned_paths.update(_distribution_owned_paths(distribution_info) or ())
+        if loaded_native_libraries is None:
+            loaded_native_libraries = _loaded_native_libraries()
+        owned_paths: set[str] = set()
+        if isinstance(distribution, dict):
+            owned_paths.update(_distribution_owned_paths(distribution) or ())
         module_path = module.get('path') if isinstance(module, dict) else None
         engine_tokens = _ENGINE_LIBRARY_TOKENS.get(package, ())
         libraries = [
             item
-            for item in libraries
+            for item in loaded_native_libraries
             if item.get('path') in owned_paths
             or item.get('path') == module_path
             or any(

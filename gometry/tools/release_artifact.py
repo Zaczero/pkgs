@@ -600,9 +600,10 @@ members = {PurePosixPath(str(member)).as_posix() for member in distribution_file
 assert expected_extension_member in members, expected_extension_member
 extension_path = Path(lib.__file__).resolve()
 assert extension_path == Path(distribution.locate_file(expected_extension_member)).resolve()
-assert hashlib.sha256(extension_path.read_bytes()).hexdigest() == os.environ[
-    'GOMETRY_SMOKE_EXPECTED_EXTENSION_SHA256'
-]
+with extension_path.open('rb') as stream:
+    assert hashlib.file_digest(stream, 'sha256').hexdigest() == os.environ[
+        'GOMETRY_SMOKE_EXPECTED_EXTENSION_SHA256'
+    ]
 
 build_info = getattr(lib, '__build_info__', None)
 assert isinstance(build_info, dict)

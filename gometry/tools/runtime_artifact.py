@@ -263,10 +263,12 @@ def _validate_resident_module_files(
             ):
                 raise AssertionError('a different Gometry facade is already imported')
         elif name == 'gometry._lib':
-            payload = (
-                path.read_bytes() if extension_payload is None else extension_payload
+            digest = (
+                sha256_file(path)
+                if extension_payload is None
+                else _sha256_bytes(extension_payload)
             )
-            if path != extension_path or _sha256_bytes(payload) != extension_sha256:
+            if path != extension_path or digest != extension_sha256:
                 raise AssertionError(
                     'a different Gometry native extension is already imported'
                 )
@@ -878,7 +880,14 @@ def verify_admitted_runtime(
         from sanitizers import verify_asan_runtime
 
         verify_asan_runtime(receipt)
-    extension_payload = extension_path.read_bytes()
+    # Shared workers already have the wheel's image facts. They still hash the
+    # loaded file below, but only image parsing needs the bytes in memory.
+    wheel = admission.wheel
+    extension_payload = (
+        None
+        if admission.shared_inputs and wheel is not None
+        else extension_path.read_bytes()
+    )
     _validate_resident_module_files(
         _resident_gometry_modules(),
         facade_path=facade_path,
@@ -954,7 +963,6 @@ def verify_admitted_runtime(
 
     interpreter = admission.interpreter
 
-    wheel = admission.wheel
     metadata = distribution.metadata
     name = _metadata_field(metadata, 'Name')
     version = _metadata_field(metadata, 'Version')
@@ -1024,11 +1032,11 @@ def verify_admitted_runtime(
                 )
 
     target_policy = admission.target_policy
-    actual_native = (
-        wheel.native['extension']
-        if admission.shared_inputs and wheel is not None
-        else native_image_facts(extension_payload, extension_path)
-    )
+    if extension_payload is None:
+        assert wheel is not None
+        actual_native = wheel.native['extension']
+    else:
+        actual_native = native_image_facts(extension_payload, extension_path)
     if wheel is None:
         validate_wheel_native_target(
             {'native': actual_native},

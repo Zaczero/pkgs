@@ -138,6 +138,26 @@ def test_content_digest_does_not_reuse_preserved_stat(tmp_path: Path) -> None:
     assert bench_doctor._content_digest(path) != original
 
 
+def test_native_identity_and_completion_stream_the_extension(
+    process_admission, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admission, runtime = process_admission
+    path = admission.extension_path
+    read_bytes = Path.read_bytes
+
+    def reject_whole_extension(file: Path) -> bytes:
+        if file == path:
+            pytest.fail('digest check materialized the native extension')
+        return read_bytes(file)
+
+    monkeypatch.setattr(Path, 'read_bytes', reject_whole_extension)
+    assert bench_doctor._content_digest(path) == (
+        admission.extension_sha256,
+        path.stat().st_size,
+    )
+    runtime_artifact.verify_runtime_completion(admission, runtime)
+
+
 def test_worker_rejects_changed_distribution_record(process_admission) -> None:
     admission, _ = process_admission
     evidence = {
