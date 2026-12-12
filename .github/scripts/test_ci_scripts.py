@@ -273,6 +273,40 @@ def test_gres_cargo_and_wheel_paths_omit_libtiff_but_source_uv_keeps_it() -> Non
     assert asan['submodules'] is True
 
 
+def test_provider_only_builds_target_consumer_hosts_not_every_linux_libc() -> None:
+    outputs = plan.plan_ci(
+        selected_packages=['gres'],
+        ref='refs/tags/gres/2.0.0',
+        full_wheel_matrix=False,
+        lint_python=True,
+        lint_rust=True,
+        check_tooling=True,
+        release_package='gres',
+        catalog=FAKE_UV_CATALOG,
+    )
+    plans = json.loads(outputs['plans'])
+    provider = plans['gometry']
+    assert provider['meta']['provider-only']
+    expected = {
+        (batch['os'], plan.cpython_abi(runtime['python-version']))
+        for build in plans['gres']['builds']
+        for batch in build['tests']
+        for runtime in batch['runtimes']
+    }
+    assert {(b['runner'], b['abi']) for b in provider['builds']} == expected
+    assert {os for os, _ in expected} >= {
+        plan.LINUX_TEST_RUNNER,
+        'ubuntu-26.04-arm',
+        plan.MACOS_TEST_RUNNER,
+        plan.WINDOWS_TEST_RUNNER,
+    }
+    for build in provider['builds']:
+        platform = 'manylinux_*' if build['runner'].startswith('ubuntu-') else '*'
+        assert build['cibw-build'] == f'{build["abi"]}-{platform}'
+    # The package under test still qualifies both glibc and musl distributions.
+    assert all(b['cibw-build'] in {'*', 'cp315t-*'} for b in plans['gres']['builds'])
+
+
 def test_typecheck_and_package_suites_have_one_linux_wheel_lane() -> None:
     assert ci_lib.route_paths(['gometry/tests/tooling/test_wheel_smoke.py']) == [
         'gometry',

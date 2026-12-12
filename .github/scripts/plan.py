@@ -651,9 +651,14 @@ def provider_builds(
         req_runtimes = required_by_target.get(cell['name'], [])
         if not req_runtimes:
             continue
+        # These are test dependencies, not release artifacts. Ubuntu consumers
+        # install manylinux; a second musllinux build cannot be selected there.
+        platform = 'manylinux_*' if cell['runner'].startswith('ubuntu-') else '*'
         builds.append({
             **cell,
-            'cibw-build': ' '.join(f'{cpython_abi(v)}-*' for v in req_runtimes),
+            'cibw-build': ' '.join(
+                f'{cpython_abi(v)}-{platform}' for v in req_runtimes
+            ),
             'sdist': False,
             'tests': [],
         })
