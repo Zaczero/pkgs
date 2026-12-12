@@ -1328,18 +1328,17 @@ def test_pool_checkout_deadline_explains_nested_pool_operations(
 
 def test_pool_connect_timeout_is_not_queue_exhaustion(postgres: Postgres) -> None:
     async def run() -> None:
-        calls = 0
+        opening = True
 
         async def password(_: PasswordRequest) -> str:
-            nonlocal calls
-            calls += 1
-            if calls == 2:
+            if not opening:
                 await asyncio.Future[None]()
             return postgres.password
 
         async with (
             Pool(
                 host='localhost',
+                hostaddr='127.0.0.1',
                 port=postgres.port,
                 user='gres_test',
                 dbname='postgres',
@@ -1349,9 +1348,12 @@ def test_pool_connect_timeout_is_not_queue_exhaustion(postgres: Postgres) -> Non
             ) as pool,
             pool.connection(),
         ):
-            with pytest.raises(errors.TimeoutError) as expired:
+            # The second physical open may expire before its callback runs.
+            opening = False
+            with pytest.raises(
+                errors.TimeoutError, match='opening a physical connection'
+            ) as expired:
                 await pool.execute('SELECT 1', timeout=0.15)
-            assert calls == 2
             assert isinstance(expired.value, TimeoutError)
             assert (expired.value.phase, expired.value.dispatch_state) == (
                 'connect',
