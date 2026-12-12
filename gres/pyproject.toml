@@ -40,7 +40,10 @@ requires = ["maturin~=1.14"]
 build-backend = "maturin"
 
 [tool.maturin]
-include = [{ path = "LICENSE*.md", format = "sdist" }]
+include = [
+  { path = "LICENSE*.md", format = "sdist" },
+  { path = "rust-toolchain.toml", format = "sdist" },
+]
 exclude = ["**/__pycache__/**", "**/*.py[co]"]
 module-name = "gres._lib"
 python-source = "python"
