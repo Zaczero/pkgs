@@ -41,6 +41,18 @@ def wheel_member_sha256(archive: zipfile.ZipFile, name: str) -> str:
     return digest.hexdigest()
 
 
+def native_inputs(root: Path, manifest: dict) -> set[Path]:
+    """Resolve explicitly declared dependencies outside a wheel's own package."""
+    paths: set[Path] = set()
+    pgo = manifest.get('tool', {}).get('ci', {}).get('pgo', {})
+    for pattern in pgo.get('native-inputs', []):
+        extra = {file for file in root.glob(pattern) if file.is_file()}
+        if not extra:
+            raise ValueError(f'no native release inputs matched {pattern!r}')
+        paths.update(extra)
+    return paths
+
+
 def snapshot_source(package: Path) -> SourceSnapshot:
     paths = [
         ROOT / name
@@ -70,14 +82,7 @@ def snapshot_source(package: Path) -> SourceSnapshot:
         if path.is_file()
     )
     manifest = tomllib.loads((package / 'pyproject.toml').read_text())
-    # Private path crates outside the package are part of the compiled wheel too.
-    for pattern in (
-        manifest.get('tool', {}).get('ci', {}).get('pgo', {}).get('native-inputs', [])
-    ):
-        extra = [file for file in ROOT.glob(pattern) if file.is_file()]
-        if not extra:
-            raise RuntimeError(f'no native release inputs matched {pattern!r}')
-        paths.extend(extra)
+    paths.extend(native_inputs(ROOT, manifest))
     compilation_files = {
         str(path.relative_to(ROOT)): file_identity(path)['sha256']
         for path in sorted(set(paths))

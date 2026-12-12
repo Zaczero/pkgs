@@ -12,7 +12,10 @@ import zipfile
 from email import message_from_bytes
 from pathlib import Path, PurePosixPath
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
+
 from ci_lib import package_source_roots
+from wheels import native_inputs
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -131,7 +134,7 @@ def _source_files(archive: tarfile.TarFile) -> tuple[str, set[str], dict[str, by
             raise ValueError(f'duplicate source file: {member.name!r}')
         files.add(member.name)
         relative = member.name.partition('/')[2]
-        if relative == 'PKG-INFO' or relative in _NATIVE_INPUTS:
+        if relative in ('PKG-INFO', 'pyproject.toml') or relative in _NATIVE_INPUTS:
             stream = archive.extractfile(member)
             assert stream is not None
             inputs[relative] = stream.read()
@@ -157,10 +160,10 @@ def _check_native_source(inputs: dict[str, bytes], package: Path) -> None:
     crate = tomllib.loads((package / 'Cargo.toml').read_text(encoding='utf-8'))[
         'package'
     ]['name']
-    for name in ('Cargo.toml', '.cargo/config.toml'):
-        release = (
-            tomllib.loads(inputs[name].decode()).get('profile', {}).get('release', {})
-        )
+    manifest = tomllib.loads(inputs['Cargo.toml'].decode())
+    config = tomllib.loads(inputs['.cargo/config.toml'].decode())
+    for name, settings in (('Cargo.toml', manifest), ('.cargo/config.toml', config)):
+        release = settings.get('profile', {}).get('release', {})
         override = release.get('package', {}).get(crate, {})
         if any(
             table.get('debug', False) not in (False, 0, 'none')
@@ -178,6 +181,25 @@ def _check_native_source(inputs: dict[str, bytes], package: Path) -> None:
             raise ValueError(
                 f'unused Git patch in standalone Cargo.lock: {patch["name"]}'
             )
+
+    # Maturin reduced the workspace to this wheel's dependencies, including
+    # indirect helpers. Compare paths without hashing the entire vendor tree.
+    project = tomllib.loads(inputs['pyproject.toml'].decode())
+    if 'pgo' not in project.get('tool', {}).get('ci', {}):
+        return
+    covered = native_inputs(ROOT, project)
+    for member in manifest['workspace']['members']:
+        if member == package.name:
+            continue
+        helper = ROOT / member
+        sources = {
+            helper / 'Cargo.toml',
+            *helper.glob('*.rs'),
+            *(helper / 'src').rglob('*.rs'),
+        }
+        if missing := sources - covered:
+            paths = sorted(path.relative_to(ROOT).as_posix() for path in missing)
+            raise ValueError(f'{package.name}: PGO native-inputs omit {paths}')
 
 
 def check_distribution(

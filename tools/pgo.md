@@ -48,7 +48,11 @@ credentials outside that artifact directory. Packages without a service use the
 same release path without either hook. Set `ATOMIC_COUNTERS = True` in an adapter
 when its training operations execute native code on multiple threads. For local
 native dependencies outside the package, `native-inputs` lists repository-relative
-file patterns to include in the compiler/profile identity.
+file patterns to include in the compiler/profile identity. When checking the
+source distribution, CI compares those patterns with the helper crates in its
+standalone workspace, including indirect dependencies. Cover each manifest,
+root Rust file and Rust source under `src/`. Also declare build inputs the
+check cannot infer, such as C++ sources and patches.
 
 Declare training dependencies in the `pgo` dependency group. Collection receipts
 list the planned leaves, rational weights, verified useful-work denominators,

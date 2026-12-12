@@ -110,30 +110,6 @@ def test_route_vendored_markdown_compiled_by_rust() -> None:
     assert ci_lib.route_paths(['h2corn/docs/configuration.md']) == []
 
 
-def test_pgo_snapshots_include_workspace_path_crates() -> None:
-    # Check the real fingerprint, not the spelling of the native-inputs globs.
-    identity = runpy.run_path(str(REPO_ROOT / 'tools/wheels.py'))[
-        'compilation_identity'
-    ]
-    consumers = ci_lib.reverse_rust_consumers()
-    workspace = ci_lib.rust_packages()
-    for name in ci_lib.list_packages('python'):
-        if not ci_lib.package_info(name).get('pgo'):
-            continue
-        files = identity(REPO_ROOT / name)['files']
-        for member in workspace:
-            if name not in consumers.get(member, set()):
-                continue
-            root = Path(member)
-            sources = [
-                root / 'Cargo.toml',
-                *root.glob('*.rs'),
-                *(root / 'src').rglob('*.rs'),
-            ]
-            missing = {path.as_posix() for path in sources} - files.keys()
-            assert not missing, f'{name} PGO omits {sorted(missing)}'
-
-
 def test_path_classification_and_codeql_languages_stay_in_sync() -> None:
     assert ci_lib.classify_paths(['pyproject.toml'])['python'] is True
     assert ci_lib.classify_paths(['vendor/pyo3/src/lib.rs'])['rust'] is True
@@ -517,13 +493,14 @@ def _native_source(
     config: bytes | None = None,
     manifest: bytes = b'',
     lock: bytes = b'',
+    project: bytes = b'',
 ) -> Path:
     (tmp_path / 'Cargo.toml').write_text('[package]\nname = "native_lib"\n')
     (tmp_path / 'rust-toolchain.toml').write_bytes(b'nightly')
     path = tmp_path / 'native-1.tar.gz'
     members = {
         'PKG-INFO': b'',
-        'pyproject.toml': b'',
+        'pyproject.toml': project,
         'Cargo.toml': manifest,
         'Cargo.lock': lock,
         '.cargo/config.toml': (REPO_ROOT / '.cargo/config.toml').read_bytes()
@@ -581,6 +558,43 @@ def test_native_sdist_checks_default_install_not_profiling(
         with pytest.raises(ValueError, match=r'profile.release.*debug'):
             check_distributions.check_distribution(
                 path, package_dir=tmp_path, require_licenses=False
+            )
+
+
+@pytest.mark.parametrize('pattern', [None, 'helper/README.md', 'helper/src/**/*.rs'])
+def test_pgo_covers_helper_sources_in_standalone_workspace(
+    tmp_path: Path, pattern: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The standalone workspace includes indirect path dependencies too.
+    root = tmp_path / 'workspace'
+    helper = root / 'helper'
+    (helper / 'src').mkdir(parents=True)
+    (helper / 'Cargo.toml').touch()
+    (helper / 'src/lib.rs').touch()
+    (root / '.cargo').mkdir()
+    (root / '.cargo/config.toml').write_bytes(
+        (REPO_ROOT / '.cargo/config.toml').read_bytes()
+    )
+    monkeypatch.setattr(check_distributions, 'ROOT', root)
+    package = root / 'native'
+    package.mkdir()
+    project = '[tool.ci.pgo]\n'
+    if pattern:
+        project += f'native-inputs = ["helper/Cargo.toml", "{pattern}"]\n'
+    (helper / 'README.md').touch()
+    path = _native_source(
+        package,
+        manifest=b'[workspace]\nmembers = ["native", "helper"]\n',
+        project=project.encode(),
+    )
+    if pattern == 'helper/src/**/*.rs':
+        check_distributions.check_distribution(
+            path, package_dir=package, require_licenses=False
+        )
+    else:
+        with pytest.raises(ValueError, match=r'helper/src/lib\.rs'):
+            check_distributions.check_distribution(
+                path, package_dir=package, require_licenses=False
             )
 
 
