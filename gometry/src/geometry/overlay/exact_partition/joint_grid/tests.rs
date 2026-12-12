@@ -934,6 +934,36 @@ fn two_matching_endpoint_marks_do_not_authorize_incidental_chord_overlap() {
 }
 
 #[test]
+fn tip_recovery_does_not_subdivide_a_remote_axial_wall() {
+    let parse = |wkt| crate::io::parse_wkt(wkt).unwrap();
+    let tip = parse("POLYGON((1 3,3 1,1 2,1 3))");
+    let grid = PlanarGrid::new((1., 1.), (0., 0.));
+    // Both crossings round to (2,2). An optional (2,1) would hit
+    // the wall without a shared mark. The other route passes through
+    // (3,2) at the exact half-cell corner. A real mark at (2,1)
+    // instead authorizes contact and must keep the opposite triangle.
+    for (bottom, expected) in [
+        (-8, "POLYGON((2 2,3 1,3 2,2 2))"),
+        (1, "POLYGON((2 1,3 1,2 2,2 1))"),
+    ] {
+        let wall = crate::io::parse_wkt(&format!(
+            "POLYGON((2 {bottom},4 {bottom},4 4,2 4,2 {bottom}))"
+        ))
+        .unwrap();
+        let expected = parse(expected).normalize().unwrap();
+        for pair in [[&wall, &tip], [&tip, &wall]] {
+            LITERAL_STEPS.with(|n| n.set(0));
+            let result = overlay(&pair, grid, OverlayOp::Intersection, CoordinateAxes::XY)
+                .unwrap()
+                .unwrap();
+            let steps = LITERAL_STEPS.with(std::cell::Cell::get);
+            assert!(steps < 32, "walked the unrelated wall: {steps} steps");
+            assert_eq!(result.normalize().unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn two_cuts_on_one_atom_need_both_source_supported_repairs() {
     let base = 4_503_599_627_370_496.0;
     let xy = |x, y| XY::new(base + x, base + y);

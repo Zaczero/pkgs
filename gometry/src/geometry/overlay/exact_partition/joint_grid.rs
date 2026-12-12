@@ -3347,7 +3347,7 @@ impl<'source> Plan<'source> {
     }
 
     /// Search insertions forced by actual cuts. A conforming extension of a
-    /// fixed cut must split that link. A paired cut admits splitting either
+    /// fixed cut must move that link. A paired cut admits moving either
     /// link; a station needn't clear the cut all by itself. Undo precisely the
     /// last insertion on return to a sibling drawing.
     ///
@@ -3481,7 +3481,17 @@ impl<'source> Plan<'source> {
         let mut nominations = Vec::new();
         match conflict {
             DrawingConflict::ContactCut(links) => {
-                participants.extend(links.into_iter().map(|link| (link.atom, link.offset)));
+                // Subdividing an axial chord cannot move it off the cut:
+                // each coordinate is monotone. A new station at the cut
+                // would be private to this atom (Recovery), so it cannot
+                // bind a point or another atom there either. Still try
+                // every movable participant of a paired cut.
+                participants.extend(links.into_iter().filter_map(|link| {
+                    let [a, b] = self.atom(link.atom).link(link.offset);
+                    LiteralAxis::common(a.site, b.site)
+                        .is_none()
+                        .then_some((link.atom, link.offset))
+                }));
             },
             DrawingConflict::Unfinished(unfinished)
             | DrawingConflict::UnbackedRun(unfinished)
@@ -3525,7 +3535,7 @@ impl<'source> Plan<'source> {
                     }
                     // Monotone axis images confine all subdivisions of an axial
                     // chord to the same directed support. They cannot change any
-                    // occupied winding. Actual contact cuts may still split them.
+                    // occupied winding.
                     participants.extend(route.knots.array_windows::<2>().enumerate().filter_map(
                         |(i, [a, b])| {
                             LiteralAxis::common(a.site, b.site)
