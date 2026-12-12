@@ -332,6 +332,14 @@ fn push_cf_grid_mapping(
             CF_TRANSVERSE_MERCATOR_PARAMETERS,
             axis_to_metre,
         )?;
+    } else if let Some(sweep) = super::cf::geostationary_sweep(operation) {
+        super::cf::add_cf_geostationary_parameters(
+            crs,
+            items,
+            &operation.parameters,
+            axis_to_metre,
+            sweep,
+        )?;
     } else if is_operation_method(operation, "9820", "Lambert Azimuthal Equal Area") {
         items.push((
             "grid_mapping_name",

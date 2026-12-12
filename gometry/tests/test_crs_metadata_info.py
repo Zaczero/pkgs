@@ -616,6 +616,55 @@ def test_cf_ellipsoid_descriptors_are_coherent() -> None:
         })
 
 
+def test_cf_rounded_ellipsoid_descriptors_keep_the_explicit_axes() -> None:
+    # GOES-16 supplies both axes and an independently rounded inverse flattening.
+    goes = {
+        'grid_mapping_name': 'latitude_longitude',
+        'semi_major_axis': 6_378_137.0,
+        'semi_minor_axis': 6_356_752.314_14,
+        'inverse_flattening': 298.257_222_1,
+    }
+    wgs84 = dict(goes, inverse_flattening=298.257_223_563)
+    for mapping in (goes, dict(wgs84, semi_minor_axis=6_356_752.314_245)):
+        crs = gm.CRS(mapping)
+        assert crs.definition != 'OGC:CRS84'
+        ellipsoid = cast('dict[str, object]', crs.info['ellipsoid'])
+        assert ellipsoid['semi_minor_meter'] == pytest.approx(
+            mapping['semi_minor_axis'], abs=2e-9
+        )
+
+    # A rounded whole-metre axis is not interchangeable with sub-metre metadata.
+    mtg = dict(goes, semi_minor_axis=6_356_752.0, inverse_flattening=298.2572326660156)
+    with pytest.raises(
+        gm.CRSError, match=r'supplied 6356752 m, implied 6356752\.3.*omit'
+    ):
+        gm.CRS(mtg)
+
+    for conflict in (
+        wgs84,
+        dict(goes, inverse_flattening=1e-307),
+        dict(
+            goes,
+            semi_major_axis=1.0,
+            semi_minor_axis=1.0 - 2e-13,
+            inverse_flattening=0.0,
+        ),
+        dict(goes, semi_major_axis=1.0, semi_minor_axis=1.0, inverse_flattening=1e13),
+    ):
+        with pytest.raises(gm.CRSError, match='contradictory ellipsoid descriptors'):
+            gm.CRS(conflict)
+
+
+def test_cf_wgs84_ellipsoid_does_not_override_prime_meridian() -> None:
+    crs = gm.CRS({
+        'grid_mapping_name': 'latitude_longitude',
+        'semi_major_axis': 6_378_137.0,
+        'inverse_flattening': 298.257_223_563,
+        'longitude_of_prime_meridian': 2.5,
+    })
+    assert gm.crs_transform(crs, 4326, 0, 0) == pytest.approx((2.5, 0.0), abs=1e-10)
+
+
 def _assert_crs_namespace_input_objects_and_serialization() -> None:
     projjson = json.loads(gm.CRS(4326).to_projjson())
     wkt = _WKT_4326

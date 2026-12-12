@@ -545,3 +545,60 @@ def test_catalog_3388_3395_24200_3448_unchanged() -> None:
         assert lcc['grid_mapping_name'] == 'lambert_conformal_conic'
         assert lcc['standard_parallel'] == pytest.approx(18.0)
         assert 'scale_factor_at_projection_origin' not in lcc
+
+
+@pytest.mark.parametrize(
+    ('axis', 'sweep'),
+    [
+        ({'sweep_angle_axis': 'y'}, 'y'),
+        ({'fixed_angle_axis': 'Y'}, 'x'),
+        ({'sweep_angle_axis': 'x', 'fixed_angle_axis': 'y'}, 'x'),
+    ],
+)
+def test_geostationary_cf_axes_and_height(axis: dict[str, str], sweep: str) -> None:
+    cf = dict(
+        grid_mapping_name='geostationary',
+        semi_major_axis=6378169.0,
+        semi_minor_axis=6356583.8,
+        longitude_of_projection_origin=9.5,
+        latitude_of_projection_origin=0.0,
+        perspective_point_height=35785831,
+        false_easting=100,
+        units='ft',
+        **axis,
+    )
+    expected = gm.crs_transform(
+        4326,
+        f'+proj=geos +a=6378169 +b=6356583.8 +h=35785831 +lon_0=9.5 +x_0=30.48 +sweep={sweep} +units=ft +type=crs',
+        21,
+        52,
+    )
+    assert gm.crs_transform(4326, cf, 21, 52) == pytest.approx(expected, abs=1e-7)
+    exported = _pure(_cf(cf))
+    assert exported['grid_mapping_name'] == 'geostationary'
+    assert exported['sweep_angle_axis'] == sweep
+    assert exported['perspective_point_height'] == pytest.approx(35785831)
+    assert exported['false_easting'] == pytest.approx(100)
+    assert gm.crs_transform(4326, exported, 21, 52) == pytest.approx(expected, abs=1e-7)
+
+
+@pytest.mark.parametrize(
+    'bad',
+    [
+        {},
+        {'sweep_angle_axis': 'z'},
+        {'sweep_angle_axis': 'x', 'fixed_angle_axis': 'x'},
+        {'sweep_angle_axis': 'y', 'latitude_of_projection_origin': 1},
+        {'sweep_angle_axis': 'y', 'perspective_point_height': 0},
+    ],
+)
+def test_geostationary_cf_requires_unambiguous_view(bad: dict[str, object]) -> None:
+    cf = {
+        'grid_mapping_name': 'geostationary',
+        'longitude_of_projection_origin': 0,
+        'earth_radius': 6371000,
+        'perspective_point_height': 35785831,
+        **bad,
+    }
+    with pytest.raises(gm.CRSError, match='geostationary'):
+        gm.CRS(cf)

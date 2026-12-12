@@ -26,6 +26,8 @@ pub(crate) enum CfNumericKind {
     Angle,
     /// False easting/northing, in the projected CRS axis unit.
     Length,
+    /// Satellite height above the ellipsoid, in metres regardless of axis units.
+    Metres,
     /// Scale factors, unity.
     Scale,
 }
@@ -66,7 +68,7 @@ fn cf_numeric_target_factor(
 ) -> Result<f64> {
     match kind {
         CfNumericKind::Angle => Ok(DEGREE_TO_RADIAN),
-        CfNumericKind::Scale => Ok(1.0),
+        CfNumericKind::Scale | CfNumericKind::Metres => Ok(1.0),
         CfNumericKind::Length => {
             let Some(factor) = axis_to_metre else {
                 return Err(CrsError::export(
@@ -274,13 +276,14 @@ pub(crate) const CF_TRANSVERSE_MERCATOR_PARAMETERS: &[CfParameterMapping] = &[
     },
 ];
 
-const CF_LAMBERT_AZIMUTHAL_EQUAL_AREA_PARAMETERS: &[CfParameterMapping] = &[
-    CfParameterMapping {
-        codes: &["8801"],
-        names: &["Latitude of natural origin"],
-        cf_key: "latitude_of_projection_origin",
-        kind: CfNumericKind::Angle,
-    },
+const CF_ORIGIN_LATITUDE: &[CfParameterMapping] = &[CfParameterMapping {
+    codes: &["8801"],
+    names: &["Latitude of natural origin"],
+    cf_key: "latitude_of_projection_origin",
+    kind: CfNumericKind::Angle,
+}];
+
+const CF_ORIGIN_LONGITUDE_AND_OFFSETS: &[CfParameterMapping] = &[
     CfParameterMapping {
         codes: &["8802"],
         names: &["Longitude of natural origin"],
@@ -504,17 +507,61 @@ pub(crate) fn add_cf_lambert_conformal_conic_1sp_parameters(
     Ok(())
 }
 
+pub(super) fn geostationary_sweep(operation: &CrsCoordinateOperationInfo) -> Option<&'static str> {
+    match operation.method.as_ref()?.name.as_deref()? {
+        "Geostationary Satellite (Sweep X)" => Some("x"),
+        "Geostationary Satellite (Sweep Y)" => Some("y"),
+        _ => None,
+    }
+}
+
+pub(super) fn add_cf_geostationary_parameters(
+    crs: &str,
+    items: &mut Vec<(&'static str, CfValue)>,
+    parameters: &[OperationParameterInfo],
+    axis_to_metre: Option<f64>,
+    sweep: &str,
+) -> Result<()> {
+    items.push((
+        "grid_mapping_name",
+        CfValue::String("geostationary".to_owned()),
+    ));
+    items.push(("sweep_angle_axis", CfValue::String(sweep.to_owned())));
+    items.push(("latitude_of_projection_origin", CfValue::Float(0.0)));
+    // Same origin longitude and offsets as LAEA, with an explicit orbital height.
+    add_cf_projection_parameters(
+        crs,
+        items,
+        parameters,
+        CF_ORIGIN_LONGITUDE_AND_OFFSETS,
+        axis_to_metre,
+    )?;
+    add_cf_projection_parameters(
+        crs,
+        items,
+        parameters,
+        &[CfParameterMapping {
+            codes: &[],
+            names: &["Satellite Height"],
+            cf_key: "perspective_point_height",
+            kind: CfNumericKind::Metres,
+        }],
+        axis_to_metre,
+    )
+}
+
 pub(crate) fn add_cf_lambert_azimuthal_equal_area_parameters(
     crs: &str,
     items: &mut Vec<(&'static str, CfValue)>,
     parameters: &[OperationParameterInfo],
     axis_to_metre: Option<f64>,
 ) -> Result<()> {
+    add_cf_projection_parameters(crs, items, parameters, CF_ORIGIN_LATITUDE, axis_to_metre)?;
     add_cf_projection_parameters(
         crs,
         items,
         parameters,
-        CF_LAMBERT_AZIMUTHAL_EQUAL_AREA_PARAMETERS,
+        CF_ORIGIN_LONGITUDE_AND_OFFSETS,
         axis_to_metre,
     )
 }

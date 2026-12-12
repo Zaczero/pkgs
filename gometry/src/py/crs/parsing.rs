@@ -227,43 +227,55 @@ pub(super) fn cf_standard_parallels(dict: &Bound<'_, PyDict>) -> PyResult<(f64, 
     }
 }
 
-fn cf_ellipsoid(dict: &Bound<'_, PyDict>) -> PyResult<(f64, Option<f64>, String)> {
+fn cf_ellipsoid(dict: &Bound<'_, PyDict>) -> PyResult<(String, bool)> {
     let earth_radius = dict_f64(dict, "earth_radius")?;
     let semi_major_axis = dict_f64(dict, "semi_major_axis")?;
     let semi_minor_axis = dict_f64(dict, "semi_minor_axis")?;
     let inverse_flattening = dict_f64(dict, "inverse_flattening")?;
-    let (semi_major, ellipsoid) = match (
+    let mut is_wgs84 = semi_major_axis
+        .is_some_and(|a| (a - crate::crs::WGS84_A).abs() <= f64::EPSILON)
+        && inverse_flattening.is_some_and(|rf| (rf - crate::crs::WGS84_F.recip()).abs() <= 1e-12);
+    let ellipsoid = match (
         earth_radius,
         semi_major_axis,
         semi_minor_axis,
         inverse_flattening,
     ) {
-        (Some(radius), None, None, None) => (radius, format!("+a={radius} +b={radius}")),
+        (Some(radius), None, None, None) => format!("+a={radius} +b={radius}"),
         (Some(_), ..) => {
             return Err(CRSError::new_err(
                 "CF CRS dictionary earth_radius cannot be combined with another ellipsoid descriptor",
             ));
         },
         (None, Some(semi_major), Some(semi_minor), None) => {
-            (semi_major, format!("+a={semi_major} +b={semi_minor}"))
+            format!("+a={semi_major} +b={semi_minor}")
         },
         (None, Some(semi_major), Some(semi_minor), Some(inverse_flattening)) => {
             let implied_semi_minor = cf_semi_minor_axis(semi_major, inverse_flattening)?;
-            let tolerance = 8.0 * f64::EPSILON * semi_minor.abs().max(implied_semi_minor.abs());
-            if (semi_minor - implied_semi_minor).abs() > tolerance {
-                return Err(CRSError::new_err(
-                    "CF CRS dictionary semi_minor_axis and inverse_flattening are contradictory ellipsoid descriptors",
-                ));
+            // CF producers such as GOES round the axis and flattening independently.
+            // One part per trillion admits decimal rounding (~6 µm on Earth),
+            // but still distinguishes GRS 80 from WGS 84 (~105 µm).
+            let scale = semi_minor.abs().max(implied_semi_minor.abs());
+            let difference = (semi_minor - implied_semi_minor).abs();
+            let roundoff = 8.0 * f64::EPSILON * scale;
+            let spherical =
+                inverse_flattening == 0.0 || (semi_major - semi_minor).abs() <= roundoff;
+            let tolerance = if spherical { roundoff } else { 1e-12 * scale };
+            if !implied_semi_minor.is_finite() || difference > tolerance {
+                return Err(CRSError::new_err(format!(
+                    "CF CRS dictionary semi_minor_axis and inverse_flattening are contradictory ellipsoid descriptors: supplied {semi_minor} m, implied {implied_semi_minor} m. Check which value is authoritative and omit the other field."
+                )));
             }
-            (semi_major, format!("+a={semi_major} +b={semi_minor}"))
+            // Keep the supplied axes; near agreement is not authority identity.
+            is_wgs84 &= difference <= roundoff;
+            format!("+a={semi_major} +b={semi_minor}")
         },
         (None, Some(semi_major), None, Some(0.0)) => {
-            (semi_major, format!("+a={semi_major} +b={semi_major}"))
+            format!("+a={semi_major} +b={semi_major}")
         },
-        (None, Some(semi_major), None, Some(inverse_flattening)) if inverse_flattening > 0.0 => (
-            semi_major,
-            format!("+a={semi_major} +rf={inverse_flattening}"),
-        ),
+        (None, Some(semi_major), None, Some(inverse_flattening)) if inverse_flattening > 0.0 => {
+            format!("+a={semi_major} +rf={inverse_flattening}")
+        },
         (None, Some(_), None, Some(_)) => {
             return Err(CRSError::new_err(
                 "CF CRS dictionary inverse_flattening must be zero or positive",
@@ -280,7 +292,7 @@ fn cf_ellipsoid(dict: &Bound<'_, PyDict>) -> PyResult<(f64, Option<f64>, String)
             ));
         },
     };
-    Ok((semi_major, inverse_flattening, ellipsoid))
+    Ok((ellipsoid, is_wgs84))
 }
 
 fn cf_semi_minor_axis(semi_major: f64, inverse_flattening: f64) -> PyResult<f64> {
@@ -302,6 +314,7 @@ pub(super) fn cf_grid_mapping_to_proj(
     if !matches!(
         grid_mapping,
         "latitude_longitude"
+            | "geostationary"
             | "transverse_mercator"
             | "lambert_azimuthal_equal_area"
             | "lambert_conformal_conic"
@@ -313,16 +326,14 @@ pub(super) fn cf_grid_mapping_to_proj(
             "unsupported CF grid_mapping_name: {grid_mapping}"
         )));
     }
-    let (semi_major, inverse_flattening, ellipsoid) = cf_ellipsoid(dict)?;
+    let (ellipsoid, is_wgs84) = cf_ellipsoid(dict)?;
     let prime_meridian = dict_f64(dict, "longitude_of_prime_meridian")?
         .filter(|value| *value != 0.0)
         .map_or_default(|value| format!(" +pm={value}"));
     let base = format!("{ellipsoid}{prime_meridian}");
 
     if grid_mapping == "latitude_longitude" {
-        return if (semi_major - 6_378_137.0).abs() <= f64::EPSILON
-            && inverse_flattening.is_some_and(|value| (value - 298.257_223_563).abs() <= 1e-12)
-        {
+        return if is_wgs84 && prime_meridian.is_empty() {
             Ok("OGC:CRS84".to_owned())
         } else {
             Ok(format!("+proj=longlat {base} +type=crs"))
@@ -336,6 +347,34 @@ pub(super) fn cf_grid_mapping_to_proj(
     let false_northing = dict_f64(dict, "false_northing")?.unwrap_or(0.0) * to_metre;
 
     match grid_mapping {
+        "geostationary" => {
+            let height = required_cf_f64(dict, "perspective_point_height")?;
+            if height <= 0.0
+                || dict_f64(dict, "latitude_of_projection_origin")?.unwrap_or(0.0) != 0.0
+            {
+                return Err(CRSError::new_err(
+                    "CF geostationary requires positive perspective_point_height and an equatorial origin",
+                ));
+            }
+            // CF can identify either gimbal axis; PROJ takes the outer (sweep) axis.
+            let sweep =
+                dict_string(dict, "sweep_angle_axis")?.map(|axis| axis.to_ascii_lowercase());
+            let fixed =
+                dict_string(dict, "fixed_angle_axis")?.map(|axis| axis.to_ascii_lowercase());
+            let axis = match (sweep.as_deref(), fixed.as_deref()) {
+                (Some("x"), None | Some("y")) | (None, Some("y")) => "x",
+                (Some("y"), None | Some("x")) | (None, Some("x")) => "y",
+                _ => {
+                    return Err(CRSError::new_err(
+                        "CF geostationary requires sweep_angle_axis or fixed_angle_axis (x or y; opposite if both supplied)",
+                    ));
+                },
+            };
+            Ok(format!(
+                "+proj=geos +lon_0={} +h={height} +sweep={axis} +x_0={false_easting} +y_0={false_northing} {base} +units={units} +type=crs",
+                required_cf_f64(dict, "longitude_of_projection_origin")?,
+            ))
+        },
         "transverse_mercator" => Ok(format!(
             "+proj=tmerc +lat_0={} +lon_0={} +k_0={} +x_0={false_easting} +y_0={false_northing} {base} +units={units} +type=crs",
             dict_f64(dict, "latitude_of_projection_origin")?.unwrap_or(0.0),

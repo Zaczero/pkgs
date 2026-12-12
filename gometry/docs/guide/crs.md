@@ -160,6 +160,20 @@ that provide CRS conversion methods such as `to_authority()`, `to_epsg()`,
 value in one of those forms. Geometry conversion methods take a complete
 target `Space`. Invalid codes and definitions raise `CRSError`.
 
+CF `geostationary` mappings use `perspective_point_height` in metres above the
+ellipsoid and either `sweep_angle_axis` or its opposite `fixed_angle_axis`.
+Multiply scan angles in radians by height to obtain projected
+coordinates in metres. Convert those coordinates to the declared linear axis units
+before inverse transformation. Specify false easting and northing in those same
+linear units, not radians.
+
+When a CF mapping supplies both ellipsoid axes and `inverse_flattening`,
+gometry uses the supplied axes. It allows one part per trillion of rounding in
+the derived semi-minor axis. For a sphere, the axes must agree to floating-point
+precision. If the values conflict, check the dataset's reference ellipsoid.
+For example, if the two axes are authoritative, omit `inverse_flattening`;
+if the flattening is authoritative, omit `semi_minor_axis` instead.
+
 For a traditional single projection such as `+proj=utm +zone=32 +datum=WGS84`,
 gometry adds `+type=crs` if omitted. For a pipeline that defines a CRS,
 include `+type=crs` explicitly. To **apply** an operation such as an affine

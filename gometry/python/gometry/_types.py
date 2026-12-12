@@ -3050,6 +3050,9 @@ class CrsCfInfo(TypedDict, total=False):
     latitude_of_projection_origin: float
     longitude_of_central_meridian: float
     longitude_of_projection_origin: float
+    perspective_point_height: float
+    sweep_angle_axis: str
+    fixed_angle_axis: str
     false_easting: float
     false_northing: float
     scale_factor_at_central_meridian: float
