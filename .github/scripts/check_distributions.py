@@ -98,6 +98,36 @@ def check_wheel_typing(
         raise ValueError('wheel missing py.typed marker')
 
 
+def _source_files(archive: tarfile.TarFile) -> tuple[str, set[str]]:
+    """Pip removes the outer directory. Ship plain files, never checkout links."""
+    files: set[str] = set()
+    roots: set[str] = set()
+    for member in archive.getmembers():
+        path = PurePosixPath(member.name)
+        if (
+            not path.parts
+            or path.is_absolute()
+            or '..' in path.parts
+            or '\\' in member.name
+        ):
+            raise ValueError(f'invalid source path: {member.name!r}')
+        roots.add(path.parts[0])
+        if member.isdir():
+            continue
+        if not member.isfile():
+            raise ValueError(f'source archive requires regular files: {member.name!r}')
+        if member.name in files:
+            raise ValueError(f'duplicate source file: {member.name!r}')
+        files.add(member.name)
+    if len(roots) != 1:
+        raise ValueError('expected one top-level source directory')
+    root = roots.pop()
+    for required in ('PKG-INFO', 'pyproject.toml'):
+        if f'{root}/{required}' not in files:
+            raise ValueError(f'source archive missing top-level {required}')
+    return root, files
+
+
 def check_distribution(
     path: Path,
     *,
@@ -130,20 +160,32 @@ def check_distribution(
             )
     else:
         with tarfile.open(path, 'r:gz') as archive:
-            files = {info.name for info in archive.getmembers() if info.isfile()}
-            metadata_paths = [
-                name
-                for name in files
-                if name.endswith('/PKG-INFO') and name.count('/') == 1
-            ]
-            if len(metadata_paths) != 1:
-                raise ValueError('expected one top-level PKG-INFO file')
-            stream = archive.extractfile(metadata_paths[0])
+            root, files = _source_files(archive)
+            stream = archive.extractfile(f'{root}/PKG-INFO')
             assert stream is not None
+            metadata = stream.read()
             if require_licenses:
-                check_licenses(
-                    stream.read(), metadata_paths[0].rsplit('/', 1)[0], files
-                )
+                check_licenses(metadata, root, files)
+            # CI sets RUSTUP_TOOLCHAIN. A pip user with stable as the default
+            # relies on rustup seeing the selector in the unpacked build root.
+            package = _resolve_package_dir(metadata, package_dir)
+            if package is not None and (package / 'Cargo.toml').is_file():
+                for name in (
+                    'Cargo.toml',
+                    'Cargo.lock',
+                    '.cargo/config.toml',
+                    'rust-toolchain.toml',
+                ):
+                    if f'{root}/{name}' not in files:
+                        raise ValueError(
+                            f'native source archive missing top-level {name}'
+                        )
+                toolchain = archive.extractfile(f'{root}/rust-toolchain.toml')
+                assert toolchain is not None
+                if toolchain.read() != (package / 'rust-toolchain.toml').read_bytes():
+                    raise ValueError(
+                        'source archive Rust toolchain differs from package'
+                    )
             check_no_bytecode(files)
 
 

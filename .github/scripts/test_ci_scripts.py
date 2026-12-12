@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import runpy
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import check_distributions
 import ci_lib
 import distribution_metadata
 import plan
@@ -445,3 +448,61 @@ def test_no_gil_guard_runs_inside_pytest(
     else:
         assert result.returncode != 0, log
         assert 'native free-threaded suite enabled the GIL' in log
+
+
+@pytest.mark.parametrize('link', [None, tarfile.SYMTYPE, tarfile.LNKTYPE])
+def test_source_archive_stands_alone(tmp_path: Path, link: bytes | None) -> None:
+    path = tmp_path / 'example-1.tar.gz'
+    with tarfile.open(path, 'w:gz') as archive:
+        for name in ('PKG-INFO', 'pyproject.toml', 'src/example/__init__.py'):
+            archive.addfile(tarfile.TarInfo(f'example-1/{name}'), io.BytesIO())
+        if link is not None:
+            config = tarfile.TarInfo('example-1/pytest.toml')
+            config.type = link
+            config.linkname = '../pytest.toml'
+            archive.addfile(config)
+    if link is None:
+        check_distributions.check_distribution(
+            path, package_dir=tmp_path, require_licenses=False
+        )
+    else:
+        with pytest.raises(ValueError, match=r'pytest\.toml'):
+            check_distributions.check_distribution(
+                path, package_dir=tmp_path, require_licenses=False
+            )
+
+
+@pytest.mark.parametrize('selector', [None, b'stable', b'nightly'])
+def test_native_sdist_selects_toolchain_at_root(
+    tmp_path: Path, selector: bytes | None
+) -> None:
+    (tmp_path / 'Cargo.toml').touch()
+    (tmp_path / 'rust-toolchain.toml').write_bytes(b'nightly')
+    path = tmp_path / 'native-1.tar.gz'
+    members = dict.fromkeys(
+        (
+            'PKG-INFO',
+            'pyproject.toml',
+            'Cargo.toml',
+            'Cargo.lock',
+            '.cargo/config.toml',
+        ),
+        b'',
+    )
+    members['native/rust-toolchain.toml'] = b'nightly'
+    if selector is not None:
+        members['rust-toolchain.toml'] = selector
+    with tarfile.open(path, 'w:gz') as archive:
+        for name, data in members.items():
+            member = tarfile.TarInfo(f'native-1/{name}')
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+    if selector == b'nightly':
+        check_distributions.check_distribution(
+            path, package_dir=tmp_path, require_licenses=False
+        )
+    else:
+        with pytest.raises(ValueError, match='toolchain'):
+            check_distributions.check_distribution(
+                path, package_dir=tmp_path, require_licenses=False
+            )
