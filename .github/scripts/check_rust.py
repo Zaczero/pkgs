@@ -24,6 +24,11 @@ def main() -> None:
         for package in metadata['packages']
         if any(target['doctest'] for target in package['targets'])
     }
+    extensions = {
+        package['name']
+        for package in metadata['packages']
+        if any('cdylib' in target['crate_types'] for target in package['targets'])
+    }
     failures = []
     for package in packages:
         path, crate = package['package'], package['crate']
@@ -33,6 +38,17 @@ def main() -> None:
             if hook.is_file():
                 subprocess.run(['bash', str(hook)], check=True)
             if mode == 'clippy':
+                # Reject drift in release-only Apple dependencies before tagging.
+                if crate in extensions:
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            '.github/scripts/apple_rust.py',
+                            'check',
+                            path,
+                        ],
+                        check=True,
+                    )
                 subprocess.run(
                     ['cargo', 'clippy', '--locked', '-p', crate, '--all-targets'],
                     check=True,

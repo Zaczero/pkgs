@@ -75,6 +75,10 @@ NATIVE_BUILD_RUNNERS = {
     'macos-26-intel': 'macos-x64',
     MACOS_TEST_RUNNER: 'macos-arm64',
 }
+APPLE_TARGETS = {
+    'macos-x64': 'x86_64-apple-darwin',
+    'macos-arm64': 'aarch64-apple-darwin',
+}
 PURE_BUILD_RUNNERS = [LINUX_TEST_RUNNER]
 
 _NIGHTLY_SUITE_SCRIPTS = {
@@ -361,6 +365,7 @@ def cpython_abi(runtime: str) -> str:
 def resolve_matrix(
     package: str,
     *,
+    apple_rust: bool = False,
     catalog: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     info = package_info(package)
@@ -477,25 +482,25 @@ def resolve_matrix(
             f'{package}: typecheck-python must select a supported standard Linux runtime'
         )
 
-    optimized = list(
-        dict.fromkeys(
-            optimized_abi(info, version)
-            for version in (
-                *(str(minor) for minor in stable_minors),
-                *(minor.freethreaded_selector for minor in freethreaded_linux),
-            )
+    # Build inputs cover every wheel, not just the runtimes tested on this OS.
+    wheel_abis: dict[str, list[str]] = {}
+    for version in (
+        *(str(minor) for minor in stable_minors),
+        *(minor.freethreaded_selector for minor in freethreaded_linux),
+    ):
+        wheel_abis.setdefault(optimized_abi(info, version), []).append(
+            cpython_abi(version)
         )
-    )
+    if has_rust:
+        wheel_abis['abi3t'] = [cpython_abi(ABI3T_FLOOR.freethreaded_selector)]
     sdist_abi = optimized_abi(info, str(primary))
     builds: list[dict[str, Any]] = []
     for runner in NATIVE_BUILD_RUNNERS if has_rust else PURE_BUILD_RUNNERS:
-        for abi in [*optimized, 'abi3t'] if has_rust else optimized:
-            selector = {
-                'optimized': '*',
-                'abi3t': f'{cpython_abi(ABI3T_FLOOR.freethreaded_selector)}-*',
-            }.get(abi, f'{abi}-*')
-            builds.append({
-                'name': f'{NATIVE_BUILD_RUNNERS[runner]}, {abi}',
+        platform_name = NATIVE_BUILD_RUNNERS[runner]
+        for abi, interpreters in wheel_abis.items():
+            selector = '*' if abi == 'optimized' else f'{interpreters[0]}-*'
+            build: dict[str, Any] = {
+                'name': f'{platform_name}, {abi}',
                 'runner': runner,
                 'abi': abi,
                 'cibw-build': selector,
@@ -509,7 +514,12 @@ def resolve_matrix(
                 'pgo-build': '',
                 'release-swap-mib': info['release-swap-mib'].get(runner, 0),
                 'tests': [],
-            })
+            }
+            if apple_rust and platform_name in APPLE_TARGETS:
+                build['apple-target'] = APPLE_TARGETS[platform_name]
+                build['apple-abis'] = interpreters
+                build['cibw-build'] = ' '.join(f'{tag}-*' for tag in interpreters)
+            builds.append(build)
 
     if pgo := info.get('pgo'):
         pgo_builds = pgo['builds'] if 'builds' in pgo else [pgo['build']]
@@ -763,7 +773,15 @@ def plan_ci(
         if catalog is not None
         else (load_uv_catalog() if needs_python else [])
     )
-    plans = {p: resolve_matrix(p, catalog=catalog_entries) for p in all_targets}
+    plans = {
+        p: resolve_matrix(
+            p,
+            catalog=catalog_entries,
+            # Only the tagged package has the single-unit release-dist profile.
+            apple_rust=p == release_package,
+        )
+        for p in all_targets
+    }
 
     # Filter non-provider selected packages first so providers only build wheels
     # actually consumed by the kept consumer test batches.

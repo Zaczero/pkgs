@@ -139,7 +139,9 @@ jobs:
         run: uv tool run "pyright==$PYRIGHT_VERSION"
 
       - name: Test CI planning scripts
-        run: uv run --no-project --with pytest --with pyyaml pytest -c /dev/null .github/scripts/test_ci_scripts.py
+        run: >-
+          uv run --no-project --with pytest --with pyyaml pytest -c /dev/null
+          .github/scripts/test_ci_scripts.py .github/scripts/test_apple_*.py
 
       - name: Validate docs frontmatter and navigation
         run: |

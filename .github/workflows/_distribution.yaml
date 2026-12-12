@@ -18,6 +18,8 @@ permissions:
 
 env:
   PACKAGE: ${{ inputs.package }}
+  APPLE_TARGET: ${{ fromJson(inputs.build).apple-target }}
+  APPLE_ABIS: ${{ toJson(fromJson(inputs.build).apple-abis) }}
   PACKAGE_TYPE: ${{ fromJson(inputs.meta).type }}
   IMPORT_NAME: ${{ fromJson(inputs.meta).import-name }}
   RUSTUP_TOOLCHAIN: ${{ fromJson(inputs.meta).rust-toolchain }}
@@ -29,11 +31,79 @@ defaults:
     shell: bash
 
 jobs:
+  apple-rust:
+    name: Compile Apple Rust objects
+    if: fromJson(inputs.build).apple-target != ''
+    runs-on: ubuntu-26.04
+    env:
+      ARTIFACT: apple-rust-${{ inputs.package }}-${{ fromJson(inputs.build).runner }}-${{ fromJson(inputs.build).abi }}-${{ github.run_attempt }}
+      # A planned Apple cell always uses the release profile, including when
+      # rehearsed on a non-publishing branch with a release plan.
+      MATURIN_PEP517_ARGS: &maturin-args >-
+        --profile ${{ (fromJson(inputs.build).apple-target || startsWith(github.ref, format('refs/tags/{0}/', inputs.package))) && 'release-dist' || 'release' }} --locked
+        ${{ fromJson(inputs.build).maturin-features }}
+    outputs:
+      artifact: ${{ steps.produce.outputs.artifact }}
+      manifest-sha256: ${{ steps.produce.outputs.manifest-sha256 }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: ${{ fromJson(inputs.meta).cargo-submodules }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/distribution-rust # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
+
+      - &download-metadata
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: metadata-${{ inputs.package }}
+          path: ${{ runner.temp }}/distribution-metadata
+
+      - &configure-sources
+        name: Configure distribution sources
+        run: |
+          epoch=$(git log -1 --format=%ct)
+          echo "SOURCE_DATE_EPOCH=$epoch" >> "$GITHUB_ENV"
+          if [ -n "$APPLE_TARGET" ]; then
+            echo "APPLE_DIR=$RUNNER_TEMP/apple" >> "$GITHUB_ENV"
+            echo 'MACOSX_DEPLOYMENT_TARGET=11.0' >> "$GITHUB_ENV"
+          fi
+
+      - &apply-metadata
+        name: Apply distribution metadata
+        run: python3 .github/scripts/distribution_metadata.py "$PACKAGE" --apply "$RUNNER_TEMP/distribution-metadata"
+
+      - id: produce
+        run: |
+          rustup target add "$APPLE_TARGET"
+          # Let Cargo apply the project target flags (notably x86-64-v2).
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+          python3 .github/scripts/apple_rust.py produce
+          digest=$(shasum -a 256 "$APPLE_DIR/manifest.json")
+          echo "manifest-sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ env.APPLE_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    needs: apple-rust
+    if: >-
+      !cancelled() && (
+        (fromJson(inputs.build).apple-target == '' && needs.apple-rust.result == 'skipped') ||
+        (fromJson(inputs.build).apple-target != '' && needs.apple-rust.result == 'success')
+      )
     name: Build
     runs-on: ${{ fromJson(inputs.build).runner }}
     env:
       PGO_BUILD: ${{ startsWith(github.ref, format('refs/tags/{0}/', inputs.package)) && fromJson(inputs.build).pgo-build || '' }}
+      MATURIN_PEP517_ARGS: *maturin-args
+      APPLE_MANIFEST_SHA256: ${{ needs.apple-rust.outputs.manifest-sha256 }}
       CIBW_ARCHS: native
       CIBW_BUILD: ${{ fromJson(inputs.build).cibw-build }}
       CIBW_BUILD_FRONTEND: build[uv]
@@ -56,16 +126,23 @@ jobs:
         IMPORT_NAME ACTIONS_CACHE_SERVICE_V2 ACTIONS_RESULTS_URL ACTIONS_RUNTIME_TOKEN
         MATURIN_PEP517_ARGS RUSTUP_TOOLCHAIN SCCACHE_GHA_ENABLED SCCACHE_GHA_RW_MODE SCCACHE_MULTILEVEL_CHAIN SOURCE_DATE_EPOCH
       CIBW_BEFORE_TEST_LINUX: $RUSTC_WRAPPER --show-stats
-      MATURIN_PEP517_ARGS: >-
-        --profile ${{ startsWith(github.ref, format('refs/tags/{0}/', inputs.package)) && 'release-dist' || 'release' }} --locked
-        ${{ fromJson(inputs.build).maturin-features }}
       CIBW_TEST_COMMAND: ${{ fromJson(inputs.meta).wheel-test-command }}
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # An empty artifact name would download the whole run, not this cell.
+      - name: Require Apple producer outputs
+        if: env.APPLE_TARGET != ''
+        env:
+          ARTIFACT: ${{ needs.apple-rust.outputs.artifact }}
+        run: test -n "$ARTIFACT" && test -n "$APPLE_MANIFEST_SHA256"
+
+      - *checkout
+
+      # prepare records the absolute host Python for use inside wheel builds.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: env.APPLE_TARGET != ''
         with:
-          submodules: ${{ fromJson(inputs.meta).cargo-submodules }}
-          persist-credentials: false
+          python-version: ${{ fromJson(inputs.meta).primary-python }}
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -78,10 +155,8 @@ jobs:
       - uses: ./.github/actions/compiler-cache # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
         if: fromJson(inputs.meta).crate != ''
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: metadata-${{ inputs.package }}
-          path: ${{ runner.temp }}/distribution-metadata
+      - *download-metadata
+      - *configure-sources
 
       - name: Configure distribution build
         run: |
@@ -103,7 +178,6 @@ jobs:
               } >> "$GITHUB_ENV"
             fi
           fi
-          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       # The same package hook runs inside Linux wheel containers: install only
       # missing build tools, without assuming sudo or GitHub runner variables.
@@ -129,8 +203,17 @@ jobs:
           python3 .github/scripts/stage_native_sdist.py --package "$PACKAGE"
           --out-dir "$GITHUB_WORKSPACE/dist" --metadata-dir "$RUNNER_TEMP/distribution-metadata"
 
-      - name: Apply distribution metadata
-        run: python3 .github/scripts/distribution_metadata.py "$PACKAGE" --apply "$RUNNER_TEMP/distribution-metadata"
+      - *apply-metadata
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.APPLE_TARGET != ''
+        with:
+          name: ${{ needs.apple-rust.outputs.artifact }}
+          path: ${{ env.APPLE_DIR }}
+
+      - name: Prepare Apple Rust objects
+        if: env.APPLE_TARGET != ''
+        run: python3 .github/scripts/apple_rust.py prepare
 
       - uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         id: native-wheels
@@ -140,6 +223,10 @@ jobs:
           output-dir: dist
         env:
           CIBW_SKIP: ${{ env.PGO_BUILD }}
+
+      - name: Verify Apple Rust objects were used
+        if: env.APPLE_TARGET != ''
+        run: python3 .github/scripts/apple_rust.py verify
 
       - name: Diagnose interrupted Linux wheel builds
         if: failure() && runner.os == 'Linux' && steps.native-wheels.outcome == 'failure'
@@ -212,7 +299,7 @@ jobs:
   python:
     needs: build
     name: ${{ matrix.batch.name }}
-    if: toJson(fromJson(inputs.build).tests) != '[]'
+    if: ${{ !cancelled() && needs.build.result == 'success' && toJson(fromJson(inputs.build).tests) != '[]' }}
     strategy:
       fail-fast: false
       matrix:

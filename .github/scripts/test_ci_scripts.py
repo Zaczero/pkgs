@@ -273,6 +273,54 @@ def test_gres_cargo_and_wheel_paths_omit_libtiff_but_source_uv_keeps_it() -> Non
     assert asan['submodules'] is True
 
 
+@pytest.mark.parametrize('package', ['gres', 'gometry'])
+def test_apple_rust_matches_release_wheel_cells(package: str) -> None:
+    def builds(ref: str) -> dict[str, Any]:
+        outputs = plan.plan_ci(
+            selected_packages=[package],
+            ref=ref,
+            full_wheel_matrix=True,
+            lint_python=True,
+            lint_rust=True,
+            check_tooling=True,
+            release_package=package if ref.startswith('refs/tags/') else '',
+            catalog=FAKE_UV_CATALOG,
+        )
+        return json.loads(outputs['plans'])
+
+    tag = f'refs/tags/{package}/2.0.0'
+    native = builds('refs/heads/main')
+    for package_plan in native.values():
+        for cell in package_plan['builds']:
+            assert 'apple-target' not in cell and 'apple-abis' not in cell
+
+    interpreters = ['cp311', 'cp312', 'cp313', 'cp314', 'cp315', 'cp314t', 'cp315t']
+    groups = (
+        {abi: [abi] for abi in interpreters}
+        if package == 'gometry'
+        else {'optimized': interpreters}
+    )
+    groups['abi3t'] = ['cp315t']
+    targets = {
+        'macos-26-intel': 'x86_64-apple-darwin',
+        'macos-26': 'aarch64-apple-darwin',
+    }
+    offloaded = builds(tag)
+    expected = {(runner, abi) for runner in targets for abi in groups}
+    for cell in offloaded[package]['builds']:
+        runner, abi = cell['runner'], cell['abi']
+        if runner in targets:
+            expected.remove((runner, abi))
+            assert cell.pop('apple-target') == targets[runner]
+            assert cell.pop('apple-abis') == groups[abi]
+            assert cell['cibw-build'].split() == [f'{tag}-*' for tag in groups[abi]]
+            if abi == 'optimized':
+                cell['cibw-build'] = '*'
+    assert not expected
+    # Only the grouped Apple wildcard becomes an explicit interpreter list.
+    assert offloaded == native
+
+
 def test_provider_only_builds_target_consumer_hosts_not_every_linux_libc() -> None:
     outputs = plan.plan_ci(
         selected_packages=['gres'],
@@ -304,7 +352,11 @@ def test_provider_only_builds_target_consumer_hosts_not_every_linux_libc() -> No
         platform = 'manylinux_*' if build['runner'].startswith('ubuntu-') else '*'
         assert build['cibw-build'] == f'{build["abi"]}-{platform}'
     # The package under test still qualifies both glibc and musl distributions.
-    assert all(b['cibw-build'] in {'*', 'cp315t-*'} for b in plans['gres']['builds'])
+    assert all(
+        b['cibw-build'] in {'*', 'cp315t-*'}
+        for b in plans['gres']['builds']
+        if b['runner'].startswith('ubuntu-')
+    )
 
 
 def test_typecheck_and_package_suites_have_one_linux_wheel_lane() -> None:
