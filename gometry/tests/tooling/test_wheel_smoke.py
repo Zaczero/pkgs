@@ -231,9 +231,15 @@ def _quality_wheel(
     python_members: dict[str, bytes],
     licenses: dict[str, bytes],
     extension_payload: bytes,
+    tag: str = 'cp314-cp314-manylinux_2_17_x86_64',
+    generators: tuple[str, ...] = ('maturin (1.15.0)',),
+    wheel_tags: tuple[str, ...] = (),
+    extension_suffix: str | None = None,
 ) -> Path:
     dist_info = f'gometry-{version}.dist-info'
-    extension = f'gometry/_lib{sysconfig.get_config_var("EXT_SUFFIX")}'
+    extension = (
+        f'gometry/_lib{extension_suffix or sysconfig.get_config_var("EXT_SUFFIX")}'
+    )
     members = {
         **python_members,
         extension: extension_payload,
@@ -242,10 +248,10 @@ def _quality_wheel(
             + ''.join(f'License-File: {name}\n' for name in licenses)
         ).encode(),
         f'{dist_info}/WHEEL': (
-            b'Wheel-Version: 1.0\n'
-            b'Generator: maturin (1.15.0)\n'
-            b'Tag: cp314-cp314-manylinux_2_17_x86_64\n'
-        ),
+            'Wheel-Version: 1.0\n'
+            + ''.join(f'Generator: {producer}\n' for producer in generators)
+            + ''.join(f'Tag: {value}\n' for value in wheel_tags or (tag,))
+        ).encode(),
         **{
             f'{dist_info}/licenses/{name}': payload
             for name, payload in licenses.items()
@@ -254,7 +260,7 @@ def _quality_wheel(
     record_name = f'{dist_info}/RECORD'
     members[record_name] = b''
     members[record_name] = record_bytes(members)
-    path = directory / f'gometry-{version}-cp314-cp314-manylinux_2_17_x86_64.whl'
+    path = directory / f'gometry-{version}-{tag}.whl'
     with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         for name, payload in members.items():
             archive.writestr(name, payload)
@@ -1190,6 +1196,89 @@ def test_record_inspection_hashes_members_and_retains_only_needed_payloads(
     assert 'fixture-1.dist-info/RECORD' not in result['payloads']
 
 
+def test_only_distributed_mac_wheels_admit_delocate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    producer = f'maturin ({artifact_common.MATURIN_VERSION})'
+    repair = 'delocate 0.13.0'
+    mac = 'cp314-cp314-macosx_11_0_arm64'
+    native = {
+        'format': 'Mach-O',
+        'architecture': 'arm64',
+        'deployment_targets': ['11.0.0'],
+    }
+    monkeypatch.setattr(artifact_content, 'native_image_facts', lambda *_args: native)
+    monkeypatch.setattr(
+        artifact_content, '_verify_native_debug_sections', lambda *_args: None
+    )
+    monkeypatch.setattr(artifact_content, 'native_notice_markers', list)
+    licenses = {
+        name: b'notice'
+        for name in artifact_common.PREPARED_OUTPUT_FILES
+        if name.startswith('LICENSE-')
+    }
+
+    def wheel(
+        *generators: str,
+        tag: str = mac,
+        wheel_tags: tuple[str, ...] = (),
+        suffix: str = '.cpython-314-darwin.so',
+    ) -> Path:
+        return _quality_wheel(
+            tmp_path,
+            version='1.0.0',
+            python_members={'gometry/_lib.pyi': b'', 'gometry/py.typed': b''},
+            licenses=licenses,
+            extension_payload=b'fixture',
+            tag=tag,
+            generators=generators,
+            wheel_tags=wheel_tags,
+            extension_suffix=suffix,
+        )
+
+    repaired = wheel(producer, repair)
+    assert artifact_content.inspect_wheel(repaired)['generator'] == producer
+    for prefix in ('other-1.0.0', 'gometry-1.0.0-copy'):
+        renamed = tmp_path / f'{prefix}-{mac}.whl'
+        renamed.write_bytes(repaired.read_bytes())
+        with pytest.raises(AssertionError, match='delocate wheel filename'):
+            artifact_content.inspect_wheel(renamed)
+    assert (
+        artifact_content.inspect_wheel(repaired, origin='benchmark')['generator']
+        == producer
+    )
+    with pytest.raises(AssertionError, match='WHEEL Generator'):
+        artifact_content.inspect_wheel(repaired, origin='build')
+    with pytest.raises(AssertionError, match='WHEEL Generator'):
+        artifact_content.inspect_wheel(repaired, release=False)
+    dual = 'cp315-abi3.abi3t-macosx_11_0_arm64'
+    tags = ('cp315-abi3t-macosx_11_0_arm64', 'cp315-abi3-macosx_11_0_arm64')
+    stable = wheel(producer, repair, tag=dual, wheel_tags=tags, suffix='.abi3t.so')
+    assert artifact_content.inspect_wheel(stable)['generator'] == producer
+    with pytest.raises(AssertionError, match='tags or extension'):
+        artifact_content.inspect_wheel(
+            wheel(producer, repair, tag=dual, wheel_tags=tags[:1], suffix='.abi3t.so')
+        )
+    native['format'] = 'ELF'
+    with pytest.raises(AssertionError, match='not Mach-O'):
+        artifact_content.inspect_wheel(repaired)
+    with pytest.raises(AssertionError, match='delocate wheel filename'):
+        artifact_content.inspect_wheel(
+            wheel(producer, repair, tag='cp314-cp314-manylinux_2_28_aarch64')
+        )
+    for generators in (
+        (producer, producer),
+        (repair,),
+        (repair, producer),
+        ('maturin (0.0.1)', repair),
+        (producer, repair, repair),
+        (producer, 'delocate unknown'),
+        (producer, 'other 1.2.3'),
+    ):
+        with pytest.raises(AssertionError, match='WHEEL Generator'):
+            artifact_content.inspect_wheel(wheel(*generators))
+
+
 @pytest.mark.parametrize('benchmark_input', [False, True])
 @pytest.mark.parametrize(
     'root_layout', ['identical', 'different', 'incomplete', 'nested']
@@ -1229,7 +1318,7 @@ def test_only_benchmark_inputs_allow_identical_historical_license_copies(
             wheel,
             release=False,
             expected_prepared_inputs=expected,
-            benchmark_input=benchmark_input,
+            origin='benchmark' if benchmark_input else 'build',
         )
 
     if benchmark_input and root_layout == 'identical':

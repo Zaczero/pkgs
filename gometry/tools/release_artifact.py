@@ -94,7 +94,7 @@ def build_wheel_from_sdist(sdist: Path, out_dir: Path, *, env: dict[str, str]) -
     wheels = sorted(out_dir.glob('gometry-*.whl'))
     if len(wheels) != 1:
         raise AssertionError(f'expected one gometry wheel, found {wheels!r}')
-    wheel_version = inspect_wheel(wheels[0])['version']
+    wheel_version = inspect_wheel(wheels[0], origin='build')['version']
     if wheel_version != sdist_version:
         raise AssertionError(
             f'sdist/wheel version mismatch: {sdist_version!r} != {wheel_version!r}'
@@ -538,7 +538,7 @@ def match_benchmark_receipt(
         wheel_inspection = inspect_wheel(
             expected_wheel_path,
             release=expected_profile != 'dev',
-            benchmark_input=receipt.get('kind') == 'wheel',
+            origin='benchmark' if receipt.get('kind') == 'wheel' else 'build',
             expected_python_members=expected_python_members,
         )
         extension_members = wheel_inspection['extension_members']

@@ -24,6 +24,7 @@ from _artifact_common import (
     IDENTIFIER,
     LIBTIFF,
     LICENSE_SCRIPT,
+    MATURIN_VERSION,
     PREPARED_OUTPUT_FILES,
     ROOT,
     SOURCE_TOOL_MEMBERS,
@@ -35,6 +36,7 @@ from _artifact_common import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
+    from typing import Literal
     from zipfile import ZipFile
 # These upstream guide pages use home-directory paths as documentation examples.
 UPSTREAM_PATH_EXAMPLE_MEMBERS = frozenset({
@@ -1295,6 +1297,32 @@ def inspect_wheel_members(wheel: ZipFile) -> dict[str, Any]:
     }
 
 
+def _delocate_policy(path: Path, tags: list[str], extension: str) -> dict[str, Any]:
+    """Match exact CPython and the dual stable ABI built by the release plan."""
+    match = re.fullmatch(
+        r'gometry-[^-]+-(cp[0-9]+)-([^-]+)-(macosx_[0-9]+_[0-9]+_(x86_64|arm64))\.whl',
+        path.name,
+    )
+    if not match:
+        raise AssertionError(f'invalid delocate wheel filename: {path}')
+    python, abi, platform, arch = match.groups()
+    if (python, abi) == ('cp315', 'abi3.abi3t'):
+        expected = [f'{python}-abi3-{platform}', f'{python}-abi3t-{platform}']
+        interpreter = 'cp315t'
+        member = 'gometry/_lib.abi3t.so'
+    elif abi in {python, f'{python}t'}:
+        expected = [f'{python}-{abi}-{platform}']
+        interpreter = abi
+        member = f'gometry/_lib.cpython-{abi[2:]}-darwin.so'
+    else:
+        raise AssertionError(f'invalid delocate wheel ABI: {path}')
+    if sorted(tags) != expected or extension != member:
+        raise AssertionError(
+            f'delocate wheel tags or extension differ from filename: {path}'
+        )
+    return build_identifier_policy(f'{interpreter}-macosx_{arch}')
+
+
 def inspect_wheel(
     path: Path,
     *,
@@ -1302,8 +1330,12 @@ def inspect_wheel(
     members: dict[str, Any] | None = None,
     expected_python_members: Mapping[str, str] | None = None,
     expected_prepared_inputs: Mapping[str, str] | None = None,
-    benchmark_input: bool = False,
+    origin: Literal['build', 'distribution', 'benchmark'] = 'distribution',
 ) -> dict[str, Any]:
+    """Inspect an existing distribution; use build for direct producer output.
+
+    Only historical benchmark inputs may carry identical root license copies.
+    """
     extension_suffixes = ('.so', '.pyd', '.dylib')
     with zipfile.ZipFile(path) as wheel:
         inspected = members or inspect_wheel_members(wheel)
@@ -1360,7 +1392,7 @@ def inspect_wheel(
     # Historical benchmark baselines also shipped a complete set at the
     # archive root. Accept those exact copies only, never on a new build.
     if misplaced and not (
-        benchmark_input
+        origin == 'benchmark'
         and misplaced == license_members.keys()
         and all(
             inspected['members'][name]['sha256']
@@ -1434,18 +1466,11 @@ def inspect_wheel(
             f'wheel dist-info does not match distribution identity: '
             f'{inspected["dist_info"]!r} != {expected_dist_info!r}'
         )
-    generator_values = [
-        line.removeprefix('Generator: ').strip()
-        for line in wheel_text.splitlines()
-        if line.startswith('Generator: ')
-    ]
-    if len(generator_values) != 1 or not generator_values[0]:
-        raise AssertionError(f'wheel has no unique WHEEL Generator: {path}')
-    tags = [
-        line.removeprefix('Tag: ').strip()
-        for line in wheel_text.splitlines()
-        if line.startswith('Tag: ')
-    ]
+    wheel_headers = message_from_string(wheel_text)
+    if wheel_headers.defects or wheel_headers.get_payload():
+        raise AssertionError(f'invalid WHEEL headers: {path}')
+    generators = [value.strip() for value in wheel_headers.get_all('Generator', [])]
+    tags = [value.strip() for value in wheel_headers.get_all('Tag', [])]
     if not tags or any(len(tag.split('-', 2)) != 3 for tag in tags):
         raise AssertionError(f'wheel has invalid or missing WHEEL tags: {path}')
     inspected['tags'] = tags
@@ -1471,10 +1496,29 @@ def inspect_wheel(
             if name != extension_name
         },
     }
+    # Delocate appends a repair record, not another producer. Only accept it
+    # on distributed wheels whose filename, tag and native images agree.
+    if (
+        release
+        and origin in {'distribution', 'benchmark'}
+        and len(generators) == 2
+        and generators[0] == f'maturin ({MATURIN_VERSION})'
+        and re.fullmatch(r'delocate [0-9]+\.[0-9]+\.[0-9]+', generators[1])
+    ):
+        policy = _delocate_policy(path, tags, extension_name)
+        validate_wheel_native_target(
+            {'native': native}, policy, label=str(path), tags=tags
+        )
+    elif (
+        len(generators) != 1
+        or not generators[0]
+        or generators[0].split()[0] == 'delocate'
+    ):
+        raise AssertionError(f'wheel has no unique WHEEL Generator: {path}')
     return {
         **inspected,
         'version': metadata_version,
-        'generator': generator_values[0],
+        'generator': generators[0],
         'tags': tags,
         'extension_members': binary_members,
         'native': native,
