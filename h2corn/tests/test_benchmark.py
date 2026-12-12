@@ -605,6 +605,31 @@ def test_wheel_verification_streams_native_members(tmp_path, monkeypatch, consum
     }
 
 
+def test_imported_native_extension_must_belong_to_checked_wheel(tmp_path, monkeypatch):
+    import zipfile
+    from types import SimpleNamespace
+
+    from wheels import installed_wheel
+
+    package = tmp_path / 'fixture'
+    package.mkdir()
+    native = package / '_lib.so'
+    native.write_bytes(b'current')
+    other = tmp_path / '_lib.so'
+    other.write_bytes(b'stale')
+    wheel = tmp_path / 'fixture.whl'
+    with zipfile.ZipFile(wheel, 'w') as archive:
+        archive.write(native, 'fixture/_lib.so')
+    monkeypatch.setitem(
+        sys.modules, 'fixture', SimpleNamespace(__file__=str(package / '__init__.py'))
+    )
+    monkeypatch.setitem(
+        sys.modules, 'fixture._lib', SimpleNamespace(__file__=str(other))
+    )
+    with pytest.raises(RuntimeError, match='not a verified wheel member'):
+        installed_wheel(wheel, 'fixture._lib')
+
+
 def test_grpc_publication_requires_qualification_receipts(tmp_path):
     from bench.grpc import assert_rpc_publishable
 

@@ -236,13 +236,20 @@ def installed_wheel(wheel: Path, module_name: str) -> dict:
         }
     if not members:
         raise RuntimeError('wheel contains no files for its declared Python package')
+    loaded = str(Path(module_file).resolve())
+    native = None
     for name, digest in members.items():
         path = package.parent / name
-        if file_identity(path)['sha256'] != digest:
+        installed = file_identity(path)
+        if installed['sha256'] != digest:
             raise RuntimeError(f'installed wheel member differs: {path}')
+        if installed['path'] == loaded:
+            native = installed
+    if native is None:
+        raise RuntimeError(f'imported module is not a verified wheel member: {loaded}')
     return {
         'wheel': file_identity(wheel),
-        'native': file_identity(Path(module_file)),
+        'native': native,
         'members': members,
         'python': sys.version,
     }
