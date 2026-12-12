@@ -1,304 +1,62 @@
-name: CI
+name: Gometry macOS compiler measurements
 
-on:
-  push:
-    branches: [main]
-    tags: ["*/*"]
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
-    inputs:
-      full-wheel-matrix:
-        description: Build all wheel ABIs on non-tag runs (tags already build all release wheels)
-        type: boolean
-        default: false
-      package:
-        description: Optional single package to validate (empty runs all packages)
-        type: string
-        default: ""
+on: workflow_dispatch
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
-
-defaults:
-  run:
-    shell: bash
-
 jobs:
-  detect:
-    name: Packages
-    runs-on: ubuntu-26.04
-
-    permissions:
-      contents: read
-
-    outputs:
-      release-package: ${{ steps.plan.outputs.release-package }}
-      plans: ${{ steps.plan.outputs.plans }}
-      packages: ${{ steps.plan.outputs.packages }}
-      providers: ${{ steps.plan.outputs.providers }}
-      consumers: ${{ steps.plan.outputs.consumers }}
-      rust-checks: ${{ steps.plan.outputs.rust-checks }}
-      rust-cargo-submodules: ${{ steps.plan.outputs.rust-cargo-submodules }}
-      primary-python: ${{ steps.plan.outputs.primary-python }}
-      rust-toolchain: ${{ steps.plan.outputs.rust-toolchain }}
-      pyright-version: ${{ steps.plan.outputs.pyright-version }}
-      lint-python: ${{ steps.plan.outputs.lint-python }}
-      lint-rust: ${{ steps.plan.outputs.lint-rust }}
-      check-tooling: ${{ steps.plan.outputs.check-tooling }}
-
+  measure:
+    if: github.repository == 'Zaczero/pkgs' && github.ref == 'refs/heads/measure/gometry-mac-dec12'
+    runs-on: macos-26
+    timeout-minutes: 320
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {lto: fat, units: 1}
+          - {lto: thin, units: 1}
+          - {lto: thin, units: 16}
     env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      PUSH_BEFORE_SHA: ${{ github.event.before }}
-      EVENT_NAME: ${{ github.event_name }}
-      DISPATCH_PACKAGE: ${{ inputs.package }}
-      FULL_WHEEL_MATRIX: ${{ inputs.full-wheel-matrix == true }}
-
+      RUSTUP_TOOLCHAIN: nightly-2026-12-12
+      RUST_BACKTRACE: '1'
+      PYTHONDEVMODE: '1'
+      CARGO_PROFILE_RELEASE_DIST_LTO: ${{ matrix.lto }}
+      CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS: ${{ matrix.units }}
+      CARGO_UNSTABLE_SECTION_TIMINGS: 'true'
+      CIBW_ARCHS: native
+      CIBW_BUILD: cp315-macosx_arm64
+      CIBW_BUILD_FRONTEND: build[uv]
+      CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET="11.0"
+      MATURIN_PEP517_ARGS: --profile release-dist --locked --timings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+          submodules: true
           persist-credentials: false
-
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
-
-      - id: plan
-        run: python3 .github/scripts/plan.py ci
-
-  lint-python:
-    name: Ruff
-    needs: detect
-    if: needs.detect.outputs.lint-python == 'true'
-
-    runs-on: ubuntu-26.04
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
-        with:
-          version-file: pyproject.toml
-
-  check-tooling:
-    name: Tooling / workflows / docs
-    needs: detect
-    if: needs.detect.outputs.check-tooling == 'true'
-
-    runs-on: ubuntu-26.04
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: zizmor
-
-      - name: Install actionlint
-        env:
-          ACTIONLINT_VERSION: "1.7.12"
-          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          version: 0.13.10
+      - uses: ./.github/actions/distribution-rust # zizmor: ignore[self-repository] -- local action from the measurement revision
+      - name: Check host and build inputs
         run: |
-          set -euo pipefail
-          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}" -o "$RUNNER_TEMP/$archive"
-          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
-          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-
-      - name: Lint GitHub Actions workflows
+          test "$(uname -m)" = arm64
+          git rev-parse HEAD
+          git submodule status
+          shasum -a 256 Cargo.lock
+          sw_vers
+          sysctl hw.ncpu hw.memsize machdep.cpu.brand_string
+          xcodebuild -version
+          xcrun --show-sdk-version
+          cc --version
+          uv --version
+          file "$(rustup which rustc)" "$(rustup which cargo)" "$(command -v uv)"
+          bash gometry/tools/ci_before_build.sh
+      - name: Measure native wheel and installed workloads
         run: |
-          actionlint
-          zizmor .github/workflows .github/actions
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          no-cache: true
-
-      - name: Type-check shared browser TypeScript
-        run: |
-          bun install --frozen-lockfile
-          bun run typecheck
-
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: false
-
-      - name: Type-check shared Python tooling
-        env:
-          PYRIGHT_VERSION: ${{ needs.detect.outputs.pyright-version }}
-        run: uv tool run "pyright==$PYRIGHT_VERSION"
-
-      - name: Test CI planning scripts
-        run: uv run --no-project --with pytest --with pyyaml pytest -c /dev/null .github/scripts/test_ci_scripts.py
-
-      - name: Validate docs frontmatter and navigation
-        run: |
-          set -euo pipefail
-          for config in */properdocs.yml; do
-            docs="${config%/*}/docs"
-            uv run --no-project --with pyyaml python3 tools/docs/check_frontmatter.py "$docs"
-            uv run --no-project --with pyyaml python3 tools/docs/check_nav.py --config "$config" --docs-dir "$docs"
-          done
-
-  check-workspace:
-    name: Rust audit
-    needs: detect
-    if: needs.detect.outputs.lint-rust == 'true'
-
-    runs-on: ubuntu-26.04
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: cargo-audit
-
-      - name: Audit Rust dependencies
-        run: cargo-audit audit --deny unsound --deny yanked
-
-  check-rust:
-    name: Clippy / doctests
-    needs: detect
-    if: needs.detect.outputs.rust-checks != '' && needs.detect.outputs.rust-checks != '[]'
-
-    runs-on: ubuntu-26.04
-
-    env:
-      RUST_CHECKS: ${{ needs.detect.outputs.rust-checks }}
-      RUSTUP_TOOLCHAIN: ${{ needs.detect.outputs.rust-toolchain }}
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: ${{ needs.detect.outputs.rust-cargo-submodules == 'true' }}
-          persist-credentials: false
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ needs.detect.outputs.primary-python }}
-          check-latest: true
-
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        # zizmor: ignore[cache-poisoning] -- Checks produce no distribution artifacts.
-        with:
-          toolchain: ${{ needs.detect.outputs.rust-toolchain }}
-          components: clippy
-          cache: false
-
-      - uses: ./.github/actions/compiler-cache # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
-
-      - name: Check crate targets and doctests
-        run: |
-          set -euo pipefail
-          PYO3_PYTHON="$(command -v python)"
-          export PYO3_PYTHON
-          python .github/scripts/check_rust.py clippy
-
-  test:
-    needs: detect
-    if: needs.detect.outputs.packages != '' && needs.detect.outputs.packages != '[]'
-
-    strategy:
-      fail-fast: false
-      matrix:
-        package: ${{ fromJson(needs.detect.outputs.packages) }}
-
-    uses: ./.github/workflows/_test.yaml # zizmor: ignore[self-repository] -- actionlint does not yet accept GitHub's $/ workflow syntax
-    with:
-      package: ${{ matrix.package }}
-      plan: ${{ toJson(fromJson(needs.detect.outputs.plans)[matrix.package]) }}
-
-  test-providers:
-    needs: detect
-    if: needs.detect.outputs.providers != '' && needs.detect.outputs.providers != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        package: ${{ fromJson(needs.detect.outputs.providers) }}
-    uses: ./.github/workflows/_test.yaml # zizmor: ignore[self-repository] -- same revision
-    with:
-      package: ${{ matrix.package }}
-      plan: ${{ toJson(fromJson(needs.detect.outputs.plans)[matrix.package]) }}
-
-  test-consumers:
-    needs: [detect, test-providers]
-    if: needs.detect.outputs.consumers != '' && needs.detect.outputs.consumers != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        package: ${{ fromJson(needs.detect.outputs.consumers) }}
-    uses: ./.github/workflows/_test.yaml # zizmor: ignore[self-repository] -- same revision
-    with:
-      package: ${{ matrix.package }}
-      plan: ${{ toJson(fromJson(needs.detect.outputs.plans)[matrix.package]) }}
-
-  release:
-    name: Publish
-    needs: [detect, test, test-providers, test-consumers, lint-python, check-tooling, check-workspace, check-rust]
-    if: >-
-      !cancelled()
-      && startsWith(github.ref, 'refs/tags/')
-      && needs.detect.result == 'success'
-      && (needs.test.result == 'success' || (needs.detect.outputs.packages == '[]' && needs.test.result == 'skipped'))
-      && (needs.test-providers.result == 'success' || (needs.detect.outputs.providers == '[]' && needs.test-providers.result == 'skipped'))
-      && (needs.test-consumers.result == 'success' || (needs.detect.outputs.consumers == '[]' && needs.test-consumers.result == 'skipped'))
-      && needs.lint-python.result == 'success'
-      && needs.check-tooling.result == 'success'
-      && (
-        (needs.detect.outputs.lint-rust == 'true'
-          && needs.check-workspace.result == 'success'
-          && needs.check-rust.result == 'success')
-        || (needs.detect.outputs.lint-rust == 'false'
-          && needs.check-workspace.result == 'skipped'
-          && needs.check-rust.result == 'skipped')
-      )
-
-    runs-on: ubuntu-26.04
-
-    environment:
-      name: pypi
-      url: https://pypi.org/p/${{ needs.detect.outputs.release-package }}
-
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: dist-${{ needs.detect.outputs.release-package }}-*
-          path: dist
-          merge-multiple: true
-
-      - name: Require wheels and one source archive
-        env:
-          PACKAGE: ${{ needs.detect.outputs.release-package }}
-        run: |
-          set -u
-          shopt -s nullglob
-          wheels=(dist/*.whl)
-          sources=(dist/*.tar.gz)
-          if (( ${#wheels[@]} == 0 || ${#sources[@]} != 1 )); then
-            echo "$PACKAGE: expected wheels and one source archive; found ${#wheels[@]} wheels and ${#sources[@]} sources" >&2
-            exit 1
-          fi
-          ls -la dist/
-
-      - name: Publish distributions
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          skip-existing: true
+          CC="$(command -v cc)" CXX="$(command -v c++)" CMAKE="$(command -v cmake)"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export CC CXX CMAKE SOURCE_DATE_EPOCH
+          export RUSTC_WRAPPER="$PWD/.github/scripts/time-gometry.sh"
+          uv run --no-project --python 3.14 --with cibuildwheel==4.3.5 python -u .github/scripts/measure-mac.py
