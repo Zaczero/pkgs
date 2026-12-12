@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "h2corn"
-version = "5.0.2"
+version = "5.1.0"
 dependencies = [
  "anstream",
  "atoi_simd",
