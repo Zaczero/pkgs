@@ -2,6 +2,7 @@
 
 The default command builds one sdist, rebuilds a release wheel from it, then
 installs that wheel in a temporary environment and exercises its public API.
+Staging and full artifact inspection require the repository checkout.
 """
 
 from __future__ import annotations
@@ -75,7 +76,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         '--inspect-libtiff-sdist',
         type=Path,
         metavar='SDIST',
-        help='Inspect bundled libtiff without requiring generated licenses',
+        help='Compare bundled libtiff paths with this checkout or unpacked sdist',
     )
     mode.add_argument(
         '--stage-sdist',

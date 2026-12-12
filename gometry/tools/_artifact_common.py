@@ -19,32 +19,10 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
-_SCRIPT = Path(__file__).resolve()
-_ROOT_CANDIDATES = (
-    _SCRIPT.parents[1],
-    _SCRIPT.parents[1] / 'gometry',
-    _SCRIPT.parents[2],
-    _SCRIPT.parents[2] / 'gometry',
-)
-ROOT = next(
-    (
-        candidate
-        for candidate in _ROOT_CANDIDATES
-        if (candidate / 'Cargo.toml').is_file() and (candidate / 'native').is_dir()
-    ),
-    _SCRIPT.parents[1],
-)
-MONOREPO = ROOT.parent
-LICENSE_SCRIPT = MONOREPO / '.github' / 'scripts' / 'gen_licenses.py'
-README_SCRIPT = MONOREPO / '.github' / 'scripts' / 'render_pypi_readme.py'
-LIBTIFF = ROOT.parent / 'vendor' / 'libtiff' / 'source'
-LIBTIFF_PIN = ROOT.parent / 'vendor' / 'libtiff' / 'libtiff.pin'
-LIBTIFF_COMMIT = 'd01a94be176f5f6a87f7ee1c0b32e65416aa2b4d'
-LIBTIFF_VERSION = '4.7.2'
-REGISTRY_SOURCE = 'registry+https://github.com/rust-lang/crates.io-index'
 
 
-def _maturin_requirement(root: Path) -> str:
+def _maturin_project(root: Path) -> tuple[str, Path]:
+    """Read the pinned build backend and crate root from the Python project."""
     project = tomllib.loads((root / 'pyproject.toml').read_text(encoding='utf-8'))
     requirements = [
         item
@@ -66,10 +44,27 @@ def _maturin_requirement(root: Path) -> str:
                 raise AssertionError(
                     f'Gometry dependency group {group} must use {requirement}'
                 )
-    return requirement
+    # In the sdist Maturin moves pyproject.toml and tools/ to the workspace
+    # root, then sets manifest-path to point back to the Gometry crate.
+    maturin = project.get('tool', {}).get('maturin', {})
+    manifest = maturin.get('manifest-path', 'Cargo.toml')
+    return requirement, (root / manifest).parent
 
 
-MATURIN_REQUIREMENT = _maturin_requirement(ROOT)
+def _maturin_requirement(root: Path) -> str:
+    return _maturin_project(root)[0]
+
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+MATURIN_REQUIREMENT, ROOT = _maturin_project(_PROJECT_ROOT)
+MONOREPO = ROOT.parent
+LICENSE_SCRIPT = MONOREPO / '.github' / 'scripts' / 'gen_licenses.py'
+README_SCRIPT = MONOREPO / '.github' / 'scripts' / 'render_pypi_readme.py'
+LIBTIFF = ROOT.parent / 'vendor' / 'libtiff' / 'source'
+LIBTIFF_PIN = ROOT.parent / 'vendor' / 'libtiff' / 'libtiff.pin'
+LIBTIFF_COMMIT = 'd01a94be176f5f6a87f7ee1c0b32e65416aa2b4d'
+LIBTIFF_VERSION = '4.7.2'
+REGISTRY_SOURCE = 'registry+https://github.com/rust-lang/crates.io-index'
 MATURIN_VERSION = MATURIN_REQUIREMENT.split('==', maxsplit=1)[1]
 RELEASE_PROFILE = 'release-dist'
 RELEASE_MATURIN_ARGS = f'--locked --profile {RELEASE_PROFILE}'
@@ -170,7 +165,7 @@ def _sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def _maturin_command(root: Path = ROOT) -> list[str]:
+def _maturin_command(root: Path = _PROJECT_ROOT) -> list[str]:
     version = _maturin_requirement(root).split('==', maxsplit=1)[1]
     candidates = [Path(sys.executable).with_name('maturin')]
     if executable := shutil.which('maturin'):
@@ -609,7 +604,7 @@ def _source_build_env() -> dict[str, str]:
     return env
 
 
-def _prepared_output_hashes(root: Path = ROOT) -> dict[str, str]:
+def _prepared_output_hashes(root: Path = _PROJECT_ROOT) -> dict[str, str]:
     hashes: dict[str, str] = {}
     for relative in PREPARED_OUTPUT_FILES:
         path = root / relative

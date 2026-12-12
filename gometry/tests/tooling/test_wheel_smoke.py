@@ -514,6 +514,45 @@ LIBTIFF_GITLINK = LIBTIFF_PROVIDER / 'source'
 LIBTIFF_INIT_HINT = 'git submodule update --init vendor/libtiff/source'
 
 
+def test_sdist_tools_inspect_bundled_libtiff(tmp_path: Path) -> None:
+    # Maturin relocates the Python project out of the crate. Both the
+    # workspace and the crate have Cargo.toml and native/ directories.
+    root = tmp_path / 'gometry-1.0.0'
+    files = {
+        'pyproject.toml': (
+            f'[build-system]\nrequires = ["{artifact_common.MATURIN_REQUIREMENT}"]\n'
+            '[tool.maturin]\nmanifest-path = "gometry/Cargo.toml"\n'
+        ),
+        'Cargo.toml': '[workspace]\nmembers = ["gometry"]\n',
+        'native/libtiff-sys/Cargo.toml': '',
+        'gometry/Cargo.toml': '[package]\nname = "gometry"\nversion = "1.0.0"\n',
+        'gometry/native/source_roots.txt': 'root vendor/libtiff\n',
+        'vendor/libtiff/source/VERSION': '4.7.2\n',
+    }
+    for relative, content in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding='utf-8')
+    (root / 'tools').mkdir()
+    for member in artifact_common.SOURCE_TOOL_MEMBERS:
+        shutil.copyfile(GOMETRY_ROOT / member, root / member)
+    sdist = tmp_path / f'{root.name}.tar.gz'
+    with tarfile.open(sdist, 'w:gz') as archive:
+        archive.add(root, arcname=root.name)
+    cmd = [
+        sys.executable,
+        'tools/wheel_smoke.py',
+        '--inspect-libtiff-sdist',
+        str(sdist),
+    ]
+    subprocess.run(cmd, cwd=root, check=True)
+
+    (root / LIBTIFF_GITLINK / 'VERSION').unlink()
+    result = subprocess.run(cmd, cwd=root, check=False, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "extra=['VERSION']" in result.stderr
+
+
 def test_libtiff_build_reports_uninitialized_source(tmp_path: Path) -> None:
     repo = GOMETRY_ROOT.parent
     workspace = tmp_path / 'workspace'
