@@ -541,6 +541,7 @@ def test_sdist_tools_inspect_bundled_libtiff(tmp_path: Path) -> None:
         archive.add(root, arcname=root.name)
     cmd = [
         sys.executable,
+        '-I',
         'tools/wheel_smoke.py',
         '--inspect-libtiff-sdist',
         str(sdist),

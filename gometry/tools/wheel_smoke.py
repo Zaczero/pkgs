@@ -18,6 +18,10 @@ import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+# Isolated Python omits the script directory. Load the bundled tools, not cwd.
+if __name__ == '__main__' and sys.flags.safe_path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from _artifact_common import release_build_env
 from artifact_content import (
     inspect_libtiff_sdist,
