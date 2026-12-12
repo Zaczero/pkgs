@@ -61,7 +61,7 @@ const unsafe extern "C" fn bare_resource(
     name
 }
 
-/// Normalize single EPSG codes and CRS84 shorthand; PROJ owns compound expressions.
+/// Normalize CRS shorthand; PROJ owns compound expressions.
 pub(crate) fn normalize(value: &str) -> Result<std::borrow::Cow<'_, str>> {
     let trimmed = value.trim();
     if let Some((authority, digits)) = trimmed.split_once(':')
@@ -81,9 +81,91 @@ pub(crate) fn normalize(value: &str) -> Result<std::borrow::Cow<'_, str>> {
         }
         return Ok(std::borrow::Cow::Owned(format!("EPSG:{code}")));
     }
+    // proj_create, unlike proj_create_crs_to_crs, treats an untyped PROJ
+    // string as an operation. Resolve the ambiguity before metadata lookup
+    // and keep the same spelling for the transform endpoints and cache keys.
+    if trimmed
+        .trim_start_matches(|c: char| {
+            c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || matches!(c, '_' | '+' | ';')
+        })
+        .starts_with('=')
+    {
+        // Flags like `south` may precede `proj=`. PROJ ignores trailing comments.
+        let parameters = trimmed.split_once('#').map_or(trimmed, |(args, _)| args);
+        if is_implicit_proj_crs(parameters) {
+            let (params, suffix) = trimmed.split_at(parameters.trim_end().len());
+            return Ok(std::borrow::Cow::Owned(format!(
+                "{params} +type=crs{suffix}"
+            )));
+        }
+    }
     Ok(match trimmed {
         "CRS84" => std::borrow::Cow::Borrowed("OGC:CRS84"),
         _ => std::borrow::Cow::Borrowed(trimmed),
+    })
+}
+
+// PROJ 9.9's isProjectedStep falls back to the full operation registry, so
+// adding +type=crs indiscriminately turns e.g. affine into a projected frame.
+// Limit implicit typing to PROJ_HEAD names from src/projections/*.cpp and
+// the cart/geocent/topocentric cases in iso19111/io.cpp. Explicit definitions
+// (including CRS pipelines) are always left to PROJ's proj_is_crs check.
+#[rustfmt::skip] // Keep the sorted registry compact.
+const PROJ_CRS_METHODS: &[&str] = &[
+    "adams_hemi", "adams_ws1", "adams_ws2", "aea", "aeqd", "airocean", "airy", "aitoff", "alsk",
+    "apian", "august", "bacon", "bertin1953", "bipc", "boggs", "bonne", "calcofi", "cart", "cass",
+    "cc", "ccon", "cea", "chamb", "col_urban", "collg", "comill", "crast", "denoy", "dsea", "eck1",
+    "eck2", "eck3", "eck4", "eck5", "eck6", "eqc", "eqdc", "eqearth", "etmerc", "euler", "fahey",
+    "fouc", "fouc_s", "gall", "geocent", "geos", "gins8", "gn_sinu", "gnom", "goode", "gs48",
+    "gs50", "gstmerc", "guyou", "hammer", "hatano", "healpix", "hourglass", "igh", "igh_o",
+    "imoll", "imoll_o", "imw_p", "interrupted", "isea", "ivea", "kav5", "kav7", "krovak", "labrd",
+    "laea", "lagrng", "larr", "lask", "latlon", "latlong", "lcc", "lcca", "leac", "lee_os",
+    "longlat", "lonlat", "loxim", "lsat", "mbt_fps", "mbt_s", "mbtfpp", "mbtfpq", "mbtfps", "merc",
+    "mil_os", "mill", "misrsom", "mod_krovak", "moll", "murd1", "murd2", "murd3", "natearth",
+    "natearth2", "nell", "nell_h", "nicol", "nsper", "nzmg", "ob_tran", "ocea", "oea", "omerc",
+    "ortel", "ortho", "patterson", "pconic", "peirce_q", "poly", "putp1", "putp2", "putp3",
+    "putp3p", "putp4p", "putp5", "putp5p", "putp6", "putp6p", "qsc", "qua_aut", "rhealpix",
+    "robin", "rouss", "rpoly", "s2", "sch", "sinu", "som", "somerc", "spilhaus", "stere", "sterea",
+    "tcc", "tcea", "times", "tissot", "tmerc", "tmerczoned", "tobmerc", "topocentric", "tpeqd",
+    "tpers", "tsea", "ups", "urm5", "urmfps", "utm", "vandg", "vandg2", "vandg3", "vandg4",
+    "vitk1", "wag1", "wag2", "wag3", "wag4", "wag5", "wag6", "wag7", "webmerc", "weren", "wink1",
+    "wink2", "wintri",
+];
+
+fn is_implicit_proj_crs(text: &str) -> bool {
+    let mut quoted = false;
+    let mut previous = '\0';
+    let tokens = text.split(|c: char| {
+        // Quoted values may contain spaces and doubled quotes. A seconds
+        // mark in an unquoted DMS angle does not start a quoted value.
+        if c == '"' && (quoted || matches!(previous, '=' | '"')) {
+            quoted = !quoted;
+        }
+        previous = c;
+        !quoted && (c.is_ascii_whitespace() || c == ';')
+    });
+    let mut tokens = tokens
+        .map(|token| token.trim_start_matches('+'))
+        .filter(|token| !token.is_empty());
+    let mut projection = None;
+    while let Some(token) = tokens.next() {
+        if token.starts_with("type=") || matches!(token, "type" | "step" | "inv") {
+            return false;
+        }
+        if let Some(name) = token.strip_prefix("proj=") {
+            if projection.is_some() {
+                return false;
+            }
+            projection = match name {
+                "" => tokens.next(),
+                _ => Some(name),
+            };
+        }
+    }
+    projection.is_some_and(|name| {
+        PROJ_CRS_METHODS
+            .binary_search(&name.trim_matches('"'))
+            .is_ok()
     })
 }
 

@@ -15,6 +15,58 @@ WGS84_A = 6_378_137.0
 DEGREE = math.pi / 180.0
 
 
+def test_traditional_proj_text_agrees_for_metadata_and_transforms() -> None:
+    projection = '+proj=laea +lat_0=40 +lon_0=-100 +ellps=WGS84 +units=m'
+    explicit = gm.CRS(f'{projection} +type=crs')
+    target = gm.Space(crs=projection)
+    assert target.crs == explicit
+    assert explicit.is_projected
+    assert gm.crs_transform(4326, projection, -100, 40) == (0.0, 0.0)
+    point = gm.Point(-100, 40, space=gm.Space(crs=4326)).to_space_vertices(target)
+    assert (point.x, point.y) == (0.0, 0.0)
+
+    xs, ys = gm.crs_transform(4326, projection, [-100, -99], [40, 41])
+    lon, lat = gm.crs_transform(projection, 'datum=WGS84 proj=longlat', xs, ys)
+    assert lon == pytest.approx([-100, -99], abs=1e-8)
+    assert lat == pytest.approx([40, 41], abs=1e-8)
+
+
+def test_proj_type_is_a_parameter_not_part_of_the_title_or_comment() -> None:
+    projection = '+title="Old +proj=affine grid" +proj=utm +zone=32 +datum=WGS84'
+    assert gm.CRS(f'{projection} # +type=crs').is_projected
+    assert gm.CRS('+proj=longlat +ellps=clrk66 +towgs84=1,2,3').is_bound
+
+
+def test_leading_proj_flags_and_explicit_crs_pipeline_preserve_units() -> None:
+    southern = 'south proj=utm zone=32 datum=WGS84'
+    assert gm.crs_transform(4326, southern, 9, 0) == (500_000, 10_000_000)
+    grads = (
+        '+proj=pipeline +type=crs +step +proj=longlat +datum=WGS84 '
+        '+step +proj=unitconvert +xy_in=rad +xy_out=grad'
+    )
+    assert gm.CRS(grads).is_geographic
+    assert gm.crs_transform(4326, grads, 5, 55) == pytest.approx((50 / 9, 550 / 9))
+
+
+@pytest.mark.parametrize(
+    'operation',
+    [
+        '+proj=affine +xoff=1',
+        'no_defs proj=affine xoff=1',
+        '+proj=noop',
+        '+proj=pipeline +step +proj=utm +zone=32 +datum=WGS84',
+        '+proj=pipeline +step +proj=affine +xoff=1',
+        '+proj=unitconvert +xy_in=deg +xy_out=rad',
+        'urn:ogc:def:coordinateOperation:EPSG::1671',
+    ],
+)
+def test_coordinate_operations_are_not_crs_definitions(operation: str) -> None:
+    with pytest.raises(gm.CRSError):
+        gm.CRS(operation)
+    with pytest.raises(gm.CRSError):
+        gm.Space(crs=operation)
+
+
 def _angular_unit(factor: float, name: str = 'authored angle') -> dict[str, Any]:
     return {'type': 'AngularUnit', 'name': name, 'conversion_factor': factor}
 

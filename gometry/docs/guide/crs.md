@@ -160,6 +160,11 @@ that provide CRS conversion methods such as `to_authority()`, `to_epsg()`,
 value in one of those forms. Geometry conversion methods take a complete
 target `Space`. Invalid codes and definitions raise `CRSError`.
 
+For a traditional single projection such as `+proj=utm +zone=32 +datum=WGS84`,
+gometry adds `+type=crs` if omitted. For a pipeline that defines a CRS,
+include `+type=crs` explicitly. To **apply** an operation such as an affine
+transform or a pipeline, use [`gm.crs_apply`][gometry.crs_apply] instead.
+
 ### Reinterpreting a complete Space
 
 !!! danger "A wrong CRS label changes the data's meaning"

@@ -45,6 +45,10 @@ impl ProjObject {
             }
             return Err(CrsError::crs_create(crs, message));
         };
+        // SAFETY: DOC-H. The owned PJ is live on its creating thread.
+        if unsafe { proj_sys::proj_is_crs(object.as_ptr()) } == 0 {
+            return Err(CrsError::crs_create(crs, "expected a CRS definition"));
+        }
         Ok(Self { object, context })
     }
 

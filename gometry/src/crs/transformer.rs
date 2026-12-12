@@ -120,8 +120,10 @@ impl TransformPlan {
     ) -> Result<Self> {
         options.validate()?;
         let plan_options = options.clone();
-        let source_domain = crate::crs::info_with_state(source, &state)?.geographic_frame();
-        let target_domain = crate::crs::info_with_state(target, &state)?.geographic_frame();
+        let source_info = crate::crs::info_with_state(source, &state)?;
+        let target_info = crate::crs::info_with_state(target, &state)?;
+        let source_domain = source_info.geographic_frame();
+        let target_domain = target_info.geographic_frame();
         // A motion between unequal coordinate epochs is a real PROJ
         // operation, even when the CRS labels are otherwise identical.  Do
         // not let the same-CRS identity shortcut erase that time-dependent
@@ -139,8 +141,8 @@ impl TransformPlan {
             TransformOperation::InCore(transform)
         } else {
             TransformOperation::Proj {
-                source: source.into(),
-                target: target.into(),
+                source: source_info.definition.clone(),
+                target: target_info.definition.clone(),
                 options,
             }
         };
@@ -1001,6 +1003,21 @@ mod tests {
     use super::*;
     use crate::crs::frame::Frame;
     use crate::geometry::space::Space;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
+    fn raw_transform_plan_uses_the_admitted_proj_definitions() {
+        let plan = TransformPlan::new(
+            "+proj=longlat +datum=WGS84",
+            "+proj=laea +lat_0=40 +lon_0=-100 +datum=WGS84 +units=m",
+        )
+        .unwrap();
+        let mut x = [-100.0];
+        let mut y = [40.0];
+        plan.transform_coordinates(&mut x, &mut y, crate::Zt::None)
+            .unwrap();
+        assert_eq!((x, y), ([0.0], [0.0]));
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
