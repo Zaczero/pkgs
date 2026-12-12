@@ -474,7 +474,7 @@ impl TransformRequest<'_> {
     ) -> std::result::Result<(), TransformFailure> {
         let (plan, pipeline) = match &self.backend {
             RequestBackend::Local(plan) => {
-                return plan.transform_coordinates_indexed_mode(x, y, zt, true, trace);
+                return plan.transform_coordinates_indexed_mode(x, y, zt, true, trace, None);
             },
             RequestBackend::Native { plan, pipeline } => (*plan, *pipeline),
         };

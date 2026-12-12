@@ -234,6 +234,7 @@ impl CrsComparison {
             Self::IgnoreAxisOrder => {
                 proj_sys::PJ_COMPARISON_CRITERION_PJ_COMP_EQUIVALENT_EXCEPT_AXIS_ORDER_GEOGCRS
             },
+            Self::Equivalent => proj_sys::PJ_COMPARISON_CRITERION_PJ_COMP_EQUIVALENT,
             Self::Exact => proj_sys::PJ_COMPARISON_CRITERION_PJ_COMP_STRICT,
         }
     }

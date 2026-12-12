@@ -449,10 +449,25 @@ fn native_resource(error: &Error) -> Option<NativeResource> {
     }
 }
 
+impl From<crate::crs::TransformFailure> for PyErr {
+    fn from(failure: crate::crs::TransformFailure) -> Self {
+        failure.error.into_py_err(failure.coordinate)
+    }
+}
+
 impl From<Error> for PyErr {
     fn from(error: Error) -> Self {
+        error.into_py_err(None)
+    }
+}
+
+impl Error {
+    /// Only raw coordinate operations supply a C-flat coordinate index. Geometry
+    /// callers attach their logical row independently at the batch boundary.
+    fn into_py_err(self, coordinate: Option<usize>) -> PyErr {
         use crate::FrameError as F;
         use crate::crs::CrsError as C;
+        let error = self;
         if let Some(resource) = native_resource(&error) {
             drop(error);
             return resource.into_py_err();
@@ -583,7 +598,21 @@ impl From<Error> for PyErr {
                 ]),
                 // In-core projection failures → TransformError; an
                 // unsupported projected CRS is a CRS problem.
-                G::Projection(_) | G::ProjectionDomain(_) => TransformError::new_err(message),
+                G::Projection(_) | G::ProjectionDomain(_) => {
+                    with_attrs(TransformError::new_err(message), &[
+                        ("code", Attr::Str(error.crs_reason().label())),
+                        ("coordinate_index", Attr::OptionalCount(coordinate)),
+                    ])
+                },
+                G::Invalid(_) | G::NonFiniteCoordinate if coordinate.is_some() => {
+                    with_attrs(InvalidGeometryError::new_err(message), &[
+                        (
+                            "code",
+                            Attr::Str(crate::error::CrsReason::InvalidCoordinate.label()),
+                        ),
+                        ("coordinate_index", Attr::OptionalCount(coordinate)),
+                    ])
+                },
                 // Structural and content rule violations → InvalidGeometryError.
                 G::NonFiniteCoordinate
                 | G::CoordinateLength(..)
@@ -617,6 +646,8 @@ impl From<Error> for PyErr {
                 // Transform construction/execution → TransformError.
                 C::TransformCreate { from, to, .. } | C::Transform { from, to, .. } => {
                     with_attrs(TransformError::new_err(message), &[
+                        ("code", Attr::Str(error.crs_reason().label())),
+                        ("coordinate_index", Attr::OptionalCount(coordinate)),
                         ("source", Attr::Str(from)),
                         ("target", Attr::Str(to)),
                     ])
@@ -627,13 +658,19 @@ impl From<Error> for PyErr {
                 | C::GeodesicUnits { crs, .. }
                 | C::Create { crs, .. }
                 | C::Export { crs, .. }
-                | C::Identify { crs, .. } => {
-                    with_attrs(CRSError::new_err(message), &[("crs", Attr::Str(crs))])
-                },
+                | C::Identify { crs, .. } => with_attrs(CRSError::new_err(message), &[
+                    ("crs", Attr::Str(crs)),
+                    ("code", Attr::Str(error.crs_reason().label())),
+                ]),
                 C::GeodesicExponentOverflow => {
                     unreachable!("exponent overflow is handled before formatting")
                 },
-                C::EmptyGeometry | C::Message(_) => CRSError::new_err(message),
+                C::InvalidDefinition(_) | C::MissingEpoch | C::EmptyGeometry | C::Message(_) => {
+                    with_attrs(CRSError::new_err(message), &[(
+                        "code",
+                        Attr::Str(error.crs_reason().label()),
+                    )])
+                },
             },
             // Malformed serialized input → ParseError, regardless of format
             // (`e.format` names which codec rejected it).
@@ -745,10 +782,12 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     py.get_type::<CRSError>().setattr("crs", py.None())?;
     py.get_type::<InvalidGeometryError>()
         .setattr("operation", py.None())?;
-    for name in ["row", "path", "detail", "location"] {
+    for name in ["row", "coordinate_index", "path", "detail", "location"] {
         py.get_type::<InvalidGeometryError>()
             .setattr(name, py.None())?;
     }
+    py.get_type::<TransformError>()
+        .setattr("coordinate_index", py.None())?;
     py.get_type::<TransformError>()
         .setattr("source", py.None())?;
     py.get_type::<TransformError>()

@@ -63,11 +63,7 @@ pub(crate) fn roundtrip_errors(
                     &forward, &reverse, direction, iterations, x, y, zt,
                 )
                 .map(|errors| (errors, forward.execution()))
-                .map_err(|error| {
-                    preserve_resource_error(error, |error| {
-                        CrsError::transform(source, target, error.to_string())
-                    })
-                });
+                .map_err(|error| CrsError::wrap_transform(&source, &target, error));
             }
         }
     }

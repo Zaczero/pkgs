@@ -36,6 +36,10 @@ pub type GridCellVisitor =
     Option<unsafe extern "C" fn(*const GometryProjGridCell, *mut c_void) -> c_int>;
 pub type StageObserver = Option<unsafe extern "C" fn(*const GometryProjStageSite, *mut c_void)>;
 
+/// NO_OPERATION specifically due to a grid the selector found unavailable.
+/// Private batch status only; never supplied to PROJ's public errno API.
+pub const GOMETRY_PROJ_MISSING_GRID: c_int = -(crate::PROJ_ERR_COORD_TRANSFM_NO_OPERATION as c_int);
+
 unsafe extern "C" {
     /// Evaluate copied Mercator scalar coefficients using the callback's pure body.
     ///
@@ -73,6 +77,21 @@ unsafe extern "C" {
         wrapper: GometryProjScalarWrapper,
         value: f64,
         out: *mut f64,
+    ) -> c_int;
+    /// Test a grid against the normalized geostationary inverse. Returns 1 on
+    /// success, 0 on an unsupported operation, -1 on internal failure.
+    ///
+    /// # Safety
+    /// The operation/context remain exclusively borrowed on their owning thread.
+    /// `x` and `y` are readable for `width` and `height` doubles. `out` is a
+    /// disjoint writable buffer for `width * height` bytes (0 or 1 on success).
+    pub fn gometry_proj_geos_footprint(
+        operation: *mut PJ,
+        x: *const f64,
+        width: usize,
+        y: *const f64,
+        height: usize,
+        out: *mut u8,
     ) -> c_int;
     /// Visit the attached operation graph without selecting/opening candidates.
     ///
@@ -182,36 +201,31 @@ unsafe extern "C" {
         stage: *const PJ,
         out: *mut GometryProjSurfaceKernel,
     ) -> c_int;
-    /// Execute the ordinary adaptive map with call-scoped stage observations.
-    ///
-    /// Candidate selection, grid retries and warnings remain owned by PROJ.
-    /// Events include failed candidates and do not admit an intervening continuum.
-    /// Null callbacks disable their observations. A non-null `candidate` receives
-    /// the native alternative ordinal, or -1 for a nonadaptive executor. PROJ's
-    /// fixed-operation last-used-operation dummy is not an alternative ordinal.
+    /// Return the number of completed coordinates, stopping before the first
+    /// fatal error, or `usize::MAX` for a native exception. `error` receives
+    /// the corresponding status. If `valid` is present, write 1 on success,
+    /// 0 and NaN in each non-broadcast lane on a domain miss. Observations
+    /// include failed candidates; `candidate` receives the final ordinal or -1.
     ///
     /// # Safety
-    /// Coordinate pointers, strides and lengths satisfy `proj_trans_generic`.
-    /// The operation and its context stay live and exclusively used on their
-    /// owning thread for the call. Callback state and `data` stay live until
-    /// return. A non-null `candidate` points to writable `c_int` storage.
-    /// Callbacks must not unwind, retain native pointers, reconfigure or destroy
-    /// the operation, or run another transform on its context.
-    pub fn gometry_proj_trans_generic_staged(
+    /// The PJ is exclusively borrowed on its owner thread. X and Y (and Z
+    /// and `valid` when non-null) are disjoint writable arrays of `count`
+    /// elements. T is null with `nt=0`, or a disjoint writable lane of
+    /// `nt` elements (1 or `count`). `error` and `candidate` are unique
+    /// writable integers. All borrows live through this synchronous call.
+    /// Callback state must stay live and callbacks must not unwind, re-enter
+    /// the operation/context, or retain any native pointer.
+    pub fn gometry_proj_trans_batch(
         operation: *mut PJ,
         direction: PJ_DIRECTION,
+        count: usize,
         x: *mut f64,
-        sx: usize,
-        nx: usize,
         y: *mut f64,
-        sy: usize,
-        ny: usize,
         z: *mut f64,
-        sz: usize,
-        nz: usize,
         t: *mut f64,
-        st: usize,
         nt: usize,
+        valid: *mut u8,
+        error: *mut c_int,
         candidate: *mut c_int,
         stages: StageObserver,
         data: *mut c_void,

@@ -17,6 +17,35 @@ use crate::crs::CrsError;
 use crate::geometry::GeometryErrorKind;
 use crate::io::IoError;
 
+/// The same coordinate failure may be reported by an in-core kernel or
+/// wrapped with CRS endpoints by a cached PROJ operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CrsReason {
+    OutsideProjectionDomain,
+    InvalidCoordinate,
+    InvalidCrs,
+    OperationUnavailable,
+    ResourceUnavailable,
+    MissingGrid,
+    MissingEpoch,
+    Other,
+}
+
+impl CrsReason {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::OutsideProjectionDomain => "outside_projection_domain",
+            Self::InvalidCoordinate => "invalid_coordinate",
+            Self::InvalidCrs => "invalid_crs",
+            Self::OperationUnavailable => "operation_unavailable",
+            Self::ResourceUnavailable => "resource_unavailable",
+            Self::MissingGrid => "missing_grid",
+            Self::MissingEpoch => "missing_epoch",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Entropy acquisition and representable resource-size failures.
 #[derive(Debug, ThisError)]
 pub(crate) enum ResourceError {
@@ -74,6 +103,36 @@ pub(crate) enum ErrorKind {
 }
 
 impl Error {
+    pub(crate) fn crs_reason(&self) -> CrsReason {
+        match self.kind() {
+            ErrorKind::Geometry(GeometryErrorKind::ProjectionDomain(_)) => {
+                CrsReason::OutsideProjectionDomain
+            },
+            ErrorKind::Geometry(GeometryErrorKind::Projection(failure)) => failure.reason,
+            ErrorKind::Geometry(GeometryErrorKind::NonFiniteCoordinate) => {
+                CrsReason::InvalidCoordinate
+            },
+            ErrorKind::Crs(
+                CrsError::Create { reason, .. }
+                | CrsError::Transform { reason, .. }
+                | CrsError::TransformCreate { reason, .. },
+            ) => *reason,
+            ErrorKind::Crs(CrsError::MissingEpoch) => CrsReason::MissingEpoch,
+            ErrorKind::Crs(CrsError::InvalidDefinition(_)) => CrsReason::InvalidCrs,
+            ErrorKind::Geometry(_)
+            | ErrorKind::Crs(_)
+            | ErrorKind::Frame(_)
+            | ErrorKind::Io(_)
+            | ErrorKind::Resource(_)
+            | ErrorKind::IntegrationIncomplete { .. }
+            | ErrorKind::SelectionPolicyChanged => CrsReason::Other,
+        }
+    }
+
+    pub(crate) fn is_projection_domain(&self) -> bool {
+        self.crs_reason() == CrsReason::OutsideProjectionDomain
+    }
+
     pub(crate) fn kind(&self) -> &ErrorKind {
         &self.0
     }

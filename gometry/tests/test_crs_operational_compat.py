@@ -61,10 +61,42 @@ def test_crs84h_4979_operational() -> None:
 def test_same_as_ignore_axis_order_matches_operations() -> None:
     assert gm.CRS(4326).same_as('OGC:CRS84', mode='ignore_axis_order') is True
     assert gm.CRS('OGC:CRS84').same_as(4326, mode='ignore_axis_order') is True
+    assert not gm.CRS(4326).same_as('OGC:CRS84', mode='equivalent')
     assert gm.CRS(4326).same_as('OGC:CRS84', mode='exact') is False
     # Object equality stays exact.
     assert gm.CRS(4326) != gm.CRS('OGC:CRS84')
     assert gm.CRS(4326) != 'OGC:CRS84'
+
+
+def test_equivalent_preserves_declared_axes_across_serializations() -> None:
+    # OPERA radar grid: the two stored ordinates are easting, then northing.
+    base = (
+        '+proj=laea +lat_0=55 +lon_0=10 +x_0=1950000 +y_0=-2100000 '
+        '+units=m +ellps=WGS84 +type=crs'
+    )
+    opera = gm.CRS(base)
+    wkt = opera.to_wkt()
+    restored = gm.CRS(wkt)
+    assert opera != restored
+    assert not opera.same_as(restored, mode='exact')
+    assert opera.same_as(restored, mode='equivalent')
+    assert restored.same_as(opera, mode='equivalent')
+    assert not restored.same_as(opera, mode='exact')
+
+    swapped = gm.CRS(base + ' +axis=neu')
+    assert opera.same_as(swapped, mode='ignore_axis_order')
+    assert not swapped.same_as(opera, mode='equivalent')
+    assert not opera.same_as(swapped, mode='equivalent')
+    assert swapped.same_as(opera, mode='ignore_axis_order')
+
+    # Rounding the degree factor can move coordinates near the antipode.
+    rounded = wkt.replace('0.017453292519943295', '0.0174532925199433')
+    assert not opera.same_as(rounded, mode='equivalent')
+    assert not opera.same_as(base.replace('1950000', '1950001'), mode='equivalent')
+    assert not opera.same_as(base.replace('units=m', 'units=ft'), mode='equivalent')
+    assert not opera.same_as(
+        base.replace('ellps=WGS84', 'datum=WGS84'), mode='equivalent'
+    )
 
 
 def test_array_broadcast_and_index_query_accept_axis_aliases() -> None:
@@ -250,6 +282,7 @@ def test_required_negatives_keep_raising(left: int, right: int) -> None:
     with pytest.raises(CRSMismatchError):
         gm.distance(a, b)
     assert gm.CRS(left).same_as(right, mode='ignore_axis_order') is False
+    assert not gm.CRS(left).same_as(right, mode='equivalent')
 
 
 @pytest.mark.parametrize(

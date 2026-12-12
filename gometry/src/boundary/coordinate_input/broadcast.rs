@@ -140,40 +140,6 @@ pub(crate) fn coordinate_inputs_are_scalar(
 pub(crate) type ZtInput = Zt<CoordinateInput>;
 
 impl ZtInput {
-    fn parse_with_expected(
-        py: Python<'_>,
-        z: Option<&Bound<'_, PyAny>>,
-        t: Option<&Bound<'_, PyAny>>,
-        expected: Option<usize>,
-    ) -> PyResult<Self> {
-        let z = optional_coordinate_input_with_expected(py, z, "z", expected)?;
-        let t = optional_coordinate_input_with_expected(py, t, "t", expected)?;
-        match (z, t) {
-            (None, None) => Ok(Self::None),
-            (Some(z), None) => Ok(Self::Z(z)),
-            (None, Some(t)) => Ok(Self::T(t)),
-            (Some(z), Some(t)) => Ok(Self::Zt { z, t }),
-        }
-    }
-
-    const fn scalar(&self) -> bool {
-        match self {
-            Self::None => true,
-            Self::Z(z) => z.scalar,
-            Self::T(t) => t.scalar,
-            Self::Zt { z, t } => z.scalar && t.scalar,
-        }
-    }
-
-    fn max_len(&self) -> Option<usize> {
-        match self {
-            Self::None => None,
-            Self::Z(z) => Some(z.values.len()),
-            Self::T(t) => Some(t.values.len()),
-            Self::Zt { z, t } => Some(z.values.len().max(t.values.len())),
-        }
-    }
-
     const fn mismatch_name(&self) -> &'static str {
         match self {
             Self::None => "x and y",
@@ -246,35 +212,92 @@ impl CrsCoordinateArgs {
         z: Option<&Bound<'_, PyAny>>,
         t: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        // Sibling length pin (D11): once any column reports a finite length
-        // (list/buffer/ndarray), bare infinite iterators on the other columns
-        // reject via `collect_py_iter_exact` instead of draining forever.
-        let mut established = coordinate_sequence_len_hint(x, "x")?;
-        if established.is_none() {
-            established = coordinate_sequence_len_hint(y, "y")?;
+        Self::parse_columns(py, x, y, z, t, None)
+    }
+
+    /// Parse transform inputs in C order. Only scalars (including zero-rank
+    /// arrays) expand; sequences and all array axes must agree exactly.
+    /// A scalar result has an empty shape, a column has shape `[len]`.
+    pub(crate) fn parse_transform(
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+        z: Option<&Bound<'_, PyAny>>,
+        t: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<(Self, Vec<usize>)> {
+        let mut shape = [Some(x), Some(y), z, t]
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.cast::<PyUntypedArray>().ok())
+            .find(|array| array.ndim() > 1)
+            .map_or_else(Vec::new, |array| array.shape().to_vec());
+        let columns = Self::parse_columns(py, x, y, z, t, Some(&shape))?;
+        if shape.is_empty() && !columns.scalar {
+            shape.push(columns.x.values.len());
         }
-        if established.is_none()
-            && let Some(value) = z
-        {
-            established = coordinate_sequence_len_hint(value, "z")?;
+        Ok((columns, shape))
+    }
+
+    fn parse_columns(
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+        z: Option<&Bound<'_, PyAny>>,
+        t: Option<&Bound<'_, PyAny>>,
+        transform_shape: Option<&[usize]>,
+    ) -> PyResult<Self> {
+        // A finite sibling bounds even a preceding bare iterator (D11).
+        // In the multidimensional case, no iterable can have the right shape.
+        let mut established = None;
+        if transform_shape.is_none_or(<[usize]>::is_empty) {
+            for (value, name) in [(Some(x), "x"), (Some(y), "y"), (z, "z"), (t, "t")] {
+                if let Some(value) = value
+                    && let Some(len) = coordinate_sequence_len_hint(value, name)?
+                {
+                    established = Some(len);
+                    break;
+                }
+            }
         }
-        if established.is_none()
-            && let Some(value) = t
-        {
-            established = coordinate_sequence_len_hint(value, "t")?;
-        }
-        let non_finite = |name: &'static str| -> String { format!("{name} must be finite") };
-        let mut x = coordinate_input_with_expected(py, x, "x", established, &|| non_finite("x"))?;
-        // After the first non-scalar column materializes, pin remaining columns.
-        let established = established.or_else(|| (!x.scalar).then_some(x.values.len()));
-        let mut y = coordinate_input_with_expected(py, y, "y", established, &|| non_finite("y"))?;
-        let established = established.or_else(|| (!y.scalar).then_some(y.values.len()));
-        let mut zt = ZtInput::parse_with_expected(py, z, t, established)?;
-        let scalar = x.scalar && y.scalar && zt.scalar();
-        let mut len = x.values.len().max(y.values.len());
-        if let Some(zt_len) = zt.max_len() {
-            len = len.max(zt_len);
-        }
+        let mut parse = |value: &Bound<'_, PyAny>, name: &str| {
+            let input = if let Some(shape) = transform_shape {
+                transform_input(py, value, name, shape, established)?
+            } else {
+                coordinate_input_with_expected(py, value, name, established, &|| {
+                    format!("{name} must be finite")
+                })?
+            };
+            if !input.scalar {
+                established.get_or_insert(input.values.len());
+            }
+            Ok::<_, PyErr>(input)
+        };
+        let mut x = parse(x, "x")?;
+        let mut y = parse(y, "y")?;
+        let z = z
+            .filter(|v| !v.is_none())
+            .map(|v| parse(v, "z"))
+            .transpose()?;
+        let t = t
+            .filter(|v| !v.is_none())
+            .map(|v| parse(v, "t"))
+            .transpose()?;
+        // Only non-scalars establish a transform's length; even an empty
+        // sequence fixes it. Roundtrip retains its column-only contract.
+        let scalar = coordinate_inputs_are_scalar(&x, &y, z.as_ref(), t.as_ref());
+        let len = [Some(&x), Some(&y), z.as_ref(), t.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|lane| transform_shape.is_none() || !lane.scalar)
+            .map(|lane| lane.values.len())
+            .max()
+            .unwrap_or(1);
+        let mut zt = match (z, t) {
+            (None, None) => Zt::None,
+            (Some(z), None) => Zt::Z(z),
+            (None, Some(t)) => Zt::T(t),
+            (Some(z), Some(t)) => Zt::Zt { z, t },
+        };
         let mismatch_name = zt.mismatch_name();
         broadcast_coordinate_input(&mut x, len, mismatch_name)?;
         broadcast_coordinate_input(&mut y, len, mismatch_name)?;
@@ -291,6 +314,106 @@ impl CrsCoordinateArgs {
     pub(crate) fn columns(&self) -> CoordinateColumns<'_> {
         (&self.x.values, &self.y.values, self.zt.lanes())
     }
+}
+
+/// Retain the scalar conversion and iterator contracts of coordinate columns,
+/// with a flat index on our own validation errors, not on provider exceptions.
+fn transform_input(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+    name: &str,
+    shape: &[usize],
+    expected: Option<usize>,
+) -> PyResult<CoordinateInput> {
+    use parameters::not_a_float_iterable;
+
+    use crate::boundary::coordinates::checked_vector_len;
+    use crate::boundary::input::coordinate_number;
+    use crate::boundary::reserve::map_py_items;
+
+    let invalid = |index: usize| {
+        let error = InvalidGeometryError::new_err(format!("{name} must be finite"));
+        drop(error.value(py).setattr("coordinate_index", index));
+        drop(error.value(py).setattr("code", "invalid_coordinate"));
+        error
+    };
+    let mismatch = || {
+        InvalidGeometryError::new_err(format!(
+            "{name} must be scalar or have the same shape as the other coordinate arrays (expected {shape:?})"
+        ))
+    };
+    let mut index = 0_usize;
+    let mut item = |value: &Bound<'_, PyAny>| {
+        let number = coordinate_number::<false>(name, value, || invalid(index))?
+            .ok_or_else(|| not_a_float_iterable(name))?;
+        index = index.saturating_add(1);
+        Ok::<_, PyErr>(number)
+    };
+    let array = value.cast::<PyUntypedArray>().ok();
+    if (shape.is_empty() || array.is_none_or(|array| array.ndim() == 0))
+        && let Some(number) = coordinate_number::<true>(name, value, || invalid(0))?
+    {
+        return Ok(CoordinateInput {
+            values: vec![number],
+            scalar: true,
+        });
+    }
+    let (kind, count) = if shape.is_empty() {
+        (FloatInput::Coordinate, None)
+    } else {
+        let array = array.ok_or_else(mismatch)?;
+        reject_masked_array(value)?;
+        if array.shape() != shape {
+            return Err(mismatch());
+        }
+        let count = checked_vector_len::<f64>(array.len(), "coordinate column")?;
+        // We have validated the rank above. Use the rank-independent float
+        // buffer capture for arbitrary byte strides, including zero and negative.
+        (FloatInput::Parameter, Some(count))
+    };
+    let values = if let Some(buffer) = FloatBuffer::get(value, name, kind)? {
+        if count.is_some() && buffer.shape() != shape {
+            return Err(mismatch());
+        }
+        let values = buffer.copy_column(py)?;
+        if !column_all_finite(&values) {
+            let index = values
+                .iter()
+                .position(|v| !v.is_finite())
+                .expect("non-finite coordinate");
+            return Err(invalid(index));
+        }
+        values
+    } else if let Some(count) = count {
+        // ndarray.flat walks logical C order without materializing a dense
+        // array. Check individual objects before conversion (not astype).
+        let flat = py
+            .get_type::<PyUntypedArray>()
+            .getattr("flat")?
+            .call_method1("__get__", (value,))?;
+        collect_py_iter_exact(&flat, count, |v| item(&v), |_| mismatch())?
+    } else if let Some(expected) = expected
+        && coordinate_sequence_len_hint(value, name)?.is_none()
+    {
+        let iter = py_iter_or_error(value, || not_a_float_iterable(name))?;
+        collect_py_iter_exact_from_iter(
+            value,
+            iter,
+            expected,
+            |v| item(&v),
+            |got| {
+                InvalidGeometryError::new_err(format!(
+                    "{name} must have the same length, got {got} and {expected}"
+                ))
+            },
+        )?
+    } else {
+        map_py_items(value, || not_a_float_iterable(name), item)?
+    };
+    Ok(CoordinateInput {
+        values,
+        scalar: false,
+    })
 }
 
 pub(crate) fn broadcast_crs_coordinate_inputs(

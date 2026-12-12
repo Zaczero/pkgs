@@ -9,7 +9,7 @@ use crate::py::crs::{
 };
 use crate::py::errors;
 use crate::py::errors::{AccuracyWarning, GeometryError};
-use crate::py::numpy::{float64_array, numeric_matrix, reject_masked_array};
+use crate::py::numpy::{bool_array, float64_array, numeric_matrix, reject_masked_array};
 
 /// Drain the one diagnostic published by the shared PROJ pipeline seam.
 ///
@@ -142,6 +142,15 @@ pub(crate) fn crs_operations<'py>(
     super::list_cache::crs_operations_py_list(py, &source, &target, &options)
 }
 
+crate::tokens::token_enum! {
+    /// Whether a raw transform rejects or marks projection-domain misses.
+    pub(crate) enum DomainErrors("projection domain error policy", token = none, param = "domain_errors") {
+        Raise = "raise",
+        Mask = "mask",
+    }
+}
+crate::tokens::token_from_pyobject!(DomainErrors);
+
 #[pyfunction(signature = (
     source,
     target,
@@ -157,8 +166,9 @@ pub(crate) fn crs_operations<'py>(
     accuracy = None,
     allow_ballpark = None,
     only_best = None,
-    force_over = false
-))]
+    force_over = false,
+    domain_errors = DomainErrors::Raise
+), text_signature = "(source, target, x, y, z=None, *, t=None, area_of_interest=None, source_epoch=None, target_epoch=None, authority=None, accuracy=None, allow_ballpark=None, only_best=None, force_over=False, domain_errors='raise')")]
 /// Reproject raw coordinates from one CRS to another.
 ///
 /// For geometries use ``to_space``; this is
@@ -168,11 +178,12 @@ pub(crate) fn crs_operations<'py>(
 /// ----------
 /// source, target : CRS-like
 ///     Source and target CRS-like inputs.
-/// x, y : float or sequence of float
-///     Coordinate columns (scalars transform a single point).
-/// z : float or sequence of float, optional
+/// x, y : float, sequence of float or ndarray
+///     Congruent arrays retain their shape. Scalars broadcast; a sequence
+///     is a one-dimensional column, even when it contains one element.
+/// z : float, sequence of float or ndarray, optional
 ///     Vertical column for 3D transforms.
-/// t : float or sequence of float, optional
+/// t : float, sequence of float or ndarray, optional
 ///     Coordinate epoch column.
 /// area_of_interest : sequence of float, dict, or object, optional
 ///     Area of interest guiding operation selection, as
@@ -198,12 +209,17 @@ pub(crate) fn crs_operations<'py>(
 /// force_over : bool, optional
 ///     Keep coordinates on the source side of the antimeridian instead of
 ///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
+/// domain_errors : {'raise', 'mask'}
+///     By default a projection-domain miss raises ``TransformError``. With
+///     ``'mask'``, append a boolean scalar or array to the result: ``False``
+///     marks a miss, with NaN in every corresponding coordinate. Invalid input,
+///     operation selection and required grid failures are never masked.
 ///
 /// Returns
 /// -------
 /// tuple
 ///     Scalars in, scalars out: ``(x, y)`` or ``(x, y, z)``. Sequence or array
-///     inputs return a tuple of writable 1D ``float64`` ``numpy.ndarray``
+///     inputs return a tuple of writable ``float64`` ``numpy.ndarray``
 ///     columns ``(xs, ys)`` or ``(xs, ys, zs)``, matching ``crs_apply``. The
 ///     input epoch ``t`` is not a transformed spatial ordinate and is not
 ///     returned (use ``crs_apply`` if you need the raw columns echoed back).
@@ -215,9 +231,9 @@ pub(crate) fn crs_operations<'py>(
 /// TransformError
 ///     If the transform is undefined or fails to apply.
 /// InvalidGeometryError
-///     If coordinate columns are non-finite or differ in length.
+///     If coordinate inputs are non-finite or have incompatible shapes.
 /// GeometryError
-///     If an epoch option is invalid.
+///     If an epoch option or ``domain_errors`` is invalid.
 ///
 /// See Also
 /// --------
@@ -250,10 +266,11 @@ pub(crate) fn crs_transform(
     allow_ballpark: Option<bool>,
     only_best: Option<bool>,
     force_over: bool,
+    domain_errors: DomainErrors,
 ) -> PyResult<Py<PyAny>> {
     let source = crs_normalize(source)?;
     let target = crs_normalize(target)?;
-    let mut coordinates = CrsCoordinateArgs::parse(py, x, y, z, t)?;
+    let (mut coordinates, shape) = CrsCoordinateArgs::parse_transform(py, x, y, z, t)?;
     let options = TransformOptionArgs {
         area_of_interest,
         source_epoch,
@@ -265,29 +282,15 @@ pub(crate) fn crs_transform(
         force_over,
     }
     .parse()?;
-    let (execution, output) = py.detach(|| -> crate::error::Result<_> {
+    let (execution, valid) = py.detach(|| -> Result<_, crs::TransformFailure> {
         let (x, y, zt) = coordinates.columns_mut();
-        let execution = crs::transform_coordinates(&source, &target, x, y, zt, options)?;
-        // Warning-as-error takes precedence over native output assembly errors.
-        Ok((execution, TransformOutput::from_coordinates(coordinates)))
+        let mut valid = domain_errors.validity(x.len());
+        let execution =
+            crs::transform_coordinates(&source, &target, x, y, zt, options, valid.as_deref_mut())?;
+        Ok((execution, valid))
     })?;
     drain_accuracy_warning(py, &execution)?;
-    match output {
-        TransformOutput::Xy(x, y) => Ok((x, y).into_pyobject(py)?.unbind().into()),
-        TransformOutput::Xyz(x, y, z) => Ok((x, y, z).into_pyobject(py)?.unbind().into()),
-        TransformOutput::ColumnsXy(x, y) => Ok((float64_array(py, x)?, float64_array(py, y)?)
-            .into_pyobject(py)?
-            .unbind()
-            .into()),
-        TransformOutput::ColumnsXyz(x, y, z) => Ok((
-            float64_array(py, x)?,
-            float64_array(py, y)?,
-            float64_array(py, z)?,
-        )
-            .into_pyobject(py)?
-            .unbind()
-            .into()),
-    }
+    coordinates_to_py(py, coordinates, &shape, valid, false)
 }
 
 /// Apply a PROJ pipeline/operation definition to coordinates.
@@ -299,14 +302,20 @@ pub(crate) fn crs_transform(
 /// ----------
 /// operation : str
 ///     PROJ operation or pipeline definition.
-/// x, y : float or sequence of float
-///     Coordinate columns (scalars transform a single point).
-/// z : float or sequence of float, optional
+/// x, y : float, sequence of float or ndarray
+///     Congruent arrays retain their shape. Scalars broadcast; a sequence
+///     is a one-dimensional column, even when it contains one element.
+/// z : float, sequence of float or ndarray, optional
 ///     Vertical column for 3D operations.
-/// t : float or sequence of float, optional
+/// t : float, sequence of float or ndarray, optional
 ///     Coordinate epoch column.
 /// direction : {'forward', 'inverse'}, default 'forward'
 ///     Operation direction.
+/// domain_errors : {'raise', 'mask'}
+///     By default a projection-domain miss raises ``TransformError``. With
+///     ``'mask'``, append a boolean scalar or array to the result: ``False``
+///     marks a miss, with NaN in every corresponding coordinate. Invalid input,
+///     operation selection and required grid failures are never masked.
 ///
 /// Returns
 /// -------
@@ -324,9 +333,9 @@ pub(crate) fn crs_transform(
 /// CRSError
 ///     If the operation definition is invalid.
 /// InvalidGeometryError
-///     If coordinate columns are non-finite or differ in length.
+///     If coordinate inputs are non-finite or have incompatible shapes.
 /// GeometryError
-///     If ``direction`` is invalid.
+///     If ``direction`` or ``domain_errors`` is invalid.
 ///
 /// Notes
 /// -----
@@ -341,8 +350,8 @@ pub(crate) fn crs_transform(
 /// >>> gm.crs_apply(op, -122.4, 37.8)
 /// (-121.4, 39.8)
 #[pyfunction(
-    signature = (operation, x, y, z = None, *, t = None, direction = crs::ProjDirection::Forward),
-    text_signature = "(operation, x, y, z=None, *, t=None, direction='forward')"
+    signature = (operation, x, y, z = None, *, t = None, direction = crs::ProjDirection::Forward, domain_errors = DomainErrors::Raise),
+    text_signature = "(operation, x, y, z=None, *, t=None, direction='forward', domain_errors='raise')"
 )]
 pub(crate) fn crs_apply(
     py: Python<'_>,
@@ -352,93 +361,87 @@ pub(crate) fn crs_apply(
     z: Option<&Bound<'_, PyAny>>,
     t: Option<&Bound<'_, PyAny>>,
     direction: crs::ProjDirection,
+    domain_errors: DomainErrors,
 ) -> PyResult<Py<PyAny>> {
-    let mut coordinates = CrsCoordinateArgs::parse(py, x, y, z, t)?;
-    let execution = py.detach(|| {
+    let (mut coordinates, shape) = CrsCoordinateArgs::parse_transform(py, x, y, z, t)?;
+    let (execution, valid) = py.detach(|| -> Result<_, crs::TransformFailure> {
         let (x, y, zt) = coordinates.columns_mut();
-        crs::apply_operation(operation, direction, x, y, zt)
+        let mut valid = domain_errors.validity(x.len());
+        let execution = crs::apply_operation(operation, direction, x, y, zt, valid.as_deref_mut())?;
+        Ok((execution, valid))
     })?;
     drain_accuracy_warning(py, &execution)?;
-    coordinates_to_py(py, coordinates)
+    coordinates_to_py(py, coordinates, &shape, valid, true)
 }
 
-enum TransformOutput {
-    Xy(f64, f64),
-    Xyz(f64, f64, f64),
-    ColumnsXy(Vec<f64>, Vec<f64>),
-    ColumnsXyz(Vec<f64>, Vec<f64>, Vec<f64>),
-}
-
-impl TransformOutput {
-    /// The epoch is an input to transformation, not a spatial output ordinate.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "scalar CrsCoordinateArgs columns contain exactly one ordinate"
-    )]
-    fn from_coordinates(coordinates: CrsCoordinateArgs) -> Self {
-        let CrsCoordinateArgs { x, y, zt, scalar } = coordinates;
-        let (x, y) = (x.values, y.values);
-        let z = match zt {
-            crate::Zt::None | crate::Zt::T(_) => None,
-            crate::Zt::Z(z) | crate::Zt::Zt { z, .. } => Some(z.values),
-        };
-        if scalar {
-            return z.map_or_else(|| Self::Xy(x[0], y[0]), |z| Self::Xyz(x[0], y[0], z[0]));
-        }
-        match z {
-            None => Self::ColumnsXy(x, y),
-            Some(z) => Self::ColumnsXyz(x, y, z),
+impl DomainErrors {
+    fn validity(self, count: usize) -> Option<Vec<bool>> {
+        match self {
+            Self::Raise => None,
+            Self::Mask => Some(vec![true; count]),
         }
     }
 }
 
-/// Rebuild the Python result tuple — `(x, y)`, `(x, y, z)`, or
-/// `(x, y, z, t)`; scalars in, scalars out.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "CrsCoordinateArgs records scalar input before broadcasting and scalar columns contain one ordinate"
-)]
-pub(crate) fn coordinates_to_py(
+/// Transfer the captured columns into the result without a second dense copy.
+/// A CRS transform uses epochs as input only; a literal operation also emits T.
+fn coordinates_to_py(
     py: Python<'_>,
     coordinates: CrsCoordinateArgs,
+    shape: &[usize],
+    valid: Option<Vec<bool>>,
+    return_time: bool,
 ) -> PyResult<Py<PyAny>> {
+    use numpy::{IntoPyArray as _, PyArrayMethods as _};
+    use pyo3::types::PyTuple;
     let CrsCoordinateArgs { x, y, zt, scalar } = coordinates;
-    let (x, y) = (x.values, y.values);
-    if scalar {
-        return match zt {
-            crate::Zt::None => Ok((x[0], y[0]).into_pyobject(py)?.unbind().into()),
-            crate::Zt::Z(z) => Ok((x[0], y[0], z.values[0]).into_pyobject(py)?.unbind().into()),
-            crate::Zt::T(t) => Ok((x[0], y[0], t.values[0]).into_pyobject(py)?.unbind().into()),
-            crate::Zt::Zt { z, t } => Ok((x[0], y[0], z.values[0], t.values[0])
-                .into_pyobject(py)?
-                .unbind()
-                .into()),
-        };
-    }
-    // Bulk outputs are zero-copy buffer columns, not 500k boxed floats:
-    // `np.asarray(column)` reads the f64 lane directly, `list(column)`
-    // still works, and the type mirrors `array.coords` (measured: the
-    // list-of-PyFloat build was ~2/3 of a 500k transform's wall time).
-    let column = |values: Vec<f64>| float64_array(py, values);
-    match zt {
-        crate::Zt::None => Ok((column(x)?, column(y)?).into_pyobject(py)?.unbind().into()),
-        crate::Zt::Z(z) => Ok((column(x)?, column(y)?, column(z.values)?)
-            .into_pyobject(py)?
-            .unbind()
-            .into()),
-        crate::Zt::T(t) => Ok((column(x)?, column(y)?, column(t.values)?)
-            .into_pyobject(py)?
-            .unbind()
-            .into()),
-        crate::Zt::Zt { z, t } => {
-            Ok(
-                (column(x)?, column(y)?, column(z.values)?, column(t.values)?)
-                    .into_pyobject(py)?
-                    .unbind()
-                    .into(),
-            )
+    let column = |values: Vec<f64>| -> PyResult<Py<PyAny>> {
+        if scalar {
+            let value = *values.first().expect("a scalar supplies one ordinate");
+            return Ok(value.into_pyobject(py)?.into_any().unbind());
+        }
+        if shape.len() == 1 {
+            return float64_array(py, values);
+        }
+        Ok(values
+            .try_into_pyarray(py)?
+            .reshape(shape)?
+            .into_any()
+            .unbind())
+    };
+    let mut result = Vec::with_capacity(5);
+    result.push(column(x.values)?);
+    result.push(column(y.values)?);
+    let time = match zt {
+        crate::Zt::None => None,
+        crate::Zt::Z(z) => {
+            result.push(column(z.values)?);
+            None
         },
+        crate::Zt::T(t) => Some(t),
+        crate::Zt::Zt { z, t } => {
+            result.push(column(z.values)?);
+            Some(t)
+        },
+    };
+    if return_time && let Some(t) = time {
+        result.push(column(t.values)?);
     }
+    if let Some(valid) = valid {
+        result.push(if scalar {
+            let flag = *valid.first().expect("one validity flag for a scalar");
+            flag.into_pyobject(py)?.to_owned().into_any().unbind()
+        } else if shape.len() == 1 {
+            bool_array(py, valid)?
+        } else {
+            valid
+                .try_into_pyarray(py)?
+                .reshape(shape)?
+                .into_any()
+                .unbind()
+        });
+    }
+    Ok(PyTuple::new(py, result)?.into_any().unbind())
 }
 
 #[pyfunction(signature = (
@@ -956,6 +959,7 @@ mod tests {
                 None,
                 None,
                 false,
+                super::DomainErrors::Raise,
             )
             .expect("identity transform");
             let output = output.bind(py).cast::<PyTuple>().expect("tuple of columns");

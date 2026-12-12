@@ -900,7 +900,7 @@ mod tests {
             matches!(
                 error.kind(),
                 crate::error::ErrorKind::Crs(crate::crs::CrsError::Transform {
-                    from, to, message,
+                    from, to, message, ..
                 }) if from.as_ref() == "OGC:CRS84"
                     && to.as_ref() == target_crs
                     && message.contains("projection failed")

@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::error::Error as CrateError;
+use crate::error::{CrsReason, Error as CrateError};
 use crate::geometry::CoordinateAxes;
 
 /// Logical output position, never a compact row index or a rendered Python key.
@@ -19,6 +19,13 @@ impl core::fmt::Display for PrecisionAddress {
             Self::Group(group) => write!(f, " at dissolve group {group}"),
         }
     }
+}
+
+#[derive(Debug, Error)]
+#[error("{message}")]
+pub struct ProjectionFailure {
+    pub(crate) reason: CrsReason,
+    message: Box<str>,
 }
 
 #[derive(Debug, Error)]
@@ -90,7 +97,7 @@ pub enum GeometryErrorKind {
         message: Box<str>,
     },
     #[error("projection failed: {0}")]
-    Projection(Box<str>),
+    Projection(ProjectionFailure),
     #[error("projection failed: {0}")]
     ProjectionDomain(Box<str>),
     #[error(
@@ -331,7 +338,11 @@ impl GeometryErrorKind {
         reason = "the factory accepts any message conversion; a named generic is not part of its error API"
     )]
     pub fn projection(message: impl Into<Box<str>>) -> CrateError {
-        Self::Projection(message.into()).into()
+        Self::projection_failure(CrsReason::Other, message.into())
+    }
+
+    pub(crate) fn projection_failure(reason: CrsReason, message: Box<str>) -> CrateError {
+        Self::Projection(ProjectionFailure { reason, message }).into()
     }
 
     #[expect(

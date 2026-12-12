@@ -40,8 +40,8 @@ pub(crate) use functions_config::{crs_cache_info, crs_clear_cache, crs_configure
 pub(crate) use functions_factors::crs_factors;
 pub(crate) use functions_misc::{crs_engine, crs_normalize, crs_parse_required};
 pub(crate) use functions_transform::{
-    crs_apply, crs_grid, crs_operation, crs_operation_at, crs_operations, crs_roundtrip,
-    crs_transform, crs_transform_bounds, drain_accuracy_warning,
+    DomainErrors, crs_apply, crs_grid, crs_operation, crs_operation_at, crs_operations,
+    crs_roundtrip, crs_transform, crs_transform_bounds, drain_accuracy_warning,
 };
 pub(crate) use parsing::parse_crs_inner;
 pub(crate) use py_crs::PyCrs;

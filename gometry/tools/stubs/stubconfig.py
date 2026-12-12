@@ -200,6 +200,10 @@ TEXT_SIGNATURE_DEFAULT_ALIASES = {
         value=1_000_000,
         reason='The named maximum-cell constant is exposed as its integer value.',
     ),
+    'DomainErrors::Raise': TextSignatureDefault(
+        value='raise',
+        reason='The projection domain policy is exposed as its public token.',
+    ),
     'crs::ProjDirection::Forward': TextSignatureDefault(
         value='forward',
         reason='The ProjDirection variant is exposed as its public token.',

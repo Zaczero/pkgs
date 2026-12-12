@@ -1850,18 +1850,71 @@ if TYPE_CHECKING:
         gm.crs_transform(4326, 3857, 1.0, 2.0, t=coordinate_column_1d),
         tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
     )
-    reveal_type(gm.crs_apply('+proj=noop', 1.0, 2.0))
-    reveal_type(gm.crs_apply('+proj=noop', 1.0, 2.0, 3.0))
-    reveal_type(gm.crs_apply('+proj=noop', 1.0, 2.0, t=2020.0))
-    reveal_type(gm.crs_apply('+proj=noop', coordinate_column_1d, 2.0))
-    reveal_type(gm.crs_apply('+proj=noop', 1.0, coordinate_column_1d))
-    reveal_type(gm.crs_apply('+proj=noop', 1.0, 2.0, z=coordinate_column_1d))
-    reveal_type(gm.crs_apply('+proj=noop', 1.0, 2.0, t=coordinate_column_1d))
-    reveal_type(
-        gm.crs_apply(
-            '+proj=noop', coordinate_column_1d, 2.0, z=3.0, t=coordinate_column_1d
-        )
+    op = '+proj=noop'
+    assert_type(gm.crs_apply(op, 1.0, 2.0), tuple[float, float])
+    assert_type(gm.crs_apply(op, 1.0, 2.0, 3.0), tuple[float, float, float])
+    assert_type(gm.crs_apply(op, 1.0, 2.0, t=2020.0), tuple[float, float, float])
+    assert_type(
+        gm.crs_apply(op, coordinate_column_1d, 2.0),
+        tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
     )
+    assert_type(
+        gm.crs_apply(op, 1.0, coordinate_column_1d, domain_errors='mask'),
+        tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.bool_]],
+    )
+    assert_type(
+        gm.crs_apply(op, 1.0, 2.0, z=coordinate_column_1d),
+        tuple[
+            npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+        ],
+    )
+    assert_type(
+        gm.crs_apply(op, 1.0, 2.0, t=coordinate_column_1d),
+        tuple[
+            npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+        ],
+    )
+    scalar: np.ndarray[tuple[()], np.dtype[np.float64]] = np.array(1.0)
+    assert_type(
+        gm.crs_transform(4326, 3857, scalar, 2.0, t=2020.0, domain_errors='mask'),
+        tuple[float, float, bool],
+    )
+    assert_type(
+        gm.crs_apply(op, scalar, 2.0, 3.0, t=2020.0, domain_errors='mask'),
+        tuple[float, float, float, float, bool],
+    )
+    grid: np.ndarray[tuple[int, int], np.dtype[np.float32]] = np.zeros(
+        (2, 3), dtype=np.float32
+    )
+    assert_type(
+        gm.crs_transform(4326, 3857, grid, grid, domain_errors='mask'),
+        tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.bool_]],
+    )
+    assert_type(
+        gm.crs_transform(4326, 3857, 1.0, 2.0, t=grid, domain_errors='raise'),
+        tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
+    )
+    assert_type(
+        gm.crs_transform(4326, 3857, 1.0, 2.0, grid, t=2020.0, domain_errors='mask'),
+        tuple[
+            npt.NDArray[np.float64],
+            npt.NDArray[np.float64],
+            npt.NDArray[np.float64],
+            npt.NDArray[np.bool_],
+        ],
+    )
+    assert_type(
+        gm.crs_apply(op, 1.0, grid, 3.0, t=grid, domain_errors='mask'),
+        tuple[
+            npt.NDArray[np.float64],
+            npt.NDArray[np.float64],
+            npt.NDArray[np.float64],
+            npt.NDArray[np.float64],
+            npt.NDArray[np.bool_],
+        ],
+    )
+    assert_type(gm.TransformError().coordinate_index, int | None)
+    assert_type(gm.InvalidGeometryError().coordinate_index, int | None)
     reveal_type(gm.crs_roundtrip(4326, 3857, 1.0, 2.0))
     reveal_type(gm.crs_roundtrip(4326, 3857, 1.0, 2.0, z=coordinate_column_1d))
     reveal_type(gm.crs_roundtrip(4326, 3857, 1.0, 2.0, t=coordinate_column_1d))
@@ -3453,6 +3506,17 @@ if TYPE_CHECKING:
     _geohash_cell_ok: gm.Cell = gm.GeohashCell(POINT, precision=7)
     _tile_cell_ok: gm.Cell = gm.Tile(POINT, zoom=10)
     assert_type(_h3_cell_ok.children_count(), int)
+
+
+def _check_crs_planes(x: npt.NDArray[np.float64], y: npt.NDArray[np.float64]) -> None:
+    # NDArray erases the rank. Keep ordinary NumPy callers on the array path,
+    # including when they pass a returned plane straight into another transform.
+    lon, lat, valid = gm.crs_transform(3857, 4326, x, y, domain_errors='mask')
+    assert_type(valid, npt.NDArray[np.bool_])
+    assert_type(
+        gm.crs_apply('+proj=noop', lon, lat),
+        tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
+    )
 
 
 def _check_rank_erased_integer_selectors(

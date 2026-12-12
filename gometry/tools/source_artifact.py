@@ -826,6 +826,7 @@ def inspect_sdist(
         f'{root}/patches/proj/9.9.0/aea.cpp',
         f'{root}/patches/proj/9.9.0/merc.cpp',
         f'{root}/patches/proj/9.9.0/gometry_proj_context.cpp',
+        f'{root}/patches/proj/9.9.0/gometry_proj_geos.inc',
     }
     if missing := sorted(required - set(names)):
         raise AssertionError(f'sdist missing root release files: {missing}')

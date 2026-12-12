@@ -89,6 +89,36 @@ pub(super) fn apply_pinned_semantic_patches(
     return getSIValue() / factor;
 }"#,
     )?;
+    // PROJ 9.9.0 checks visibility only on the ellipsoid. Remove when the
+    // spherical forward path also rejects points behind the satellite limb.
+    replace_pinned_source(
+        source_dir,
+        "src/projections/geos.cpp",
+        "    /* Check visibility*/",
+        r#"    // On the unit sphere V is also the surface normal. The satellite
+    // (radius_g, 0, 0) must be on or above the tangent plane at V.
+    if (Q->radius_g * Vx < 1.0) {
+        proj_errno_set(P, PROJ_ERR_COORD_TRANSFM_OUTSIDE_PROJECTION_DOMAIN);
+        return xy;
+    }"#,
+    )?;
+    // Keep the principal-angle guard and ray discriminant identical in the
+    // inverse callbacks and the footprint. Both surfaces share one inverse.
+    replace_pinned_source_section(
+        source_dir,
+        "src/projections/geos.cpp",
+        "static PJ_LP geos_s_inverse(",
+        "PJ *PJ_PROJECTION(geos)",
+        include_str!("9.9.0/gometry_proj_geos.inc"),
+    )?;
+    for callback in ["geos_s_inverse", "geos_e_inverse"] {
+        replace_pinned_source(
+            source_dir,
+            "src/projections/geos.cpp",
+            &format!("P->inv = {callback};"),
+            "P->inv = geos_inverse;",
+        )?;
+    }
     // PROJ 9.9.0 snaps a nonzero inverse radius to its center and loses the
     // complementary angle at large radii. Its constructor also treats nearby
     // origins as exact equator/poles. Remove when upstream preserves those
@@ -316,9 +346,10 @@ PJ_COORD proj_trans(PJ *P, PJ_DIRECTION direction, PJ_COORD coord) {"#,
         "    if (P->inverted)\n        direction = pj_opposite_direction(direction);\n\n    if (P->iso_obj != nullptr && !P->iso_obj_is_coordinate_operation) {",
         "    if (P->inverted)\n        direction = pj_opposite_direction(direction);\n    if (P->gometryIdentityPhase) {\n        const double sign = direction == PJ_FWD ? 1.0 : -1.0;\n        coord.xyzt.x = gometry_add_phase(\n            coord.xyzt.x, sign * P->gometryIdentityPhaseHigh,\n            sign * P->gometryIdentityPhaseLow);\n    }\n\n    if (P->iso_obj != nullptr && !P->iso_obj_is_coordinate_operation) {",
     )?;
-    // A dispatcher has no iso_obj, so its public time-requirement query cannot
-    // describe the selected alternative. Check only after a candidate succeeds:
-    // failed grid candidates must retain PROJ's normal retry and fallback path.
+    // A dispatcher has no iso_obj. Check the actual candidate, including a
+    // projection-domain miss: it must not mask a required epoch. Keep normal
+    // retries for unavailable grids. A bad coordinate is not a missing best
+    // operation and must not consume the dispatcher's one-shot grid warning.
     replace_pinned_source(
         source_dir,
         "src/trans.cpp",
@@ -329,25 +360,68 @@ PJ_COORD proj_trans(PJ *P, PJ_DIRECTION direction, PJ_COORD coord) {"#,
         source_dir,
         "src/trans.cpp",
         "            if (proj_errno(alt.pj) == PROJ_ERR_OTHER_NETWORK_ERROR) {",
-        "            if (proj_errno(alt.pj) == PROJ_ERR_COORD_TRANSFM_MISSING_TIME) {\n                proj_errno_set(P, PROJ_ERR_COORD_TRANSFM_MISSING_TIME);\n                return proj_coord_error();\n            }\n            if (proj_errno(alt.pj) == PROJ_ERR_OTHER_NETWORK_ERROR) {",
+        r#"            const int status = proj_errno(alt.pj);
+            const bool domain = status == PROJ_ERR_COORD_TRANSFM_OUTSIDE_PROJECTION_DOMAIN;
+            if (status == PROJ_ERR_COORD_TRANSFM_MISSING_TIME ||
+                ((res.xyzt.x != HUGE_VAL || domain) && coord.xyzt.t == HUGE_VAL &&
+                 !alt.pj->hasCoordinateEpoch &&
+                 proj_coordoperation_requires_per_coordinate_input_time(P->ctx, alt.pj))) {
+                proj_errno_set(P, PROJ_ERR_COORD_TRANSFM_MISSING_TIME);
+                return proj_coord_error();
+            }
+            if (status == PROJ_ERR_OTHER_NETWORK_ERROR) {"#,
     )?;
     replace_pinned_source(
         source_dir,
         "src/trans.cpp",
-        "            if (res.xyzt.x != HUGE_VAL) {\n                return res;",
-        "            if (res.xyzt.x != HUGE_VAL) {\n                if (coord.xyzt.t == HUGE_VAL && !alt.pj->hasCoordinateEpoch &&\n                    proj_coordoperation_requires_per_coordinate_input_time(P->ctx, alt.pj)) {\n                    proj_errno_set(P, PROJ_ERR_COORD_TRANSFM_MISSING_TIME);\n                    return proj_coord_error();\n                }\n                return res;",
+        "            } else if (P->errorIfBestTransformationNotAvailable ||\n                       P->warnIfBestTransformationNotAvailable) {",
+        r#"            } else if (domain || status == PROJ_ERR_COORD_TRANSFM_INVALID_COORD) {
+                if (P->errorIfBestTransformationNotAvailable)
+                    return res;
+            } else if (P->errorIfBestTransformationNotAvailable ||
+                       P->warnIfBestTransformationNotAvailable) {"#,
     )?;
     replace_pinned_source(
         source_dir,
         "src/trans.cpp",
         "                    if (direction == PJ_FWD) {\n                        pj_fwd4d(coord, alt.pj);\n                    } else {\n                        pj_inv4d(coord, alt.pj);\n                    }\n                    return coord;",
-        "                    PJ_COORD res = coord;\n                    if (alt.pj->hasCoordinateEpoch)\n                        res.xyzt.t = alt.pj->coordinateEpoch;\n                    if (direction == PJ_FWD) {\n                        pj_fwd4d(res, alt.pj);\n                    } else {\n                        pj_inv4d(res, alt.pj);\n                    }\n                    if (res.xyzt.x != HUGE_VAL && coord.xyzt.t == HUGE_VAL &&\n                        !alt.pj->hasCoordinateEpoch &&\n                        proj_coordoperation_requires_per_coordinate_input_time(P->ctx, alt.pj)) {\n                        proj_errno_set(P, PROJ_ERR_COORD_TRANSFM_MISSING_TIME);\n                        return proj_coord_error();\n                    }\n                    return res;",
+        r#"                    proj_errno_reset(P);
+                    PJ_COORD res = coord;
+                    if (alt.pj->hasCoordinateEpoch)
+                        res.xyzt.t = alt.pj->coordinateEpoch;
+                    if (direction == PJ_FWD) {
+                        pj_fwd4d(res, alt.pj);
+                    } else {
+                        pj_inv4d(res, alt.pj);
+                    }
+                    if ((res.xyzt.x != HUGE_VAL ||
+                         proj_errno(alt.pj) == PROJ_ERR_COORD_TRANSFM_OUTSIDE_PROJECTION_DOMAIN) &&
+                        coord.xyzt.t == HUGE_VAL && !alt.pj->hasCoordinateEpoch &&
+                        proj_coordoperation_requires_per_coordinate_input_time(P->ctx, alt.pj)) {
+                        proj_errno_set(P, PROJ_ERR_COORD_TRANSFM_MISSING_TIME);
+                        return proj_coord_error();
+                    }
+                    return res;"#,
+    )?;
+    // NO_OPERATION alone does not say why the best candidate failed. Keep
+    // PROJ's public errno intact and use the selector's actual grid lookup.
+    replace_pinned_source(
+        source_dir,
+        "src/proj_internal.h",
+        "    int iCurCoordOp = -1;",
+        "    int iCurCoordOp = -1;\n    bool gometryMissingGrid = false;",
     )?;
     replace_pinned_source(
         source_dir,
         "src/trans.cpp",
-        "        if (nt > 1) {\n            *t = coord.xyzt.t;\n            t = reinterpret_cast<double *>((reinterpret_cast<char *>(t) + st));\n        }\n    }\n\n    /* Last time around,",
-        "        if (nt > 1) {\n            *t = coord.xyzt.t;\n            t = reinterpret_cast<double *>((reinterpret_cast<char *>(t) + st));\n        }\n        if (coord.xyzt.x == HUGE_VAL &&\n            proj_errno(P) == PROJ_ERR_COORD_TRANSFM_MISSING_TIME) {\n            ++i;\n            break;\n        }\n    }\n\n    /* Last time around,",
+        "            msg += \" Grid \";",
+        "            P->gometryMissingGrid = true;\n            msg += \" Grid \";",
+    )?;
+    replace_pinned_source(
+        source_dir,
+        "src/trans.cpp",
+        "                pj_warn_about_missing_grid(alt.pj);",
+        "                alt.pj->gometryMissingGrid = false;\n                pj_warn_about_missing_grid(alt.pj);\n                P->gometryMissingGrid = alt.pj->gometryMissingGrid;",
     )?;
     replace_pinned_source(
         source_dir,

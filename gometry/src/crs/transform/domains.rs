@@ -105,9 +105,10 @@ pub(in crate::crs) fn map_geographic_conversion_error(
     error: GeographicError,
 ) -> crate::error::Error {
     match error {
-        GeographicError::LatitudeOutOfRange { value } => GeometryErrorKind::projection(format!(
-            "latitude {value:e} is outside the geographic coordinate domain"
-        )),
+        GeographicError::LatitudeOutOfRange { value } => GeometryErrorKind::projection_failure(
+            crate::error::CrsReason::InvalidCoordinate,
+            format!("latitude {value:e} is outside the geographic coordinate domain").into(),
+        ),
         GeographicError::NonFinite { .. } => GeometryErrorKind::NonFiniteCoordinate.into(),
         other @ (GeographicError::InvalidAngularFactor { .. }
         | GeographicError::ChartTurnOverflow
@@ -150,16 +151,4 @@ pub(crate) fn validate_coordinate_lanes(
         crate::Zt::T(t) => validate_coordinate_slices(x, y, None, Some(t)),
         crate::Zt::Zt { z, t } => validate_coordinate_slices(x, y, Some(z), Some(t)),
     }
-}
-
-pub(crate) fn coordinates_are_finite(
-    x: &[f64],
-    y: &[f64],
-    z: Option<&[f64]>,
-    t: Option<&[f64]>,
-) -> bool {
-    crate::geometry::column_all_finite(x)
-        && crate::geometry::column_all_finite(y)
-        && z.is_none_or(crate::geometry::column_all_finite)
-        && t.is_none_or(crate::geometry::column_all_finite)
 }

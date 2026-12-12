@@ -25,6 +25,12 @@ import griffe
 
 _PRIVATE_TYPEVAR_RENAMES = {
     '_CellT': 'CellT',
+    # The overloads use independent constraints for each coordinate, not
+    # shared type parameters. Show their public scalar-or-column union.
+    '_CrsX': 'FloatInput',
+    '_CrsY': 'FloatInput',
+    '_CrsZ': 'FloatInput',
+    '_CrsT': 'FloatInput',
     '_DefaultT': 'DefaultT',
     '_ExtremeT': 'ExtremeT',
     '_CellT_co': 'CellT_co',

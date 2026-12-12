@@ -19,6 +19,10 @@ typedef int (*GometryProjParameterVisitor)(const char *, void *);
 typedef int (*GometryProjGridNodeVisitor)(const GometryProjGridNode *, void *);
 typedef int (*GometryProjGridCellVisitor)(const GometryProjGridCell *, void *);
 typedef void (*GometryProjStageObserver)(const GometryProjStageSite *, void *);
+// Fixed inverse geostationary grid. 1 fills height * width boolean bytes,
+// 0 unsupported, -1 internal error. Does not execute a transform.
+int gometry_proj_geos_footprint(PJ *, const double *, size_t, const double *,
+                                size_t, uint8_t *) noexcept;
 int gometry_proj_visit_stages(PJ *, PJ_DIRECTION, GometryProjStageVisitor,
                               void *) noexcept;
 int gometry_proj_visit_parameters(const PJ *, GometryProjParameterVisitor,
@@ -54,10 +58,9 @@ int gometry_proj_scalar_wrapper(GometryProjScalarWrapper, double,
 // This does not qualify wrappers, candidate choice or numerical execution.
 int gometry_proj_surface_kernel(const PJ *,
                                 GometryProjSurfaceKernel *) noexcept;
-size_t gometry_proj_trans_generic_staged(
-    PJ *, PJ_DIRECTION, double *, size_t, size_t, double *, size_t, size_t,
-    double *, size_t, size_t, double *, size_t, size_t, int *,
-    GometryProjStageObserver, void *) noexcept;
+size_t gometry_proj_trans_batch(
+    PJ *, PJ_DIRECTION, size_t, double *, double *, double *, double *, size_t,
+    uint8_t *, int *, int *, GometryProjStageObserver, void *) noexcept;
 }
 
 // Native-only helpers; definitions live beside their actual opaque owners.

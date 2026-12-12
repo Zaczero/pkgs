@@ -719,7 +719,7 @@ GridOrigin: TypeAlias = Iterable[float]
 #: metric and requires a CRS.
 DistanceUnit: TypeAlias = Literal['meters']
 #: Equality strictness for ``CRS`` comparisons.
-CrsComparison: TypeAlias = Literal['ignore_axis_order', 'exact']
+CrsComparison: TypeAlias = Literal['ignore_axis_order', 'equivalent', 'exact']
 
 WktVersion: TypeAlias = Literal[
     'WKT2_2019',

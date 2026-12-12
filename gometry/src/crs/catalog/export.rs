@@ -259,8 +259,7 @@ pub(crate) fn same_if_cached(
 ) -> Result<Option<bool>> {
     let left = normalize(left)?;
     let right = normalize(right)?;
-    // Order the pair so (A,B) and (B,A) share one cache entry (comparison is
-    // commutative for both exact and ignore-axis-order modes).
+    // Order the pair so (A,B) and (B,A) share one cache entry per mode.
     let (left, right) = if left <= right {
         (left, right)
     } else {
@@ -301,8 +300,9 @@ fn is_single_horizontal_crs(info: &CrsInfo) -> bool {
 /// Uncached CRS comparison. `IgnoreAxisOrder` is the operational coordinate
 /// predicate: single horizontal geographic/projected CRS of equal axis count,
 /// each `proj_normalize_for_visualization`'d, then compared with
-/// `PJ_COMP_EQUIVALENT_EXCEPT_AXIS_ORDER_GEOGCRS`. `Exact` stays a strict PROJ
-/// equivalence. Both negative and positive results are cached by the caller.
+/// `PJ_COMP_EQUIVALENT_EXCEPT_AXIS_ORDER_GEOGCRS`. `Equivalent` and `Exact`
+/// compare the original objects, preserving the declared coordinate systems.
+/// Both negative and positive results are cached by the caller.
 fn crs_same_uncached(
     left: &str,
     right: &str,
@@ -313,7 +313,7 @@ fn crs_same_uncached(
         return Ok(true);
     }
     match mode {
-        CrsComparison::Exact => {
+        CrsComparison::Equivalent | CrsComparison::Exact => {
             let left = ProjObject::new_with_state(left, state)?;
             let right = ProjObject::new_with_state(right, state)?;
             Ok(left.is_equivalent_to(&right, mode.criterion()))

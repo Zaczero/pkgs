@@ -583,16 +583,24 @@ pub(super) fn finite_coordinate_with(
     value: &Bound<'_, PyAny>,
     on_absence: impl FnOnce() -> PyErr,
 ) -> PyResult<f64> {
-    let value = match f64_number::<false>(name, value) {
-        Ok(value) => value.ok_or_else(on_absence)?,
-        Err(_error) if value.cast_exact::<PyInt>().is_ok() => {
-            return Err(InvalidGeometryError::new_err(format!(
-                "{name} must be finite"
-            )));
-        },
-        Err(error) => return Err(error),
-    };
-    require_finite(name, value, InvalidGeometryError::new_err)
+    coordinate_number::<false>(name, value, || {
+        InvalidGeometryError::new_err(format!("{name} must be finite"))
+    })?
+    .ok_or_else(on_absence)
+}
+
+/// Only report our own numeric violations through `non_finite`. Exceptions
+/// from provider callbacks must propagate without added coordinate metadata.
+pub(super) fn coordinate_number<const ALLOW_ARRAY_SEQUENCE: bool>(
+    name: &str,
+    value: &Bound<'_, PyAny>,
+    non_finite: impl FnOnce() -> PyErr,
+) -> PyResult<Option<f64>> {
+    match f64_number::<ALLOW_ARRAY_SEQUENCE>(name, value) {
+        Ok(Some(number)) if !number.is_finite() => Err(non_finite()),
+        Err(_) if value.cast_exact::<PyInt>().is_ok() => Err(non_finite()),
+        result => result,
+    }
 }
 
 fn not_a_float(name: &str) -> PyErr {

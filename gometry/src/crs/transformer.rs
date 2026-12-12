@@ -10,21 +10,21 @@ use smol_str::SmolStr;
 #[cfg(test)]
 use crate::crs::frame::crs_arc_static;
 use crate::crs::frame::{GeometryTransformFrame, epochs_equal};
+#[cfg(test)]
+use crate::crs::runtime_state_snapshot;
 use crate::crs::transform::{
     BoundsInterpretation, BoundsSamplePlan, GeometryOrdinatePolicy, TransformOutputPlan,
     TransformedBounds3d, identity_bounds_2d, identity_bounds_3d, transform_geometry_lanes_indexed,
     transform_in_core_xy_with_domains, transform_in_core_xy_with_domains_indexed,
     transform_in_core_xy_with_domains_indexed_for_shape, transform_proj_shapes_indexed,
 };
-#[cfg(test)]
-use crate::crs::runtime_state_snapshot;
 use crate::crs::{
     InCoreTransform, ProjDirection, ProjPipeline, RuntimeState, Shape, TransformExecution,
     TransformFailure, TransformOptions, begin_transform_observation, coordinate_identity_crs,
     ensure_geographic_domain_in_frame, ensure_geographic_lonlat_in_frame,
-    ensure_geographic_row_in_frame, record_transform_engine,
-    transform_in_core_xy_batch, try_in_core_transform_with_state, validate_coordinate_lanes,
-    with_proj_pipeline_at, with_proj_pipeline_indexed_at,
+    ensure_geographic_row_in_frame, record_transform_engine, transform_in_core_xy_batch,
+    try_in_core_transform_with_state, validate_coordinate_lanes, with_proj_pipeline_at,
+    with_proj_pipeline_indexed_at,
 };
 use crate::error::{ErrorKind, Result};
 use crate::geographic::GeographicFrame;
@@ -470,7 +470,7 @@ impl TransformPlan {
         y: &mut [f64],
         zt: crate::ZtLanes<'_>,
     ) -> std::result::Result<(), TransformFailure> {
-        self.transform_coordinates_indexed_mode(x, y, zt, false, None)
+        self.transform_coordinates_indexed_mode(x, y, zt, false, None, None)
     }
 
     #[cfg(test)]
@@ -480,16 +480,17 @@ impl TransformPlan {
         y: &mut [f64],
         zt: crate::ZtLanes<'_>,
     ) -> std::result::Result<(), TransformFailure> {
-        self.transform_coordinates_indexed_mode(x, y, zt, true, None)
+        self.transform_coordinates_indexed_mode(x, y, zt, true, None, None)
     }
 
-    fn transform_coordinates_indexed_mode(
+    pub(super) fn transform_coordinates_indexed_mode(
         &self,
         x: &mut [f64],
         y: &mut [f64],
         zt: crate::ZtLanes<'_>,
         keep_target_chart: bool,
         trace: Option<&mut crate::crs::ProjectionTrace>,
+        mut valid: Option<&mut [bool]>,
     ) -> std::result::Result<(), TransformFailure> {
         self.begin_execution();
         match &zt {
@@ -500,8 +501,16 @@ impl TransformPlan {
                 validate_coordinate_lanes(x, y, crate::Zt::Zt { z: &**z, t: &**t })?;
             },
         }
+        if valid.as_ref().is_some_and(|flags| flags.len() != x.len()) {
+            return Err(
+                GeometryErrorKind::projection("transform validity lane length mismatch").into(),
+            );
+        }
         let result = match &self.operation {
             TransformOperation::Identity { .. } => {
+                if let Some(valid) = valid {
+                    valid.fill(true);
+                }
                 if let Some(frame) = self.identity_geographic_frame() {
                     for (index, (&lon, &lat)) in x.iter().zip(y.iter()).enumerate() {
                         ensure_geographic_lonlat_in_frame(frame, lon, lat)
@@ -520,7 +529,25 @@ impl TransformPlan {
                 } else {
                     transform_in_core_xy_with_domains_indexed
                 };
-                transform(operation, self.source_domain, self.target_domain, x, y)
+                if let Some(valid) = valid {
+                    let (z, t) = super::transform::split_lanes(zt);
+                    // Each in-core kernel stops at its first failed pair.
+                    // Resume at the following input, never retry a prefix that
+                    // was already changed in place. Frame conversion runs on
+                    // the admitted samples only, once per lane.
+                    super::transform::transform_masked_in_core(
+                        operation,
+                        self.source_domain,
+                        self.target_domain,
+                        x,
+                        y,
+                        z,
+                        t,
+                        valid,
+                    )
+                } else {
+                    transform(operation, self.source_domain, self.target_domain, x, y)
+                }
             },
             TransformOperation::Proj {
                 source,
@@ -542,12 +569,7 @@ impl TransformPlan {
                     &self.state,
                     &self.execution,
                     |transformer| {
-                        let (z, time) = match zt {
-                            crate::Zt::None => (None, None),
-                            crate::Zt::Z(z) => (Some(z), None),
-                            crate::Zt::T(t) => (None, Some(t)),
-                            crate::Zt::Zt { z, t } => (Some(z), Some(t)),
-                        };
+                        let (z, time) = super::transform::split_lanes(zt);
                         // An explicit time lane wins; otherwise PROJ broadcasts
                         // the source epoch from one stack value.
                         let mut source_time = options.source_epoch.map(|epoch| [epoch]);
@@ -557,6 +579,21 @@ impl TransformPlan {
                             transformer
                                 .require_epoch_lane()
                                 .map_err(TransformFailure::from)?;
+                        }
+                        if let Some(valid) = valid.as_deref_mut() {
+                            // Only independent raw samples may leave gaps. They
+                            // never use geometry-specific height or curve logic.
+                            return transformer.transform_samples_indexed(
+                                source_frame,
+                                x,
+                                y,
+                                z,
+                                time,
+                                ProjDirection::Forward,
+                                &self.execution,
+                                trace,
+                                Some(valid),
+                            );
                         }
                         transform_geometry_lanes_indexed(
                             transformer,
@@ -573,7 +610,7 @@ impl TransformPlan {
                 )?;
                 if !keep_target_chart && let Some(frame) = self.computed_geographic_frame() {
                     frame
-                        .canonicalize_computed_longitude_lanes_indexed(x, y)
+                        .canonicalize_computed_longitude_lanes_indexed(x, y, valid.as_deref())
                         .map_err(|(index, error)| {
                             TransformFailure::at(
                                 crate::crs::CrsError::invalid(error.to_string()),
@@ -722,10 +759,8 @@ impl TransformPlan {
                 &self.state,
                 &self.execution,
                 |pipeline| {
-                    if pipeline.requires_coordinate_epoch() && self.options.source_epoch.is_none() {
-                        return Err(crate::crs::CrsError::message(
-                            "transform requires a coordinate epoch; pass epoch= or source_epoch=",
-                        ));
+                    if self.options.source_epoch.is_none() {
+                        pipeline.require_epoch_lane()?;
                     }
                     for &bounds in rows {
                         output.push(transform(bounds, BoundsExecutor::Proj(pipeline))?);
@@ -753,10 +788,8 @@ impl TransformPlan {
                 &self.state,
                 &self.execution,
                 |transformer| {
-                    if transformer.requires_coordinate_epoch() && samples.epoch.is_none() {
-                        return Err(crate::crs::CrsError::message(
-                            "transform requires a coordinate epoch; pass epoch= or source_epoch=",
-                        ));
+                    if samples.epoch.is_none() {
+                        transformer.require_epoch_lane()?;
                     }
                     self.execute_bounds_with_executor(samples, BoundsExecutor::Proj(transformer))
                 },

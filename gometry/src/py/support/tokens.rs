@@ -1,6 +1,7 @@
 use crate::geometry::{OffsetMode, TriangleMeshMethod};
 use crate::py::arrow::ArrowEncoding;
 use crate::py::cells::CellRule;
+use crate::py::crs::DomainErrors;
 use crate::py::support::{
     BufferCapStyle, BufferJoinStyle, BufferSide, DistanceUnit, RepairMethod, Result,
     SimplifyMethod, SmoothMethod, pyfunction,
@@ -118,6 +119,7 @@ pub(crate) fn _token_vocabulary() -> Vec<(&'static str, Option<&'static str>, Ve
             BufferSide::TOKENS.to_vec(),
         ),
         ("OffsetMode", None, OffsetMode::TOKENS.to_vec()),
+        ("DomainErrors", None, DomainErrors::TOKENS.to_vec()),
         (
             "RepairMethod",
             Some("RepairMethod"),

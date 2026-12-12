@@ -19,10 +19,10 @@ use crate::py::sizeof::python_sizeof;
 ///
 /// Equality is structural between ``CRS`` instances: the stored normalized
 /// definitions must match. Other operand types do not compare equal; use
-/// ``CRS(value)`` when comparing stored identity with raw input. Operational
-/// equivalence, including axis-order-only differences, is the explicit
-/// ``same_as(..., mode='ignore_axis_order')`` query. Equal ``CRS`` values are
-/// hashable and can be used as mapping keys.
+/// ``CRS(value)`` when comparing stored identity with raw input. Use
+/// ``same_as(..., mode='equivalent')`` to compare meaning in declared axis
+/// order or ``mode='ignore_axis_order'`` for the geometry operations' X/Y
+/// frame. ``CRS`` values are hashable and can be used as mapping keys.
 #[pyclass(
     name = "CRS",
     frozen,

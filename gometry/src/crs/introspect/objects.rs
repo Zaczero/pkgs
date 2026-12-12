@@ -63,9 +63,9 @@ pub(crate) fn create_crs_transform_object(
     let raw = unsafe { proj_sys::proj_create(context.as_ptr(), definition.as_ptr()) };
     // SAFETY: non-null return is uniquely owned by the caller per PROJ.
     let Some(object) = (unsafe { OwnedPj::try_from_owned(raw) }) else {
-        return Err(CrsError::crs_create(
+        return Err(CrsError::invalid_definition(
             crs,
-            proj_context_error_message(context),
+            proj_context_error_message(context).into(),
         ));
     };
     if let Some(epoch) = epoch {

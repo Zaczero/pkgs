@@ -1044,8 +1044,12 @@ impl GeographicFrame {
         self,
         xs: &mut [f64],
         ys: &[f64],
+        valid: Option<&[bool]>,
     ) -> Result<(), (usize, GeographicError)> {
         for (index, (longitude, &latitude)) in xs.iter_mut().zip(ys).enumerate() {
+            if valid.is_some_and(|flags| flags.get(index) == Some(&false)) {
+                continue;
+            }
             let (canonical_longitude, _) = self
                 .canonical_computed_xy(*longitude, latitude)
                 .map_err(|error| (index, error))?;
@@ -1178,7 +1182,7 @@ impl GeographicFrame {
         })
     }
 
-    fn xy_from_geodesic(
+    pub(crate) fn xy_from_geodesic(
         self,
         longitude: f64,
         latitude: f64,

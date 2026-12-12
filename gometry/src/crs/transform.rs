@@ -33,7 +33,7 @@ pub(crate) use bounds::{
     TransformedBounds3d, transform_bounds, transform_bounds_3d, transform_bounds_3d_many,
     transform_bounds_many,
 };
-pub(crate) use domains::{coordinates_are_finite, validate_coordinate_lanes};
+pub(crate) use domains::validate_coordinate_lanes;
 pub(super) use domains::{
     map_geographic_conversion_error, transform_in_core_xy_with_domains,
     transform_in_core_xy_with_domains_indexed, transform_in_core_xy_with_domains_indexed_for_shape,
@@ -66,6 +66,8 @@ pub(crate) fn transform_at(
     .transform_shape(shape)
 }
 
+/// Execute independent raw coordinates. A validity lane is an explicit opt-in
+/// to masking projection-domain misses; geometry execution is always strict.
 pub(crate) fn transform_coordinates(
     source: &str,
     target: &str,
@@ -73,10 +75,11 @@ pub(crate) fn transform_coordinates(
     y: &mut [f64],
     zt: crate::ZtLanes<'_>,
     options: TransformOptions,
-) -> Result<TransformExecution> {
+    valid: Option<&mut [bool]>,
+) -> Result<TransformExecution, TransformFailure> {
     let state = runtime_state_snapshot()?;
     let plan = TransformPlan::new_with_options_at(source, target, options, state)?;
-    plan.transform_coordinates(x, y, zt)?;
+    plan.transform_coordinates_indexed_mode(x, y, zt, false, None, valid)?;
     Ok(plan.execution())
 }
 
@@ -86,19 +89,91 @@ pub(crate) fn apply_operation(
     x: &mut [f64],
     y: &mut [f64],
     zt: crate::ZtLanes<'_>,
-) -> Result<TransformExecution> {
+    valid: Option<&mut [bool]>,
+) -> Result<TransformExecution, TransformFailure> {
     let definition = definition.trim();
     if definition.is_empty() {
-        return Err(CrsError::invalid(
-            "operation definition is required".to_owned(),
-        ));
+        return Err(CrsError::invalid("operation definition is required").into());
     }
     let state = runtime_state_snapshot()?;
     let execution = TransformExecution::default();
+    let (z, t) = split_lanes(zt);
+    domains::validate_coordinate_slices(x, y, z.as_deref(), t.as_deref())?;
     with_proj_operation_at(definition, &state, &execution, |operation| {
-        transform_coordinates_with_pipeline(operation, direction, x, y, zt, &execution)
+        operation.transform_samples_indexed(None, x, y, z, t, direction, &execution, None, valid)
     })?;
     Ok(execution)
+}
+
+type SampleLanes<'a> = (Option<&'a mut [f64]>, Option<&'a mut [f64]>);
+
+pub(super) const fn split_lanes(zt: crate::ZtLanes<'_>) -> SampleLanes<'_> {
+    match zt {
+        crate::Zt::None => (None, None),
+        crate::Zt::Z(z) => (Some(z), None),
+        crate::Zt::T(t) => (None, Some(t)),
+        crate::Zt::Zt { z, t } => (Some(z), Some(t)),
+    }
+}
+
+pub(super) fn transform_masked_in_core(
+    operation: &crate::crs::InCoreTransform,
+    source: Option<GeographicFrame>,
+    target: Option<GeographicFrame>,
+    x: &mut [f64],
+    y: &mut [f64],
+    mut z: Option<&mut [f64]>,
+    mut t: Option<&mut [f64]>,
+    valid: &mut [bool],
+) -> Result<(), TransformFailure> {
+    valid.fill(true);
+    if let Some(frame) = source
+        && frame != GeographicFrame::crs84()
+    {
+        frame
+            .to_geodesic_lanes_indexed(x, y)
+            .map_err(|(index, error)| {
+                TransformFailure::at(map_geographic_conversion_error(error), index)
+            })?;
+    }
+    let mut start = 0;
+    while start < x.len() {
+        let xs = x.get_mut(start..).expect("remaining X samples");
+        let ys = y.get_mut(start..).expect("matching Y samples");
+        let Err(failure) = transform_in_core_xy_batch_indexed(operation, xs, ys) else {
+            break;
+        };
+        let failure = failure.offset_coordinate(start, x.len());
+        let Some(index) = failure
+            .coordinate
+            .filter(|_| failure.error.is_projection_domain())
+        else {
+            return Err(failure);
+        };
+        *valid.get_mut(index).expect("one flag per sample") = false;
+        for lane in [
+            Some(&mut *x),
+            Some(&mut *y),
+            z.as_deref_mut(),
+            t.as_deref_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *lane.get_mut(index).expect("validated sample index") = f64::NAN;
+        }
+        start = index.wrapping_add(1);
+    }
+    if let Some(frame) = target {
+        for (index, ((lon, lat), &ok)) in x.iter_mut().zip(y).zip(valid.iter()).enumerate() {
+            if ok {
+                (*lon, *lat) = frame.xy_from_geodesic(*lon, *lat).map_err(|error| {
+                    TransformFailure::at(map_geographic_conversion_error(error), index)
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_epsg(value: &str) -> Option<u32> {
@@ -118,34 +193,6 @@ pub(crate) fn proj_transform_error(error: i32) -> Box<str> {
         "projection returned a non-finite coordinate".into()
     } else {
         proj_error_message(error).into()
-    }
-}
-
-pub(crate) fn transform_coordinates_with_pipeline(
-    transformer: &ProjPipeline,
-    direction: ProjDirection,
-    x: &mut [f64],
-    y: &mut [f64],
-    zt: crate::ZtLanes<'_>,
-    execution: &crate::crs::TransformExecution,
-) -> Result<()> {
-    match zt {
-        crate::Zt::None => {
-            validate_coordinate_lanes(x, y, crate::Zt::None)?;
-            transformer.transform_lanes(x, y, None, None, direction, execution)
-        },
-        crate::Zt::Z(z) => {
-            validate_coordinate_lanes(x, y, crate::Zt::Z(&*z))?;
-            transformer.transform_lanes(x, y, Some(z), None, direction, execution)
-        },
-        crate::Zt::T(t) => {
-            validate_coordinate_lanes(x, y, crate::Zt::T(&*t))?;
-            transformer.transform_lanes(x, y, None, Some(t), direction, execution)
-        },
-        crate::Zt::Zt { z, t } => {
-            validate_coordinate_lanes(x, y, crate::Zt::Zt { z: &*z, t: &*t })?;
-            transformer.transform_lanes(x, y, Some(z), Some(t), direction, execution)
-        },
     }
 }
 

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -99,35 +100,69 @@ void gometry_proj_observe_lookup(PJ_CONTEXT *ctx, double x, double y, int phase,
     observation->stages(&site, observation->user_data);
 }
 
-extern "C" size_t gometry_proj_trans_generic_staged(
-    PJ *operation, PJ_DIRECTION direction, double *x, size_t sx, size_t nx,
-    double *y, size_t sy, size_t ny, double *z, size_t sz, size_t nz, double *t,
-    size_t st, size_t nt, int *selected_candidate,
-    GometryProjStageObserver stages,
+// proj_trans_generic exposes a batch errno, not the errno of the first
+// nonfinite coordinate. Inspect each result before another call can overwrite
+// its reason. A non-null validity lane opts into masking domain misses only.
+extern "C" size_t gometry_proj_trans_batch(
+    PJ *operation, PJ_DIRECTION direction, size_t count, double *x, double *y,
+    double *z, double *t, size_t nt, uint8_t *valid, int *error,
+    int *selected_candidate, GometryProjStageObserver stages,
     void *user_data) noexcept {
-    if (selected_candidate != nullptr)
-        *selected_candidate = -1;
+    *selected_candidate = -1;
+    *error = 0;
     try {
-        if (operation == nullptr ||
-            stages == nullptr) {
-            const auto count =
-                proj_trans_generic(operation, direction, x, sx, nx, y, sy, ny,
-                                   z, sz, nz, t, st, nt);
-            if (count != 0 && operation != nullptr &&
-                selected_candidate != nullptr)
-                *selected_candidate = candidate_ordinal(*operation);
+        // proj_trans owns direction inversion. Only the time lane broadcasts.
+        const auto run = [&]() {
+            for (size_t i = 0; i < count; ++i) {
+                const double time = t ? t[nt == 1 ? 0 : i] : HUGE_VAL;
+                const auto input = proj_coord(x[i], y[i], z ? z[i] : 0, time);
+                operation->gometryMissingGrid = false;
+                proj_errno_reset(operation);
+                const auto result = proj_trans(operation, direction, input);
+                const auto &v = result.xyzt;
+                // A successful fallback can retain an earlier candidate's
+                // error. Check only returned lanes, then read this point's errno.
+                const bool failed_xy = !std::isfinite(v.x) || !std::isfinite(v.y);
+                if (failed_xy || (z && !std::isfinite(v.z)) ||
+                    (t && !std::isfinite(v.t))) {
+                    const int code = proj_errno(operation);
+                    if (!valid || !failed_xy ||
+                        code != PROJ_ERR_COORD_TRANSFM_OUTSIDE_PROJECTION_DOMAIN) {
+                        *error = code == PROJ_ERR_COORD_TRANSFM_NO_OPERATION &&
+                                         operation->gometryMissingGrid
+                                     ? -PROJ_ERR_COORD_TRANSFM_NO_OPERATION
+                                     : code;
+                        return i;
+                    }
+                    valid[i] = 0;
+                    const double nan = std::numeric_limits<double>::quiet_NaN();
+                    x[i] = y[i] = nan;
+                    if (z)
+                        z[i] = nan;
+                    if (t && nt == count)
+                        t[i] = nan;
+                    continue;
+                }
+                if (valid)
+                    valid[i] = 1;
+                x[i] = v.x;
+                y[i] = v.y;
+                if (z)
+                    z[i] = v.z;
+                if (t && (nt != 1 || i + 1 == count))
+                    t[nt == 1 ? 0 : i] = v.t;
+            }
             return count;
-        }
+        };
+        if (!stages)
+            return run();
         ProjectionObservation observation(operation, user_data, stages);
-        const auto count = proj_trans_generic(operation, direction, x, sx, nx,
-                                              y, sy, ny, z, sz, nz, t, st, nt);
-        if (count != 0 && selected_candidate != nullptr)
-            *selected_candidate = observation.selected_candidate();
-        return count;
+        const auto processed = run();
+        *selected_candidate = observation.selected_candidate();
+        return processed;
     } catch (...) {
-        if (operation != nullptr)
-            proj_errno_set(operation, PROJ_ERR_OTHER);
-        return 0;
+        *error = PROJ_ERR_OTHER;
+        return SIZE_MAX;
     }
 }
 

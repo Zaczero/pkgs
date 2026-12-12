@@ -5,12 +5,20 @@
 
 use thiserror::Error;
 
-use crate::error::{Error as CrateError, ErrorKind};
+use crate::error::{CrsReason, Error as CrateError, ErrorKind};
 
 #[derive(Debug, Error)]
 pub enum CrsError {
     #[error("cannot create CRS {crs:?}: {message}")]
-    Create { crs: Box<str>, message: Box<str> },
+    Create {
+        crs: Box<str>,
+        message: Box<str>,
+        reason: CrsReason,
+    },
+    #[error("{0}")]
+    InvalidDefinition(Box<str>),
+    #[error("transform requires a coordinate epoch; pass epoch= or source_epoch=")]
+    MissingEpoch,
     #[error("cannot export CRS {crs:?} as {format}: {message}")]
     Export {
         crs: Box<str>,
@@ -23,12 +31,14 @@ pub enum CrsError {
     TransformCreate {
         from: Box<str>,
         to: Box<str>,
+        reason: CrsReason,
         message: Box<str>,
     },
     #[error("CRS transform {from:?} -> {to:?} failed: {message}")]
     Transform {
         from: Box<str>,
         to: Box<str>,
+        reason: CrsReason,
         message: Box<str>,
     },
     #[error("cannot choose UTM CRS for an empty geometry")]
@@ -46,6 +56,50 @@ pub enum CrsError {
 }
 
 impl CrsError {
+    pub(super) fn invalid_definition(crs: &str, message: Box<str>) -> CrateError {
+        Self::Create {
+            crs: crs.into(),
+            message,
+            reason: CrsReason::InvalidCrs,
+        }
+        .into()
+    }
+
+    pub(super) fn operation_unavailable(from: &str, to: &str, message: String) -> CrateError {
+        Self::TransformCreate {
+            from: from.into(),
+            to: to.into(),
+            message: message.into(),
+            reason: CrsReason::OperationUnavailable,
+        }
+        .into()
+    }
+
+    pub(crate) fn wrap_transform(from: &str, to: &str, error: CrateError) -> CrateError {
+        Self::wrap_transform_with_diagnostic(from, to, error, None)
+    }
+
+    pub(super) fn wrap_transform_with_diagnostic(
+        from: &str,
+        to: &str,
+        error: CrateError,
+        diagnostic: Option<&str>,
+    ) -> CrateError {
+        preserve_resource_error(error, |error| {
+            let message = match diagnostic {
+                Some(detail) if !detail.is_empty() => format!("{error}; {detail}"),
+                _ => error.to_string(),
+            };
+            Self::Transform {
+                from: from.into(),
+                to: to.into(),
+                message: message.into(),
+                reason: error.crs_reason(),
+            }
+            .into()
+        })
+    }
+
     #[expect(
         clippy::impl_trait_in_params,
         reason = "the factory accepts any message conversion; a named generic is not part of its error API"
@@ -70,6 +124,7 @@ impl CrsError {
     )]
     pub fn crs_create(crs: impl Into<Box<str>>, message: impl Into<Box<str>>) -> CrateError {
         Self::Create {
+            reason: CrsReason::Other,
             crs: crs.into(),
             message: message.into(),
         }
@@ -117,6 +172,7 @@ impl CrsError {
         Self::TransformCreate {
             from: from.into(),
             to: to.into(),
+            reason: CrsReason::Other,
             message: message.into(),
         }
         .into()
@@ -134,6 +190,7 @@ impl CrsError {
         Self::Transform {
             from: from.into(),
             to: to.into(),
+            reason: CrsReason::Other,
             message: message.into(),
         }
         .into()
@@ -180,4 +237,28 @@ pub(crate) fn preserve_resource_error(
         return error;
     }
     rewrap(&error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CrsError, CrsReason};
+    use crate::geometry::GeometryErrorKind;
+
+    #[test]
+    fn transform_envelope_preserves_cause_not_diagnostic_wording() {
+        let message = "Point outside of projection domain";
+        let wrap = |error| {
+            CrsError::wrap_transform_with_diagnostic(
+                "source",
+                "target",
+                error,
+                Some("grid unavailable"),
+            )
+        };
+        let domain = wrap(GeometryErrorKind::projection_domain(message));
+        let generic = wrap(GeometryErrorKind::projection(message));
+        assert_eq!(domain.to_string(), generic.to_string());
+        assert!(domain.is_projection_domain());
+        assert_eq!(generic.crs_reason(), CrsReason::Other);
+    }
 }

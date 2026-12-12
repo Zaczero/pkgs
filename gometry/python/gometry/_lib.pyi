@@ -361,6 +361,22 @@ _IntArrayUnknownRank: TypeAlias = np.ndarray[
 ]
 _BoolArray1D: TypeAlias = np.ndarray[tuple[int], np.dtype[np.bool_]]
 _FloatColumn1D: TypeAlias = FloatColumn | _FloatArray1D
+# Only the raw transforms accept arbitrary-rank coordinate arrays. Prefer
+# positive rank for rank-erased NDArray inputs, then scalars (including
+# explicit 0-D), then iterable/buffer inputs which can also match 0-D.
+_CrsArrayInput: TypeAlias = np.ndarray[
+    tuple[int, *tuple[int, ...]],
+    np.dtype[np.floating[Any] | np.signedinteger[Any] | np.unsignedinteger[Any]],
+]
+_CrsOrdinate: TypeAlias = FloatInput | _CrsArrayInput
+_CrsArray: TypeAlias = npt.NDArray[np.float64]
+_CrsMask: TypeAlias = npt.NDArray[np.bool_]
+# In the iterable fallback each axis is independently scalar or batched.
+# Constrain them separately so a scalar | column union is not assumed batched.
+_CrsX = TypeVar('_CrsX', _FloatScalarInput, FloatColumn)
+_CrsY = TypeVar('_CrsY', _FloatScalarInput, FloatColumn)
+_CrsZ = TypeVar('_CrsZ', _FloatScalarInput, FloatColumn)
+_CrsT = TypeVar('_CrsT', _FloatScalarInput, FloatColumn)
 _IntInput: TypeAlias = _IntScalar | _IntArray0D | _IntArray1D | Iterable[int] | Buffer
 _IndexLane: TypeAlias = Sequence[SupportsIndex] | _IntArray1D | Buffer
 _BoolLane: TypeAlias = Sequence[bool]
@@ -424,6 +440,8 @@ class GeometryError(ValueError):
 class InvalidGeometryError(GeometryError):
     """A geometry violates a structural or numeric rule."""
 
+    coordinate_index: int | None
+    """Zero-based C-order index of the failed raw coordinate, if known."""
     operation: str | None
     """The operation for an empty-sequence or invalid-coverage error (else ``None``)."""
     row: int | None
@@ -431,7 +449,7 @@ class InvalidGeometryError(GeometryError):
     path: str | None
     """Structural path to the first validity issue (else ``None``)."""
     code: str | None
-    """Stable machine-readable validity code (else ``None``)."""
+    """Stable validity or coordinate input error code (else ``None``)."""
     detail: str | None
     """Human-readable detail for the validity issue (else ``None``)."""
     location: tuple[float, float] | None
@@ -494,6 +512,8 @@ class CRSMismatchError(CRSError):
 class TransformError(CRSError):
     """A coordinate transform could not be built or failed to run."""
 
+    coordinate_index: int | None
+    """Zero-based C-order index of the failed raw coordinate, if known."""
     source: str | None
     """The source CRS of the failed transform (else ``None``)."""
     target: str | None
@@ -15268,10 +15288,10 @@ class CRS:
 
     Equality is structural between ``CRS`` instances: the stored normalized
     definitions must match. Other operand types do not compare equal; use
-    ``CRS(value)`` when comparing stored identity with raw input. Operational
-    equivalence, including axis-order-only differences, is the explicit
-    ``same_as(..., mode='ignore_axis_order')`` query. Equal ``CRS`` values are
-    hashable and can be used as mapping keys.
+    ``CRS(value)`` when comparing stored identity with raw input. Use
+    ``same_as(..., mode='equivalent')`` to compare meaning in declared axis
+    order or ``mode='ignore_axis_order'`` for the geometry operations' X/Y
+    frame. ``CRS`` values are hashable and can be used as mapping keys.
     """
     def __sizeof__(self) -> int:
         """``sys.getsizeof`` support: Python's allocation base plus owned CRS
@@ -15686,9 +15706,12 @@ class CRS:
             The other CRS-like value to compare against.
 
         mode : str
-            One of ``'ignore_axis_order'``
-            (same but axis-swapped CRS count as equal), or ``'exact'``
-            (strict, detail-identical match).
+            ``'equivalent'`` compares CRS meaning in declared axis order,
+            allowing differences such as the CRS name. It does not round unit
+            factors. ``'ignore_axis_order'`` compares horizontal CRS in the X/Y
+            order used by geometry operations. ``'exact'`` requests strict PROJ
+            comparison, including descriptive details. Use ``==`` for stored
+            definition identity.
 
         Returns
         -------
@@ -15699,7 +15722,7 @@ class CRS:
         CRSError
             If ``other`` is not a recognized CRS.
         GeometryError
-            If ``mode`` is not ``'ignore_axis_order'`` or ``'exact'``.
+            If ``mode`` is not a recognized comparison mode.
 
         Examples
         --------
@@ -15757,6 +15780,47 @@ class CRS:
         >>> import gometry as gm
         >>> gm.CRS(4326).geoid_models
         []
+        """
+    def geostationary_footprint(
+        self, x: _FloatColumn1D, y: _FloatColumn1D
+    ) -> np.ndarray[tuple[int, int], np.dtype[np.bool_]]:
+        """Test a rectangular grid of geostationary pixel centers against the Earth disc.
+
+        Pass two independent one-dimensional axes, not a meshgrid. Each ray is
+        tested against this CRS's sphere or ellipsoid without computing geographic
+        coordinates. Both sweep axes and false origins are supported. This does
+        not test data quality or the domain of any target CRS.
+
+        Parameters
+        ----------
+        x, y : sequence of float
+            Finite projected eastings and northings in the CRS's linear units,
+            not scan angles. For metre axes with zero offsets, multiply radian
+            scan angles by the satellite height above the ellipsoid in metres.
+
+        Returns
+        -------
+        numpy.ndarray
+            Writable boolean array of shape ``(len(y), len(x))``. Entry ``[j, i]``
+            is true if the ray at ``(x[i], y[j])`` intersects the disc, including
+            tangency as determined by the inverse projection.
+
+        Raises
+        ------
+        CRSError
+            Unless the CRS resolves to a direct 2D geostationary projection
+            with east and north axes.
+        TypeError
+            If either axis is a scalar or a multidimensional array.
+        InvalidGeometryError
+            If an axis contains a nonfinite coordinate.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> satellite = gm.CRS("+proj=geos +ellps=WGS84 +h=35785831 +sweep=x")
+        >>> satellite.geostationary_footprint([0, 6_000_000], [0]).tolist()
+        [[True, False]]
         """
     @overload
     def factors(
@@ -26570,12 +26634,145 @@ def crs_roundtrip(
 @overload
 def crs_apply(
     operation: str,
+    x: _CrsArrayInput,
+    y: _CrsOrdinate,
+    z: None = None,
+    *,
+    t: None = None,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsOrdinate,
+    y: _CrsArrayInput,
+    z: None = None,
+    *,
+    t: None = None,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsArrayInput,
+    y: _CrsOrdinate,
+    z: _CrsOrdinate,
+    *,
+    t: None = None,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsOrdinate,
+    y: _CrsArrayInput,
+    z: _CrsOrdinate,
+    *,
+    t: None = None,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: _CrsArrayInput,
+    *,
+    t: None = None,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsArrayInput,
+    y: _CrsOrdinate,
+    z: None = None,
+    *,
+    t: _CrsOrdinate,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsOrdinate,
+    y: _CrsArrayInput,
+    z: None = None,
+    *,
+    t: _CrsOrdinate,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: None = None,
+    *,
+    t: _CrsArrayInput,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsArrayInput,
+    y: _CrsOrdinate,
+    z: _CrsOrdinate,
+    *,
+    t: _CrsOrdinate,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsOrdinate,
+    y: _CrsArrayInput,
+    z: _CrsOrdinate,
+    *,
+    t: _CrsOrdinate,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: _CrsArrayInput,
+    *,
+    t: _CrsOrdinate,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: _CrsOrdinate,
+    *,
+    t: _CrsArrayInput,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
     x: _FloatScalarInput,
     y: _FloatScalarInput,
     z: None = None,
     *,
     t: None = None,
     direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
 ) -> tuple[float, float]: ...
 @overload
 def crs_apply(
@@ -26586,6 +26783,7 @@ def crs_apply(
     *,
     t: None = None,
     direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
 ) -> tuple[float, float, float]: ...
 @overload
 def crs_apply(
@@ -26596,6 +26794,7 @@ def crs_apply(
     *,
     t: _FloatScalarInput,
     direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
 ) -> tuple[float, float, float]: ...
 @overload
 def crs_apply(
@@ -26606,180 +26805,295 @@ def crs_apply(
     *,
     t: _FloatScalarInput,
     direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
 ) -> tuple[float, float, float, float]: ...
 @overload
 def crs_apply(
     operation: str,
-    x: _FloatColumn1D,
-    y: FloatInput,
+    x: _CrsX,
+    y: _CrsY,
     z: None = None,
     *,
     t: None = None,
     direction: TransformDirection = 'forward',
-) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray]: ...
 @overload
 def crs_apply(
     operation: str,
-    x: FloatInput,
-    y: _FloatColumn1D,
+    x: _CrsX,
+    y: _CrsY,
+    z: _CrsZ,
+    *,
+    t: None = None,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsX,
+    y: _CrsY,
+    z: None = None,
+    *,
+    t: _CrsT,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsX,
+    y: _CrsY,
+    z: _CrsZ,
+    *,
+    t: _CrsT,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsArrayInput,
+    y: _CrsOrdinate,
     z: None = None,
     *,
     t: None = None,
     direction: TransformDirection = 'forward',
-) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_apply(
     operation: str,
-    x: _FloatColumn1D,
-    y: FloatInput,
-    z: FloatInput,
+    x: _CrsOrdinate,
+    y: _CrsArrayInput,
+    z: None = None,
     *,
     t: None = None,
     direction: TransformDirection = 'forward',
-) -> tuple[
-    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
-]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_apply(
     operation: str,
-    x: FloatInput,
-    y: _FloatColumn1D,
-    z: FloatInput,
+    x: _CrsArrayInput,
+    y: _CrsOrdinate,
+    z: _CrsOrdinate,
     *,
     t: None = None,
     direction: TransformDirection = 'forward',
-) -> tuple[
-    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
-]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_apply(
     operation: str,
-    x: FloatInput,
-    y: FloatInput,
-    z: _FloatColumn1D,
+    x: _CrsOrdinate,
+    y: _CrsArrayInput,
+    z: _CrsOrdinate,
     *,
     t: None = None,
     direction: TransformDirection = 'forward',
-) -> tuple[
-    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
-]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_apply(
     operation: str,
-    x: _FloatColumn1D,
-    y: FloatInput,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: _CrsArrayInput,
+    *,
+    t: None = None,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsArrayInput,
+    y: _CrsOrdinate,
     z: None = None,
     *,
-    t: FloatInput,
+    t: _CrsOrdinate,
     direction: TransformDirection = 'forward',
-) -> tuple[
-    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
-]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_apply(
     operation: str,
-    x: FloatInput,
-    y: _FloatColumn1D,
+    x: _CrsOrdinate,
+    y: _CrsArrayInput,
     z: None = None,
     *,
-    t: FloatInput,
+    t: _CrsOrdinate,
     direction: TransformDirection = 'forward',
-) -> tuple[
-    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
-]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_apply(
     operation: str,
-    x: FloatInput,
-    y: FloatInput,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
     z: None = None,
     *,
-    t: _FloatColumn1D,
+    t: _CrsArrayInput,
     direction: TransformDirection = 'forward',
-) -> tuple[
-    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
-]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_apply(
     operation: str,
-    x: _FloatColumn1D,
-    y: FloatInput,
-    z: FloatInput,
+    x: _CrsArrayInput,
+    y: _CrsOrdinate,
+    z: _CrsOrdinate,
     *,
-    t: FloatInput,
+    t: _CrsOrdinate,
     direction: TransformDirection = 'forward',
-) -> tuple[
-    npt.NDArray[np.float64],
-    npt.NDArray[np.float64],
-    npt.NDArray[np.float64],
-    npt.NDArray[np.float64],
-]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_apply(
     operation: str,
-    x: FloatInput,
-    y: _FloatColumn1D,
-    z: FloatInput,
+    x: _CrsOrdinate,
+    y: _CrsArrayInput,
+    z: _CrsOrdinate,
     *,
-    t: FloatInput,
+    t: _CrsOrdinate,
     direction: TransformDirection = 'forward',
-) -> tuple[
-    npt.NDArray[np.float64],
-    npt.NDArray[np.float64],
-    npt.NDArray[np.float64],
-    npt.NDArray[np.float64],
-]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_apply(
     operation: str,
-    x: FloatInput,
-    y: FloatInput,
-    z: _FloatColumn1D,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: _CrsArrayInput,
     *,
-    t: FloatInput,
+    t: _CrsOrdinate,
     direction: TransformDirection = 'forward',
-) -> tuple[
-    npt.NDArray[np.float64],
-    npt.NDArray[np.float64],
-    npt.NDArray[np.float64],
-    npt.NDArray[np.float64],
-]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_apply(
     operation: str,
-    x: FloatInput,
-    y: FloatInput,
-    z: FloatInput,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: _CrsOrdinate,
     *,
-    t: _FloatColumn1D,
+    t: _CrsArrayInput,
     direction: TransformDirection = 'forward',
-) -> tuple[
-    npt.NDArray[np.float64],
-    npt.NDArray[np.float64],
-    npt.NDArray[np.float64],
-    npt.NDArray[np.float64],
-]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_apply(
     operation: str,
-    x: FloatInput,
-    y: FloatInput,
-    z: FloatInput | None = None,
+    x: _FloatScalarInput,
+    y: _FloatScalarInput,
+    z: None = None,
     *,
-    t: FloatInput | None = None,
+    t: None = None,
     direction: TransformDirection = 'forward',
+    domain_errors: Literal['mask'],
+) -> tuple[float, float, bool]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _FloatScalarInput,
+    y: _FloatScalarInput,
+    z: _FloatScalarInput,
+    *,
+    t: None = None,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['mask'],
+) -> tuple[float, float, float, bool]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _FloatScalarInput,
+    y: _FloatScalarInput,
+    z: None = None,
+    *,
+    t: _FloatScalarInput,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['mask'],
+) -> tuple[float, float, float, bool]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _FloatScalarInput,
+    y: _FloatScalarInput,
+    z: _FloatScalarInput,
+    *,
+    t: _FloatScalarInput,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['mask'],
+) -> tuple[float, float, float, float, bool]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsX,
+    y: _CrsY,
+    z: None = None,
+    *,
+    t: None = None,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsMask]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsX,
+    y: _CrsY,
+    z: _CrsZ,
+    *,
+    t: None = None,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsX,
+    y: _CrsY,
+    z: None = None,
+    *,
+    t: _CrsT,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsX,
+    y: _CrsY,
+    z: _CrsZ,
+    *,
+    t: _CrsT,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
+@overload
+def crs_apply(
+    operation: str,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: _CrsOrdinate | None = None,
+    *,
+    t: _CrsOrdinate | None = None,
+    direction: TransformDirection = 'forward',
+    domain_errors: Literal['raise', 'mask'] = 'raise',
 ) -> (
-    tuple[float, float]
+    tuple[_CrsArray, _CrsArray]
+    | tuple[_CrsArray, _CrsArray, _CrsArray]
+    | tuple[_CrsArray, _CrsArray, _CrsArray, _CrsArray]
+    | tuple[float, float]
     | tuple[float, float, float]
     | tuple[float, float, float, float]
-    | tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]
-    | tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]
-    | tuple[
-        npt.NDArray[np.float64],
-        npt.NDArray[np.float64],
-        npt.NDArray[np.float64],
-        npt.NDArray[np.float64],
-    ]
+    | tuple[_CrsArray, _CrsArray, _CrsMask]
+    | tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]
+    | tuple[_CrsArray, _CrsArray, _CrsArray, _CrsArray, _CrsMask]
+    | tuple[float, float, bool]
+    | tuple[float, float, float, bool]
+    | tuple[float, float, float, float, bool]
 ):
     """Apply a PROJ pipeline/operation definition to coordinates.
 
@@ -26790,14 +27104,20 @@ def crs_apply(
     ----------
     operation : str
         PROJ operation or pipeline definition.
-    x, y : float or sequence of float
-        Coordinate columns (scalars transform a single point).
-    z : float or sequence of float, optional
+    x, y : float, sequence of float or ndarray
+        Congruent arrays retain their shape. Scalars broadcast; a sequence
+        is a one-dimensional column, even when it contains one element.
+    z : float, sequence of float or ndarray, optional
         Vertical column for 3D operations.
-    t : float or sequence of float, optional
+    t : float, sequence of float or ndarray, optional
         Coordinate epoch column.
     direction : {'forward', 'inverse'}, default 'forward'
         Operation direction.
+    domain_errors : {'raise', 'mask'}
+        By default a projection-domain miss raises ``TransformError``. With
+        ``'mask'``, append a boolean scalar or array to the result: ``False``
+        marks a miss, with NaN in every corresponding coordinate. Invalid input,
+        operation selection and required grid failures are never masked.
 
     Returns
     -------
@@ -26815,9 +27135,9 @@ def crs_apply(
     CRSError
         If the operation definition is invalid.
     InvalidGeometryError
-        If coordinate columns are non-finite or differ in length.
+        If coordinate inputs are non-finite or have incompatible shapes.
     GeometryError
-        If ``direction`` is invalid.
+        If ``direction`` or ``domain_errors`` is invalid.
 
     Notes
     -----
@@ -26837,6 +27157,139 @@ def crs_apply(
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
+    x: _CrsArrayInput,
+    y: _CrsOrdinate,
+    z: None = None,
+    *,
+    t: _CrsOrdinate | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: _CrsOrdinate,
+    y: _CrsArrayInput,
+    z: None = None,
+    *,
+    t: _CrsOrdinate | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: None = None,
+    *,
+    t: _CrsArrayInput,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: _CrsArrayInput,
+    y: _CrsOrdinate,
+    z: _CrsOrdinate,
+    *,
+    t: _CrsOrdinate | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: _CrsOrdinate,
+    y: _CrsArrayInput,
+    z: _CrsOrdinate,
+    *,
+    t: _CrsOrdinate | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: _CrsArrayInput,
+    *,
+    t: _CrsOrdinate | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: _CrsOrdinate,
+    *,
+    t: _CrsArrayInput,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
     x: _FloatScalarInput,
     y: _FloatScalarInput,
     z: None = None,
@@ -26850,6 +27303,7 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
+    domain_errors: Literal['raise'] = 'raise',
 ) -> tuple[float, float]: ...
 @overload
 def crs_transform(
@@ -26868,16 +27322,17 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
+    domain_errors: Literal['raise'] = 'raise',
 ) -> tuple[float, float, float]: ...
 @overload
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
-    x: _FloatColumn1D,
-    y: FloatInput,
+    x: _CrsX,
+    y: _CrsY,
     z: None = None,
     *,
-    t: FloatInput | None = None,
+    t: _CrsT | None = None,
     area_of_interest: CrsAreaInput | None = None,
     source_epoch: _EpochInput | None = None,
     target_epoch: _EpochInput | None = None,
@@ -26886,16 +27341,36 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray]: ...
 @overload
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
-    x: FloatInput,
-    y: _FloatColumn1D,
+    x: _CrsX,
+    y: _CrsY,
+    z: _CrsZ,
+    *,
+    t: _CrsT | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+    domain_errors: Literal['raise'] = 'raise',
+) -> tuple[_CrsArray, _CrsArray, _CrsArray]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: _CrsArrayInput,
+    y: _CrsOrdinate,
     z: None = None,
     *,
-    t: FloatInput | None = None,
+    t: _CrsOrdinate | None = None,
     area_of_interest: CrsAreaInput | None = None,
     source_epoch: _EpochInput | None = None,
     target_epoch: _EpochInput | None = None,
@@ -26904,16 +27379,17 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
-    x: FloatInput,
-    y: FloatInput,
+    x: _CrsOrdinate,
+    y: _CrsArrayInput,
     z: None = None,
     *,
-    t: _FloatColumn1D,
+    t: _CrsOrdinate | None = None,
     area_of_interest: CrsAreaInput | None = None,
     source_epoch: _EpochInput | None = None,
     target_epoch: _EpochInput | None = None,
@@ -26922,16 +27398,17 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
-    x: _FloatColumn1D,
-    y: FloatInput,
-    z: FloatInput,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: None = None,
     *,
-    t: FloatInput | None = None,
+    t: _CrsArrayInput,
     area_of_interest: CrsAreaInput | None = None,
     source_epoch: _EpochInput | None = None,
     target_epoch: _EpochInput | None = None,
@@ -26940,18 +27417,17 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> tuple[
-    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
-]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
-    x: FloatInput,
-    y: _FloatColumn1D,
-    z: FloatInput,
+    x: _CrsArrayInput,
+    y: _CrsOrdinate,
+    z: _CrsOrdinate,
     *,
-    t: FloatInput | None = None,
+    t: _CrsOrdinate | None = None,
     area_of_interest: CrsAreaInput | None = None,
     source_epoch: _EpochInput | None = None,
     target_epoch: _EpochInput | None = None,
@@ -26960,18 +27436,17 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> tuple[
-    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
-]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
-    x: FloatInput,
-    y: FloatInput,
-    z: _FloatColumn1D,
+    x: _CrsOrdinate,
+    y: _CrsArrayInput,
+    z: _CrsOrdinate,
     *,
-    t: FloatInput | None = None,
+    t: _CrsOrdinate | None = None,
     area_of_interest: CrsAreaInput | None = None,
     source_epoch: _EpochInput | None = None,
     target_epoch: _EpochInput | None = None,
@@ -26980,18 +27455,17 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> tuple[
-    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
-]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
-    x: FloatInput,
-    y: FloatInput,
-    z: FloatInput,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: _CrsArrayInput,
     *,
-    t: _FloatColumn1D,
+    t: _CrsOrdinate | None = None,
     area_of_interest: CrsAreaInput | None = None,
     source_epoch: _EpochInput | None = None,
     target_epoch: _EpochInput | None = None,
@@ -27000,18 +27474,17 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> tuple[
-    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
-]: ...
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
 @overload
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
-    x: FloatInput,
-    y: FloatInput,
-    z: FloatInput | None = None,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: _CrsOrdinate,
     *,
-    t: FloatInput | None = None,
+    t: _CrsArrayInput,
     area_of_interest: CrsAreaInput | None = None,
     source_epoch: _EpochInput | None = None,
     target_epoch: _EpochInput | None = None,
@@ -27020,11 +27493,111 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: _FloatScalarInput,
+    y: _FloatScalarInput,
+    z: None = None,
+    *,
+    t: _FloatScalarInput | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+    domain_errors: Literal['mask'],
+) -> tuple[float, float, bool]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: _FloatScalarInput,
+    y: _FloatScalarInput,
+    z: _FloatScalarInput,
+    *,
+    t: _FloatScalarInput | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+    domain_errors: Literal['mask'],
+) -> tuple[float, float, float, bool]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: _CrsX,
+    y: _CrsY,
+    z: None = None,
+    *,
+    t: _CrsT | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsMask]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: _CrsX,
+    y: _CrsY,
+    z: _CrsZ,
+    *,
+    t: _CrsT | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+    domain_errors: Literal['mask'],
+) -> tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: _CrsOrdinate,
+    y: _CrsOrdinate,
+    z: _CrsOrdinate | None = None,
+    *,
+    t: _CrsOrdinate | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+    domain_errors: Literal['raise', 'mask'] = 'raise',
 ) -> (
-    tuple[float, float]
+    tuple[_CrsArray, _CrsArray]
+    | tuple[_CrsArray, _CrsArray, _CrsArray]
+    | tuple[float, float]
     | tuple[float, float, float]
-    | tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]
-    | tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]
+    | tuple[_CrsArray, _CrsArray, _CrsMask]
+    | tuple[_CrsArray, _CrsArray, _CrsArray, _CrsMask]
+    | tuple[float, float, bool]
+    | tuple[float, float, float, bool]
 ):
     """Reproject raw coordinates from one CRS to another.
 
@@ -27035,11 +27608,12 @@ def crs_transform(
     ----------
     source, target : CRS-like
         Source and target CRS-like inputs.
-    x, y : float or sequence of float
-        Coordinate columns (scalars transform a single point).
-    z : float or sequence of float, optional
+    x, y : float, sequence of float or ndarray
+        Congruent arrays retain their shape. Scalars broadcast; a sequence
+        is a one-dimensional column, even when it contains one element.
+    z : float, sequence of float or ndarray, optional
         Vertical column for 3D transforms.
-    t : float or sequence of float, optional
+    t : float, sequence of float or ndarray, optional
         Coordinate epoch column.
     area_of_interest : sequence of float, dict, or object, optional
         Area of interest guiding operation selection, as
@@ -27065,12 +27639,17 @@ def crs_transform(
     force_over : bool, optional
         Keep coordinates on the source side of the antimeridian instead of
         wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
+    domain_errors : {'raise', 'mask'}
+        By default a projection-domain miss raises ``TransformError``. With
+        ``'mask'``, append a boolean scalar or array to the result: ``False``
+        marks a miss, with NaN in every corresponding coordinate. Invalid input,
+        operation selection and required grid failures are never masked.
 
     Returns
     -------
     tuple
         Scalars in, scalars out: ``(x, y)`` or ``(x, y, z)``. Sequence or array
-        inputs return a tuple of writable 1D ``float64`` ``numpy.ndarray``
+        inputs return a tuple of writable ``float64`` ``numpy.ndarray``
         columns ``(xs, ys)`` or ``(xs, ys, zs)``, matching ``crs_apply``. The
         input epoch ``t`` is not a transformed spatial ordinate and is not
         returned (use ``crs_apply`` if you need the raw columns echoed back).
@@ -27082,9 +27661,9 @@ def crs_transform(
     TransformError
         If the transform is undefined or fails to apply.
     InvalidGeometryError
-        If coordinate columns are non-finite or differ in length.
+        If coordinate inputs are non-finite or have incompatible shapes.
     GeometryError
-        If an epoch option is invalid.
+        If an epoch option or ``domain_errors`` is invalid.
 
     See Also
     --------

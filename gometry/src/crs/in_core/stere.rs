@@ -131,9 +131,7 @@ pub(super) fn polar_stereo_to_geographic_unframed(
         std::f64::consts::FRAC_PI_2
     } else {
         phi2(rho / setup.akm1, setup.e).ok_or_else(|| {
-            GeometryErrorKind::projection_domain(
-                "coordinate is outside the polar stereographic domain",
-            )
+            GeometryErrorKind::projection("polar stereographic inverse failed to converge")
         })?
     };
 

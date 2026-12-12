@@ -11,7 +11,7 @@ use crate::crs::{
     CrsCatalogOptions, CrsComparison, CrsError, CrsInfo, CrsNameMatchOptions, CrsProjJsonOptions,
     CrsProjOptions, CrsWktOptions, Geodesic, IdentifyCandidate, OperationInfo, ProjObject,
     ProjPipeline, ProjStringVersion, RefCell, RuntimeState, TransformExecution, TransformFailure,
-    TransformOptions, UnitInfo, WktVersion, preserve_resource_error,
+    TransformOptions, UnitInfo, WktVersion,
 };
 #[cfg(test)]
 use crate::crs::{runtime, runtime_state_snapshot};
@@ -430,6 +430,8 @@ pub(super) fn with_proj_pipeline_indexed_at<R>(
         };
         let degraded = execution.diagnostic_count() > diagnostics_before;
         if degraded || replaced {
+            // PROJ disables the missing-grid diagnostic after the first
+            // attempt on a PJ. Evict so the next call gets its own grid name.
             // A reader replacement can alter file-derived coordinate metadata,
             // so a later request must recreate the native operation as well as
             // its readers. The active borrow has ended before destruction.
@@ -439,37 +441,22 @@ pub(super) fn with_proj_pipeline_indexed_at<R>(
             Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
         };
-        if degraded {
-            // PROJ disables this diagnostic after the first attempted
-            // coordinate on a PJ. Retaining that PJ would make a later call in
-            // another region repeat the first grid name. Eviction above gives
-            // the next call a coordinate-correct selection; a batch still
-            // makes one FFI call and one failed attempt total.
-            result.map_err(|failure| {
-                let message = execution.diagnostic().unwrap_or_default();
-                let error = if message.is_empty() {
-                    preserve_resource_error(failure.error, |error| {
-                        CrsError::transform(source, target, error.to_string())
-                    })
-                } else {
-                    preserve_resource_error(failure.error, |error| {
-                        CrsError::transform(source, target, format!("{error}; {message}"))
-                    })
-                };
-                TransformFailure {
-                    error,
-                    coordinate: failure.coordinate,
-                }
-            })
-        } else {
-            result.map_err(|failure| {
-                let coordinate = failure.coordinate;
-                let error = preserve_resource_error(failure.error, |error| {
-                    CrsError::transform(source, target, error.to_string())
-                });
-                TransformFailure { error, coordinate }
-            })
-        }
+        result.map_err(|failure| {
+            let diagnostic = if degraded {
+                execution.diagnostic()
+            } else {
+                None
+            };
+            TransformFailure {
+                error: CrsError::wrap_transform_with_diagnostic(
+                    source,
+                    target,
+                    failure.error,
+                    diagnostic.as_deref(),
+                ),
+                coordinate: failure.coordinate,
+            }
+        })
     })
 }
 
@@ -536,11 +523,7 @@ pub(super) fn with_proj_diagnostic_pipeline_at<R>(
             Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
         };
-        result.map_err(|error| {
-            preserve_resource_error(error, |error| {
-                CrsError::transform(source, target, error.to_string())
-            })
-        })
+        result.map_err(|error| CrsError::wrap_transform(source, target, error))
     })
 }
 
@@ -548,8 +531,8 @@ pub(super) fn with_proj_operation_at<R>(
     definition: &str,
     state: &RuntimeState,
     execution: &TransformExecution,
-    transform: impl FnOnce(&ProjPipeline) -> Result<R>,
-) -> Result<R> {
+    transform: impl FnOnce(&ProjPipeline) -> std::result::Result<R, TransformFailure>,
+) -> std::result::Result<R, TransformFailure> {
     ensure_thread_caches_current(state);
     PROJ_OPERATION_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -572,10 +555,9 @@ pub(super) fn with_proj_operation_at<R>(
         if execution.diagnostic_count() > diagnostics_before {
             cache.pop().expect("the degraded operation is the MRU tail");
         }
-        result.map_err(|error| {
-            preserve_resource_error(error, |error| {
-                CrsError::transform("coordinates", definition, error.to_string())
-            })
+        result.map_err(|failure| TransformFailure {
+            error: CrsError::wrap_transform("coordinates", definition, failure.error),
+            coordinate: failure.coordinate,
         })
     })
 }
@@ -707,6 +689,7 @@ mod tests {
             &mut y,
             crate::Zt::None,
             options,
+            None,
         )
         .unwrap();
 
@@ -718,6 +701,7 @@ mod tests {
             &mut x,
             &mut y,
             crate::Zt::None,
+            None,
         )
         .unwrap();
     }

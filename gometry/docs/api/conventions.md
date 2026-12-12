@@ -84,7 +84,9 @@ Choose the comparison that matches your intent:
 `GeometryArray == GeometryArray` compares whole arrays and returns one `bool`;
 use `equals_identical(left, right)` for an elementwise boolean mask. For
 [`CRS`][gometry.CRS], `==` compares stored definitions; use
-[`CRS.same_as`][gometry.CRS.same_as] for operational equivalence.
+[`CRS.same_as`][gometry.CRS.same_as] with `mode="equivalent"` to compare
+meaning in declared axis order, `mode="ignore_axis_order"` for horizontal X/Y
+compatibility, or `mode="exact"` for strict comparison including metadata.
 
 ## Error hierarchy
 

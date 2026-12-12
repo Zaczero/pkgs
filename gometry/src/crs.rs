@@ -137,7 +137,7 @@ use in_core::{
 };
 pub(crate) use info::{
     AngularUnit, admits_geometry_epoch, engine_info_with_state, factor_columns, factors,
-    factors_at, info, info_if_cached, info_with_state, operation_info_at,
+    factors_at, geostationary_footprint, info, info_if_cached, info_with_state, operation_info_at,
     operation_info_with_state,
 };
 pub(crate) use introspect::Confidence;
@@ -182,9 +182,9 @@ pub(crate) use space_transform::{
     binary64_cell,
 };
 pub(crate) use transform::{
-    apply_operation, coordinates_are_finite, is_wgs84_lonlat, parse_epsg, proj_transform_error,
-    transform_at, transform_bounds, transform_bounds_3d, transform_bounds_3d_many,
-    transform_bounds_many, transform_coordinates, validate_coordinate_lanes,
+    apply_operation, is_wgs84_lonlat, parse_epsg, proj_transform_error, transform_at,
+    transform_bounds, transform_bounds_3d, transform_bounds_3d_many, transform_bounds_many,
+    transform_coordinates, validate_coordinate_lanes,
 };
 pub(crate) use transformer::{
     DispatcherFallback, GridActivation, GridInterpolation, GridInverseRule, GridLookupFrame,

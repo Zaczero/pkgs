@@ -1,5 +1,5 @@
 use super::*;
-use crate::boundary::input::{f64_required_with, finite_coordinate_with};
+use crate::boundary::input::{coordinate_number, f64_required_with, finite_coordinate_with};
 use crate::boundary::reserve::map_py_items;
 
 /// How a float input is admitted: coordinates are finite values from a
@@ -20,7 +20,7 @@ impl FloatInput {
     }
 }
 
-fn not_a_float_iterable(name: &str) -> PyErr {
+pub(super) fn not_a_float_iterable(name: &str) -> PyErr {
     PyTypeError::new_err(format!(
         "{name} must be a float or an iterable of finite floats"
     ))
@@ -40,25 +40,9 @@ pub(crate) fn coordinate_scalar_named(
     name: &str,
     value: &Bound<'_, PyAny>,
 ) -> PyResult<Option<f64>> {
-    let scalar = match f64_scalar_named(name, value) {
-        Ok(scalar) => scalar,
-        Err(_error) if value.cast_exact::<PyInt>().is_ok() => {
-            return Err(InvalidGeometryError::new_err(format!(
-                "{name} must be finite"
-            )));
-        },
-        Err(error) => return Err(error),
-    };
-    let Some(value) = scalar else {
-        return Ok(None);
-    };
-    if value.is_finite() {
-        Ok(Some(value))
-    } else {
-        Err(InvalidGeometryError::new_err(format!(
-            "{name} must be finite"
-        )))
-    }
+    coordinate_number::<true>(name, value, || {
+        InvalidGeometryError::new_err(format!("{name} must be finite"))
+    })
 }
 
 /// Broadcastable numeric kwarg with a real Rust default: omission uses

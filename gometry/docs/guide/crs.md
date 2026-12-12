@@ -179,6 +179,31 @@ gometry adds `+type=crs` if omitted. For a pipeline that defines a CRS,
 include `+type=crs` explicitly. To **apply** an operation such as an affine
 transform or a pipeline, use [`gm.crs_apply`][gometry.crs_apply] instead.
 
+### Which satellite pixels see Earth?
+
+If you only need coverage, pass the projected X and Y axes directly to
+[`CRS.geostationary_footprint`][gometry.CRS.geostationary_footprint]. There is
+no need to make a meshgrid or calculate longitude and latitude. For example,
+with zero offsets and metre units, convert radian scan angles as follows:
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+import numpy as np
+
+height = 35_785_831  # metres above the ellipsoid
+satellite = gm.CRS(f"+proj=geos +ellps=WGS84 +h={height} +sweep=x")
+x = np.array([-0.12, 0.0, 0.12]) * height
+y = np.array([0.12, 0.0]) * height
+on_earth = satellite.geostationary_footprint(x, y)
+print(on_earth.tolist())  # [[False, True, False], [True, True, True]]
+```
+
+Rows follow `y` and columns follow `x`, even in reverse order. The result
+needs one byte per pixel; for large images, pass slices of `y` to process
+a strip at a time. Both sweep axes work. The mask describes the satellite
+view, not observation quality
+or whether a particular target projection can represent those pixels.
+
 ### Reinterpreting a complete Space
 
 !!! danger "A wrong CRS label changes the data's meaning"
@@ -912,11 +937,37 @@ print("local EPSG:", gm.box(20, 51, 22, 53, space=gm.Space(crs=4326, model="char
 
 ```
 
-`CRS.__eq__` is structural and compares the exact stored definition. Use
-[`same_as(..., mode="ignore_axis_order")`][gometry.CRS.same_as] when asking whether two labels are
-operationally interchangeable; authority and code are metadata queries, not
-replacement definitions. `EPSG:4326` and `OGC:CRS84` remain unequal as stored
-CRS values even though geometry operations accept their shared X/Y frame.
+`==` compares stored CRS definitions. Use [`same_as`][gometry.CRS.same_as]
+when comparing the systems that those definitions describe:
+
+- **`mode="equivalent"`** keeps the declared axis order. Use it when matching
+  raster metadata where easting followed by northing is not interchangeable
+  with northing followed by easting. Descriptive details such as the CRS name
+  may differ. Check the raster's own layout and pixel alignment separately.
+- **`mode="ignore_axis_order"`** compares horizontal frames in the X/Y order
+  used by geometry operations. `EPSG:4326` and `OGC:CRS84` match here but not
+  under `equivalent`: the first declares latitude first, the second longitude.
+- **`mode="exact"`** asks PROJ for a strict comparison including descriptive
+  details. Even a CRS and its own WKT export can differ under this test.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+radar = gm.CRS(
+    "+proj=laea +lat_0=55 +lon_0=10 +x_0=1950000 +y_0=-2100000 "
+    "+units=m +ellps=WGS84 +type=crs"
+)
+print(radar.same_as(radar.to_wkt(), mode="equivalent"))  # True
+print(gm.CRS(4326).same_as("OGC:CRS84", mode="equivalent"))  # False
+
+```
+
+`equivalent` compares CRS meaning, not numerical agreement at sample points.
+It does not round unit scales. For example, changing the degree factor in
+this WKT from `0.017453292519943295` to `0.0174532925199433` changes the
+projection parameters. The difference can be tiny over the radar grid but
+reach metres near the projection's antipode. Preserve the full factors on
+export. Authority and code are metadata queries, not replacement definitions.
 
 Per-CRS introspection lives on the object as properties — [`definition`][gometry.CRS.definition],
 [`is_geographic`][gometry.CRS.is_geographic],
@@ -972,7 +1023,7 @@ without `limit`, the catalogue returns every matching record.
 When you have loose coordinate arrays rather than geometries, transform them
 directly with [`gm.crs_transform`][gometry.crs_transform]. Like the geometry API it
 is always X/Y. Scalar inputs return an `(x, y)` or `(x, y, z)` tuple; bulk inputs
-return an `(xs, ys)` or `(xs, ys, zs)` tuple of frozen 1D `float64` NumPy arrays:
+return an `(xs, ys)` or `(xs, ys, zs)` tuple of writable `float64` NumPy arrays:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -1001,6 +1052,52 @@ source bounds sample the closed segment from `min(west, east)` to
 `max(west, east)`, and geographic target bounds return numeric extrema rather
 than a periodic cover. Identity bounds retain out-of-period longitudes in
 literal mode.
+
+### Keep the shape of a raster
+
+`crs_transform` uses **X, Y** order: longitude, latitude for a geographic CRS,
+even when the authority lists latitude first. NumPy inputs must have the same
+shape. A scalar (including a zero-dimensional array) expands to that shape;
+a length-one column is not a scalar. Reversed, sliced and zero-stride views
+are accepted. The returned arrays are writable and independent of the inputs.
+
+Use `np.meshgrid(..., copy=False)` to pass grid axes without allocating a dense
+pair of input planes. For a satellite image, pixels beyond the Earth disc are
+expected. Request `domain_errors="mask"` to keep the valid pixels:
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+import numpy as np
+
+satellite = gm.CRS("+proj=geos +ellps=WGS84 +h=35785831 +sweep=y +units=m")
+x, y = np.meshgrid([0.0, 5_500_000.0], [0.0, 1_000.0], copy=False)
+lon, lat, valid = gm.crs_transform(satellite, 4326, x, y, domain_errors="mask")
+print(valid.tolist())  # [[True, False], [True, False]]
+print(lon[valid].shape)  # (2,)
+
+```
+
+The last result is `True` on success. A projection-domain miss sets **every**
+returned coordinate at that position to `NaN`. The default, `"raise"`, stops
+on a miss. Both policies reject invalid input coordinates, bad CRS definitions,
+missing required grids and unavailable operations. `crs_apply` accepts the same
+policy for explicit operations; geometry transformations stay strict.
+
+On failure, use the exception's `code` rather than matching message text:
+
+- `outside_projection_domain`: use the mask policy for independent pixels.
+- `invalid_coordinate`: check input finiteness, latitude, axis order and units.
+- `invalid_crs`: check the source and target definitions.
+- `missing_epoch`: supply `t` or the coordinate epoch required by the source.
+- `missing_grid`: install the required transformation grid.
+- `operation_unavailable`: check accuracy, area and operation restrictions.
+- `resource_unavailable`: check the operation's resource files and search paths.
+
+Handle unclassified errors (`other` or no code) without guessing a cause.
+`coordinate_index`, when available, counts from zero in logical C order,
+not the storage order of a sliced view. Use `np.unravel_index(index, x.shape)`
+to locate a failed pixel. A geometry array's `row` identifies a geometry,
+not a pixel or vertex.
 
 ## Transformation resources
 

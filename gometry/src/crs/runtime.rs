@@ -69,8 +69,8 @@ pub(crate) fn normalize(value: &str) -> Result<std::borrow::Cow<'_, str>> {
         && !digits.contains('+')
     {
         let code = digits.parse::<u32>().map_err(|_| {
-            CrsError::invalid(
-                "invalid EPSG code: expected an unsigned 32-bit decimal code".to_owned(),
+            CrsError::InvalidDefinition(
+                "invalid EPSG code: expected an unsigned 32-bit decimal code".into(),
             )
         })?;
         if authority == "EPSG"

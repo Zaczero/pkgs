@@ -16,13 +16,13 @@ use smol_str::SmolStr;
 use crate::crs::Confidence;
 
 crate::tokens::token_enum! {
-    /// How `CRS.same_as` compares two CRS — one mutually-exclusive choice
-    /// instead of an `(exact, ignore_axis_order)` bool pair whose
-    /// `(true, true)` state was illegal and only rejected at runtime.
+    /// Comparison criteria for `CRS.same_as`.
     pub(crate) enum CrsComparison("CRS comparison mode", token = none, param = "mode") {
-        /// Equivalent ignoring geographic axis order (lon/lat vs lat/lon).
+        /// Operational X/Y frame comparison for horizontal CRS.
         IgnoreAxisOrder = "ignore_axis_order",
-        /// Strict, exact match (every detail identical).
+        /// Semantic comparison in declared axis order.
+        Equivalent = "equivalent",
+        /// Strict PROJ comparison, including descriptive details.
         Exact = "exact",
     }
 }

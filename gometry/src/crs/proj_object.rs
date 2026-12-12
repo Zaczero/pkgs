@@ -43,11 +43,14 @@ impl ProjObject {
             if message == "PROJ could not resolve CRS" && !crs.contains(':') {
                 "Invalid PROJ string syntax".clone_into(&mut message);
             }
-            return Err(CrsError::crs_create(crs, message));
+            return Err(CrsError::invalid_definition(crs, message.into()));
         };
         // SAFETY: DOC-H. The owned PJ is live on its creating thread.
         if unsafe { proj_sys::proj_is_crs(object.as_ptr()) } == 0 {
-            return Err(CrsError::crs_create(crs, "expected a CRS definition"));
+            return Err(CrsError::invalid_definition(
+                crs,
+                "expected a CRS definition".into(),
+            ));
         }
         Ok(Self { object, context })
     }

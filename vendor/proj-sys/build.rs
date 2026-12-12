@@ -61,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         workspace_root.join("patches/proj/grid_abi.in").display()
     );
     for name in [
+        "gometry_proj_geos.inc",
         "gometry_proj_pipeline.inc",
         "gometry_proj_prefix.inc",
         "gometry_proj_gridshift.inc",

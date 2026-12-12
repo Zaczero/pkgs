@@ -146,9 +146,7 @@ pub(super) fn lcc_to_geographic_unframed(
             y = -y;
         }
         let phi = phi2((rho / setup.f).powf(setup.inv_n), setup.e).ok_or_else(|| {
-            GeometryErrorKind::projection_domain(
-                "coordinate is outside the Lambert Conformal Conic domain",
-            )
+            GeometryErrorKind::projection("Lambert Conformal Conic inverse failed to converge")
         })?;
         let lam = x.atan2(y) / setup.n;
         (phi, lam)

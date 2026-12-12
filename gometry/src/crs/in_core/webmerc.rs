@@ -137,9 +137,18 @@ fn forward_latitude_radians(setup: Setup, lat_rad: f64) -> Result<f64> {
     }
     if lat_rad.abs() >= std::f64::consts::FRAC_PI_2 {
         let latitude_deg = lat_rad * RAD_TO_DEG;
-        return Err(GeometryErrorKind::projection_domain(format!(
+        let message = format!(
             "latitude {latitude_deg:e} is outside the finite Web Mercator projection domain"
-        )));
+        );
+        // A pole is a valid geographic input excluded by this projection.
+        // A latitude beyond either pole is invalid before projection.
+        if lat_rad.abs() > std::f64::consts::FRAC_PI_2 {
+            return Err(GeometryErrorKind::projection_failure(
+                crate::error::CrsReason::InvalidCoordinate,
+                message.into(),
+            ));
+        }
+        return Err(GeometryErrorKind::projection_domain(message));
     }
     let y = if lat_rad == 0.0 {
         lat_rad

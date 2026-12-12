@@ -178,8 +178,8 @@ impl ProjectionKernel for Sterea {
             }
             phi = next;
         }
-        Err(GeometryErrorKind::projection_domain(
-            "coordinate is outside the Oblique Stereographic domain",
+        Err(GeometryErrorKind::projection(
+            "Oblique Stereographic inverse failed to converge",
         ))
     }
 }

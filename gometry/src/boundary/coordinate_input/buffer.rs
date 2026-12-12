@@ -97,9 +97,13 @@ impl FloatBuffer {
     }
 
     pub(crate) fn dimensions(&self) -> usize {
+        self.shape().len()
+    }
+
+    pub(super) fn shape(&self) -> &[usize] {
         match &self.storage {
-            FloatStorage::F64(buffer) => buffer.dimensions(),
-            FloatStorage::F32(buffer) => buffer.dimensions(),
+            FloatStorage::F64(buffer) => buffer.shape(),
+            FloatStorage::F32(buffer) => buffer.shape(),
         }
     }
 

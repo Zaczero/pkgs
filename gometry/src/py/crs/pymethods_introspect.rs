@@ -1,7 +1,10 @@
+use pyo3::exceptions::PyTypeError;
+
 use crate::py::crs::{
     Bound, Py, PyAny, PyCrs, PyDict, PyResult, Python, crs, crs_factors, crs_geoid_models,
     crs_non_deprecated, crs_same, pymethods,
 };
+use crate::py::numpy::numeric_matrix;
 #[pymethods]
 impl PyCrs {
     /// Whether this CRS is geographic (lon/lat on an ellipsoid).
@@ -171,9 +174,12 @@ impl PyCrs {
     ///     The other CRS-like value to compare against.
     ///
     /// mode : str
-    ///     One of ``'ignore_axis_order'``
-    ///     (same but axis-swapped CRS count as equal), or ``'exact'``
-    ///     (strict, detail-identical match).
+    ///     ``'equivalent'`` compares CRS meaning in declared axis order,
+    ///     allowing differences such as the CRS name. It does not round unit
+    ///     factors. ``'ignore_axis_order'`` compares horizontal CRS in the X/Y
+    ///     order used by geometry operations. ``'exact'`` requests strict PROJ
+    ///     comparison, including descriptive details. Use ``==`` for stored
+    ///     definition identity.
     ///
     /// Returns
     /// -------
@@ -184,7 +190,7 @@ impl PyCrs {
     /// CRSError
     ///     If ``other`` is not a recognized CRS.
     /// GeometryError
-    ///     If ``mode`` is not ``'ignore_axis_order'`` or ``'exact'``.
+    ///     If ``mode`` is not a recognized comparison mode.
     ///
     /// Examples
     /// --------
@@ -262,6 +268,67 @@ impl PyCrs {
     #[getter]
     fn geoid_models(slf: &Bound<'_, Self>) -> PyResult<Vec<String>> {
         crs_geoid_models(slf.as_any())
+    }
+
+    /// Test a rectangular grid of geostationary pixel centers against the Earth disc.
+    ///
+    /// Pass two independent one-dimensional axes, not a meshgrid. Each ray is
+    /// tested against this CRS's sphere or ellipsoid without computing geographic
+    /// coordinates. Both sweep axes and false origins are supported. This does
+    /// not test data quality or the domain of any target CRS.
+    ///
+    /// Parameters
+    /// ----------
+    /// x, y : sequence of float
+    ///     Finite projected eastings and northings in the CRS's linear units,
+    ///     not scan angles. For metre axes with zero offsets, multiply radian
+    ///     scan angles by the satellite height above the ellipsoid in metres.
+    ///
+    /// Returns
+    /// -------
+    /// numpy.ndarray
+    ///     Writable boolean array of shape ``(len(y), len(x))``. Entry ``[j, i]``
+    ///     is true if the ray at ``(x[i], y[j])`` intersects the disc, including
+    ///     tangency as determined by the inverse projection.
+    ///
+    /// Raises
+    /// ------
+    /// CRSError
+    ///     Unless the CRS resolves to a direct 2D geostationary projection
+    ///     with east and north axes.
+    /// TypeError
+    ///     If either axis is a scalar or a multidimensional array.
+    /// InvalidGeometryError
+    ///     If an axis contains a nonfinite coordinate.
+    ///
+    /// Examples
+    /// --------
+    /// >>> import gometry as gm
+    /// >>> satellite = gm.CRS("+proj=geos +ellps=WGS84 +h=35785831 +sweep=x")
+    /// >>> satellite.geostationary_footprint([0, 6_000_000], [0]).tolist()
+    /// [[True, False]]
+    fn geostationary_footprint(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let axis = |value: &Bound<'_, PyAny>, name: &str| {
+            let input = crate::coordinate_input_with_expected(py, value, name, None, &|| {
+                format!("{name} must be finite")
+            })?;
+            if input.scalar {
+                return Err(PyTypeError::new_err(format!(
+                    "{name} must be a one-dimensional axis, not a scalar"
+                )));
+            }
+            Ok(input.values)
+        };
+        let x = axis(x, "x")?;
+        let y = axis(y, "y")?;
+        let definition = self.definition.as_str();
+        let mask = py.detach(|| crs::geostationary_footprint(definition, &x, &y))?;
+        numeric_matrix(py, mask, y.len(), x.len())
     }
 
     /// Map-projection factors (scale, distortion, Tissot, …) at a lon/lat.

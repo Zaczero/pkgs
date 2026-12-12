@@ -194,6 +194,12 @@ except gm.ParseError as e:
 
 ```
 
+Raw transforms can identify a failing coordinate rather than a geometry.
+Read `.coordinate_index` on `TransformError` or `InvalidGeometryError`; an
+index of `0` identifies the first sample, while `None` means the position is
+unknown or the operation failed during setup. Use `.code` to distinguish
+[projection-domain misses from input or configuration errors](crs.md#keep-the-shape-of-a-raster).
+
 For a row-specific `GeometryError` or `GeometryTypeError`, read `.row` directly. It counts
 missing slots and follows the order of the array you passed, even after slicing.
 For example, the wrong kind below is the point at row 2, not the first polygon:

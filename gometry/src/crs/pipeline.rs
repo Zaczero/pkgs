@@ -8,11 +8,10 @@ use super::transform::map_geographic_conversion_error;
 use crate::crs::{
     CrsError, GeometryErrorKind, OperationInfo, OwnedPj, ProjArea, ProjContext, ProjDirection,
     ProjPipeline, ProjTransformOptions, RuntimeState, TransformExecution, TransformFailure,
-    TransformOptions, coordinates_are_finite, create_crs_transform_object, cstring,
-    operation_info_from_pj, preserve_resource_error, proj_context_error_message,
-    proj_transform_error, ptr,
+    TransformOptions, create_crs_transform_object, cstring, operation_info_from_pj,
+    preserve_resource_error, proj_context_error_message, proj_transform_error, ptr,
 };
-use crate::error::{ErrorKind, Result};
+use crate::error::{CrsReason, Result};
 use crate::geographic::{GeographicFrame, Latitude};
 
 mod observations;
@@ -20,18 +19,36 @@ pub(crate) use observations::ProjectionTrace;
 #[cfg(test)]
 pub(crate) use observations::TracePass;
 
-/// Preserve PROJ's structured coordinate-domain errno while retaining its
-/// existing rendered error message for every other transform failure.
+/// Classify the failing coordinate's status, never a translated diagnostic.
 fn map_proj_transform_error(error: i32) -> crate::error::Error {
-    if error == proj_sys::PROJ_ERR_COORD_TRANSFM_OUTSIDE_PROJECTION_DOMAIN as i32 {
-        GeometryErrorKind::projection_domain(proj_transform_error(error))
-    } else if error == proj_sys::PROJ_ERR_COORD_TRANSFM_MISSING_TIME as i32 {
-        GeometryErrorKind::projection(
-            "transform requires a coordinate epoch; pass t= or source_epoch=",
-        )
-    } else {
-        GeometryErrorKind::projection(proj_transform_error(error))
+    if error == proj_sys::GOMETRY_PROJ_MISSING_GRID {
+        // The native selector established that the best operation needs an
+        // unavailable grid. Retain the original NO_OPERATION wording.
+        return GeometryErrorKind::projection_failure(
+            CrsReason::MissingGrid,
+            proj_transform_error(proj_sys::PROJ_ERR_COORD_TRANSFM_NO_OPERATION as i32),
+        );
     }
+    let reason = match u32::try_from(error).ok() {
+        Some(proj_sys::PROJ_ERR_COORD_TRANSFM_OUTSIDE_PROJECTION_DOMAIN) => {
+            return GeometryErrorKind::projection_domain(proj_transform_error(error));
+        },
+        Some(proj_sys::PROJ_ERR_COORD_TRANSFM_MISSING_TIME) => {
+            return GeometryErrorKind::projection_failure(
+                CrsReason::MissingEpoch,
+                "transform requires a coordinate epoch; pass t= or source_epoch=".into(),
+            );
+        },
+        Some(proj_sys::PROJ_ERR_COORD_TRANSFM_INVALID_COORD) => CrsReason::InvalidCoordinate,
+        Some(
+            proj_sys::PROJ_ERR_COORD_TRANSFM_NO_OPERATION | proj_sys::PROJ_ERR_OTHER_NO_INVERSE_OP,
+        ) => CrsReason::OperationUnavailable,
+        Some(proj_sys::PROJ_ERR_INVALID_OP_FILE_NOT_FOUND_OR_INVALID) => {
+            CrsReason::ResourceUnavailable
+        },
+        _ => CrsReason::Other,
+    };
+    GeometryErrorKind::projection_failure(reason, proj_transform_error(error))
 }
 
 impl ProjPipeline {
@@ -75,7 +92,7 @@ impl ProjPipeline {
         // SAFETY: non-null return is uniquely owned by the caller.
         let Some(raw) = (unsafe { OwnedPj::try_from_owned(raw) }) else {
             let message = proj_context_error_message(&context);
-            return Err(CrsError::transform_create(source, target, message));
+            return Err(CrsError::operation_unavailable(source, target, message));
         };
         // SAFETY: DOC-H. Typed context + owned raw; returns uniquely owned
         // normalized transform or null.
@@ -117,9 +134,7 @@ impl ProjPipeline {
 
     pub(crate) fn require_epoch_lane(&self) -> Result<()> {
         if self.requires_coordinate_epoch() {
-            return Err(CrsError::message(
-                "transform requires a coordinate epoch; pass epoch= or source_epoch=",
-            ));
+            return Err(CrsError::MissingEpoch.into());
         }
         Ok(())
     }
@@ -150,14 +165,7 @@ impl ProjPipeline {
             execution,
         ) {
             Ok(()) => Ok(Some((x_lane[0], y_lane[0]))),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::Geometry(GeometryErrorKind::ProjectionDomain(_))
-                ) =>
-            {
-                Ok(None)
-            },
+            Err(error) if error.is_projection_domain() => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -177,21 +185,28 @@ impl ProjPipeline {
         let transform = unsafe { proj_sys::proj_create(context.as_ptr(), definition.as_ptr()) };
         // SAFETY: non-null return is uniquely owned.
         let Some(transform) = (unsafe { OwnedPj::try_from_owned(transform) }) else {
-            let message = proj_context_error_message(&context);
-            return Err(CrsError::crs_create(
-                definition.to_string_lossy().into_owned(),
-                message,
-            ));
+            // SAFETY: this live context belongs to the failed operation on
+            // the current thread. Inspect its status before formatting text.
+            let status = unsafe { proj_sys::proj_context_errno(context.as_ptr()) };
+            let reason = if u32::try_from(status).ok()
+                == Some(proj_sys::PROJ_ERR_INVALID_OP_FILE_NOT_FOUND_OR_INVALID)
+            {
+                CrsReason::ResourceUnavailable
+            } else {
+                CrsReason::OperationUnavailable
+            };
+            return Err(CrsError::Create {
+                crs: definition.to_string_lossy().into_owned().into(),
+                message: proj_context_error_message(&context).into(),
+                reason,
+            }
+            .into());
         };
         Ok(Self { transform, context })
     }
 
-    /// Run the PROJ transform over the x/y columns plus optional z/t lanes in a
-    /// single `proj_trans_generic` call — the one FFI kernel behind the
-    /// `transform_xy`/`xyz`/`xyzt` entry points (a missing lane passes a null
-    /// pointer with zero stride/count, so PROJ ignores it).
-    /// The single PROJ batch-transform entry: equal-length x/y lanes plus
-    /// optional z/t lanes (absent lanes pass as null PROJ lanes).
+    /// Execute a strict batch with equal-length XY, optional height and an
+    /// optional epoch column or single broadcast epoch.
     pub(crate) fn transform_lanes(
         &self,
         x: &mut [f64],
@@ -220,7 +235,7 @@ impl ProjPipeline {
         trace: Option<&mut ProjectionTrace>,
     ) -> std::result::Result<(), TransformFailure> {
         validate_lane_lengths(x, y, z.as_deref(), t.as_deref())?;
-        self.transform_lanes_validated_indexed(x, y, z, t, direction, execution, trace)
+        self.transform_lanes_validated_indexed(x, y, z, t, direction, execution, trace, None)
     }
 
     /// Validate default CRS-plan source latitudes before PROJ overwrites their
@@ -254,47 +269,73 @@ impl ProjPipeline {
         source_frame: Option<GeographicFrame>,
         x: &mut [f64],
         y: &mut [f64],
-        mut z: Option<&mut [f64]>,
-        mut t: Option<&mut [f64]>,
+        z: Option<&mut [f64]>,
+        t: Option<&mut [f64]>,
         execution: &TransformExecution,
         trace: Option<&mut ProjectionTrace>,
     ) -> std::result::Result<(), TransformFailure> {
-        validate_lane_lengths(x, y, z.as_deref(), t.as_deref())?;
+        self.transform_samples_indexed(
+            source_frame,
+            x,
+            y,
+            z,
+            t,
+            ProjDirection::Forward,
+            execution,
+            trace,
+            None,
+        )
+    }
 
-        if let Some(frame) = source_frame
-            && let Some((coordinate, error)) = Latitude::first_invalid(frame, y)
-        {
-            if coordinate != 0 {
-                let prefix_t = t.as_deref_mut().map(|lane| {
-                    if lane.len() == 1 {
-                        lane
-                    } else {
-                        lane.get_mut(..coordinate)
-                            .expect("the validated T lane contains the source prefix")
-                    }
-                });
-                self.transform_lanes_validated_indexed(
-                    x.get_mut(..coordinate)
-                        .expect("the validated X lane contains the source prefix"),
-                    y.get_mut(..coordinate)
-                        .expect("the validated Y lane contains the source prefix"),
-                    z.as_deref_mut().map(|lane| {
-                        lane.get_mut(..coordinate)
-                            .expect("the validated Z lane contains the source prefix")
-                    }),
-                    prefix_t,
-                    ProjDirection::Forward,
-                    execution,
-                    trace,
-                )?;
-            }
+    /// Independent samples may opt into domain misses. All other failures,
+    /// including invalid source latitudes, still stop at the first fatal sample.
+    pub(super) fn transform_samples_indexed(
+        &self,
+        source_frame: Option<GeographicFrame>,
+        x: &mut [f64],
+        y: &mut [f64],
+        z: Option<&mut [f64]>,
+        t: Option<&mut [f64]>,
+        direction: ProjDirection,
+        execution: &TransformExecution,
+        trace: Option<&mut ProjectionTrace>,
+        valid: Option<&mut [bool]>,
+    ) -> Result<(), TransformFailure> {
+        fn prefix(lane: &mut [f64], len: usize) -> &mut [f64] {
+            lane.get_mut(..len)
+                .expect("validated column covers the admitted prefix")
+        }
+        validate_lane_lengths(x, y, z.as_deref(), t.as_deref())?;
+        if valid.as_ref().is_some_and(|mask| mask.len() != x.len()) {
+            return Err(
+                GeometryErrorKind::projection("transform validity lane length mismatch").into(),
+            );
+        }
+        let invalid = source_frame.and_then(|frame| Latitude::first_invalid(frame, y));
+        let len = invalid.as_ref().map_or(x.len(), |(index, _)| *index);
+        self.transform_lanes_validated_indexed(
+            prefix(x, len),
+            prefix(y, len),
+            z.map(|lane| prefix(lane, len)),
+            t.map(|lane| {
+                if lane.len() == 1 {
+                    lane
+                } else {
+                    prefix(lane, len)
+                }
+            }),
+            direction,
+            execution,
+            trace,
+            valid.map(|mask| mask.get_mut(..len).expect("one flag per sample")),
+        )?;
+        if let Some((index, error)) = invalid {
             return Err(TransformFailure::at(
                 map_geographic_conversion_error(error),
-                coordinate,
+                index,
             ));
         }
-
-        self.transform_lanes_validated_indexed(x, y, z, t, ProjDirection::Forward, execution, trace)
+        Ok(())
     }
 
     fn transform_lanes_validated_indexed(
@@ -306,10 +347,18 @@ impl ProjPipeline {
         direction: ProjDirection,
         execution: &TransformExecution,
         mut trace: Option<&mut ProjectionTrace>,
+        valid: Option<&mut [bool]>,
     ) -> std::result::Result<(), TransformFailure> {
         let Some((source_epoch, target_epoch)) = execution.point_motion() else {
-            return self.transform_lanes_once_indexed(x, y, z, t, direction, execution, trace);
+            return self
+                .transform_lanes_once_indexed(x, y, z, t, direction, execution, trace, valid);
         };
+        if valid.is_some() {
+            return Err(GeometryErrorKind::projection(
+                "geometry motion requires complete coordinates",
+            )
+            .into());
+        }
         let (source_epoch, target_epoch, inverse) = match direction {
             ProjDirection::Forward => (source_epoch, target_epoch, 0),
             ProjDirection::Inverse => (target_epoch, source_epoch, 1),
@@ -345,6 +394,7 @@ impl ProjPipeline {
                 direction,
                 execution,
                 trace.as_deref_mut(),
+                None,
             )
             .map_err(|failure| failure.offset_coordinate(index, end))?;
             // SAFETY: The cached PJ is live and thread-confined. Its immediately
@@ -360,8 +410,9 @@ impl ProjPipeline {
             };
             if selected_motion == 0 {
                 return Err(TransformFailure::at(
-                    GeometryErrorKind::projection(
-                        "the selected coordinate operation does not provide the requested point motion",
+                    GeometryErrorKind::projection_failure(
+                        CrsReason::OperationUnavailable,
+                        "the selected coordinate operation does not provide the requested point motion".into(),
                     ),
                     index,
                 ));
@@ -378,104 +429,80 @@ impl ProjPipeline {
         Ok(())
     }
 
-    /// Execute one native batch after its lane lengths have been admitted.
+    /// Check the status of each point before the next point can replace it.
     fn transform_lanes_once_indexed(
         &self,
         x: &mut [f64],
         y: &mut [f64],
-        mut z: Option<&mut [f64]>,
-        mut t: Option<&mut [f64]>,
+        z: Option<&mut [f64]>,
+        t: Option<&mut [f64]>,
         direction: ProjDirection,
         execution: &TransformExecution,
-        trace: Option<&mut ProjectionTrace>,
-    ) -> std::result::Result<(), TransformFailure> {
-        // The `unsafe` `proj_trans_generic` call below reads/writes each lane
-        // up to `x.len()` elements, so a length mismatch would be an
-        // out-of-bounds FFI access (UB). The caller validated these
-        // preconditions before entering this helper.
+        mut trace: Option<&mut ProjectionTrace>,
+        valid: Option<&mut [bool]>,
+    ) -> Result<(), TransformFailure> {
+        // Recheck the actual slices passed to FFI, including any prefix or
+        // single-coordinate views selected after admission.
+        validate_lane_lengths(x, y, z.as_deref(), t.as_deref())?;
         if x.is_empty() {
             return Ok(());
         }
         super::record_transform_engine(false);
         self.context.clear_diagnostic();
-        // SAFETY: DOC-LANE. The fallible checks above prove x/y/z equality and a
-        // t lane of len x or 1. All pointers come from exclusive Rust-owned f64
-        // slices and remain live for this synchronous call; null/count-zero
-        // lanes are absent. The PJ is thread-confined and PROJ cannot suspend
-        // into Python.
-        unsafe {
-            let transform = self.transform.as_ptr();
-            proj_sys::proj_errno_reset(transform);
-            let stride = std::mem::size_of::<f64>();
-            let (z_ptr, z_stride, z_count) =
-                z.as_deref_mut().map_or((ptr::null_mut(), 0, 0), |z| {
-                    (z.as_mut_ptr(), stride, z.len())
-                });
-            let (t_ptr, t_stride, t_count) =
-                t.as_deref_mut().map_or((ptr::null_mut(), 0, 0), |t| {
-                    (t.as_mut_ptr(), stride, t.len())
-                });
-            let transformed = if let Some(trace) = trace {
-                let mut selected_candidate = -1;
-                // SAFETY: The lane proof above also covers this native entry.
-                // Both stack values are exclusively borrowed until the call
-                // returns; the callback only copies inert observation fields.
-                // Native registration is restored before either borrow ends.
-                let count = proj_sys::gometry_proj_trans_generic_staged(
-                    transform,
-                    direction.to_proj(),
-                    x.as_mut_ptr(),
-                    stride,
-                    x.len(),
-                    y.as_mut_ptr(),
-                    stride,
-                    y.len(),
-                    z_ptr,
-                    z_stride,
-                    z_count,
-                    t_ptr,
-                    t_stride,
-                    t_count,
-                    &raw mut selected_candidate,
-                    Some(observations::capture_stage),
-                    ptr::from_mut(trace).cast(),
-                );
-                trace.record_selection(selected_candidate);
-                count
-            } else {
-                proj_sys::proj_trans_generic(
-                    transform,
-                    direction.to_proj(),
-                    x.as_mut_ptr(),
-                    stride,
-                    x.len(),
-                    y.as_mut_ptr(),
-                    stride,
-                    y.len(),
-                    z_ptr,
-                    z_stride,
-                    z_count,
-                    t_ptr,
-                    t_stride,
-                    t_count,
+        let mut selected = -1;
+        let mut error = 0;
+        let data: *mut std::ffi::c_void = trace
+            .as_deref_mut()
+            .map_or(ptr::null_mut(), |trace| ptr::from_mut(trace).cast());
+        let observer: proj_sys::StageObserver =
+            (!data.is_null()).then_some(observations::capture_stage);
+        let nt = t.as_ref().map_or(0, |lane| lane.len());
+        let validity = match valid {
+            None => ptr::null_mut(),
+            Some(mask) if mask.len() == x.len() => mask.as_mut_ptr().cast::<u8>(),
+            Some(_) => {
+                return Err(GeometryErrorKind::projection(
+                    "transform validity lane length mismatch",
                 )
-            };
-            let result = if transformed == x.len()
-                && coordinates_are_finite(x, y, z.as_deref(), t.as_deref())
-            {
-                Ok(())
-            } else {
-                let error = proj_sys::proj_errno(transform);
-                let coordinate = first_nonfinite_coordinate(x, y, z.as_deref(), t.as_deref());
-                Err(TransformFailure {
-                    error: map_proj_transform_error(error),
-                    coordinate,
-                })
-            };
-            if let Some(message) = self.context.take_diagnostic() {
-                execution.record_diagnostic(message);
-            }
-            result
+                .into());
+            },
+        };
+        // SAFETY: DOC-LANE. The callers validated equal X/Y/Z lengths; T is
+        // absent, a single broadcast slot, or the same length. All lanes and
+        // out-parameters are disjoint exclusive borrows. The optional bool
+        // lane is one byte per sample; native code writes only 0 or 1.
+        // The PJ is exclusively borrowed on this thread. Observer state lives
+        // through this synchronous call, which removes it before returning.
+        let processed = unsafe {
+            proj_sys::gometry_proj_trans_batch(
+                self.transform.as_ptr(),
+                direction.to_proj(),
+                x.len(),
+                x.as_mut_ptr(),
+                y.as_mut_ptr(),
+                z.map_or(ptr::null_mut(), <[f64]>::as_mut_ptr),
+                t.map_or(ptr::null_mut(), <[f64]>::as_mut_ptr),
+                nt,
+                validity,
+                &raw mut error,
+                &raw mut selected,
+                observer,
+                data,
+            )
+        };
+        if let Some(trace) = trace {
+            trace.record_selection(selected);
+        }
+        if let Some(message) = self.context.take_diagnostic() {
+            execution.record_diagnostic(message);
+        }
+        if processed == x.len() {
+            Ok(())
+        } else {
+            Err(TransformFailure {
+                error: map_proj_transform_error(error),
+                coordinate: (processed < x.len()).then_some(processed),
+            })
         }
     }
 
@@ -622,27 +649,10 @@ fn validate_lane_lengths(
     Ok(())
 }
 
-#[expect(
-    clippy::indexing_slicing,
-    reason = "the FFI entry checks equal X/Y/Z lengths and T is either equal-length or explicitly broadcast from its first element"
-)]
-fn first_nonfinite_coordinate(
-    x: &[f64],
-    y: &[f64],
-    z: Option<&[f64]>,
-    t: Option<&[f64]>,
-) -> Option<usize> {
-    (0..x.len()).find(|&index| {
-        !x[index].is_finite()
-            || !y[index].is_finite()
-            || z.is_some_and(|z| !z[index].is_finite())
-            || t.is_some_and(|t| !t[if t.len() == 1 { 0 } else { index }].is_finite())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorKind;
 
     const SPHERICAL_TM_RADIUS: f64 = 6_371_007.0;
     const SPHERICAL_TM_DEFINITION: &str = "+proj=tmerc +R=6371007 +lon_0=0 +lat_0=0.05 +k=1";

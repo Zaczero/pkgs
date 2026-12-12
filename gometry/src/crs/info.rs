@@ -14,7 +14,7 @@ use crate::crs::{
     normalize_pair, preserve_resource_error, proj_context_error_message, runtime_state_snapshot,
     with_proj_context_at, with_proj_diagnostic_pipeline_at, with_proj_pipeline_at,
 };
-use crate::error::Result;
+use crate::error::{ResourceError, Result};
 use crate::geometry::column_all_finite;
 
 #[derive(Clone, Copy)]
@@ -95,6 +95,78 @@ pub(crate) fn admits_geometry_epoch(value: &str) -> Result<bool> {
 
 pub(crate) fn admits_geometry_epoch_with_state(value: &str, state: &RuntimeState) -> Result<bool> {
     Ok(info_with_state(value, state)?.admits_geometry_epoch)
+}
+
+/// Evaluate only the source projection's ray intersection, never a transformation
+/// into an arbitrary target. The cached base definition preserves unnamed datums.
+pub(crate) fn geostationary_footprint(source: &str, x: &[f64], y: &[f64]) -> Result<Vec<bool>> {
+    let state = runtime_state_snapshot()?;
+    let info = info_with_state(source, &state)?;
+    let unsupported = || {
+        CrsError::invalid(
+            "geostationary_footprint requires a 2D geostationary CRS with east and north axes and a direct inverse to its geographic base",
+        )
+    };
+    let base = info
+        .geodetic_crs
+        .as_ref()
+        .filter(|_| info.kind == "projected" && info.axes.len() == 2)
+        .and_then(|base| base.definition.as_deref())
+        .ok_or_else(unsupported)?;
+    with_proj_pipeline_at(
+        &info.definition,
+        base,
+        &TransformOptions::default(),
+        &state,
+        &TransformExecution::default(),
+        |pipeline| {
+            // Validate the resolved pipeline before reserving a Cartesian
+            // product. The empty grid performs only the native stage walk.
+            let evaluate = |xs: &[f64], ys: &[f64], mask: &mut Vec<bool>| {
+                let len = xs
+                    .len()
+                    .checked_mul(ys.len())
+                    .filter(|&n| n <= mask.capacity())
+                    .ok_or(ResourceError::SizeOverflow)?;
+                // SAFETY: DOC-H. The cache lends a live operation exclusively on
+                // this thread. Inputs are live and disjoint from the checked
+                // output. Success writes exactly len bytes with 0 or 1, legal
+                // bool values. Empty grids dereference no pointers. A failure
+                // never publishes partially initialized memory.
+                unsafe {
+                    match proj_sys::gometry_proj_geos_footprint(
+                        pipeline.transform.as_ptr(),
+                        xs.as_ptr(),
+                        xs.len(),
+                        ys.as_ptr(),
+                        ys.len(),
+                        mask.as_mut_ptr().cast(),
+                    ) {
+                        1 => {
+                            mask.set_len(len);
+                            Ok(())
+                        },
+                        0 => Err(unsupported()),
+                        _ => Err(CrsError::invalid(
+                            "failed to evaluate the geostationary footprint",
+                        )),
+                    }
+                }
+            };
+            let mut mask = Vec::new();
+            evaluate(&[], &[], &mut mask)?;
+            if !x.is_empty() && !y.is_empty() {
+                let len = x
+                    .len()
+                    .checked_mul(y.len())
+                    .filter(|&n| isize::try_from(n).is_ok())
+                    .ok_or(ResourceError::SizeOverflow)?;
+                mask.reserve_exact(len);
+                evaluate(x, y, &mut mask)?;
+            }
+            Ok(mask)
+        },
+    )
 }
 
 pub(crate) fn factors(
@@ -744,6 +816,7 @@ mod tests {
                     &mut y,
                     crate::Zt::None,
                     TransformOptions::default(),
+                    None,
                 )
                 .unwrap();
                 assert_eq!(x[0].to_bits(), expected_x.to_bits(), "{source}");
@@ -758,6 +831,7 @@ mod tests {
                     &mut inverse_y,
                     crate::Zt::None,
                     TransformOptions::default(),
+                    None,
                 )
                 .unwrap();
                 assert_close(inverse_x[0], 100.0, 4.0 * f64::EPSILON * 100.0);
@@ -786,6 +860,7 @@ mod tests {
                 &mut y,
                 crate::Zt::None,
                 TransformOptions::default(),
+                None,
             )
             .unwrap();
             assert_close(
@@ -812,6 +887,7 @@ mod tests {
             &mut y,
             crate::Zt::None,
             TransformOptions::default(),
+            None,
         )
         .unwrap();
         assert_close(
@@ -837,6 +913,7 @@ mod tests {
                 &mut y,
                 crate::Zt::None,
                 TransformOptions::default(),
+                None,
             )
             .unwrap();
             assert_eq!(x[0].to_bits(), offset.to_bits());
