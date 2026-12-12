@@ -21,9 +21,12 @@ def test_traditional_proj_text_agrees_for_metadata_and_transforms() -> None:
     target = gm.Space(crs=projection)
     assert target.crs == explicit
     assert explicit.is_projected
-    assert gm.crs_transform(4326, projection, -100, 40) == (0.0, 0.0)
+    origin = gm.crs_transform(4326, projection, -100, 40)
+    # Fused arithmetic in PROJ can leave sub-nanometre northing at the origin.
+    assert origin == pytest.approx((0.0, 0.0), abs=1e-9)
+    assert origin == gm.crs_transform(4326, explicit, -100, 40)
     point = gm.Point(-100, 40, space=gm.Space(crs=4326)).to_space_vertices(target)
-    assert (point.x, point.y) == (0.0, 0.0)
+    assert (point.x, point.y) == origin
 
     xs, ys = gm.crs_transform(4326, projection, [-100, -99], [40, 41])
     lon, lat = gm.crs_transform(projection, 'datum=WGS84 proj=longlat', xs, ys)
