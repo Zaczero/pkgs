@@ -1302,6 +1302,7 @@ def inspect_wheel(
     members: dict[str, Any] | None = None,
     expected_python_members: Mapping[str, str] | None = None,
     expected_prepared_inputs: Mapping[str, str] | None = None,
+    benchmark_input: bool = False,
 ) -> dict[str, Any]:
     extension_suffixes = ('.so', '.pyd', '.dylib')
     with zipfile.ZipFile(path) as wheel:
@@ -1354,12 +1355,22 @@ def inspect_wheel(
     misplaced = {
         name for name in names if PurePosixPath(name).name in license_members
     } - set(license_members.values())
-    if misplaced:
+    if missing_licenses := sorted(set(license_members.values()) - names):
+        raise AssertionError(f'wheel missing dist-info licenses: {missing_licenses}')
+    # Historical benchmark baselines also shipped a complete set at the
+    # archive root. Accept those exact copies only, never on a new build.
+    if misplaced and not (
+        benchmark_input
+        and misplaced == license_members.keys()
+        and all(
+            inspected['members'][name]['sha256']
+            == inspected['members'][member]['sha256']
+            for name, member in license_members.items()
+        )
+    ):
         raise AssertionError(
             f'wheel licenses outside dist-info/licenses: {sorted(misplaced)}'
         )
-    if missing_licenses := sorted(set(license_members.values()) - names):
-        raise AssertionError(f'wheel missing dist-info licenses: {missing_licenses}')
     try:
         third_party_text = payloads[license_members['LICENSE-THIRD-PARTY.md']].decode(
             'utf-8'

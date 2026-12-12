@@ -1189,18 +1189,32 @@ def test_record_inspection_hashes_members_and_retains_only_needed_payloads(
     assert 'fixture-1.dist-info/RECORD' not in result['payloads']
 
 
-def test_wheel_licenses_belong_only_to_dist_info(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize('benchmark_input', [False, True])
+@pytest.mark.parametrize(
+    'root_layout', ['identical', 'different', 'incomplete', 'nested']
+)
+def test_only_benchmark_inputs_allow_identical_historical_license_copies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    benchmark_input: bool,
+    root_layout: str,
 ) -> None:
     licenses = {
         'LICENSE-APACHE.md': b'apache\n',
         'LICENSE-MIT.md': b'mit\n',
         'LICENSE-THIRD-PARTY.md': b'third-party\n',
     }
+    copies = licenses.copy()
+    if root_layout == 'different':
+        copies['LICENSE-MIT.md'] = b'other\n'
+    elif root_layout == 'incomplete':
+        del copies['LICENSE-MIT.md']
+    elif root_layout == 'nested':
+        copies['gometry/LICENSE-MIT.md'] = copies.pop('LICENSE-MIT.md')
     wheel = _quality_wheel(
         tmp_path,
         version='1.0.0',
-        python_members={'gometry/_lib.pyi': b'', 'gometry/py.typed': b'', **licenses},
+        python_members={'gometry/_lib.pyi': b'', 'gometry/py.typed': b'', **copies},
         licenses=licenses,
         extension_payload=b'fixture',
     )
@@ -1208,12 +1222,22 @@ def test_wheel_licenses_belong_only_to_dist_info(
     expected = {
         name: hashlib.sha256(data).hexdigest() for name, data in licenses.items()
     }
-    with pytest.raises(
-        AssertionError, match='wheel licenses outside dist-info/licenses'
-    ):
+
+    def inspect() -> None:
         artifact_content.inspect_wheel(
-            wheel, release=False, expected_prepared_inputs=expected
+            wheel,
+            release=False,
+            expected_prepared_inputs=expected,
+            benchmark_input=benchmark_input,
         )
+
+    if benchmark_input and root_layout == 'identical':
+        inspect()
+    else:
+        with pytest.raises(
+            AssertionError, match='wheel licenses outside dist-info/licenses'
+        ):
+            inspect()
 
 
 def test_absolute_build_paths_are_allowed_only_in_dev_wheels(

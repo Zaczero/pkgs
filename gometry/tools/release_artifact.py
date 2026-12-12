@@ -538,6 +538,7 @@ def match_benchmark_receipt(
         wheel_inspection = inspect_wheel(
             expected_wheel_path,
             release=expected_profile != 'dev',
+            benchmark_input=receipt.get('kind') == 'wheel',
             expected_python_members=expected_python_members,
         )
         extension_members = wheel_inspection['extension_members']

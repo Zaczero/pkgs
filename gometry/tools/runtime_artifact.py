@@ -418,6 +418,7 @@ def inspect_runtime_inputs(
         wheel_inspection = inspect_wheel(
             expected_wheel,
             release=profile != 'dev',
+            benchmark_input=benchmark_wheel_receipt,
             expected_python_members=None if quality_receipt else python_members,
             expected_prepared_inputs=(
                 receipt['prepared_inputs']['files']
