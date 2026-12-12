@@ -717,7 +717,6 @@ def _elf_dynamic_facts(payload: bytes, artifact: Path) -> dict[str, Any]:
                 raise AssertionError(
                     f'{artifact} native ELF version-need chain has trailing data'
                 )
-    versions = sorted(versions)
     if libc == 'musl' and versions:
         raise AssertionError(
             f'{artifact} musl ELF contains GNU libc version references'
@@ -734,7 +733,7 @@ def _elf_dynamic_facts(payload: bytes, artifact: Path) -> dict[str, Any]:
         'architecture': architecture,
         'libc': libc,
         'needed': sorted(needed),
-        'glibc_versions': versions,
+        'glibc_versions': sorted(versions),
     }
 
 
@@ -1249,7 +1248,11 @@ def inspect_wheel_members(wheel: ZipFile) -> dict[str, Any]:
                 raise AssertionError(f'wheel RECORD hash is malformed: {name}')
             record_hasher = _record_hash(algorithm, encoded_digest, name)
             expected_digest = encoded_digest
-        sha256 = record_hasher if algorithm == 'sha256' else hashlib.sha256()
+        sha256 = (
+            record_hasher
+            if record_hasher is not None and algorithm == 'sha256'
+            else hashlib.sha256()
+        )
         should_retain = is_text_member(name) or _is_native_library_member(name)
         chunks: list[bytes] | None = [] if should_retain else None
         actual_size = 0

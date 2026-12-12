@@ -388,32 +388,32 @@ def _rewrite_sdist(
     if source_date_epoch is not None and not source_date_epoch.isdecimal():
         raise AssertionError(f'invalid SOURCE_DATE_EPOCH: {source_date_epoch!r}')
     archive_mode = stat.S_IMODE(sdist.stat().st_mode)
-    with tarfile.open(sdist, 'r:gz') as source:
-        members = source.getmembers()
-        names = {member.name for member in members}
-        updates = {
-            f'{archive_root}/{name}': payload
-            for name, payload in (replacements or {}).items()
-        }
-        for name in updates:
-            if (
-                sum(member.name == name for member in members) != 1
-                or not source.getmember(name).isfile()
-            ):
-                raise AssertionError(f'sdist has no unique regular file: {name}')
-        duplicates = names & additions.keys()
-        if duplicates:
-            raise AssertionError(
-                f'Maturin already included root-owned sdist inputs: {sorted(duplicates)[:20]}'
-            )
-        with tempfile.NamedTemporaryFile(
-            prefix=f'.{sdist.name}.',
-            suffix='.tmp',
-            dir=sdist.parent,
-            delete=False,
-        ) as temporary:
-            temporary_path = Path(temporary.name)
-        try:
+    with tempfile.NamedTemporaryFile(
+        prefix=f'.{sdist.name}.',
+        suffix='.tmp',
+        dir=sdist.parent,
+        delete=False,
+    ) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        with tarfile.open(sdist, 'r:gz') as source:
+            members = source.getmembers()
+            names = {member.name for member in members}
+            updates = {
+                f'{archive_root}/{name}': payload
+                for name, payload in (replacements or {}).items()
+            }
+            for name in updates:
+                if (
+                    sum(member.name == name for member in members) != 1
+                    or not source.getmember(name).isfile()
+                ):
+                    raise AssertionError(f'sdist has no unique regular file: {name}')
+            duplicates = names & additions.keys()
+            if duplicates:
+                raise AssertionError(
+                    f'Maturin already included root-owned sdist inputs: {sorted(duplicates)[:20]}'
+                )
             with tarfile.open(
                 temporary_path, 'w:gz', format=tarfile.PAX_FORMAT
             ) as output:
@@ -441,11 +441,12 @@ def _rewrite_sdist(
                     member.gname = ''
                     with path.open('rb') as stream:
                         output.addfile(member, stream)
-            os.chmod(temporary_path, archive_mode)
-            os.replace(temporary_path, sdist)
-        except BaseException:
-            temporary_path.unlink(missing_ok=True)
-            raise
+        # On Windows the input must be closed before replacing its path.
+        os.chmod(temporary_path, archive_mode)
+        os.replace(temporary_path, sdist)
+    except BaseException:
+        temporary_path.unlink(missing_ok=True)
+        raise
 
 
 def _prepare_source_outputs(root: Path = ROOT) -> dict[str, str]:
@@ -857,20 +858,22 @@ def inspect_sdist(
             f'sdist Maturin config duplicates root release policy: {forbidden}'
         )
     channels = []
-    for member in (
+    for toolchain_path in (
         f'{root}/rust-toolchain.toml',
         f'{root}/gometry/rust-toolchain.toml',
     ):
         try:
-            toolchain = tomllib.loads(text_members[member])
+            toolchain = tomllib.loads(text_members[toolchain_path])
         except tomllib.TOMLDecodeError as error:
             raise AssertionError(
-                f'sdist toolchain file is invalid: {member}'
+                f'sdist toolchain file is invalid: {toolchain_path}'
             ) from error
         section = toolchain.get('toolchain')
         channel = section.get('channel') if isinstance(section, dict) else None
         if not isinstance(channel, str) or not channel:
-            raise AssertionError(f'sdist toolchain file has no channel: {member}')
+            raise AssertionError(
+                f'sdist toolchain file has no channel: {toolchain_path}'
+            )
         channels.append(channel)
     if channels[0] != channels[1]:
         raise AssertionError(
@@ -1028,9 +1031,11 @@ def _metadata_external_tuples(
         tuple[str, str, str], set[tuple[str, str, str | None, str | None]]
     ] = {}
     for record in preimage:
-        name, version, source, _checksum = record
-        if source is not None:
-            by_identity.setdefault((name, version, source), set()).add(record)
+        locked_name, locked_version, locked_source, _checksum = record
+        if locked_source is not None:
+            by_identity.setdefault(
+                (locked_name, locked_version, locked_source), set()
+            ).add(record)
     resolved: set[tuple[str, str, str | None, str | None]] = set()
     for package in packages:
         if not isinstance(package, dict):
