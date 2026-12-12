@@ -110,21 +110,11 @@ pub(super) fn bind_grid<C: RegionSource>(
             if cover.minx() > cover.maxx() || cover.miny() > cover.maxy() {
                 return Ok(None);
             }
-            let Some(local) = partition
-                .coordinate_request()
-                .forward_grid_partition(cover, input)?
-            else {
+            let Some(images) = partition.guard_images(cover, input)? else {
                 return Ok(None);
             };
-            if !local.complete
-                || local.lookup.identity() != partition.lookup.identity()
-                || local.lookup.direction() != partition.lookup.direction()
-                || local.lookup.candidate() != partition.lookup.candidate()
-            {
-                return Ok(None);
-            }
             let mut maximum: Option<ExactRational> = None;
-            for bound in local.cells.iter().filter(|bound| bound.reader == reader) {
+            for bound in images.iter().filter(|bound| bound.reader == reader) {
                 let Some(error) = bank_accuracy::squared_error(
                     position,
                     bound,

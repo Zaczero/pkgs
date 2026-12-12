@@ -67,6 +67,30 @@ impl<'map, 'request> ForwardGridPartition<'map, 'request> {
         self.lookup.request()
     }
 
+    /// Re-evaluate the image of a smaller one-sided guard under the SAME
+    /// lookup. The enclosing partition already owns all interface proofs;
+    /// the guard needs only conditional bounds, never a new sewing decision.
+    pub(crate) fn guard_images(
+        &self,
+        cover: Bounds,
+        input: Point,
+    ) -> Result<Option<Vec<ForwardGridCell>>> {
+        let Some(local) =
+            self.coordinate_request()
+                .grid_window(cover, input, GridDemand::Images)?
+        else {
+            return Ok(None);
+        };
+        if !local.complete
+            || local.lookup.identity() != self.lookup.identity()
+            || local.lookup.direction() != self.lookup.direction()
+            || local.lookup.candidate() != self.lookup.candidate()
+        {
+            return Ok(None);
+        }
+        Ok(Some(local.cells))
+    }
+
     /// Qualify the actual retained source-input products on one XY bank.
     ///
     /// Working products retain native open-stratum ownership rather than
@@ -469,6 +493,13 @@ struct RawCell {
     traces: Option<WindowTraces>,
 }
 
+/// Only a source partition can request comparisons across adjacent readers.
+#[derive(Clone, Copy)]
+enum GridDemand {
+    Interfaces,
+    Images,
+}
+
 impl<'request> SpaceCoordinateRequest<'request> {
     /// Inspect a fixed, single-forward-grid map with resolved affine outer portions.
     ///
@@ -481,6 +512,15 @@ impl<'request> SpaceCoordinateRequest<'request> {
         bounds: Bounds,
         seed: Point,
     ) -> Result<Option<ForwardGridPartition<'_, 'request>>> {
+        self.grid_window(bounds, seed, GridDemand::Interfaces)
+    }
+
+    fn grid_window(
+        &self,
+        bounds: Bounds,
+        seed: Point,
+        demand: GridDemand,
+    ) -> Result<Option<ForwardGridPartition<'_, 'request>>> {
         if self.is_coordinate_identity()
             || self.in_core_operation().is_some()
             || !self.can_observe_subdivision_source(seed)?
@@ -488,7 +528,7 @@ impl<'request> SpaceCoordinateRequest<'request> {
             return Ok(None);
         }
         let observation = self.observe_sample(seed)?;
-        self.forward_grid_partition_observed(bounds, seed, &observation)
+        StageProgram::capture(self)?.grid_window_observed(bounds, seed, &observation, demand)
     }
 
     /// Inspect source strata from one authentic execution, even if its final XY failed.
@@ -504,17 +544,23 @@ impl<'request> SpaceCoordinateRequest<'request> {
         seed: Point,
         observation: &CoordinateObservation<'map, 'request, Outcome>,
     ) -> Result<Option<ForwardGridPartition<'map, 'request>>> {
-        StageProgram::capture(self)?.forward_grid_partition_observed(bounds, seed, observation)
+        StageProgram::capture(self)?.grid_window_observed(
+            bounds,
+            seed,
+            observation,
+            GridDemand::Interfaces,
+        )
     }
 }
 
 impl<'map, 'request> StageProgram<'map, 'request> {
     /// Reuse this exact captured program and the authentic observed source seed.
-    pub(super) fn forward_grid_partition_observed<Outcome>(
+    fn grid_window_observed<Outcome>(
         &self,
         bounds: Bounds,
         seed: Point,
         observation: &CoordinateObservation<'map, 'request, Outcome>,
+        demand: GridDemand,
     ) -> Result<Option<ForwardGridPartition<'map, 'request>>> {
         let request = self.request;
         if self.receipt != request.selection_policy_receipt() {
@@ -666,8 +712,13 @@ impl<'map, 'request> StageProgram<'map, 'request> {
                     native_open & 0b11
                 };
                 let field = horizontal_field(&support);
-                let mut traces = WindowTraces::new();
-                let traces = traces.include(&support)?.then_some(traces);
+                let traces = match demand {
+                    GridDemand::Interfaces => {
+                        let mut traces = WindowTraces::new();
+                        traces.include(&support)?.then_some(traces)
+                    },
+                    GridDemand::Images => None,
+                };
                 let image = field.as_ref().map(|field| {
                     let [x, y] = field.value;
                     let [offset_x, offset_y] = relation.offset;
