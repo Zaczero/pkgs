@@ -26644,7 +26644,7 @@ def crs_transform(
     target: CrsInput,
     x: _FloatColumn1D,
     y: FloatInput,
-    z: FloatInput | None = None,
+    z: None = None,
     *,
     t: FloatInput | None = None,
     area_of_interest: CrsAreaInput | None = None,
@@ -26655,14 +26655,14 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> npt.NDArray[np.float64]: ...
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
 @overload
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
     x: FloatInput,
     y: _FloatColumn1D,
-    z: FloatInput | None = None,
+    z: None = None,
     *,
     t: FloatInput | None = None,
     area_of_interest: CrsAreaInput | None = None,
@@ -26673,7 +26673,65 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> npt.NDArray[np.float64]: ...
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: FloatInput,
+    y: FloatInput,
+    z: None = None,
+    *,
+    t: _FloatColumn1D,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: _FloatColumn1D,
+    y: FloatInput,
+    z: FloatInput,
+    *,
+    t: FloatInput | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+) -> tuple[
+    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+]: ...
+@overload
+def crs_transform(
+    source: CrsInput,
+    target: CrsInput,
+    x: FloatInput,
+    y: _FloatColumn1D,
+    z: FloatInput,
+    *,
+    t: FloatInput | None = None,
+    area_of_interest: CrsAreaInput | None = None,
+    source_epoch: _EpochInput | None = None,
+    target_epoch: _EpochInput | None = None,
+    authority: str | None = None,
+    accuracy: float | None = None,
+    allow_ballpark: bool | None = None,
+    only_best: bool | None = None,
+    force_over: bool = False,
+) -> tuple[
+    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+]: ...
 @overload
 def crs_transform(
     source: CrsInput,
@@ -26691,14 +26749,16 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> npt.NDArray[np.float64]: ...
+) -> tuple[
+    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+]: ...
 @overload
 def crs_transform(
     source: CrsInput,
     target: CrsInput,
     x: FloatInput,
     y: FloatInput,
-    z: FloatInput | None = None,
+    z: FloatInput,
     *,
     t: _FloatColumn1D,
     area_of_interest: CrsAreaInput | None = None,
@@ -26709,7 +26769,9 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> npt.NDArray[np.float64]: ...
+) -> tuple[
+    npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+]: ...
 @overload
 def crs_transform(
     source: CrsInput,
@@ -26727,7 +26789,12 @@ def crs_transform(
     allow_ballpark: bool | None = None,
     only_best: bool | None = None,
     force_over: bool = False,
-) -> tuple[float, float] | tuple[float, float, float] | npt.NDArray[np.float64]:
+) -> (
+    tuple[float, float]
+    | tuple[float, float, float]
+    | tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]
+    | tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]
+):
     """Reproject raw coordinates from one CRS to another.
 
     For geometries use ``to_space``; this is

@@ -1805,10 +1805,29 @@ if TYPE_CHECKING:
     coordinate_column_1d: np.ndarray[tuple[int], np.dtype[np.float64]] = np.array(
         [1.0, 2.0], dtype=np.float64
     )
-    reveal_type(gm.crs_transform(4326, 3857, 1.0, 2.0, None, t=2020.0))
-    reveal_type(gm.crs_transform(4326, 3857, coordinate_column_1d, 2.0))
-    reveal_type(gm.crs_transform(4326, 3857, 1.0, 2.0, coordinate_column_1d))
-    reveal_type(gm.crs_transform(4326, 3857, 1.0, 2.0, t=coordinate_column_1d))
+    assert_type(
+        gm.crs_transform(4326, 3857, 1.0, 2.0, None, t=2020.0), tuple[float, float]
+    )
+    assert_type(
+        gm.crs_transform(4326, 3857, coordinate_column_1d, 2.0),
+        tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
+    )
+    assert_type(
+        gm.crs_transform(4326, 3857, 1.0, [2.0], 3.0),
+        tuple[
+            npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+        ],
+    )
+    assert_type(
+        gm.crs_transform(4326, 3857, 1.0, 2.0, coordinate_column_1d),
+        tuple[
+            npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
+        ],
+    )
+    assert_type(
+        gm.crs_transform(4326, 3857, 1.0, 2.0, t=coordinate_column_1d),
+        tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
+    )
     reveal_type(gm.crs_apply('+proj=noop', 1.0, 2.0))
     reveal_type(gm.crs_apply('+proj=noop', 1.0, 2.0, 3.0))
     reveal_type(gm.crs_apply('+proj=noop', 1.0, 2.0, t=2020.0))
