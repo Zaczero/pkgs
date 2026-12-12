@@ -50,6 +50,7 @@ from runtime_artifact import (
     SMOKE_EXPECTED_TARGET_ENV,
     SMOKE_EXPECTED_VERSION_ENV,
     SMOKE_GRID_ENV,
+    installed_member_path,
 )
 from source_artifact import (
     _verify_locked_sdist,
@@ -248,7 +249,9 @@ def smoke_installed(*, expected_source_manifest: Path | None = None) -> None:
             expected_source_manifest=expected_source_manifest,
         )
         member = _installed_smoke_extension_member()
-        extension = Path(importlib.metadata.distribution('gometry').locate_file(member))
+        extension = installed_member_path(
+            importlib.metadata.distribution('gometry'), member
+        )
         env = _smoke_environment(
             extension_member=member,
             extension_sha256=sha256_file(extension),
@@ -477,16 +480,21 @@ def match_benchmark_receipt(
         if not isinstance(raw_wheel, Mapping) or root is None:
             raise AssertionError('quality benchmark subject has malformed wheel paths')
         expected_wheel_path = (root.parent / str(raw_wheel.get('path'))).resolve()
-        expected_python_members = source.get('python_members')
+        if python_members != raw_receipt.get('python_members'):
+            raise AssertionError('quality Python overlay differs from its receipt')
+        expected_python_members = None
         expected_profile = raw_receipt.get('build', {}).get('profile')
-        wheel_items = receipt.get('wheels')
     else:
         expected_wheel_path = (
             Path(subject_path).resolve().parent / str(binding_wheel.get('filename'))
         ).resolve()
         expected_python_members = source.get('python_members')
+        if not isinstance(expected_python_members, Mapping) or dict(
+            python_members
+        ) != dict(expected_python_members):
+            raise AssertionError('admitted Python members differ from release wheel')
         expected_profile = RELEASE_PROFILE
-        wheel_items = receipt.get('wheels')
+    wheel_items = receipt.get('wheels')
     if runtime_binding.get('profile') != expected_profile:
         raise AssertionError('benchmark runtime profile differs from receipt')
     if not isinstance(wheel_items, list):
@@ -522,21 +530,15 @@ def match_benchmark_receipt(
             'benchmark wheel archive bytes differ from selected receipt'
         )
     expected_member = item.get('extension_member')
-    if expected_member != binding_wheel.get('extension_member'):
+    if not isinstance(expected_member, str) or expected_member != binding_wheel.get(
+        'extension_member'
+    ):
         raise AssertionError('benchmark wheel member differs from selected receipt')
-    profile = expected_profile
-    if receipt.get('kind') == 'quality':
-        if python_members != raw_receipt.get('python_members'):
-            raise AssertionError('quality Python overlay differs from its receipt')
-    elif dict(python_members) != dict(expected_python_members):
-        raise AssertionError('admitted Python members differ from release wheel')
     if verify_archive:
         wheel_inspection = inspect_wheel(
             expected_wheel_path,
-            release=profile != 'dev',
-            expected_python_members=(
-                expected_python_members if receipt.get('kind') != 'quality' else None
-            ),
+            release=expected_profile != 'dev',
+            expected_python_members=expected_python_members,
         )
         extension_members = wheel_inspection['extension_members']
         if (

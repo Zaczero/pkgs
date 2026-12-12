@@ -5,13 +5,14 @@ from __future__ import annotations
 import importlib.metadata
 import importlib.util
 import json
+import os
 import platform
 import sys
 import sysconfig
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path, PurePosixPath
 from types import ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from _artifact_common import (
     HEX_DIGEST,
@@ -145,7 +146,7 @@ class RuntimeAdmission:
     python_members: dict[str, str]
     interpreter: dict[str, Any]
     target_policy: dict[str, Any]
-    distribution: Any
+    distribution: importlib.metadata.Distribution
     distribution_version: str
     distribution_metadata_sha256: str
     distribution_files: frozenset[str] | None
@@ -177,6 +178,15 @@ def admission_record(admission: RuntimeAdmission) -> dict[str, Any]:
     )
 
 
+def _metadata_field(
+    metadata: importlib.metadata.PackageMetadata, key: str
+) -> str | None:
+    # Python 3.11's PackageMetadata protocol doesn't require get().
+    if key not in metadata:
+        return None
+    return metadata[key]
+
+
 def admitted_runtime_inputs(record: Mapping[str, Any]) -> RuntimeAdmission:
     """Bind digest-admitted run evidence to this worker's distribution."""
     values = dict(record)
@@ -199,7 +209,7 @@ def admitted_runtime_inputs(record: Mapping[str, Any]) -> RuntimeAdmission:
     distributions = [
         item
         for item in importlib.metadata.distributions(path=[str(package_root)])
-        if str(item.metadata.get('Name', '')).lower() == 'gometry'
+        if str(_metadata_field(item.metadata, 'Name')).lower() == 'gometry'
     ]
     if len(distributions) != 1:
         raise AssertionError('admitted package has no unique gometry distribution')
@@ -277,7 +287,17 @@ def _validate_resident_module_files(
                 )
 
 
-def _preparation_mismatch(kind: Any, message: str) -> None:
+def installed_member_path(
+    distribution: importlib.metadata.Distribution, member: str
+) -> Path:
+    """Require a filesystem path, not a virtual member such as a zip entry."""
+    path = distribution.locate_file(member)
+    if not isinstance(path, str | os.PathLike):
+        raise TypeError(f'installed member has no filesystem path: {member}')
+    return Path(path)
+
+
+def _preparation_mismatch(kind: Any, message: str) -> NoReturn:
     if kind == 'gometry-quality-runtime':
         raise QualityPreparationRequired(message)
     raise AssertionError(message)
@@ -298,12 +318,17 @@ def inspect_runtime_inputs(
         receipt = read_quality_receipt(root)
     else:
         receipt = dict(build_receipt)
-    build = receipt.get('build')
-    source = receipt.get('source')
-    wheel_record = receipt.get('wheel')
-    if not all(isinstance(value, dict) for value in (build, source, wheel_record)):
-        raise AssertionError('runtime receipt lacks build, source or wheel identity')
-    kind = receipt.get('kind')
+    match receipt:
+        case {
+            'build': dict() as build,
+            'source': dict() as source,
+            'wheel': dict() as wheel_record,
+        }:
+            kind = receipt.get('kind')
+        case _:
+            raise AssertionError(
+                'runtime receipt lacks build, source or wheel identity'
+            )
     quality_receipt = kind == 'gometry-quality-runtime'
     sanitizer_receipt = kind == 'gometry-sanitizer-runtime'
     benchmark_wheel_receipt = kind == 'gometry-benchmark-wheel'
@@ -440,13 +465,14 @@ def inspect_runtime_inputs(
             raise AssertionError('installed wheel extension differs from its receipt')
     else:
         extension_member = wheel_record.get('extension_member')
-        extension_digest = wheel_record.get('extension_sha256')
+        receipt_digest = wheel_record.get('extension_sha256')
         if (
             not isinstance(extension_member, str)
-            or not isinstance(extension_digest, str)
-            or HEX_DIGEST.fullmatch(extension_digest) is None
+            or not isinstance(receipt_digest, str)
+            or HEX_DIGEST.fullmatch(receipt_digest) is None
         ):
             raise AssertionError('runtime receipt has a malformed extension identity')
+        extension_digest = receipt_digest
 
     try:
         if package_root is None:
@@ -457,7 +483,7 @@ def inspect_runtime_inputs(
                 for candidate in importlib.metadata.distributions(
                     path=[str(package_root)]
                 )
-                if str(candidate.metadata.get('Name', '')).lower() == 'gometry'
+                if str(_metadata_field(candidate.metadata, 'Name')).lower() == 'gometry'
             ]
             if len(matches) != 1:
                 _preparation_mismatch(
@@ -468,8 +494,8 @@ def inspect_runtime_inputs(
     except importlib.metadata.PackageNotFoundError as error:
         _preparation_mismatch(kind, f'gometry distribution is unavailable: {error}')
     metadata = distribution.metadata
-    distribution_name = metadata.get('Name')
-    distribution_version = metadata.get('Version')
+    distribution_name = _metadata_field(metadata, 'Name')
+    distribution_version = _metadata_field(metadata, 'Version')
     if (
         not isinstance(distribution_name, str)
         or distribution_name.lower() != 'gometry'
@@ -481,7 +507,7 @@ def inspect_runtime_inputs(
     if not isinstance(distribution_metadata, str):
         raise TypeError('gometry distribution METADATA is unreadable')
     distribution_metadata_sha256 = _sha256_bytes(distribution_metadata.encode('utf-8'))
-    facade_path = Path(distribution.locate_file('gometry/__init__.py')).resolve()
+    facade_path = installed_member_path(distribution, 'gometry/__init__.py').resolve()
     if not facade_path.is_file():
         _preparation_mismatch(kind, 'gometry distribution has no installed facade file')
     package_dir = facade_path.parent
@@ -495,7 +521,7 @@ def inspect_runtime_inputs(
         _preparation_mismatch(
             kind, 'installed Python package differs from its member identity'
         )
-    extension_path = Path(distribution.locate_file(extension_member)).resolve()
+    extension_path = installed_member_path(distribution, extension_member).resolve()
     if not extension_path.is_file():
         _preparation_mismatch(kind, 'gometry native extension is not installed')
     try:
@@ -547,8 +573,8 @@ def inspect_runtime_inputs(
         if (
             _sha256_bytes(wheel_inspection['payloads'][metadata_member])
             != distribution_metadata_sha256
-            or distribution.locate_file(metadata_member).resolve().parent
-            != distribution.locate_file(wheel_member).resolve().parent
+            or installed_member_path(distribution, metadata_member).resolve().parent
+            != installed_member_path(distribution, wheel_member).resolve().parent
         ):
             _preparation_mismatch(
                 kind, 'gometry dist-info differs from the selected wheel'
@@ -562,7 +588,7 @@ def inspect_runtime_inputs(
                 continue
             if quality_receipt and member_name in wheel_inspection['python_members']:
                 continue
-            installed_path = Path(distribution.locate_file(member_name))
+            installed_path = installed_member_path(distribution, member_name)
             if not installed_path.is_file():
                 _preparation_mismatch(
                     kind,
@@ -743,9 +769,9 @@ def verify_runtime_completion(
         not isinstance(metadata, str)
         or _sha256_bytes(metadata.encode('utf-8'))
         != admission.distribution_metadata_sha256
-        or Path(distribution.locate_file('gometry/__init__.py')).resolve()
+        or installed_member_path(distribution, 'gometry/__init__.py').resolve()
         != admission.facade_path
-        or Path(distribution.locate_file(admission.extension_member)).resolve()
+        or installed_member_path(distribution, admission.extension_member).resolve()
         != admission.extension_path
     ):
         raise AssertionError(
@@ -786,7 +812,7 @@ def verify_runtime_completion(
                 or member == admission.extension_member
             ):
                 continue
-            installed_path = Path(distribution.locate_file(member))
+            installed_path = installed_member_path(distribution, member)
             if (
                 not installed_path.is_file()
                 or sha256_file(installed_path) != expected_digest
@@ -916,11 +942,11 @@ def verify_admitted_runtime(
         'target_arch': expected_raw_arch,
         **expected_profile,
     }
-    for name, expected in expected_info.items():
-        if build_info.get(name) != expected:
+    for field_name, expected in expected_info.items():
+        if build_info.get(field_name) != expected:
             raise AssertionError(
-                f'native build-info {name} mismatch: '
-                f'{build_info.get(name)!r} != {expected!r}'
+                f'native build-info {field_name} mismatch: '
+                f'{build_info.get(field_name)!r} != {expected!r}'
             )
     if not isinstance(build_info.get('target_features'), str):
         raise TypeError('native build-info target features are malformed')
@@ -929,8 +955,8 @@ def verify_admitted_runtime(
 
     wheel = admission.wheel
     metadata = distribution.metadata
-    name = metadata.get('Name')
-    version = metadata.get('Version')
+    name = _metadata_field(metadata, 'Name')
+    version = _metadata_field(metadata, 'Version')
     if (
         not isinstance(name, str)
         or name.lower() != 'gometry'
@@ -945,9 +971,9 @@ def verify_admitted_runtime(
     if distribution_metadata_sha256 != admission.distribution_metadata_sha256:
         raise AssertionError('gometry distribution metadata changed after admission')
     if (
-        distribution.locate_file('gometry/__init__.py').resolve()
+        installed_member_path(distribution, 'gometry/__init__.py').resolve()
         != admission.facade_path
-        or distribution.locate_file(admission.extension_member).resolve()
+        or installed_member_path(distribution, admission.extension_member).resolve()
         != admission.extension_path
     ):
         raise AssertionError('gometry distribution ownership changed after admission')
@@ -987,7 +1013,7 @@ def verify_admitted_runtime(
                 or member == admission.extension_member
             ):
                 continue
-            installed_path = Path(distribution.locate_file(member))
+            installed_path = installed_member_path(distribution, member)
             if (
                 not installed_path.is_file()
                 or sha256_file(installed_path) != expected_digest

@@ -168,8 +168,8 @@ def _sha256_bytes(value: bytes) -> str:
 def _maturin_command(root: Path = _PROJECT_ROOT) -> list[str]:
     version = _maturin_requirement(root).split('==', maxsplit=1)[1]
     candidates = [Path(sys.executable).with_name('maturin')]
-    if executable := shutil.which('maturin'):
-        candidates.append(Path(executable))
+    if on_path := shutil.which('maturin'):
+        candidates.append(Path(on_path))
     for executable in candidates:
         if not executable.is_file():
             continue

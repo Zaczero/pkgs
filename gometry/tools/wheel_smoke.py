@@ -42,11 +42,9 @@ if TYPE_CHECKING:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description=__doc__,
-        allow_abbrev=False,
-        **({'color': False} if sys.version_info >= (3, 14) else {}),
-    )
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    if sys.version_info >= (3, 14):
+        parser.color = False
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         '--inspect',
