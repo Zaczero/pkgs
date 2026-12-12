@@ -168,6 +168,27 @@ print((road.snap_to_grid(1) & track.snap_to_grid(1)).is_empty)
 print(gm.intersection(road, track, grid_size=1))
 ```
 
+**A containing clip box does not guarantee an unchanged polygon.** Even on
+integer coordinates, fixed-grid overlay can reroute a narrow boundary near
+another vertex. `snap_to_grid(1)` rounds the input vertices; `repair=True`
+requests repair on that grid. Fixed-grid overlay reconstructs both inputs
+together. It can differ from either snapping the polygon alone or clipping
+first and snapping the result.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+strip = gm.Polygon([(0, 0), (5, 1), (4, 1)])
+tile = gm.box(-1, -1, 6, 2)
+print(strip.is_valid, gm.covers(tile, strip))
+print(strip.snap_to_grid(1, repair=True))
+print(gm.intersection(strip, tile, grid_size=1))
+```
+
+To preserve contained features in Planar clipping, return the original polygon
+when `gm.covers(tile, strip)` is true. If all rows must follow the same
+fixed-grid overlay rules, clip contained polygons too.
+
 Spacing and `origin` use XY coordinate units, not meters unless the coordinates do. The result keeps its Space but does not impose the grid on later operations. Operators remain grid-free; use the named aggregate or `dissolve` when all inputs or all members of a group must be reconstructed together.
 
 When geographic overlay output closes across a pole, it closes over the pole
@@ -722,7 +743,8 @@ Space uses Cartesian distance and Spherical Space uses great-circle distance.
 for Spherical Space and changes the accuracy scale, not the spherical diagram.
 Chart Space is unsupported for these site diagrams and raises with an explicit
 conversion path. Earcut and constrained triangulation retain their source Space
-and edge model.
+and edge model. For a valid polygon with a hole touching its shell at one
+point, use `method='constrained'`: Earcut requires separate rings.
 
 [`voronoi`][gometry.Geometry.voronoi] returns cells; pass `output='edges'` for
 the internal Voronoi edges, which exclude the clip region's exterior boundary.

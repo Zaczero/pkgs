@@ -98,6 +98,17 @@ pub(crate) fn earcut_polygon_with_ids(
         return Ok(());
     }
 
+    // A point contact can fail either the first-vertex test or the later
+    // segment test. Only distinguish valid contacts from crossings on failure.
+    let hole_error = |error| {
+        if matches!(crate::geometry::polygon_is_valid(polygon), Ok(true)) {
+            GeometryErrorKind::triangulation(
+                "Earcut does not support touching rings; use method='constrained'",
+            )
+        } else {
+            error
+        }
+    };
     let mut holes = Vec::with_capacity(polygon.holes().len());
     let mut hole_ids = Vec::with_capacity(polygon.holes().len());
     for (hole_index, hole) in polygon.holes().enumerate() {
@@ -110,11 +121,11 @@ pub(crate) fn earcut_polygon_with_ids(
         if hole.len() < 3 || open_point_cycle_winding(&hole).is_degenerate() {
             return Err(GeometryErrorKind::triangulation("polygon hole degenerates"));
         }
-        validate_hole_inside_shell(&ring, &hole)?;
+        validate_hole_inside_shell(&ring, &hole).map_err(hole_error)?;
         holes.push(hole);
         hole_ids.push(ids);
     }
-    validate_hole_interactions(&ring, &holes)?;
+    validate_hole_interactions(&ring, &holes).map_err(hole_error)?;
     eliminate_holes_with_ids(&mut ring, &mut ring_ids, &holes, &hole_ids, next_occurrence)?;
     drop((holes, hole_ids));
     earcut_linked_ring_with_ids(&ring, &ring_ids, emit)

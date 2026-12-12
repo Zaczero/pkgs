@@ -94,9 +94,33 @@ def test_auto_accepts_a_hole_touching_the_shell_at_one_vertex() -> None:
     polygon = gm.Polygon(
         [(0, 0), (6, 0), (6, 6), (0, 6)], holes=[[(0, 0), (1, 2), (2, 1)]]
     )
-    with pytest.raises(gm.GeometryError):
+    with pytest.raises(gm.InvalidGeometryError, match="method='constrained'"):
         polygon.triangle_mesh(method='earcut')
     assert polygon.triangle_mesh().triangles.shape == (5, 3)
+
+
+@pytest.mark.parametrize('hole', [[(6, 3), (4, 2), (4, 4)], [(0, 3), (2, 4), (2, 2)]])
+def test_earcut_recommends_constrained_for_valid_ring_contact(
+    hole: list[tuple[int, int]],
+) -> None:
+    polygon = gm.Polygon([(0, 0), (6, 0), (6, 6), (0, 6)], holes=[hole])
+    assert polygon.is_valid
+    rows = gm.GeometryArray([None, polygon])
+    for source in (polygon, rows):
+        with pytest.raises(gm.InvalidGeometryError, match="method='constrained'"):
+            source.triangulate(method='earcut')
+        with pytest.raises(
+            gm.InvalidGeometryError, match="method='constrained'"
+        ) as caught:
+            source.triangle_mesh(method='earcut')
+        if source is rows:
+            assert caught.value.row == 1
+    assert len(polygon.triangulate(method='constrained')) == 6
+    assert rows.triangle_mesh(method='constrained').triangle_offsets.tolist() == [
+        0,
+        0,
+        6,
+    ]
 
 
 def test_empty_mesh_keeps_matrix_dimensions() -> None:
