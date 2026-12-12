@@ -156,7 +156,8 @@ an attribute does not apply. Catch `RepresentabilityError` to read `.code` and
 | [`expected`][gometry.GeometryTypeError.expected] / [`got`][gometry.GeometryTypeError.got] | [`GeometryTypeError`][gometry.GeometryTypeError] | Required and received geometry kinds |
 | [`source`][gometry.TransformError.source] / [`target`][gometry.TransformError.target] | [`TransformError`][gometry.TransformError] | Source and target CRS of a failed transform |
 | [`operation`][gometry.ResourceLimitError.operation] / [`operation`][gometry.InvalidGeometryError.operation] | `ResourceLimitError`; `InvalidGeometryError` (empty sequence or invalid coverage) | Operation associated with the failure |
-| [`row`][gometry.InvalidGeometryError.row] / [`path`][gometry.InvalidGeometryError.path] | [`InvalidGeometryError`][gometry.InvalidGeometryError] (require) | Failing array row and structural path |
+| [`row`][gometry.GeometryError.row] / [`row`][gometry.GeometryTypeError.row] | `GeometryError` and its subclasses; `GeometryTypeError` | Zero-based logical array row, when known |
+| [`path`][gometry.InvalidGeometryError.path] | [`InvalidGeometryError`][gometry.InvalidGeometryError] (require) | Structural path to the failing geometry |
 | [`code`][gometry.InvalidGeometryError.code] / [`detail`][gometry.InvalidGeometryError.detail] | [`InvalidGeometryError`][gometry.InvalidGeometryError] (require) | Open-string validity issue code and human-readable issue detail |
 | [`location`][gometry.InvalidGeometryError.location] | [`InvalidGeometryError`][gometry.InvalidGeometryError] (require) | Coordinate witness for the validity issue; quotient-topology issues choose a canonical coordinate of their contact set deterministically by minimum latitude then longitude |
 | [`crs`][gometry.CRSError.crs] | [`CRSError`][gometry.CRSError] | CRS involved in a unit/authority mismatch |
@@ -190,6 +191,21 @@ try:
 except gm.ParseError as e:
     print(e)
     print(e.__notes__[0])
+
+```
+
+For a row-specific `GeometryError` or `GeometryTypeError`, read `.row` directly. It counts
+missing slots and follows the order of the array you passed, even after slicing.
+For example, the wrong kind below is the point at row 2, not the first polygon:
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+rows = gm.GeometryArray([gm.box(0, 0, 1, 1), None, gm.Point(2, 2)])
+try:
+    rows.triangulate(method='earcut')
+except gm.GeometryTypeError as e:
+    print(e.row, e.got)
 
 ```
 

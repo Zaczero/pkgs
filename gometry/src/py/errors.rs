@@ -19,13 +19,31 @@ use pyo3::types::PyString;
 use pyo3::{create_exception, ffi};
 
 use crate::error::{BatchError, Error, ErrorKind, ResourceError};
+use crate::geometry::GeometryErrorKind as G;
 use crate::{Crs, ValidationIssue};
 
 impl From<BatchError> for PyErr {
     fn from(error: BatchError) -> Self {
         match error {
             BatchError::Batch(error) => error.into(),
-            BatchError::Row { row, error } => crate::note_array_row(error.into(), row),
+            BatchError::Row { row, error } => {
+                // Precision failures own their address, including an explicit
+                // absence of a row for scalar or group-level obstructions.
+                let has_address = matches!(
+                    error.kind(),
+                    ErrorKind::Geometry(G::PrecisionIncompatible { .. })
+                );
+                let err = Self::from(error);
+                Python::attach(|py| {
+                    if !has_address
+                        && (err.is_instance_of::<GeometryError>(py)
+                            || err.is_instance_of::<GeometryTypeError>(py))
+                    {
+                        drop(err.value(py).setattr("row", row));
+                    }
+                });
+                crate::note_array_row(err, row)
+            },
         }
     }
 }
@@ -129,9 +147,8 @@ pub(crate) fn note_scalar_geometry_type_got(err: PyErr, geom: &crate::PyGeometry
     note_geometry_type_got(err, geom.shape.shape().geometry_type())
 }
 
-/// Populate `GeometryTypeError.got` from a `PyGeometryArray` receiver using
-/// the error's `.row` attribute when present (or the first present row when
-/// the error applies to a homogeneous array).
+/// Use the failing logical row's kind. A batch-wide failure can only name
+/// a kind if all present rows agree.
 pub(crate) fn note_array_geometry_type_got(err: PyErr, array: &crate::PyGeometryArray) -> PyErr {
     Python::attach(|py| {
         if !err.is_instance_of::<GeometryTypeError>(py) {
@@ -147,16 +164,16 @@ pub(crate) fn note_array_geometry_type_got(err: PyErr, array: &crate::PyGeometry
             .ok()
             .and_then(|attr| attr.extract::<usize>().ok());
         let mut rows = array.row_operation();
-        let kind = row_index
-            .and_then(|idx| rows.present_row_at(idx))
-            .map(|row| row.row().kind().geometry_type())
-            .or_else(|| {
-                (0..array.len())
-                    .find_map(|idx| rows.present_row_at(idx))
-                    .map(|row| row.row().kind().geometry_type())
-            });
+        let kind = if let Some(idx) = row_index {
+            rows.present_row_at(idx).map(|row| row.row().kind())
+        } else {
+            let mut kinds = rows.present_rows().map(|row| row.row().kind());
+            kinds.next().filter(|first| {
+                array.storage().uniform_kind().is_some() || kinds.all(|kind| kind == *first)
+            })
+        };
         if let Some(kind) = kind {
-            drop(value.setattr("got", kind));
+            drop(value.setattr("got", kind.geometry_type()));
         }
     });
     err
@@ -436,7 +453,6 @@ impl From<Error> for PyErr {
     fn from(error: Error) -> Self {
         use crate::FrameError as F;
         use crate::crs::CrsError as C;
-        use crate::geometry::GeometryErrorKind as G;
         if let Some(resource) = native_resource(&error) {
             drop(error);
             return resource.into_py_err();
@@ -500,10 +516,10 @@ impl From<Error> for PyErr {
                     "LineString or single-line MultiLineString",
                 ),
                 G::SinglePolygonRequired => geometry_type_err_with_expected(message, "Polygon"),
-                G::CurveOrSurfaceUnsupported { operation, .. }
-                | G::CurveGeodesicUnsupported { operation, .. }
-                | G::ArcDistortion { operation, .. } => with_attrs(
-                    geometry_type_err_with_expected(message, "a simple-feature geometry"),
+                G::CurveOrSurfaceUnsupported { operation, kind }
+                | G::CurveGeodesicUnsupported { operation, kind }
+                | G::ArcDistortion { operation, kind } => with_attrs(
+                    geometry_type_err_with(message, "a simple-feature geometry", Some(kind)),
                     &[("operation", Attr::Str(operation))],
                 ),
                 // Invalid parameter values → the generic GeometryError (the
@@ -743,6 +759,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let geometry_type = py.get_type::<GeometryTypeError>();
     geometry_type.setattr("expected", py.None())?;
     geometry_type.setattr("got", py.None())?;
+    geometry_type.setattr("row", py.None())?;
     let mismatch = py.get_type::<CRSMismatchError>();
     mismatch.setattr("field", py.None())?;
     mismatch.setattr("left", py.None())?;

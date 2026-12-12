@@ -450,11 +450,18 @@ impl PreparedIndexQuery {
         distance: Option<DwithinDistance>,
         selection: MetricSelection,
         unit: Option<DistanceUnit>,
-    ) -> Result<Self> {
+    ) -> crate::error::BatchResult<Self> {
         if predicate.is_some() {
             array.reject_curves("spatial index query")?;
         }
-        Self::for_space(index, &array.frame, predicate, distance, selection, unit)
+        Ok(Self::for_space(
+            index,
+            &array.frame,
+            predicate,
+            distance,
+            selection,
+            unit,
+        )?)
     }
 
     fn for_space(

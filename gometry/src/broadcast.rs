@@ -114,10 +114,9 @@ impl<T, I: Iterator<Item = Result<T, crate::error::Error>>> CollectRows<T> for I
     }
 }
 
-/// The boundary adapter for [`CollectRows`]: convert the failing row's
-/// error and attach its note.
-pub(crate) fn rows_err((row, error): (usize, crate::error::Error)) -> PyErr {
-    crate::note_array_row(error.into(), row)
+/// Project [`CollectRows`] failures with the same row context as native batches.
+pub(crate) fn rows_err(failure: (usize, crate::error::Error)) -> PyErr {
+    crate::error::BatchError::from(failure).into()
 }
 
 pub(crate) fn mask_missing<T: Copy>(

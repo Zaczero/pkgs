@@ -25,23 +25,19 @@ use crate::{DistanceUnit, PyGeometry, PyGeometryArray, Typed};
 /// reach only the operations defined on them.
 fn admit_scalar(op: Operation, geometry: &PyGeometry) -> Result<()> {
     admit_source_model(op, &geometry.frame)?;
-    admit_curves(op, || geometry.shape.extended_kind())
+    if !op.admits_curves() {
+        geometry.reject_curves(op.name())?;
+    }
+    Ok(())
 }
 
 /// Admit every row of an array under the rules of [`admit_scalar`].
-fn admit_array(op: Operation, array: &PyGeometryArray) -> Result<()> {
+fn admit_array(op: Operation, array: &PyGeometryArray) -> crate::error::BatchResult<()> {
     admit_source_model(op, &array.frame)?;
-    admit_curves(op, || array.extended_kind())
-}
-
-fn admit_curves(
-    op: Operation,
-    kind: impl FnOnce() -> Option<crate::geometry::GeometryKind>,
-) -> Result<()> {
-    if op.admits_curves() {
-        return Ok(());
+    if !op.admits_curves() {
+        array.reject_curves(op.name())?;
     }
-    crate::geometry::GeometryErrorKind::reject_curves(kind(), op.name())
+    Ok(())
 }
 
 /// Admit model-specific construction domains before scalar or packed dispatch.

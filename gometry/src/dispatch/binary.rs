@@ -215,13 +215,11 @@ impl<'a> RelationshipAdmission<'a> {
 
 /// No binary operation is defined on curves and surfaces; `linearize` converts them.
 fn reject_curves(input: GeometryInput<'_>, operation: &str) -> PyResult<()> {
-    let kind = match input {
-        GeometryInput::One(geometry) => geometry.shape.extended_kind(),
-        GeometryInput::Many(array) => array.extended_kind(),
-    };
-    Ok(crate::geometry::GeometryErrorKind::reject_curves(
-        kind, operation,
-    )?)
+    match input {
+        GeometryInput::One(geometry) => geometry.reject_curves(operation)?,
+        GeometryInput::Many(array) => array.reject_curves(operation)?,
+    }
+    Ok(())
 }
 
 /// Classify relationship operands once before row-local curve-model admission.

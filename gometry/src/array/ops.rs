@@ -221,8 +221,19 @@ fn geographic_mesh_groups_budgeted(
 impl PyGeometryArray {
     /// Reject an array holding a curve or surface before an operation defined only on simple
     /// features. The error names `operation` and `linearize()` as the remedy.
-    pub(crate) fn reject_curves(&self, operation: &str) -> crate::error::Result<()> {
-        crate::geometry::GeometryErrorKind::reject_curves(self.extended_kind(), operation)
+    pub(crate) fn reject_curves(&self, operation: &str) -> crate::error::BatchResult<()> {
+        if matches!(self.storage(), GeometryArrayStorage::Mixed(_)) {
+            for row in self.row_operation().present_rows() {
+                if let Some(kind) = row.row().extended_kind() {
+                    return Err((
+                        row.logical(),
+                        geometry::GeometryErrorKind::curve_or_surface(operation, kind),
+                    )
+                        .into());
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn to_wkt_impl(

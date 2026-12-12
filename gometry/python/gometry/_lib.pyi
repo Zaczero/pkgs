@@ -411,7 +411,7 @@ class GeometryError(ValueError):
     operation: str | None
     """Operation name for a structured operation error, including precision incompatibility."""
     row: int | None
-    """Zero-based logical array row for a precision incompatibility, when applicable."""
+    """Zero-based logical row for an array failure, when known (else ``None``)."""
     group: int | None
     """Zero-based dissolve group in first-present key order for a precision incompatibility."""
     param: str | None
@@ -425,7 +425,7 @@ class InvalidGeometryError(GeometryError):
     operation: str | None
     """The operation for an empty-sequence or invalid-coverage error (else ``None``)."""
     row: int | None
-    """The failing array row, for row-wise validation (else ``None``)."""
+    """Zero-based logical row for an array failure, when known (else ``None``)."""
     path: str | None
     """Structural path to the first validity issue (else ``None``)."""
     code: str | None
@@ -446,6 +446,8 @@ class GeometryTypeError(TypeError):
     """The expected geometry kind, for wrong-kind errors (else ``None``)."""
     got: str | None
     """The received geometry kind when known (else ``None``)."""
+    row: int | None
+    """Zero-based logical row for an array failure, when known (else ``None``)."""
 
 class RepresentabilityError(OverflowError):
     """An exact geometric result cannot be represented in binary64."""

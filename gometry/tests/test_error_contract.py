@@ -30,6 +30,61 @@ def test_wrong_geometry_kind_raises_type_error(op) -> None:
         op()
 
 
+@pytest.mark.parametrize('method', ['earcut', 'constrained'])
+def test_triangulation_reports_the_wrong_kind_at_the_logical_row(method) -> None:
+    point = gm.Point(2, 2)
+    rows = gm.GeometryArray([point, None, gm.box(0, 0, 1, 1)])[::-1]
+    with pytest.raises(gm.GeometryTypeError) as caught:
+        rows.triangulate(method=method)
+    error = caught.value
+    assert error.expected == 'Polygon or MultiPolygon'
+    assert error.got == 'Point'
+    assert error.row == 2
+    assert error.__notes__ == ['while processing array element 2']
+
+    with pytest.raises(gm.GeometryTypeError) as scalar:
+        point.triangulate(method=method)
+    assert scalar.value.got == 'Point'
+    assert scalar.value.row is None
+
+
+def test_curve_admission_keeps_its_remedy_and_logical_row() -> None:
+    arc = gm.from_wkt('CIRCULARSTRING(0 0,1 1,2 0)')
+    rows = gm.GeometryArray([arc, None, gm.box(0, 0, 2, 2)])[::-1]
+    with pytest.raises(gm.GeometryTypeError, match='linearize') as scalar:
+        arc.triangulate(method='earcut')
+    assert scalar.value.got == 'CircularString'
+    assert scalar.value.row is None
+    with pytest.raises(gm.GeometryTypeError, match='linearize') as array:
+        rows.triangulate(method='constrained')
+    assert array.value.got == 'CircularString'
+    assert array.value.row == 2
+    with pytest.raises(gm.GeometryTypeError, match='linearize') as overlay:
+        gm.intersection(gm.Point(0, 0), rows)
+    assert overlay.value.got == 'CircularString'
+    assert overlay.value.row == 2
+
+
+def test_earcut_reports_the_row_of_a_touching_hole() -> None:
+    touching = gm.Polygon(
+        [(0, 0), (10, 0), (10, 10), (0, 10)], holes=[[(0, 5), (2, 6), (2, 4)]]
+    )
+    assert touching.is_valid
+    rows = gm.GeometryArray([gm.box(0, 0, 1, 1), None, touching])
+    with pytest.raises(gm.InvalidGeometryError) as caught:
+        rows.triangulate(method='earcut')
+    assert caught.value.row == 2
+    assert caught.value.__notes__ == ['while processing array element 2']
+
+
+def test_offset_curve_reports_the_failing_geometry_not_the_first() -> None:
+    rows = gm.GeometryArray([gm.LineString([(0, 0), (1, 1)]), gm.Point(2, 2)])
+    with pytest.raises(gm.GeometryTypeError) as caught:
+        rows.offset_curve(1)
+    assert caught.value.got == 'Point'
+    assert caught.value.row == 1
+
+
 @pytest.mark.parametrize('value', [gm.Point(0, 0), gm.LineString([(0, 0), (1, 1)])])
 @pytest.mark.parametrize('distance', [float('nan'), float('inf')])
 def test_invalid_values_stay_value_error(value, distance) -> None:
