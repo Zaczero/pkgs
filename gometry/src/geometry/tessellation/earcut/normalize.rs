@@ -109,83 +109,62 @@ fn strip_collinear_vertices_with_ids(
     if let Some(identities) = identities.as_deref() {
         debug_assert_eq!(vertices.len(), identities.len());
     }
-    let source_identities = identities.as_deref_mut().map(std::mem::take);
     let is_collinear = |a: Point, b: Point, c: Point| -> bool {
         orientation(a, b, c) == Orientation::Collinear && point_on_segment(b, a, c)
     };
-    // O(n) single pass with a write-head stack (was an O(n²) `Vec::remove`
-    // loop — quadratic for densified/segmentized rings with many collinear
-    // vertices). A collinear-run's interior points collapse to its endpoints,
-    // and that fixpoint is unique, so this keeps the EXACT same vertex set:
-    // after pushing a vertex, while the last three are collinear, drop the
-    // middle by overwriting it with the last and popping (O(1), no shift).
-    let mut out: Vec<Point> = Vec::with_capacity(vertices.len());
-    let mut out_identities = source_identities
-        .as_ref()
-        .map(|_| Vec::with_capacity(vertices.len()));
-    for (index, &curr) in vertices.iter().enumerate() {
-        out.push(curr);
-        if let (Some(input_ids), Some(output_ids)) =
-            (source_identities.as_ref(), &mut out_identities)
+    // The accepted prefix is a stack. Pop while the incoming corner
+    // extends a straight run, then write it once, along with its source
+    // identity. The write head never passes unread input.
+    let mut kept = 0_usize;
+    for read in 0..vertices.len() {
+        let (&point, prefix) = vertices
+            .get(..=read)
+            .and_then(<[_]>::split_last)
+            .expect("the read cursor comes from the vertex length");
+        while let Some([.., a, b]) = prefix.get(..kept)
+            && is_collinear(*a, *b, point)
         {
-            output_ids.push(
-                *input_ids
-                    .get(index)
-                    .expect("source identities stay parallel with the vertices"),
-            );
+            kept = kept.wrapping_sub(1);
         }
-        loop {
-            match out.as_mut_slice() {
-                [.., first, middle, last] if is_collinear(*first, *middle, *last) => {
-                    *middle = *last;
-                    out.pop();
-                    if let Some(output_ids) = &mut out_identities {
-                        let last_id = *output_ids.last().expect("collinear output has a last ID");
-                        let middle = output_ids
-                            .len()
-                            .checked_sub(2)
-                            .expect("a collinear output triple has a middle ID");
-                        *output_ids
-                            .get_mut(middle)
-                            .expect("the middle ID remains in the output prefix") = last_id;
-                        output_ids.pop();
-                    }
-                },
-                _ => break,
+        if kept != read {
+            vertices.swap(kept, read);
+            if let Some(ids) = &mut identities {
+                ids.swap(kept, read);
             }
         }
+        kept = kept.wrapping_add(1);
+    }
+    vertices.truncate(kept);
+    if let Some(ids) = &mut identities {
+        ids.truncate(kept);
     }
     // Seam fixup: the ring is closed, so re-check the wrap-around triples
     // (…, last, first) and (last, first, second), collapsing the middle until
     // stable. A simple polygon's seam holds O(1) collinear vertices.
     loop {
-        let removes_last = match out.as_slice() {
+        let removes_last = match vertices.as_slice() {
             [first, .., second_last, last] => is_collinear(*second_last, *last, *first),
             _ => false,
         };
         if removes_last {
-            out.pop();
-            if let Some(output_ids) = &mut out_identities {
+            vertices.pop();
+            if let Some(output_ids) = &mut identities {
                 output_ids.pop();
             }
             continue;
         }
-        let removes_first = match out.as_slice() {
+        let removes_first = match vertices.as_slice() {
             [first, second, .., last] => is_collinear(*last, *first, *second),
             _ => false,
         };
         if removes_first {
-            out.remove(0);
-            if let Some(output_ids) = &mut out_identities {
+            vertices.remove(0);
+            if let Some(output_ids) = &mut identities {
                 output_ids.remove(0);
             }
         } else {
             break;
         }
-    }
-    *vertices = out;
-    if let (Some(identities), Some(out_identities)) = (identities, out_identities) {
-        *identities = out_identities;
     }
 }
 
