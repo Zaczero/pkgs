@@ -131,6 +131,10 @@ def test(output: Path) -> None:
     # container. The ordinary distribution test job also runs the full package suite.
     image = digest(Path(_lib.__file__))
     with endpoint() as socket:
+        # large-fetch reads Linux RSS through the workspace's stdlib-only procfs helper.
+        # Expose just that project to the workers, not a source checkout of the driver.
+        env = client_env(socket)
+        env['PYTHONPATH'] = str(BENCH.parents[1] / 'benchroom')
         for case in (
             'uuid-lookup',
             'uncached-lookup',
@@ -139,7 +143,7 @@ def test(output: Path) -> None:
             'repeated-insert',
             'row-copy',
         ):
-            r = sample(case, client_env(socket), output / f'{case}.log')
+            r = sample(case, env, output / f'{case}.log')
             if r['native_sha256'] != image:
                 raise RuntimeError(f'{case}: tested a different native extension')
             (output / f'{case}.json').write_text(json.dumps(r) + '\n')
