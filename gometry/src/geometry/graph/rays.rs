@@ -444,7 +444,7 @@ pub(in crate::geometry) fn shoot_left_vector_reference<
 
 #[expect(
     clippy::indexing_slicing,
-    reason = "query positions come from the order permutation; status ranks come from prefix searches"
+    reason = "query positions come from the order permutation"
 )]
 fn shoot_left_with_status<
     S: SweepStatus,
@@ -514,18 +514,27 @@ fn shoot_left_with_status<
             });
         }
     }
+    sweep_left::<S, _, _>(points, &mut starts, queries, &order, work)
+}
+
+// Once edges are oriented and filtered, all edge sources share this sweep.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the sweep cursor stays within the permutation of query positions"
+)]
+fn sweep_left<S: SweepStatus, R: RayPointsWithWork + ?Sized, W: Work>(
+    points: &R,
+    starts: &mut [SweepEdge],
+    queries: &[u32],
+    order: &[usize],
+    work: &mut W,
+) -> Result<Vec<Option<usize>>> {
     work.charge_into_error(
         u64::try_from(starts.len()).map_err(|_| crate::error::ResourceError::SizeOverflow)?,
     )?;
     let mut ends = Vec::with_capacity(starts.len());
-    ends.extend_from_slice(&starts);
-    points.sort_by_axis_with_work(
-        &mut starts,
-        RayAxis::Y,
-        |edge| edge.lower,
-        |_, _| Ok(()),
-        work,
-    )?;
+    ends.extend_from_slice(starts);
+    points.sort_by_axis_with_work(starts, RayAxis::Y, |edge| edge.lower, |_, _| Ok(()), work)?;
     points.sort_by_axis_with_work(
         &mut ends,
         RayAxis::Y,
