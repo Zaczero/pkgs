@@ -55,10 +55,13 @@ h2corn --version
 
 ## Build from source
 
-Install the nightly Rust toolchain specified in [`rust-toolchain.toml`](https://github.com/Zaczero/pkgs/blob/main/h2corn/rust-toolchain.toml), CMake, and a native C/C++ toolchain, then build from the source distribution:
+Install Rust nightly with rustup, a C/C++ toolchain, Make and CMake. On
+Debian or Ubuntu, install `build-essential` and `cmake`. In a fresh
+virtual environment, request source for h2corn only:
 
 ```bash
-pip install --no-binary h2corn h2corn
+rustup toolchain install nightly --profile minimal
+python -m pip install --no-binary=h2corn h2corn
 ```
 
 ## Next steps

@@ -78,12 +78,24 @@ print("area m²:", round(corridor.area))
 
 ## Build from source
 
-To build from the PyPI source distribution, install the Rust toolchain named in
-its `rust-toolchain.toml`, a C/C++ toolchain, and CMake. Then run:
+You don't need a checkout, submodules or a system GIS installation. Install
+Rust nightly with rustup, a C/C++ toolchain (C++17, or C++20 with MSVC),
+CMake 3.22.1 or later, Git and the `sqlite3` command. Git applies the
+bundled compatibility patches; `sqlite3` builds the coordinate reference
+database. Both are build tools only.
+
+On Debian 13, with rustup installed and a fresh Python virtual environment
+active:
 
 ```bash
+sudo apt-get install build-essential cmake git sqlite3
+rustup toolchain install nightly --profile minimal
 python -m pip install --no-binary=gometry gometry
 ```
+
+The first build downloads Python build tools and Rust dependencies, then
+compiles the bundled native libraries. If memory is limited, set
+`CARGO_BUILD_JOBS=2` for the pip command.
 
 ## Next steps
 

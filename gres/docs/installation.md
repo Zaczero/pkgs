@@ -69,7 +69,18 @@ Check that Gres imports and print the installed version. This does not connect t
 
 ## Build from source
 
-Installing from a source distribution compiles the Rust extension and requires a C toolchain plus the Rust toolchain pinned by `rust-toolchain.toml` in the [repository](https://github.com/Zaczero/pkgs/tree/main/gres).
+Install Rust nightly with rustup, a C/C++ toolchain, Make and CMake. On
+Debian or Ubuntu, install `build-essential` and `cmake`. You don't need a
+PostgreSQL installation or `libpq` to build the driver. In a fresh virtual
+environment, request source for Gres only:
+
+```bash
+rustup toolchain install nightly --profile minimal
+python -m pip install --no-binary=gres gres
+```
+
+If an older source archive selects stable Cargo, prefix the pip command with
+`RUSTUP_TOOLCHAIN=nightly`. This leaves your default Rust toolchain unchanged.
 
 ## Next steps
 
