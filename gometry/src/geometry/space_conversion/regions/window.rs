@@ -300,6 +300,89 @@ struct WindowContacts<'a> {
     sites: Vec<u32>,
 }
 
+/// Reuse the same cut buffer across the original carriers of one restriction.
+struct WindowClip<'a, 'domain> {
+    original: &'a [ExactChartPoint],
+    selection: &'a CellSelection,
+    separated: bool,
+    contacts: &'a mut [WindowContacts<'domain>],
+    sites: &'a mut Sites,
+    cuts: Vec<(ExactRational, u32, i64)>,
+}
+
+impl WindowClip<'_, '_> {
+    /// Clip a single original carrier against the union. Only endpoint and
+    /// face lookup depend on the source; all drawings use the same cut order.
+    fn clip_span(
+        &mut self,
+        dart: u32,
+        nodes @ [start, end]: [u32; 2],
+        faces: [u32; 2],
+        selected: bool,
+        carriers: &mut WindowCarriers,
+    ) -> Result<()> {
+        self.cuts.clear();
+        let points @ [first_point, last_point] = nodes.map(|node| exact_site(self.original, node));
+        let original_input = Input {
+            source: Some(dart),
+            faces: faces.map(Some),
+            selected,
+        };
+
+        let closed = boundary_closed(original_input, self.selection);
+        let (a, b) = (first_point.x.round()?, last_point.x.round()?);
+        let bounds = self.separated.then_some([a.min(b), a.max(b)]);
+        for window in contact_candidates(self.contacts, bounds) {
+            let limits = &window.domain.limits;
+            let Some([low, high]) = clip_extents(points, limits.extents())? else {
+                continue;
+            };
+            let mut intern_end = |parameter: &ExactRational| -> Result<u32> {
+                let (event, origin) = if parameter.is_zero() {
+                    (first_point.clone(), Origin::Native(start))
+                } else if parameter == &ExactRational::one() {
+                    (last_point.clone(), Origin::Native(end))
+                } else {
+                    let event = interpolate(points, parameter)?;
+                    let sides = side_mask(&event, limits);
+                    (event, Origin::Span { dart, sides })
+                };
+                self.sites.intern(event, origin, closed)
+            };
+            let start = intern_end(&low)?;
+            let end = intern_end(&high)?;
+            window.sites.extend_from_slice(&[start, end]);
+            self.cuts.push((low, start, 1_i64));
+            self.cuts.push((high, end, -1_i64));
+        }
+        // Every rectangle boundary supplies its known source cut, but a
+        // carrier is emitted once through the union, never once per cover.
+        try_sort_by(&mut self.cuts, |a, b| a.0.try_cmp(&b.0))?;
+        let mut depth = 0_i64;
+        let mut previous = None;
+        for group in self.cuts.chunk_by(|a, b| a.0 == b.0) {
+            let [(_, node, _), ..] = group else {
+                unreachable!("a group begins with its first cut");
+            };
+            let node = *node;
+            if depth > 0
+                && let Some(previous) = previous
+                && previous != node
+            {
+                carriers.push([previous, node], Input {
+                    selected: closed,
+                    ..original_input
+                });
+            }
+            for &(_, _, change) in group {
+                depth = depth.wrapping_add(change);
+            }
+            previous = Some(node);
+        }
+        Ok(())
+    }
+}
+
 /// Restrict a sorted, separated filter walk to the supplied rounded X cover.
 /// With no such certificate, visit every rectangle in original order.
 fn contact_candidates<'rows, 'domains>(
@@ -553,70 +636,21 @@ impl<C: RegionSource> WindowSource<C> {
             }
         }
         let mut carriers = WindowCarriers::with_capacity(source.span_count().saturating_add(4));
-        let mut cuts = Vec::with_capacity(domains.len().saturating_mul(2));
+        let mut clip = WindowClip {
+            original: &original,
+            selection,
+            separated,
+            contacts: &mut contacts,
+            sites: &mut sites,
+            cuts: Vec::with_capacity(domains.len().saturating_mul(2)),
+        };
         for (span, &selected) in selection.spans.iter().enumerate() {
-            cuts.clear();
             let dart = try_forward_dart(span)?;
-            let nodes @ [start, end] = source.span_nodes(span);
-            let points @ [first_point, last_point] = nodes.map(|node| exact_site(&original, node));
+            let nodes = source.span_nodes(span);
             let faces = [source.left_face(dart), source.left_face(dart ^ 1)];
-            let original_input = Input {
-                source: Some(dart),
-                faces: faces.map(Some),
-                selected,
-            };
-            let closed = boundary_closed(original_input, selection);
-            let (a, b) = (first_point.x.round()?, last_point.x.round()?);
-            let bounds = separated.then_some([a.min(b), a.max(b)]);
-            for window in contact_candidates(&mut contacts, bounds) {
-                let limits = &window.domain.limits;
-                let Some([low, high]) = clip_extents(points, limits.extents())? else {
-                    continue;
-                };
-                let mut intern_end = |parameter: &ExactRational| -> Result<u32> {
-                    let (event, origin) = if parameter.is_zero() {
-                        (first_point.clone(), Origin::Native(start))
-                    } else if parameter == &ExactRational::one() {
-                        (last_point.clone(), Origin::Native(end))
-                    } else {
-                        let event = interpolate(points, parameter)?;
-                        let sides = side_mask(&event, limits);
-                        (event, Origin::Span { dart, sides })
-                    };
-                    sites.intern(event, origin, closed)
-                };
-                let start = intern_end(&low)?;
-                let end = intern_end(&high)?;
-                window.sites.extend_from_slice(&[start, end]);
-                cuts.push((low, start, 1_i64));
-                cuts.push((high, end, -1_i64));
-            }
-            // Every rectangle boundary supplies its known source cut, but a
-            // carrier is emitted once through the union, never once per cover.
-            try_sort_by(&mut cuts, |a, b| a.0.try_cmp(&b.0))?;
-            let mut depth = 0_i64;
-            let mut previous = None;
-            for group in cuts.chunk_by(|a, b| a.0 == b.0) {
-                let [(_, node, _), ..] = group else {
-                    unreachable!("a group begins with its first cut");
-                };
-                let node = *node;
-                if depth > 0
-                    && let Some(previous) = previous
-                    && previous != node
-                {
-                    carriers.push([previous, node], Input {
-                        selected: closed,
-                        ..original_input
-                    });
-                }
-                for &(_, _, change) in group {
-                    depth = depth.wrapping_add(change);
-                }
-                previous = Some(node);
-            }
+            clip.clip_span(dart, nodes, faces, selected, &mut carriers)?;
         }
-        drop(cuts);
+        drop(clip);
         for window in &mut contacts {
             let [west, south, east, north] = window.domain.limits.extents();
             for [x, y] in [[west, south], [east, south], [east, north], [west, north]] {
@@ -731,9 +765,9 @@ impl<C: RegionSource> WindowSource<C> {
                 0
             })
         };
-        let WindowCarriers { edges, mut inputs } = carriers;
+
         let mut hits = hits.into_iter();
-        let (_, guard_inputs) = inputs.split_at_mut(original_inputs);
+        let (_, guard_inputs) = carriers.inputs.split_at_mut(original_inputs);
         for input in guard_inputs {
             let face = face_of_hit(hits.next().expect("each guard midpoint has a face query"))?;
             input.faces = [Some(face); 2];
@@ -751,133 +785,23 @@ impl<C: RegionSource> WindowSource<C> {
             guard_hosts.push((node as u32, face));
         }
         drop(points);
-        // Exact source identities have finished interning. They need no literal
-        // absolute embedding before the actual target frame is applied.
-        drop(sites.keys);
-        let cells = match KnownPlanarCells::from_exact(&sites.exact, &edges, &mut Unmetered)? {
-            ControlFlow::Continue(cells) => cells,
-            ControlFlow::Break(_) => {
-                return Err(GeometryErrorKind::message(
-                    "source-window exact incidence disagrees with its supplied contacts",
-                ));
-            },
-        };
-        // An excluded union gap may cross several original faces: carriers
-        // inside that gap were deliberately not imported. Establish demand
-        // before requiring a single original ancestor of a bounded face.
-        let inside_windows = if let Some(window_deltas) = window_deltas {
-            let deltas = (0..cells.span_count()).map(|span| {
-                cells.input_uses(span).iter().fold(0_i64, |delta, item| {
-                    #[expect(clippy::indexing_slicing, reason = "literal cell uses name the supplied carrier inputs that issued the window deltas")]
-                    let input_delta = window_deltas[item.input];
-                    delta.wrapping_add(if item.reversed {
-                        input_delta.wrapping_neg()
-                    } else {
-                        input_delta
-                    })
-                })
-            });
-            rectangle_faces(&cells, deltas)?
-        } else {
-            // With strictly separated longitude intervals, every bounded
-            // face lies in one rectangle and outside is the global face0.
-            (0..cells.face_count()).map(|face| face != 0).collect()
-        };
-        let mut parents = vec![None; cells.face_count()];
-        let mut spans = vec![false; cells.span_count()];
-        for (span, selected) in spans.iter_mut().enumerate() {
-            let dart = (span as u32).wrapping_mul(2);
-            for input in oriented_uses(&cells, &inputs, span) {
-                // Genuine closed boundary-only support remains independent of
-                // either adjacent face's requested occupancy.
-                *selected |= input.selected;
-                for (side, parent) in input.faces.into_iter().enumerate() {
-                    let face = cells.left_face(dart ^ side as u32) as usize;
-                    #[expect(
-                        clippy::indexing_slicing,
-                        reason = "inside-window membership follows the bounded native face census"
-                    )]
-                    let inside = inside_windows[face];
-                    if !inside {
-                        continue;
-                    }
-                    if let Some(parent) = parent {
-                        #[expect(
-                            clippy::indexing_slicing,
-                            reason = "parents are enrolled in the same bounded native face census"
-                        )]
-                        let previous = &mut parents[face];
-                        if previous.is_some_and(|old| old != parent) {
-                            return Err(GeometryErrorKind::message(
-                                "source-window face ancestry disagrees",
-                            ));
-                        }
-                        *previous = Some(parent);
-                    }
-                }
-            }
-        }
-        if parents
-            .iter()
-            .zip(&inside_windows)
-            .any(|(parent, inside)| *inside && parent.is_none())
-        {
-            return Err(GeometryErrorKind::message(
-                "source-window face has no original ancestor",
-            ));
-        }
-        let faces = parents
-            .iter()
-            .map(|parent| parent.is_some_and(|face| selection.face_selected(face as usize)))
-            .collect();
-        let node_count = cells.input_node_ordinals().len();
-        let mut exact = sites.exact;
-        cells.canonicalize_site_column(&mut exact);
-        let mut origins = Vec::with_capacity(node_count);
-        let mut nodes = Vec::with_capacity(node_count);
-        for &site in cells.input_node_ordinals() {
-            let site = site as usize;
-            #[expect(
-                clippy::indexing_slicing,
-                reason = "the cell owner retained exact input ordinals in the aligned source-site state"
-            )]
-            let SiteState { origin, selected } = sites.state[site];
-            origins.push(origin);
-            nodes.push(selected);
-        }
-        let mut guard_faces = BTreeMap::new();
-        for (site, face) in guard_hosts {
-            guard_faces.insert(cells.input_node_image(site), vec![face]);
-        }
         let half_period = match source.source_catalog().domain {
             crate::geometry::TopologyDomain::Chart(frame) => Some(frame.longitude().half_period()),
             crate::geometry::TopologyDomain::Cartesian
             | crate::geometry::TopologyDomain::Spherical(_) => None,
         };
-        let both_banks = match half_period {
-            Some(half_period) => covers_bank_pair(&domains, half_period)?,
-            None => false,
-        };
-        let mut window = Self {
-            source,
-            drawing: WindowDrawing {
-                cells,
-                exact,
-                origins,
-                inputs,
-                parents,
-                selection: CellSelection {
-                    faces,
-                    spans,
-                    nodes,
-                },
-                both_banks,
-                domains: domains.into_iter().map(|domain| domain.limits).collect(),
-                guard_faces,
-            },
-        };
+        let drawing = WindowDrawing::from_contacts(
+            sites,
+            carriers,
+            window_deltas,
+            guard_hosts,
+            selection,
+            domains,
+            half_period,
+        )?;
+        let mut window = Self { source, drawing };
         if let Some(half_period) = half_period
-            && both_banks
+            && window.both_banks
         {
             let mut selection = CellSelection {
                 faces: window.selection.faces.clone(),
@@ -1167,6 +1091,136 @@ impl<C: RegionSource> WindowSource<C> {
 }
 
 impl WindowDrawing {
+    /// Canonicalize exact incidence and recover ancestry once guard hosts are
+    /// known. No source sampler or target representation participates here.
+    fn from_contacts(
+        sites: Sites,
+        WindowCarriers { edges, inputs }: WindowCarriers,
+        window_deltas: Option<Vec<i64>>,
+        guard_hosts: Vec<(u32, u32)>,
+        selection: &CellSelection,
+        domains: Vec<WindowDomain>,
+        half_period: Option<f64>,
+    ) -> Result<Self> {
+        // Exact source identities have finished interning. They need no literal
+        // absolute embedding before the actual target frame is applied.
+        drop(sites.keys);
+        let cells = match KnownPlanarCells::from_exact(&sites.exact, &edges, &mut Unmetered)? {
+            ControlFlow::Continue(cells) => cells,
+            ControlFlow::Break(_) => {
+                return Err(GeometryErrorKind::message(
+                    "source-window exact incidence disagrees with its supplied contacts",
+                ));
+            },
+        };
+        // An excluded union gap may cross several original faces: carriers
+        // inside that gap were deliberately not imported. Establish demand
+        // before requiring a single original ancestor of a bounded face.
+        let inside_windows = if let Some(window_deltas) = window_deltas {
+            let deltas = (0..cells.span_count()).map(|span| {
+                cells.input_uses(span).iter().fold(0_i64, |delta, item| {
+                    #[expect(clippy::indexing_slicing, reason = "literal cell uses name the supplied carrier inputs that issued the window deltas")]
+                    let input_delta = window_deltas[item.input];
+                    delta.wrapping_add(if item.reversed {
+                        input_delta.wrapping_neg()
+                    } else {
+                        input_delta
+                    })
+                })
+            });
+            rectangle_faces(&cells, deltas)?
+        } else {
+            // With strictly separated longitude intervals, every bounded
+            // face lies in one rectangle and outside is the global face0.
+            (0..cells.face_count()).map(|face| face != 0).collect()
+        };
+        let mut parents = vec![None; cells.face_count()];
+        let mut spans = vec![false; cells.span_count()];
+        for (span, selected) in spans.iter_mut().enumerate() {
+            let dart = (span as u32).wrapping_mul(2);
+            for input in oriented_uses(&cells, &inputs, span) {
+                // Genuine closed boundary-only support remains independent of
+                // either adjacent face's requested occupancy.
+                *selected |= input.selected;
+                for (side, parent) in input.faces.into_iter().enumerate() {
+                    let face = cells.left_face(dart ^ side as u32) as usize;
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "inside-window membership follows the bounded native face census"
+                    )]
+                    let inside = inside_windows[face];
+                    if !inside {
+                        continue;
+                    }
+                    if let Some(parent) = parent {
+                        #[expect(
+                            clippy::indexing_slicing,
+                            reason = "parents are enrolled in the same bounded native face census"
+                        )]
+                        let previous = &mut parents[face];
+                        if previous.is_some_and(|old| old != parent) {
+                            return Err(GeometryErrorKind::message(
+                                "source-window face ancestry disagrees",
+                            ));
+                        }
+                        *previous = Some(parent);
+                    }
+                }
+            }
+        }
+        if parents
+            .iter()
+            .zip(&inside_windows)
+            .any(|(parent, inside)| *inside && parent.is_none())
+        {
+            return Err(GeometryErrorKind::message(
+                "source-window face has no original ancestor",
+            ));
+        }
+        let faces = parents
+            .iter()
+            .map(|parent| parent.is_some_and(|face| selection.face_selected(face as usize)))
+            .collect();
+        let node_count = cells.input_node_ordinals().len();
+        let mut exact = sites.exact;
+        cells.canonicalize_site_column(&mut exact);
+        let mut origins = Vec::with_capacity(node_count);
+        let mut nodes = Vec::with_capacity(node_count);
+        for &site in cells.input_node_ordinals() {
+            let site = site as usize;
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "the cell owner retained exact input ordinals in the aligned source-site state"
+            )]
+            let SiteState { origin, selected } = sites.state[site];
+            origins.push(origin);
+            nodes.push(selected);
+        }
+        let mut guard_faces = BTreeMap::new();
+        for (site, face) in guard_hosts {
+            guard_faces.insert(cells.input_node_image(site), vec![face]);
+        }
+        let both_banks = match half_period {
+            Some(half_period) => covers_bank_pair(&domains, half_period)?,
+            None => false,
+        };
+        Ok(Self {
+            cells,
+            exact,
+            origins,
+            inputs,
+            parents,
+            selection: CellSelection {
+                faces,
+                spans,
+                nodes,
+            },
+            both_banks,
+            domains: domains.into_iter().map(|domain| domain.limits).collect(),
+            guard_faces,
+        })
+    }
+
     /// Known original input uses in the span's canonical direction.
     fn span_uses(&self, span: usize) -> impl Iterator<Item = Input> + '_ {
         oriented_uses(&self.cells, &self.inputs, span)
