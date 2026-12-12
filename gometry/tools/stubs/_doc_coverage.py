@@ -148,6 +148,7 @@ _LINREF_SCALAR_INVALID_GEOMETRY_ERROR = frozenset({
 _OP_EXTRAS: dict[str, frozenset[str]] = {
     'buffer': frozenset({'GeometryError'}),
     'simplify': frozenset({'GeometryError'}),
+    'round_corners': frozenset({'GeometryError', 'TypeError'}),
     'smooth': frozenset({'GeometryError'}),
     'offset_curve': frozenset({'GeometryError'}),
     'quantize': frozenset({'GeometryError'}),

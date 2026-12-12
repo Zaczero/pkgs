@@ -1260,6 +1260,16 @@ class _GeoInterfaceObject:
         return {'type': 'Point', 'coordinates': [3.0, 4.0]}
 
 
+assert_type(
+    LINE.round_corners(0.3, tolerance=0.01, fixed_vertices=[False, True, False]),
+    gm.LineString,
+)
+assert_type(
+    NULLABLE_LINES.round_corners(
+        [0.3, 0], fixed_vertices=np.array([False, True, False])
+    ),
+    gm.GeometryArray[gm.LineString | None],
+)
 assert_type(LINE.simplify(0.1), gm.LineString)
 assert_type(LINE.simplify(1.0, metric='cartesian'), gm.LineString)
 assert_type(POINT.reverse(), gm.Point)

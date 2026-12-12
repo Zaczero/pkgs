@@ -49,6 +49,7 @@ fn admit_source_model(op: Operation, space: &Space) -> Result<()> {
             | Operation::Rotate
             | Operation::Scale
             | Operation::Skew
+            | Operation::RoundCorners
             | Operation::Smooth
             | Operation::MinimumRotatedRectangle
             | Operation::Metric(MetricOp::MinimumWidth)
@@ -417,6 +418,7 @@ const fn unary_row_mode(op: Operation) -> UnaryRowMode {
         | Operation::Rotate
         | Operation::Scale
         | Operation::Skew
+        | Operation::RoundCorners
         | Operation::Smooth
         | Operation::SnapToGrid
         | Operation::SwapXy

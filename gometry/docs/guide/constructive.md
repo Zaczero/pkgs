@@ -389,6 +389,40 @@ and the selected metric rather than a shared ellipsoid-to-Chart conversion.
 Selected vertices retain their original X/Y/Z/M values. VW's effective-area
 threshold is not a maximum-displacement guarantee.
 
+### Round bends without moving junctions
+
+Use [`round_corners`][gometry.Geometry.round_corners] for a planar route when
+you need a limit on how far it can move. Unlike the `tolerance` in
+[`smooth`][gometry.Geometry.smooth], `max_displacement` bounds the distance
+between the **original and emitted linework**. Every point on either path,
+including chord interiors, has a point within that distance on the other.
+Both distances use native XY units, so use a suitable projected Space for a
+limit in metres.
+
+```python exec="on" source="block" result="text" interactive="off"
+import gometry as gm
+
+road = gm.LineString([(0, 0), (12, 0), (12, 5), (24, 5)])
+junctions = [False, True, False, False]
+rounded = road.round_corners(
+    max_displacement=0.5, tolerance=0.05, fixed_vertices=junctions
+)
+print("Junction retained:", (12, 0) in rounded.coords)
+
+```
+
+`tolerance` targets the approximation of each quadratic trim. A tighter target
+adds samples rather than increasing the cut. Trims use at most half of each
+adjacent edge. Open endpoints and repeated vertices stay put. Closed lines
+and polygon rings wrap across the seam; pin either closure copy to keep it.
+Z and M follow the input edges and reach each corner's original values at
+the trim midpoint.
+
+For a `GeometryArray`, give one bound or one per row. Use a single boolean
+mask in `array.coords` order, counting closure copies but skipping missing
+and empty rows. The operation does not preserve topology or repair polygons.
+Recheck any constraints after separate edits such as snapping to a grid.
+
 ### Offset curves
 
 [`offset_curve`][gometry.Geometry.offset_curve] constructs a signed offset of

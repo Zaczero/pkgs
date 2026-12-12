@@ -193,6 +193,7 @@ define_operation! {
     Repair => { name: "repair", resolver: MetricResolver::GeographicCarry },
     Reverse => { name: "reverse", resolver: MetricResolver::None },
     Rotate => { name: "rotate", resolver: MetricResolver::None },
+    RoundCorners => { name: "round_corners", resolver: MetricResolver::None },
     Scale => { name: "scale", resolver: MetricResolver::None },
     Skew => { name: "skew", resolver: MetricResolver::None },
     Smooth => { name: "smooth", resolver: MetricResolver::GeographicCarry },

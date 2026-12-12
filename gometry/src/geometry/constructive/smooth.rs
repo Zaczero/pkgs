@@ -1,7 +1,11 @@
+//! Planar curve sampling and structure-preserving line and ring traversal.
+
+mod corners;
+
 use crate::geometry::constructive::Result;
 use crate::geometry::{
-    CoordSeq, CoordSeqBuilder, Coordinates as _, ExpansionBudget, LineSeq, MOrdinate, Point,
-    Polygon, Shape, SmoothMethod, ZOrdinate, interpolate_f64, lerp_point, point_distance,
+    CoordSeq, CoordSeqBuilder, Coordinates as _, ExpansionBudget, LineSeq, MOrdinate, Point, Shape,
+    SmoothMethod, ZOrdinate, interpolate_f64, lerp_point, point_distance,
 };
 
 /// Per-span sampling target and fair share of the operation's refinement budget.
@@ -14,17 +18,19 @@ struct Sampling {
 }
 
 impl Sampling {
-    /// Use the second-derivative chord bound, stopping at the work budget.
-    fn steps(self, curvature: f64, anchor: bool) -> usize {
+    /// One-chord error bound (second derivative norm / 8). Scale before
+    /// taking the norm: forming the derivative first can overflow and turn
+    /// even a coarse target into a request for the entire sampling budget.
+    fn steps(self, chord_error: f64, anchor: bool) -> usize {
         let free = if anchor { 2_usize } else { 1_usize };
         let maximum = free.saturating_add(self.extra_per_span);
-        let requested = if curvature == 0.0 {
+        let requested = if chord_error == 0.0 {
             1
         } else if let Some(tolerance) = self.tolerance {
             if tolerance == 0.0 {
                 maximum
             } else {
-                (curvature.sqrt() / tolerance.sqrt() / 8.0_f64.sqrt()).ceil() as usize
+                (chord_error.sqrt() / tolerance.sqrt()).ceil() as usize
             }
         } else {
             4
@@ -109,9 +115,9 @@ fn chaikin_spans<const CLOSED: bool>(
             lerp_point(control, next, 0.5)
         };
         let midpoint = lerp_point(start, end, 0.5);
-        let curvature = 4.0 * point_distance(midpoint.xy(), control.xy());
+        let chord_error = 0.5 * point_distance(midpoint.xy(), control.xy());
         let anchor = midpoint.z() != control.z() || midpoint.m() != control.m();
-        let samples = sampling.steps(curvature, anchor);
+        let samples = sampling.steps(chord_error, anchor);
         budget.add(samples.saturating_sub(if anchor { 2 } else { 1 }))?;
         out.reserve(samples.saturating_add(usize::from(first.is_none())));
         if first.is_none() {
@@ -162,7 +168,7 @@ fn catmull_rom_subdivide<const CLOSED: bool>(
         let p3 = catmull_control::<CLOSED>(points, edge.wrapping_add(2));
         // Knot increments and tangents are invariant across this span.
         let spline = PreparedCatmullRom::new(p0, p1, p2, p3);
-        let samples = sampling.steps(spline.curvature_bound(), false);
+        let samples = sampling.steps(spline.chord_error_bound(), false);
         budget.add(samples.saturating_sub(1))?;
         out.reserve(samples);
         let z0 = p1.z();
@@ -303,13 +309,13 @@ impl PreparedCatmullRom {
     }
 
     /// A cubic's second derivative is linear, so its norm peaks at an endpoint.
-    fn curvature_bound(&self) -> f64 {
+    fn chord_error_bound(&self) -> f64 {
         let dx = self.p2.x - self.p1.x;
         let dy = self.p2.y - self.p1.y;
-        let start = (6.0 * dx - 4.0 * self.start_tangent[0] - 2.0 * self.end_tangent[0])
-            .hypot(6.0 * dy - 4.0 * self.start_tangent[1] - 2.0 * self.end_tangent[1]);
-        let end = (-6.0 * dx + 2.0 * self.start_tangent[0] + 4.0 * self.end_tangent[0])
-            .hypot(-6.0 * dy + 2.0 * self.start_tangent[1] + 4.0 * self.end_tangent[1]);
+        let start = (0.75 * dx - 0.5 * self.start_tangent[0] - 0.25 * self.end_tangent[0])
+            .hypot(0.75 * dy - 0.5 * self.start_tangent[1] - 0.25 * self.end_tangent[1]);
+        let end = (-0.75 * dx + 0.25 * self.start_tangent[0] + 0.5 * self.end_tangent[0])
+            .hypot(-0.75 * dy + 0.25 * self.start_tangent[1] + 0.5 * self.end_tangent[1]);
         if start.is_nan() || end.is_nan() {
             f64::INFINITY
         } else {
@@ -331,76 +337,63 @@ impl Shape {
     ) -> Result<Self> {
         let spans = crate::geometry::ShapeCountQuery::default().segments(self)?;
         let extra_per_span = budget.remaining().checked_div(spans).unwrap_or(0);
-        self.smooth_with_sampling(tolerance, method, keep_endpoints, budget, extra_per_span)
-    }
-
-    fn smooth_with_sampling(
-        &self,
-        tolerance: Option<f64>,
-        method: SmoothMethod,
-        keep_endpoints: bool,
-        budget: &mut ExpansionBudget,
-        extra_per_span: usize,
-    ) -> Result<Self> {
-        Ok(match self {
-            Self::Point(point) => Self::Point(*point),
-            Self::MultiPoint(points) => Self::MultiPoint(points.clone()),
-            Self::LineString(points) => {
-                // The sampled curve retains at least two points for a line.
-                let coordinates = smooth_coord_seq::<false>(
+        self.map_smoothing_chains(&mut None, &mut |points, ring, _| {
+            if ring {
+                smooth_coord_seq::<true>(
                     points,
                     tolerance,
                     method,
                     keep_endpoints,
                     budget,
                     extra_per_span,
-                )?;
-                Self::LineString(LineSeq::from_proven(coordinates))
+                )
+            } else {
+                smooth_coord_seq::<false>(
+                    points,
+                    tolerance,
+                    method,
+                    keep_endpoints,
+                    budget,
+                    extra_per_span,
+                )
+            }
+        })
+    }
+
+    /// Visit stored chains in `.coords` order. Even unchanged point members
+    /// advance a supplied vertex mask. A missing row never enters this walk.
+    fn map_smoothing_chains(
+        &self,
+        fixed: &mut Option<&[bool]>,
+        map: &mut impl FnMut(&CoordSeq, bool, Option<&[bool]>) -> Result<CoordSeq>,
+    ) -> Result<Self> {
+        let mut chain =
+            |points: &CoordSeq, ring| map(points, ring, take_vertices(fixed, points.len()));
+        let mut line = |points: &LineSeq| chain(points, false).map(LineSeq::from_proven);
+        Ok(match self {
+            Self::Point(_) => {
+                take_vertices(fixed, 1);
+                self.clone()
             },
+            Self::MultiPoint(points) => {
+                take_vertices(fixed, points.coord_count());
+                self.clone()
+            },
+            Self::LineString(points) => Self::LineString(line(points)?),
             Self::MultiLineString(lines) => {
-                Self::MultiLineString(lines.try_map_values(lines.axes(), |line| {
-                    let coordinates = smooth_coord_seq::<false>(
-                        line,
-                        tolerance,
-                        method,
-                        keep_endpoints,
-                        budget,
-                        extra_per_span,
-                    )?;
-                    Ok::<_, crate::error::Error>(LineSeq::from_proven(coordinates))
-                })?)
+                Self::MultiLineString(lines.try_map_values(lines.axes(), line)?)
             },
-            Self::Polygon(polygon) => Self::Polygon(smooth_polygon_rings(
-                polygon,
-                tolerance,
-                method,
-                keep_endpoints,
-                budget,
-                extra_per_span,
-            )?),
+            Self::Polygon(polygon) => {
+                Self::Polygon(polygon.try_map_ring_seqs(|ring| chain(ring, true))?)
+            },
             Self::MultiPolygon(polygons) => {
                 Self::MultiPolygon(polygons.try_map_values(polygons.axes(), |polygon| {
-                    smooth_polygon_rings(
-                        polygon,
-                        tolerance,
-                        method,
-                        keep_endpoints,
-                        budget,
-                        extra_per_span,
-                    )
+                    polygon.try_map_ring_seqs(|ring| chain(ring, true))
                 })?)
             },
-            Self::GeometryCollection(geometries) => {
-                Self::GeometryCollection(geometries.try_map_members(|geometry| {
-                    geometry.smooth_with_sampling(
-                        tolerance,
-                        method,
-                        keep_endpoints,
-                        budget,
-                        extra_per_span,
-                    )
-                })?)
-            },
+            Self::GeometryCollection(geometries) => Self::GeometryCollection(
+                geometries.try_map_members(|geometry| geometry.map_smoothing_chains(fixed, map))?,
+            ),
             Self::Empty(..) => self.clone(),
             Self::Extended(extended) => {
                 return Err(crate::geometry::GeometryErrorKind::curve_or_surface(
@@ -412,24 +405,11 @@ impl Shape {
     }
 }
 
-/// Smooth the shell and holes while charging the shared output budget.
-fn smooth_polygon_rings(
-    polygon: &Polygon,
-    tolerance: Option<f64>,
-    method: SmoothMethod,
-    keep_endpoints: bool,
-    budget: &mut ExpansionBudget,
-    extra_per_span: usize,
-) -> Result<Polygon> {
-    polygon.try_map_ring_seqs(|ring| {
-        smooth_coord_seq::<true>(
-            ring,
-            tolerance,
-            method,
-            keep_endpoints,
-            budget,
-            extra_per_span,
-        )
+fn take_vertices<'a>(fixed: &mut Option<&'a [bool]>, count: usize) -> Option<&'a [bool]> {
+    fixed.as_mut().map(|vertices| {
+        vertices
+            .split_off(..count)
+            .expect("mask admitted against the flat coordinate count")
     })
 }
 
@@ -463,15 +443,15 @@ mod tests {
             tolerance: Some(0.125),
             extra_per_span: 20,
         };
-        assert_eq!(sampling.steps(4.0, false), 2);
+        assert_eq!(sampling.steps(0.5, false), 2);
         assert_eq!(sampling.steps(0.0, false), 1);
         assert_eq!(sampling.steps(0.0, true), 2);
         let zero = Sampling {
             tolerance: Some(0.0),
             extra_per_span: 5,
         };
-        assert_eq!(zero.steps(4.0, false), 6);
-        assert_eq!(zero.steps(4.0, true), 6);
+        assert_eq!(zero.steps(0.5, false), 6);
+        assert_eq!(zero.steps(0.5, true), 6);
     }
 
     #[test]

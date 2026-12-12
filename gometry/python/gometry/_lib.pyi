@@ -2453,6 +2453,65 @@ class Geometry:
         (3, 'Polygon')
         """
 
+    def round_corners(
+        self,
+        max_displacement: _FloatScalarInput,
+        *,
+        tolerance: _FloatScalarInput | None = None,
+        fixed_vertices: _BoolArray1D | Iterable[bool] | None = None,
+    ) -> Self:
+        """Round line and polygon boundary corners in a planar Space.
+
+        Every point of the emitted linework is within ``max_displacement`` of
+        its input chain and vice versa, in Euclidean XY distance. This includes
+        chord interiors, not just vertices. The bound does not transfer through
+        later edits such as grid snapping. Topology and validity are not guaranteed.
+
+        Open endpoints, repeated vertices, straight runs and exact reversals stay
+        fixed. Each other unpinned corner uses a quadratic Bézier trim consuming
+        at most half of either incident edge. A trim that cannot be certified at
+        coordinate precision leaves the vertex intact. Z/M follow source edges,
+        with the corner's original values at the curve midpoint. Closed lines and
+        rings are cyclic unless the seam records differ or either copy is pinned.
+
+        Parameters
+        ----------
+        max_displacement : float
+            Finite non-negative bound in native XY units. Zero keeps the input.
+        tolerance : float, optional
+            Finite non-negative target for approximating each quadratic in native
+            XY units, independent of the displacement bound. ``None`` uses local
+            automatic sampling; zero requests best-effort refinement. The midpoint
+            is always sampled, even for a coarse target.
+
+        fixed_vertices : sequence of bool, optional
+            One flag per record in ``.coords`` order, including closure copies.
+            True preserves that exact vertex. Empty and missing values consume no
+            flags. This flat mask does not broadcast.
+
+        Returns
+        -------
+        Geometry
+            Same kind and Space. Points and empty geometries are unchanged.
+
+
+        Raises
+        ------
+        GeometryError
+            For nonplanar Space, a negative or nonfinite distance, or mask length
+            different from the coordinate count.
+        TypeError
+            If the mask is not one-dimensional and boolean.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> road = gm.LineString([(0, 0), (4, 0), (4, 4), (8, 4)])
+        >>> pinned = [False, True, False, False]
+        >>> rounded = road.round_corners(0.5, tolerance=0.1, fixed_vertices=pinned)
+        >>> (4, 0) in rounded.coords and (4, 4) not in rounded.coords
+        True
+        """
     def smooth(
         self,
         *,
@@ -10359,6 +10418,66 @@ class GeometryArray(Sequence[_GeometryT_co]):
         ['POLYGON ((0 2, 0 0, 2 0, 0 2))', 'POLYGON ((2 2, 0 2, 2 0, 2 2))']
         """
 
+    def round_corners(
+        self,
+        max_displacement: FloatInput,
+        *,
+        tolerance: _FloatScalarInput | None = None,
+        fixed_vertices: _BoolArray1D | Iterable[bool] | None = None,
+    ) -> Self:
+        """Round line and polygon boundary corners in a planar Space.
+
+        Every point of the emitted linework is within ``max_displacement`` of
+        its input chain and vice versa, in Euclidean XY distance. This includes
+        chord interiors, not just vertices. The bound does not transfer through
+        later edits such as grid snapping. Topology and validity are not guaranteed.
+
+        Open endpoints, repeated vertices, straight runs and exact reversals stay
+        fixed. Each other unpinned corner uses a quadratic Bézier trim consuming
+        at most half of either incident edge. A trim that cannot be certified at
+        coordinate precision leaves the vertex intact. Z/M follow source edges,
+        with the corner's original values at the curve midpoint. Closed lines and
+        rings are cyclic unless the seam records differ or either copy is pinned.
+
+        Parameters
+        ----------
+        max_displacement : float or sequence of float
+            Finite non-negative bound in native XY units, shared or one per row
+            including missing rows. Zero keeps the input row.
+        tolerance : float, optional
+            Finite non-negative target for approximating each quadratic in native
+            XY units, independent of the displacement bound. ``None`` uses local
+            automatic sampling; zero requests best-effort refinement. The midpoint
+            is always sampled, even for a coarse target.
+
+        fixed_vertices : sequence of bool, optional
+            One flag per record in ``.coords`` order, including closure copies.
+            True preserves that exact vertex. Empty and missing values consume no
+            flags. This flat mask does not broadcast.
+
+        Returns
+        -------
+        GeometryArray
+            Same row kinds, missingness and Space. Points and empties are unchanged.
+
+
+        Raises
+        ------
+        GeometryError
+            For nonplanar Space, a negative or nonfinite distance, or mask length
+            different from the coordinate count.
+        TypeError
+            If the mask is not one-dimensional and boolean.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> road = gm.LineString([(0, 0), (4, 0), (4, 4), (8, 4)])
+        >>> pinned = [False, True, False, False]
+        >>> rounded = road.round_corners(0.5, tolerance=0.1, fixed_vertices=pinned)
+        >>> (4, 0) in rounded.coords and (4, 4) not in rounded.coords
+        True
+        """
     def smooth(
         self,
         *,

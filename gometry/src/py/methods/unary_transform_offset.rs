@@ -1,3 +1,8 @@
+use numpy::{PyArrayDescrMethods as _, PyUntypedArray, PyUntypedArrayMethods as _};
+use pyo3::exceptions::PyTypeError;
+use pyo3::types::PyAnyMethods as _;
+
+use crate::boundary::coordinates::measure_shape;
 use crate::dispatch::{MetricOp, kernels};
 use crate::geometry::{DEFAULT_MITER_LIMIT, OffsetMode};
 use crate::py::errors;
@@ -37,6 +42,37 @@ fn parse_constructive_tolerance(
         ));
     }
     Ok(tolerance)
+}
+
+/// A mask is a column over stored coordinates, not a row index or a scalar
+/// broadcast. In particular, even an empty NumPy input must have bool dtype.
+fn parse_fixed_vertices(value: &Bound<'_, PyAny>, expected: usize) -> PyResult<Vec<bool>> {
+    let bad_type = || PyTypeError::new_err("fixed_vertices must be a one-dimensional boolean mask");
+    let bad_length = |got| {
+        errors::parameter_error(
+            format!("fixed_vertices length {got} does not match coordinate count {expected}"),
+            "fixed_vertices",
+        )
+    };
+    if let Ok(array) = value.cast::<PyUntypedArray>() {
+        if array.ndim() != 1 || array.dtype().kind() != b'b' {
+            return Err(bad_type());
+        }
+        if numpy::PyUntypedArrayMethods::len(array) != expected {
+            return Err(bad_length(numpy::PyUntypedArrayMethods::len(array)));
+        }
+        // Use the same noncanonical-byte-safe copy as row indexing.
+        return match crate::array::numpy_fancy_index(value, "fixed_vertices", "fixed_vertices")? {
+            Some(crate::array::NumpyFancyIndex::Mask(mask)) => Ok(mask),
+            _ => Err(bad_type()),
+        };
+    }
+    crate::collect_py_iter_exact(
+        value,
+        expected,
+        |item| item.extract::<bool>().map_err(|_| bad_type()),
+        bad_length,
+    )
 }
 
 fn validate_segmentize_options(
@@ -170,6 +206,47 @@ impl PyGeometry {
             move |data, ctx| {
                 kernels::unary_simplify(data, ctx, &tolerance, method, preserve_topology)
             },
+        )
+    }
+
+    #[doc = doc_round_corners!(scalar)]
+    #[pyo3(signature = (max_displacement, *, tolerance = None, fixed_vertices = None))]
+    pub fn round_corners(
+        &self,
+        py: Python<'_>,
+        max_displacement: &Bound<'_, PyAny>,
+        tolerance: Option<&Bound<'_, PyAny>>,
+        fixed_vertices: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<crate::Typed> {
+        let limit = F64Param::parse_raw(max_displacement, "max_displacement", unary_len!(scalar))?;
+        limit.require_non_negative("max_displacement")?;
+        let tolerance = parse_constructive_tolerance(tolerance, "round_corners")?;
+        let vertices = fixed_vertices
+            .map(|value| {
+                parse_fixed_vertices(
+                    value,
+                    measure_shape(py, self.shape.shape())?.len_for_python()?,
+                )
+            })
+            .transpose()?;
+        let mut fixed = vertices.as_deref();
+        unary_spine_shapes!(
+            scalar,
+            py,
+            self,
+            crate::dispatch::Operation::RoundCorners,
+            None,
+            default,
+            move |data, ctx| {
+                let mut budget =
+                    crate::geometry::ExpansionBudget::new("round_corners", "tolerance");
+                data.shape().round_corners_budgeted(
+                    limit.get(ctx.lane.row()),
+                    tolerance,
+                    &mut fixed,
+                    &mut budget,
+                )
+            }
         )
     }
 
@@ -431,6 +508,44 @@ impl PyGeometryArray {
             }),
             move |data, ctx| {
                 kernels::unary_simplify(data, ctx, &tolerance, method, preserve_topology)
+            },
+        )
+    }
+
+    #[doc = doc_round_corners!(array)]
+    #[pyo3(signature = (max_displacement, *, tolerance = None, fixed_vertices = None))]
+    pub fn round_corners(
+        &self,
+        py: Python<'_>,
+        max_displacement: &Bound<'_, PyAny>,
+        tolerance: Option<&Bound<'_, PyAny>>,
+        fixed_vertices: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let limit = F64Param::parse_raw(
+            max_displacement,
+            "max_displacement",
+            unary_len!(array, self),
+        )?;
+        limit.require_non_negative("max_displacement")?;
+        let tolerance = parse_constructive_tolerance(tolerance, "round_corners")?;
+        let vertices = fixed_vertices
+            .map(|value| parse_fixed_vertices(value, self.coordinate_view().len_for_python(py)?))
+            .transpose()?;
+        let mut fixed = vertices.as_deref();
+        crate::dispatch::unary_array_shapes_budgeted(
+            py,
+            self,
+            crate::dispatch::Operation::RoundCorners,
+            None,
+            crate::crs::MetricSelection::Default,
+            "tolerance",
+            move |data, ctx, budget| {
+                data.shape().round_corners_budgeted(
+                    limit.get(ctx.lane.row()),
+                    tolerance,
+                    &mut fixed,
+                    budget,
+                )
             },
         )
     }

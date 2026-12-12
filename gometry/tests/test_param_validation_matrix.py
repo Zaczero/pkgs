@@ -363,7 +363,7 @@ def test_negative_where_invalid_raises(
         array_call()
 
 
-@pytest.mark.parametrize('method', ['buffer', 'offset_curve'])
+@pytest.mark.parametrize('method', ['buffer', 'offset_curve', 'round_corners'])
 @pytest.mark.parametrize(
     'bad',
     [-1.0, NAN, POS_INF, NEG_INF, [0.1, 0.2]],
