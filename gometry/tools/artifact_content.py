@@ -184,33 +184,53 @@ def _source_input_records(
     return [*fixed, *source_files], native_files
 
 
-def source_root_entries(root: Path) -> list[tuple[str, str, Path]]:
+def _source_rules(manifest: Path) -> Iterator[tuple[int, str, str]]:
     """Read the single source/include list shared with the Rust build script."""
-    repo = root.parent.resolve()
-    manifest = root / 'native' / 'source_roots.txt'
     try:
         lines = manifest.read_text(encoding='utf-8').splitlines()
     except OSError as error:
         raise AssertionError(
             f'cannot read source-root manifest {manifest}: {error}'
         ) from error
-    entries = []
     for number, raw in enumerate(lines, 1):
         line = raw.strip()
         if not line or line.startswith('#'):
             continue
         fields = line.split()
-        if len(fields) != 2 or fields[0] not in {'cargo', 'root'}:
+        if len(fields) != 2 or fields[0] not in {'cargo', 'root', 'omit'}:
             raise AssertionError(
                 f'invalid source-root entry at {manifest}:{number}: {raw!r}'
             )
         kind, relative = fields
+        if kind == 'omit' and not relative.startswith('vendor/'):
+            raise AssertionError(
+                f'not a vendor subtree at {manifest}:{number}: {relative!r}'
+            )
         path = PurePosixPath(relative)
         if path.is_absolute() or '..' in path.parts:
             raise AssertionError(
                 f'source-root path escapes the repository at {manifest}:{number}: {relative!r}'
             )
-        source_root = repo.joinpath(*path.parts)
+        yield number, kind, relative
+
+
+def omitted_source_prefixes(root: Path) -> tuple[str, ...]:
+    """Checkout-only vendor directories, delimited to keep similarly named sources."""
+    return tuple(
+        f'{relative}/'
+        for _, kind, relative in _source_rules(root / 'native' / 'source_roots.txt')
+        if kind == 'omit'
+    )
+
+
+def source_root_entries(root: Path) -> list[tuple[str, str, Path]]:
+    repo = root.parent.resolve()
+    manifest = root / 'native' / 'source_roots.txt'
+    entries = []
+    for number, kind, relative in _source_rules(manifest):
+        if kind == 'omit':
+            continue
+        source_root = repo / relative
         try:
             resolved = source_root.resolve(strict=True)
         except OSError as error:
@@ -266,9 +286,15 @@ def _collect_source_files(
 def source_input_digests(root: Path = ROOT) -> dict[str, str]:
     """Match the source and native digests emitted by ``gometry/build.rs``."""
     package_files, native_files = _source_input_records(root)
+    # Producer checkout verification still consumes the complete inventory.
+    omitted = omitted_source_prefixes(root)
     files = chain(
         ((logical, path, False) for logical, path in package_files),
-        ((logical, path, True) for logical, path in native_files),
+        (
+            (logical, path, True)
+            for logical, path in native_files
+            if not logical.startswith(omitted)
+        ),
     )
     source_digest = hashlib.sha256()
     native_digest = hashlib.sha256()
@@ -323,11 +349,13 @@ def is_python_package_member(relative: str) -> bool:
 
 
 def libtiff_source_members() -> set[str]:
+    omitted = omitted_source_prefixes(ROOT)
     return {
         path.relative_to(LIBTIFF).as_posix()
         for path in LIBTIFF.rglob('*')
         if path.is_file()
         and not has_hidden_component(path.relative_to(LIBTIFF).as_posix())
+        and not path.relative_to(ROOT.parent).as_posix().startswith(omitted)
     }
 
 

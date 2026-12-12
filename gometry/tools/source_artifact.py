@@ -55,6 +55,7 @@ from artifact_content import (
     is_python_package_member,
     is_text_member,
     libtiff_source_members,
+    omitted_source_prefixes,
     python_member_hashes,
     source_input_digests,
     source_root_entries,
@@ -358,8 +359,10 @@ def _root_sdist_files(root: Path) -> dict[str, Path]:
 
 
 def _include_root_sdist_files(sdist: Path, root: Path = ROOT) -> None:
-    """Add root-owned non-Cargo inputs that Maturin cannot include from a parent path."""
-    _rewrite_sdist(sdist, _root_sdist_files(root))
+    """Apply one package boundary to both Maturin's and our own vendor inputs."""
+    _rewrite_sdist(
+        sdist, _root_sdist_files(root), omitted=omitted_source_prefixes(root)
+    )
 
 
 def _rewrite_sdist(
@@ -367,16 +370,20 @@ def _rewrite_sdist(
     extras: Mapping[str, Path],
     *,
     replacements: Mapping[str, bytes] | None = None,
+    omitted: tuple[str, ...] = (),
 ) -> None:
-    """Atomically add root-owned files and replace existing standalone Cargo inputs."""
-    if not extras and not replacements:
+    """Atomically select vendor files and replace standalone Cargo inputs."""
+    if not extras and not replacements and not omitted:
         return
     archive_root = (
         f'gometry-{sdist.name.removeprefix("gometry-").removesuffix(".tar.gz")}'
     )
     additions = {
-        f'{archive_root}/{relative}': path for relative, path in extras.items()
+        f'{archive_root}/{relative}': path
+        for relative, path in extras.items()
+        if not relative.startswith(omitted)
     }
+    omitted_members = tuple(f'{archive_root}/{prefix}' for prefix in omitted)
     source_date_epoch = os.environ.get('SOURCE_DATE_EPOCH')
     if source_date_epoch is not None and not source_date_epoch.isdecimal():
         raise AssertionError(f'invalid SOURCE_DATE_EPOCH: {source_date_epoch!r}')
@@ -411,6 +418,8 @@ def _rewrite_sdist(
                 temporary_path, 'w:gz', format=tarfile.PAX_FORMAT
             ) as output:
                 for member in members:
+                    if member.name.startswith(omitted_members):
+                        continue
                     if member.name in updates:
                         payload = updates[member.name]
                         member.size = len(payload)
@@ -1169,6 +1178,10 @@ def _sdist_cargo_evidence(
     root: Path, preimage_bytes: bytes, *, locked: bool
 ) -> dict[str, Any]:
     """Prune the workspace graph at staging only; consumers must open it locked."""
+    # No shipped files may escape the shared digest via checkout-only rules.
+    for prefix in omitted_source_prefixes(root / 'gometry'):
+        if (root / prefix).exists():
+            raise AssertionError(f'sdist contains checkout-only subtree: {prefix}')
     preimage = _lock_tuples(preimage_bytes)
     metadata = cargo_metadata(root, locked=locked)
     normalized_bytes = (root / 'Cargo.lock').read_bytes()

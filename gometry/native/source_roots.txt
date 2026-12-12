@@ -21,3 +21,15 @@ root vendor/libtiff
 root vendor/nlohmann-json
 root vendor/proj
 root vendor/s2geometry
+
+# `omit` removes a vendor subtree from both the sdist and build digests,
+# never from producer checkout verification. Keep H3's dataset consumers
+# together with their data. The libtiff CMake build disables all four targets.
+omit vendor/h3o/benches
+omit vendor/h3o/dataset
+omit vendor/h3o/tests
+omit vendor/libtiff/source/contrib
+omit vendor/libtiff/source/doc
+omit vendor/libtiff/source/test
+omit vendor/libtiff/source/tools
+omit vendor/pyo3/pyo3/branding

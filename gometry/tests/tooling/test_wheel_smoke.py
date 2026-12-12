@@ -543,7 +543,7 @@ def test_libtiff_build_reports_uninitialized_source(tmp_path: Path) -> None:
     assert LIBTIFF_INIT_HINT in result.stderr, result.stderr
 
 
-@pytest.mark.parametrize('change', ['unstaged', 'staged', 'untracked'])
+@pytest.mark.parametrize('change', ['unstaged', 'staged', 'untracked', 'omitted'])
 def test_libtiff_staging_rejects_dirty_checkout(
     change: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -584,10 +584,12 @@ def test_libtiff_staging_rejects_dirty_checkout(
         (source / 'untracked.txt').write_text('unexpected input\n')
         expected = 'libtiff submodule has untracked files'
     else:
-        cmake = source / 'CMakeLists.txt'
-        cmake.write_bytes(cmake.read_bytes() + b'\n# unexpected input\n')
+        changed = source / (
+            'test/CMakeLists.txt' if change == 'omitted' else 'CMakeLists.txt'
+        )
+        changed.write_bytes(changed.read_bytes() + b'\n# unexpected input\n')
         if change == 'staged':
-            subprocess.run(['git', 'add', '--', cmake.name], cwd=source, check=True)
+            subprocess.run(['git', 'add', '--', changed.name], cwd=source, check=True)
         expected = 'libtiff submodule has tracked changes'
     with pytest.raises(AssertionError, match=expected):
         source_artifact.verify_libtiff_checkout()
@@ -953,6 +955,50 @@ def test_source_roots_bind_vendored_ffi_content(tmp_path: Path) -> None:
     after = artifact_content.source_input_digests(root)
     assert before['source_inputs_sha256'] != after['source_inputs_sha256']
     assert before['native_source_inputs_sha256'] != after['native_source_inputs_sha256']
+
+
+def test_sdist_and_build_digests_share_vendor_boundaries(tmp_path: Path) -> None:
+    root = _source_root(tmp_path)
+    (root / 'python/gometry').mkdir(parents=True)
+    shutil.copyfile(
+        GOMETRY_ROOT / 'native/source_roots.txt', root / 'native/source_roots.txt'
+    )
+    for _, relative, _ in artifact_content.source_root_entries(GOMETRY_ROOT):
+        (tmp_path / relative).mkdir(parents=True)
+    shipped = {
+        'vendor/h3o/src/lib.rs',
+        'vendor/h3o/LICENSE',
+        'vendor/pyo3/pyo3/guide/src/faq.md',
+        'vendor/libtiff/source/libtiff/tif_lzw.c',
+        'vendor/libtiff/source/test-support.c',
+    }
+    omitted = {
+        'vendor/h3o/dataset/avgEdgeLen.txt',
+        'vendor/h3o/benches/h3/main.rs',
+        'vendor/h3o/tests/integration_tests.rs',
+        'vendor/pyo3/pyo3/branding/pyotr.png',
+        'vendor/libtiff/source/test/image.tif',
+    }
+    sdist = tmp_path / 'gometry-1.0.0.tar.gz'
+    with tarfile.open(sdist, 'w:gz') as archive:
+        for name in sorted(shipped | omitted):
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'fixture')
+            if not name.startswith('vendor/libtiff/'):
+                archive.add(path, f'gometry-1.0.0/{name}')
+    before = artifact_content.source_input_digests(root)
+    assert 'vendor/h3o/dataset/avgEdgeLen.txt' in source_artifact._producer_input_paths(
+        root
+    )
+    source_artifact._include_root_sdist_files(sdist, root)
+    with tarfile.open(sdist) as archive:
+        assert set(archive.getnames()) == {f'gometry-1.0.0/{name}' for name in shipped}
+    for name in omitted:
+        (tmp_path / name).unlink()
+    assert artifact_content.source_input_digests(root) == before
+    (tmp_path / 'vendor/libtiff/source/test-support.c').unlink()
+    assert artifact_content.source_input_digests(root) != before
 
 
 def test_build_features_exclude_siblings_and_include_host_dependencies(

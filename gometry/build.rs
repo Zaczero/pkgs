@@ -212,68 +212,62 @@ fn source_input_digests(manifest_dir: &Path) -> std::io::Result<(String, String)
         &mut native_files,
         SourceTree::Native,
     )?;
-    for (logical_root, source_root, tree) in source_roots(manifest_dir)? {
-        println!("cargo:rerun-if-changed={}", source_root.display());
-        collect_files(&source_root, &logical_root, &mut native_files, tree)?;
-    }
+    collect_workspace_inputs(manifest_dir, &mut native_files)?;
     digest_files(package_files, native_files)
 }
 
-fn source_roots(manifest_dir: &Path) -> std::io::Result<Vec<(String, PathBuf, SourceTree)>> {
+/// The source packager applies these same directory boundaries to the archive.
+fn collect_workspace_inputs(
+    manifest_dir: &Path,
+    files: &mut Vec<(String, PathBuf)>,
+) -> std::io::Result<()> {
     let workspace_root = manifest_dir
         .parent()
         .ok_or_else(|| std::io::Error::other("gometry manifest has no workspace parent"))?;
     let manifest = manifest_dir.join("native/source_roots.txt");
     let contents = fs::read_to_string(&manifest)?;
-    contents
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                return None;
-            }
-            Some(line)
-        })
-        .map(|line| {
-            let mut fields = line.split_whitespace();
-            let kind = fields.next();
-            let relative = fields.next();
-            if fields.next().is_some() {
-                return Err(std::io::Error::other(format!(
-                    "invalid source root in {}: {line:?}",
-                    manifest.display()
-                )));
-            }
-            let (Some(kind), Some(relative)) = (kind, relative) else {
-                return Err(std::io::Error::other(format!(
-                    "invalid source root in {}: {line:?}",
-                    manifest.display()
-                )));
-            };
-            let tree = match kind {
-                "cargo" => SourceTree::CargoRoot,
-                "root" => SourceTree::Native,
-                _ => {
-                    return Err(std::io::Error::other(format!(
-                        "invalid source root in {}: {line:?}",
-                        manifest.display()
-                    )));
-                },
-            };
-            let relative_path = Path::new(relative);
-            if relative_path.is_absolute()
-                || relative_path
-                    .components()
-                    .any(|component| component == std::path::Component::ParentDir)
-            {
-                return Err(std::io::Error::other(format!(
-                    "source root escapes the workspace in {}: {relative:?}",
-                    manifest.display()
-                )));
-            }
-            Ok((relative.to_owned(), workspace_root.join(relative), tree))
-        })
-        .collect()
+    let mut omitted = Vec::new();
+    for line in contents.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let invalid = || {
+            std::io::Error::other(format!(
+                "invalid source root in {}: {line:?}",
+                manifest.display()
+            ))
+        };
+        let mut fields = line.split_whitespace();
+        let (Some(kind), Some(relative), None) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(invalid());
+        };
+        let relative_path = Path::new(relative);
+        if relative_path.is_absolute()
+            || relative_path
+                .components()
+                .any(|component| component == std::path::Component::ParentDir)
+        {
+            return Err(std::io::Error::other(format!(
+                "source root escapes the workspace in {}: {relative:?}",
+                manifest.display()
+            )));
+        }
+        let tree = match kind {
+            "cargo" => SourceTree::CargoRoot,
+            "root" => SourceTree::Native,
+            "omit" if relative.starts_with("vendor/") => {
+                omitted.push(format!("{relative}/"));
+                continue;
+            },
+            _ => return Err(invalid()),
+        };
+        let source_root = workspace_root.join(relative);
+        println!("cargo:rerun-if-changed={}", source_root.display());
+        collect_files(&source_root, relative, files, tree)?;
+    }
+    files.retain(|(logical, _)| !omitted.iter().any(|prefix| logical.starts_with(prefix)));
+    Ok(())
 }
 
 /// Hash the full source inventory and its native subset in v1 logical-path order.
