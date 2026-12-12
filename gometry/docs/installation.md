@@ -78,14 +78,18 @@ print("area m²:", round(corridor.area))
 
 ## Build from source
 
+If no wheel matches your platform, install the build tools below and retry
+your `uv` or `pip` command. On x86-64, source builds target the same
+`x86-64-v2` CPU baseline as the wheels.
+
 You don't need a checkout, submodules or a system GIS installation. Install
 Rust nightly with rustup, a C/C++ toolchain (C++17, or C++20 with MSVC),
 CMake 3.22.1 or later, Git and the `sqlite3` command. Git applies the
 bundled compatibility patches; `sqlite3` builds the coordinate reference
 database. Both are build tools only.
 
-On Debian 13, with rustup installed and a fresh Python virtual environment
-active:
+To request a source build on Debian 13, start with rustup installed and a
+fresh Python virtual environment active:
 
 ```bash
 sudo apt-get install build-essential cmake git sqlite3

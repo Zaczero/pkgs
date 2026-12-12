@@ -69,6 +69,10 @@ Check that Gres imports and print the installed version. This does not connect t
 
 ## Build from source
 
+If no wheel matches your platform, install the build tools below and retry
+your `uv` or `pip` command. On x86-64, source builds target the same
+`x86-64-v2` CPU baseline as the wheels.
+
 Install Rust nightly with rustup, a C/C++ toolchain, Make and CMake. On
 Debian or Ubuntu, install `build-essential` and `cmake`. You don't need a
 PostgreSQL installation or `libpq` to build the driver. In a fresh virtual
@@ -79,8 +83,12 @@ rustup toolchain install nightly --profile minimal
 python -m pip install --no-binary=gres gres
 ```
 
-If an older source archive selects stable Cargo, prefix the pip command with
-`RUSTUP_TOOLCHAIN=nightly`. This leaves your default Rust toolchain unchanged.
+If you install `gres[postgis]` and pip also builds gometry, you'll need Git
+and the `sqlite3` command. See [gometry's build requirements](https://gometry.monicz.dev/installation/#build-from-source).
+
+If Cargo reports that `profile-rustflags` requires nightly, prefix the pip
+command with `RUSTUP_TOOLCHAIN=nightly`. This leaves your default Rust
+toolchain unchanged.
 
 ## Next steps
 

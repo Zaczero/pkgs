@@ -43,7 +43,9 @@ See [Compatibility](about/compatibility.md) for wheel tags and platform restrict
     pip install "h2corn[uvloop]"
     ```
 
-Windows and free-threaded builds without a `uvloop` wheel fall back to `asyncio` automatically under `--loop auto`.
+On Windows, `--loop auto` always uses `asyncio`. On other platforms, the
+extra requires `uvloop`. If there's no matching `uvloop` wheel and you don't
+want to compile it, install `h2corn` without the extra.
 
 ## Verify
 
@@ -54,6 +56,10 @@ h2corn --version
 ```
 
 ## Build from source
+
+If no wheel matches your platform, install the build tools below and retry
+your `uv` or `pip` command. On x86-64, source builds target the same
+`x86-64-v2` CPU baseline as the wheels.
 
 Install Rust nightly with rustup, a C/C++ toolchain, Make and CMake. On
 Debian or Ubuntu, install `build-essential` and `cmake`. In a fresh
