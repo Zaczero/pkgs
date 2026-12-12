@@ -6,6 +6,7 @@ license = "Apache-2.0 OR MIT"
 publish.workspace = true
 description = "The typed PostgreSQL and PostGIS driver for Python, built in Rust"
 repository = "https://github.com/Zaczero/pkgs/tree/main/gres"
+exclude = ["/docs/assets/social.png"]
 
 [lib]
 name = "_lib"

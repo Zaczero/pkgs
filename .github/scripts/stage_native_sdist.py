@@ -89,8 +89,11 @@ def finalize(archive: Path) -> None:
                 gzip.GzipFile(filename='', fileobj=raw, mode='wb', mtime=0) as gz,
                 tarfile.open(fileobj=gz, mode='w') as target,
             ):
+                # Maturin bundles the vendored crate's artwork in every sdist.
+                # Keep the guide and examples: PyO3 uses include_str! on them.
+                artwork = f'{root.name}/vendor/pyo3/pyo3/branding/'
                 for member in source.getmembers():
-                    if member.name in patched:
+                    if member.name in patched or member.name.startswith(artwork):
                         continue
                     target.addfile(
                         member, source.extractfile(member) if member.isfile() else None
