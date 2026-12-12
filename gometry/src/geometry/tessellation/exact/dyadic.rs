@@ -399,6 +399,15 @@ impl<'a> Aligned<'a> {
     }
 }
 
+/// Algorithm D reduces the normalized dividend to the remainder in place.
+/// Euclid can reuse all three allocations across successive divisions.
+#[derive(Default)]
+struct DivisionBuffers {
+    quotient: Vec<u64>,
+    remainder: Vec<u64>,
+    normalized_divisor: Vec<u64>,
+}
+
 impl ExactDyadic {
     pub(crate) fn try_clone_with_work<W: Work>(&self, work: &mut W) -> Result<Self> {
         Ok(Self {
@@ -1223,10 +1232,17 @@ impl ExactDyadic {
         Ok(Ordering::Equal)
     }
 
-    fn try_clone_words_with_work<W: Work>(words: &[u64], work: &mut W) -> Result<Vec<u64>> {
+    fn try_copy_words_with_work<W: Work>(
+        words: &[u64],
+        out: &mut Vec<u64>,
+        work: &mut W,
+    ) -> Result<()> {
         work.charge_product_into_error(words.len(), 1)?;
         work.charge_product_into_error(words.len(), 1)?;
-        Ok(words.to_vec())
+        out.clear();
+        out.reserve_exact(words.len());
+        out.extend_from_slice(words);
+        Ok(())
     }
 
     fn try_trim_words_with_work<W: Work>(words: &mut Vec<u64>, work: &mut W) -> Result<()> {
@@ -1239,17 +1255,29 @@ impl ExactDyadic {
         }
     }
 
-    /// Quotient and remainder of trimmed magnitudes, one 64-bit digit at a
-    /// time (Knuth, Algorithm D): the divisor is normalized so its top bit is
-    /// set, which keeps every estimated digit at most two above the true one.
-    /// Callers pass a nonzero trimmed divisor; the one-limb case and normalized
-    /// high word therefore both divide by nonzero values.
     #[cfg(test)]
     pub(crate) fn div_rem_unsigned(dividend: &[u64], divisor: &[u64]) -> (Vec<u64>, Vec<u64>) {
         Self::div_rem_unsigned_with_work(dividend, divisor, &mut Unmetered)
             .expect("unmetered unsigned division cannot fail")
     }
 
+    /// Quotient and remainder of trimmed magnitudes, one 64-bit digit at a
+    /// time (Knuth, Algorithm D): the divisor is normalized so its top bit is
+    /// set, which keeps every estimated digit at most two above the true one.
+    /// Callers pass a nonzero trimmed divisor; the one-limb case and normalized
+    /// high word therefore both divide by nonzero values.
+    pub(crate) fn div_rem_unsigned_with_work<W: Work>(
+        dividend: &[u64],
+        divisor: &[u64],
+        work: &mut W,
+    ) -> Result<(Vec<u64>, Vec<u64>)> {
+        let mut buffers = DivisionBuffers::default();
+        Self::div_rem_into_with_work(dividend, divisor, &mut buffers, work)?;
+        Ok((buffers.quotient, buffers.remainder))
+    }
+
+    /// Charge each logical reservation and pass regardless of retained capacity,
+    /// so the same division costs the same work in isolation and inside a GCD.
     #[expect(
         clippy::indexing_slicing,
         reason = "for a nonzero divisor, n >= 2 after the one-limb case and m >= n after the magnitude comparison; shifted u has m + 1 limbs, v has n, and j <= m - n with i < n bounds every offset"
@@ -1258,18 +1286,25 @@ impl ExactDyadic {
         clippy::arithmetic_side_effects,
         reason = "the one-limb divisor is nonzero after the top-limb invariant, and Algorithm D's normalized divisor top is nonzero"
     )]
-    pub(crate) fn div_rem_unsigned_with_work<W: Work>(
+    fn div_rem_into_with_work<W: Work>(
         dividend: &[u64],
         divisor: &[u64],
+        buffers: &mut DivisionBuffers,
         work: &mut W,
-    ) -> Result<(Vec<u64>, Vec<u64>)> {
+    ) -> Result<()> {
+        let DivisionBuffers {
+            quotient,
+            remainder: u,
+            normalized_divisor: v,
+        } = buffers;
         debug_assert!(divisor.last().is_some_and(|&high| high != 0));
         if Self::compare_unsigned_with_work(dividend, divisor, work)? == Ordering::Less {
-            return Ok((Vec::new(), Self::try_clone_words_with_work(dividend, work)?));
+            quotient.clear();
+            return Self::try_copy_words_with_work(dividend, u, work);
         }
         if let [digit] = *divisor {
             let digit = u128::from(digit);
-            let mut quotient = Self::try_clone_words_with_work(dividend, work)?;
+            Self::try_copy_words_with_work(dividend, quotient, work)?;
             let mut remainder = 0_u128;
             for limb in quotient.iter_mut().rev() {
                 work.charge_into_error(1)?;
@@ -1277,28 +1312,27 @@ impl ExactDyadic {
                 *limb = (value / digit) as u64;
                 remainder = value % digit;
             }
-            Self::try_trim_words_with_work(&mut quotient, work)?;
+            Self::try_trim_words_with_work(quotient, work)?;
             work.charge_into_error(1)?;
-            let remainder = if remainder == 0 {
-                Vec::new()
+            if remainder == 0 {
+                u.clear();
             } else {
-                work.charge_product_into_error(1, 1)?;
-                work.charge_product_into_error(1, 1)?;
-                vec![remainder as u64]
-            };
-            return Ok((quotient, remainder));
+                Self::try_copy_words_with_work(&[remainder as u64], u, work)?;
+            }
+            return Ok(());
         }
         let n = divisor.len();
         let m = dividend.len();
         let shift = divisor[n.wrapping_sub(1)].leading_zeros();
-        let shifted = |limbs: &[u64], extra: usize, work: &mut W| -> Result<Vec<u64>> {
+        let mut shifted = |limbs: &[u64], extra: usize, out: &mut Vec<u64>| -> Result<()> {
             let capacity = limbs.len().wrapping_add(extra);
             work.charge_product_into_error(capacity, 1)?;
             work.charge_product_into_error(limbs.len(), 1)?;
             if extra != 0 {
                 work.charge_into_error(1)?;
             }
-            let mut out = Vec::with_capacity(capacity);
+            out.clear();
+            out.reserve_exact(capacity);
             let mut carry = 0_u64;
             for &limb in limbs {
                 out.push((limb << shift) | carry);
@@ -1311,15 +1345,17 @@ impl ExactDyadic {
             if extra > 0 {
                 out.push(carry);
             }
-            Ok(out)
+            Ok(())
         };
-        let v = shifted(divisor, 0, work)?;
-        let mut u = shifted(dividend, 1, work)?;
+        shifted(divisor, 0, v)?;
+        shifted(dividend, 1, u)?;
         let final_digit = m.wrapping_sub(n);
         let quotient_length = final_digit.wrapping_add(1);
         work.charge_product_into_error(quotient_length, 1)?;
         work.charge_product_into_error(quotient_length, 1)?;
-        let mut quotient = vec![0; quotient_length];
+        quotient.clear();
+        quotient.reserve_exact(quotient_length);
+        quotient.resize(quotient_length, 0);
         let (top, next) = (
             u128::from(v[n.wrapping_sub(1)]),
             u128::from(v[n.wrapping_sub(2)]),
@@ -1355,7 +1391,7 @@ impl ExactDyadic {
             // A u64-sized estimate times one limb fits u128; one limb and its
             // borrow fit i128 exactly.
             let mut borrow = 0_i128;
-            for (limb, &divisor) in u.iter_mut().skip(j).take(n).zip(&v) {
+            for (limb, &divisor) in u.iter_mut().skip(j).take(n).zip(v.iter()) {
                 let product = estimate.wrapping_mul(u128::from(divisor));
                 let difference = i128::from(*limb)
                     .wrapping_sub(borrow)
@@ -1372,7 +1408,7 @@ impl ExactDyadic {
                 work.charge_into_error(2)?;
                 quotient[j] = quotient[j].wrapping_sub(1);
                 let mut carry = 0_u128;
-                for (limb, &divisor) in u.iter_mut().skip(j).take(n).zip(&v) {
+                for (limb, &divisor) in u.iter_mut().skip(j).take(n).zip(v.iter()) {
                     let sum = u128::from(*limb)
                         .wrapping_add(u128::from(divisor))
                         .wrapping_add(carry);
@@ -1382,7 +1418,7 @@ impl ExactDyadic {
                 u[high] = u[high].wrapping_add(carry as u64);
             }
         }
-        Self::try_trim_words_with_work(&mut quotient, work)?;
+        Self::try_trim_words_with_work(quotient, work)?;
         work.charge_into_error(1)?;
         u.truncate(n);
         if shift != 0 {
@@ -1397,8 +1433,7 @@ impl ExactDyadic {
                 u[i] = (limb >> shift) | high;
             }
         }
-        Self::try_trim_words_with_work(&mut u, work)?;
-        Ok((quotient, u))
+        Self::try_trim_words_with_work(u, work)
     }
 
     /// Floor or ceiling of the quotient by a positive power of two.
@@ -1611,8 +1646,11 @@ impl ExactDyadic {
         if let (Some(left), Some(right)) = (self.small_magnitude(), other.small_magnitude()) {
             return Self::odd_gcd_small(left, right, exponent, work);
         }
-        let mut left = Self::try_clone_words_with_work(&self.limbs, work)?;
-        let mut right = Self::try_clone_words_with_work(&other.limbs, work)?;
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        Self::try_copy_words_with_work(&self.limbs, &mut left, work)?;
+        Self::try_copy_words_with_work(&other.limbs, &mut right, work)?;
+        let mut buffers = DivisionBuffers::default();
         while !right.is_empty() {
             if let (Some(a), Some(b)) = (Self::small_words(&left), Self::small_words(&right)) {
                 // Euclidean steps preserve the original odd GCD, even if a
@@ -1624,10 +1662,11 @@ impl ExactDyadic {
                     work,
                 );
             }
-            let (_, remainder) = Self::div_rem_unsigned_with_work(&left, &right, work)?;
+            Self::div_rem_into_with_work(&left, &right, &mut buffers, work)?;
             work.charge_into_error(1)?;
-            left = right;
-            right = remainder;
+            // (a, b) -> (b, a % b), recycling a for the next dividend shift.
+            std::mem::swap(&mut left, &mut right);
+            std::mem::swap(&mut right, &mut buffers.remainder);
         }
         Ok(Self {
             negative: false,

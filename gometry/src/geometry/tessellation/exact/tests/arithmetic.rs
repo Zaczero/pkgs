@@ -149,6 +149,43 @@ fn work_division_matches_the_known_algorithm_d_addback_result() {
 }
 
 #[test]
+fn heap_gcd_charges_reused_divisions_and_keeps_a_wide_common_factor() {
+    use crate::test_support::{RecordingWork, allocation_count};
+
+    // Consecutive Fibonacci numbers times D = 2^128 + 1 keep the divisors
+    // three limbs wide, including the even intermediate remainders.
+    let left = ExactDyadic::from_parts(true, vec![13, 0, 13], 5);
+    let right = ExactDyadic::from_parts(false, vec![21, 0, 21], -3);
+    let expected = ExactDyadic::from_parts(false, vec![1, 0, 1], -3);
+    let (actual, allocations) = allocation_count(|| left.gcd(&right));
+    assert_eq!(actual, expected);
+    // Five vectors plus at most one carry-limb growth per rotating dividend.
+    assert!(allocations <= 8, "{allocations} allocations");
+
+    // Initial copies and swap: 21 ticks. Three full divisions: 32 each.
+    // The next (5D / 3D) spends 19 ticks before its three multiply cells.
+    let mut work = RecordingWork::with_remaining("heap_gcd", 136).unwrap();
+    let error = left.gcd_with_work(&right, &mut work).unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::Geometry(GeometryErrorKind::ExactEmbeddingSearchLimit {
+            operation: "heap_gcd",
+            ..
+        })
+    ));
+    assert_eq!(work.accepted.iter().sum::<u64>(), 136);
+    assert_eq!(work.attempted.last(), Some(&3));
+}
+
+#[test]
+fn heap_gcd_clears_the_remainder_when_the_divisor_shrinks_to_one_limb() {
+    // For D = 2^128 + 5, (2D + 3) % D = 3 and D % 3 = 0.
+    let dividend = ExactDyadic::from_parts(false, vec![13, 0, 2], 0);
+    let divisor = ExactDyadic::from_parts(false, vec![5, 0, 1], 0);
+    assert_eq!(dividend.gcd(&divisor), ExactDyadic::from_i64(3));
+}
+
+#[test]
 fn work_gcd_matches_the_inline_and_heap_euclid_results() {
     const PRIME: u64 = 0xFFFF_FFFF_FFFF_FFC5;
     let prime = u128::from(PRIME);
