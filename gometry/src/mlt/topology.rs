@@ -154,7 +154,7 @@ impl Topology {
         let axis = mlt_core::ZAxis {
             step,
             mode: if relative_to_ground {
-                mlt_core::HeightMode::RelativeToGround
+                mlt_core::HeightMode::Ground
             } else {
                 mlt_core::HeightMode::Absolute
             },
@@ -213,7 +213,7 @@ impl Topology {
         self.0.z_axis().map(|z| {
             (z.step.exponent(), match z.mode {
                 mlt_core::HeightMode::Absolute => "absolute",
-                mlt_core::HeightMode::RelativeToGround => "relative to ground",
+                mlt_core::HeightMode::Ground => "relative to ground",
             })
         })
     }

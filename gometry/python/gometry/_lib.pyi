@@ -25081,9 +25081,18 @@ class _MLTTopology:
     def ring_offsets(self) -> npt.NDArray[np.uint32] | None: ...
     def geometries(self) -> GeometryArray[Geometry]: ...
 
+@overload
 def _mlt_decode_local(
-    data: object, layers: list[str] | None = None, features: bool = False
-) -> list[dict[str, Any]]: ...
+    data: object, layers: list[str] | None = None, features: Literal[False] = False
+) -> list[tuple[str, int, int, Any, dict[str, Any], dict[str, Any], _MLTTopology]]: ...
+@overload
+def _mlt_decode_local(
+    data: object, layers: list[str] | None, features: Literal[True]
+) -> list[
+    tuple[
+        str, int, GeometryArray[Geometry], tuple[int | None, ...] | None, dict[str, Any]
+    ]
+]: ...
 def _mlt_validate_properties(rows: _FeaturePropertyRows, count: int) -> None: ...
 def _mlt_encode_layer(
     name: str,

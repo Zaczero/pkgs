@@ -69,11 +69,12 @@ def test_nested_columns_keep_null_items_and_full_width_integers() -> None:
     features = gm.Features(
         gm.points([0, 5], [2, 4]),
         properties=[
-            {'items': [{'id': 2**64 - 1}, None]},
-            {'items': [{'id': 3, 'flag': True}]},
+            {'name': 'café', 'items': [{'id': 2**64 - 1}, None]},
+            {'name': 'park', 'items': [{'id': 3, 'flag': True}]},
         ],
     )
     result = gm.from_mlt(gm.to_mlt(features, layer='nested'), layer='nested')
+    assert result.properties['name'] == ('café', 'park')
     assert result.properties['items'] == (
         ({'id': 2**64 - 1}, None),
         ({'id': 3, 'flag': True},),
@@ -83,6 +84,50 @@ def test_nested_columns_keep_null_items_and_full_width_integers() -> None:
     np.testing.assert_array_equal(values, [[0, 2], [5, 4]])
     with pytest.raises(ValueError, match=r'WRITEABLE|writeable'):
         values.setflags(write=True)
+
+
+def test_repeated_string_codes_preserve_nulls_and_measure_order() -> None:
+    labels = ('Łąki', None, 'central', 'Łąki') * 24
+    points = gm.Features.from_columns(
+        gm.points(range(96), range(96)), columns={'name': labels}
+    )
+    wire = gm.to_mlt(points, layer='roads')
+    assert gm.from_mlt(wire, layer='roads').properties['name'] == labels
+
+    names = ('north', 'south', 'north')
+    mesh = gm.MLTLayer.from_mesh(
+        [(0, 0, 1), (1, 0, 2), (0, 1, 3)],
+        [(0, 1, 2)],
+        name='roof',
+        z_exponent=0,
+        height_reference='absolute',
+        vertex_values={'label': names},
+    )
+    roof = gm.from_mlt(gm.to_mlt(mesh), layer='roof')
+    assert roof.measures['label'] == ('vertex', names, ((0, 3),))
+
+
+def test_sparse_nested_maps_stay_immutable_on_both_decode_paths() -> None:
+    frame = gm.TileBounds((0, 0, 8, 8), space=gm.Space(crs=3857, model='planar'))
+    points = gm.Features(
+        gm.points([0, 8, 16], [8, 16, 24]),
+        properties=[
+            {'stop': {'code': 'Łąki', 'days': [2, None, 5]}},
+            {},
+            {'stop': {'code': 'Bus'}},
+        ],
+    )
+    wire = gm.to_mlt(points, layer='stops', extent=64)
+    raw = gm.from_mlt(wire, layer='stops')
+    placed = gm.from_mlt(wire, layer='stops', frame=frame)
+    expected = ({'code': 'Łąki', 'days': (2, None, 5)}, None, {'code': 'Bus'})
+    assert raw.properties['stop'] == expected
+    assert tuple(placed.column('stop')) == expected
+    for stop in (raw.properties['stop'][0], placed.properties[0]['stop']):
+        with pytest.raises(TypeError):
+            stop['code'] = 'edited'
+    assert placed == raw.to_features(frame=frame)
+    assert gm.from_mlt(gm.to_mlt(raw), layer='stops').properties['stop'] == expected
 
 
 def test_lossy_property_merge_reports_the_feature_and_field() -> None:
@@ -199,6 +244,45 @@ def test_local_vertex_measure_run_can_be_absent_and_cannot_be_clipped_implicitly
         gm.to_mlt(
             data, layer='paths', m_name='survey', frame=gm.TileBounds((0, 0, 8, 8))
         )
+
+
+def test_v1_column_lengths_must_match_geometry_before_publication() -> None:
+    # The geometry stream has four points. IDs and optional i32 properties
+    # have independent counts; neither may shorten the layer to one row.
+    points = '023062020201040400134208081a54031478281363'
+    short_ids = bytes.fromhex('21010178400200041002010164' + points)
+    short_values = bytes.fromhex(
+        '2b010178400204110376616c' + points + '00600102ff011002010154'
+    )
+    valid = bytes.fromhex(
+        '2e010178400204110376616c' + points + '00600402ff0f1002040454545454'
+    )
+    frame = gm.TileBounds((0, 0, 64, 64))
+    for payload in (short_ids, short_values):
+        with pytest.raises(gm.ParseError, match='expected 4, got 1'):
+            gm.from_mlt(payload)
+        with pytest.raises(gm.ParseError, match='expected 4, got 1'):
+            gm.from_mlt(payload, layer='x', frame=frame)
+    assert gm.from_mlt(valid, layer='x').properties['val'].tolist() == [42] * 4
+
+
+def test_v2_fastpfor_interleaves_ids_across_four_lanes() -> None:
+    # Hand-packed 128-point layer. Only the first lane has bits set. The
+    # previous packing reads successfully but assigns 1 to the first 32 rows.
+    stored = bytes.fromhex(
+        '3a02017810800101880101010002300380010001 000c24'
+        ' 80000000 05000000 ffffffff 00000000 00000000 00000000'
+        ' 02000000 01000000 00000000'
+    )
+    assert gm.from_mlt(stored, layer='x').ids.tolist() == [1, 0, 0, 0] * 32
+
+
+def test_v2_fastpfor_preserves_full_width_ids() -> None:
+    # Two points, no full blocks, a variable-byte tail with 64-bit IDs.
+    stored = bytes.fromhex(
+        '1f020178100200100303003901 010c10 00000000 80 7f7f7f7f7f7f7f7f7f81 00'
+    )
+    assert gm.from_mlt(stored, layer='x').to_features().ids == (0, 2**64 - 1)
 
 
 # Pinned MapLibre specification fixtures (`id` v1, `mix_2_poly_mpoly_tri` v2),

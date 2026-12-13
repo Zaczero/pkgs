@@ -95,13 +95,7 @@ def _readonly(array: np.ndarray) -> np.ndarray:
     return np.frombuffer(array.tobytes(), dtype=array.dtype)
 
 
-def _aligned(values: np.ndarray, valid: np.ndarray | None) -> np.ndarray:
-    if valid is None:
-        if values.flags.writeable:
-            values.setflags(
-                write=False
-            )  # Owned Rust Vec, with a non-writeable buffer base.
-        return values
+def _aligned(values: np.ndarray, valid: np.ndarray) -> np.ndarray:
     full = np.zeros(len(valid), dtype=values.dtype)
     full[valid] = values
     return np.ma.MaskedArray(
@@ -135,12 +129,16 @@ class _NullableColumn:
         return _masked_values(storage)
 
 
-def _decoded_column(
-    values: np.ndarray, valid: np.ndarray | None
-) -> np.ndarray | _NullableColumn:
-    if valid is None:
-        return _aligned(values, None)
-    return _NullableColumn(values, valid)
+def _decoded_column(value: Any) -> Any:
+    # Only compact numeric columns carry a pair of arrays. Text and nested
+    # columns are tuples too, but their elements are never arrays.
+    if (
+        isinstance(value, tuple)
+        and len(value) == 2
+        and isinstance(value[0], np.ndarray)
+    ):
+        return _NullableColumn(*value)
+    return value
 
 
 def _masked_values(column: np.ndarray) -> list[Any]:
@@ -600,7 +598,7 @@ class MLTLayer:
 
     @property
     def triangle_offsets(self) -> npt.NDArray[np.uint32] | None:
-        """Triangle run boundaries per polygon in tessellations, per feature in meshes."""
+        """One triangle run per Polygon or MultiPolygon feature in tessellations, per feature in meshes."""
         return self._topology.triangle_offsets
 
     @property
@@ -812,43 +810,30 @@ def from_mlt(
     selected = [layer] if layer is not None else _names(layers, 'layers')
     if located:
         placed = {}
-        for r in _mlt_decode_local(data, selected, True):
+        for name, extent, grid, ids, cols in _mlt_decode_local(data, selected, True):
             geometry = locate_grid(
-                r['geometry'], r['extent'], tile, frame, target_space, tolerance, unit
+                grid, extent, tile, frame, target_space, tolerance, unit
             )
-            cols = r['properties']
-            for k, values in r['nested'].items():
-                cols[k] = _snapshot_feature_column(values, k, len(geometry))[0]
             rows = _FeaturePropertyRows.from_columns(cols, len(geometry))
-            ids = r['ids']
-            placed[r['name']] = Features._from_property_rows(
+            placed[name] = Features._from_property_rows(
                 geometry, rows, ids, 'id' if ids is not None else None
             )
         return placed[layer] if layer is not None else placed
     result = {}
-    for r in _mlt_decode_local(data, selected):
-        props = {
-            k: _decoded_column(*v)
-            if len(v) == 2 and isinstance(v[0], np.ndarray)
-            else v
-            for k, v in r['properties'].items()
-        }
-        props.update((key, _freeze_nested(rows)) for key, rows in r['nested'].items())
-        measures = {}
-        for k, (scope, data, spans) in r['measures'].items():
-            if isinstance(data, np.ndarray) and data.flags.writeable:
-                data.setflags(write=False)
-            measures[k] = (scope, data, tuple(spans))
-        value = MLTLayer._from_parts(
-            r['name'],
-            r['version'],
-            r['extent'],
-            None if r['ids'] is None else _decoded_column(*r['ids']),
+    for name, version, extent, ids, props, measures, topology in _mlt_decode_local(
+        data, selected
+    ):
+        for key, column in props.items():
+            props[key] = _decoded_column(column)
+        result[name] = MLTLayer._from_parts(
+            name,
+            version,
+            extent,
+            _decoded_column(ids),
             _Columns(props),
             measures,
-            r['topology'],
+            topology,
         )
-        result[value.name] = value
     return result[layer] if layer is not None else result
 
 

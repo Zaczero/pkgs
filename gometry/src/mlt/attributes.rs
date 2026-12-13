@@ -157,27 +157,32 @@ fn admit_map_field(
 }
 
 /// Resolve untyped nulls and nonnegative signed integers now that the column's type is final.
-fn normalize(value: NestedValue, kind: &NestedKind) -> NestedValue {
+fn normalize(value: &mut NestedValue, kind: &NestedKind) {
     if value.is_null() {
-        return kind.null_value();
+        *value = kind.null_value();
+        return;
     }
     match (value, kind) {
-        (NestedValue::Leaf(PropValue::I64(Some(x))), NestedKind::Leaf(PropKind::U64)) => {
-            NestedValue::Leaf(PropValue::U64(Some(
+        (NestedValue::Leaf(cell), NestedKind::Leaf(PropKind::U64)) => {
+            let PropValue::I64(Some(x)) = *cell else {
+                return;
+            };
+            *cell = PropValue::U64(Some(
                 x.try_into()
                     .expect("column admitted only nonnegative integers"),
-            )))
+            ));
         },
         (NestedValue::List(Some(items)), NestedKind::List(child)) => {
-            NestedValue::list(items.into_iter().map(|v| normalize(v, child)))
+            for item in items {
+                normalize(item, child);
+            }
         },
         (NestedValue::Map(Some(entries)), NestedKind::Map(fields)) => {
-            NestedValue::map(entries.into_iter().map(|(k, v)| {
-                let kind = fields.get(k.as_str()).expect("field was admitted");
-                (k, normalize(v, kind))
-            }))
+            for (key, entry) in entries {
+                normalize(entry, fields.get(key.as_str()).expect("field was admitted"));
+            }
         },
-        (v, _) => v,
+        _ => {},
     }
 }
 pub(super) struct Attributes {
@@ -192,7 +197,7 @@ enum Key {
 pub(super) struct Bindings<'a> {
     schema: &'a [(String, NestedKind)],
     keys: Vec<Key>,
-    cells: std::slice::Iter<'a, (usize, NestedValue)>,
+    cells: std::slice::IterMut<'a, (usize, NestedValue)>,
     lengths: std::vec::IntoIter<usize>,
 }
 impl Attributes {
@@ -252,7 +257,7 @@ impl Attributes {
         Ok(Bindings {
             schema: &self.schema,
             keys,
-            cells: self.cells.iter(),
+            cells: self.cells.iter_mut(),
             lengths: std::mem::take(&mut self.lengths).into_iter(),
         })
     }
@@ -276,7 +281,10 @@ impl<'a> Bindings<'a> {
                 },
                 Key::Nested(key) => {
                     let (_, kind) = self.schema.get(*ix).expect("registered kind");
-                    f.nested(*key, normalize(v.clone(), kind))
+                    // The writer borrows scalar strings but owns nested cells. Each
+                    // binding visits its cell once, so move the entire tree out.
+                    normalize(v, kind);
+                    f.nested(*key, std::mem::replace(v, kind.null_value()))
                         .map_err(|e| codec_error(&e))?;
                 },
             }
@@ -316,9 +324,9 @@ impl Attributes {
 impl OwnedRows {
     pub(super) fn row(&mut self, f: &mut mlt_core::TileFeatureBuilder<'_>) -> PyResult<()> {
         let count = self.lengths.next().expect("one length per geometry");
-        for (ix, v) in self.cells.by_ref().take(count) {
+        for (ix, mut value) in self.cells.by_ref().take(count) {
             let (_, kind) = self.schema.get(ix).expect("registered column");
-            let value = normalize(v, kind);
+            normalize(&mut value, kind);
             match self.keys.get(ix).expect("registered column") {
                 Key::Scalar(key, _) => {
                     let NestedValue::Leaf(value) = value else {

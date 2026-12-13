@@ -162,7 +162,7 @@ pub(super) fn encode<'py>(
             Ok::<_, PyErr>(ZAxis {
                 step: ZStep::new(exponent).map_err(|e| codec_error(&e))?,
                 mode: if relative {
-                    HeightMode::RelativeToGround
+                    HeightMode::Ground
                 } else {
                     HeightMode::Absolute
                 },

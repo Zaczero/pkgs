@@ -226,7 +226,17 @@ raises `RepresentabilityError`; rebuilding outlines from triangles would
 change the geometry. A fresh feature input with a null-valued key inside a
 nested map is rejected rather than quietly removing that key.
 
-**Cache compatibility.** The [experimental MLT v2 wire format](https://maplibre.org/maplibre-tile-spec/specification/v2/)
-can change without a new layer tag. Include the writer build in cache keys,
-keep caches invalidatable, and use readers you can update. Prefer MVT for
-clients you have not tested against your MLT writer.
+### Upgrading an MLT cache
+
+Include the writer build in cache keys. The [experimental MLT v2 wire format](https://maplibre.org/maplibre-tile-spec/specification/v2/)
+can change without a new layer tag. A mismatched reader can **silently
+return the wrong feature IDs or vertex measures**. A successful decode
+alone does not establish compatibility.
+
+`to_mlt` does not use FastPFOR or nested row shapes. For cached v2 tiles
+from other writers, check that they match the `mlt-core` 0.28 layout:
+four interleaved lanes per FastPFOR block, 64-bit FastPFOR offsets for
+ALP floating-point values, and no nested row shapes. If in doubt, rebuild
+from source with matching writers and readers. If tiles are your only copy,
+keep the original reader to recover the data first. Prefer MVT for clients
+you have not tested against your MLT writer.
