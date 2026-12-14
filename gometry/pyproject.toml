@@ -158,7 +158,7 @@ test-command = """python -c "import gometry as gm; \
   import numpy as np; \
   import sys, sysconfig; \
   assert not sysconfig.get_config_var('Py_GIL_DISABLED') or not sys._is_gil_enabled(), 'gometry re-enabled the GIL'; \
-  assert hasattr(gm.GeometryArray, 'to_wkb_column'), 'gometry 2 requires the Space EWKB column codec'; \
+  assert hasattr(gm.GeometryArray, 'to_wkb_column'), 'gometry requires the Space EWKB column codec'; \
   p = gm.Point(21, 52, space=gm.Space(crs=4326, model='planar')); \
   assert p.to_space(gm.Space(crs=3857, model='planar')).crs == gm.CRS(3857); \
   assert p.buffer(1000).area > 0; \
