@@ -9,3 +9,4 @@ include!("tests/density.rs");
 include!("tests/fast.rs");
 include!("tests/exact.rs");
 include!("tests/polygon.rs");
+mod harmonics;

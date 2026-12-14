@@ -188,12 +188,7 @@ impl GeographicAreaDensity {
                 // cos(mid) * sinc(span) - cos(origin), without subtracting
                 // nearly equal values for thin bands and small polar regions.
                 let difference = -2.0 * (origin + offset * 0.5).sin() * (offset * 0.5).sin();
-                let sinc_loss = if span.abs() < 0.01 {
-                    let square = span * span;
-                    square * (1.0 / 6.0 + square * (-1.0 / 120.0 + square / 5040.0))
-                } else {
-                    1.0 - span.sin() / span
-                };
+                let sinc_loss = super::harmonic_sinc_loss(span, || span.sin());
                 harmonic.coefficient * (difference - (origin + offset).cos() * sinc_loss)
             })
             .sum()

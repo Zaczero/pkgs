@@ -19,6 +19,7 @@ mod deviation;
 mod exact;
 mod fast;
 mod normal_ring;
+mod triangles;
 
 use self::bounds::{
     Bounded, BoundedSum, PositiveBound, accept_work_budget, area_scale_bound, ceil_log2,
@@ -237,10 +238,102 @@ pub(crate) fn polygon_area(
     polygon_area_with_selection(metric, polygon, frame, curve, AreaSelection::Stored)
 }
 
+/// `1 - sin(u)/u` contributes at leading order next to a pole. Avoid
+/// subtracting nearly equal numbers there. Through 1/4 radian the first
+/// omitted term is at most u^14 / 15! (< 3e-21). The sine is needed only
+/// outside that interval.
+fn harmonic_sinc_loss(u: f64, sine: impl FnOnce() -> f64) -> f64 {
+    if u.abs() > 0.25 {
+        return 1.0 - sine() / u;
+    }
+    let z = u * u;
+    z * (1.0 / 6.0
+        + z * (-1.0 / 120.0
+            + z * (1.0 / 5_040.0
+                + z * (-1.0 / 362_880.0 + z * (1.0 / 39_916_800.0 - z / 6_227_020_800.0)))))
+}
+
+/// Latitude limits of a complete zone. The cut drawing may subdivide each
+/// horizontal run differently from the Chart parallels. Integrate their
+/// common width once, without first rounding two caps or many edge areas.
+#[expect(
+    clippy::float_cmp,
+    reason = "only exact native parallels and seam banks certify a complete zone"
+)]
+fn full_zone_latitudes(
+    polygon: &Polygon,
+    frame: GeographicFrame,
+    curve: GeographicAreaCurve,
+) -> Option<[f64; 2]> {
+    use crate::geometry::types::SurfaceSide;
+
+    let axis = frame.longitude();
+    let shell = polygon.shell()?;
+    match (curve, polygon.holes().len()) {
+        (GeographicAreaCurve::Planar, 0) => {
+            // Exactly one vertical on each bank. On each remaining run
+            // the signed longitude differences telescope, even on retrace.
+            let coords = shell.coords();
+            let limit = axis.half_period();
+            let mut west = None;
+            let mut east = None;
+            for (&[x, end], &[a, b]) in coords
+                .xs()
+                .array_windows::<2>()
+                .zip(coords.ys().array_windows::<2>())
+            {
+                if x.abs() > limit {
+                    return None;
+                }
+                if a != b {
+                    if x != end || x.abs() != limit {
+                        return None;
+                    }
+                    let bank = if x < 0.0 { &mut west } else { &mut east };
+                    if bank.replace(a).is_some() {
+                        return None;
+                    }
+                }
+            }
+            let (a, b) = (west?, east?);
+            Some([a.min(b), a.max(b)])
+        },
+        (GeographicAreaCurve::Chart, 1) => {
+            // A monotone single lap is simple. The retained interior is
+            // the polygon side on both boundaries, including the hole.
+            let hole = polygon.holes().next()?;
+            let a = shell.nth_coord(0).y;
+            let b = hole.nth_coord(0).y;
+            for (index, ring, y, north) in [(0, shell, a, a < b), (1, hole, b, b < a)] {
+                let coords = ring.coords();
+                if y.abs() >= frame.pole() || coords.ys().iter().any(|&v| v != y) {
+                    return None;
+                }
+                let left = matches!(polygon.ring_interior(index)?, SurfaceSide::Left);
+                let eastward = left == north;
+                let mut turn = 0_i64;
+                for &[x, end] in coords.xs().array_windows::<2>() {
+                    let edge = axis.chart_connection(x, end).ok()?;
+                    let dx = edge.step.delta(axis);
+                    if dx == 0.0 || (dx > 0.0) != eastward {
+                        return None;
+                    }
+                    turn = turn.wrapping_add(i64::from(edge.source_lift));
+                }
+                if turn.unsigned_abs() != 1 {
+                    return None;
+                }
+            }
+            (a != b).then_some([a.min(b), a.max(b)])
+        },
+        _ => None,
+    }
+}
+
 /// Direct closed-form authalic odd-harmonic integration along ordinary chart or
 /// planar geographic rings, avoiding Taylor-moment error-interval loops and
-/// `ExactDyadic` construction when rings have zero chart turn and well-conditioned
-/// cancellation. Returns `Ok(None)` to fall back to the certified exact path.
+/// `ExactDyadic` construction for well-conditioned rings. Returns `Ok(None)`
+/// to fall back to the bounded Taylor and exact moment paths.
 fn try_fast_harmonic_area(
     metric: &impl ChartMetric,
     polygon: &Polygon,
@@ -288,10 +381,33 @@ fn try_fast_harmonic_area(
     if !lon_unit.is_normal() || !lat_unit.is_normal() {
         return Ok(None);
     }
+    let chart_hemisphere =
+        if curve == GeographicAreaCurve::Chart && selection == AreaSelection::Stored {
+            let half = 0.5 * metric.chart_surface_area() / area_factor;
+            if !half.is_normal() {
+                return Ok(None);
+            }
+            Some(half)
+        } else {
+            None
+        };
 
     let mut poly_hi = 0.0_f64;
     let mut poly_lo = 0.0_f64;
     let mut poly_abs = 0.0_f64;
+    let pole = frame.pole();
+
+    if selection == AreaSelection::Stored
+        && let Some([south, north]) = full_zone_latitudes(polygon, frame, curve)
+    {
+        // Reflect toward the nearer pole so both the reference colatitude
+        // and the band height are differences of native coordinates.
+        let reference = (pole - north.max(-south)) * lat_unit;
+        let height = (north - south) * lat_unit;
+        let zone = -(period * lon_unit) * density.chart_affine_potential(reference, height, 0.0);
+        let area = zone * area_factor;
+        return Ok((zone > 1e-20 && area.is_normal()).then_some(area));
+    }
 
     for (ring_index, ring) in polygon.rings().enumerate() {
         let coords = ring.coords();
@@ -304,6 +420,9 @@ fn try_fast_harmonic_area(
         #[expect(clippy::indexing_slicing, reason = "n >= 4")]
         let y_ref = ys[0];
         let phi_ref = y_ref * lat_unit;
+        let polar_reference = y_ref.abs() > 0.5 * pole;
+        let ref_pole = pole.copysign(y_ref);
+        let twice_ref_offset = 2.0 * (ref_pole - y_ref);
         if !phi_ref.is_finite() {
             return Ok(None);
         }
@@ -312,6 +431,7 @@ fn try_fast_harmonic_area(
         let mut ring_lo = 0.0_f64;
         let mut ring_abs = 0.0_f64;
         let mut chart_turn = 0_i64;
+        let mut literal_edges = true;
         let mut ring_min_x = f64::INFINITY;
         let mut ring_max_x = f64::NEG_INFINITY;
 
@@ -327,11 +447,13 @@ fn try_fast_harmonic_area(
                 if abs_dx < half_period {
                     dx * lon_unit
                 } else if dx > half_period {
+                    literal_edges = false;
                     chart_turn = chart_turn.wrapping_sub(1);
-                    (dx - period) * lon_unit
+                    ((x1 - half_period) - (x0 + half_period)) * lon_unit
                 } else if dx < -half_period {
+                    literal_edges = false;
                     chart_turn = chart_turn.wrapping_add(1);
-                    (dx + period) * lon_unit
+                    ((x1 + half_period) - (x0 - half_period)) * lon_unit
                 } else {
                     // Exact half-turn edge or non-finite coordinate.
                     return Ok(None);
@@ -345,18 +467,24 @@ fn try_fast_harmonic_area(
             if !dlon.is_finite() {
                 return Ok(None);
             }
-            let phi0 = y0 * lat_unit;
-            let phi1 = y1 * lat_unit;
-            if phi0.abs() > 1.57 || phi1.abs() > 1.57 {
-                // Near-pole vertices (|lat| > ~89.95 deg) need exact pole-phase handling.
-                return Ok(None);
-            }
             // Subtract `y_ref` and `y0` before scaling to radians so sub-meter
             // cells retain full 53-bit precision without midpoint cancellation.
-            let beta = 0.25 * ((y0 - y_ref) + (y1 - y_ref)) * lat_unit;
+            let d0 = y0 - y_ref;
+            let d1 = y1 - y_ref;
+            let beta = 0.25 * (d0 + d1) * lat_unit;
             let h = 0.5 * (y1 - y0) * lat_unit;
-            let alpha = phi_ref + beta;
-            let (sa1, ca1) = alpha.sin_cos();
+            // alpha averages the reference and edge midpoint. Only a
+            // reference in the outer half of a hemisphere can bring it
+            // close to a pole. There, form its signed distance from that
+            // native pole from three same-sign differences. In particular
+            // cos(alpha) stays accurate even one native ulp from the pole.
+            let (sa1, ca1) = if polar_reference {
+                let offset = 0.25 * (twice_ref_offset + ((ref_pole - y0) + (ref_pole - y1)));
+                let (s, c) = (offset * lat_unit).sin_cos();
+                if y_ref > 0.0 { (c, s) } else { (-c, -s) }
+            } else {
+                (phi_ref + beta).sin_cos()
+            };
             let (sb1, cb1) = beta.sin_cos();
             let sm1 = sa1.mul_add(cb1, ca1 * sb1);
 
@@ -364,7 +492,7 @@ fn try_fast_harmonic_area(
             let c2b = 2.0_f64.mul_add(-(sb1 * sb1), 1.0);
             let c2m = 2.0_f64.mul_add(-(sm1 * sm1), 1.0);
 
-            let small_h = h.abs() <= 0.01;
+            let small_h = h.abs() * (2.0 * count as f64 - 1.0) <= 0.25;
             let (mut sh_prev, mut sh_curr, c2h) = if small_h {
                 (0.0, 0.0, 0.0)
             } else {
@@ -383,13 +511,7 @@ fn try_fast_harmonic_area(
             let mut q_mean = 0.0_f64;
             for (k, &coeff) in coeffs.iter().take(count).enumerate() {
                 let (ca, sb, sm, sinc_loss) = if k == 0 {
-                    let sl = if small_h {
-                        let u2 = h * h;
-                        u2 * (1.0 / 6.0
-                            + u2 * (-1.0 / 120.0 + u2 * (1.0 / 5_040.0 - u2 / 362_880.0)))
-                    } else {
-                        1.0 - sh_prev / h
-                    };
+                    let sl = harmonic_sinc_loss(h, || sh_prev);
                     (ca_prev, sb_prev, sm_prev, sl)
                 } else {
                     let (ca, sb, sm, sh) = if k == 1 {
@@ -415,14 +537,7 @@ fn try_fast_harmonic_area(
                         (ca_n, sb_n, sm_n, sh_n)
                     };
                     let order = (k.wrapping_mul(2).wrapping_add(1)) as f64;
-                    let sl = if small_h {
-                        let u = order * h;
-                        let u2 = u * u;
-                        u2 * (1.0 / 6.0
-                            + u2 * (-1.0 / 120.0 + u2 * (1.0 / 5_040.0 - u2 / 362_880.0)))
-                    } else {
-                        1.0 - sh / (order * h)
-                    };
+                    let sl = harmonic_sinc_loss(order * h, || sh);
                     (ca, sb, sm, sl)
                 };
                 q_mean += coeff * ((2.0 * ca).mul_add(sb, -(sm * sinc_loss)));
@@ -431,18 +546,53 @@ fn try_fast_harmonic_area(
             let (s, e) = two_sum(ring_hi, edge);
             ring_hi = s;
             ring_lo += e;
-            ring_abs += edge.abs();
+            // Count the operands, not only their difference. An edge can
+            // itself cancel when its latitudes straddle the reference or
+            // its midpoint shift offsets the sinc loss.
+            let variation = (d0.abs() + d1.abs()) * lat_unit * ca1 + h * h;
+            ring_abs += edge.abs().max(dlon.abs() * variation);
         }
 
-        if chart_turn != 0
-            || (curve == GeographicAreaCurve::Planar && (ring_max_x - ring_min_x) >= period)
-        {
+        // Literal seam banks one period apart delimit one whole drawing;
+        // their separation is not a periodic chart edge.
+        if curve == GeographicAreaCurve::Planar && ring_max_x - ring_min_x > period {
             return Ok(None);
         }
-        let ring_signed = ring_hi + ring_lo;
-        // Require well-conditioned non-cancellation headroom (>= 13 decimal
-        // digits of relative precision) and non-tiny ring magnitude; otherwise
-        // fall back to the certified exact/Taylor integrator.
+        if chart_turn != 0 {
+            if chart_turn.unsigned_abs() != 1 {
+                return Ok(None);
+            }
+            let summary = ring_summary(ring, frame);
+            let Some(bounded) = summary.bounded_pole() else {
+                return Ok(None);
+            };
+            // Only the horizontal edge of the closed lift contributes.
+            // Its longitude runs *against* the turn; the affine potential
+            // gives q(ref) - q(pole) in the north gauge, odd in latitude.
+            let closure = frame.chart_pole_latitude(bounded);
+            let colatitude = (closure - y_ref).abs() * lat_unit;
+            let loss = -density.chart_affine_potential(0.0, colatitude, 0.0);
+            let edge = (chart_turn as f64) * (period * lon_unit) * loss * closure.signum();
+            let (s, e) = two_sum(ring_hi, edge);
+            ring_hi = s;
+            ring_lo += e;
+            ring_abs += edge.abs();
+        }
+        let mut ring_signed = ring_hi + ring_lo;
+        // A narrow strip can traverse an entire hemisphere. Each long side
+        // then integrates a large area, even in a translated gauge. Pair the
+        // sides locally before escalating to shared exact moments. A
+        // Chart lift crossing either seam bank is not a literal drawing,
+        // even if its net turn is zero.
+        if literal_edges
+            && ring_signed.abs() <= 1e-3 * ring_abs
+            && let Some(local) = triangles::signed_integral(ring, frame, &density)
+        {
+            (ring_signed, ring_abs) = local;
+        }
+        // Limit cancellation to three decimal orders of magnitude. This
+        // conditioning check is not an interval certificate; small or
+        // uncertain sums need the shared Taylor moments.
         if !ring_signed.is_finite()
             || !ring_abs.is_finite()
             || ring_signed.abs() <= 1e-20
@@ -450,18 +600,29 @@ fn try_fast_harmonic_area(
         {
             return Ok(None);
         }
-        if curve == GeographicAreaCurve::Chart
-            && selection == AreaSelection::Stored
-            && chart_ring_opposes_lift(polygon, ring_index, ring_signed > 0.0)?
-        {
-            return Ok(None);
+        let mut ring_mag = ring_signed.abs();
+        if let Some(half) = chart_hemisphere {
+            if chart_ring_complement(polygon, ring, ring_index, frame, ring_signed > 0.0)? {
+                let surface = normal_surface_area(metric, &mut crate::work::Unmetered)?;
+                let offset = round_geographic_area(&surface)? / area_factor;
+                ring_mag = offset - ring_mag;
+                ring_abs += offset;
+                if !ring_mag.is_finite() || ring_mag <= 1e-3 * ring_abs {
+                    return Ok(None);
+                }
+            }
+            // Smaller-side admission ranks the selected area against half
+            // the surface. Scale its tie guard by the operands, including
+            // any surface offset, not just the surviving difference.
+            if (ring_mag - half).abs() <= 1e-12 * half.max(ring_abs) {
+                return Ok(None);
+            }
         }
-        let ring_mag = ring_signed.abs();
         let signed_ring = if ring_index == 0 { ring_mag } else { -ring_mag };
         let (s, e) = two_sum(poly_hi, signed_ring);
         poly_hi = s;
         poly_lo += e;
-        poly_abs += ring_mag;
+        poly_abs += ring_abs;
     }
 
     let poly_signed = poly_hi + poly_lo;
