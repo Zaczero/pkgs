@@ -5,9 +5,9 @@ description: The ASGI surface h2corn presents to an application — advertised e
 # ASGI surface
 
 h2corn runs [ASGI 3](https://asgi.readthedocs.io/en/latest/specs/main.html)
-applications. Use `scope["extensions"]` to see which extensions a connection
-supports, and check the `send()` errors below when handling an invalid
-application message. For RPC applications, see [gRPC and Connect](guide/grpc.md).
+applications. Use `scope.get("extensions", {})` to see which extensions are
+available. The default `lifespan="auto"` omits this key from the lifespan
+scope. For RPC applications, see [gRPC and Connect](guide/grpc.md).
 
 ## Extensions
 

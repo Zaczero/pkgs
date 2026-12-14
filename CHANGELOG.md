@@ -189,6 +189,24 @@
 
 ## h2corn
 
+### h2corn 6.0.0
+
+- **Breaking:** With `lifespan="on"`, startup scopes now include `extensions`. If your app validates scope keys, allow this key and read capabilities with `scope.get("extensions", {})`. The default `auto` mode still omits it from lifespan scopes.
+- **Check lifespan failures.** If the lifespan task raises, is cancelled or reports failure after startup, the worker now drains and stops, even in `auto` mode. The supervisor replaces a failed serving worker. Embedded `Server.serve()` raises `RuntimeError`.
+- HTTP/1.1 WebSocket writes now time out after the ping interval plus the Pong timeout without progress (90 seconds by default). Setting either to `None` disables this write limit. On HTTP/2 a missed Pong ends only that stream.
+- Use `--no-h2-extended-connect` to keep WebSockets on HTTP/1.1 without disabling ordinary HTTP/2 requests. Leave HTTP/1.1 enabled and configure the browser-facing proxy accordingly.
+- With `lifespan="on"`, `h2corn.drain` lets long-running requests wind down as soon as graceful draining starts, before `lifespan.shutdown`.
+- `h2corn.http.static` serves constant GET responses, including precompressed variants, registered during required startup. **Hits bypass application authentication and middleware.** Register only public content and keep a normal route for misses.
+- Send a range of immutable `bytes` with `h2corn.http.bytespan` without making a Python slice. Each queued range retains the whole backing object.
+- `h2corn.websocket.utf8` exchanges validated UTF-8 bytes as WebSocket text, not binary messages. [Check each callback](h2corn/docs/asgi.md#websocket-text-as-utf-8-bytes) before using it so middleware still runs.
+- Send-only and receive-only WebSocket apps can release the unused callback. Queued replies are preserved, and a normal local close now waits briefly for the peer’s reply.
+- Fixed WebSocket reads that could hang during a handshake or streamed denial when the client disconnected. Cancelling a later read no longer hides a disconnect from an earlier reader.
+- Short HTTP/2 replies can make progress alongside stalled downloads and WebSockets. Buffered WebSocket fragments no longer wait for another network read.
+- HTTP/2 apps can send `103 Early Hints` before `http.response.start`. Application failures before final headers are committed return an empty `500`, including for `HEAD`.
+- A request’s last nonempty body event can now signal EOF. Check `more_body` rather than waiting for an empty event.
+- `zerocopysend` checks the declared `Content-Length` even for a single file segment, so a file that shrinks cannot silently produce a shorter range.
+- For direct TLS, each HTTP or WebSocket scope gets its own `tls` dictionary. Changes no longer leak to other requests on the same connection.
+
 ### h2corn 5.1.0
 
 - Use `await server.wait_closed()` before reusing an embedded server. A shutdown timeout can return control before all resources have been released.
