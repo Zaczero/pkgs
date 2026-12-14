@@ -1062,9 +1062,11 @@ fn http_request_event_omits_default_body_and_more_body() {
     .unwrap();
 }
 
-#[test]
+#[rstest::rstest]
 #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
-fn batched_http_request_materializes_one_contiguous_python_body() {
+fn batched_http_request_materializes_one_contiguous_python_body(
+    #[values(true, false)] more_body: bool,
+) {
     init_python();
     Python::attach(|py| -> PyResult<()> {
         let event = build_http_inbound_event(py, HttpInboundEvent::RequestBatch {
@@ -1073,6 +1075,7 @@ fn batched_http_request_materializes_one_contiguous_python_body() {
                 Bytes::from_static(b"body"),
             ],
             body_bytes: b"segmented-body".len(),
+            more_body,
             credit: None,
         })?
         .bind(py)
@@ -1086,11 +1089,12 @@ fn batched_http_request_materializes_one_contiguous_python_body() {
                 .extract::<Vec<u8>>()?,
             b"segmented-body"
         );
-        assert!(
+        assert_eq!(
             event
                 .get_item("more_body")?
-                .expect("more_body is present")
-                .extract::<bool>()?
+                .map(|value| value.extract::<bool>())
+                .transpose()?,
+            more_body.then_some(true)
         );
         Ok(())
     })

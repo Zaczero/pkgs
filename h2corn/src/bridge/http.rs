@@ -242,65 +242,73 @@ enum HttpReceiveKind {
     Stream(ReceiveDriver<HttpReceiveState>),
 }
 
-impl HttpReceiveState {
-    fn coalesce_data_locked(
-        queue: &mut HttpInputQueue,
+impl HttpInputQueue {
+    // Only explicit EOF completes the body. Keep any other lookahead
+    // (including Reset) in order, and never wait for the next chunk.
+    fn consume_ready_end(&mut self) -> bool {
+        debug_assert!(self.pending.is_none());
+        match self.receiver.as_mut().and_then(|rx| rx.try_recv().ok()) {
+            Some(StreamInput::EndStream) => true,
+            next => {
+                self.pending = next;
+                false
+            },
+        }
+    }
+
+    fn coalesce_data(
+        &mut self,
         first_body: Bytes,
         mut total_credit: Option<crate::runtime::H2InputCredit>,
     ) -> HttpInboundEvent {
         let mut total_bytes = first_body.len();
-        if total_bytes >= HTTP_RECEIVE_COALESCE_MAX_BYTES {
-            return HttpInboundEvent::Request {
-                body: first_body,
-                more_body: true,
-                credit: total_credit,
-            };
-        }
         let mut first_body = Some(first_body);
         let mut bodies = Vec::new();
-        while total_bytes < HTTP_RECEIVE_COALESCE_MAX_BYTES {
-            let Some(receiver) = queue.receiver.as_mut() else {
-                break;
-            };
-            match receiver.try_recv() {
-                Ok(StreamInput::Data { body, credit }) => {
-                    let Some(combined) = total_bytes.checked_add(body.len()) else {
-                        queue.pending = Some(StreamInput::Data { body, credit });
-                        break;
-                    };
-                    if combined > HTTP_RECEIVE_COALESCE_MAX_BYTES {
-                        queue.pending = Some(StreamInput::Data { body, credit });
-                        break;
-                    }
-                    if let Some(first) = first_body.take() {
-                        bodies.push(first);
-                    }
-                    total_bytes = combined;
-                    bodies.push(body);
-                    merge_h2_input_credit(&mut total_credit, credit);
-                },
-                Ok(other) => {
-                    queue.pending = Some(other);
-                    break;
-                },
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        let more_body = loop {
+            // Even a full chunk can consume an immediately following EOF.
+            if self.consume_ready_end() {
+                break false;
             }
-        }
+            if total_bytes >= HTTP_RECEIVE_COALESCE_MAX_BYTES {
+                break true;
+            }
+            let (body, credit) = match self.pending.take() {
+                Some(StreamInput::Data { body, credit }) => (body, credit),
+                other => {
+                    self.pending = other;
+                    break true;
+                },
+            };
+            let combined = total_bytes.saturating_add(body.len());
+            if combined > HTTP_RECEIVE_COALESCE_MAX_BYTES {
+                self.pending = Some(StreamInput::Data { body, credit });
+                break true;
+            }
+            if let Some(first) = first_body.take() {
+                bodies.push(first);
+            }
+            total_bytes = combined;
+            bodies.push(body);
+            merge_h2_input_credit(&mut total_credit, credit);
+        };
         if bodies.is_empty() {
             HttpInboundEvent::Request {
                 body: first_body.expect("single chunk remains when nothing coalesced"),
-                more_body: true,
+                more_body,
                 credit: total_credit,
             }
         } else {
             HttpInboundEvent::RequestBatch {
                 bodies,
                 body_bytes: total_bytes,
+                more_body,
                 credit: total_credit,
             }
         }
     }
+}
 
+impl HttpReceiveState {
     // The synchronous path never registers a waiter. A worker poll holds the
     // same lock through registration or coalescing, but not through retire().
     fn next_event(&self, cx: Option<&mut Context<'_>>) -> Option<HttpInboundEvent> {
@@ -334,12 +342,10 @@ impl HttpReceiveState {
             }
         };
         Some(match input {
-            Some(StreamInput::Data { body, credit }) => {
-                Self::coalesce_data_locked(&mut queue, body, credit)
-            },
+            Some(StreamInput::Data { body, credit }) => queue.coalesce_data(body, credit),
             Some(StreamInput::BufferedData { body, credit }) => HttpInboundEvent::Request {
                 body: body.freeze(),
-                more_body: true,
+                more_body: !queue.consume_ready_end(),
                 credit,
             },
             Some(StreamInput::DataBatch {
@@ -349,6 +355,7 @@ impl HttpReceiveState {
             }) => HttpInboundEvent::RequestBatch {
                 bodies,
                 body_bytes,
+                more_body: !queue.consume_ready_end(),
                 credit,
             },
             Some(StreamInput::EndStream) => HttpInboundEvent::Request {
@@ -580,7 +587,7 @@ mod tests {
     fn batched_h2_input_preserves_body_length_and_credit() {
         let flow = Arc::new(H2InputCreditQueue::default());
         let stream_id = StreamId::new(1).expect("non-zero stream id");
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(2);
         tx.try_send(StreamInput::DataBatch {
             bodies: vec![
                 Bytes::from_static(b"segmented-"),
@@ -590,11 +597,13 @@ mod tests {
             credit: Some(flow.credit(stream_id, NonZeroU32::new(14).unwrap())),
         })
         .unwrap();
+        tx.try_send(StreamInput::EndStream).unwrap();
         let mut state = receive_state(rx);
 
         let Some(HttpInboundEvent::RequestBatch {
             bodies,
             body_bytes,
+            more_body: false,
             credit,
         }) = state.try_pull()
         else {
@@ -647,7 +656,11 @@ mod tests {
 
         let event = state
             .try_pull()
-            .expect("replay precedes coalescing lookahead");
+            .expect("final request replays with its EOF");
+        assert!(matches!(event, HttpInboundEvent::Request {
+            more_body: false,
+            ..
+        }));
         assert!(
             !flow.has_pending(),
             "pulling alone must retain receive credit"
@@ -655,13 +668,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| build_http_inbound_event(py, event)).expect("event converts");
         assert_released(&flow, stream_id, 4);
-        assert!(matches!(
-            state.try_pull(),
-            Some(HttpInboundEvent::Request {
-                more_body: false,
-                ..
-            })
-        ));
+        assert!(state.try_pull().is_none());
     }
 
     #[tokio::test]
@@ -819,6 +826,7 @@ mod tests {
         let Some(HttpInboundEvent::RequestBatch {
             bodies,
             body_bytes,
+            more_body: false,
             credit,
         }) = state.try_pull()
         else {
@@ -838,15 +846,21 @@ mod tests {
             "merged credit must cover all coalesced chunks"
         );
 
-        let Some(HttpInboundEvent::Request {
-            body,
-            more_body: false,
-            credit: None,
-        }) = state.try_pull()
-        else {
-            panic!("EndStream saved in pending must arrive on next try_pull");
-        };
-        assert!(body.is_empty());
+        assert!(state.try_pull().is_none());
+    }
+
+    #[test]
+    fn ready_end_stream_finishes_a_full_chunk_without_an_empty_receive() {
+        let (tx, rx) = mpsc::channel(2);
+        let chunk = Bytes::from(vec![b'a'; 64 * 1024]);
+        tx.try_send(StreamInput::data(chunk.clone())).unwrap();
+        tx.try_send(StreamInput::EndStream).unwrap();
+        let mut state = receive_state(rx);
+        assert!(matches!(
+            state.try_pull(),
+            Some(HttpInboundEvent::Request { body, more_body: false, .. }) if body == chunk
+        ));
+        assert!(state.try_pull().is_none(), "EOF is not a disconnect");
     }
 
     #[test]

@@ -189,6 +189,7 @@ pub(crate) enum HttpInboundEvent {
     RequestBatch {
         bodies: Vec<Bytes>,
         body_bytes: usize,
+        more_body: bool,
         credit: Option<H2InputCredit>,
     },
     HttpDisconnect,
@@ -1109,14 +1110,19 @@ fn build_http_inbound_event_ref(py: Python<'_>, event: &HttpInboundEvent) -> PyR
             },
         }),
         HttpInboundEvent::RequestBatch {
-            bodies, body_bytes, ..
+            bodies,
+            body_bytes,
+            more_body,
+            ..
         } => {
             debug_assert_eq!(*body_bytes, bodies.iter().map(Bytes::len).sum::<usize>());
             let body = PyBytes::from_slices(py, bodies.iter().map(Bytes::as_ref))?;
             dict!(py, {
                 "type" => "http.request",
                 "body" => body,
-                "more_body" => true,
+                if *more_body => {
+                    "more_body" => true,
+                },
             })
         },
         HttpInboundEvent::HttpDisconnect => dict!(py, {
