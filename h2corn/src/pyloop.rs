@@ -295,6 +295,7 @@ pub(crate) struct ShardHandle {
 struct LoopApplication {
     app: Py<PyAny>,
     state: Option<Py<PyDict>>,
+    notify_drain: Option<Py<PyAny>>,
 }
 
 enum TaskFactoryAccessor {
@@ -617,6 +618,7 @@ impl ShardHandle {
         _py: Python<'_>,
         app: Py<PyAny>,
         state: Option<Py<PyDict>>,
+        notify_drain: Option<Py<PyAny>>,
     ) -> PyResult<()> {
         let mut application = self.application.lock();
         if application.is_some() {
@@ -624,9 +626,26 @@ impl ShardHandle {
                 "loop application already initialized",
             ));
         }
-        *application = Some(LoopApplication { app, state });
+        *application = Some(LoopApplication {
+            app,
+            state,
+            notify_drain,
+        });
         drop(application);
         Ok(())
+    }
+
+    /// Queue the notice on its own loop. A blocked main loop must not hold
+    /// up other loops or the native connection grace deadline.
+    pub(crate) fn notify_drain(&self) {
+        let trigger = self
+            .application
+            .lock()
+            .as_mut()
+            .and_then(|app| app.notify_drain.take());
+        if let Some(trigger) = trigger {
+            self.push(PumpEvent::CallTrigger { trigger });
+        }
     }
 
     pub(super) fn application_for_request<'py>(

@@ -49,6 +49,14 @@ per-scope place for an application's namespaced key.
     options:
       show_signature: false
 
+::: h2corn.types.LifespanExtensions
+    options:
+      show_signature: false
+
+::: h2corn.types.DrainExtension
+    options:
+      show_signature: false
+
 ::: h2corn.types.ExtensionParameters
     options:
       show_signature: false
@@ -88,3 +96,7 @@ An [`ExtensionParameters`][h2corn.types.ExtensionParameters] mapping; see [ASGI 
 ### `WebSocketExtensions["tls"]` { #h2corn.types.WebSocketExtensions.tls }
 
 A [`TLSExtension`][h2corn.types.TLSExtension] mapping; see [Direct TLS](../guide/tls.md#reading-the-connection-from-an-application).
+
+### `LifespanExtensions["h2corn.drain"]` { #h2corn.types.LifespanExtensions.h2corn.drain }
+
+A [`DrainExtension`][h2corn.types.DrainExtension] mapping; see [Graceful drain notification](../asgi.md#graceful-drain-notification).

@@ -1,3 +1,4 @@
+import asyncio
 import subprocess
 import sys
 from collections.abc import Iterable
@@ -12,6 +13,7 @@ from h2corn.types import (
     ApplicationFactory,
     ASGIApp,
     ClientCertMode,
+    DrainExtension,
     ExtensionParameters,
     ForwardedField,
     FrameworkASGIApp,
@@ -22,6 +24,7 @@ from h2corn.types import (
     HTTPResponseBody,
     HTTPResponseStart,
     HTTPScope,
+    LifespanExtensions,
     LifespanMode,
     LifespanScope,
     Receive,
@@ -127,6 +130,15 @@ def _scope_type_is_discriminated(scope: Scope) -> None:
             assert_type(scope, WebSocketScope)
         case 'lifespan':
             assert_type(scope, LifespanScope)
+
+
+async def _wait_for_drain(scope: LifespanScope) -> None:
+    if 'extensions' in scope:
+        drain = scope['extensions']['h2corn.drain']
+        assert_type(drain, DrainExtension)
+        task = asyncio.create_task(drain['wait']())
+        assert_type(task, asyncio.Task[None])
+        await task
 
 
 def _receive_type_is_discriminated(message: ReceiveMessage) -> None:
@@ -337,6 +349,10 @@ def test_published_typeddicts_have_the_declared_shape() -> None:
         'extensions',
     }
     assert WebSocketScope.__optional_keys__ == {'root_path', 'client', 'state'}
+    assert LifespanScope.__required_keys__ == {'type', 'asgi', 'state'}
+    assert LifespanScope.__optional_keys__ == {'extensions'}
+    assert LifespanExtensions.__required_keys__ == {'h2corn.drain'}
+    assert DrainExtension.__required_keys__ == {'wait'}
     assert HTTPExtensions.__required_keys__ == {'http.response.pathsend'}
     assert HTTPExtensions.__optional_keys__ == {
         # Unix only, so the key is absent on Windows -- see `_types.py`.

@@ -98,6 +98,45 @@ def test_retained_request_callback_does_not_keep_closed_loop_alive(protocol, cal
     assert loop_ref() is None
 
 
+@pytest.mark.parametrize('startup_fails', [False, True])
+def test_retained_drain_wait_does_not_keep_closed_loop_alive(startup_fails):
+    saved = []
+
+    async def app(scope, receive, send):
+        await receive()
+        wait = scope['extensions']['h2corn.drain']['wait']
+        saved.append(wait)
+        if startup_fails:
+            # Bind a waiter to the loop but never notify it. Dropping the
+            # event only on successful drain would leak this generation.
+            async with asyncio.TaskGroup() as group:
+                pending = group.create_task(wait())
+                await asyncio.sleep(0)
+                pending.cancel()
+            await send({'type': 'lifespan.startup.failed', 'message': 'rollback'})
+            return
+        await send({'type': 'lifespan.startup.complete'})
+        await wait()
+        await receive()
+        await send({'type': 'lifespan.shutdown.complete'})
+
+    async def serve_once():
+        server = running_server(app, Config(port=0, lifespan='on'))
+        if startup_fails:
+            with pytest.raises(RuntimeError, match='rollback'):
+                async with server:
+                    pytest.fail('failed startup reached readiness')
+        else:
+            async with server:
+                pass
+            assert await saved[0]() is None
+        return weakref.ref(asyncio.get_running_loop())
+
+    loop = asyncio.run(serve_once())
+    _collect_cycles()
+    assert saved and loop() is None
+
+
 def test_retained_http_callbacks_report_disconnect_after_shutdown():
     async def serve_once():
         callbacks = {}

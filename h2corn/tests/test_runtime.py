@@ -30,6 +30,7 @@ from tests._support import (
     http1_request,
     open_fd_count,
     running_server,
+    server_port,
     stop_serving,
     wait_for_port,
     wait_for_server,
@@ -1935,6 +1936,115 @@ async def _wait_for_path(path: Path, timeout: float = 5.0) -> None:
         if loop.time() >= deadline:
             raise AssertionError(f'timed out waiting for {path}')
         await asyncio.sleep(0.01)
+
+
+async def _drain_request(port: int) -> bytes:
+    status, _, body, _ = await http1_request(
+        port=port, request=b'GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n'
+    )
+    assert status == 200
+    return body
+
+
+@pytest.mark.skipif(not gil_is_disabled(), reason='requires free-threaded Python')
+async def test_secondary_drains_while_primary_loop_is_blocked() -> None:
+    primary = asyncio.get_running_loop()
+    started = {role: asyncio.Event() for role in (b'primary', b'secondary')}
+    secondary_drained = threading.Event()
+
+    async def app(scope, receive, send):
+        if scope['type'] == 'lifespan':
+            await receive()
+            scope['state']['wait'] = scope['extensions']['h2corn.drain']['wait']
+            await send({'type': 'lifespan.startup.complete'})
+            await receive()
+            await send({'type': 'lifespan.shutdown.complete'})
+            return
+
+        role = b'primary' if asyncio.get_running_loop() is primary else b'secondary'
+        primary.call_soon_threadsafe(started[role].set)
+        assert await scope['state']['wait']() is None
+        if role == b'secondary':
+            secondary_drained.set()
+        await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+        await send({'type': 'http.response.body', 'body': role})
+
+    config = Config(port=0, loop_threads=2, lifespan='on', timeout_graceful_shutdown=8)
+    async with running_server(app, config) as server:
+        async with asyncio.timeout(15), asyncio.TaskGroup() as group:
+            requests = [
+                group.create_task(_drain_request(server_port(server))) for _ in range(2)
+            ]
+            for event in started.values():
+                await event.wait()
+            assert not secondary_drained.is_set()
+            server.shutdown()
+            # Deliberately don't yield to the primary loop until the other
+            # request has received its own loop's drain notification.
+            assert secondary_drained.wait(3)
+        assert {task.result() for task in requests} == {b'primary', b'secondary'}
+
+
+@pytest.mark.parametrize('trigger', ['stop', 'reload', 'recycle'])
+async def test_worker_drain_releases_active_response(
+    tmp_path: Path, trigger: str
+) -> None:
+    args = ['--lifespan', 'on', '--timeout-graceful-shutdown', '4']
+    if trigger == 'recycle':
+        args += ['--max-requests', '1']
+    process, port = await _spawn_server_process(
+        tmp_path=tmp_path,
+        module_name='drain_app',
+        module_source="""
+        from pathlib import Path
+
+        async def app(scope, receive, send):
+            if scope['type'] == 'lifespan':
+                await receive()
+                if Path(__file__).with_suffix('.reject').exists():
+                    await send({'type': 'lifespan.startup.failed', 'message': 'reject replacement'})
+                    Path(__file__).with_suffix('.failed').touch()
+                    return
+                scope['state']['wait'] = scope['extensions']['h2corn.drain']['wait']
+                await send({'type': 'lifespan.startup.complete'})
+                await receive()
+                await send({'type': 'lifespan.shutdown.complete'})
+                return
+
+            if scope['path'] == '/stream':
+                Path(__file__).with_suffix('.ready').touch()
+                await scope['state']['wait']()
+            await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+            await send({'type': 'http.response.body', 'body': b'done'})
+        """,
+        workers=1,
+        extra_args=args,
+    )
+    stream = asyncio.create_task(_drain_request(port))
+    try:
+        async with asyncio.timeout(HANG_BOUND):
+            await _wait_for_path(tmp_path / 'drain_app.ready')
+            assert not stream.done()
+            if trigger == 'stop':
+                # A failed rolling replacement leaves the current worker live.
+                (tmp_path / 'drain_app.reject').touch()
+                process.send_signal(signal.SIGHUP)
+                await _wait_for_path(tmp_path / 'drain_app.failed')
+                assert await h2_request(port=port) == (200, b'done')
+                assert not stream.done()
+                process.send_signal(signal.SIGTERM)
+            elif trigger == 'recycle':
+                # Completing a different request reaches the worker limit.
+                assert await h2_request(port=port) == (200, b'done')
+            else:
+                process.send_signal(signal.SIGHUP)
+            assert await stream == b'done'
+            if trigger == 'stop':
+                assert await process.wait() == 0
+    finally:
+        await _terminate_process(process)
+        stream.cancel()
+        await asyncio.gather(stream, return_exceptions=True)
 
 
 async def test_unix_socket_serving(unix_socket_dir: Path) -> None:

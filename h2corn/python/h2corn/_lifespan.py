@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import weakref
 from typing import cast
 
 TYPE_CHECKING = False
@@ -131,10 +132,37 @@ async def await_with_timeout(
         raise
 
 
+def _drain_signal() -> tuple[Callable[[], None], Callable[[], Awaitable[None]]]:
+    # Only the serving generation owns the Event. Once a waiter has bound it
+    # to the loop, retaining even an unused wait callback must not pin that
+    # loop after shutdown or startup rollback.
+    loop = weakref.ref(asyncio.get_running_loop())
+    event = asyncio.Event()
+    pending: weakref.ReferenceType[asyncio.Event] | None = weakref.ref(event)
+
+    def notify() -> None:
+        nonlocal pending
+        pending = None
+        event.set()
+
+    async def wait() -> None:
+        if asyncio.get_running_loop() is not loop():
+            raise RuntimeError('wait for drain on the lifespan loop')
+        if pending is None:
+            return
+        signal = pending()
+        if signal is None:
+            raise RuntimeError('lifespan ended without a drain notification')
+        await signal.wait()
+
+    return notify, wait
+
+
 class LifespanRunner:
     def __init__(self, app: Application):
         self._app = cast('FrameworkASGIApp', app)
         self.state: State = {}
+        self.notify_drain: Callable[[], None] | None = None
         self._recv: asyncio.Queue[FrameworkMessage] = asyncio.Queue()
         self._send: asyncio.Queue[FrameworkMessage] = asyncio.Queue()
         self._task: asyncio.Future[None] | None = None
@@ -189,11 +217,16 @@ class LifespanRunner:
         return event_task.result() if event_task in done else None
 
     async def startup(self, *, required: bool):
-        scope = {
+        scope: dict[str, Any] = {
             'type': 'lifespan',
             'asgi': {'version': '3.0', 'spec_version': '2.0'},
             'state': self.state,
         }
+        if required:
+            # Keep auto detection on the original scope. Rejecting a new key
+            # there could silently turn a failed startup into no lifespan.
+            self.notify_drain, wait = _drain_signal()
+            scope['extensions'] = {'h2corn.drain': {'wait': wait}}
         startup_seen = False
 
         async def receive():
@@ -206,7 +239,18 @@ class LifespanRunner:
                 self._active = True
             await self._send.put(message)
 
-        self._task = asyncio.ensure_future(self._app(scope, receive, send))
+        # A synchronous ASGI wrapper can reject the scope before returning
+        # its awaitable. In required mode this is a boot failure too, not a
+        # crashed worker for the supervisor to respawn.
+        try:
+            application = self._app(scope, receive, send)
+        except (Exception, asyncio.CancelledError) as call_error:
+            if not required:
+                raise
+            raise LifespanStartupError(
+                'lifespan application call failed'
+            ) from call_error
+        self._task = asyncio.ensure_future(application)
         message = await self._exchange({'type': 'lifespan.startup'})
         if message is not None:
             match message.get('type'):
@@ -333,6 +377,11 @@ class PreparedApplication:
     @property
     def state(self) -> State | None:
         return None if self._runner is None else self._runner.state
+
+    @property
+    def notify_drain(self) -> Callable[[], None] | None:
+        """One loop-local notification, independent of final lifespan shutdown."""
+        return None if self._runner is None else self._runner.notify_drain
 
     async def startup(self, *, required: bool) -> None:
         self._startup_task = asyncio.current_task()

@@ -20,6 +20,7 @@ Advertised under `scope["extensions"]`:
 | [`http.response.trailers`](api/scopes.md#h2corn.types.HTTPExtensions.http.response.trailers) | HTTP | The client sent `TE: trailers` |
 | [`http.response.early_hint`](api/scopes.md#h2corn.types.HTTPExtensions.http.response.early_hint) | HTTP | The request is HTTP/2 |
 | [`websocket.http.response`](api/scopes.md#h2corn.types.WebSocketExtensions.websocket.http.response) | WebSocket | Always |
+| [`h2corn.drain`](api/scopes.md#h2corn.types.LifespanExtensions.h2corn.drain) | Lifespan | [`lifespan="on"`](configuration.md#option-lifespan) only |
 | [`tls`](api/scopes.md#h2corn.types.HTTPExtensions.tls) | HTTP and WebSocket | `h2corn` terminated the TLS itself |
 
 The `tls` entry carries the negotiated connection parameters, including any client certificate —
@@ -62,7 +63,7 @@ rolling read rather than `sendfile`.
 
 ## Lifespan state
 
-The lifespan scope has no `extensions` key. `scope["state"]` is the namespace
+`scope["state"]` is the namespace
 the application fills during startup:
 
 ```python title="partial lifespan fragment"
@@ -74,6 +75,51 @@ async def lifespan(scope, receive, send):
 
 Each request receives a shallow copy of `scope["state"]`: startup values are
 shared, while keys added during a request stay local to that request.
+
+## Graceful drain notification
+
+A long-running request can finish early when its worker starts draining.
+Don't wait for `lifespan.shutdown` to tell requests to finish: that message
+comes after request draining. Instead, run `h2corn app:app --lifespan on`
+with this `app.py`. It shares the wait function through lifespan state so
+an HTTP request can end on drain or after 20 seconds, whichever comes first.
+
+```python title="app.py"
+import asyncio
+
+
+async def app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        await receive()  # lifespan.startup
+        scope["state"]["wait_for_drain"] = scope["extensions"]["h2corn.drain"]["wait"]
+        await send({"type": "lifespan.startup.complete"})
+        await receive()  # lifespan.shutdown
+        await send({"type": "lifespan.shutdown.complete"})
+    elif scope["type"] == "http":
+        try:
+            async with asyncio.timeout(20):
+                await scope["state"]["wait_for_drain"]()
+        except TimeoutError:
+            pass
+        await send({"type": "http.response.start", "status": 204})
+        await send({"type": "http.response.body"})
+    else:
+        await send({"type": "websocket.close"})
+```
+
+Only the lifespan scope advertises `h2corn.drain`. The default `auto` mode
+omits `extensions` there, even when startup succeeds. With `off` there is
+no lifespan scope. Each event loop gets a fresh notification for each
+lifespan. Call `wait()` separately for each waiter on that loop. Canceling
+one wait doesn't affect others. Once notified, even later waits return
+`None` immediately.
+
+h2corn schedules notification when the worker actually starts graceful
+drain, not when a reload is requested. There's no need to poll readiness.
+Delivery isn't guaranteed: cancellation or connection closure may come
+first. Notification doesn't extend the [shutdown budget](guide/operations.md#shutdown-budget).
+If you start a background listener, cancel and join it when lifespan ends.
+Startup rollback, for example, can run cleanup without any drain notice.
 
 ## HTTP disconnects
 

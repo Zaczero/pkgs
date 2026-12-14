@@ -1,6 +1,13 @@
 """Public ASGI and configuration type definitions for `h2corn`."""
 
-from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+    MutableMapping,
+)
 from typing import Any, Literal, NotRequired, Protocol, TypedDict
 
 #: Client certificate verification mode for direct TLS.
@@ -54,6 +61,18 @@ class TLSExtension(TypedDict):
     cipher_suite: int | None
 
 
+class DrainExtension(TypedDict):
+    """Graceful drain notification for this event loop and lifespan.
+
+    Call `wait()` on the owning loop and await the result. It returns `None`
+    once notified, including for later calls. Canceling one wait leaves the
+    others intact. Awaiting on a different loop raises `RuntimeError`.
+    Notification is best effort, not a shutdown barrier.
+    """
+
+    wait: Callable[[], Coroutine[Any, Any, None]]
+
+
 # Functional syntax preserves the ASGI extension names verbatim; dotted keys
 # cannot be declared with class-syntax TypedDict fields.
 #: Extensions mapping advertised on HTTP scopes.
@@ -80,6 +99,8 @@ WebSocketExtensions = TypedDict(
         'tls': NotRequired[TLSExtension],
     },
 )
+#: Extensions advertised on the lifespan scope with `lifespan="on"`.
+LifespanExtensions = TypedDict('LifespanExtensions', {'h2corn.drain': DrainExtension})
 #: Union of [`HTTPExtensions`][h2corn.types.HTTPExtensions] and [`WebSocketExtensions`][h2corn.types.WebSocketExtensions].
 Extensions = HTTPExtensions | WebSocketExtensions
 
@@ -146,6 +167,7 @@ class LifespanScope(TypedDict):
     type: Literal['lifespan']
     asgi: LifespanASGIVersions
     state: State
+    extensions: NotRequired[LifespanExtensions]
 
 
 #: A request scope, one of [`HTTPScope`][h2corn.types.HTTPScope],
@@ -425,6 +447,7 @@ __all__ = (
     'ApplicationFactory',
     'ClientCertMode',
     'ConnectionASGIVersions',
+    'DrainExtension',
     'ExtensionParameters',
     'Extensions',
     'ForwardedField',
@@ -442,6 +465,7 @@ __all__ = (
     'HeaderPair',
     'Headers',
     'LifespanASGIVersions',
+    'LifespanExtensions',
     'LifespanMode',
     'LifespanScope',
     'LifespanShutdown',

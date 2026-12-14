@@ -531,6 +531,15 @@ async fn join_connection_task(tasks: &mut JoinSet<()>, format: crate::config::Lo
     }
 }
 
+/// Dropping connection futures queues cancellation on their owning loops.
+/// Join each native owner before teardown, including on an accept failure.
+async fn abort_connections(tasks: &mut JoinSet<()>, format: crate::config::LogFormat) {
+    tasks.abort_all();
+    while !tasks.is_empty() {
+        join_connection_task(tasks, format).await;
+    }
+}
+
 fn spawn_connection(
     tasks: &mut JoinSet<()>,
     app: AppRuntimeHandle,
@@ -650,72 +659,26 @@ async fn serve_listeners(
     tokio::pin!(quiesce);
     let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownState::Running);
     let mut tasks = JoinSet::new();
-    let mut graceful_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
-
-    loop {
-        if let Some(deadline) = graceful_deadline.as_mut() {
-            if tasks.is_empty() {
-                break;
-            }
-            tokio::select! {
-                biased;
-                () = deadline.as_mut() => {
-                    // Dropping each connection future queues cancellation of
-                    // its loop-owned Python task. Drain every JoinSet result so
-                    // native connection ownership is settled before teardown.
-                    tasks.abort_all();
-                    while !tasks.is_empty() {
-                        join_connection_task(&mut tasks, config.log_format).await;
-                    }
-                    break;
-                }
-                () = join_connection_task(&mut tasks, config.log_format), if !tasks.is_empty() => {
-                    continue;
-                }
-            }
-        }
-
-        let (next_accept_start, accepted) = tokio::select! {
+    let shutdown_kind = loop {
+        let accepted = tokio::select! {
             biased;
-            shutdown_kind = &mut quiesce => {
-                graceful_deadline = Some(Box::pin(tokio::time::sleep(
-                    config.timeout_graceful_shutdown,
-                )));
-                let _shutdown_result =
-                    shutdown_tx.send(ShutdownState::Graceful(shutdown_kind));
-                continue;
-            }
-            shutdown_kind = &mut shutdown => {
-                graceful_deadline = Some(Box::pin(tokio::time::sleep(
-                    config.timeout_graceful_shutdown,
-                )));
-                let _shutdown_result =
-                    shutdown_tx.send(ShutdownState::Graceful(shutdown_kind));
-                continue;
-            }
+            kind = &mut quiesce => break kind,
+            kind = &mut shutdown => break kind,
             () = join_connection_task(&mut tasks, config.log_format), if !tasks.is_empty() => {
                 continue;
             }
             accepted = accept_one(&listeners, accept_start),
-                if config.limit_connections.is_none_or(|limit| tasks.len() < limit.get()) => {
-                    match accepted {
-                        Ok(accepted) => accepted,
-                        Err(err) => {
-                            // JoinSet::drop requests abort but does not wait for
-                            // each connection future to be destroyed. Drain it
-                            // explicitly so no request admission can enter the
-                            // closed settlement set after teardown starts.
-                            tasks.abort_all();
-                            while !tasks.is_empty() {
-                                join_connection_task(&mut tasks, config.log_format).await;
-                            }
-                            return Err(err.into());
-                        },
-                    }
-                },
+                if config.limit_connections.is_none_or(|limit| tasks.len() < limit.get()) => accepted,
+        };
+        let (next_accept_start, accepted) = match accepted {
+            Ok(accepted) => accepted,
+            Err(err) => {
+                // No new request may enter the settlement set during teardown.
+                abort_connections(&mut tasks, config.log_format).await;
+                return Err(err.into());
+            },
         };
         accept_start = next_accept_start;
-
         spawn_connection(
             &mut tasks,
             Arc::clone(&app),
@@ -723,8 +686,26 @@ async fn serve_listeners(
             accepted,
             shutdown_rx.clone(),
         );
-    }
+    };
 
+    // Only actual quiescence starts the grace period. A request to replace
+    // this worker can still fail while it continues serving.
+    let deadline = tokio::time::sleep(config.timeout_graceful_shutdown);
+    tokio::pin!(deadline);
+    let _shutdown_result = shutdown_tx.send(ShutdownState::Graceful(shutdown_kind));
+    for shard in &app.shards {
+        shard.notify_drain();
+    }
+    while !tasks.is_empty() {
+        tokio::select! {
+            biased;
+            () = &mut deadline => {
+                abort_connections(&mut tasks, config.log_format).await;
+                break;
+            }
+            () = join_connection_task(&mut tasks, config.log_format) => {}
+        }
+    }
     Ok(())
 }
 

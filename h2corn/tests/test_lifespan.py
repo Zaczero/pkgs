@@ -6,6 +6,7 @@ from h2corn import Config, Server
 from h2corn._config import LifespanMode
 from h2corn._lifespan import (
     LifespanRunner,
+    LifespanStartupError,
     PreparedApplication,
     await_with_timeout,
     cancel_task,
@@ -495,6 +496,71 @@ async def test_cancel_task_waits_once_for_the_actual_remaining_deadline(
         await asyncio.wait_for(task, timeout=1)
 
     assert observed_timeouts == [7.0]
+
+
+async def test_auto_does_not_change_the_lifespan_probe() -> None:
+    # An exception from a strict application in auto mode can be treated as
+    # no lifespan support. Observe startup from outside the application.
+    events = []
+
+    async def app(scope, receive, send):
+        assert set(scope) == {'type', 'asgi', 'state'}
+        events.append((await receive())['type'])
+        await send({'type': 'lifespan.startup.complete'})
+        events.append((await receive())['type'])
+        await send({'type': 'lifespan.shutdown.complete'})
+
+    await _run_lifespan(app)
+    assert events == ['lifespan.startup', 'lifespan.shutdown']
+    with pytest.raises(LifespanStartupError, match='lifespan startup is required'):
+        await _run_lifespan(app, mode='on')
+
+
+async def test_required_lifespan_rejection_before_returning_an_awaitable() -> None:
+    error = ValueError('unsupported scope')
+
+    def wrapper(scope, _receive, _send):
+        if 'extensions' in scope:
+            raise error
+        return asyncio.sleep(0)
+
+    with pytest.raises(LifespanStartupError) as caught:
+        await _run_lifespan(wrapper, mode='on')
+    assert caught.value.__cause__ is error
+
+
+async def test_drain_wait_is_latched_and_local_to_one_serving_generation() -> None:
+    waits = []
+
+    async def app(scope, receive, send):
+        await receive()
+        wait = scope['extensions']['h2corn.drain']['wait']
+        waits.append(wait)
+        await send({'type': 'lifespan.startup.complete'})
+        assert (await receive())['type'] == 'lifespan.shutdown'
+        # A late observer still sees the notice, even on an idle server.
+        async with asyncio.timeout(1):
+            await wait()
+        await send({'type': 'lifespan.shutdown.complete'})
+
+    server = Server(app, Config(port=0, lifespan='on', timeout_graceful_shutdown=0))
+    for generation in range(2):
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            serving = group.create_task(server.serve())
+            await wait_for_server(server, serving)
+            wait = waits[generation]
+            first = group.create_task(wait())
+            second = group.create_task(wait())
+            await asyncio.sleep(0)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert not second.done()
+            server.shutdown()
+            assert await second is None
+        await server.wait_closed()
+        with pytest.raises(RuntimeError, match='lifespan loop'):
+            await asyncio.to_thread(asyncio.run, wait())
 
 
 async def test_server_shutdown_during_blocked_startup_never_serves() -> None:

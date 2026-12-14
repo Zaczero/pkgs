@@ -105,7 +105,7 @@ def serve_fds(
         fds: Listener descriptors to borrow and duplicate.
         config: The validated server configuration.
         shutdown_trigger: Awaited to begin a graceful shutdown.
-        retire_trigger: Called when accepting stops while in-flight requests drain.
+        retire_trigger: Requests replacement at the worker request limit, before drain.
         ready_trigger: Called with `None` when the worker accepts connections,
             or a startup error before retained rollback.
         quiesce_fd: Descriptor signalling quiesce; borrowed and duplicated on Unix.

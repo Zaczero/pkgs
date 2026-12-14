@@ -581,6 +581,7 @@ fn install_prepared_application(
         py,
         prepared.getattr("app")?.unbind(),
         prepared.getattr("state")?.extract()?,
+        prepared.getattr("notify_drain")?.extract()?,
     )
 }
 
@@ -1099,7 +1100,7 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
 ///     fds: Listener descriptors to borrow and duplicate.
 ///     config: The validated server configuration.
 ///     shutdown_trigger: Awaited to begin a graceful shutdown.
-///     retire_trigger: Called when accepting stops while in-flight requests drain.
+///     retire_trigger: Requests replacement at the worker request limit, before drain.
 ///     ready_trigger: Called with `None` when the worker accepts connections,
 ///         or a startup error before retained rollback.
 ///     quiesce_fd: Descriptor signalling quiesce; borrowed and duplicated on Unix.
@@ -1483,6 +1484,7 @@ mod tests {
             let prepared = config_stub(py);
             prepared.setattr("app", original.bind(py)).unwrap();
             prepared.setattr("state", state).unwrap();
+            prepared.setattr("notify_drain", py.None()).unwrap();
             let shard = ShardHandle::test_stub(py);
 
             install_prepared_application(py, &prepared, &shard).unwrap();
