@@ -66,6 +66,16 @@ impl H2WebSocketTransport {
 }
 
 impl WebSocketHandshakeTransport for H2WebSocketTransport {
+    async fn watch_handshake_peer(
+        &mut self,
+        signal: &crate::bridge::RequestInputShared,
+    ) -> std::io::Error {
+        // RequestTasks retires input before waiting for parked readers. Until
+        // acceptance the session does not consume tunnel DATA or its reset.
+        std::future::poll_fn(|cx| signal.poll_response_finished(cx)).await;
+        std::io::ErrorKind::ConnectionReset.into()
+    }
+
     fn accept_status(&self) -> HttpStatusCode {
         status_code::OK
     }

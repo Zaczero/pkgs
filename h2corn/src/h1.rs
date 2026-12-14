@@ -318,7 +318,7 @@ where
                     admission,
                     meta: *meta,
                     shutdown: context.shutdown,
-                    receive_signal: Some(Arc::new(crate::bridge::RequestInputShared::default())),
+                    receive_signal: Arc::default(),
                 },
                 key,
                 reader,
@@ -586,7 +586,7 @@ where
                     // cancellation. An app not receiving needs no grace timer.
                     drop(tx);
                     disconnect.wait_app_started().await;
-                    if let Some(pending) = disconnect.pending_resolution() {
+                    if let Some(pending) = disconnect.seal_receives() {
                         pending.wait().await;
                     }
                     drop(app_future);

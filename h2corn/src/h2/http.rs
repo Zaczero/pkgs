@@ -238,7 +238,7 @@ pub(super) fn spawn_request_stream(
                     admission,
                     meta,
                     shutdown: context.shutdown.clone(),
-                    receive_signal: Some(receive_signal),
+                    receive_signal,
                 },
                 stream_id,
                 input_rx,
@@ -281,12 +281,9 @@ fn spawn_websocket_request(
     // larger than an ordinary HTTP request. One session-scoped box keeps that
     // rare state out of the H2 connection poll stack; Tokio's task allocation
     // then contains only the pointer.
-    let cancellation = context
-        .receive_signal
-        .as_ref()
-        .map_or(RequestTaskCancellation::Immediate, |signal| {
-            RequestTaskCancellation::AfterPendingReceive(std::sync::Arc::clone(signal))
-        });
+    let cancellation = RequestTaskCancellation::AfterPendingReceive(std::sync::Arc::clone(
+        &context.receive_signal,
+    ));
     // Keep tunnel input live for the Close reply without retaining the
     // application concurrency permit for an extra network round trip.
     let session = context

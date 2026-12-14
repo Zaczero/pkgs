@@ -52,9 +52,17 @@ pub(crate) struct RequestInputShared {
     input: Mutex<HttpInputQueue>,
     closure: AtomicU8,
     app_started: OnceLock<()>,
-    started: AtomicU64,
-    queued: AtomicU64,
+    waits: Mutex<ReceiveWaits>,
     notify: Notify,
+}
+
+/// Guards can retire in any order (e.g. cancelling a later receive).
+/// On peer loss seal registration, then wait for exactly the remaining
+/// guards. Subsequent receives cannot satisfy or prolong that wait.
+#[derive(Debug, Default)]
+struct ReceiveWaits {
+    pending: usize,
+    sealed: bool,
 }
 
 /// Optional request-body accounting capability. The allocation exists only
@@ -120,8 +128,8 @@ impl RequestInputShared {
         self.closure.load(Ordering::Acquire) == InputClosure::ResponseFinished as u8
     }
 
-    /// Only the HTTP/2 connection owner waits, and only if its END_STREAM
-    /// preceded the final ASGI send (e.g. suppressed response trailers).
+    /// One waiter per stream: either the HTTP/2 connection owner after an
+    /// early END_STREAM or the WebSocket handshake watching for retirement.
     pub(crate) fn poll_response_finished(&self, cx: &Context<'_>) -> Poll<()> {
         let mut input = self.input.lock();
         if self.response_finished() {
@@ -150,28 +158,28 @@ impl RequestInputShared {
         }
     }
 
-    pub(crate) fn pending_resolution(self: &Arc<Self>) -> Option<PendingHttpDisconnect> {
-        let started = self.started.load(Ordering::Acquire);
-        (self.queued.load(Ordering::Acquire) < started).then(|| PendingHttpDisconnect {
-            signal: Arc::clone(self),
-            generation: started,
-        })
+    /// Stop counting new registrations before cancellation. The connection
+    /// and the WebSocket handshake may both await the same set of readers.
+    pub(crate) fn seal_receives(self: &Arc<Self>) -> Option<PendingReceives> {
+        let pending = {
+            let mut waits = self.waits.lock();
+            waits.sealed = true;
+            waits.pending
+        };
+        (pending != 0).then(|| PendingReceives(Arc::clone(self)))
     }
 
-    pub(super) fn begin_wait(self: &Arc<Self>) -> HttpReceiveWaitGuard {
-        let previous = self
-            .started
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |started| {
-                started.checked_add(1)
-            })
-            .expect("HTTP receive generation space exhausted");
-        let ticket = previous
-            .checked_add(1)
-            .expect("receive generation update admitted its successor");
-        HttpReceiveWaitGuard {
-            signal: Arc::clone(self),
-            ticket,
+    pub(super) fn begin_wait(self: &Arc<Self>) -> Option<ReceiveWaitGuard> {
+        let mut waits = self.waits.lock();
+        if waits.sealed {
+            return None;
         }
+        waits.pending = waits
+            .pending
+            .checked_add(1)
+            .expect("one guard per live receive");
+        drop(waits);
+        Some(ReceiveWaitGuard(Arc::clone(self)))
     }
 }
 
@@ -196,19 +204,17 @@ impl RequestBodyCounter {
     }
 }
 
-/// Single-owner proof that a receive resolution was pending when input
-/// ownership closed. It cannot be mixed with another request's signal or
-/// reused after cancellation has been ordered.
-pub(crate) struct PendingHttpDisconnect {
-    signal: Arc<RequestInputShared>,
-    generation: u64,
-}
+/// Wait for all receives registered before peer loss to either publish
+/// a resolution to the owning loop or be withdrawn by the caller.
+pub(crate) struct PendingReceives(Arc<RequestInputShared>);
 
-impl PendingHttpDisconnect {
+impl PendingReceives {
     pub(crate) async fn wait(self) {
         loop {
-            let notified = self.signal.notify.notified();
-            if self.signal.queued.load(Ordering::Acquire) >= self.generation {
+            // Register before the check: the final guard wakes *both* owners.
+            let mut notified = std::pin::pin!(self.0.notify.notified());
+            notified.as_mut().enable();
+            if self.0.waits.lock().pending == 0 {
                 return;
             }
             notified.await;
@@ -216,18 +222,16 @@ impl PendingHttpDisconnect {
     }
 }
 
-pub(super) struct HttpReceiveWaitGuard {
-    signal: Arc<RequestInputShared>,
-    ticket: u64,
-}
+pub(super) struct ReceiveWaitGuard(Arc<RequestInputShared>);
 
-impl Drop for HttpReceiveWaitGuard {
+impl Drop for ReceiveWaitGuard {
     fn drop(&mut self) {
-        self.signal.queued.fetch_max(self.ticket, Ordering::Release);
-        // `notify_one` retains a permit if the owner observes the generation
-        // before its Notified future is first polled. `notify_waiters` would
-        // lose that narrow check-to-poll race.
-        self.signal.notify.notify_one();
+        let mut waits = self.0.waits.lock();
+        waits.pending = waits.pending.checked_sub(1).expect("registered receive");
+        if waits.sealed && waits.pending == 0 {
+            drop(waits);
+            self.0.notify.notify_waiters();
+        }
     }
 }
 
@@ -543,18 +547,17 @@ mod tests {
         assert_eq!(Arc::strong_count(&observer), 1);
     }
 
-    #[test]
-    fn receive_generation_exhaustion_does_not_wrap_ordering() {
+    #[tokio::test]
+    async fn cancellation_of_a_later_receive_does_not_retire_the_first() {
         let signal = Arc::new(RequestInputShared::default());
-        signal.started.store(u64::MAX, Ordering::Relaxed);
-        signal.queued.store(u64::MAX, Ordering::Relaxed);
-
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| signal.begin_wait()));
-
-        assert!(result.is_err());
-        assert_eq!(signal.started.load(Ordering::Relaxed), u64::MAX);
-        assert_eq!(signal.queued.load(Ordering::Relaxed), u64::MAX);
-        assert!(signal.pending_resolution().is_none());
+        let first = signal.begin_wait().unwrap();
+        let later = signal.begin_wait().unwrap();
+        drop(later);
+        let pending = signal.seal_receives().expect("first is still waiting");
+        assert!(signal.begin_wait().is_none());
+        drop(first);
+        pending.wait().await;
+        assert!(signal.seal_receives().is_none());
     }
 
     #[test]

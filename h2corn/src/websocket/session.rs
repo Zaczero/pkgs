@@ -9,10 +9,10 @@ use std::time::Instant;
 use bytes::{Bytes, BytesMut};
 use tokio::sync::watch;
 
-use crate::async_util::{CloseBudget, with_optional_timeout};
+use crate::async_util::CloseBudget;
 use crate::bridge::{PayloadBytes, RequestInputShared, WEBSOCKET_INBOUND_BYTE_CAPACITY};
 use crate::config::WebSocketKeepAlive;
-use crate::error::{ErrorExt as _, H2CornError, WebSocketError};
+use crate::error::{ErrorExt as _, ErrorKind, H2CornError, WebSocketError};
 use crate::http::response::HttpResponseTransport;
 use crate::http::types::{BytesStr, HttpStatusCode, ResponseHeaders, status_code};
 use crate::log::WebSocketAccessLogState;
@@ -26,7 +26,8 @@ use crate::websocket::session::accepted::{
     AcceptedSessionOutcome, complete_close_handshake, run_accepted_session,
 };
 use crate::websocket::session::handshake::{
-    HandshakeEvent, drive_denial_response, fail_handshake, receive_handshake_event,
+    HandshakeEvent, drive_denial_response, fail_handshake, parse_handshake_step,
+    wait_handshake_step,
 };
 use crate::websocket::{
     PERMESSAGE_DEFLATE_RESPONSE, WebSocketCloseCode, WebSocketRequestMeta, close_code,
@@ -222,10 +223,8 @@ impl EncodedWebSocketFrame {
 pub(crate) trait WebSocketHandshakeTransport: HttpResponseTransport {
     fn accept_status(&self) -> HttpStatusCode;
 
-    /// A multiplexed transport handles peer loss at its connection owner.
-    fn watch_handshake_peer(&mut self) -> impl Future<Output = std::io::Error> + Send {
-        std::future::pending()
-    }
+    /// Observe peer loss without consuming input needed after acceptance.
+    async fn watch_handshake_peer(&mut self, signal: &RequestInputShared) -> std::io::Error;
 
     async fn send_empty_response(&mut self, status: HttpStatusCode) -> Result<(), H2CornError>;
 
@@ -299,7 +298,7 @@ pub(crate) struct WebSocketContext {
     /// Only long-lived sessions watch for shutdown, so the receiver travels
     /// with the WebSocket upgrade instead of riding on every request context.
     pub(crate) shutdown: watch::Receiver<ShutdownState>,
-    pub(crate) receive_signal: Option<Arc<RequestInputShared>>,
+    pub(crate) receive_signal: Arc<RequestInputShared>,
 }
 
 pub(super) struct AcceptedSessionConfig {
@@ -395,38 +394,24 @@ where
     let keep_alive = config.websocket.keep_alive;
 
     let shutdown = context.shutdown.clone();
-    let receive_signal = context.receive_signal.clone();
+    let receive_signal = Arc::clone(&context.receive_signal);
     let mut running_app = start_websocket_app(context, inbound_byte_capacity);
 
-    let first = tokio::select! {
-        biased;
-        first = with_optional_timeout(timeout_handshake, receive_handshake_event(&mut running_app)) => match first {
-            Ok(result) => match result {
-                Ok(first) => first,
-                Err(err) => {
-                    return fail_handshake(transport, &mut running_app, &access_log, err).await;
-                },
-            },
-            Err(_) => {
-                return fail_handshake(
-                    transport,
-                    &mut running_app,
-                    &access_log,
-                    WebSocketError::HandshakeTimedOut,
-                )
-                .await;
-            },
-        },
-        error = transport.watch_handshake_peer() => {
-            running_app.disconnect(close_code::ABNORMAL_CLOSURE, BytesStr::default());
-            if let Some(signal) = &receive_signal
-                && let Some(pending) = signal.pending_resolution()
-            {
-                pending.wait().await;
-            }
-            running_app.task.abort();
-            return Err(error.into());
-        },
+    let first = wait_handshake_step(
+        transport,
+        &mut running_app,
+        &receive_signal,
+        timeout_handshake,
+    )
+    .await;
+    let first = match first {
+        Ok(step) => parse_handshake_step(step),
+        Err(err) if matches!(err.kind(), ErrorKind::Io(_)) => return Err(err),
+        Err(err) => Err(err),
+    };
+    let first = match first {
+        Ok(first) => first,
+        Err(err) => return fail_handshake(transport, &mut running_app, &access_log, err).await,
     };
     match first {
         HandshakeEvent::Accept {
@@ -451,9 +436,15 @@ where
             headers,
             directive,
         } => {
-            let (tx_bytes, _) =
-                drive_denial_response(transport, status, headers, directive, &mut running_app)
-                    .await?;
+            let (tx_bytes, _) = drive_denial_response(
+                transport,
+                status,
+                headers,
+                directive,
+                &mut running_app,
+                &receive_signal,
+            )
+            .await?;
             access_log.emit_http_response(status.get(), tx_bytes);
             running_app.disconnect(close_code::NO_STATUS_RECEIVED, BytesStr::default());
             return running_app.task.settle(timeout_graceful_shutdown).await;

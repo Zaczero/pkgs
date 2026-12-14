@@ -30,7 +30,7 @@ use {
 };
 
 use crate::async_util::{TryPush, try_push};
-use crate::bridge::http::HttpReceiveWaitGuard;
+use crate::bridge::http::ReceiveWaitGuard;
 pub(crate) use crate::bridge::http::{
     DisconnectWaiter, DisconnectWaiters, PyHttpReceive, PyHttpSend, RequestBodyCounter,
     RequestInputShared,
@@ -892,7 +892,7 @@ struct ParkedReceive {
     ticket: u64,
     shard: Shard,
     fut: Py<PyWeakrefReference>,
-    wait_guard: Option<HttpReceiveWaitGuard>,
+    wait_guard: Option<ReceiveWaitGuard>,
 }
 
 #[derive(Default)]
@@ -1023,8 +1023,8 @@ async fn run_receive_worker<S: EventSource>(
             };
             let pull = async {
                 let mut guard = Arc::clone(&shared.source).lock_owned().await;
-                let wait_guard =
-                    wait_guard.or_else(|| guard.wait_signal().map(|signal| signal.begin_wait()));
+                let wait_guard = wait_guard
+                    .or_else(|| guard.wait_signal().and_then(|signal| signal.begin_wait()));
                 let event = guard.pull().await;
                 let payload = ResolvePayload::Op(Box::new(ReceiveResolve {
                     event,
@@ -1106,7 +1106,7 @@ where
     let Some(shard) = shard.upgrade() else {
         return ready_awaitable(py, build_event(py, &disconnected())?);
     };
-    let wait_guard = wait_signal.map(|signal| signal.begin_wait());
+    let wait_guard = wait_signal.and_then(|signal| signal.begin_wait());
 
     // Slow path: a duck future resolved through the pump by this stream's
     // persistent waiter task. Cancellation either unblocks the waiter before it

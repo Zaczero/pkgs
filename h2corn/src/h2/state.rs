@@ -500,7 +500,7 @@ impl RequestTask {
         };
         if let RequestTaskCancellation::AfterPendingReceive(disconnect) = policy {
             disconnect.finish_response();
-            if let Some(pending) = disconnect.pending_resolution() {
+            if let Some(pending) = disconnect.seal_receives() {
                 *cancellation = CancellationProgress::WaitingForReceive(Box::pin(pending.wait()));
             }
         }

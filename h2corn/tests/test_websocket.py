@@ -960,36 +960,6 @@ async def test_websocket_rfc8441_echo_round_trip() -> None:
     assert echoed == 'echo:hello'
 
 
-async def test_http1_websocket_disconnect_before_accept() -> None:
-    ready = asyncio.Event()
-    disconnected = asyncio.Event()
-
-    async def app(scope, receive, send):
-        assert (await receive())['type'] == 'websocket.connect'
-        ready.set()
-        assert await receive() == {'type': 'websocket.disconnect', 'code': 1006}
-        disconnected.set()
-
-    async with running_server(
-        app, Config(port=0, lifespan='off', timeout_graceful_shutdown=0.1)
-    ) as server:
-        _, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
-        try:
-            async with asyncio.timeout(2):
-                writer.write(
-                    b'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n'
-                    b'Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
-                    b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'
-                )
-                await writer.drain()
-                await ready.wait()
-                writer.write_eof()
-                await disconnected.wait()
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-
 @pytest.mark.parametrize('extended', [False, True])
 async def test_http1_websocket_upgrade_round_trip(extended: bool) -> None:
     from fastapi import FastAPI, WebSocket
@@ -3730,6 +3700,67 @@ async def test_websocket_graceful_server_shutdown_uses_expected_close_code(
     assert _decode_ws_close_payload(close_frames[0][1])[0] == expected_code
 
 
+@pytest.mark.parametrize('transport', ['h2', 'http1'])
+@pytest.mark.parametrize('denial', [True, False], ids=['streaming-denial', 'deciding'])
+async def test_websocket_pending_handshake_receive_on_peer_loss(
+    transport: str, denial: bool
+) -> None:
+    receiving = asyncio.Event()
+    disconnected = asyncio.Event()
+
+    async def app(scope, receive, send):
+        assert await receive() == {'type': 'websocket.connect'}
+        if denial:
+            await send({'type': 'websocket.http.response.start', 'status': 403})
+            await send({
+                'type': 'websocket.http.response.body',
+                'body': b'wait',
+                'more_body': True,
+            })
+        # A disconnect watcher can be active while waiting for authorization
+        # or for the next chunk of a streaming denial response.
+        pending = receive()
+        receiving.set()
+        assert await pending == {'type': 'websocket.disconnect', 'code': 1006}
+        disconnected.set()
+
+    config = Config(port=0, lifespan='off', timeout_handshake=None)
+    async with running_server(app, config) as server, asyncio.timeout(5):
+        port = server_port(server)
+        if transport == 'h2':
+            reader, writer, conn, authority = await open_h2_connection(port=port)
+            async with close_on_error(writer):
+                stream = _send_h2_websocket_headers(
+                    conn, writer, authority=authority, path='/ws'
+                )
+                replies = H2Responses(reader, writer, conn)
+                await replies.flush()
+                await receiving.wait()
+                if denial:
+                    while not replies.data.get(stream):
+                        await replies.read()
+                conn.reset_stream(stream, error_code=8)
+                await replies.flush()
+        else:
+            reader, writer = await asyncio.open_connection('127.0.0.1', port)
+            async with close_on_error(writer):
+                writer.write(
+                    b'GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n'
+                    b'Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
+                    b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'
+                )
+                await writer.drain()
+                await receiving.wait()
+                if denial:
+                    await reader.readuntil(b'wait')
+                writer.write_eof()
+        try:
+            await disconnected.wait()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
 @pytest.mark.parametrize('peer_end', ['eof', 'reset'])
 async def test_h2_websocket_peer_end_cancels_app_away_from_receive(
     peer_end: str,
@@ -3788,8 +3819,10 @@ async def test_h2_websocket_pending_receive_observes_disconnect_before_cancellat
             else:
                 assert (await receive()) == {'type': 'websocket.connect'}
                 await send({'type': 'websocket.accept'})
+                pending = receive()
+                assert receive.utf8().cancel()
                 receiving.set()
-                state['disconnect'] = await receive()
+                state['disconnect'] = await pending
         except asyncio.CancelledError:
             state['cancelled'] = True
             raise

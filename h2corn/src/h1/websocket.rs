@@ -51,7 +51,10 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: WriteTarget,
 {
-    async fn watch_handshake_peer(&mut self) -> std::io::Error {
+    async fn watch_handshake_peer(
+        &mut self,
+        _signal: &crate::bridge::RequestInputShared,
+    ) -> std::io::Error {
         super::watch_peer(&mut self.reader, &mut self.buffer).await
     }
 

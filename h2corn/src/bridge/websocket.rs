@@ -389,7 +389,7 @@ impl PyWebSocketReceive {
             .inbox
             .receive_signal
             .as_ref()
-            .map(RequestInputShared::begin_wait);
+            .and_then(RequestInputShared::begin_wait);
         let fut = new_rust_future(py, &shard)?;
         let weak = PyWeakrefReference::new(fut.bind(py).as_any())?.unbind();
         fut.get()

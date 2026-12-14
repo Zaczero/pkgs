@@ -1,14 +1,19 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use pyo3::pybacked::PyBackedStr;
 
-use crate::bridge::{HttpOutboundEvent, WebSocketOutboundEvent};
+use crate::async_util::with_optional_timeout;
+use crate::bridge::{HttpOutboundEvent, RequestInputShared, WebSocketOutboundEvent};
 use crate::error::{ErrorExt as _, H2CornError, WebSocketError};
 use crate::http::header::ResponseConnectionDirective;
 use crate::http::response::{
-    HttpResponseTransport, ResponseActions, ResponseController, apply_http_event, finalize_response,
+    ResponseActions, ResponseController, apply_http_event, finalize_response,
 };
-use crate::http::types::{FinalResponseStatus, ResponseHeaders, status_code};
+use crate::http::types::{BytesStr, FinalResponseStatus, ResponseHeaders, status_code};
 use crate::log::{ResponseLogState, WebSocketAccessLogState};
 use crate::websocket::app::{AppStep, RunningWebSocketApp};
+use crate::websocket::close_code;
 use crate::websocket::session::WebSocketHandshakeTransport;
 
 pub(super) enum HandshakeEvent {
@@ -70,10 +75,33 @@ fn parse_denial_body_event(
     }
 }
 
-pub(super) async fn receive_handshake_event(
-    running_app: &mut RunningWebSocketApp,
-) -> Result<HandshakeEvent, H2CornError> {
-    match running_app.next_handshake_step().await {
+/// The first decision and every denial chunk wait on the same peer.
+/// Only the decision has a timeout. Losing the peer is a transport exit,
+/// not a failed application decision (which would send an HTTP 500).
+pub(super) async fn wait_handshake_step<T: WebSocketHandshakeTransport>(
+    transport: &mut T,
+    app: &mut RunningWebSocketApp,
+    signal: &Arc<RequestInputShared>,
+    timeout: Option<Duration>,
+) -> Result<AppStep, H2CornError> {
+    tokio::select! {
+        biased;
+        step = with_optional_timeout(timeout, app.next_handshake_step()) => {
+            step.map_err(|_| WebSocketError::HandshakeTimedOut.into())
+        },
+        error = transport.watch_handshake_peer(signal) => {
+            app.disconnect(close_code::ABNORMAL_CLOSURE, BytesStr::default());
+            if let Some(pending) = signal.seal_receives() {
+                pending.wait().await;
+            }
+            app.task.abort();
+            Err(error.into())
+        },
+    }
+}
+
+pub(super) fn parse_handshake_step(step: AppStep) -> Result<HandshakeEvent, H2CornError> {
+    match step {
         AppStep::Event(event) => parse_handshake_event(event),
         AppStep::Done(Err(err)) => Err(err),
         AppStep::Done(Ok(())) => WebSocketError::AppEndedBeforeHandshake.err(),
@@ -86,9 +114,10 @@ pub(super) async fn drive_denial_response<T>(
     headers: ResponseHeaders,
     directive: ResponseConnectionDirective,
     running_app: &mut RunningWebSocketApp,
+    signal: &Arc<RequestInputShared>,
 ) -> Result<(u64, bool), H2CornError>
 where
-    T: HttpResponseTransport,
+    T: WebSocketHandshakeTransport,
 {
     let mut response = ResponseController::new(false, false);
     let mut actions = ResponseActions::new();
@@ -108,7 +137,7 @@ where
     .await?;
 
     while !response.is_complete() {
-        match running_app.next_handshake_step().await {
+        match wait_handshake_step(transport, running_app, signal, None).await? {
             AppStep::Event(outbound) => {
                 let flush_result = match parse_denial_body_event(outbound) {
                     Ok(event) => {
@@ -178,7 +207,7 @@ mod tests {
     use pyo3::Python;
     use tokio::sync::{mpsc, watch};
 
-    use super::{HandshakeEvent, drive_denial_response, receive_handshake_event};
+    use super::{HandshakeEvent, drive_denial_response, parse_handshake_step};
     use crate::async_util::CloseBudget;
     use crate::bridge::{
         PayloadBytes, WebSocketOutboundEvent, WebSocketSendDisposition, WebSocketSendState,
@@ -257,6 +286,13 @@ mod tests {
     }
 
     impl WebSocketHandshakeTransport for RecordingHandshakeTransport {
+        async fn watch_handshake_peer(
+            &mut self,
+            _signal: &crate::bridge::RequestInputShared,
+        ) -> std::io::Error {
+            std::future::pending().await
+        }
+
         fn accept_status(&self) -> HttpStatusCode {
             status_code::SWITCHING_PROTOCOLS
         }
@@ -403,8 +439,7 @@ mod tests {
             pending_app_task(&app),
         );
 
-        let event = receive_handshake_event(&mut running_app)
-            .await
+        let event = parse_handshake_step(running_app.next_handshake_step().await)
             .expect("buffered close event is returned");
         assert!(matches!(event, HandshakeEvent::Close));
 
@@ -423,9 +458,7 @@ mod tests {
             completed_app_task(&test_app()),
         );
         assert!(matches!(
-            receive_handshake_event(&mut running)
-                .await
-                .expect("accept handshake"),
+            parse_handshake_step(running.next_handshake_step().await).expect("accept handshake"),
             HandshakeEvent::Accept { .. }
         ));
 
@@ -471,7 +504,7 @@ mod tests {
             completed_app_task(&test_app()),
         );
         assert!(matches!(
-            receive_handshake_event(&mut running).await.expect("accept"),
+            parse_handshake_step(running.next_handshake_step().await).expect("accept"),
             HandshakeEvent::Accept { .. }
         ));
         let (send_tx, send_rx) = mpsc::channel(2);
@@ -544,6 +577,7 @@ mod tests {
             Vec::new(),
             ResponseConnectionDirective::default(),
             &mut running_app,
+            &std::sync::Arc::default(),
         )
         .await
         .expect("unary denial response is emitted");
@@ -601,6 +635,7 @@ mod tests {
             ResponseHeaders::new(),
             ResponseConnectionDirective::default(),
             &mut running_app,
+            &std::sync::Arc::default(),
         )
         .await
         .expect("the forwarded unary denial body is emitted");
@@ -634,6 +669,7 @@ mod tests {
             Vec::new(),
             ResponseConnectionDirective::default(),
             &mut running_app,
+            &std::sync::Arc::default(),
         )
         .await
         .expect("empty denial response is emitted");
@@ -674,6 +710,7 @@ mod tests {
             Vec::new(),
             ResponseConnectionDirective::default(),
             &mut running_app,
+            &std::sync::Arc::default(),
         )
         .await
         .expect_err("incomplete denial response is rejected");
@@ -719,12 +756,14 @@ mod tests {
         };
         let _keep_sender_alive = send_tx;
 
+        let signal = std::sync::Arc::default();
         let future = drive_denial_response(
             &mut transport,
             final_status(status_code::FORBIDDEN),
             Vec::new(),
             ResponseConnectionDirective::default(),
             &mut running_app,
+            &signal,
         );
 
         drop(future);

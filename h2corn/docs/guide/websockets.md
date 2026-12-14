@@ -14,7 +14,9 @@ Once the peer closes or the session ends, `send()` raises [`SendAfterCloseError`
 
 When your application closes an accepted socket, a reader waiting in `receive()` gets `websocket.disconnect` with the local close code and reason after any messages already queued. This lets a sender stop a quiet reader without waiting for a peer reply. It does not confirm delivery.
 
-When the application returns, h2corn stops accepting new sends and drains queued replies. If there was no explicit Close, the server closes normally (`1000`). A second accept instead ends the session with `1011`. An independent pending reader observes the same code. If you deny the handshake, the HTTP response ends the exchange and a waiting reader gets `1005` (no WebSocket close status). That code never goes on the wire.
+When the application returns, h2corn stops accepting new sends and drains queued replies. If there was no explicit Close, the server closes normally (`1000`). A second accept instead ends the session with `1011`. An independent pending reader observes the same code.
+
+A completed HTTP denial ends the exchange. A waiting reader gets `websocket.disconnect` with code `1005` (no WebSocket close status). If the client disconnects while the app is deciding or waiting to send the next denial chunk, a pending `receive()` can instead report `1006` (abnormal closure). Neither code goes on the wire.
 
 ## Closing handshake
 
