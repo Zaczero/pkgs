@@ -754,6 +754,65 @@ def test_spatial_read_bind_and_catalog_visibility(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('via_arrow', [False, True], ids=['scalar', 'geoarrow'])
+def test_spatial_srid_ignores_nonequivalent_authority_match(
+    postgres: Postgres, via_arrow: bool
+) -> None:
+    from arro3.core import Array, RecordBatch
+
+    gm = pytest.importorskip('gometry')
+    standard = gm.CRS(32632)
+    wkt = standard.to_wkt().replace('0.017453292519943295', '0.0174532925199433')
+    rounded = gm.CRS(wkt)
+    assert not rounded.same_as(standard, mode='ignore_axis_order')
+    point = gm.Point(500_000, 5_800_000, space=gm.Space(crs=rounded))
+    batch = RecordBatch.from_arrays(
+        [Array.from_arrow(gm.GeometryArray([point]))], names=['g']
+    )
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+
+            async def write() -> None:
+                if via_arrow:
+                    await db.copy_from_arrow('rounded_points', batch, columns=['g'])
+                else:
+                    await db.execute('INSERT INTO rounded_points VALUES ($1)', (point,))
+
+            await db.execute(
+                'CREATE SCHEMA IF NOT EXISTS spatial; CREATE EXTENSION IF NOT EXISTS postgis SCHEMA spatial; '
+                'SET search_path=pg_catalog,spatial; CREATE TEMP TABLE rounded_points(g geometry)'
+            )
+            await db.execute('BEGIN')
+            await db.execute(
+                'INSERT INTO spatial_ref_sys (srid,srtext) VALUES (920002,$1)', (wkt,)
+            )
+            assert (
+                await db.fetch_one(
+                    'SELECT ST_SRID($1::geometry)',
+                    (gm.Point(500_000, 5_800_000, space=gm.Space(crs=standard)),),
+                    row=scalar(int),
+                )
+                == 32632
+            )
+            await write()
+            assert await db.fetch_all(
+                'SELECT ST_SRID(g), ST_X(g), ST_Y(g) FROM rounded_points', row=tuple
+            ) == [(920002, 500_000, 5_800_000)]
+
+            await db.execute(
+                'INSERT INTO spatial_ref_sys (srid,srtext) VALUES (920003,$1)', (wkt,)
+            )
+            with pytest.raises(errors.EncodingError, match='no unique database SRID'):
+                await write()
+            await db.execute('ROLLBACK')
+
+            with pytest.raises(errors.EncodingError, match='no unique database SRID'):
+                await write()
+
+    asyncio.run(run())
+
+
 def test_spatial_catalog_reuse_follows_role_and_transaction(postgres: Postgres) -> None:
     """A session reuses one spatial_ref_sys index, but a role that cannot read it fails as a cold one does."""
     gm = pytest.importorskip(

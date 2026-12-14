@@ -353,7 +353,12 @@ class SpatialPlan:
         assert self.gm is not None
         if crs in self._reverse:
             return self._reverse[crs]
-        candidates = set(self.aliases.get(crs.to_authority(), ()))
+        # Catalogue identification can match a rounded but non-equivalent CRS.
+        candidates = {
+            srid
+            for srid in self.aliases.get(crs.to_authority(), ())
+            if crs.same_as(self[srid], mode='ignore_axis_order')
+        }
         if not candidates:
             # Unrestricted identify() may return only the source authority. Ask
             # each namespace actually represented here and verify, never guess.
