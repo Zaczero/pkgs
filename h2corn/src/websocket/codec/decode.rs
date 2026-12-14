@@ -69,11 +69,29 @@ impl WebSocketCodec {
         self.segmented.push_mutable(segment);
     }
 
+    /// Return the next message or control frame. `None` means more input is needed.
     pub(crate) fn decode_next_with_inflater<M: PerMessageDeflateMode>(
         &mut self,
         inflater: &mut M::Inflater,
     ) -> Result<Option<DecodedFrame>, WebSocketProtocolError> {
         let max_message_size = self.max_message_size.map(NonZeroUsize::get);
+        // Even an empty fragment consumes a wire header. Keep going through
+        // non-final fragments: the peer may already be waiting for our reply.
+        while let Some(frame) = self.read_frame::<M>(inflater, max_message_size)? {
+            if let Some(decoded) =
+                self.finish_current_frame::<M>(inflater, frame, max_message_size)?
+            {
+                return Ok(Some(decoded));
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_frame<M: PerMessageDeflateMode>(
+        &mut self,
+        inflater: &mut M::Inflater,
+        max_message_size: Option<usize>,
+    ) -> Result<Option<CurrentFrame>, WebSocketProtocolError> {
         self.start_current_frame::<M>(max_message_size)?;
         let Some(mut current) = self.current.take() else {
             return Ok(None);
@@ -101,7 +119,7 @@ impl WebSocketCodec {
             self.current = Some(current);
             return Ok(None);
         }
-        self.finish_current_frame::<M>(inflater, current, max_message_size)
+        Ok(Some(current))
     }
 
     fn start_current_frame<M: PerMessageDeflateMode>(
@@ -549,6 +567,45 @@ mod tests {
         assert_eq!(first.as_ptr(), first_ptr, "first frame was copied");
         assert_eq!(second.as_ref(), b"second");
         assert_eq!(second.as_ptr(), second_ptr, "second frame was copied");
+    }
+
+    #[test]
+    fn coalesced_fragments_with_empty_final_continuation_need_no_more_input() {
+        let mut codec = WebSocketCodec::default();
+        let frames = [
+            encode_masked_client_frame(opcode::TEXT, b"hel", false),
+            encode_masked_client_frame(opcode::CONTINUATION, b"lo", false),
+            encode_masked_client_frame(opcode::CONTINUATION, b"", true),
+        ];
+        codec.push_mutable_segment(bytes::BytesMut::from(frames.concat().as_slice()));
+
+        let Some(DecodedFrame::Text(text)) = decode(&mut codec).unwrap() else {
+            panic!("the entire message is already buffered");
+        };
+        assert_eq!(text.as_bytes(), b"hello");
+    }
+
+    #[test]
+    fn coalesced_ping_interrupts_fragments_before_a_partial_continuation() {
+        let mut codec = WebSocketCodec::default();
+        let frames = [
+            encode_masked_client_frame(opcode::TEXT, b"hel", false),
+            encode_masked_client_frame(opcode::PING, b"ping", true),
+            encode_masked_client_frame(opcode::CONTINUATION, b"lo", true),
+        ];
+        let mut input = Bytes::from(frames.concat());
+        codec.push_segment(input.split_to(input.len() - 1));
+
+        let Some(DecodedFrame::Ping(payload)) = decode(&mut codec).unwrap() else {
+            panic!("expected a ping before the message completes");
+        };
+        assert_eq!(payload.as_ref(), b"ping");
+        assert!(decode(&mut codec).unwrap().is_none());
+        codec.push_segment(input);
+        let Some(DecodedFrame::Text(text)) = decode(&mut codec).unwrap() else {
+            panic!("expected the completed message");
+        };
+        assert_eq!(text.as_bytes(), b"hello");
     }
 
     #[test]
