@@ -33,6 +33,7 @@ from h2corn.types import (
     ScopeHeaders,
     Send,
     SendMessage,
+    StaticResponseEntry,
     SupportsFileno,
     TLSExtension,
     WebSocketClose,
@@ -151,6 +152,8 @@ def _receive_type_is_discriminated(message: ReceiveMessage) -> None:
 def _send_type_is_discriminated(message: SendMessage) -> None:
     if message['type'] == 'http.response.body':
         assert_type(message, HTTPResponseBody)
+    elif message['type'] == 'h2corn.http.static':
+        assert_type(message['entries'], Iterable[StaticResponseEntry])
 
 
 def _extension_types_expose_supported_capabilities() -> None:

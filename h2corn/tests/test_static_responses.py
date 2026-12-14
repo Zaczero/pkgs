@@ -1,10 +1,18 @@
 """Loop-local static registration and fallthrough across both transports."""
 
+import gzip
+
 import pytest
 from h2corn import Config
 from h2corn._lifespan import LifespanRunner
 
-from tests._support import h2_request, http1_request, running_server, server_port
+from tests._support import (
+    h2_request,
+    h2_request_with_headers,
+    http1_request,
+    running_server,
+    server_port,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -16,10 +24,20 @@ async def test_static_get_and_dynamic_fallback():
     async def app(scope, receive, send):
         if scope['type'] == 'lifespan':
             await receive()
-            assert scope['extensions']['h2corn.http.static'] == {
-                'version': 1,
-                'app_id': id(app),
-            }
+            cap = scope['extensions']['h2corn.http.static']
+            assert cap['version'] == 1 and cap['app_id'] == id(app)
+            assert cap['accept_encoding'] == (
+                b'identity',
+                b'gzip',
+                b'gzip, br',
+                b'gzip, deflate',
+                b'gzip, deflate, br',
+                b'gzip, deflate, br, zstd',
+                b'br',
+                b'zstd',
+                b'',
+            )
+            assert cap['accept_encoding_absent'] is True
             entries = [
                 (b'/a', ((b'vary', b'Accept'), (b'content-type', b'text/css')), body)
             ]
@@ -41,6 +59,10 @@ async def test_static_get_and_dynamic_fallback():
         )
         assert (status, headers[b'vary'], data) == (200, b'Accept', body)
         assert await h2_request(port=port, path='/a') == (200, body)
+        for value in (b'br', b'zstd', b''):
+            assert await h2_request(
+                port=port, path='/a', extra_headers=[(b'accept-encoding', value)]
+            ) == (200, body)
         assert await h2_request(
             port=port,
             path='/a',
@@ -83,6 +105,121 @@ async def test_static_get_and_dynamic_fallback():
         assert await h2_request(port=server_port(server), path='/a') == (204, b'')
 
 
+@pytest.mark.parametrize('protocol', ['http1', 'http2'])
+async def test_exact_encoding_choices_and_capacity_cutoff(protocol):
+    raw = b'hello'
+    gzipped = gzip.compress(raw)
+    brotli = bytes.fromhex('0f028068656c6c6f03')  # Brotli encoding of b'hello'.
+    zstandard = bytes.fromhex(
+        '28b52ffd200529000068656c6c6f'
+    )  # Zstd encoding of b'hello'.
+    vary = ((b'vary', b'Accept, ACCEPT-Encoding'), (b'content-type', b'text/plain'))
+    calls = []
+
+    def entries():
+        gzip_headers = (*vary, (b'content-encoding', b'gzip'), (b'etag', b'"gz"'))
+        group = (b'gzip', None)
+        yield b'/a', gzip_headers, gzipped, group
+        yield b'/a', (*vary, (b'content-encoding', b'br')), brotli, (b'br', b'gzip, br')
+        yield b'/a', (*vary, (b'content-encoding', b'zstd')), zstandard, (b'zstd',)
+        # The app chooses identity even though gzip is acceptable for one profile.
+        yield b'/a', vary, raw, (b'gzip, deflate', b'')
+        yield b'/c', gzip_headers, gzipped, (b'gzip',)
+        for i in range(16_384 - 6):
+            yield f'/{i}'.encode(), (), b''
+        # Retain exactly one representation of /b, not a default for /b.
+        yield b'/b', gzip_headers, gzipped, group
+        yield b'/b', vary, raw, (b'', b'identity')
+
+    async def app(scope, receive, send):
+        if scope['type'] == 'lifespan':
+            await receive()
+            await send({'type': 'h2corn.http.static', 'app': app, 'entries': entries()})
+            await send({'type': 'lifespan.startup.complete'})
+            await receive()
+            await send({'type': 'lifespan.shutdown.complete'})
+            return
+        calls.append(scope['path'])
+        await send({'type': 'http.response.start', 'status': 204})
+        await send({'type': 'http.response.body'})
+
+    async with running_server(app, Config(port=0, lifespan='on')) as server:
+        port = server_port(server)
+
+        async def request(path, fields):
+            if protocol == 'http1':
+                status, headers, data, trailers = await http1_request(
+                    port=port,
+                    request=(
+                        f'GET {path} HTTP/1.1\r\nHost: a\r\n'.encode()
+                        + b''.join(
+                            name + b': ' + value + b'\r\n' for name, value in fields
+                        )
+                        + b'\r\n'
+                    ),
+                )
+                return status, headers, data, trailers
+            status, headers, data, trailers = await h2_request_with_headers(
+                port=port, path=path, extra_headers=fields
+            )
+            return status, dict(headers), data, trailers
+
+        for path, value, coding, body in [
+            ('/a', b'gzip', b'gzip', gzipped),
+            ('/a', b'br', b'br', brotli),
+            ('/a', b'gzip, br', b'br', brotli),
+            ('/a', b'zstd', b'zstd', zstandard),
+            ('/a', b'gzip, deflate', None, raw),
+            ('/a', b'', None, raw),
+            ('/a', None, b'gzip', gzipped),
+            ('/b', b'gzip', b'gzip', gzipped),
+            ('/b', None, b'gzip', gzipped),
+            ('/c', b'gzip', b'gzip', gzipped),
+        ]:
+            fields = [(b'accept', b'text/plain')]
+            if value is not None:
+                fields.append((b'accept-encoding', value))
+            status, headers, data, trailers = await request(path, fields)
+            assert (status, headers.get(b'content-encoding'), data, trailers) == (
+                200,
+                coding,
+                body,
+                [],
+            ), (path, fields)
+            for name, expected in vary:
+                assert headers[name] == expected
+            if coding == b'gzip':
+                assert headers[b'etag'] == b'"gz"'
+        assert not calls
+        ae = (b'accept-encoding', b'gzip')
+        empty = (b'accept-encoding', b'')
+        for path, fields in [
+            ('/a', [ae, ae]),
+            ('/a', [empty, empty]),
+            ('/a', [empty, ae]),
+            ('/a', [ae, empty]),
+            ('/a', [(b'accept-encoding', b'gzip,br')]),
+            ('/a', [(b'accept-encoding', b'BR')]),
+            ('/a', [(b'accept-encoding', b'gzip, deflate, br, zstd')]),
+            ('/a', [ae, (b'accept', b'text/plain;q=0')]),
+            ('/a', [ae, (b'if-none-match', b'"gz"')]),
+            ('/a', [ae, (b'cookie', b'a=b')]),
+            ('/a', [ae, (b'origin', b'https://example.org')]),
+            ('/b', [empty]),
+            ('/b', [(b'accept-encoding', b'identity')]),
+            ('/c', []),
+        ]:
+            count = len(calls)
+            status, headers, data, trailers = await request(path, fields)
+            assert (status, headers.get(b'content-encoding'), data, trailers) == (
+                204,
+                None,
+                b'',
+                [],
+            )
+            assert calls[count:] == [path]
+
+
 async def test_registration_is_owned_ordered_and_atomic():
     async def app(scope, receive, send):
         valid = (b'/a', (), b'ok')
@@ -92,6 +229,41 @@ async def test_registration_is_owned_ordered_and_atomic():
         await receive()
         with pytest.raises(ValueError, match='top-level'):
             await send({**event, 'app': object()})
+        with pytest.raises(ValueError, match='entries'):
+            await send({'type': 'h2corn.http.static', 'app': app})
+
+        def broken_entries():
+            yield valid
+            raise KeyError('unknown route')
+
+        with pytest.raises(KeyError, match='unknown route'):
+            await send({**event, 'entries': broken_entries()})
+        vary = (b'vary', b'Accept-Encoding')
+        coding = (b'content-encoding', b'gzip')
+        scoped = (b'/a', (vary, coding), b'gz', (b'gzip', b'gzip, br'))
+        for entries in [
+            [valid, scoped],
+            [scoped, valid],
+            [scoped, (b'/a', (vary,), b'ok', (b'gzip, br', b'identity'))],
+            [scoped[:3]],
+            [(b'/a', (vary,), b'ok', ())],
+            [(b'/a', (vary,), b'ok', (b'gzip', b'gzip'))],
+            [(b'/a', (vary,), b'ok', (None, None))],
+            [(b'/a', (vary,), b'ok', (None,)), (b'/a', (vary,), b'ok', (None, b''))],
+            [(b'/a', (vary,), b'ok', (b'gzip;q=1',))],
+            [(b'/a', (vary, coding), b'gz', (b'gzip', b'identity'))],
+            [(b'/a', (vary, coding), b'gz', (None, b''))],
+            [(b'/a', (vary, coding), b'gz', (None, b'br'))],
+            [(b'/a', (vary, coding, coding), b'gz', (b'gzip',))],
+            [(b'/a', ((b'vary', b'X-Accept-Encoding'), coding), b'gz', (b'gzip',))],
+            [(b'/a', (), b'ok', (None,))],
+            *(
+                [(b'/a', (vary, (b'content-encoding', value)), b'gz', (None,))]
+                for value in (b'', b'*', b'Identity', b'gzip, br', b'gzip;q=1')
+            ),
+        ]:
+            with pytest.raises(ValueError, match='static'):
+                await send({**event, 'entries': entries})
         for bad in [
             valid,
             (b'/a?x', (), b''),

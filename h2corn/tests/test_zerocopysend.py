@@ -24,7 +24,7 @@ from h2corn import Config, SendAfterCloseError
 
 from tests._support import (
     h2_request,
-    h2_request_details,
+    h2_request_with_headers,
     http1_request,
     open_h2_connection,
     running_server,
@@ -696,7 +696,7 @@ async def test_trailers_may_follow_a_file_segment(tmp_path: Path) -> None:
 
     with path.open('rb') as handle:
         async with _serving(app) as server:
-            status, body, trailers = await h2_request_details(
+            status, _, body, trailers = await h2_request_with_headers(
                 port=server_port(server),
                 extra_headers=[(b'te', b'trailers')],
             )
@@ -727,9 +727,8 @@ async def test_send_after_terminal_file_segment_raises(tmp_path: Path) -> None:
 async def test_before_response_start_is_an_application_error(tmp_path: Path) -> None:
     """A segment needs a response to belong to, and that is enforced.
 
-    This is the same rule `http.response.early_hint` follows: a message that
-    arrives before `http.response.start` is an ordering mistake the application
-    can fix, so it fails the request rather than being quietly dropped.
+    Unlike an informational response, a file segment is body data and cannot
+    arrive before `http.response.start`.
     """
     path = _payload_file(tmp_path, b'x')
 

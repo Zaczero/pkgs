@@ -22,6 +22,7 @@ Advertised under `scope["extensions"]`:
 | [`http.response.early_hint`](api/scopes.md#h2corn.types.HTTPExtensions.http.response.early_hint) | HTTP | The request is HTTP/2 |
 | [`websocket.http.response`](api/scopes.md#h2corn.types.WebSocketExtensions.websocket.http.response) | WebSocket | Always |
 | [`h2corn.drain`](api/scopes.md#h2corn.types.LifespanExtensions.h2corn.drain) | Lifespan | [`lifespan="on"`](configuration.md#option-lifespan) only |
+| [`h2corn.http.static`](#constant-get-responses) | Lifespan | [`lifespan="on"`](configuration.md#option-lifespan) only |
 | [`tls`](api/scopes.md#h2corn.types.HTTPExtensions.tls) | HTTP and WebSocket | `h2corn` terminated the TLS itself |
 
 The `tls` entry carries the negotiated connection parameters, including any client certificate —
@@ -34,7 +35,8 @@ After `http.response.start`, send a span instead of allocating a Python slice:
 ```python title="partial application fragment"
 async def send_part(scope, send, data: bytes, start: int, count: int):
     name = "h2corn.http.bytespan"
-    if scope.get("extensions", {}).get(name, {}).get("version") == 1:
+    version = scope.get("extensions", {}).get(name, {}).get("version")
+    if type(version) is int and version == 1:
         await send({"type": name, "body": data, "offset": start, "count": count})
     else:
         await send({"type": "http.response.body", "body": data[start:start + count]})
@@ -176,22 +178,40 @@ Startup rollback, for example, can run cleanup without any drain notice.
 
 With `--lifespan on`, the **top-level** ASGI callable can offer constant
 `200` responses through the optional `h2corn.http.static` extension.
-Only offer an unencoded, in-memory representation that is the same for
-every host and client. A hit skips the HTTP application entirely, including
-authentication, middleware, request IDs, metrics and other hooks. Server
-admission limits, access logging and HTTP/2 flow control still apply.
+Only offer in-memory representations that are the same for every host
+and client making a matching request. A hit skips the HTTP application
+entirely, including authentication, middleware, request IDs, metrics and
+other hooks. Server admission limits, access logging and HTTP/2 flow
+control still apply.
 
 After receiving `lifespan.startup`, before sending `lifespan.startup.complete`:
 
 ```python
 cap = scope.get("extensions", {}).get("h2corn.http.static", {})
-if cap.get("version") == 1 and cap.get("app_id") == id(app):
-    await send({
-        "type": "h2corn.http.static",
-        "app": app,
-        "entries": [(b"/hello", ((b"content-type", b"text/plain"),), b"hello")],
-    })
+version = cap.get("version")
+if type(version) is int and version == 1 and cap.get("app_id") == id(app):
+    entries = [(b"/hello", ((b"content-type", b"text/plain"),), b"hello")]
+    fields = ((b"content-type", b"text/plain"), (b"vary", b"Accept-Encoding"))
+    advertised = cap.get("accept_encoding", ())
+    if cap.get("accept_encoding_absent") is True:
+        advertised = (*advertised, None)
+    # These are the app's prepared bytes for /data. Its usual selector
+    # prefers Brotli when both gzip and br are offered, and plain on absence.
+    for coding, body, selected in (
+        (b"gzip", gzip_data, (b"gzip",)),
+        (b"br", brotli_data, (b"br", b"gzip, br")),
+        (None, plain_data, (b"identity", b"", None)),
+    ):
+        values = tuple(value for value in selected if value in advertised)
+        if values:
+            headers = fields if coding is None else (*fields, (b"content-encoding", coding))
+            entries.append((b"/data", headers, body, values))
+    await send({"type": "h2corn.http.static", "app": app, "entries": entries})
 ```
+
+Keep the normal `/data` HTTP handler in place. It uses the same selector
+and representation bytes, including for fields the table cannot match
+(such as weighted lists) and entries the server did not retain.
 
 `app` is the actual callable, not its factory. Don't forward registration
 from an inner app: the server checks identity. Send once per lifespan.
@@ -199,21 +219,43 @@ The server consumes the iterable during `send`, retains immutable `bytes`
 bodies and snapshots paths and fields. Each loop installs its own table
 only after successful startup. Restart to replace it.
 
-Each triple contains a unique, unescaped ASCII path starting with `/`, a
-tuple of up to 64 lowercase ASGI header pairs, and the complete `bytes` body.
-Omit hop-by-hop fields, `Trailer`, `Set-Cookie`, `Content-Encoding` and
-`Content-Range`. If present, one `Content-Length` must equal the byte count
-in decimal. Invalid entries raise `TypeError` or `ValueError`. The table
+Each entry contains an unescaped ASCII path starting with `/`, a tuple
+of up to 64 ASGI header pairs with lowercase names, and the complete `bytes`
+body. Omit hop-by-hop fields, `Trailer`, `Set-Cookie`, and `Content-Range`.
+For triples, the path must be unique and `Content-Encoding` must be absent.
+If present, one `Content-Length` must equal the byte count in decimal.
+Invalid entries raise `TypeError` or `ValueError`. The table
 stops at 16,384 entries or before exceeding 128 MiB of paths, field names,
 values and bodies combined. **Always implement the ordinary HTTP fallback**:
 the server may stop consuming the iterable early or decline any hit.
 
+If the capability includes `accept_encoding`, the application can also
+offer preselected responses for **exact** `Accept-Encoding` field values.
+Run the application's usual selector at startup for the advertised `bytes`
+values. `b""` represents one present but empty field and can only select an
+identity response. If `accept_encoding_absent` is `True`, also run the
+selector for no field at all and use `None` for that case. `None` may select
+a compressed response, including when a resource has no identity variant.
+Group values selecting the same response into the fourth tuple member.
+
+Send all entries together. Each four-item entry counts once toward the
+limits, including its path, and must include `Accept-Encoding` in `Vary`.
+Omit `Content-Encoding` for identity; otherwise send one coding explicitly
+listed in **every** selected `bytes` value. The coding must be a nonempty
+single token other than `*` or `identity`.
+For each path, use either a single triple or one or more four-item entries
+with nonempty, disjoint tuples of supported values. With four-item entries,
+a single field must match a
+retained value byte for byte, and a request without the field matches only
+a retained `None`. Repeated fields and all other misses go to the app;
+there is no implicit default, even if an identity representation was registered.
+
 Only exact, bodyless GETs with no query or configured root path qualify.
 `Accept` can be absent, `*/*`, or a single list matching the unparameterized
 `Content-Type` (including wildcards). All weights must be positive. Complex
-parameters or quoted strings fall through to the app. `Accept-Encoding` must be
-absent or one field exactly equal to `identity`, `gzip`, `gzip, br`,
-`gzip, deflate`, `gzip, deflate, br` or `gzip, deflate, br, zstd`.
+parameters or quoted strings fall through to the app. For triples,
+`Accept-Encoding` must be absent or one field exactly matching an advertised
+value.
 The application promises the same response regardless of browser metadata
 (including `Sec-Fetch-*`, `Sec-CH-*`, priority and language), client and
 proxy addresses (`Forwarded`, `Via`, `X-Forwarded-For`, `CDN-Loop`), host,

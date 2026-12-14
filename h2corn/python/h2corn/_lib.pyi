@@ -1,9 +1,10 @@
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from typing import Never, Self, final
+from typing import Literal, Never, Self, final
 
 from h2corn._config import Config
 from h2corn._lifespan import PreparedApplication
 from h2corn._server import TlsMaterial
+from h2corn.types import StaticResponseEntry
 
 __all__ = [
     'SendAfterCloseError',
@@ -21,11 +22,11 @@ class SendAfterCloseError(OSError):
 
 @final
 class _StaticResponses:
-    """Immutable loop-local table of complete identity responses."""
+    """Immutable loop-local table of complete GET responses."""
 
-    def __new__(
-        cls, entries: Iterable[tuple[bytes, tuple[tuple[bytes, bytes], ...], bytes]]
-    ) -> Self: ...
+    accept_encoding: tuple[bytes, ...]
+    accept_encoding_absent: Literal[True]
+    def __new__(cls, entries: Iterable[StaticResponseEntry]) -> Self: ...
 
 @final
 class _PreparedConfig:

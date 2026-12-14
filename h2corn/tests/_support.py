@@ -2,7 +2,7 @@ import asyncio
 import os
 import socket
 import sys
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -181,6 +181,7 @@ class H2Responses:
         self.writer = writer
         self.conn = conn
         self.status: dict[int, int] = {}
+        self.headers: dict[int, list[tuple[bytes, bytes]]] = {}
         self.data: dict[int, bytearray] = {}
         self.trailers: dict[int, list[tuple[bytes, bytes]]] = {}
         self.done: set[int] = set()
@@ -199,6 +200,9 @@ class H2Responses:
         for event in self.conn.receive_data(data):
             if isinstance(event, h2.events.ResponseReceived):
                 self.status[event.stream_id] = int(dict(event.headers)[b':status'])
+                self.headers[event.stream_id] = [
+                    (k, v) for k, v in event.headers if k != b':status'
+                ]
                 self.data[event.stream_id] = bytearray()
             elif isinstance(event, h2.events.TrailersReceived):
                 self.trailers.setdefault(event.stream_id, []).extend(event.headers)
@@ -302,7 +306,7 @@ def proxy_v2_prefix(
     )
 
 
-async def h2_request_details(
+async def h2_request_with_headers(
     *,
     host: str = '127.0.0.1',
     port: int | None = None,
@@ -310,9 +314,9 @@ async def h2_request_details(
     method: str = 'GET',
     path: str = '/',
     body: bytes = b'',
-    extra_headers: list[tuple[bytes, bytes]] | None = None,
+    extra_headers: Sequence[tuple[bytes, bytes]] | None = None,
     prefix: bytes = b'',
-) -> tuple[int, bytes, list[tuple[bytes, bytes]]]:
+) -> tuple[int, list[tuple[bytes, bytes]], bytes, list[tuple[bytes, bytes]]]:
     reader, writer, conn, authority = await open_h2_connection(
         host=host,
         port=port,
@@ -334,9 +338,16 @@ async def h2_request_details(
             conn.send_data(stream_id, body, end_stream=True)
         writer.write(conn.data_to_send())
         await writer.drain()
-        response = await read_h2_response(reader, writer, conn, stream_id)
+        responses = H2Responses(reader, writer, conn)
+        async with asyncio.timeout(HANG_BOUND):
+            data = await responses.wait(stream_id)
         await finish_h2_connection(reader, writer, conn)
-        return response
+        return (
+            responses.status[stream_id],
+            responses.headers[stream_id],
+            data,
+            responses.trailers.get(stream_id, []),
+        )
     finally:
         writer.close()
         await writer.wait_closed()
@@ -353,7 +364,7 @@ async def h2_request(
     extra_headers: list[tuple[bytes, bytes]] | None = None,
     prefix: bytes = b'',
 ) -> tuple[int, bytes]:
-    status, response_body, _ = await h2_request_details(
+    status, _, response_body, _ = await h2_request_with_headers(
         host=host,
         port=port,
         uds=uds,

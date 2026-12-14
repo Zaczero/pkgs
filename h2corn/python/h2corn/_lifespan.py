@@ -239,13 +239,22 @@ class LifespanRunner:
             'asgi': {'version': '3.0', 'spec_version': '2.0'},
             'state': self.state,
         }
+        static_table = None
         if required:
+            from h2corn._lib import _StaticResponses
+
             # Keep auto detection on the original scope. Rejecting a new key
             # there could silently turn a failed startup into no lifespan.
+            static_table = _StaticResponses
             self.notify_drain, wait = _drain_signal()
             scope['extensions'] = {
                 'h2corn.drain': {'wait': wait},
-                'h2corn.http.static': {'version': 1, 'app_id': id(self._app)},
+                'h2corn.http.static': {
+                    'version': 1,
+                    'app_id': id(self._app),
+                    'accept_encoding': static_table.accept_encoding,
+                    'accept_encoding_absent': static_table.accept_encoding_absent,
+                },
             }
         startup_seen = False
 
@@ -257,7 +266,7 @@ class LifespanRunner:
         async def send(message: FrameworkMessage):
             if message.get('type') == 'h2corn.http.static':
                 if (
-                    not required
+                    static_table is None
                     or not startup_seen
                     or self._active is not None
                     or self.static_responses is not None
@@ -269,9 +278,9 @@ class LifespanRunner:
                     raise ValueError(
                         'only the top-level application can register static responses'
                     )
-                from h2corn._lib import _StaticResponses
-
-                self.static_responses = _StaticResponses(message['entries'])
+                if 'entries' not in message:
+                    raise ValueError('h2corn.http.static requires entries')
+                self.static_responses = static_table(message['entries'])
                 return
             if (
                 self._active is None

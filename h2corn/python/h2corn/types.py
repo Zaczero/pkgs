@@ -78,10 +78,26 @@ class StaticExtension(TypedDict):
 
     version: Literal[1]
     app_id: int
+    accept_encoding: NotRequired[tuple[bytes, ...]]
+    """Exact single Accept-Encoding field values; `b''` is a present, empty field."""
+    accept_encoding_absent: NotRequired[Literal[True]]
+    """A four-item entry may include `None` for requests with no Accept-Encoding field."""
+
+
+#: One static GET: raw path, headers and body, optionally scoped to exact Accept-Encoding values.
+StaticResponseEntry = (
+    tuple[bytes, tuple[HeaderPair, ...], bytes]
+    | tuple[bytes, tuple[HeaderPair, ...], bytes, tuple[bytes | None, ...]]
+)
 
 
 class LifespanHTTPStatic(TypedDict):
     """Offer (raw path, header tuple, body) triples for constant identity GETs.
+
+    A fourth item restricts the response to a nonempty tuple of advertised
+    `accept_encoding` values, or `None` for absence if `accept_encoding_absent`
+    is advertised. Four-item entries must vary on Accept-Encoding, and their
+    tuples for the same path must be disjoint.
 
     Send once before startup completion, with the top-level callable as `app`.
     The application must also serve every offered response normally.
@@ -89,7 +105,7 @@ class LifespanHTTPStatic(TypedDict):
 
     type: Literal['h2corn.http.static']
     app: object
-    entries: Iterable[tuple[bytes, tuple[HeaderPair, ...], bytes]]
+    entries: Iterable[StaticResponseEntry]
 
 
 # Functional syntax preserves the ASGI extension names verbatim; dotted keys
@@ -532,6 +548,7 @@ __all__ = (
     'ServerHeaderMode',
     'State',
     'StaticExtension',
+    'StaticResponseEntry',
     'SupportsFileno',
     'TLSExtension',
     'WebSocketAccept',

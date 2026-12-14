@@ -19,7 +19,7 @@ from tests._support import (
     H2Responses,
     gil_is_disabled,
     h2_request,
-    h2_request_details,
+    h2_request_with_headers,
     open_h2_connection,
     read_h2_response,
     read_http_request_body,
@@ -30,81 +30,6 @@ from tests._support import (
 pytestmark = pytest.mark.asyncio
 
 H2_OUTBOUND_RESPONSE_BYTE_CAPACITY = 2 * 1024 * 1024
-
-
-async def h2_request_with_headers(
-    *,
-    host: str = '127.0.0.1',
-    port: int | None = None,
-    method: str = 'GET',
-    path: str = '/',
-    extra_headers: tuple[tuple[bytes, bytes], ...] = (),
-) -> tuple[int, list[tuple[bytes, bytes]], bytes, list[tuple[bytes, bytes]]]:
-    reader, writer, conn, authority = await open_h2_connection(host=host, port=port)
-    try:
-        stream_id = conn.get_next_available_stream_id()
-        conn.send_headers(
-            stream_id,
-            [
-                (b':method', method.encode()),
-                (b':scheme', b'http'),
-                (b':authority', authority),
-                (b':path', path.encode()),
-                *extra_headers,
-            ],
-            end_stream=True,
-        )
-        writer.write(conn.data_to_send())
-        await writer.drain()
-
-        status = None
-        response_headers: list[tuple[bytes, bytes]] = []
-        response_body = bytearray()
-        response_trailers: list[tuple[bytes, bytes]] = []
-
-        while True:
-            data = await asyncio.wait_for(reader.read(65535), timeout=5)
-            if not data:
-                break
-            for event in conn.receive_data(data):
-                if isinstance(event, h2.events.ResponseReceived):
-                    status = int(dict(event.headers)[b':status'])
-                    response_headers = [
-                        (name, value)
-                        for (name, value) in event.headers
-                        if name != b':status'
-                    ]
-                elif isinstance(event, h2.events.TrailersReceived):
-                    response_trailers.extend(event.headers)
-                elif isinstance(event, h2.events.StreamReset):
-                    pytest.fail(f'unexpected stream reset: {event.error_code}')
-                elif isinstance(event, h2.events.DataReceived):
-                    response_body.extend(event.data)
-                    conn.acknowledge_received_data(
-                        event.flow_controlled_length,
-                        stream_id,
-                    )
-                elif isinstance(event, h2.events.StreamEnded):
-                    pending = conn.data_to_send()
-                    if pending:
-                        writer.write(pending)
-                        await writer.drain()
-                    assert status is not None
-                    return (
-                        status,
-                        response_headers,
-                        bytes(response_body),
-                        response_trailers,
-                    )
-            pending = conn.data_to_send()
-            if pending:
-                writer.write(pending)
-                await writer.drain()
-
-        raise RuntimeError('response stream ended unexpectedly')
-    finally:
-        writer.close()
-        await writer.wait_closed()
 
 
 async def test_http2_response_defaults_apply_to_normal_app_responses() -> None:
@@ -1294,8 +1219,8 @@ async def test_response_trailers_are_sent_when_request_accepts_them() -> None:
 
     config = Config(port=0)
     async with running_server(app, config) as server:
-        status, body, trailers = await asyncio.wait_for(
-            h2_request_details(
+        status, _, body, trailers = await asyncio.wait_for(
+            h2_request_with_headers(
                 port=server_port(server),
                 method='POST',
                 body=b'upload',
@@ -1705,8 +1630,8 @@ async def test_h2_suppressed_pathsend_discards_declared_trailers(
         })
 
     async with running_server(app, Config(port=0)) as server:
-        status, body, trailers = await asyncio.wait_for(
-            h2_request_details(
+        status, _, body, trailers = await asyncio.wait_for(
+            h2_request_with_headers(
                 port=server_port(server),
                 method=method,
                 extra_headers=[(b'te', b'trailers')],
