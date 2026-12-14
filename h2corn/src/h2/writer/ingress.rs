@@ -231,38 +231,6 @@ impl OpenWriterIngressQueue {
         }
     }
 
-    fn restore_drained(
-        &mut self,
-        drained: impl Iterator<Item = (StreamId, QueuedStreamCommands)>,
-    ) -> usize {
-        let mut released = 0_usize;
-        for (stream_id, mut commands) in drained {
-            if commands.is_empty() {
-                continue;
-            }
-
-            let Some(stream) = self
-                .streams
-                .get_mut(stream_id)
-                .filter(|stream| stream.gate.is_open())
-            else {
-                released = released
-                    .checked_add(WriterIngress::queued_permits(&commands))
-                    .expect("released ingress permits fit usize");
-                continue;
-            };
-            let newly_enqueued = stream.commands.is_empty();
-            while let Some(existing) = stream.commands.pop_front() {
-                commands.push_back(existing);
-            }
-            stream.commands = commands;
-            if newly_enqueued {
-                self.ready_streams.push_back(stream_id);
-            }
-        }
-        released
-    }
-
     #[cfg(test)]
     const fn has_pending(&self) -> bool {
         !self.ready_streams.is_empty()
@@ -403,6 +371,27 @@ impl WriterIngress {
         }
     }
 
+    /// Only contended requests need a gate lookup. A retired stream cannot
+    /// wait on credit held by a sibling: teardown may itself await its reader.
+    pub(super) async fn while_open<T>(
+        &self,
+        stream_id: StreamId,
+        admission: impl Future<Output = Result<T, tokio::sync::AcquireError>>,
+    ) -> Result<T, H2CornError> {
+        let gate = self.gate(stream_id).ok_or(H2Error::StreamChannelClosed)?;
+        let closed = gate.closed.notified();
+        tokio::pin!(closed);
+        closed.as_mut().enable();
+        if !gate.is_open() {
+            return H2Error::StreamChannelClosed.err();
+        }
+        tokio::select! {
+            biased;
+            () = &mut closed => H2Error::StreamChannelClosed.err(),
+            permit = admission => permit.map_err(|_| H2Error::ConnectionWriterClosed.into()),
+        }
+    }
+
     pub(super) async fn enqueue(
         &self,
         stream_id: StreamId,
@@ -430,17 +419,8 @@ impl WriterIngress {
         let permit = if let Ok(permit) = self.permits.try_acquire_many(count) {
             permit
         } else {
-            let gate = self.gate(stream_id).ok_or(H2Error::StreamChannelClosed)?;
-            let closed = gate.closed.notified();
-            tokio::pin!(closed);
-            closed.as_mut().enable();
-            if !gate.is_open() {
-                return H2Error::StreamChannelClosed.err();
-            }
-            tokio::select! {
-                permit = self.permits.acquire_many(count) => permit.map_err(|_| H2Error::ConnectionWriterClosed)?,
-                () = &mut closed => return H2Error::StreamChannelClosed.err(),
-            }
+            self.while_open(stream_id, self.permits.acquire_many(count))
+                .await?
         };
 
         let enqueued = {
@@ -471,25 +451,6 @@ impl WriterIngress {
             WriterIngressQueue::Closed => drained.clear(),
         }
         drop(queue);
-    }
-
-    pub(super) fn restore_drained(
-        &self,
-        drained: impl ExactSizeIterator<Item = (StreamId, QueuedStreamCommands)>,
-    ) {
-        if drained.len() == 0 {
-            return;
-        }
-
-        let mut queue = self.queue.lock();
-        let released = match &mut *queue {
-            WriterIngressQueue::Open(queue) => queue.restore_drained(drained),
-            WriterIngressQueue::Closed => drained
-                .map(|(_, commands)| Self::queued_permits(&commands))
-                .sum(),
-        };
-        drop(queue);
-        self.release_permits(released);
     }
 
     #[cfg(test)]
@@ -551,7 +512,7 @@ mod tests {
             ingress
                 .enqueue(
                     StreamId::new(1).expect("non-zero stream id"),
-                    WriterCommand::FlushStream(StreamId::new(1).unwrap()),
+                    WriterCommand::StopRequest(StreamId::new(1).unwrap()),
                 )
                 .await
                 .is_err()
@@ -568,7 +529,7 @@ mod tests {
 
         for _ in 0..WRITER_CHANNEL_CAPACITY {
             ingress
-                .enqueue(stream_id, WriterCommand::FlushStream(stream_id))
+                .enqueue(stream_id, WriterCommand::StopRequest(stream_id))
                 .await
                 .expect("capacity command accepted");
         }
@@ -577,7 +538,7 @@ mod tests {
         let blocked_ingress = Arc::clone(&ingress);
         let blocked = tokio::spawn(async move {
             blocked_ingress
-                .enqueue(stream_id, WriterCommand::FlushStream(stream_id))
+                .enqueue(stream_id, WriterCommand::StopRequest(stream_id))
                 .await
         });
         yield_now().await;
@@ -603,7 +564,7 @@ mod tests {
         ingress.register(stream_id);
         for _ in 0..WRITER_CHANNEL_CAPACITY {
             ingress
-                .enqueue(stream_id, WriterCommand::FlushStream(stream_id))
+                .enqueue(stream_id, WriterCommand::StopRequest(stream_id))
                 .await
                 .unwrap();
         }
@@ -641,7 +602,7 @@ mod tests {
         ingress.register(stream_id);
         for _ in 0..WRITER_CHANNEL_CAPACITY {
             ingress
-                .enqueue(stream_id, WriterCommand::FlushStream(stream_id))
+                .enqueue(stream_id, WriterCommand::StopRequest(stream_id))
                 .await
                 .unwrap();
         }
@@ -649,7 +610,7 @@ mod tests {
             let ingress = Arc::clone(&ingress);
             async move {
                 ingress
-                    .enqueue(stream_id, WriterCommand::FlushStream(stream_id))
+                    .enqueue(stream_id, WriterCommand::StopRequest(stream_id))
                     .await
             }
         });

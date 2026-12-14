@@ -14,6 +14,7 @@ from h2corn import Config, RequestPolicy, SendAfterCloseError
 from h2corn.types import WebSocketScope
 
 from tests._support import (
+    H2Responses,
     close_on_error,
     finish_h2_connection,
     h2_request,
@@ -3678,6 +3679,84 @@ async def test_reserved_opcode_rejected_from_header(
         client_frames=[_encode_ws_client_header_only(opcode, payload_len)],
         expected_code=1002,
     )
+
+
+@pytest.mark.parametrize('resume', [False, True], ids=['reset', 'resume'])
+async def test_h2_websocket_backpressure_preserves_sibling_progress(
+    resume: bool,
+) -> None:
+    def chunk(index: int) -> bytes:
+        return index.to_bytes(2, 'big') * 4096
+
+    progress = asyncio.Event()
+    released = asyncio.Event()
+
+    async def app(scope, receive, send):
+        if scope['type'] == 'http':
+            await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+            await send({'type': 'http.response.body', 'body': b'ok'})
+            return
+        await receive()
+        await send({'type': 'websocket.accept'})
+        try:
+            for index in range(512):
+                await send({'type': 'websocket.send', 'bytes': chunk(index)})
+                progress.set()
+            await send({'type': 'websocket.close', 'code': 1000})
+        finally:
+            released.set()
+
+    async with running_server(app, Config(port=0, lifespan='off')) as server:
+        reader, writer, conn, authority = await open_h2_connection(
+            port=server_port(server), initial_window_size=0
+        )
+        replies = H2Responses(reader, writer, conn)
+        try:
+            ws = _send_h2_websocket_headers(
+                conn, writer, authority=authority, path='/ws'
+            )
+            # Wait for backpressure without assuming a specific queue depth.
+            await asyncio.wait_for(progress.wait(), timeout=5)
+            with suppress(TimeoutError):
+                while True:
+                    progress.clear()
+                    await asyncio.wait_for(progress.wait(), timeout=0.1)
+            assert not released.is_set()
+
+            sid = conn.get_next_available_stream_id()
+            conn.send_headers(
+                sid,
+                [
+                    (b':method', b'GET'),
+                    (b':scheme', b'http'),
+                    (b':authority', authority),
+                    (b':path', b'/small'),
+                ],
+                end_stream=True,
+            )
+            conn.increment_flow_control_window(2, stream_id=sid)
+            await replies.flush()
+            async with asyncio.timeout(3):
+                assert await replies.wait(sid) == b'ok'
+            assert replies.status[sid] == replies.status[ws] == 200
+            assert not released.is_set()
+            if resume:
+                conn.increment_flow_control_window(65535, stream_id=ws)
+                await replies.flush()
+                async with asyncio.timeout(5):
+                    frames, remaining = _parse_ws_frames(await replies.wait(ws))
+                assert not remaining
+                assert len(frames) == 513
+                for index in range(512):
+                    assert frames[index] == (2, chunk(index))
+                assert frames[-1] == (8, (1000).to_bytes(2, 'big'))
+            else:
+                conn.reset_stream(ws)
+                await replies.flush()
+            await asyncio.wait_for(released.wait(), timeout=5)
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
 
 async def test_h2_websocket_output_is_bounded_by_the_connection_byte_budget() -> None:

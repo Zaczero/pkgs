@@ -4,7 +4,7 @@ use bytes::BytesMut;
 use tokio::sync::mpsc;
 
 use crate::bridge::HttpOutboundEvent;
-use crate::error::{H2CornError, H2Error};
+use crate::error::H2CornError;
 use crate::h2::H2WriterHandle;
 use crate::h2::frame::{ErrorCode, StreamId};
 use crate::h2::http::H2HttpTransport;
@@ -56,10 +56,11 @@ impl H2WebSocketTransport {
         len: usize,
     ) -> Result<Option<ResponseBytePermit>, H2CornError> {
         self.connection
-            .response_byte_budget_ref()
-            .acquire(len)
+            .acquire_response_credit(
+                self.stream_id,
+                len.max(super::writer::WEBSOCKET_FRAME_MIN_CHARGE),
+            )
             .await
-            .map_err(|_| H2CornError::from(H2Error::StreamChannelClosed))
     }
 }
 
@@ -160,9 +161,9 @@ impl AcceptedWebSocketTransport for H2WebSocketTransport {
         }
     }
 
-    async fn flush_buffered_frames(&mut self) -> Result<(), H2CornError> {
-        self.connection.flush_buffered_output(self.stream_id).await
-    }
+    // No local frame buffer to flush. The connection flushes each ready
+    // quantum. A per-batch fence here would pin later ingress commands
+    // behind a single stream's closed window.
 
     fn frame_buf(&mut self) -> &mut BytesMut {
         &mut self.frame_buf

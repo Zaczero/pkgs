@@ -18,6 +18,11 @@ use crate::http::types::{EarlyHintLinks, HttpStatusCode, ResponseHeaders, Respon
 use crate::inline_fifo::InlineFifo;
 use crate::websocket::EncodedFrameHeader;
 
+// A two-byte empty message still owns a queue item and can own a split
+// frame descriptor. Bound metadata as well as payload behind a closed window.
+pub(super) const WEBSOCKET_FRAME_MIN_CHARGE: usize =
+    size_of::<stream_state::BodyItem>() + size_of::<WebSocketData>();
+
 const WRITER_CHANNEL_CAPACITY: usize = 64;
 const ENCODED_HEADER_BLOCK_CAPACITY: usize = 1024;
 const FRAME_BUFFER_CAPACITY: usize = 64;
@@ -119,7 +124,6 @@ pub(super) enum WriterCommand {
         segment: FileSegment,
         end_stream: bool,
     },
-    FlushStream(StreamId),
     SendReset {
         stream_id: StreamId,
         error_code: ErrorCode,
@@ -152,8 +156,7 @@ impl WriterCommand {
             | Self::SendData { stream_id, .. }
             | Self::SendWebSocketData { stream_id, .. }
             | Self::SendFile { stream_id, .. }
-            | Self::ResetStream { stream_id, .. }
-            | Self::FlushStream(stream_id) => Some(*stream_id),
+            | Self::ResetStream { stream_id, .. } => Some(*stream_id),
             Self::SendReset { .. }
             | Self::SendSettingsAck
             | Self::StopRequest(_)

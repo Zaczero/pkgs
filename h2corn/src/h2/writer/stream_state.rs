@@ -180,6 +180,8 @@ pub(super) struct StreamWriteState {
     pub(super) send_window: i32,
     pub(super) timeout_response_stall: Option<std::time::Duration>,
     pub(super) scheduled: bool,
+    /// A peer half-close orders the final NO_ERROR reset after our DATA.
+    pub(super) reset_after_body: bool,
     response: ResponseWriteState,
 }
 
@@ -190,6 +192,7 @@ impl StreamWriteState {
                 .expect("HTTP/2 stream send windows fit the signed 31-bit domain"),
             timeout_response_stall: None,
             scheduled: false,
+            reset_after_body: false,
             response: ResponseWriteState::AwaitingHeaders,
         }
     }

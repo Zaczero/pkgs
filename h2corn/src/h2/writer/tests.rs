@@ -1191,7 +1191,7 @@ async fn terminal_data_preserves_connection_control_after_partial_write() {
 }
 
 #[tokio::test]
-async fn stream_flush_orders_close_after_all_data_without_blocking_siblings() {
+async fn graceful_reset_follows_all_data_without_blocking_siblings() {
     let target = GatedWriter::new(usize::MAX, true);
     let gate = Arc::clone(&target.0);
     let mut writer = WriterState::new_test(target);
@@ -1210,7 +1210,6 @@ async fn stream_flush_orders_close_after_all_data_without_blocking_siblings() {
         credit: None,
         end_stream: false,
     });
-    commands.push_back(WriterCommand::FlushStream(first));
     commands.push_back(WriterCommand::ResetStream {
         stream_id: first,
         error_code: ErrorCode::NO_ERROR,
@@ -1254,10 +1253,11 @@ async fn stream_flush_orders_close_after_all_data_without_blocking_siblings() {
     writer
         .grant_stream_window(first, WindowIncrement::new(4).unwrap())
         .unwrap();
-    while writer.has_queued_app_writes() {
-        writer.drain_app_writes().unwrap();
-        writer.flush().await.unwrap();
-    }
+    assert!(
+        !writer.has_queued_app_writes(),
+        "a half-close must not pin ingress"
+    );
+    writer.flush().await.unwrap();
     let after = frames(&gate.lock().bytes);
     drop(writer);
     assert_eq!(
@@ -1301,7 +1301,7 @@ async fn reset_marks_queued_stream_cleanup_as_abort() {
     assert!(
         writer
             .ingress
-            .enqueue(stream_id, WriterCommand::FlushStream(stream_id))
+            .enqueue(stream_id, WriterCommand::StopRequest(stream_id))
             .await
             .is_err()
     );

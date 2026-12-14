@@ -139,6 +139,22 @@ impl H2WriterHandle {
         self.ingress
             .http_send_state(stream_id, input, self.response_budget.clone())
     }
+    /// Accepted WebSocket frames and handshake denials bypass HTTP send
+    /// admission. They must still stop waiting on a reset or connection loss.
+    pub(crate) async fn acquire_response_credit(
+        &self,
+        stream_id: StreamId,
+        charge: usize,
+    ) -> Result<Option<ResponseBytePermit>, H2CornError> {
+        if let Ok(credit) = self.response_budget.try_acquire(charge) {
+            return Ok(credit);
+        }
+        self.ingress
+            .while_open(stream_id, self.response_budget.acquire(charge))
+            .await
+    }
+
+    #[cfg(test)]
     pub(crate) const fn response_byte_budget_ref(&self) -> &ResponseByteBudget {
         &self.response_budget
     }
@@ -198,14 +214,6 @@ impl H2WriterHandle {
                 data: Box::new(super::WebSocketData::new(header, payload)),
                 credit,
             })
-            .await
-    }
-    pub(crate) async fn flush_buffered_output(
-        &self,
-        stream_id: StreamId,
-    ) -> Result<(), H2CornError> {
-        self.ingress
-            .enqueue(stream_id, WriterCommand::FlushStream(stream_id))
             .await
     }
     pub(crate) async fn reset_stream(
@@ -344,6 +352,16 @@ impl<W: WriteTarget> WriterState<W> {
         Ok(true)
     }
 
+    fn begin_reset(&mut self, stream_id: StreamId, error_code: ErrorCode) {
+        self.frame_buf.clear();
+        frame::append_rst_stream(&mut self.frame_buf, stream_id, error_code);
+        self.active = Some(ActiveOutput::Control {
+            written: 0,
+            input_credit: None,
+        });
+        self.output_started.get_or_insert_with(Instant::now);
+    }
+
     fn apply_command(&mut self, command: WriterCommand) -> Result<(), H2CornError> {
         match command {
             WriterCommand::SendHeaders {
@@ -429,22 +447,27 @@ impl<W: WriteTarget> WriterState<W> {
                 stream_id,
                 error_code,
             } => {
-                self.frame_buf.clear();
-                frame::append_rst_stream(&mut self.frame_buf, stream_id, error_code);
-                self.active = Some(ActiveOutput::Control {
-                    written: 0,
-                    input_credit: None,
-                });
+                self.begin_reset(stream_id, error_code);
             },
             WriterCommand::ResetStream {
                 stream_id,
                 error_code,
             } => {
-                self.retire_stream(stream_id);
-                self.queue_command(WriterCommand::SendReset {
-                    stream_id,
-                    error_code,
-                })?;
+                // Keep graceful ordering on the body owner, not behind a
+                // flush command consuming a shared writer slot. Abort resets
+                // still discard unsent output immediately.
+                if error_code == ErrorCode::NO_ERROR
+                    && let Some(stream) = self.streams.get_mut(stream_id)
+                    && stream.has_pending_output()
+                {
+                    stream.reset_after_body = true;
+                } else {
+                    self.retire_stream(stream_id);
+                    self.queue_command(WriterCommand::SendReset {
+                        stream_id,
+                        error_code,
+                    })?;
+                }
             },
             WriterCommand::StopRequest(stream_id) => {
                 self.frame_buf.clear();
@@ -497,7 +520,6 @@ impl<W: WriteTarget> WriterState<W> {
                     input_credit: None,
                 });
             },
-            WriterCommand::FlushStream(_) => self.flushing = self.dirty,
         }
         if self.active.is_some() {
             self.output_started.get_or_insert_with(Instant::now);
@@ -547,30 +569,9 @@ impl<W: WriteTarget> WriterState<W> {
             drained.reverse();
         }
         let mut progressed = false;
-        'streams: while !drained.is_empty() {
+        while !drained.is_empty() {
             while let Some(batch) = drained.last_mut().and_then(|entry| entry.1.front_mut()) {
                 while let Some(command) = batch.commands.pop_front() {
-                    if let WriterCommand::FlushStream(id) = command {
-                        let pending = self
-                            .streams
-                            .get(id)
-                            .is_some_and(StreamWriteState::has_pending_output);
-                        if pending || self.dirty {
-                            if !pending {
-                                self.flushing = true;
-                            }
-                            let mut commands = WriterCommandBatch::new();
-                            commands.push_back(command);
-                            while let Some(next) = batch.commands.pop_front() {
-                                commands.push_back(next);
-                            }
-                            batch.commands = commands;
-                            let (stream_id, queued) = drained.pop().expect("drained stream exists");
-                            self.ingress
-                                .restore_drained(std::iter::once((stream_id, queued)));
-                            continue 'streams;
-                        }
-                    }
                     if command
                         .response_stream_id()
                         .is_none_or(|id| self.streams.contains_key(id))
@@ -770,6 +771,7 @@ impl<W: WriteTarget> WriterState<W> {
 
     fn finish_active(&mut self) {
         let mut resumed = None;
+        let mut completed_reset = None;
         match self.active.as_mut().expect("completed output exists") {
             ActiveOutput::Headers(headers) => {
                 if headers.end_stream && !headers.retired {
@@ -794,7 +796,11 @@ impl<W: WriteTarget> WriterState<W> {
                         if ready {
                             self.ready_streams.schedule(stream, data.stream_id, false);
                         }
-                        resumed = Some((data.stream_id, stream.take_trailers_if_body_idle()));
+                        if stream.reset_after_body && !stream.has_pending_output() {
+                            completed_reset = Some(data.stream_id);
+                        } else {
+                            resumed = Some((data.stream_id, stream.take_trailers_if_body_idle()));
+                        }
                     }
                 }
             },
@@ -806,7 +812,10 @@ impl<W: WriteTarget> WriterState<W> {
             },
         }
         self.active = None;
-        if let Some((stream_id, trailers)) = resumed {
+        if let Some(id) = completed_reset {
+            self.retire_stream(id);
+            self.begin_reset(id, ErrorCode::NO_ERROR);
+        } else if let Some((stream_id, trailers)) = resumed {
             if let Some(trailers) = trailers {
                 self.header_state.encode_trailers(&trailers);
                 self.begin_headers(stream_id, true);

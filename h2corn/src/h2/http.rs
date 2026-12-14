@@ -3,7 +3,7 @@ use tokio::sync::mpsc;
 
 use crate::bridge::{HttpOutboundEvent, RequestBodyCounter, RequestInputShared};
 use crate::config::{ResponseHeaderConfig, ServerConfig};
-use crate::error::{ErrorExt as _, H2CornError, H2Error, HttpResponseError};
+use crate::error::{ErrorExt as _, H2CornError, HttpResponseError};
 use crate::h2::frame::{ErrorCode, StreamId};
 use crate::h2::state::{Ingress, RequestTaskCancellation};
 use crate::h2::websocket::handle_request as handle_websocket_request;
@@ -67,10 +67,8 @@ impl HttpResponseTransport for H2HttpTransport<'_> {
         };
         let credit = self
             .connection
-            .response_byte_budget_ref()
-            .acquire(charge)
-            .await
-            .map_err(|_| H2CornError::from(H2Error::StreamChannelClosed))?;
+            .acquire_response_credit(self.stream_id, charge)
+            .await?;
         Ok(AdmittedHttpOutboundEvent::with_credit(event, credit))
     }
 
@@ -481,6 +479,36 @@ mod tests {
     use crate::http::types::{FinalResponseStatus, ResponseHeaders, status_code};
     use crate::runtime::test_fixtures;
 
+    #[tokio::test]
+    async fn retired_upgrade_stops_waiting_for_a_siblings_credit() {
+        let (mut writer, connection) = init_writer(
+            GatedWriter::new(usize::MAX, true),
+            test_fixtures::server_config(),
+            None,
+        )
+        .await
+        .unwrap();
+        let id = StreamId::new(1).unwrap();
+        writer.register_stream(id, None);
+        let budget = connection.response_byte_budget_ref();
+        let size = budget.available();
+        let held = budget.try_acquire(size).unwrap();
+        {
+            let mut pending = std::pin::pin!(connection.acquire_response_credit(id, 1));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(pending.as_mut().poll(&mut cx).is_pending());
+            writer.reset_stream(id, ErrorCode::CANCEL).unwrap();
+            // Another stream can keep all credit indefinitely. No WINDOW_UPDATE
+            // or credit return may be needed to retire this request.
+            assert!(matches!(
+                pending.as_mut().poll(&mut cx),
+                std::task::Poll::Ready(Err(_))
+            ));
+        }
+        drop(held);
+        assert_eq!(budget.available(), size);
+    }
+
     #[rstest::rstest]
     #[case::reset(false)]
     #[case::abort_incomplete(true)]
@@ -681,7 +709,6 @@ mod tests {
             | WriterCommand::SendData { .. }
             | WriterCommand::SendWebSocketData { .. }
             | WriterCommand::SendFile { .. }
-            | WriterCommand::FlushStream(_)
             | WriterCommand::SendReset { .. }
             | WriterCommand::ResetStream { .. }
             | WriterCommand::SendSettingsAck
@@ -736,7 +763,6 @@ mod tests {
             | WriterCommand::SendData { .. }
             | WriterCommand::SendWebSocketData { .. }
             | WriterCommand::SendFile { .. }
-            | WriterCommand::FlushStream(_)
             | WriterCommand::SendReset { .. }
             | WriterCommand::ResetStream { .. }
             | WriterCommand::SendSettingsAck
