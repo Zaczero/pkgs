@@ -1129,27 +1129,37 @@ async def test_tls_extension_reaches_an_http2_request(tmp_path: Path) -> None:
     assert tls['server_cert'].startswith('-----BEGIN CERTIFICATE-----')
 
 
-async def test_tls_extension_is_built_once_per_connection(tmp_path: Path) -> None:
-    """
-    Every request on a connection reports the same handshake, so it is the
-    same object — which is also why the enclosing `extensions` stays
-    per-request, since that is the dict applications write to.
-    """
-    certfile, keyfile = write_self_signed_cert(tmp_path)
-    seen: list[object] = []
+async def test_tls_extension_is_scope_local_and_reuses_the_client_chain(
+    tmp_path: Path,
+) -> None:
+    ca_cert, server_cert, server_key, client_cert, client_key = write_mutual_tls_certs(
+        tmp_path
+    )
+    seen: list[TLSExtension] = []
 
     async def app(scope, receive, send):
-        seen.append(scope['extensions']['tls'])
+        tls = scope['extensions']['tls']
+        if not seen:
+            tls['tls_version'] = None
+        seen.append(tls)
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    config = Config(port=0, certfile=certfile, keyfile=keyfile)
-    context = client_context(certfile, alpn=['http/1.1'])
+    config = Config(
+        port=0,
+        certfile=server_cert,
+        keyfile=server_key,
+        cafile=ca_cert,
+        client_cert_mode='required',
+    )
+    context = client_context(
+        ca_cert, alpn=['http/1.1'], certfile=client_cert, keyfile=client_key
+    )
     async with running_server(app, config) as server:
         port = server_port(server)
         reader, writer = await open_prefixed_tls_connection(port, context)
         try:
-            for _ in range(3):
+            for _ in range(2):
                 writer.write(b'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
                 await writer.drain()
                 status, _, body, _ = await read_http1_response(reader)
@@ -1159,12 +1169,14 @@ async def test_tls_extension_is_built_once_per_connection(tmp_path: Path) -> Non
             writer.close()
             with suppress(OSError, ssl.SSLError):
                 await writer.wait_closed()
-        # A second connection is a second handshake, and gets its own.
-        await tls_http1_request(port, context)
 
-    assert len(seen) == 4
-    assert seen[0] is seen[1] is seen[2]
-    assert seen[3] is not seen[0]
+    first, second = seen
+    assert isinstance(first, dict) and isinstance(second, dict)
+    assert first['tls_version'] is None
+    assert second['tls_version'] == 0x0304
+    assert first is not second
+    assert second['client_cert_chain']
+    assert first['client_cert_chain'] is second['client_cert_chain']
 
 
 async def test_tls_extension_reaches_a_websocket_scope(tmp_path: Path) -> None:

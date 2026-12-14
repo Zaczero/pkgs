@@ -41,10 +41,13 @@ ExtensionParameters = Mapping[str, Any]
 
 class TLSExtension(TypedDict):
     """
-    The negotiated TLS parameters, under `scope["extensions"]["tls"]`.
+    ASGI TLS extension 0.2 (`spec_version` is omitted), under
+    `scope["extensions"]["tls"]`.
 
     Present only on connections h2corn terminated itself; a connection
     arriving through a TLS-terminating proxy has no `tls` key at all.
+    Each scope has its own dict; its immutable values are shared on the
+    connection. Edits to the dict do not affect other scopes.
 
     `client_cert_chain` holds the certificates the peer presented, in PEM,
     leaf first — empty unless `client_cert_mode` asked for one. When the chain is

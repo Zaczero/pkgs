@@ -31,7 +31,7 @@ h2corn hello:app \
 
 ## Reading the connection from an application
 
-When h2corn terminates TLS, `scope["extensions"]["tls"]` carries the [ASGI TLS extension](../api/scopes.md#h2corn.types.HTTPExtensions.tls) (absent behind a TLS-terminating proxy):
+When h2corn terminates TLS, `scope["extensions"]["tls"]` carries the [ASGI TLS extension](../api/scopes.md#h2corn.types.HTTPExtensions.tls) version 0.2 (`spec_version` is omitted). The key is absent behind a TLS-terminating proxy:
 
 ```python title="partial application fragment"
 async def app(scope, receive, send):
@@ -44,7 +44,9 @@ async def app(scope, receive, send):
     suite = tls['cipher_suite']       # e.g. 0x1302
 ```
 
-Every certificate in a non-empty `client_cert_chain` passed verification against `--cafile`; failed handshakes never reach the application, so `client_cert_error` is always `None`. Known extension mappings (including `tls`) are shared per connection and read-only; copy before mutating, or attach custom keys to the outer `scope["extensions"]` dict.
+Every certificate in a non-empty `client_cert_chain` passed verification against `--cafile`; failed handshakes never reach the application, so `client_cert_error` is always `None`.
+
+Each scope gets its own TLS dictionary. Its immutable values, including the certificate chain tuple, are shared across scopes on the connection. Editing the dictionary does not change the connection's TLS facts or what another scope receives. Put application metadata in a namespaced key in the outer `scope["extensions"]` dict.
 
 ## Rotation and restart
 

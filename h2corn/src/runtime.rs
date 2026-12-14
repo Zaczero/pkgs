@@ -125,10 +125,8 @@ impl ShutdownKind {
 pub(crate) struct ConnectionScopeCache {
     default_server: PyOnceLock<Py<PyAny>>,
     default_client: PyOnceLock<Option<Py<PyAny>>>,
-    /// The TLS extension dictionary. Every request on a connection reports the
-    /// same handshake, so it is built once and shared — unlike the enclosing
-    /// `extensions`, which stays per-request because applications write there.
-    tls_extension: PyOnceLock<Py<PyDict>>,
+    /// Private TLS extension template. Scopes share its immutable values, not the dict.
+    tls_template: PyOnceLock<Py<PyDict>>,
 }
 
 impl Default for ConnectionScopeCache {
@@ -136,7 +134,7 @@ impl Default for ConnectionScopeCache {
         Self {
             default_server: PyOnceLock::new(),
             default_client: PyOnceLock::new(),
-            tls_extension: PyOnceLock::new(),
+            tls_template: PyOnceLock::new(),
         }
     }
 }
@@ -459,7 +457,7 @@ impl ConnectionShared {
             .get_or_init(|| crate::log::format_peer_label(self.config.log_format, &self.info))
     }
 
-    /// The ASGI TLS extension for this connection, or `None` on plaintext.
+    /// A scope-local ASGI TLS extension dict, or `None` on plaintext.
     ///
     /// `client_cert_name` is the leaf subject (RFC 4514) when the peer presented
     /// a verified chain, and `None` when optional auth left the chain empty.
@@ -472,7 +470,7 @@ impl ConnectionShared {
         let ConnectionSecurity::Tls(tls) = &self.security else {
             return Ok(None);
         };
-        let extension = self.scope_cache.tls_extension.get_or_try_init(py, || {
+        let template = self.scope_cache.tls_template.get_or_try_init(py, || {
             let (chain, name) = match tls.client.as_ref() {
                 Some(client) => (
                     PyTuple::new(py, client.certificate_chain.iter().map(Box::as_ref))?,
@@ -492,7 +490,7 @@ impl ConnectionShared {
                 .unbind(),
             )
         })?;
-        Ok(Some(extension.bind(py).clone()))
+        Ok(Some(template.bind(py).copy()?))
     }
 
     pub(crate) fn default_server_scope_value<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {

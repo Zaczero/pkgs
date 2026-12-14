@@ -101,7 +101,10 @@ later hints without interrupting the response.
 
 ### `HTTPExtensions["tls"]` { #h2corn.types.HTTPExtensions.tls }
 
-A [`TLSExtension`][h2corn.types.TLSExtension] mapping; see [Direct TLS](../guide/tls.md#reading-the-connection-from-an-application).
+A [`TLSExtension`][h2corn.types.TLSExtension] mapping for ASGI TLS 0.2
+(`spec_version` omitted). Present only for direct TLS. Each scope gets its
+own dict copied from the connection's template; immutable values are shared.
+See [Direct TLS](../guide/tls.md#reading-the-connection-from-an-application).
 
 ### `WebSocketExtensions["websocket.http.response"]` { #h2corn.types.WebSocketExtensions.websocket.http.response }
 
@@ -109,7 +112,8 @@ An [`ExtensionParameters`][h2corn.types.ExtensionParameters] mapping; see [ASGI 
 
 ### `WebSocketExtensions["tls"]` { #h2corn.types.WebSocketExtensions.tls }
 
-A [`TLSExtension`][h2corn.types.TLSExtension] mapping; see [Direct TLS](../guide/tls.md#reading-the-connection-from-an-application).
+The same scope-local [ASGI TLS 0.2 mapping](#h2corn.types.HTTPExtensions.tls)
+as for HTTP, present only for direct TLS.
 
 ### `LifespanExtensions["h2corn.drain"]` { #h2corn.types.LifespanExtensions.h2corn.drain }
 
