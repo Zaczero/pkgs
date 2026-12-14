@@ -40,7 +40,7 @@ classifiers = [
   "Topic :: System :: Networking",
   "Typing :: Typed",
 ]
-dependencies = ["anyio>=4,<5", "httpcore>=1.0.9,<1.1", "httpx>=0.28.1,<0.29"]
+dependencies = ["anyio>=4", "httpcore>=1.0.9", "httpx>=0.28.1"]
 dynamic = ["version"]
 
 [project.urls]
@@ -49,7 +49,7 @@ Repository = "https://github.com/Zaczero/pkgs/tree/main/httpx-secure"
 
 [dependency-groups]
 dev = [
-  "httpx[http2]>=0.28.1,<0.29",
+  "httpx[http2]>=0.28.1",
   "pyperf>=2.9",
   "pytest>=9.1",
   "pytest-timeout>=2.4",
