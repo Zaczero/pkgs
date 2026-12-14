@@ -76,6 +76,17 @@ async def lifespan(scope, receive, send):
 Each request receives a shallow copy of `scope["state"]`: startup values are
 shared, while keys added during a request stay local to that request.
 
+After `lifespan.startup.complete`, an exception, cancellation or explicit
+`lifespan.shutdown.failed` from the lifespan task stops the entire worker,
+even in `auto` mode. This prevents new requests from using resources the
+failed task may have closed. The worker drains active requests and shuts
+down the remaining loops' lifespans. Startup-only applications can still
+return cleanly without a shutdown handler.
+
+When embedding, `Server.serve()` raises `RuntimeError` with the application
+exception as its cause when one was raised. As with ordinary shutdown,
+await `server.wait_closed()` before reusing the server.
+
 ## Graceful drain notification
 
 A long-running request can finish early when its worker starts draining.

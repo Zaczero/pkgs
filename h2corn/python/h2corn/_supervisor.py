@@ -7,6 +7,7 @@ import random
 import selectors
 import signal
 import sys
+import threading
 import time
 import traceback
 from collections import deque
@@ -71,6 +72,7 @@ _EXIT_STARTUP_FAILED = 3
 _CONTROL_HEARTBEAT = b'H'
 _CONTROL_RETIRE = b'R'
 _CONTROL_READY = b'Y'
+_CONTROL_FAILED = b'F'
 _CONTROL_LIFESPAN = b'L'
 _QUIESCE_RESTART = b'R'
 _QUIESCE_STOP = b'S'
@@ -256,38 +258,54 @@ def _worker_entry(
             if factory
             else Server(cast('Application', app), config)
         )
-        ready = False
-        native_drain_complete = False
+        phase = _CONTROL_HEARTBEAT
+        reported_failure: RuntimeError | None = None
+        control_lock = threading.Lock()
 
-        def _send_control(message: bytes):
-            if control_write_fd is None:
-                return
-            try:
-                os.write(control_write_fd, message)
-            except OSError:
-                pass
+        def _send_control(
+            message: bytes = b'', *, failure: RuntimeError | None = None
+        ) -> None:
+            # Failure can arrive from a secondary thread racing readiness or
+            # teardown. Never write READY after FAILED or into a reused fd.
+            nonlocal phase, reported_failure
+            with control_lock:
+                if control_write_fd is None:
+                    return
+                if failure is not None:
+                    reported_failure = failure
+                if message in (_CONTROL_READY, _CONTROL_LIFESPAN):
+                    phase = message
+                if reported_failure is not None:
+                    message = _CONTROL_FAILED
+                    if phase == _CONTROL_LIFESPAN:
+                        message += _CONTROL_LIFESPAN
+                try:
+                    os.write(control_write_fd, message or phase)
+                except OSError:
+                    pass
+
+        def _mark_failed(error: RuntimeError) -> None:
+            # Cleanup may never return to exit_on_error. Start the supervisor's
+            # deadline before formatting the application exception can block.
+            _send_control(failure=error)
+            Event.WORKER_FAILED.log(
+                'Worker [{worker_pid}] failed: {detail}',
+                worker_pid=os.getpid(),
+                detail=''.join(traceback.format_exception(error)).rstrip(),
+            )
+
+        def _already_reported(error: RuntimeError) -> bool:
+            with control_lock:
+                return error is reported_failure
 
         async def _heartbeat_loop(interval: float):
             while True:
-                # Readiness for both phases is repeated if a full pipe dropped
-                # an earlier notification behind queued heartbeats.
-                if native_drain_complete:
-                    _send_control(_CONTROL_LIFESPAN)
-                else:
-                    _send_control(_CONTROL_READY if ready else _CONTROL_HEARTBEAT)
+                # Retry status if a full pipe dropped an earlier notification.
+                _send_control()
                 await asyncio.sleep(interval)
 
-        def _mark_ready() -> None:
-            nonlocal ready
-            ready = True
-            _send_control(_CONTROL_READY)
-
-        def _mark_native_drain_complete() -> None:
-            nonlocal native_drain_complete
-            native_drain_complete = True
-            _send_control(_CONTROL_LIFESPAN)
-
         async def _run_worker():
+            nonlocal control_write_fd
             loop = asyncio.get_running_loop()
             handled = [signal.SIGINT, signal.SIGTERM]
             loop.add_signal_handler(signal.SIGINT, server.shutdown)
@@ -316,8 +334,9 @@ def _worker_entry(
                         if config.max_requests is not None
                         else None
                     ),
-                    ready_trigger=_mark_ready,
-                    drain_complete_trigger=_mark_native_drain_complete,
+                    ready_trigger=lambda: _send_control(_CONTROL_READY),
+                    lifespan_failure_trigger=_mark_failed,
+                    drain_complete_trigger=lambda: _send_control(_CONTROL_LIFESPAN),
                     quiesce_fd=quiesce_read_fd,
                     prepared_config=prepared_config,
                     worker_max_requests=worker_max_requests,
@@ -330,8 +349,10 @@ def _worker_entry(
                 for handled_signal in handled:
                     loop.remove_signal_handler(handled_signal)
                 await cancel_task(heartbeat_task)
-                if control_write_fd is not None:
-                    os.close(control_write_fd)
+                with control_lock:
+                    if control_write_fd is not None:
+                        os.close(control_write_fd)
+                        control_write_fd = None
 
         with event_loop_runner(config.loop) as runner:
             try:
@@ -345,6 +366,10 @@ def _worker_entry(
                     detail=_startup_failure_detail(error),
                 )
                 raise SystemExit(_EXIT_STARTUP_FAILED) from None
+            except RuntimeError as error:
+                if _already_reported(error):
+                    raise SystemExit(1) from None
+                raise
 
 
 def _startup_failure_detail(error: LifespanStartupError) -> str:
@@ -786,9 +811,8 @@ class _Supervisor:
                 detail=str(exc),
             )
 
-    def begin_worker_retirement(self, sentinel: int, *, restart: bool) -> bool:
-        worker = self.workers.get(sentinel)
-        if worker is None or worker.expected_exit:
+    def track_retirement(self, worker: _Worker) -> bool:
+        if worker.expected_exit:
             return False
         worker.expected_exit = True
         worker.health_deadline = None
@@ -797,6 +821,12 @@ class _Supervisor:
                 _RetirementPhase.REQUEST_CLEANUP,
                 time.monotonic() + 2 * self.config.timeout_graceful_shutdown,
             )
+        return True
+
+    def begin_worker_retirement(self, sentinel: int, *, restart: bool) -> bool:
+        worker = self.workers.get(sentinel)
+        if worker is None or not self.track_retirement(worker):
+            return False
         self.quiesce_worker(sentinel, restart=restart)
         if restart:
             _restart_worker(worker.process)
@@ -842,13 +872,19 @@ class _Supervisor:
                 return
             if not data:
                 return
+            # A failed worker is already draining. Track its hard stop and
+            # replace capacity without signalling it or resetting its budget.
+            if _CONTROL_FAILED[0] in data and self.track_retirement(worker):
+                self.record_worker_failure()
             if (
-                _CONTROL_HEARTBEAT[0] in data or _CONTROL_READY[0] in data
-            ) and self.config.timeout_worker_healthcheck is not None:
+                (_CONTROL_HEARTBEAT[0] in data or _CONTROL_READY[0] in data)
+                and not worker.expected_exit
+                and self.config.timeout_worker_healthcheck is not None
+            ):
                 worker.health_deadline = (
                     time.monotonic() + self.config.timeout_worker_healthcheck
                 )
-            if _CONTROL_READY[0] in data:
+            if _CONTROL_READY[0] in data and not worker.expected_exit:
                 if not worker.ready:
                     self.unready_failures = 0
                 worker.ready = True

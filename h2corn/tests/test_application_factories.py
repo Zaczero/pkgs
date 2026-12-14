@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import socket
+import sys
 import threading
 import weakref
 from typing import TYPE_CHECKING, cast
@@ -12,6 +14,7 @@ from h2corn import Config, Server
 from tests._support import (
     HANG_BOUND,
     gil_is_disabled,
+    http1_request,
     server_port,
     stop_serving,
     wait_for_server,
@@ -380,6 +383,135 @@ async def test_private_loop_settles_async_generators_and_default_executor() -> N
     assert executor_finished.is_set()
     assert len(private_loops) == 1
     assert private_loops[0].is_closed()
+
+
+@pytest.mark.skipif(
+    sys.platform == 'win32' or not gil_is_disabled(),
+    reason='requires a Unix worker and private secondary loops',
+)
+@pytest.mark.parametrize('pending_startup', [False, True], ids=['serving', 'starting'])
+async def test_secondary_crash_stops_worker_while_primary_is_blocked(
+    pending_startup: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from h2corn import _lifespan
+    from h2corn._lib import prepare_config
+    from h2corn._socket import nonblocking_pipe
+
+    primary = asyncio.get_running_loop()
+    lock = threading.Lock()
+    owner = None
+    crash = asyncio.Event()
+    started = asyncio.Event()
+    pending = asyncio.Event()
+    stopped = threading.Event()
+    observers = []
+    failure = LookupError('pool closed')
+
+    if pending_startup:
+        # startup.complete alone doesn't mean the crash watcher is installed.
+        start = _lifespan.start_prepared_application
+
+        async def observe_start(*args, **kwargs):
+            runner = await start(*args, **kwargs)
+            primary.call_soon_threadsafe(started.set)
+            return runner
+
+        monkeypatch.setattr(_lifespan, 'start_prepared_application', observe_start)
+
+    async def app(scope, receive, send):
+        nonlocal owner
+        if scope['type'] == 'http':
+            await send({'type': 'http.response.start', 'status': 204, 'headers': []})
+            await send({'type': 'http.response.body'})
+            return
+        loop = asyncio.get_running_loop()
+        await receive()
+        if loop is primary:
+            await send({'type': 'lifespan.startup.complete'})
+            await receive()
+            await send({'type': 'lifespan.shutdown.complete'})
+            return
+        with lock:
+            if owner is None:
+                owner = loop
+        if loop is not owner:
+            primary.call_soon_threadsafe(pending.set)
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+            return
+
+        async def observe_drain():
+            await scope['extensions']['h2corn.drain']['wait']()
+            stopped.set()
+
+        if not pending_startup:
+            observers.append(asyncio.create_task(observe_drain()))
+        await send({'type': 'lifespan.startup.complete'})
+        await crash.wait()
+        raise failure
+
+    config = Config(
+        loop_threads=3 if pending_startup else 2,
+        lifespan='on',
+        timeout_lifespan_startup=None,
+        access_log=False,
+    )
+    server = Server(app, config)
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(3)
+        address = listener.getsockname()
+        reader, writer = nonblocking_pipe()
+        serving = asyncio.create_task(
+            server._serve_worker_fds(
+                [os.dup(listener.fileno())],
+                quiesce_fd=reader,
+                prepared_config=prepare_config(config),
+            )
+        )
+        try:
+            async with asyncio.timeout(HANG_BOUND):
+                if pending_startup:
+                    await started.wait()
+                    await pending.wait()
+                else:
+                    await server.wait_started()
+                    status, *_ = await http1_request(
+                        port=address[1],
+                        request=b'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n',
+                    )
+                    assert status == 204
+                assert owner is not None
+                assert not stopped.is_set()
+                owner.call_soon_threadsafe(crash.set)
+                # Leave the supervisor pipe open and silent. Don't yield to the
+                # primary loop until native has cancelled startup or drained.
+                assert stopped.wait(3)
+                if not pending_startup:
+                    # The next connection must be left for another worker.
+                    with (
+                        socket.create_connection(address, timeout=3) as client,
+                        listener.accept()[0] as queued,
+                    ):
+                        assert queued.getpeername() == client.getsockname()
+                with pytest.raises(RuntimeError, match='lifespan crashed') as error:
+                    await asyncio.shield(serving)
+                assert (
+                    isinstance(error.value, _lifespan.LifespanStartupError)
+                    is pending_startup
+                )
+                assert error.value.__cause__ is failure
+        finally:
+            os.close(writer)
+            server.shutdown()
+            await asyncio.wait_for(
+                asyncio.gather(serving, return_exceptions=True), HANG_BOUND
+            )
+            await asyncio.wait_for(server.wait_closed(), HANG_BOUND)
 
 
 @pytest.mark.skipif(not gil_is_disabled(), reason='requires a private secondary loop')

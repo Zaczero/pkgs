@@ -107,7 +107,17 @@ Workers emit periodic heartbeats to the supervisor; a worker silent past [`--tim
 
 Crashed workers restart with exponential backoff, from 0.1 s up to 1 s. When three workers in a row exit without any worker becoming ready in between, and none is serving, the supervisor stops and exits non-zero.
 
+If a running loop loses its ASGI lifespan, the worker stops accepting
+connections. The supervisor replaces that worker, not the entire pool.
+The [shutdown budget](#shutdown-budget) still applies to its cleanup:
+continuing to send heartbeats does not extend the deadline. The server
+does not replay any requests that were in progress.
+
 ### Startup failures
+
+Readiness requires successful startup on every serving loop and native
+listener readiness. A lifespan crash before that point counts as a startup
+failure, even if one loop already sent `lifespan.startup.complete`.
 
 A worker whose ASGI lifespan startup fails or exceeds [`--timeout-lifespan-startup`](../configuration.md#option-timeout_lifespan_startup) logs the reason once and exits with status 3. What the supervisor does next depends on whether the server is already serving:
 

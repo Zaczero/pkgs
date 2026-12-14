@@ -10,10 +10,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyCFunction, PyDict};
 use smallvec::SmallVec;
 use tokio::runtime::Builder as TokioRuntimeBuilder;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::{JoinError, JoinSet, spawn_blocking};
 
 use crate::config;
@@ -588,12 +588,18 @@ fn install_prepared_application(
 fn start_secondary_application(
     shard: Shard,
     new_owner: Py<PyAny>,
+    failure: Arc<Notify>,
     config: ApplicationPreparationConfig,
 ) -> ApplicationStart {
     let (owner_tx, owner_rx) = oneshot::channel();
     let start = call_awaitable(shard, move |py, _shard| {
         let module = py.import("h2corn._lifespan")?;
-        let runner = new_owner.call0(py)?.into_bound(py);
+        // The supervisor owns its pipe writer. A failed secondary cannot
+        // depend on a busy primary loop to wake the native accept task.
+        let stop = PyCFunction::new_closure(py, None, None, move |_, _| {
+            failure.notify_one();
+        })?;
+        let runner = new_owner.call1(py, (stop,))?.into_bound(py);
         // Cross the runner into Rust ownership before its startup awaitable
         // begins, so rollback can stop/discard it even when startup fails or
         // outlives a peer failure.
@@ -649,6 +655,7 @@ async fn start_secondary_applications(
     apps: Vec<Py<PyAny>>,
     config: ApplicationPreparationConfig,
     shutdown_trigger: Py<PyAny>,
+    failure: &Arc<Notify>,
 ) -> (Vec<PreparedLoop>, Option<H2CornError>, bool) {
     if apps.is_empty() {
         return (Vec::new(), None, false);
@@ -663,11 +670,18 @@ async fn start_secondary_applications(
                 .map(Bound::unbind)
         },
     );
+    let shutdown = async {
+        tokio::select! {
+            _ = shutdown => {},
+            () = failure.notified() => {},
+        }
+    };
     tokio::pin!(shutdown);
     let mut stopped = false;
     let mut task_indices = Vec::with_capacity(apps.len());
     for (index, (shard, app)) in shards.iter().skip(1).cloned().zip(apps).enumerate() {
-        let (owner_rx, mut start) = start_secondary_application(Arc::clone(&shard), app, config);
+        let (owner_rx, mut start) =
+            start_secondary_application(Arc::clone(&shard), app, Arc::clone(failure), config);
         let mut cancelled = cancel.subscribe();
         let fail = cancel.clone();
         let task = starts.spawn(async move {
@@ -722,7 +736,7 @@ async fn start_secondary_applications(
     while !starts.is_empty() {
         let joined = tokio::select! {
             joined = starts.join_next_with_id() => joined.expect("nonempty startup set"),
-            _ = &mut shutdown, if !stopped => {
+            () = &mut shutdown, if !stopped => {
                 stopped = true;
                 cancel.send_replace(true);
                 continue;
@@ -908,11 +922,15 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
     let log_format = config.log_format;
     let mut fds = Some(fds);
     // Bind secondary owners where startup runs, not via declare-then-reassign.
+    // One consumer in two phases. notify_one stores a permit even if the
+    // failure races the handoff from secondary startup to live acceptance.
+    let failure = Arc::new(Notify::new());
     let (secondary_runners, startup_error, stopped) = start_secondary_applications(
         &app.shards,
         secondary_factories,
         preparation_config,
         startup_shutdown,
+        &failure,
     )
     .await;
     let mut result = startup_error.map_or(Ok(()), Err);
@@ -944,6 +962,7 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
             shutdown_trigger,
             ready_trigger,
             quiesce_fd,
+            &failure,
         )
         .await;
     }

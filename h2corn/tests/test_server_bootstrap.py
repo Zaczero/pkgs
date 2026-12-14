@@ -1613,6 +1613,152 @@ def _startup_failed_worker(sentinel: int, **fields: Any) -> Any:
     return _supervisor._Worker(process, read_fd, write_fd, **fields)
 
 
+@pytest.mark.skipif(not gil_is_disabled(), reason='requires private secondary loops')
+@pytest.mark.asyncio
+@pytest.mark.parametrize('secondary_fails', [False, True])
+async def test_lifespan_crash_during_secondary_startup(
+    secondary_fails: bool,
+) -> None:
+    """Publish the first failure without waiting for a peer to finish rollback."""
+    from h2corn._lifespan import LifespanStartupError
+
+    primary = asyncio.get_running_loop()
+    pending = threading.Event()
+    release = threading.Event()
+    crash = asyncio.Event()
+    first = LookupError('pool closed')
+    late = LookupError('peer closed')
+    reports: list[BaseException] = []
+    reported = asyncio.Event()
+    roles = queue.SimpleQueue[bool]()
+    roles.put(False)
+    roles.put(True)
+
+    async def app(_scope, receive, send):
+        await receive()
+        if asyncio.get_running_loop() is primary:
+            await send({'type': 'lifespan.startup.complete'})
+            await crash.wait()
+            raise late if secondary_fails else first
+        if roles.get_nowait():
+            assert await asyncio.to_thread(pending.wait, HANG_BOUND)
+            await send({'type': 'lifespan.startup.complete'})
+            raise first
+        pending.set()
+        if not secondary_fails:
+            primary.call_soon_threadsafe(crash.set)
+        try:
+            await asyncio.Future()
+        finally:
+            assert await asyncio.to_thread(release.wait, HANG_BOUND)
+
+    server = Server(
+        app,
+        Config(
+            port=0,
+            loop_threads=3 if secondary_fails else 2,
+            lifespan='on',
+            timeout_lifespan_startup=None,
+        ),
+    )
+
+    def report(_loop, context):
+        reports.append(context['exception'])
+        reported.set()
+
+    handler = primary.get_exception_handler()
+    primary.set_exception_handler(report)
+    serving = asyncio.create_task(server.serve())
+    try:
+        with pytest.raises(LifespanStartupError) as ready:
+            await asyncio.wait_for(server.wait_started(), HANG_BOUND)
+        with pytest.raises(LifespanStartupError) as failed:
+            await asyncio.wait_for(asyncio.shield(serving), HANG_BOUND)
+        assert ready.value is failed.value
+        assert failed.value.__cause__ is first
+        assert server.addresses == ()
+        assert server.is_draining
+        if secondary_fails:
+            crash.set()
+            await asyncio.wait_for(reported.wait(), HANG_BOUND)
+    finally:
+        release.set()
+        server.shutdown()
+        try:
+            await asyncio.wait_for(server.wait_closed(), HANG_BOUND)
+            await asyncio.gather(serving, return_exceptions=True)
+        finally:
+            primary.set_exception_handler(handler)
+    assert [error.__cause__ for error in reports] == ([late] if secondary_fails else [])
+
+
+@_posix_supervisor
+@pytest.mark.asyncio
+@pytest.mark.parametrize('replacement', [False, True])
+async def test_supervisor_rejects_lifespan_crash_before_readiness_once(
+    unix_socket_dir: Path, replacement: bool
+) -> None:
+    """startup.complete alone is not permission to retry a broken boot."""
+    module = unix_socket_dir / 'broken_boot.py'
+    module.write_text("""
+from pathlib import Path
+
+async def app(scope, receive, send):
+    await receive()
+    await send({'type': 'lifespan.startup.complete'})
+    if Path('reject').exists():
+        raise LookupError('pool closed')
+    await receive()
+    await send({'type': 'lifespan.shutdown.complete'})
+""")
+    reject = unix_socket_dir / 'reject'
+    if not replacement:
+        reject.touch()
+    address = str(unix_socket_dir / 'notify')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        notify.bind(address)
+        notify.settimeout(HANG_BOUND)
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            '-m',
+            'h2corn',
+            'broken_boot:app',
+            '--port',
+            '0',
+            '--workers',
+            '1',
+            cwd=unix_socket_dir,
+            env={**os.environ, 'NOTIFY_SOCKET': address},
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            async with asyncio.timeout(HANG_BOUND):
+                if replacement:
+                    assert await asyncio.to_thread(notify.recv, 64) == b'READY=1'
+                    reject.touch()
+                    process.send_signal(signal.SIGHUP)
+                assert process.stderr is not None
+                lines = bytearray()
+                attempts = 2 if replacement else 1
+                async for line in process.stderr:
+                    lines.extend(line)
+                    assert lines.count(b'Started worker') <= attempts, lines.decode()
+                    if replacement and b'Send SIGHUP to retry' in line:
+                        process.terminate()
+                assert await process.wait() == (0 if replacement else 1), lines.decode()
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                await process.wait()
+    assert lines.count(b'Started worker') == attempts
+    assert lines.count(b'LookupError: pool closed') == 1
+    assert b'failed lifespan startup' in lines
+    if replacement:
+        assert b'keeping 1 running workers' in lines
+
+
 @_posix_supervisor
 def test_lifespan_startup_failure_before_readiness_stops_the_server() -> None:
     """The same application fails the same way: no respawn, no repeated side effects."""
@@ -2629,11 +2775,6 @@ async def test_shutdown_publishes_before_its_lifecycle_loop_can_close(
     class PublicationLock:
         def __init__(self) -> None:
             self._lock = threading.Lock()
-            self._armed = False
-            self._shutdown_exits = 0
-
-        def arm(self) -> None:
-            self._armed = True
 
         def __enter__(self):
             self._lock.acquire()
@@ -2641,11 +2782,8 @@ async def test_shutdown_publishes_before_its_lifecycle_loop_can_close(
 
         def __exit__(self, *_args: object) -> None:
             self._lock.release()
-            if not self._armed:
-                return
-            # Shutdown first settles readiness, then snapshots its generation.
-            self._shutdown_exits += 1
-            if self._shutdown_exits != 2:
+            # Shutdown snapshots the generation and stops readiness together.
+            if threading.current_thread() is not shutdown_thread:
                 return
             if published.is_set():
                 timeline.put('published')
@@ -2687,7 +2825,6 @@ async def test_shutdown_publishes_before_its_lifecycle_loop_can_close(
             return call_soon_threadsafe(callback, *args, **kwargs)
 
         monkeypatch.setattr(generation.loop, 'call_soon_threadsafe', publish)
-        lock.arm()
         shutdown_thread = threading.Thread(target=shutdown_in_thread)
         shutdown_thread.start()
         outcome = await asyncio.wait_for(asyncio.to_thread(timeline.get), timeout=2)

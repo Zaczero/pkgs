@@ -376,6 +376,7 @@ class _ServeGeneration:
         default_factory=set[asyncio.Future[None]]
     )
     quiesce_write_fd: int | None = None
+    first_error: BaseException | None = None
 
 
 class Server:
@@ -469,7 +470,7 @@ class Server:
         self._readiness = _Readiness.IDLE
         self._started_waiters: list[asyncio.Future[None]] = []
 
-    def _fail_started(self, state: _Readiness, error: BaseException) -> None:
+    def _fail_started(self, error: BaseException) -> None:
         """Fail current readiness waiters without retaining a generation's error.
 
         Readiness is a fact about the process, not about one event loop: a
@@ -480,9 +481,9 @@ class Server:
         rather than inheriting an answer to a question they did not ask.
         """
         with self._state_lock:
-            if state is _Readiness.IDLE and self._readiness is _Readiness.IDLE:
+            if self._readiness is _Readiness.IDLE:
                 return
-            self._readiness = state
+            self._readiness = _Readiness.IDLE
             waiters = self._started_waiters
             self._started_waiters = []
         for waiter in waiters:
@@ -593,7 +594,8 @@ class Server:
         """
         Initiate a graceful shutdown of an in-flight `serve()` call.
 
-        Safe to call from any thread or coroutine. Native acceptance stops
+        Safe to call from any thread or coroutine. Calling it while idle
+        has no effect on the next `serve()` call. Native acceptance stops
         immediately and cooperative tasks receive up to
         `Config.timeout_graceful_shutdown` seconds to finish. Arbitrary
         synchronous Python code cannot be preempted in-process; use supervised
@@ -605,28 +607,47 @@ class Server:
         """Ask a supervisor-owned worker to finish this generation for restart."""
         self._request_shutdown(_ShutdownKind.RESTART)
 
-    def _request_shutdown(self, kind: _ShutdownKind) -> None:
+    def _request_shutdown(
+        self, kind: _ShutdownKind, *, lifespan_error: RuntimeError | None = None
+    ) -> _Readiness | None:
         """Request stop or restart on the active generation, if any.
 
         The generation is published before binding and lifespan startup, so an
-        immediate request is retained rather than dropped on the floor.
+        immediate request is retained rather than dropped on the floor. Return
+        the state this request stopped, or None if it was ignored.
         """
-        # Acceptance stops here, so this server is no longer one that
-        # `wait_started()` can report as started, and anyone still waiting to
-        # hear that it did is told what actually happened instead.
-        self._fail_started(
-            _Readiness.STOPPING, RuntimeError('the server is shutting down')
-        )
-        # Only a real stop. A RESTART is a supervisor-internal generation
-        # change: the unit is not shutting down, and saying so would have
-        # systemd publish a state the service is not in. Under the supervisor
-        # this is a no-op anyway, since workers have no `NOTIFY_SOCKET`.
-        if kind is _ShutdownKind.STOP:
-            notify_stopping()
         with self._state_lock:
             generation = self._generation
+            # After failure the old generation may still own cleanup, but
+            # readiness waiters already belong to the next serve() call.
+            previous = self._readiness
             if generation is None:
-                return
+                return None
+            if lifespan_error is not None:
+                if generation.first_error is not None or previous is _Readiness.IDLE:
+                    # A peer already failed. Its error owns both public waits;
+                    # the watcher consumed this task's result, so report it here.
+                    generation.loop.call_soon_threadsafe(
+                        generation.loop.call_exception_handler,
+                        {
+                            'message': 'additional lifespan failure',
+                            'exception': lifespan_error,
+                        },
+                    )
+                    return None
+                if previous is _Readiness.STARTING:
+                    # startup.complete commits one loop's resources. Only the
+                    # native ready callback commits the worker to service.
+                    failure = LifespanStartupError(*lifespan_error.args)
+                    failure.__cause__ = lifespan_error.__cause__
+                    lifespan_error = failure
+                generation.first_error = lifespan_error
+            if previous is _Readiness.IDLE:
+                return None
+            self._readiness = _Readiness.STOPPING
+            startup_error = generation.first_error
+            waiters = self._started_waiters
+            self._started_waiters = []
             future = generation.shutdown
             loop = generation.loop
             quiesce_write_fd = generation.quiesce_write_fd
@@ -654,6 +675,18 @@ class Server:
             finally:
                 os.close(quiesce_write_fd)
 
+        for waiter in waiters:
+            _resolve_on_owning_loop(
+                waiter,
+                startup_error
+                if startup_error is not None
+                else RuntimeError('the server is shutting down'),
+            )
+        # A supervisor-internal RESTART must not signal unit shutdown.
+        if kind is _ShutdownKind.STOP:
+            notify_stopping()
+        return previous
+
     def _finish_returned(
         self,
         generation: _ServeGeneration,
@@ -662,6 +695,12 @@ class Server:
         """Settle the public caller boundary for one generation once."""
         if generation.returned.done():
             return
+        # A lifespan failure initiates the drain; even an over-budget drain
+        # must report that original failure, not replace it with a timeout.
+        with self._state_lock:
+            if generation.first_error is None:
+                generation.first_error = error
+            error = generation.first_error
         if error is None:
             generation.returned.set_result(None)
         else:
@@ -678,8 +717,12 @@ class Server:
             generation.closed_waiters.clear()
         for waiter in waiters:
             _resolve_on_owning_loop(waiter, None)
-        if not task.cancelled():
-            error = task.exception()
+        # A lifespan may fail after a public return but before release. Never
+        # report the same failure twice.
+        cleanup_error = None if task.cancelled() else task.exception()
+        if cleanup_error is generation.first_error:
+            cleanup_error = None
+        for error in (generation.first_error, cleanup_error):
             if error is not None and error is not generation.returned.exception():
                 generation.loop.call_exception_handler({
                     'message': 'server cleanup failed',
@@ -739,7 +782,6 @@ class Server:
                 finally:
                     self._finish_returned(generation, error)
                     self._fail_started(
-                        _Readiness.IDLE,
                         RuntimeError('the server stopped before it started serving')
                         if error is None
                         else error,
@@ -791,7 +833,7 @@ class Server:
             OSError: If reading TLS files, creating the pidfile, or binding a
                 listener socket fails.
             RuntimeError: If this `Server` already has an active or draining
-                `serve()` call, lifespan startup/shutdown fails or times out,
+                `serve()` call, lifespan fails or times out,
                 or requests outlive the graceful shutdown budget.
         """
         generation = self._claim_generation(self._serve_embedded)
@@ -804,6 +846,7 @@ class Server:
         retire_trigger: Callable[[], None] | None = None,
         ready_trigger: Callable[[], None] | None = None,
         drain_complete_trigger: Callable[[], None] | None = None,
+        lifespan_failure_trigger: Callable[[RuntimeError], None] | None = None,
         quiesce_fd: int | None = None,
         prepared_config: _PreparedConfig,
         worker_max_requests: int | None = None,
@@ -812,6 +855,8 @@ class Server:
 
         Supervisor workers hand inherited listeners and control triggers here
         instead of rebinding. Ownership of `fds` transfers unconditionally.
+        `lifespan_failure_trigger` runs on the first request loop to report a
+        failure while serving, which may be a secondary thread.
         """
         listeners = lease_owned_fds(fds, quiesce_fd=quiesce_fd)
         released = False
@@ -846,6 +891,7 @@ class Server:
                     retire_trigger=retire_trigger,
                     ready_trigger=ready_trigger,
                     drain_complete_trigger=drain_complete_trigger,
+                    lifespan_failure_trigger=lifespan_failure_trigger,
                     quiesce_fd=quiesce_fd,
                     release_pre_native_listeners=_release_owned,
                     prepared_config=prepared_config,
@@ -963,6 +1009,7 @@ class Server:
         retire_trigger: Callable[[], None] | None = None,
         ready_trigger: Callable[[], None] | None = None,
         drain_complete_trigger: Callable[[], None] | None = None,
+        lifespan_failure_trigger: Callable[[RuntimeError], None] | None = None,
         quiesce_fd: int | None = None,
         release_pre_native_listeners: Callable[[], BaseException | None] | None = None,
         prepared_config: _PreparedConfig,
@@ -997,8 +1044,23 @@ class Server:
                 self._finish_returned, generation, error
             )
 
+        def stop_on_failure(
+            error: RuntimeError, wake_native: Callable[[], None] | None = None
+        ) -> None:
+            # A secondary loop can be the first to observe the crash. Stop
+            # native acceptance without waiting for the primary loop to run.
+            try:
+                previous = self._request_shutdown(
+                    _ShutdownKind.STOP, lifespan_error=error
+                )
+            finally:
+                if wake_native is not None:
+                    wake_native()
+            if previous is _Readiness.SERVING and lifespan_failure_trigger is not None:
+                lifespan_failure_trigger(error)
+
         lifespan = PreparedApplication(
-            self.app, self.factory, mode, publish_shutdown_error
+            self.app, self.factory, mode, publish_shutdown_error, stop_on_failure
         )
         try:
             await self._run_primary_startup(
@@ -1008,6 +1070,9 @@ class Server:
                 startup_timeout,
                 release_pre_native_listeners,
             )
+            # The lifespan may have failed while its startup waiter settled.
+            if generation.first_error is not None:
+                raise generation.first_error
         except _StartupAborted as exc:
             # Shutdown was requested before startup finished; the public
             # boundary settles without error and cancellation is re-raised
@@ -1018,7 +1083,7 @@ class Server:
         except BaseException as exc:
             # Startup is the primary failure; cleanup must not replace it.
             release_pre_native_listeners()
-            self._fail_started(_Readiness.IDLE, exc)
+            self._fail_started(exc)
             await self._retain_until_lifespan_settles(
                 generation, lifespan, startup_timeout, exc
             )
@@ -1037,7 +1102,7 @@ class Server:
             )
         except BaseException as exc:
             release_pre_native_listeners()
-            self._fail_started(_Readiness.IDLE, exc)
+            self._fail_started(exc)
             self._finish_returned(generation, exc)
             raise
         finally:
@@ -1158,13 +1223,19 @@ class Server:
             # Readiness is SERVING only after lifespan startup (already done
             # when this runs) and native acceptance.
             if error is not None:
+                # Claim the cause before releasing listeners. A peer can
+                # still crash on another loop during startup rollback.
+                with self._state_lock:
+                    if generation.first_error is None:
+                        generation.first_error = error
+                    error = generation.first_error
                 try:
                     for listener in reversed(listeners):
                         listener.release()
                 finally:
                     with self._state_lock:
                         self._addresses = ()
-                    self._fail_started(_Readiness.IDLE, error)
+                    self._fail_started(error)
                     self._finish_returned(generation, error)
                 return
             with self._state_lock:
@@ -1203,7 +1274,15 @@ class Server:
         def mark_requests_drained(error: BaseException | None) -> None:
             nonlocal requests_drained
             requests_drained = True
-            if error is not None:
+            # A crash while peers are starting can stop native startup
+            # without a ready callback. Native fds are now gone; don't wait
+            # for retained secondary rollback to release our listeners.
+            if (
+                isinstance(generation.first_error, LifespanStartupError)
+                and not generation.returned.done()
+            ):
+                _mark_started(generation.first_error)
+            elif error is not None:
                 self._finish_returned(generation, error)
 
         try:

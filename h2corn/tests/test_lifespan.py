@@ -13,7 +13,7 @@ from h2corn._lifespan import (
     start_prepared_application,
 )
 
-from tests._support import wait_for_server
+from tests._support import gil_is_disabled, http1_request, server_port, wait_for_server
 
 pytestmark = pytest.mark.asyncio
 
@@ -561,6 +561,286 @@ async def test_drain_wait_is_latched_and_local_to_one_serving_generation() -> No
         await server.wait_closed()
         with pytest.raises(RuntimeError, match='lifespan loop'):
             await asyncio.to_thread(asyncio.run, wait())
+
+
+async def test_lifespan_crash_with_startup_completion_never_reports_ready() -> None:
+    failure = LookupError('pool closed')
+
+    async def app(_scope, receive, send):
+        await receive()
+        await send({'type': 'lifespan.startup.complete'})
+        if first:
+            raise failure
+        await receive()
+        await send({'type': 'lifespan.shutdown.complete'})
+
+    first = True
+    server = Server(app, Config(port=0, lifespan='auto'))
+    serving = asyncio.create_task(server.serve())
+    try:
+        with pytest.raises(LifespanStartupError, match='lifespan crashed') as ready:
+            await asyncio.wait_for(server.wait_started(), 5)
+    finally:
+        server.shutdown()
+        with pytest.raises(LifespanStartupError, match='lifespan crashed') as stopped:
+            await asyncio.wait_for(serving, 5)
+        await server.wait_closed()
+    assert ready.value.__cause__ is stopped.value.__cause__ is failure
+
+    # An unconditional stop in caller cleanup must not make the *next*
+    # wait_started() fail before its new serve task gets a turn.
+    server.shutdown()
+    first = False
+    serving = asyncio.create_task(server.serve())
+    try:
+        async with asyncio.timeout(5):
+            await server.wait_started()
+    finally:
+        await asyncio.sleep(0)
+        server.shutdown()
+        await asyncio.wait_for(serving, 5)
+
+
+@pytest.mark.parametrize('immediate', [True, False])
+@pytest.mark.parametrize('outcome', ['return', 'suspend', 'raise'])
+async def test_unsolicited_shutdown_failure_stops_worker(
+    immediate: bool,
+    outcome: str,
+) -> None:
+    trigger = asyncio.Event()
+    finished = asyncio.Event()
+    failure = LookupError('pool closed')
+
+    async def app(_scope, receive, send):
+        await receive()
+        await send({'type': 'lifespan.startup.complete'})
+        if not immediate:
+            await trigger.wait()
+        try:
+            await send({'type': 'lifespan.shutdown.failed', 'message': 'pool closed'})
+            if outcome == 'suspend':
+                await asyncio.Future()
+            if outcome == 'raise':
+                raise failure
+        finally:
+            finished.set()
+
+    server = Server(app, Config(port=0, lifespan='auto', timeout_lifespan_shutdown=0.1))
+    serving = asyncio.create_task(server.serve())
+    try:
+        if not immediate:
+            await wait_for_server(server, serving)
+            trigger.set()
+        with pytest.raises(
+            RuntimeError, match='lifespan shutdown failed: pool closed'
+        ) as error:
+            await asyncio.wait_for(asyncio.shield(serving), 2)
+        assert isinstance(error.value, LifespanStartupError) is immediate
+        assert error.value.__cause__ is (failure if outcome == 'raise' else None)
+    finally:
+        server.shutdown()
+        await asyncio.gather(serving, return_exceptions=True)
+        await asyncio.wait_for(server.wait_closed(), 2)
+    assert finished.is_set()
+
+
+async def test_secondary_failure_allows_startup_settlement_before_stop() -> None:
+    trigger = asyncio.Event()
+    stopped = asyncio.Event()
+    released = asyncio.Event()
+    errors: list[RuntimeError] = []
+
+    def stop(error, wake):
+        errors.append(error)
+        assert wake is not None
+        wake()
+
+    async def app(_scope, receive, send):
+        await receive()
+        await send({'type': 'lifespan.startup.complete'})
+        await trigger.wait()
+        await send({'type': 'lifespan.shutdown.failed'})
+        try:
+            await asyncio.Future()
+        finally:
+            released.set()
+
+    owner = PreparedApplication(app, False, 'on', stop_on_failure=stop)
+    secondary = owner.secondary(stopped.set)
+    await start_prepared_application(secondary, required=True, startup_timeout=1)
+    trigger.set()
+    await asyncio.wait_for(stopped.wait(), 2)
+    # Native waits for all startup settlements before issuing any stop.
+    settlement = asyncio.create_task(secondary.settle_startup())
+    try:
+        await asyncio.wait_for(asyncio.shield(settlement), 1)
+        await secondary.stop(1)
+        assert released.is_set()
+        assert [str(error) for error in errors] == ['lifespan shutdown failed']
+    finally:
+        await secondary.discard_task()
+        await settlement
+
+
+async def test_shutdown_during_failed_startup_cleanup_keeps_next_waiter() -> None:
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+
+    async def app(_scope, receive, send):
+        await receive()
+        if not release.is_set():
+            await send({'type': 'lifespan.startup.failed'})
+            try:
+                await asyncio.Future()
+            finally:
+                cleaning.set()
+                await release.wait()
+        await send({'type': 'lifespan.startup.complete'})
+        await receive()
+        await send({'type': 'lifespan.shutdown.complete'})
+
+    server = Server(app, Config(port=0, lifespan='on'))
+    serving = asyncio.create_task(server.serve())
+    try:
+        with pytest.raises(RuntimeError, match='lifespan startup failed'):
+            await asyncio.wait_for(serving, 5)
+        await asyncio.wait_for(cleaning.wait(), 5)
+        waiting = asyncio.create_task(server.wait_started())
+        await asyncio.sleep(0)
+        server.shutdown()
+    finally:
+        release.set()
+        await asyncio.wait_for(server.wait_closed(), 5)
+
+    serving = asyncio.create_task(server.serve())
+    try:
+        await asyncio.wait_for(waiting, 5)
+    finally:
+        await asyncio.sleep(0)
+        server.shutdown()
+        await asyncio.wait_for(serving, 5)
+
+
+@pytest.mark.parametrize(
+    'secondary',
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                not gil_is_disabled(), reason='requires a private secondary loop'
+            ),
+        ),
+    ],
+)
+async def test_lifespan_crash_stops_the_whole_worker(secondary: bool) -> None:
+    primary = asyncio.get_running_loop()
+    failure = LookupError('pool closed')
+    crash = asyncio.Event()
+    stopped = asyncio.Event()
+    owner = None
+
+    async def app(_scope, receive, send):
+        nonlocal owner
+        loop = asyncio.get_running_loop()
+        await receive()
+        if (loop is not primary) == secondary:
+            owner = loop
+            await send({'type': 'lifespan.startup.complete'})
+            await crash.wait()
+            raise failure
+        await send({'type': 'lifespan.startup.complete'})
+        assert (await receive())['type'] == 'lifespan.shutdown'
+        stopped.set()
+        await send({'type': 'lifespan.shutdown.complete'})
+
+    server = Server(
+        app, Config(port=0, lifespan='auto', loop_threads=2 if secondary else 1)
+    )
+    serving = asyncio.create_task(server.serve())
+    try:
+        await wait_for_server(server, serving)
+        assert owner is not None
+        owner.call_soon_threadsafe(crash.set)
+        with pytest.raises(RuntimeError, match='lifespan crashed') as error:
+            await asyncio.wait_for(asyncio.shield(serving), 5)
+        assert error.value.__cause__ is failure
+    finally:
+        if not serving.done():
+            server.shutdown()
+            await asyncio.gather(serving, return_exceptions=True)
+        await asyncio.wait_for(server.wait_closed(), 5)
+    assert not server.addresses
+    if secondary:
+        assert stopped.is_set()
+        assert owner.is_closed()
+
+
+@pytest.mark.parametrize('late', [False, True])
+async def test_lifespan_crash_retains_request_cleanup_and_original_failure(
+    late: bool,
+) -> None:
+    crash = asyncio.Event()
+    died = asyncio.Event()
+    release = asyncio.Event()
+    cancelled = asyncio.Event()
+    failure = LookupError('pool closed')
+
+    async def app(scope, receive, send):
+        if scope['type'] == 'lifespan':
+            await receive()
+            await send({'type': 'lifespan.startup.complete'})
+            await crash.wait()
+            died.set()
+            raise failure
+        if late:
+            server.shutdown()
+        else:
+            crash.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await release.wait()
+
+    server = Server(app, Config(port=0, lifespan='on', timeout_graceful_shutdown=0.1))
+    serving = asyncio.create_task(server.serve())
+    await wait_for_server(server, serving)
+    loop = asyncio.get_running_loop()
+    handler = loop.get_exception_handler()
+    reports = []
+    loop.set_exception_handler(
+        lambda _loop, context: reports.append(context['exception'])
+    )
+    request = asyncio.create_task(
+        http1_request(
+            port=server_port(server),
+            request=b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n',
+        )
+    )
+    try:
+        expected = 'requests still running' if late else 'lifespan crashed'
+        with pytest.raises(RuntimeError, match=expected) as error:
+            await asyncio.wait_for(asyncio.shield(serving), 5)
+        if late:
+            crash.set()
+        else:
+            assert error.value.__cause__ is failure
+        await asyncio.wait_for(died.wait(), 5)
+        await asyncio.wait_for(cancelled.wait(), 5)
+        assert server.is_draining
+        with pytest.raises(RuntimeError, match='still releasing'):
+            await server.serve()
+    finally:
+        release.set()
+        server.shutdown()
+        try:
+            await asyncio.gather(serving, request, return_exceptions=True)
+            await asyncio.wait_for(server.wait_closed(), 5)
+        finally:
+            loop.set_exception_handler(handler)
+    assert not server.is_draining
+    assert [report.__cause__ for report in reports] == ([failure] if late else [])
 
 
 async def test_server_shutdown_during_blocked_startup_never_serves() -> None:

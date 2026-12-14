@@ -54,7 +54,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf, ReadHalf, Wr
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream, unix::pipe::Receiver as QuiesceReceiver};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
@@ -399,6 +399,7 @@ pub(crate) async fn serve_from_fds(
     shutdown_trigger: Py<PyAny>,
     ready_trigger: Option<Py<PyAny>>,
     quiesce_fd: Option<QuiesceFd>,
+    failure: &Notify,
 ) -> Result<(), H2CornError> {
     let listeners = adopt_listeners(&config.binds, fds, config.tls.is_some())?;
     let quiesce = std::cfg_select! {
@@ -421,7 +422,7 @@ pub(crate) async fn serve_from_fds(
         })
         .await?;
     }
-    serve_listeners(listeners, app, config, shutdown_trigger, quiesce).await
+    serve_listeners(listeners, app, config, shutdown_trigger, quiesce, failure).await
 }
 
 #[cfg(unix)]
@@ -651,9 +652,16 @@ async fn serve_listeners(
     config: Arc<ServerConfig>,
     shutdown_trigger: Py<PyAny>,
     quiesce: Option<QuiesceReceiver>,
+    failure: &Notify,
 ) -> Result<(), H2CornError> {
     let mut accept_start = 0;
-    let shutdown = shutdown_future(shutdown_trigger, app.main_shard());
+    let shutdown = async {
+        tokio::select! {
+            biased;
+            () = failure.notified() => ShutdownKind::Stop,
+            kind = shutdown_future(shutdown_trigger, app.main_shard()) => kind,
+        }
+    };
     tokio::pin!(shutdown);
     let quiesce = quiesce_future(quiesce);
     tokio::pin!(quiesce);

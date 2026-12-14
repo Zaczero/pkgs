@@ -3119,6 +3119,78 @@ async def test_worker_supervisor_replaces_blocked_worker_after_request_cleanup_d
     assert 'exited unexpectedly' not in stderr
 
 
+@pytest.mark.skipif(sys.platform != 'linux', reason='inspects Linux procfs children')
+@pytest.mark.parametrize('stuck', [False, True])
+async def test_supervisor_replaces_worker_on_lifespan_crash(
+    tmp_path: Path, stuck: bool
+) -> None:
+    """A responsive loop doesn't mean a failed worker can still serve."""
+    process, port = await _spawn_server_process(
+        tmp_path=tmp_path,
+        module_name='lost_lifespan',
+        module_source=f"""
+        import asyncio
+        import os
+        from pathlib import Path
+
+        failed = Path(__file__).with_suffix('.failed')
+
+        async def app(scope, receive, send):
+            if scope['type'] == 'lifespan':
+                await receive()
+                crash = scope['state']['crash'] = asyncio.Event()
+                await send({{'type': 'lifespan.startup.complete'}})
+                if not failed.exists():
+                    await crash.wait()
+                    failed.touch()
+                    raise LookupError('pool closed')
+                await receive()
+                await send({{'type': 'lifespan.shutdown.complete'}})
+                return
+            if scope['path'] == '/borrow':
+                scope['state']['crash'].set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    failed.with_suffix('.cancelled').touch()
+                    if {stuck}:
+                        await asyncio.Future()
+                    raise
+            await send({{'type': 'http.response.start', 'status': 200, 'headers': []}})
+            await send({{'type': 'http.response.body', 'body': str(os.getpid()).encode()}})
+        """,
+        workers=1,
+        extra_args=[
+            '--timeout-worker-healthcheck',
+            '1',
+            '--timeout-graceful-shutdown',
+            '0.5',
+        ],
+    )
+    request: asyncio.Task[tuple[int, bytes]] | None = None
+    try:
+        async with asyncio.timeout(HANG_BOUND):
+            status, original = await _wait_for_h2_body_any(port=port)
+            assert status == 200
+            request = asyncio.create_task(h2_request(port=port, path='/borrow'))
+            await _wait_for_path(tmp_path / 'lost_lifespan.cancelled')
+            replacement = await _wait_for_pid_change(port=port, previous_pid=original)
+            assert await _wait_for_worker_count(
+                supervisor_pid=process.pid, count=1
+            ) == [int(replacement)]
+            assert _all_dead([int(original)])
+    finally:
+        await _terminate_process(process)
+        if request is not None:
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+
+    stderr = _server_log_path(tmp_path, 'lost_lifespan').read_text()
+    assert stderr.count('LookupError: pool closed') == 1
+    assert 'failed healthcheck' not in stderr
+    assert ('exceeded request cleanup timeout; killing' in stderr) is stuck
+
+
 async def test_worker_supervisor_healthcheck_allows_async_lifespan_startup(
     tmp_path: Path,
 ) -> None:
