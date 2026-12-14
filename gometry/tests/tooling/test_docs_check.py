@@ -1469,6 +1469,24 @@ def test_griffe_expands_private_aliases_from_their_source_identity(
     assert expanded.right.canonical_path == 'gometry._types.ScalarFloatArray'
 
 
+def test_coordinate_protocols_render_the_same_position_type(
+    griffe_model: griffe.Module,
+) -> None:
+    coords = griffe_model.members['Coordinates']
+    assert isinstance(coords, griffe.Class)
+    indexing = coords.members['__getitem__']
+    assert isinstance(indexing, griffe.Function)
+    assert [str(form.returns) for form in indexing.overloads or ()] == [
+        'CoordT_co',
+        'list[CoordT_co]',
+        'CoordT_co | list[CoordT_co]',
+    ]
+    for name in ('__iter__', '__reversed__'):
+        iterator = coords.members[name]
+        assert isinstance(iterator, griffe.Function)
+        assert str(iterator.returns) == 'CoordinatesIterator[CoordT_co]'
+
+
 def test_class_materialization_preserves_source_relationships_and_copy_isolation(
     tmp_path: Path,
 ) -> None:

@@ -9,8 +9,8 @@ use crate::py::row::{RowIndexOrSlice, parse_row_index_or_slice};
 use crate::py::sizeof::python_sizeof;
 use crate::{
     Bound, CoordinateAxes, CoordinateAxis, GeometryError, HeapSize, Point, Py, PyAnyMethods,
-    PyDictMethods, PyErr, PyRef, PyResult, PyTupleMethods, Python, coordinates, coordinates_object,
-    point_tuple, py_bool, pyclass, pymethods,
+    PyDictMethods, PyErr, PyRef, PyResult, PyTupleMethods, Python, coordinate_tuple, coordinates,
+    coordinates_object, py_bool, pyclass, pymethods,
 };
 
 /// Flat, indexable coordinate sequence behind `geom.coords`:
@@ -24,6 +24,7 @@ use crate::{
 #[pyclass(
     name = "Coordinates",
     module = "gometry",
+    generic,
     frozen,
     sequence,
     freelist = 4
@@ -102,6 +103,7 @@ impl HeapSize for CoordinateCursor {
 #[pyclass(
     name = "CoordinatesIterator",
     module = "gometry",
+    generic,
     frozen,
     immutable_type,
     freelist = 4
@@ -181,8 +183,7 @@ mod set_coords;
 mod types;
 
 pub(crate) use helpers::{
-    column_axis_to_py, coordinate_axis_order, coordinate_matrix_data, coordinate_tuple,
-    interleave_column_slices,
+    column_axis_to_py, coordinate_axis_order, coordinate_matrix_data, interleave_column_slices,
 };
 pub(crate) use set_coords::{
     map_coordinate_sequence_callback, map_coordinates_callback, parse_coordinate_replacement,

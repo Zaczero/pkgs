@@ -249,7 +249,18 @@ print("dict keys:", list(coords.to_dict().keys()))
 
 ```
 
-[`.x`][gometry.Coordinates.x]/[`.y`][gometry.Coordinates.y] (and [`.z`][gometry.Coordinates.z]/[`.m`][gometry.Coordinates.m] when present) are zero-copy columns; [`.to_dict()`][gometry.Coordinates.to_dict] returns
+Each tuple starts with two floats, X and Y. Native tuples include only the
+ordinates present at that vertex. Use `coords.select('XY')` to unpack pairs
+even from mixed layouts. Selecting a missing Z or M pads that slot with
+`None` in tuples and `NaN` in NumPy arrays.
+
+Use [`.to_nested()`][gometry.Coordinates.to_nested] when the positions of
+empty members matter. Flat iteration omits them. Nested output retains `()`
+for an empty MultiPoint member, `[]` for an empty line or polygon, and `None`
+for a missing array row. Use [`.remove_empty_parts()`][gometry.Geometry.remove_empty_parts]
+to drop the empty slots explicitly.
+
+[`.x`][gometry.Coordinates.x]/[`.y`][gometry.Coordinates.y] (and [`.z`][gometry.Coordinates.z]/[`.m`][gometry.Coordinates.m] when present) return read-only views when the selected column is directly available, otherwise materialized arrays. [`.to_dict()`][gometry.Coordinates.to_dict] returns
 NumPy columns such as `{'x': ndarray, 'y': ndarray}` for direct use
 with `pd.DataFrame` or `pl.DataFrame` (forced Z/M use `NaN` where absent);
 `np.asarray(coords)` materializes an `(N, dims)` array; and [`.row_index`][gometry.Coordinates.row_index] tags each vertex

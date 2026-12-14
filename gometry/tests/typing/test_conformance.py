@@ -1994,14 +1994,16 @@ if TYPE_CHECKING:
     assert_type(gm.intersection_all(geometry_like_rows), gm.Geometry)
     assert_type(gm.symmetric_difference_all(geometry_like_rows), gm.Geometry)
     foreign_coordinate_view = gm.GeometryArray(geometry_like_rows).coords
+    # With an explicit dtype NumPy recognizes a sequence of position tuples
+    # as a matrix, including when geometry kinds or coordinate layouts vary.
     assert_type(
         np.asarray(foreign_coordinate_view, dtype=np.float64),
-        npt.NDArray[np.float64],
+        np.ndarray[tuple[int, int], np.dtype[np.float64]],
     )
     point_coordinate_view = POINTS.coords
     assert_type(
         np.asarray(point_coordinate_view, dtype=np.float64),
-        npt.NDArray[np.float64],
+        np.ndarray[tuple[int, int], np.dtype[np.float64]],
     )
     assert_type(
         point_coordinate_view.row_index,
@@ -3477,6 +3479,17 @@ assert_type(
     dict[str, npt.NDArray[np.float64] | _Int64Array1D],
 )
 assert_type(POINT.coords.to_nested(), sht.NestedCoordinates)
+# Native rows have floating X/Y and at most two floating extra ordinates.
+# Only a selected layout can pad a missing Z/M with None.
+assert_type([(x, y) for x, y, *_ in LINE.coords], list[tuple[float, float]])
+assert_type(POINTS.coords[0][1], float)
+assert_type(gm.LineString(LINE.coords[:]), gm.LineString)
+assert_type(LINE.coords.select('XY')[:-1], list[tuple[float, float]])
+assert_type(next(iter(POINT.coords.select('XYM'))), tuple[float, float, float | None])
+assert_type(
+    next(reversed(POINTS.coords.select('XYZM'))),
+    tuple[float, float, float | None, float | None],
+)
 assert_type(gm.LineString(LINE.coords), gm.LineString)
 assert_type(gm.MultiPoint(POINTS.coords), gm.MultiPoint)
 

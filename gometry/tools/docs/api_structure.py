@@ -232,7 +232,10 @@ PAGES: tuple[Page, ...] = (
         'Geometry',
         'Methods and properties shared by all geometry types.',
         (section('Geometry'),),
-        (('Geometry & dimensions', '../guide/geometry.md'),),
+        (
+            ('Geometry & dimensions', '../guide/geometry.md'),
+            ('Removing empty parts', '../guide/validation.md#removing-empty-parts'),
+        ),
     ),
     Page(
         'geometry-types',

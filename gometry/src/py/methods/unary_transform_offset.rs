@@ -4,7 +4,8 @@ use pyo3::types::PyAnyMethods as _;
 
 use crate::boundary::coordinates::measure_shape;
 use crate::dispatch::{MetricOp, kernels};
-use crate::geometry::{DEFAULT_MITER_LIMIT, OffsetMode};
+use crate::geometry::storage::GeometryArrayStorage;
+use crate::geometry::{DEFAULT_MITER_LIMIT, OffsetMode, Shape};
 use crate::py::errors;
 use crate::py::errors::{
     GeometryError, note_array_geometry_type_got, note_scalar_geometry_type_got,
@@ -17,6 +18,32 @@ use crate::py::methods::unary_transform_methods::{
     validate_densify_fraction, validate_max_segment_length,
 };
 use crate::py::metric::parse_metric;
+
+macro_rules! doc_remove_empty_parts {
+    ($result:literal) => {
+        concat!(
+            r"Return the geometry with empty multipart and collection members removed.
+
+Prunes recursively without changing retained coordinates, member order,
+container types, or Space. A geometry whose members are all removed becomes
+an empty geometry of the original type and axes. In a nonempty mixed-axis
+collection, aggregate axes may change if only removed members declared them.
+For arrays, missing rows and row order are preserved.
+
+Returns
+-------
+",
+            $result,
+            r"
+    The cleaned geometry or array.
+
+Raises
+------
+GeometryTypeError
+    If a nonempty SQL/MM curve or surface is encountered."
+        )
+    };
+}
 
 fn parse_constructive_tolerance(
     value: Option<&Bound<'_, PyAny>>,
@@ -321,6 +348,15 @@ impl PyGeometry {
             parse_metric(metric)?,
             move |data, ctx| kernels::unary_remove_repeated_points(data, ctx, &tolerance),
         )
+    }
+
+    #[doc = doc_remove_empty_parts!("Geometry")]
+    pub fn remove_empty_parts(&self, py: Python<'_>) -> PyResult<crate::Typed> {
+        let replacement = py.detach(|| self.shape.shape().remove_empty_parts())?;
+        Ok(crate::Typed(replacement.map_or_else(
+            || self.clone(),
+            |shape| self.with_shape(shape),
+        )))
     }
 
     #[doc = doc_segmentize!(scalar)]
@@ -630,6 +666,15 @@ impl PyGeometryArray {
             }),
             move |data, ctx| kernels::unary_remove_repeated_points(data, ctx, &tolerance),
         )
+    }
+
+    #[doc = doc_remove_empty_parts!("GeometryArray")]
+    pub fn remove_empty_parts(&self, py: Python<'_>) -> PyResult<Self> {
+        // Packed rows are atomic: no members can be removed.
+        if matches!(self.storage(), GeometryArrayStorage::Packed(_)) {
+            return Ok(self.clone());
+        }
+        self.map_shapes_shared_detached(py, Shape::remove_empty_parts)
     }
 
     #[doc = doc_segmentize!(array)]

@@ -612,13 +612,21 @@ class Cell(Protocol):
         ...
 
 
+# Every coordinate has X/Y. Layout selection can pad the extra slots only.
+_CoordinateTuple: TypeAlias = (
+    tuple[float, float]
+    | tuple[float, float, float | None]
+    | tuple[float, float, float | None, float | None]
+)
+
 #: Topology-preserving nested coordinate payload from ``Coordinates.to_nested``.
 #: A point is a flat ``list[float]``; lines/multipoints are lists of ordinate
-#: tuples; polygons nest rings; multiparts and arrays nest further. ``None``
-#: represents missing geometry rows and absent Z/M in a selected layout.
+#: tuples; polygons nest rings; multiparts and arrays nest further. An empty
+#: MultiPoint member is ``()``. ``None`` represents missing geometry rows and
+#: absent Z/M in a selected layout.
 NestedCoordinates: TypeAlias = (
     list[float | None]
-    | list[tuple[float | None, ...]]
+    | list[_CoordinateTuple | tuple[()]]
     | list['NestedCoordinates | None']
 )
 

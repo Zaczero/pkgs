@@ -1,8 +1,7 @@
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
 
 use crate::py::classes::coordinate_methods::{
-    CoordinateAxes, CoordinateAxis, Point, PyCoordinates, coordinates, point_tuple,
+    CoordinateAxes, CoordinateAxis, Point, PyCoordinates, coordinates,
 };
 use crate::py::errors::parameter_error;
 use crate::py::numpy::{
@@ -204,27 +203,6 @@ pub(crate) fn interleave_column_slices(
             },
         },
     }
-}
-
-/// Format one coordinate as a Python tuple, honoring a fixed `select` layout
-/// (absent Z/M become `None`) or the coordinate's native axes.
-pub(crate) fn coordinate_tuple(
-    py: Python<'_>,
-    point: Point,
-    layout: Option<CoordinateAxes>,
-) -> PyResult<Py<PyAny>> {
-    let Some(axes) = layout else {
-        return point_tuple(py, point);
-    };
-    let (order, n) = coordinate_axis_order(axes);
-    let order = order
-        .get(..n)
-        .expect("axis count fits its fixed order array");
-    let values = order
-        .iter()
-        .map(|&axis| Ok(coordinate_ordinate(point, axis).into_pyobject(py)?.unbind()))
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok(PyTuple::new(py, values)?.into_any().unbind())
 }
 
 impl<'a, 'py> FromPyObject<'a, 'py> for CoordinateAxes {

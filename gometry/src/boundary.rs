@@ -7,7 +7,7 @@ pub(crate) mod metadata;
 pub(crate) mod reserve;
 
 pub(crate) use buffer_endian::buffer_to_vec_u64;
-pub(crate) use convert::{coordinates_object, geojson_mapping, json_to_py, point_tuple};
+pub(crate) use convert::{coordinate_tuple, coordinates_object, geojson_mapping, json_to_py};
 pub(crate) use coordinate_input::{
     CoordSeqBuffer, CoordSeqBufferMode, CoordSeqStructure, CoordinateInput, CrsCoordinateArgs,
     DefaultedF64Input, F64Param, FloatInput, I64Param, broadcast_coordinate_group,

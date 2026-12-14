@@ -9,6 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use serde_json::Value;
 
+use crate::geometry::MultiMember;
 use crate::py::errors::parse_error;
 use crate::{CoordinateAxes, Coordinates, Point, Polygon, PyList, Shape, geometry, py_bool};
 
@@ -18,29 +19,31 @@ pub(crate) fn coordinates_object(
     layout: Option<CoordinateAxes>,
 ) -> PyResult<Py<PyAny>> {
     let value = match shape {
-        Shape::Point(point) => point_coordinates_object(py, *point, layout)?,
-        Shape::MultiPoint(points) => points_to_py(py, points, layout)?.unbind().into(),
-        Shape::LineString(points) => points_to_py(py, points, layout)?.unbind().into(),
-        Shape::MultiLineString(lines) => {
-            let values: Vec<Py<PyAny>> = lines
-                .iter()
-                .map(|line| Ok(points_to_py(py, line, layout)?.unbind().into()))
-                .collect::<pyo3::PyResult<Vec<_>>>()?;
+        Shape::Point(point) => PyList::new(py, ordinates(*point, layout))?
+            .unbind()
+            .into_any(),
+        Shape::MultiPoint(points) if points.has_empty_members() => {
+            let values = points
+                .members()
+                .map(|member| match member {
+                    MultiMember::Empty => Ok(PyTuple::empty(py).unbind().into_any()),
+                    MultiMember::Value(i) => coordinate_tuple(py, points.point_at(i), layout),
+                })
+                .collect::<PyResult<Vec<_>>>()?;
             PyList::new(py, values)?.unbind().into()
         },
+        Shape::MultiPoint(points) => points_to_py(py, points, layout)?.unbind().into(),
+        Shape::LineString(points) => points_to_py(py, points, layout)?.unbind().into(),
+        Shape::MultiLineString(lines) => nested_members(py, lines.members_with_values(), |line| {
+            points_to_py(py, line, layout)
+        })?,
         Shape::Polygon(polygon) => polygon_coordinates_object(py, polygon, layout)?
             .unbind()
             .into(),
         Shape::MultiPolygon(polygons) => {
-            let values: Vec<Py<PyAny>> = polygons
-                .iter()
-                .map(|polygon| {
-                    Ok(polygon_coordinates_object(py, polygon, layout)?
-                        .unbind()
-                        .into())
-                })
-                .collect::<pyo3::PyResult<Vec<_>>>()?;
-            PyList::new(py, values)?.unbind().into()
+            nested_members(py, polygons.members_with_values(), |polygon| {
+                polygon_coordinates_object(py, polygon, layout)
+            })?
         },
         Shape::GeometryCollection(geometries) => {
             let values = geometries
@@ -66,7 +69,22 @@ pub(crate) fn coordinates_object(
     Ok(value)
 }
 
-pub(crate) fn polygon_coordinates_object<'py>(
+/// Walk the logical slots, not the compact column of nonempty values.
+fn nested_members<'py, T>(
+    py: Python<'py>,
+    members: impl Iterator<Item = MultiMember<T>>,
+    present: impl Fn(T) -> PyResult<Bound<'py, PyList>>,
+) -> PyResult<Py<PyAny>> {
+    let values = members
+        .map(|member| match member {
+            MultiMember::Empty => Ok(PyList::empty(py)),
+            MultiMember::Value(value) => present(value),
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(PyList::new(py, values)?.unbind().into())
+}
+
+fn polygon_coordinates_object<'py>(
     py: Python<'py>,
     polygon: &Polygon,
     layout: Option<CoordinateAxes>,
@@ -78,66 +96,39 @@ pub(crate) fn polygon_coordinates_object<'py>(
     PyList::new(py, values)
 }
 
-pub(crate) fn points_to_py<'py, C: Coordinates + ?Sized>(
+fn points_to_py<'py, C: Coordinates + ?Sized>(
     py: Python<'py>,
     points: &C,
     layout: Option<CoordinateAxes>,
 ) -> PyResult<Bound<'py, PyList>> {
     let values = points
         .iter_coords()
-        .map(|point| point_tuple_with_layout(py, point, layout))
+        .map(|point| coordinate_tuple(py, point, layout))
         .collect::<pyo3::PyResult<Vec<_>>>()?;
     PyList::new(py, values)
 }
 
-pub(crate) fn point_coordinates_object(
+/// Shared by flat iteration, indexing and nested export. X/Y are never
+/// placeholders. A forced layout may add absent Z and/or M as `None`.
+fn ordinates(
+    point: Point,
+    layout: Option<CoordinateAxes>,
+) -> impl ExactSizeIterator<Item = Option<f64>> {
+    let axes = layout.unwrap_or_else(|| CoordinateAxes::from_point(point));
+    let third = if axes.has_z() { point.z() } else { point.m() };
+    [Some(point.x), Some(point.y), third, point.m()]
+        .into_iter()
+        .take(axes.dimension())
+}
+
+pub(crate) fn coordinate_tuple(
     py: Python<'_>,
     point: Point,
     layout: Option<CoordinateAxes>,
 ) -> PyResult<Py<PyAny>> {
-    if let Some(axes) = layout {
-        return Ok(PyList::new(py, point_values(point, axes))?.unbind().into());
-    }
-    Ok(match (point.z(), point.m()) {
-        (None, None) => vec![point.x, point.y].into_pyobject(py)?.unbind(),
-        (Some(z), None) => vec![point.x, point.y, z].into_pyobject(py)?.unbind(),
-        (None, Some(m)) => vec![point.x, point.y, m].into_pyobject(py)?.unbind(),
-        (Some(z), Some(m)) => vec![point.x, point.y, z, m].into_pyobject(py)?.unbind(),
-    })
-}
-
-pub(crate) fn point_tuple(py: Python<'_>, point: Point) -> PyResult<Py<PyAny>> {
-    Ok(match (point.z(), point.m()) {
-        (None, None) => (point.x, point.y).into_pyobject(py)?.unbind().into(),
-        (Some(z), None) => (point.x, point.y, z).into_pyobject(py)?.unbind().into(),
-        (None, Some(m)) => (point.x, point.y, m).into_pyobject(py)?.unbind().into(),
-        (Some(z), Some(m)) => (point.x, point.y, z, m).into_pyobject(py)?.unbind().into(),
-    })
-}
-
-fn point_tuple_with_layout(
-    py: Python<'_>,
-    point: Point,
-    layout: Option<CoordinateAxes>,
-) -> PyResult<Py<PyAny>> {
-    let Some(axes) = layout else {
-        return point_tuple(py, point);
-    };
-    Ok(PyTuple::new(py, point_values(point, axes))?
+    Ok(PyTuple::new(py, ordinates(point, layout))?
         .unbind()
         .into_any())
-}
-
-fn point_values(point: Point, axes: CoordinateAxes) -> Vec<Option<f64>> {
-    let mut values = Vec::with_capacity(axes.dimension());
-    values.extend([Some(point.x), Some(point.y)]);
-    if axes.has_z() {
-        values.push(point.z());
-    }
-    if axes.has_m() {
-        values.push(point.m());
-    }
-    values
 }
 
 pub(crate) fn json_to_py(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> {

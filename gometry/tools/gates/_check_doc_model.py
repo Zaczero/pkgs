@@ -1356,6 +1356,16 @@ def _visible_member_filters() -> tuple[tuple[re.Pattern[str], bool], ...]:
     )
 
 
+def _member_is_visible(
+    name: str, filters: tuple[tuple[re.Pattern[str], bool], ...]
+) -> bool:
+    # Later rules can opt specific methods such as __getitem__ back in.
+    for pattern, include in reversed(filters):
+        if pattern.search(name):
+            return include
+    return True
+
+
 def _griffe_function(pkg: griffe.Module, path: str) -> griffe.Function | None:
     current: Any = pkg
     for component in path.removeprefix('gometry.').split('.'):
@@ -1533,11 +1543,7 @@ def source_documentation_contracts() -> SourceDocumentationContracts:
             ) and member.name.startswith('__'):
                 groups.setdefault(member.name, []).append(member)
         for member_name, declarations in groups.items():
-            visible = True
-            for pattern, include in filters:
-                if pattern.search(member_name):
-                    visible = include
-            if not visible:
+            if not _member_is_visible(member_name, filters):
                 continue
             path = f'gometry.{class_name}.{member_name}'
             forms = _source_function_forms(path, declarations, source_module, aliases)
@@ -1712,8 +1718,11 @@ def collect_errors() -> list[str]:
             errors.append(provenance_error)
 
     model_overloads: set[str] = set()
+    filters = _visible_member_filters()
     for function in _functions(pkg, set()):
-        if function.name.startswith('_'):
+        if function.name.startswith('_') and (
+            function.docstring is None or not _member_is_visible(function.name, filters)
+        ):
             continue
         path = function.canonical_path
         if path in stub_overloads:

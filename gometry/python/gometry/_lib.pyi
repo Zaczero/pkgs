@@ -141,6 +141,7 @@ from gometry._types import (
     TriangleMeshMethod,
     WktAxisRule,
     WktVersion,
+    _CoordinateTuple,
     _EpochInput,
 )
 
@@ -537,8 +538,15 @@ class ParseError(GeometryError):
     path: str | None
     """JSONPath-like location of the malformed value, when available."""
 
+_NativeCoordinate: TypeAlias = (
+    tuple[float, float] | tuple[float, float, float] | tuple[float, float, float, float]
+)
+_CoordT_co = TypeVar(
+    '_CoordT_co', bound=_CoordinateTuple, covariant=True, default=_CoordinateTuple
+)
+
 @final
-class CoordinatesIterator:
+class CoordinatesIterator(Generic[_CoordT_co]):
     """Lazy iterator over a ``Coordinates`` view. A traversal stack retains the
     current shape or packed row and yields tuples without materializing all
     points up front.
@@ -555,11 +563,12 @@ class CoordinatesIterator:
         """
     def __iter__(self) -> Self:
         """Implement iter(self)."""
-    def __next__(self) -> tuple[float | None, ...]:
+    def __class_getitem__(cls, key: Any) -> types.GenericAlias: ...
+    def __next__(self) -> _CoordT_co:
         """Implement next(self)."""
 
 @final
-class Coordinates(Sequence[tuple[float | None, ...]]):
+class Coordinates(Sequence[_CoordT_co]):
     """Flat, indexable coordinate sequence behind `geom.coords`:
     coordinates flattened depth-first across parts/rings, with per-axis columns.
 
@@ -570,6 +579,7 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
     when you need source-row indexes.
     """
 
+    def __class_getitem__(cls, key: Any) -> types.GenericAlias: ...
     def __new__(cls, _nonconstructible: Never, /) -> Self:
         """Coordinates are returned by ``geom.coords`` and cannot be constructed."""
     @overload
@@ -663,30 +673,32 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
         int
         """
     @overload
-    def __getitem__(self, index: SupportsIndex, /) -> tuple[float | None, ...]: ...
+    def __getitem__(self, index: SupportsIndex, /) -> _CoordT_co: ...
     @overload
-    def __getitem__(self, index: slice, /) -> list[tuple[float | None, ...]]: ...
+    def __getitem__(self, index: slice, /) -> list[_CoordT_co]: ...
     @overload
     def __getitem__(
         self, index: SupportsIndex | slice, /
-    ) -> tuple[float | None, ...] | list[tuple[float | None, ...]]:
+    ) -> _CoordT_co | list[_CoordT_co]:
         """Select vertices by integer or slice.
 
-        An ``int`` returns one coordinate tuple ``(x, y[, z[, m]])``.
-        A ``slice`` returns a ``list`` of those tuples.
+        An ``int`` returns a tuple starting with two floats ``(x, y)``.
+        Z and/or M follow in axis order. Only these extra positions can be
+        ``None``, when the selected layout requests an absent ordinate.
+        A ``slice`` returns a ``list`` of these tuples.
 
         Returns
         -------
         tuple or list of tuple
         """
-    def __iter__(self) -> CoordinatesIterator:
+    def __iter__(self) -> CoordinatesIterator[_CoordT_co]:
         """Iterate coordinate tuples in vertex order.
 
         Returns
         -------
         iterator of tuple
         """
-    def __reversed__(self) -> CoordinatesIterator:
+    def __reversed__(self) -> CoordinatesIterator[_CoordT_co]:
         """Iterate coordinate tuples in reverse vertex order.
 
         Returns
@@ -748,6 +760,17 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
         CoordinateAxes
             The exact ordinate layout visible through this coordinate view.
         """
+    @overload
+    def select(self, axes: Literal['XY']) -> Coordinates[tuple[float, float]]: ...
+    @overload
+    def select(
+        self, axes: Literal['XYZ', 'XYM']
+    ) -> Coordinates[tuple[float, float, float | None]]: ...
+    @overload
+    def select(
+        self, axes: Literal['XYZM']
+    ) -> Coordinates[tuple[float, float, float | None, float | None]]: ...
+    @overload
     def select(self, axes: CoordinateAxes) -> Coordinates:
         """Return a view of the same coordinates in a fixed ``coordinate_axes`` layout
         (``'XY'``/``'XYZ'``/``'XYM'``/``'XYZM'``). This layout defines the schema
@@ -843,7 +866,10 @@ class Coordinates(Sequence[tuple[float | None, ...]]):
         arrays → one entry per geometry row) — the ``__geo_interface__``-style
         nesting, as Python lists. A selected view layout determines each
         coordinate's ordinates; absent selected Z/M values are ``None``. Missing
-        array rows remain ``None``. The flat columns do not preserve this shape.
+        array rows remain ``None``. Empty multipart members keep their positions:
+        ``()`` for a MultiPoint member, ``[]`` for a line or polygon. The flat
+        columns omit empty members. Coordinates alone do not encode a CRS or
+        the selected interior of a geographic polygon.
 
         Returns
         -------
@@ -1563,7 +1589,7 @@ class Geometry:
         float or None
         """
     @property
-    def coords(self) -> Coordinates:
+    def coords(self) -> Coordinates[_NativeCoordinate]:
         """Indexable, iterable view over this geometry's vertices.
 
         Returns
@@ -4815,6 +4841,25 @@ class Geometry:
         True
         """
 
+    def remove_empty_parts(self) -> Self:
+        """Return the geometry with empty multipart and collection members removed.
+
+        Prunes recursively without changing retained coordinates, member order,
+        container types, or Space. A geometry whose members are all removed becomes
+        an empty geometry of the original type and axes. In a nonempty mixed-axis
+        collection, aggregate axes may change if only removed members declared them.
+        For arrays, missing rows and row order are preserved.
+
+        Returns
+        -------
+        Geometry
+            The cleaned geometry or array.
+
+        Raises
+        ------
+        GeometryTypeError
+            If a nonempty SQL/MM curve or surface is encountered.
+        """
     def remove_repeated_points(
         self,
         *,
@@ -9147,7 +9192,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         int
         """
     @property
-    def coords(self) -> Coordinates:
+    def coords(self) -> Coordinates[_NativeCoordinate]:
         """Returns
         -------
         Coordinates
@@ -13685,6 +13730,25 @@ class GeometryArray(Sequence[_GeometryT_co]):
         GeometryArray.to_wkb : Encode the same rows into a Python list.
         """
 
+    def remove_empty_parts(self) -> Self:
+        """Return the geometry with empty multipart and collection members removed.
+
+        Prunes recursively without changing retained coordinates, member order,
+        container types, or Space. A geometry whose members are all removed becomes
+        an empty geometry of the original type and axes. In a nonempty mixed-axis
+        collection, aggregate axes may change if only removed members declared them.
+        For arrays, missing rows and row order are preserved.
+
+        Returns
+        -------
+        GeometryArray
+            The cleaned geometry or array.
+
+        Raises
+        ------
+        GeometryTypeError
+            If a nonempty SQL/MM curve or surface is encountered.
+        """
     def remove_repeated_points(
         self,
         *,

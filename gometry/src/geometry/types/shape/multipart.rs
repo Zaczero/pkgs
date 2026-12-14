@@ -206,6 +206,15 @@ macro_rules! impl_multipart {
                 self.axes
             }
 
+            /// Drop the sparse layout without copying any stored values.
+            pub(super) fn without_empty_members(&self) -> Option<Self> {
+                (!self.values.is_empty()).then(|| Self {
+                    axes: self.axes,
+                    values: self.values.clone(),
+                    members: MultipartMembers::Dense,
+                })
+            }
+
             pub(crate) fn members(&self) -> MultipartMemberIter<'_> {
                 self.members.iter(self.values.len())
             }
@@ -331,6 +340,14 @@ impl MultiPoint {
 
     pub(crate) const fn axes(&self) -> CoordinateAxes {
         self.coords.axes()
+    }
+
+    /// Drop the sparse layout without copying any stored coordinates.
+    pub(super) fn without_empty_members(&self) -> Option<Self> {
+        (!self.coords.is_empty()).then(|| Self {
+            coords: self.coords.clone(),
+            members: MultipartMembers::Dense,
+        })
     }
 
     pub(crate) fn members(&self) -> MultipartMemberIter<'_> {

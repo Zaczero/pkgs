@@ -349,6 +349,30 @@ The related tools [`snap`][gometry.snap] and [`normalize`][gometry.Geometry.norm
 geometric noise (near-misses that should coincide, and non-canonical vertex
 order / ring orientation).
 
+### Removing empty parts
+
+If a coordinate edit collapses a multipart member to `EMPTY`, the empty slot
+remains in the result. Call [`remove_empty_parts()`][gometry.Geometry.remove_empty_parts]
+explicitly when those slots are not needed, for example before writing strict
+GeoJSON. It prunes empty members from multi-geometries and geometry collections
+recursively. Retained members keep their order and coordinates, with no
+tolerance or validity repair; a small but nonempty polygon is not removed.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+geometry = gm.from_wkt("MULTIPOLYGON (EMPTY, ((0 0, 1 0, 0 1, 0 0)))")
+print(geometry.remove_empty_parts().to_wkt())
+```
+
+The result keeps its Space and container type, even if only one member remains.
+If all members are removed, the result is a typed empty in the original axes.
+For a nonempty mixed-axis collection, aggregate axes may change if only removed
+members declared them; retained coordinates never lose Z or M. On a
+[`GeometryArray`][gometry.GeometryArray.remove_empty_parts], cleanup is per row
+and leaves missing rows in place. Nonempty SQL/MM curves and surfaces are not
+supported by this operation. Use WKT or WKB if the empty members must round-trip.
+
 !!! tip "Precision workflow before overlay"
     Overlay operations are sensitive to near-coincident vertices. An explicit
     `quantize` / `snap_to_grid` pass can help sources align — but it can also

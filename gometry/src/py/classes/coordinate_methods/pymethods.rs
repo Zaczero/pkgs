@@ -63,8 +63,10 @@ impl PyCoordinates {
 
     /// Select vertices by integer or slice.
     ///
-    /// An ``int`` returns one coordinate tuple ``(x, y[, z[, m]])``.
-    /// A ``slice`` returns a ``list`` of those tuples.
+    /// An ``int`` returns a tuple starting with two floats ``(x, y)``.
+    /// Z and/or M follow in axis order. Only these extra positions can be
+    /// ``None``, when the selected layout requests an absent ordinate.
+    /// A ``slice`` returns a ``list`` of these tuples.
     ///
     /// Returns
     /// -------
@@ -435,7 +437,10 @@ impl PyCoordinates {
     /// arrays → one entry per geometry row) — the ``__geo_interface__``-style
     /// nesting, as Python lists. A selected view layout determines each
     /// coordinate's ordinates; absent selected Z/M values are ``None``. Missing
-    /// array rows remain ``None``. The flat columns do not preserve this shape.
+    /// array rows remain ``None``. Empty multipart members keep their positions:
+    /// ``()`` for a MultiPoint member, ``[]`` for a line or polygon. The flat
+    /// columns omit empty members. Coordinates alone do not encode a CRS or
+    /// the selected interior of a geographic polygon.
     ///
     /// Returns
     /// -------

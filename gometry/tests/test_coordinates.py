@@ -3,10 +3,50 @@ constructors, and parts/rings extraction helpers.
 """
 
 import operator
+from typing import get_args, get_origin
 
 import gometry as gm
 import numpy as np
 import pytest
+
+
+def test_coordinate_view_type_describes_one_position() -> None:
+    annotation = gm.Coordinates[tuple[float, float]]
+    assert get_origin(annotation) is gm.Coordinates
+    assert get_args(annotation) == (tuple[float, float],)
+    coords = gm.GeometryArray([None, gm.Point(1, 2, m=3), gm.Point(4, 5, z=6)]).coords
+    assert list(coords) == [(1, 2, 3), (4, 5, 6)]
+    assert coords.select('XY')[:] == [(1, 2), (4, 5)]
+    assert list(reversed(coords.select('XYM'))) == [(4, 5, None), (1, 2, 3)]
+    assert coords.select('XYZM').to_nested() == [None, [1, 2, None, 3], [4, 5, 6, None]]
+
+
+@pytest.mark.parametrize(
+    ('wkt', 'positions'),
+    [
+        ('MULTIPOINT (EMPTY,(1 2),EMPTY)', [(), (1, 2), ()]),
+        ('MULTIPOINT (EMPTY,EMPTY)', [(), ()]),
+        ('MULTILINESTRING (EMPTY,(0 1,1 2),EMPTY)', [[], [(0, 1), (1, 2)], []]),
+        (
+            'MULTIPOLYGON (EMPTY,((0 0,1 0,0 1,0 0)),EMPTY)',
+            [[], [[(0, 0), (1, 0), (0, 1), (0, 0)]], []],
+        ),
+    ],
+)
+def test_nested_coordinates_preserve_explicit_empty_slots(
+    wkt: str, positions: list
+) -> None:
+    geometry = gm.from_wkt(wkt)
+    nested = geometry.coords.to_nested()
+    assert nested == positions
+    via_mapping = gm.from_geo_interface({
+        'type': geometry.geometry_type,
+        'coordinates': nested,
+    })
+    assert via_mapping.to_wkb() == geometry.to_wkb()
+    assert list(geometry.coords) == list(geometry.remove_empty_parts().coords)
+    rows = gm.GeometryArray([geometry, None])[[1, 0, 0]]
+    assert rows.coords.to_nested() == [None, positions, positions]
 
 
 def test_coords_sequence_is_flat_and_columnar() -> None:
