@@ -49,7 +49,10 @@ async def app(scope, receive, send):
 ```
 
 h2corn duplicates the descriptor, closes only its copy, and never moves your
-file offset, so you can close yours as soon as `send()` returns.
+file offset, so you can close yours as soon as `send()` returns. Disconnect
+also releases the duplicate. Keep the underlying contents stable: if a file
+ends early after headers were sent, the transfer aborts rather than completing
+with a shorter body.
 
 The range is sized from the descriptor's reported size, so a file whose size is not its length —
 anything under `/proc` or `/sys` — is rejected rather than served as an empty body. Read those and

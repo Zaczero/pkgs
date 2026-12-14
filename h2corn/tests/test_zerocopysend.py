@@ -742,3 +742,68 @@ async def test_the_applications_file_position_is_never_moved(tmp_path: Path) -> 
             positions.append(handle.tell())
 
     assert positions == [2, 2]
+
+
+@pytest.mark.parametrize('truncate', [False, True])
+async def test_stalled_file_release_and_short_eof(
+    tmp_path: Path, truncate: bool
+) -> None:
+    """Stop after HEADERS, then disconnect or shorten the pinned file."""
+    from tests._support import H2Responses
+
+    path = _payload_file(tmp_path, b'x' * _LARGE)
+
+    async def app(scope, receive, send):
+        await send({'type': 'http.response.start', 'status': 200})
+        await send({
+            'type': 'http.response.zerocopysend',
+            'file': handle,
+            'offset': 7,
+            'count': _LARGE - 7,
+        })
+
+    with path.open('rb') as handle:
+        async with _serving(app) as server:
+            reader, writer, conn, authority = await open_h2_connection(
+                port=server_port(server), initial_window_size=0
+            )
+            replies = H2Responses(reader, writer, conn)
+            try:
+                conn.send_headers(
+                    1,
+                    [
+                        (b':method', b'GET'),
+                        (b':scheme', b'http'),
+                        (b':authority', authority),
+                        (b':path', b'/'),
+                    ],
+                    end_stream=True,
+                )
+                await replies.flush()
+                async with asyncio.timeout(5):
+                    while not replies.status:
+                        await replies.read()
+                    assert replies.status == {1: 200}
+                    if truncate:
+                        os.truncate(path, 0)
+                        conn.increment_flow_control_window(_LARGE, stream_id=1)
+                        await replies.flush()
+                        with pytest.raises(ConnectionAbortedError):
+                            await replies.wait(1)
+                        assert 1 not in replies.done
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        assert handle.tell() == 0
+        assert handle.read(1) == (b'' if truncate else b'x')
+        if sys.platform == 'linux':
+            # Count only aliases of this temporary inode, not any other
+            # descriptors concurrent tests happen to have open.
+            aliases = []
+            for fd in Path('/proc/self/fd').iterdir():
+                try:
+                    if fd.samefile(path):
+                        aliases.append(int(fd.name))
+                except FileNotFoundError:
+                    pass
+            assert aliases == [handle.fileno()]
