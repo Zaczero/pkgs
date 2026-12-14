@@ -13,6 +13,14 @@ pub(crate) use regions::{
     prepare_admitted_wire_shape, validate_wire_convention_space,
 };
 
+/// Wire readers may retain inspectable invalid coordinates. Explicit Space
+/// reinterpretation first admits every primitive in the target frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegionInput {
+    Wire,
+    Reinterpret,
+}
+
 /// Polygon-side convention declared by a coordinate-only wire format.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WireConvention {

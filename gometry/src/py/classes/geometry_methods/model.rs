@@ -8,7 +8,8 @@ use crate::array::{BoundsSeed, PreparedRow, RowProducts};
 use crate::boundary::coordinates::measure_shape;
 use crate::geometry::PreparedPlan;
 use crate::geometry::space::{
-    DirectedRegionAdmission, GeometryModel, PlanarRegionAdmission, ReinterpretationAdmission,
+    DirectedRegionAdmission, GeometryModel, PlanarRegionAdmission, RegionInput,
+    ReinterpretationAdmission,
 };
 use crate::geometry::storage::ShapeRow;
 use crate::geometry::types::ShapeHeapMemo;
@@ -834,6 +835,7 @@ mod frame_cache_ownership_tests {
     ) {
         use crate::geometry::types::SurfaceSide;
 
+        crate::test_support::initialize_python();
         let shape =
             crate::io::parse_wkt("POLYGON ZM ((0 0 1 2, 0 10 3 4, 10 10 5 6, 10 0 7 8, 0 0 1 2))")
                 .unwrap();
@@ -844,7 +846,9 @@ mod frame_cache_ownership_tests {
         let target = PySpace {
             value: Space::new(source.frame.frame().clone(), model).unwrap(),
         };
-        let admitted = source.with_space(&target, false).unwrap().0;
+        let admitted = pyo3::Python::attach(|py| source.with_space(py, &target, false, None))
+            .unwrap()
+            .0;
         let Shape::Polygon(polygon) = admitted.shape.shape() else {
             panic!("reinterpretation retains polygon kind");
         };
@@ -870,7 +874,10 @@ mod frame_cache_ownership_tests {
             )
             .unwrap(),
         };
-        let reinterpreted = reversed.with_space(&target, false).unwrap().0;
+        let reinterpreted =
+            pyo3::Python::attach(|py| reversed.with_space(py, &target, false, None))
+                .unwrap()
+                .0;
         let Shape::Polygon(polygon) = reinterpreted.shape.shape() else {
             unreachable!();
         };
@@ -1194,6 +1201,19 @@ impl PyGeometry {
             product_row: 0,
             frame,
         }
+    }
+
+    /// Assign smaller geographic regions without serializing or reordering coordinates.
+    pub(crate) fn with_smaller_regions(
+        &self,
+        frame: Space,
+        input: RegionInput,
+    ) -> crate::Result<Self> {
+        let mut scratch = crate::dispatch::MetricScratch::default();
+        let mut admission = scratch.smaller_regions(&frame)?;
+        admission.check_input(input, ShapeRow::Shape(self.shape.shape()))?;
+        let shape = admission.admit(self.shape.shape())?;
+        Ok(Self::with_frame(shape, frame))
     }
 
     /// Reinterpret this geometry after admitting its target Space.

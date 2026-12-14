@@ -1757,6 +1757,7 @@ mod frame_cache_row_tests {
         use crate::geometry::types::SurfaceSide;
         use crate::py::space::PySpace;
 
+        crate::test_support::initialize_python();
         let polygon =
             crate::io::parse_wkt("POLYGON ZM ((0 0 1 2, 0 10 3 4, 10 10 5 6, 10 0 7 8, 0 0 1 2))")
                 .unwrap();
@@ -1774,7 +1775,8 @@ mod frame_cache_row_tests {
         let target = PySpace {
             value: Space::new(source.frame.frame().clone(), model).unwrap(),
         };
-        let result = source.with_space(&target, false).unwrap();
+        let result =
+            pyo3::Python::attach(|py| source.with_space(py, &target, false, None)).unwrap();
         let (
             storage::GeometryArrayStorage::Packed(storage::PackedStorage::Polygons {
                 coords: source_coords,

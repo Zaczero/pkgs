@@ -3,7 +3,8 @@ use super::{
     GeometryArrayStorage, PackedStorage, PolygonLevel, PyGeometryArray, RingLevel, RowSelection,
     Shape, Space, StorageLayout, ValidityMask, prepared, storage,
 };
-use crate::geometry::space::GeometryModel;
+use crate::geometry::space::{GeometryModel, RegionInput};
+use crate::geometry::storage::ShapeRow;
 use crate::geometry::storage::areal::PolygonRegions;
 
 impl PyGeometryArray {
@@ -177,6 +178,83 @@ impl PyGeometryArray {
         result.bounds_cache = Arc::new(std::sync::OnceLock::new());
         result.total_bounds_cache = Arc::new(std::sync::OnceLock::new());
         result
+    }
+
+    /// Assign one side per ring without copying a dense coordinate column.
+    /// Gathered rows may be a tiny fraction of their physical backing. Pack
+    /// just the requested rows instead of allocating metadata for every parent.
+    pub(crate) fn with_smaller_regions(
+        &self,
+        frame: Space,
+        input: RegionInput,
+    ) -> crate::error::BatchResult<Self> {
+        let mut scratch = crate::dispatch::MetricScratch::default();
+        let mut admission = scratch.smaller_regions(&frame)?;
+        match self.storage() {
+            GeometryArrayStorage::Packed(
+                PackedStorage::Points { .. } | PackedStorage::Lines { .. },
+            ) => {
+                if input == RegionInput::Reinterpret {
+                    for row in self.row_operation().present_rows() {
+                        admission
+                            .check_input(input, row.row())
+                            .map_err(|error| (row.logical(), error))?;
+                    }
+                }
+                Ok(self.retag_frame(frame))
+            },
+            GeometryArrayStorage::Packed(PackedStorage::Polygons {
+                coords,
+                ring_offsets,
+                polygon_offsets,
+                row_map: RowSelection::Identity,
+                regions: PolygonRegions::Planar,
+            }) => {
+                let mut sides = Vec::with_capacity(ring_offsets.len().saturating_sub(1));
+                for row in self.row_operation().present_rows() {
+                    admission
+                        .check_input(input, row.row())
+                        .map_err(|error| (row.logical(), error))?;
+                    row.row()
+                        .try_with_shape(|shape| {
+                            if let Shape::Polygon(polygon) = shape {
+                                admission.append_sides(polygon, &mut sides)?;
+                            }
+                            Ok::<_, crate::error::Error>(())
+                        })
+                        .map_err(|error| (row.logical(), error))?;
+                }
+                let regions = PolygonRegions::try_surface(
+                    vec![false; self.len()],
+                    sides,
+                    coords.axes(),
+                    ring_offsets,
+                    polygon_offsets,
+                )?;
+                let storage = PackedStorage::Polygons {
+                    coords: Arc::clone(coords),
+                    ring_offsets: ring_offsets.clone(),
+                    polygon_offsets: polygon_offsets.clone(),
+                    row_map: RowSelection::Identity,
+                    regions,
+                };
+                Ok(Self::from_result_storage(
+                    Arc::new(GeometryArrayStorage::Packed(storage)),
+                    frame,
+                    self.missing().cloned(),
+                    StorageLayout::LogicalRows,
+                    ComputedCaches::fresh(),
+                )?)
+            },
+            GeometryArrayStorage::Packed(PackedStorage::Polygons { .. })
+            | GeometryArrayStorage::Mixed(_) => {
+                let mapped = self.map_shapes_native_indexed(|shape, _| {
+                    admission.check_input(input, ShapeRow::Shape(shape))?;
+                    admission.admit(shape)
+                })?;
+                Ok(mapped.retag_frame(frame))
+            },
+        }
     }
 
     /// Wrap plain shapes as `Mixed` storage with an explicit array frame.

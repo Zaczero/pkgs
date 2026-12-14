@@ -11,10 +11,10 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 
+use crate::geometry::GeometryKind;
 use crate::geometry::space::{
-    GeometryModel, SmallerRegionAdmission, WireConvention, admit_postgis_geography_shape,
+    GeometryModel, RegionInput, WireConvention, admit_postgis_geography_shape,
 };
-use crate::geometry::{GeometryKind, Shape};
 use crate::py::arrow_c::AdmittedArrowSchema;
 use crate::py::arrow_c::table::ArrowStream;
 use crate::py::arrow_c::values::{OwnedArrowArray, snapshot_arrow_array_data_from_callable};
@@ -147,27 +147,6 @@ fn apply_model_to_array(array: PyGeometryArray, model: GeometryModel) -> PyResul
     Ok(array.retag_frame(target))
 }
 
-fn select_smaller_shape(shape: &Shape, target: &Space) -> crate::error::Result<Shape> {
-    let mut scratch = crate::dispatch::MetricScratch::default();
-    let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
-        .resolve_topology_ctx(target, &mut scratch)?;
-    let frame = match domain {
-        crate::geometry::TopologyDomain::Chart(frame)
-        | crate::geometry::TopologyDomain::Spherical(frame) => frame,
-        crate::geometry::TopologyDomain::Cartesian => {
-            return Err(crate::geometry::GeometryErrorKind::message(
-                "the smaller ring convention requires a geographic model",
-            ));
-        },
-    };
-    let metric = metric.geographic_chart_metric()?.ok_or_else(|| {
-        crate::geometry::GeometryErrorKind::message(
-            "the smaller ring convention requires a geographic CRS metric",
-        )
-    })?;
-    SmallerRegionAdmission::new(target.model(), frame, metric).admit(shape)
-}
-
 fn postgis_geography_frame(
     target: &Space,
 ) -> crate::error::Result<crate::geographic::GeographicFrame> {
@@ -197,8 +176,7 @@ fn apply_wire_convention_to_scalar(
     let target = Space::new(geometry.frame.frame().clone(), model)?;
     match convention {
         Some(WireConvention::Smaller) => {
-            let shape = select_smaller_shape(geometry.shape.shape(), &target)?;
-            Ok(PyGeometry::with_frame(shape, target))
+            Ok(geometry.with_smaller_regions(target, RegionInput::Wire)?)
         },
         Some(WireConvention::PostgisGeography) => {
             let shape = admit_postgis_geography_shape(
@@ -239,42 +217,13 @@ pub(crate) fn apply_wire_convention_to_array(
     {
         return Ok(array.retag_frame(target));
     }
-    let source = array;
-    let target_for_mapping = target.clone();
-    let mapped =
-        py.detach(
-            move || match convention.expect("the non-left convention was admitted above") {
-                WireConvention::Smaller => {
-                    let mut scratch = crate::dispatch::MetricScratch::default();
-                    let (domain, metric) = crate::dispatch::MetricResolver::GeographicCarry
-                        .resolve_topology_ctx(&target_for_mapping, &mut scratch)?;
-                    let frame = match domain {
-                        crate::geometry::TopologyDomain::Chart(frame)
-                        | crate::geometry::TopologyDomain::Spherical(frame) => frame,
-                        crate::geometry::TopologyDomain::Cartesian => {
-                            return Err(crate::geometry::GeometryErrorKind::message(
-                                "the smaller ring convention requires a geographic model",
-                            )
-                            .into());
-                        },
-                    };
-                    let metric = metric.geographic_chart_metric()?.ok_or_else(|| {
-                        crate::geometry::GeometryErrorKind::message(
-                            "the smaller ring convention requires a geographic CRS metric",
-                        )
-                    })?;
-                    let mut admission = SmallerRegionAdmission::new(model, frame, metric);
-                    source.map_shapes_native_indexed(|shape, _| admission.admit(shape))
-                },
-                WireConvention::PostgisGeography => {
-                    let frame = postgis_geography_frame(&target_for_mapping)?;
-                    source.map_shapes_native_indexed(|shape, _| {
-                        admit_postgis_geography_shape(shape, frame)
-                    })
-                },
-                WireConvention::Left => unreachable!("left uses coordinate-source admission above"),
-            },
-        )?;
+    if convention == Some(WireConvention::Smaller) {
+        return Ok(py.detach(|| array.with_smaller_regions(target, RegionInput::Wire))?);
+    }
+    let mapped = py.detach(|| {
+        let frame = postgis_geography_frame(&target)?;
+        array.map_shapes_native_indexed(|shape, _| admit_postgis_geography_shape(shape, frame))
+    })?;
     Ok(mapped.retag_frame(target))
 }
 

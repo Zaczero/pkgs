@@ -1316,6 +1316,44 @@ fn append_restricted_guards<Accounts: RegionAccounts>(
     }
     let mut pending = Vec::new();
     for (side, ports) in sides.iter().enumerate() {
+        if side & 1 != 0
+            && let (Some(&(_, first)), Some(&(_, last))) = (ports.first(), ports.last())
+            && same_topological_coordinate(first.y.abs(), source.frame().pole())
+        {
+            // A pole is one site in the closed proof, but each incident leg
+            // brings its own longitude to the opened chart. Split the literal
+            // guard at ALL these ports, not just the contact's nominal one.
+            for &(port, point) in ports {
+                sites.intern(mapped, origins, port, point, false)?;
+            }
+            let mut nodes = Vec::new();
+            for (node, row) in sites.rows.iter().enumerate() {
+                let point = row.site.point;
+                if same_topological_coordinate(point.y, first.y)
+                    && (first.x..=last.x).contains(&point.x)
+                {
+                    nodes.push(u32::try_from(node).map_err(|_| ResourceError::SizeOverflow)?);
+                }
+            }
+            nodes.sort_unstable_by(|&a, &b| {
+                sites
+                    .row(a)
+                    .site
+                    .point
+                    .x
+                    .total_cmp(&sites.row(b).site.point.x)
+            });
+            // All midpoints on this wall are the same spherical point; none
+            // can identify an incident sector. Every bounded face must have a
+            // nonpolar side, whose directed ancestry WindowLabels verifies.
+            inputs.extend(nodes.array_windows::<2>().map(|&nodes| StagedInput {
+                nodes,
+                native: None,
+                faces: [None; 2],
+                selected: false,
+            }));
+            continue;
+        }
         for pair in ports.array_windows::<2>() {
             let mut nodes = [0; 2];
             for (output, &(port, point)) in nodes.iter_mut().zip(pair) {
@@ -1480,12 +1518,17 @@ fn suppress_absorbed_banks(
     let mut isolated = BTreeMap::<usize, usize>::new();
     for (node, local) in local.into_iter().enumerate() {
         let site = sewn_site(cells, sites, node);
-        if local || !selection.node_selected(node) || !is_seam(site.point) {
+        if local || !selection.node_selected(node) {
             continue;
         }
         if covered.contains(&site.physical) {
             selection.set_node(node, false);
-        } else if let Some(previous) = isolated.get_mut(&site.physical) {
+            continue;
+        }
+        if !is_seam(site.point) {
+            continue;
+        }
+        if let Some(previous) = isolated.get_mut(&site.physical) {
             let positive = super::first_source_longitude(
                 source.source_catalog(),
                 &site.requests.requests,

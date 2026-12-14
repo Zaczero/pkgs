@@ -3,13 +3,13 @@
 use pyo3::types::PyDict;
 
 use crate::geometry::SpaceShapeTransform;
-use crate::geometry::space::GeometryModel;
+use crate::geometry::space::{GeometryModel, RegionInput};
 use crate::py::classes::geometry_methods::{
     Bound, CRSError, PyAny, PyGeometry, PyResult, Python, Typed, pymethods,
 };
 use crate::py::crs::drain_accuracy_warning;
 use crate::py::replace::{reject_unknown_kwargs, replace_space};
-use crate::py::space::PySpace;
+use crate::py::space::{PySpace, selects_smaller_interior};
 use crate::{PyCrs, TransformOptionArgs, crs, crs_arc};
 
 pub(crate) fn parse_shape_transform_controls(
@@ -89,7 +89,7 @@ impl PyGeometry {
     /// Coordinates, axes and geometry kind are preserved. The new model changes
     /// their geometric meaning; this does not promise whole-geometry validity.
     /// Interpretation-dependent computational products are acquired afresh.
-    /// Planar polygon rings first entering a geographic model select their left
+    /// By default, Planar rings entering a geographic model select their left
     /// side. Existing geographic polygons retain their selected sides when
     /// switching between Chart and Spherical edges. A Planar target drops
     /// selected-side metadata only when each shell and hole selects its bounded
@@ -104,6 +104,13 @@ impl PyGeometry {
     ///     Allow replacing a present, different CRS or epoch. Attaching, clearing
     ///     and restating metadata, or changing only the model, need no flag.
     ///
+    /// interior : {"left", "smaller"}, optional
+    ///     Only when reinterpreting Planar coordinates in Chart or Spherical
+    ///     Space. By default the interior lies to the left of each ring.
+    ///     Use ``"smaller"`` for unoriented input: select the smaller shell
+    ///     and exclude the smaller side of each hole. Hemisphere ties are
+    ///     independent of traversal direction. This does not repair invalid rings.
+    ///
     /// Returns
     /// -------
     /// Geometry
@@ -111,6 +118,8 @@ impl PyGeometry {
     ///
     /// Raises
     /// ------
+    /// InvalidGeometryError
+    ///     If ``interior="smaller"`` cannot rank an invalid geographic ring.
     /// CRSError
     ///     If a present CRS or epoch would change without ``overwrite=True``.
     /// GeometryError
@@ -128,13 +137,25 @@ impl PyGeometry {
     /// >>> import gometry as gm
     /// >>> gm.Point(1, 2).with_space(gm.Space(crs=4326)).crs
     /// CRS("EPSG:4326")
-    #[pyo3(signature = (space, *, overwrite = false))]
-    pub fn with_space(&self, space: &PySpace, overwrite: bool) -> PyResult<Typed> {
+    #[pyo3(signature = (space, *, overwrite = false, interior = None))]
+    pub fn with_space(
+        &self,
+        py: Python<'_>,
+        space: &PySpace,
+        overwrite: bool,
+        interior: Option<&str>,
+    ) -> PyResult<Typed> {
         self.frame
             .frame()
             .check_retag(space.value.frame(), overwrite)?;
+        let smaller = selects_smaller_interior(&self.frame, &space.value, interior)?;
         if self.frame == space.value {
             return Ok(Typed(self.clone()));
+        }
+        if smaller {
+            return Ok(Typed(py.detach(|| {
+                self.with_smaller_regions(space.value.clone(), RegionInput::Reinterpret)
+            })?));
         }
         Ok(Typed(self.retag_admitted_space(space.value.clone())?))
     }
@@ -169,8 +190,9 @@ impl PyGeometry {
     ///     Use only the single best operation; no fallback.
     ///
     /// force_over : bool, default False
-    ///     Preserve coordinates on the source side of the antimeridian instead
-    ///     of wrapping them into ``[-180, 180]``.
+    ///     Disable longitude wrapping in the coordinate operation. By default
+    ///     a computed longitude may use -180 instead of +180, even between
+    ///     equivalent CRS definitions. This does not select a geometry model.
     ///
     /// tolerance : float, optional
     ///     Nonnegative target-space error target for representing transformed
@@ -301,8 +323,9 @@ impl PyGeometry {
     ///     Use only the single best operation; no fallback.
     ///
     /// force_over : bool, default False
-    ///     Preserve coordinates on the source side of the antimeridian instead
-    ///     of wrapping them into ``[-180, 180]``.
+    ///     Disable longitude wrapping in the coordinate operation. By default
+    ///     a computed longitude may use -180 instead of +180, even between
+    ///     equivalent CRS definitions. This does not select a geometry model.
     ///
     /// Returns
     /// -------

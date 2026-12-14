@@ -5068,6 +5068,34 @@ fn closed_cartesian_support(
     ))
 }
 
+/// A whole spherical selection already confined to an ordinary chart needs
+/// neither a world rectangle nor a second source drawing. Use the same held
+/// request and sampler proof as regional admission, not vertex bounds.
+pub(super) fn try_uncut_spherical_identity<'map, 'request>(
+    source: &Arc<RetainedSphericalSource>,
+    axes: CoordinateAxes,
+    coordinates: &'map SpaceCoordinateRequest<'request>,
+    field_demand: FieldDemand,
+) -> Result<Option<RegionSourceSeed<'map, 'request, Arc<RetainedSphericalSource>>>> {
+    debug_assert!(coordinates.is_literal_cartesian_identity());
+    let mut seed = spherical_seed(Arc::clone(source), axes, coordinates, field_demand)?;
+    let RequestedAdmission::Deferred(obligations) = &seed.admission else {
+        unreachable!("an uncut spherical seed retains its admission obligations");
+    };
+    let admission = match obligations.try_regular(&seed.complex, &seed.layout, coordinates)? {
+        Some(admission) => admission,
+        None if source.inside_rounded_chart_limits()? => {
+            let orientation = source.sources().spherical_frame().orientation();
+            TargetAdmission::RegionalPlane {
+                reverse_native: orientation.longitude_east() != orientation.latitude_north(),
+            }
+        },
+        None => return Ok(None),
+    };
+    seed.admission = RequestedAdmission::Known(admission);
+    Ok(Some(seed))
+}
+
 /// Retain a spherical source without imposing a global computational map wall.
 ///
 /// Both geographic and planar consumers discharge the same source obligations.
@@ -5079,6 +5107,15 @@ pub(super) fn select_spherical_source<'map, 'request>(
     coordinates: &'map SpaceCoordinateRequest<'request>,
     field_demand: FieldDemand,
 ) -> Result<SelectedRegionSource<'map, 'request>> {
+    spherical_seed(source, axes, coordinates, field_demand).map(SelectedRegionSource::Spherical)
+}
+
+fn spherical_seed<'map, 'request>(
+    source: Arc<RetainedSphericalSource>,
+    axes: CoordinateAxes,
+    coordinates: &'map SpaceCoordinateRequest<'request>,
+    field_demand: FieldDemand,
+) -> Result<RegionSourceSeed<'map, 'request, Arc<RetainedSphericalSource>>> {
     let selection = source.row_support().scope(None).selection();
     let obligations =
         SourceObligations::new(&OriginalSource::Spherical(Arc::clone(&source)), selection)?;
@@ -5098,7 +5135,6 @@ pub(super) fn select_spherical_source<'map, 'request>(
         coordinates,
         field_demand,
     )
-    .map(SelectedRegionSource::Spherical)
 }
 
 /// Keep whole line and point support on the original Chart quotient when the

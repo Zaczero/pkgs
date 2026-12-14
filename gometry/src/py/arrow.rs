@@ -19,7 +19,7 @@ use crate::py::arrow_c::{
 };
 use crate::py::functions::{apply_wire_convention_to_array, import_context};
 use crate::py::geoarrow::GeometryEncoding;
-use crate::py::space::PySpace;
+use crate::py::space::{PySpace, parse_interior};
 use crate::py::wire_crs::{InputNamespace, SridFrameAdmission};
 use crate::py::{arrow_c, errors, wire_crs};
 use crate::{PyGeometryArray, crs_arc};
@@ -48,16 +48,7 @@ impl ArrowSourceContext {
     ) -> PyResult<Self> {
         let explicit_model = model.is_some();
         let context = import_context(crs, epoch, model, space, None)?;
-        let interior = match interior {
-            None => None,
-            Some("left") => Some(WireConvention::Left),
-            Some("smaller") => Some(WireConvention::Smaller),
-            Some(_) => {
-                return Err(errors::GeometryError::new_err(
-                    "interior must be 'left' or 'smaller'",
-                ));
-            },
-        };
+        let interior = parse_interior(interior)?;
         Ok(space.map_or_else(
             || Self::Hints {
                 crs: context.crs,

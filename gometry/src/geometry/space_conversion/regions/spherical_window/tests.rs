@@ -107,6 +107,49 @@ fn current_window_union_keeps_disjoint_runs_without_internal_guard_cuts() {
 
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot execute native spherical construction")]
+fn polar_closure_uses_only_the_sector_between_native_legs() {
+    use crate::geometry::Shape;
+    use crate::geometry::types::SurfaceSide;
+
+    let Shape::Polygon(polygon) =
+        crate::io::parse_wkt("POLYGON ((-60 80,60 80,150 90,-60 80))").unwrap()
+    else {
+        unreachable!("the polar sector is a polygon");
+    };
+    let input = Shape::Polygon(polygon.with_surface_sides(vec![SurfaceSide::Left]).unwrap());
+    let original =
+        Arc::new(RetainedSphericalSource::build(&[input], GeographicFrame::crs84(), None).unwrap());
+    let view = SphericalWindowSource::build(
+        original,
+        &[Bounds::new_raw(-180.0, -90.0, 180.0, 90.0)],
+        CoordinateAxes::XY,
+        &SourceArcContext::<GeodesicMetric>::cartesian(),
+        &ConversionPrecision::Metric {
+            tolerance: 0.01,
+            metric: crate::crs::ResolvedMetric::COORDINATE,
+        },
+        &mut ExpansionBudget::new("polar sector", "native window"),
+    )
+    .unwrap();
+    let layout = view.selected_layout();
+    assert!(layout.points.is_empty() && layout.lines.is_empty());
+    let ArealLayout::Boundaries(walks) = layout.areal else {
+        panic!("a bounded sector retains its directed boundary");
+    };
+    let mut polar = walks
+        .iter()
+        .flat_map(|(_, walk)| walk.nodes(&view))
+        .map(|node| view.site(node).point)
+        .filter(|point| same_topological_coordinate(point.y, 90.0))
+        .map(|point| point.x)
+        .collect::<Vec<_>>();
+    polar.sort_unstable_by(f64::total_cmp);
+    assert_eq!(polar.first(), Some(&-60.0));
+    assert_eq!(polar.last(), Some(&60.0));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute native spherical construction")]
 fn an_interior_pole_is_a_transparent_cut_with_its_actual_semantic_carrier() {
     let input = crate::io::parse_wkt("LINESTRING(0 70,180 80)").unwrap();
     let original =

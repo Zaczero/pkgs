@@ -819,6 +819,9 @@ impl PyGeometryArray {
     }
     /// Element-wise antimeridian-crossing test.
     ///
+    /// Tests the paths represented in the array's Space, not the size of the
+    /// longitude jumps in the input. See ``Geometry.crosses_antimeridian``.
+    ///
     /// Returns
     /// -------
     /// numpy.ndarray
@@ -827,8 +830,8 @@ impl PyGeometryArray {
     /// Raises
     /// ------
     /// CRSError
-    ///     If the CRS is projected (a geographic CRS or CRS-free lon/lat is
-    ///     required).
+    ///     If the CRS is missing or is not geographic, even for an all-missing
+    ///     array.
     #[getter]
     pub fn crosses_antimeridian(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         unary::crosses_antimeridian_array(py, self)

@@ -7,7 +7,7 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyType};
 
-use crate::geometry::space::{GeometryModel, Space, SpaceRequest};
+use crate::geometry::space::{GeometryModel, Space, SpaceRequest, WireConvention};
 use crate::py::crs::PyCrs;
 use crate::py::errors::GeometryError;
 use crate::{Frame, coordinate_epoch_option, parse_crs};
@@ -29,6 +29,36 @@ impl From<Option<&PySpace>> for SpaceRequest {
     fn from(space: Option<&PySpace>) -> Self {
         Self::from(space.map(|space| &space.value))
     }
+}
+
+/// Unlike a WKT/WKB convention, an interior choice never implies a CRS or model.
+pub(crate) fn parse_interior(value: Option<&str>) -> PyResult<Option<WireConvention>> {
+    match value {
+        None => Ok(None),
+        Some("left") => Ok(Some(WireConvention::Left)),
+        Some("smaller") => Ok(Some(WireConvention::Smaller)),
+        Some(_) => Err(GeometryError::new_err(
+            "interior must be 'left' or 'smaller'",
+        )),
+    }
+}
+
+/// Selection is a one-time interpretation of coordinate-only regions. A
+/// geographic source already has selected sides, even after reversal.
+pub(crate) fn selects_smaller_interior(
+    source: &Space,
+    target: &Space,
+    interior: Option<&str>,
+) -> PyResult<bool> {
+    let Some(choice) = parse_interior(interior)? else {
+        return Ok(false);
+    };
+    if source.model() != GeometryModel::Planar || target.model() == GeometryModel::Planar {
+        return Err(GeometryError::new_err(
+            "interior requires a Planar source and a Chart or Spherical target",
+        ));
+    }
+    Ok(choice == WireConvention::Smaller)
 }
 
 pub(crate) fn parse_model(name: &str) -> PyResult<GeometryModel> {

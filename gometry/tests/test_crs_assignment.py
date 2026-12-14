@@ -4,6 +4,7 @@ runtime config, cache info, and the PROJ authority metadata surface.
 
 import json
 import math
+from typing import Literal
 
 import gometry as gm
 import numpy as np
@@ -170,6 +171,204 @@ def test_with_space_assigns_clears_and_guards_epoch_retag() -> None:
     assert [item.epoch for item in array] == [2015.0, 2015.0]
     assert array.with_space(array.space.__replace__(epoch=None)).epoch is None
     assert array.epoch == 2015.0
+
+
+def _raw_seam_strip() -> gm.Polygon:
+    # In a short longitude lift the asymmetric shell is clockwise and the
+    # crossing hole is counterclockwise. Neither directed choice is smaller.
+    return gm.Polygon(
+        [
+            (168, 8, 1, 11),
+            (169, 24, 2, 12),
+            (-170, 25, 3, 13),
+            (-167, 9, 4, 14),
+            (168, 8, 1, 11),
+        ],
+        [
+            [
+                (176, 12, 5, 15),
+                (-175, 13, 6, 16),
+                (-176, 19, 7, 17),
+                (177, 18, 8, 18),
+                (176, 12, 5, 15),
+            ]
+        ],
+        space=gm.Space(crs=4326),
+    )
+
+
+def _assert_seam_strip_region(strip: gm.Polygon, target: gm.Space) -> None:
+    assert strip.space == target
+    assert strip.is_valid
+    for longitude in (171, -172):
+        assert gm.covers(strip, gm.Point(longitude, 16, space=target))
+    # Both banks of the hole and a point away from the seam are excluded.
+    for longitude in (179, -178, 0):
+        assert not gm.covers(strip, gm.Point(longitude, 15, space=target))
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_with_space_selects_smaller_shell_and_hole_without_moving_records(
+    model: Literal['chart', 'spherical'],
+) -> None:
+    source = _raw_seam_strip()
+    target = gm.Space(crs=4326, model=model, epoch=2020.0)
+    strip = source.with_space(target, interior='smaller')
+    assert isinstance(strip, gm.Polygon)
+    assert strip.coordinate_axes == 'XYZM'
+    assert strip.coords.to_nested() == source.coords.to_nested()
+    assert source.space == gm.Space(crs=4326)
+    _assert_seam_strip_region(strip, target)
+
+    other = target.__replace__(model='spherical' if model == 'chart' else 'chart')
+    _assert_seam_strip_region(strip.with_space(other, interior=None), other)
+    _assert_seam_strip_region(gm.GeometryArray([strip]).with_space(other)[0], other)
+
+
+def test_with_space_selects_smaller_regions_in_nullable_and_gathered_rows() -> None:
+    strip = _raw_seam_strip()
+    target = strip.space.__replace__(model='chart')
+    elsewhere = gm.Polygon(
+        [(1, 2, 1, 2), (1, 4, 3, 4), (3, 4, 5, 6), (3, 2, 7, 8), (1, 2, 1, 2)],
+        space=strip.space,
+    )
+    rows = gm.GeometryArray([strip, None, elsewhere])
+    for source in (rows, rows[[2, 1, 0, 2]]):
+        result = source.with_space(target, interior='smaller')
+        assert result.space == target
+        assert result.is_missing.tolist() == source.is_missing.tolist()
+        for before, after in zip(source, result, strict=True):
+            if before is None:
+                assert after is None
+                continue
+            assert isinstance(after, gm.Polygon)
+            assert after.coords.to_nested() == before.coords.to_nested()
+            if before == strip:
+                _assert_seam_strip_region(after, target)
+            else:
+                assert gm.covers(after, gm.Point(2, 3, space=target))
+                assert not gm.covers(after, gm.Point(0, 0, space=target))
+
+    missing = gm.GeometryArray([None, None], space=strip.space).with_space(
+        target, interior='smaller'
+    )
+    assert missing.space == target
+    assert list(missing) == [None, None]
+
+
+def test_with_space_selects_smaller_regions_in_mixed_rows_and_collections() -> None:
+    strip = _raw_seam_strip()
+    target = strip.space.__replace__(model='spherical')
+    point = gm.Point(7, 31, z=2, m=3, space=strip.space)
+    collection = gm.GeometryCollection([point, strip])
+    result = gm.GeometryArray([None, point, collection]).with_space(
+        target, interior='smaller'
+    )
+    assert result.space == target
+    assert result[0] is None
+    expected_point = point.with_space(target, interior='smaller')
+    assert expected_point.coords.to_nested() == point.coords.to_nested()
+    assert result[1] == expected_point
+    converted = result[2]
+    assert isinstance(converted, gm.GeometryCollection)
+    assert len(converted) == 2
+    assert converted[0] == expected_point
+    member = converted[1]
+    assert isinstance(member, gm.Polygon)
+    assert member.coords.to_nested() == strip.coords.to_nested()
+    _assert_seam_strip_region(member, target)
+
+
+@pytest.mark.parametrize(
+    ('bad_ring', 'message'),
+    [
+        ([(0, 0), (1, 0), (0, 91), (0, 0)], 'invalid longitude/latitude'),
+        (
+            [(0, 0), (20, 20), (0, 20), (20, 0), (0, 0)],
+            'requires valid geographic ring regions',
+        ),
+    ],
+    ids=['domain', 'smaller-region'],
+)
+def test_with_space_reports_smaller_interior_failure_in_selected_logical_row(
+    bad_ring: list[tuple[int, int]], message: str
+) -> None:
+    planar = gm.Space(crs=4326)
+    target = planar.__replace__(model='spherical')
+    invalid = gm.Polygon(bad_ring, space=planar)
+    valid = gm.box(1, 1, 2, 2, space=planar)
+    rows = gm.GeometryArray([invalid, valid, None])
+    with pytest.raises(gm.InvalidGeometryError, match=message):
+        invalid.with_space(target, interior='smaller')
+    with pytest.raises(gm.InvalidGeometryError, match=message) as error:
+        rows[[2, 1, 0]].with_space(target, interior='smaller')
+    assert 'while processing array element 2' in error.value.__notes__
+    selected = rows[[2, 1]].with_space(target, interior='smaller')
+    assert selected.is_missing.tolist() == [True, False]
+
+
+@pytest.mark.parametrize('bad_coordinate', [gm.box(0, 89, 1, 91), gm.Point(1, 92)])
+def test_smaller_admission_reports_first_failure_across_checks(
+    bad_coordinate: gm.Geometry,
+) -> None:
+    invalid_ring = gm.Polygon([(0, 0), (2, 2), (2, 0), (0, 2)])
+    target = gm.Space(crs=4326, model='chart')
+    dense = gm.GeometryArray([invalid_ring, bad_coordinate])
+    for arr in (dense, dense[[0, 1, 0]]):
+        with pytest.raises(
+            gm.InvalidGeometryError, match='valid geographic ring'
+        ) as error:
+            arr.with_space(target, interior='smaller')
+        assert 'while processing array element 0' in error.value.__notes__
+    with pytest.raises(gm.InvalidGeometryError, match='longitude/latitude') as error:
+        dense[[1, 0]].with_space(target, interior='smaller')
+    assert 'while processing array element 0' in error.value.__notes__
+
+
+def test_smaller_retag_validates_non_polygons_without_changing_wire_admission() -> None:
+    target = gm.Space(crs=4326, model='spherical')
+    # The wire convention selects polygon sides, not coordinate validity.
+    wire = gm.from_wkt(['POINT (0 91)'], space=target, convention='smaller')
+    assert not wire[0].is_valid
+    with pytest.raises(gm.InvalidGeometryError, match='longitude/latitude'):
+        gm.points([0.0], [91.0]).with_space(target, interior='smaller')
+    with pytest.raises(gm.GeometryError, match='antipodal'):
+        gm.GeometryArray([gm.LineString([(0, 0), (180, 0)])]).with_space(
+            target, interior='smaller'
+        )
+
+
+def test_with_space_explicit_left_keeps_the_directed_default() -> None:
+    planar = gm.Space(crs=4326)
+    target = planar.__replace__(model='chart')
+    source = gm.Polygon([(0, 0), (0, 3), (2, 3), (2, 0), (0, 0)], space=planar)
+    outside = gm.Point(12, 12, space=target)
+    inside = gm.Point(1, 1, space=target)
+    for result in (
+        source.with_space(target),
+        source.with_space(target, interior='left'),
+        gm.GeometryArray([source]).with_space(target, interior='left')[0],
+    ):
+        assert gm.covers(result, outside)
+        assert not gm.covers(result, inside)
+
+
+@pytest.mark.parametrize('interior', ['left', 'smaller'])
+def test_with_space_rejects_explicit_interior_outside_planar_to_geographic(
+    interior: Literal['left', 'smaller'],
+) -> None:
+    planar = gm.Space(crs=4326)
+    chart = planar.__replace__(model='chart')
+    spherical = planar.__replace__(model='spherical')
+    source = _raw_seam_strip()
+    admitted = source.with_space(chart, interior='smaller')
+    for value, target in ((source, planar), (admitted, chart), (admitted, spherical)):
+        with pytest.raises(gm.GeometryError, match='requires a Planar source'):
+            value.with_space(target, overwrite=True, interior=interior)
+        with pytest.raises(gm.GeometryError, match='requires a Planar source'):
+            gm.GeometryArray([value]).with_space(
+                target, overwrite=True, interior=interior
+            )
 
 
 def test_with_space_planar_admission_tracks_selected_polygon_regions() -> None:

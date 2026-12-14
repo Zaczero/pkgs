@@ -82,8 +82,35 @@ struct WindowBand {
 
 impl WindowBand {
     fn new(source: &RetainedSphericalSource, bounds: Bounds) -> Result<Self> {
-        let predicates = source.cells.atlas.events().predicates();
         let frame = source.sources().spherical_frame();
+        Self::in_frame(source, frame, bounds)
+    }
+
+    /// The generated chart boundary is one physical meridian, not two stored
+    /// longitude samples. Express the half turn exactly even in a radian CRS;
+    /// native ±π records still use their own original angles, not this wall.
+    fn chart_cut(source: &RetainedSphericalSource) -> Result<Self> {
+        let frame = source.sources().spherical_frame();
+        let wall = GeographicFrame::try_new_with_orientation(
+            GeographicFrame::crs84().longitude().unit(),
+            frame.latitude_unit(),
+            frame.prime_meridian_radians(),
+            frame.orientation(),
+        )
+        .map_err(|error| GeometryErrorKind::message(error.to_string()))?;
+        Self::in_frame(
+            source,
+            wall,
+            Bounds::new_raw(-180.0, -frame.pole(), -180.0, frame.pole()),
+        )
+    }
+
+    fn in_frame(
+        source: &RetainedSphericalSource,
+        frame: GeographicFrame,
+        bounds: Bounds,
+    ) -> Result<Self> {
+        let predicates = source.cells.atlas.events().predicates();
         let equator = |x| predicates.original(frame, Point::new_raw_xy(x, 0.0));
         let latitude = |y| predicates.original(frame, Point::new_raw_xy(0.0, y));
         Ok(Self {
@@ -1033,22 +1060,71 @@ impl RetainedSphericalSource {
         })
     }
 
-    /// Visit original side contacts and report finite coincident intervals by
-    /// their two settled contact ordinals on the same piece and band.
-    pub(in crate::geometry) fn visit_window_band(
+    /// Visit the physical sides of a drawing window. The mask excludes
+    /// conditioning meridians, never the two literal roles of a chart cut.
+    pub(in crate::geometry) fn visit_drawing_window(
         &self,
         bounds: Bounds,
         mut visit_isolated: impl FnMut(u32, u8) -> Result<()>,
         mut visit_piece: impl FnMut(u32, &[(OriginalWindowSite, u8)], &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let band = WindowBand::new(self, bounds)?;
-        self.visit_band_isolated_contacts(&band, &mut visit_isolated)?;
+        let frame = self.sources().spherical_frame();
+        let seam = frame.longitude().half_period();
+        let mut visit = |band: WindowBand, mask| {
+            self.visit_window_band(&band, mask, &mut visit_isolated, &mut visit_piece)
+        };
+        if same_topological_coordinate(bounds.minx(), -seam)
+            && same_topological_coordinate(bounds.maxx(), seam)
+            && same_topological_coordinate(bounds.miny(), -frame.pole())
+            && same_topological_coordinate(bounds.maxy(), frame.pole())
+        {
+            return visit(WindowBand::chart_cut(self)?, 0b1111);
+        }
+        for (bank, mask) in self.window_banks(bounds) {
+            visit(WindowBand::new(self, bank)?, mask)?;
+        }
+        Ok(())
+    }
+
+    /// Report finite coincident intervals by their two settled contact
+    /// ordinals on the same piece and band.
+    fn visit_window_band(
+        &self,
+        band: &WindowBand,
+        mask: u8,
+        mut visit_isolated: impl FnMut(u32, u8) -> Result<()>,
+        mut visit_piece: impl FnMut(u32, &[(OriginalWindowSite, u8)], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_band_isolated_contacts(band, |node, sides| visit_isolated(node, sides & mask))?;
         for span in 0..self.computational_topology().span_count() {
             let dart = u32::try_from(span)
                 .ok()
                 .and_then(|span| span.checked_mul(2))
                 .ok_or(crate::error::ResourceError::SizeOverflow)?;
-            let BandContacts { points, coincident } = self.piece_band_contacts(dart, &band)?;
+            if band.singleton {
+                // Every finite side of this band lies in one meridian plane,
+                // including its polar endpoints. A minor arc consists of
+                // positive combinations of its end rays, so two equal strict
+                // signs exclude all contacts. Keep zero and opposite signs
+                // for exact endpoint, overlap and branch classification.
+                let atlas = &self.cells.atlas;
+                let side = |node| {
+                    atlas.events().predicates().orientation(
+                        Direction::Native([0.0, 0.0, 1.0]),
+                        Direction::Original(&band.meridians[0]),
+                        atlas.direction(node),
+                    )
+                };
+                let [first, last] = atlas.window_carrier(dart).0;
+                let sign = side(first)?;
+                if sign != ExactSign::Zero && sign == side(last)? {
+                    continue;
+                }
+            }
+            let BandContacts {
+                points,
+                mut coincident,
+            } = self.piece_band_contacts(dart, band)?;
             if points.is_empty() {
                 continue;
             }
@@ -1064,9 +1140,12 @@ impl RetainedSphericalSource {
                             unreachable!("window receipt is a port or a wall contact")
                         },
                     };
-                    (site, sides)
+                    (site, sides & mask)
                 })
                 .collect::<Vec<_>>();
+            for sides in &mut coincident {
+                *sides &= mask;
+            }
             visit_piece(dart, &points, &coincident)?;
         }
         Ok(())
@@ -1258,6 +1337,14 @@ impl RetainedSphericalSource {
             None => [None; 4],
         };
         for (side, cached) in prepared.into_iter().enumerate() {
+            // A singleton has one physical meridian with two side roles.
+            // Issue its roots once rather than proving two identical algebraic
+            // constructions equal. Coincident intervals need both roles too.
+            let wall_sides = match side {
+                0 if band.singleton => 0b0101,
+                2 if band.singleton => continue,
+                _ => 1 << side,
+            };
             let fresh;
             let roots = if let Some(roots) = cached {
                 roots
@@ -1266,7 +1353,7 @@ impl RetainedSphericalSource {
                 &fresh
             };
             let Some(roots) = roots else {
-                coincident_carriers |= 1 << side;
+                coincident_carriers |= wall_sides;
                 continue;
             };
             'roots: for bound in roots {
@@ -1274,7 +1361,7 @@ impl RetainedSphericalSource {
                     continue;
                 };
                 let sides = self.band_sides(band, bound, Some(side))?;
-                if sides & (1 << side) == 0 {
+                if sides & wall_sides == 0 {
                     continue;
                 }
                 // Four finite sides contribute at most two roots apiece. Settle
@@ -1867,6 +1954,63 @@ impl RetainedSphericalSource {
         }
     }
 
+    /// Certify an uncut principal chart when its displayed half period rounds
+    /// inward. In radians, for example, neither literal ±PI reaches the cut.
+    /// A closed Chart drawing would identify these distinct original rays.
+    pub(in crate::geometry) fn inside_rounded_chart_limits(&self) -> Result<bool> {
+        let sources = self.sources();
+        let frame = sources.spherical_frame();
+        let axis = frame.longitude();
+        if axis.unit().recognized_period().is_some() {
+            // Exact half turns are actual contacts, never interior sites.
+            return Ok(false);
+        }
+        let half = axis.half_period();
+        let inside = |x: f64, y: f64| x.abs() <= half && y.abs() < frame.pole();
+        if sources
+            .points
+            .iter()
+            .any(|site| !inside(site.point.x, site.point.y))
+        {
+            return Ok(false);
+        }
+        for path in &sources.paths {
+            let xs = path.coordinates.xs();
+            if xs
+                .iter()
+                .zip(path.coordinates.ys())
+                .any(|(&x, &y)| !inside(x, y))
+                || xs.array_windows::<2>().any(|&[a, b]| (a - b).abs() >= half)
+            {
+                return Ok(false);
+            }
+        }
+        // Confirm that the displayed positive limit lies strictly before
+        // the physical half turn, accounting for the axis and prime meridian.
+        let predicates = self.cells.atlas.events().predicates();
+        let prime = predicates.original(frame, Point::new_raw_xy(0.0, 0.0))?;
+        let limit = predicates.original(frame, Point::new_raw_xy(half, 0.0))?;
+        let side = predicates.orientation(
+            Direction::Native([0.0, 0.0, 1.0]),
+            Direction::Original(&prime),
+            Direction::Original(&limit),
+        )?;
+        let expected = if frame.orientation().longitude_east() {
+            ExactSign::Positive
+        } else {
+            ExactSign::Negative
+        };
+        // Each minor arc now stays in its endpoints' longitude interval:
+        // its rays are positive combinations in an open half turn. The seam
+        // and poles form one connected set disjoint from all carriers. A pole
+        // test therefore also rules out selecting the exterior of a ring.
+        Ok(side == expected
+            && !self
+                .covered_poles()?
+                .into_iter()
+                .any(std::convert::identity))
+    }
+
     /// North and south pole membership in the original selected closed cells.
     pub(in crate::geometry) fn covered_poles(&self) -> Result<[bool; 2]> {
         use crate::geographic::GeodeticPole::{North, South};
@@ -2007,6 +2151,62 @@ mod tests {
             })
             .find(|&dart| atlas.window_carrier(dart).1 == Some(0))
             .expect("the authored arc lies in a single cube patch")
+    }
+
+    #[test]
+    fn chart_cut_separates_the_two_literal_radian_longitudes() -> Result<()> {
+        use std::f64::consts::PI;
+
+        let radians = crate::geographic::AngularFactor::try_new("radians", 1.0).unwrap();
+        let frame = GeographicFrame::try_new(radians, radians, 0.3).unwrap();
+        let line = crate::io::parse_wkt("LINESTRING (3 0.2, -3 0.2)")?;
+        let source = RetainedSphericalSource::build(&[line], frame, None)?;
+        let cut = WindowBand::chart_cut(&source)?;
+        let predicates = source.cells.atlas.events().predicates();
+        let side = |x| {
+            predicates.orientation(
+                Direction::Native([0.0, 0.0, 1.0]),
+                Direction::Original(&cut.meridians[0]),
+                Direction::Original(&predicates.original(frame, Point::new_raw_xy(x, 0.0))?),
+            )
+        };
+        // Binary64 PI is strictly less than a physical half turn. The two
+        // stored longitudes straddle the wall; neither is a contact with it.
+        assert_eq!(side(PI)?, ExactSign::Negative);
+        assert_eq!(side(-PI)?, ExactSign::Positive);
+        Ok(())
+    }
+
+    #[test]
+    fn chart_cut_retains_both_banks_at_crossings_and_along_the_seam() -> Result<()> {
+        let frame = GeographicFrame::crs84();
+        let crossing = crate::io::parse_wkt("LINESTRING (170 10, -170 20)")?;
+        let source = RetainedSphericalSource::build(&[crossing], frame, None)?;
+        let cut = WindowBand::chart_cut(&source)?;
+        let contacts = source.piece_band_contacts(only_carrier(&source), &cut)?;
+        assert!(matches!(contacts.points.as_slice(), [(
+            AtlasBound::Wall(_),
+            0b0101
+        )]));
+        assert!(contacts.coincident.is_empty());
+
+        let seam = crate::io::parse_wkt("LINESTRING (180 10, -180 20)")?;
+        let source = RetainedSphericalSource::build(&[seam], frame, None)?;
+        let cut = WindowBand::chart_cut(&source)?;
+        let dart = only_carrier(&source);
+        for traversal in [dart, dart ^ 1] {
+            let contacts = source.piece_band_contacts(traversal, &cut)?;
+            assert!(matches!(contacts.points.as_slice(), [
+                (AtlasBound::Port(_), 0b0101),
+                (AtlasBound::Port(_), 0b0101)
+            ]));
+            assert_eq!(contacts.coincident, [0b0101]);
+        }
+        let opposite = WindowBand::new(&source, Bounds::new_raw(-0.0, -90.0, 0.0, 90.0))?;
+        let excluded = source.piece_band_contacts(dart, &opposite)?;
+        assert!(excluded.points.is_empty());
+        assert!(excluded.coincident.is_empty());
+        Ok(())
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::DistanceUnit;
 use crate::broadcast::resolve_selected_metric_at;
 use crate::crs::frame::Crs;
 use crate::crs::{self, MetricModel, ResolvedMetric};
-use crate::geometry::space::Space;
+use crate::geometry::space::{SmallerRegionAdmission, Space};
 use crate::geometry::{FrameDependentCachePair, TopologyDomain};
 #[cfg(test)]
 use crate::test_support::binary_dispatch_counters::metric_context_acquisition;
@@ -201,6 +201,30 @@ pub(crate) struct MetricScratch {
 }
 
 impl MetricScratch {
+    /// Rank coordinate-only rings using the target frame and its own ellipsoid.
+    /// Wire readers and explicit reinterpretation must make the same side choice.
+    pub(crate) fn smaller_regions(
+        &mut self,
+        target: &Space,
+    ) -> crate::error::Result<SmallerRegionAdmission<'_, crs::GeodesicMetric>> {
+        let (domain, metric) =
+            MetricResolver::GeographicCarry.resolve_topology_ctx(target, self)?;
+        let frame = match domain {
+            TopologyDomain::Chart(frame) | TopologyDomain::Spherical(frame) => frame,
+            TopologyDomain::Cartesian => {
+                return Err(crate::geometry::GeometryErrorKind::message(
+                    "the smaller ring convention requires a geographic model",
+                ));
+            },
+        };
+        let metric = metric.geographic_chart_metric()?.ok_or_else(|| {
+            crate::geometry::GeometryErrorKind::message(
+                "the smaller ring convention requires a geographic CRS metric",
+            )
+        })?;
+        Ok(SmallerRegionAdmission::new(target.model(), frame, metric))
+    }
+
     fn clear(&mut self) {
         self.metric.take();
         self.unit_metric.take();

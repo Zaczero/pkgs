@@ -63,6 +63,29 @@ for boundary in (ring, ring[::-1]):
     print("north, south:", gm.contains(region, north), gm.contains(region, south))
 ```
 
+### Unoriented polygon input
+
+If the producer guarantees a **smaller-than-hemisphere** footprint but not a
+ring direction, use `interior="smaller"` when assigning geographic meaning to
+Planar coordinates. This works on both geometries and arrays. It selects the
+smaller shell and excludes the smaller side of each hole. No WKT round trip or
+manual winding test is needed.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+raw = gm.Polygon([(179, 30), (179, 50), (-179, 50), (-179, 30)])
+strip = raw.with_space(gm.Space(crs=4326, model="chart"), interior="smaller")
+print(strip.to_space(gm.Space(crs=4326)).geometry_type)
+```
+
+Use this choice only on **uncut** coordinates. A literal world extent, an
+already cut polar footprint, or a polygon covering most of Earth can have a
+perfectly intentional larger interior. Keep the Planar drawing for literal
+segments. A geographic value already has selected sides: later `with_space`
+calls preserve them and reject another `interior` choice. The default on
+first interpretation is `"left"`, not `"smaller"`.
+
 ## Crossing the antimeridian
 
 When a Chart geometry's longitude interval crosses the seam, its
@@ -77,7 +100,7 @@ a new Space with `with_space` would keep the raw coordinates and change the
 path instead. [Geographic buffers and offsets](constructive.md#geographic-buffers-and-offsets)
 can operate directly in the source Space.
 
-A seam cut inserts a crossing on the straight edge in the unwrapped chart.
+For Chart paths, a seam cut inserts a crossing on the straight edge in the unwrapped chart.
 See [Z/M under operations](geometry.md#zm-under-operations) for how the crossing
 inherits ordinates from its source edge.
 
@@ -111,6 +134,36 @@ would turn a non-crossing edge into a seam-crossing edge. Geographic
 [`triangulate`][gometry.Geometry.triangulate] (`delaunay`, `constrained`) and
 [`voronoi`][gometry.Geometry.voronoi] handle seam crossings directly; see
 [Tessellation](constructive.md#tessellation-triangulate-voronoi-polygonize).
+
+### Standard spherical chart cuts
+
+To draw a Spherical polygon on a longitude–latitude map, use `to_space`
+with the same CRS and the Planar model. Gometry cuts the great-circle arcs
+at the antimeridian and closes the selected area on each side. In EPSG:4326,
+the two sides are at −180° and +180°. A hole crossing the cut leaves a notch
+on each side. A region containing a pole extends to the corresponding edge
+of the map.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+region = gm.Polygon(
+    [(170, 10), (-170, 10), (-170, 20), (170, 20)],
+    space=gm.Space(crs=4326, model="spherical"),
+)
+drawing = region.to_space(gm.Space(crs=4326), tolerance=1000)
+print(drawing.geometry_type)
+```
+
+The result is a `MultiPolygon`. Its straight segments approximate the arcs;
+`tolerance=1000` requests a 1 km error target, not a guaranteed maximum.
+Measure the original polygon if you need its perimeter: the planar drawing
+includes the extra edges that close the cut.
+
+In a radian CRS, `math.pi` is slightly less than a physical half turn.
+Spherical input at `math.pi` and `-math.pi` therefore names two distinct
+longitudes. A polygon ending just inside the cut keeps its own side of
+the map. A crossing generates both planar edges at the representable limits.
 
 ## Seam cuts, overlays, and polygon boundaries
 

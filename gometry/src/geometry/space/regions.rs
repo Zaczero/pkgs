@@ -12,6 +12,7 @@ use super::{GeometryModel, Space, WireConvention};
 use crate::crs::CrsError;
 use crate::geographic::GeographicFrame;
 use crate::geometry::space::postgis_geography_writer_shape;
+use crate::geometry::storage::ShapeRow;
 use crate::geometry::topology::spherical_valid_ring_smaller_side;
 use crate::geometry::types::{SurfaceRing, SurfaceSide};
 use crate::geometry::{
@@ -242,6 +243,25 @@ impl<'metric, M: ChartMetric> SmallerRegionAdmission<'metric, M> {
         }
     }
 
+    /// Coordinate and side admission share the same resolved frame, including
+    /// when the PROJ runtime is replaced concurrently. Check one complete row
+    /// before examining the next to preserve logical failure order.
+    pub(crate) fn check_input(
+        &self,
+        input: super::RegionInput,
+        row: ShapeRow<'_>,
+    ) -> crate::error::Result<()> {
+        if input == super::RegionInput::Wire {
+            return Ok(());
+        }
+        match self.model {
+            GeometryModel::Chart => super::ReinterpretationAdmission::Chart(self.frame),
+            GeometryModel::Spherical => super::ReinterpretationAdmission::Spherical(self.frame),
+            GeometryModel::Planar => unreachable!("ranking requires a geographic target"),
+        }
+        .row(row)
+    }
+
     /// Interpret coordinate-only polygons under the smaller-region convention.
     pub(crate) fn admit(&mut self, shape: &Shape) -> crate::error::Result<Shape> {
         match shape {
@@ -281,6 +301,18 @@ impl<'metric, M: ChartMetric> SmallerRegionAdmission<'metric, M> {
     }
 
     fn admit_polygon(&self, polygon: &Polygon) -> crate::error::Result<Polygon> {
+        let mut sides = Vec::with_capacity(polygon.rings().len());
+        self.append_sides(polygon, &mut sides)?;
+        polygon.clone().with_surface_sides(sides)
+    }
+
+    /// Append shell and excluded-hole sides in stored ring order. Scalar
+    /// polygons and packed columns use the same interpretation of each ring.
+    pub(crate) fn append_sides(
+        &self,
+        polygon: &Polygon,
+        sides: &mut Vec<SurfaceSide>,
+    ) -> crate::error::Result<()> {
         if polygon.is_full() {
             return Err(GeometryErrorKind::FullRequiresGeographicSpace.into());
         }
@@ -289,7 +321,6 @@ impl<'metric, M: ChartMetric> SmallerRegionAdmission<'metric, M> {
                 "the smaller input convention requires coordinate-only polygon rings",
             ));
         }
-        let mut sides = Vec::with_capacity(polygon.rings().len());
         for (index, ring) in polygon.rings().enumerate() {
             let selected = self.smaller_side(ring)?;
             sides.push(if index == 0 {
@@ -298,7 +329,7 @@ impl<'metric, M: ChartMetric> SmallerRegionAdmission<'metric, M> {
                 selected.reversed()
             });
         }
-        polygon.clone().with_surface_sides(sides)
+        Ok(())
     }
 
     fn smaller_side(&self, ring: &Ring) -> crate::error::Result<SurfaceSide> {

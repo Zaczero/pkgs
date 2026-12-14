@@ -2,14 +2,14 @@ use crate::array::{
     Bound, ComputedCaches, CoordinateAxes, Py, PyAny, PyGeometryArray, PyResult, Python,
     TransformOptionArgs, crs, note_array_row, pymethods,
 };
-use crate::geometry::space::{GeometryModel, ReinterpretationAdmission};
+use crate::geometry::space::{GeometryModel, RegionInput, ReinterpretationAdmission};
 use crate::geometry::storage::GeometryArrayStorage;
 use crate::geometry::{OrdinateAxis, SpaceShapeTransform, set_point_ordinate};
 use crate::predicates::unary;
 use crate::py::classes::geometry_methods::parse_shape_transform_controls;
 use crate::py::crs::drain_accuracy_warning;
 use crate::py::functions;
-use crate::py::space::PySpace;
+use crate::py::space::{PySpace, selects_smaller_interior};
 
 /// Whether any present logical row contains geometry support. A vertex count
 /// cannot establish emptiness because Full values have no stored coordinates.
@@ -26,8 +26,9 @@ impl PyGeometryArray {
     ///
     /// Geometry kinds, axes, row order and missingness are preserved, including
     /// on empty or all-missing columns. Changed interpretation acquires fresh
-    /// computational products while sharing immutable coordinate storage.
-    /// Planar polygon rings first entering a geographic model select their left
+    /// computational products. Selecting smaller interiors can repack an
+    /// indexed view; dense polygon coordinates remain shared.
+    /// By default, Planar rings entering a geographic model select their left
     /// side. Existing geographic polygon sides survive Chart/Spherical changes.
     /// A Planar target drops those sides only when each shell and hole selects
     /// its bounded planar region.
@@ -41,12 +42,21 @@ impl PyGeometryArray {
     ///     Allow replacing a present, different CRS or epoch. Attaching, clearing
     ///     and restating metadata, or changing only the model, need no flag.
     ///
+    /// interior : {"left", "smaller"}, optional
+    ///     Only when reinterpreting Planar coordinates in Chart or Spherical
+    ///     Space. By default the interior lies to the left of each ring.
+    ///     Use ``"smaller"`` for unoriented input: select the smaller shell
+    ///     and exclude the smaller side of each hole. Hemisphere ties are
+    ///     independent of traversal direction. This does not repair invalid rings.
+    ///
     /// Returns
     /// -------
     /// GeometryArray
     ///
     /// Raises
     /// ------
+    /// InvalidGeometryError
+    ///     If ``interior="smaller"`` cannot rank an invalid geographic ring.
     /// CRSError
     ///     If a present CRS or epoch would change without ``overwrite=True``.
     /// GeometryError
@@ -59,13 +69,25 @@ impl PyGeometryArray {
     /// >>> import gometry as gm
     /// >>> gm.GeometryArray([gm.Point(1, 2)]).with_space(gm.Space(crs=4326)).crs
     /// CRS("EPSG:4326")
-    #[pyo3(signature = (space, *, overwrite = false))]
-    pub fn with_space(&self, space: &PySpace, overwrite: bool) -> PyResult<Self> {
+    #[pyo3(signature = (space, *, overwrite = false, interior = None))]
+    pub fn with_space(
+        &self,
+        py: Python<'_>,
+        space: &PySpace,
+        overwrite: bool,
+        interior: Option<&str>,
+    ) -> PyResult<Self> {
         self.frame
             .frame()
             .check_retag(space.value.frame(), overwrite)?;
+        let smaller = selects_smaller_interior(&self.frame, &space.value, interior)?;
         if self.frame == space.value {
             return Ok(self.clone());
+        }
+        if smaller {
+            return Ok(py.detach(|| {
+                self.with_smaller_regions(space.value.clone(), RegionInput::Reinterpret)
+            })?);
         }
         if let Some(admission) = ReinterpretationAdmission::new(&self.frame, &space.value)? {
             for row in self.row_operation().present_rows() {
@@ -113,8 +135,9 @@ impl PyGeometryArray {
     ///     Use only the single best operation; no fallback.
     ///
     /// force_over : bool, default False
-    ///     Preserve coordinates on the source side of the antimeridian instead
-    ///     of wrapping them into ``[-180, 180]``.
+    ///     Disable longitude wrapping in the coordinate operation. By default
+    ///     a computed longitude may use -180 instead of +180, even between
+    ///     equivalent CRS definitions. This does not select a geometry model.
     ///
     /// tolerance : float, optional
     ///     Nonnegative target-space error target for representing transformed
@@ -255,8 +278,9 @@ impl PyGeometryArray {
     ///     Use only the single best operation; no fallback.
     ///
     /// force_over : bool, default False
-    ///     Preserve coordinates on the source side of the antimeridian instead
-    ///     of wrapping them into ``[-180, 180]``.
+    ///     Disable longitude wrapping in the coordinate operation. By default
+    ///     a computed longitude may use -180 instead of +180, even between
+    ///     equivalent CRS definitions. This does not select a geometry model.
     ///
     /// Returns
     /// -------

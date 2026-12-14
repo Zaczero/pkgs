@@ -1720,13 +1720,19 @@ class Geometry:
         -------
         Space
         """
-    def with_space(self, space: Space, *, overwrite: bool = False) -> Self:
+    def with_space(
+        self,
+        space: Space,
+        *,
+        overwrite: bool = False,
+        interior: Literal['left', 'smaller'] | None = None,
+    ) -> Self:
         """Reinterpret stored coordinates in one complete Space.
 
         Coordinates, axes and geometry kind are preserved. The new model changes
         their geometric meaning; this does not promise whole-geometry validity.
         Interpretation-dependent computational products are acquired afresh.
-        Planar polygon rings first entering a geographic model select their left
+        By default, Planar rings entering a geographic model select their left
         side. Existing geographic polygons retain their selected sides when
         switching between Chart and Spherical edges. A Planar target drops
         selected-side metadata only when each shell and hole selects its bounded
@@ -1741,6 +1747,13 @@ class Geometry:
             Allow replacing a present, different CRS or epoch. Attaching, clearing
             and restating metadata, or changing only the model, need no flag.
 
+        interior : {"left", "smaller"}, optional
+            Only when reinterpreting Planar coordinates in Chart or Spherical
+            Space. By default the interior lies to the left of each ring.
+            Use ``"smaller"`` for unoriented input: select the smaller shell
+            and exclude the smaller side of each hole. Hemisphere ties are
+            independent of traversal direction. This does not repair invalid rings.
+
         Returns
         -------
         Geometry
@@ -1748,6 +1761,8 @@ class Geometry:
 
         Raises
         ------
+        InvalidGeometryError
+            If ``interior="smaller"`` cannot rank an invalid geographic ring.
         CRSError
             If a present CRS or epoch would change without ``overwrite=True``.
         GeometryError
@@ -1809,8 +1824,9 @@ class Geometry:
             Use only the single best operation; no fallback.
 
         force_over : bool, default False
-            Preserve coordinates on the source side of the antimeridian instead
-            of wrapping them into ``[-180, 180]``.
+            Disable longitude wrapping in the coordinate operation. By default
+            a computed longitude may use -180 instead of +180, even between
+            equivalent CRS definitions. This does not select a geometry model.
 
         tolerance : float, optional
             Nonnegative target-space error target for representing transformed
@@ -1887,8 +1903,9 @@ class Geometry:
             Use only the single best operation; no fallback.
 
         force_over : bool, default False
-            Preserve coordinates on the source side of the antimeridian instead
-            of wrapping them into ``[-180, 180]``.
+            Disable longitude wrapping in the coordinate operation. By default
+            a computed longitude may use -180 instead of +180, even between
+            equivalent CRS definitions. This does not select a geometry model.
 
         Returns
         -------
@@ -9005,6 +9022,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
     def crosses_antimeridian(self) -> npt.NDArray[np.bool_]:
         """Element-wise antimeridian-crossing test.
 
+        Tests the paths represented in the array's Space, not the size of the
+        longitude jumps in the input. See ``Geometry.crosses_antimeridian``.
+
         Returns
         -------
         numpy.ndarray
@@ -9013,8 +9033,8 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Raises
         ------
         CRSError
-            If the CRS is projected (a geographic CRS or CRS-free lon/lat is
-            required).
+            If the CRS is missing or is not geographic, even for an all-missing
+            array.
         """
     @property
     def area(self) -> npt.NDArray[np.float64]:
@@ -9392,13 +9412,20 @@ class GeometryArray(Sequence[_GeometryT_co]):
         -------
         Space
         """
-    def with_space(self, space: Space, *, overwrite: bool = False) -> Self:
+    def with_space(
+        self,
+        space: Space,
+        *,
+        overwrite: bool = False,
+        interior: Literal['left', 'smaller'] | None = None,
+    ) -> Self:
         """Reinterpret every row in one complete Space without moving coordinates.
 
         Geometry kinds, axes, row order and missingness are preserved, including
         on empty or all-missing columns. Changed interpretation acquires fresh
-        computational products while sharing immutable coordinate storage.
-        Planar polygon rings first entering a geographic model select their left
+        computational products. Selecting smaller interiors can repack an
+        indexed view; dense polygon coordinates remain shared.
+        By default, Planar rings entering a geographic model select their left
         side. Existing geographic polygon sides survive Chart/Spherical changes.
         A Planar target drops those sides only when each shell and hole selects
         its bounded planar region.
@@ -9412,12 +9439,21 @@ class GeometryArray(Sequence[_GeometryT_co]):
             Allow replacing a present, different CRS or epoch. Attaching, clearing
             and restating metadata, or changing only the model, need no flag.
 
+        interior : {"left", "smaller"}, optional
+            Only when reinterpreting Planar coordinates in Chart or Spherical
+            Space. By default the interior lies to the left of each ring.
+            Use ``"smaller"`` for unoriented input: select the smaller shell
+            and exclude the smaller side of each hole. Hemisphere ties are
+            independent of traversal direction. This does not repair invalid rings.
+
         Returns
         -------
         GeometryArray
 
         Raises
         ------
+        InvalidGeometryError
+            If ``interior="smaller"`` cannot rank an invalid geographic ring.
         CRSError
             If a present CRS or epoch would change without ``overwrite=True``.
         GeometryError
@@ -9517,8 +9553,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
             Use only the single best operation; no fallback.
 
         force_over : bool, default False
-            Preserve coordinates on the source side of the antimeridian instead
-            of wrapping them into ``[-180, 180]``.
+            Disable longitude wrapping in the coordinate operation. By default
+            a computed longitude may use -180 instead of +180, even between
+            equivalent CRS definitions. This does not select a geometry model.
 
         tolerance : float, optional
             Nonnegative target-space error target for representing transformed
@@ -9596,8 +9633,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
             Use only the single best operation; no fallback.
 
         force_over : bool, default False
-            Preserve coordinates on the source side of the antimeridian instead
-            of wrapping them into ``[-180, 180]``.
+            Disable longitude wrapping in the coordinate operation. By default
+            a computed longitude may use -180 instead of +180, even between
+            equivalent CRS definitions. This does not select a geometry model.
 
         Returns
         -------

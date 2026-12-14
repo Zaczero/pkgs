@@ -1735,8 +1735,19 @@ fn select_region_source<'map, 'request>(
                         false,
                     )
                     .map(SelectedRegionSource::Spherical)
-                } else if coordinates.is_raw_web_mercator_forward() {
-                    select_spherical_source_to_web_mercator(
+                } else if coordinates.is_literal_cartesian_identity()
+                    && let Some(seed) = admission::try_uncut_spherical_identity(
+                        &complex,
+                        axes,
+                        coordinates,
+                        field_demand,
+                    )?
+                {
+                    Ok(SelectedRegionSource::Spherical(seed))
+                } else if coordinates.is_literal_cartesian_identity()
+                    || coordinates.is_raw_web_mercator_forward()
+                {
+                    select_spherical_source_to_cut_plane(
                         complex,
                         axes,
                         coordinates,
@@ -1757,19 +1768,8 @@ fn select_region_source<'map, 'request>(
             {
                 let source = SelectedChartCut::open_complete_chart(complex)?;
                 let layout = source.selected_layout()?;
-                let reference = RegionReference::open(&source, &layout, 0, false)?;
-                RegionSourceSeed::new(
-                    source,
-                    layout,
-                    reference,
-                    TargetAdmission::Plane {
-                        reverse_native: false,
-                    },
-                    axes,
-                    coordinates,
-                    field_demand,
-                )
-                .map(SelectedRegionSource::ChartCut)
+                select_open_chart_identity(source, layout, axes, coordinates, field_demand)
+                    .map(SelectedRegionSource::ChartCut)
             } else if coordinates.is_coordinate_identity()
                 && matches!(coordinates.target_domain(), TopologyDomain::Spherical(_))
             {
@@ -6237,8 +6237,33 @@ fn select_spherical_source_open_to_plane<'map, 'request>(
     )
 }
 
+/// A complete opened chart has a planar exterior (face zero). Literal XY
+/// identity preserves its orientation, including the separate seam banks
+/// and the polar closure edges. This is not a law on the uncut sphere.
+fn select_open_chart_identity<'map, 'request, C: RegionSource>(
+    source: C,
+    layout: SelectedLayout,
+    axes: CoordinateAxes,
+    coordinates: &'map SpaceCoordinateRequest<'request>,
+    field_demand: FieldDemand,
+) -> Result<RegionSourceSeed<'map, 'request, C>> {
+    debug_assert!(coordinates.is_literal_cartesian_identity());
+    let reference = RegionReference::open(&source, &layout, 0, false)?;
+    RegionSourceSeed::new(
+        source,
+        layout,
+        reference,
+        TargetAdmission::Plane {
+            reverse_native: false,
+        },
+        axes,
+        coordinates,
+        field_demand,
+    )
+}
+
 /// Open the selected support at the actual fixed executor's longitude cut.
-fn select_spherical_source_to_web_mercator<'map, 'request>(
+fn select_spherical_source_to_cut_plane<'map, 'request>(
     complex: Arc<RetainedSphericalSource>,
     axes: CoordinateAxes,
     coordinates: &'map SpaceCoordinateRequest<'request>,
@@ -6247,25 +6272,29 @@ fn select_spherical_source_to_web_mercator<'map, 'request>(
     precision: &ConversionPrecision,
     budget: &mut impl RegionAccounts,
 ) -> Result<RegionSourceSeed<'map, 'request, SphericalWindowSource>> {
-    debug_assert!(coordinates.is_raw_web_mercator_forward());
-    if complex
-        .covered_poles()?
-        .into_iter()
-        .any(std::convert::identity)
+    if coordinates.is_raw_web_mercator_forward()
+        && complex
+            .covered_poles()?
+            .into_iter()
+            .any(std::convert::identity)
     {
         return Err(crate::geometry::GeometryErrorKind::projection_domain(
             "to_space source support contains a pole outside the finite Web Mercator domain",
         ));
     }
-    // Open both banks in the source chart. The pole ports close its proof
-    // drawing, but selected support excludes them before target execution.
+    // Retain the native carriers and face ancestry on both banks. Pole ports
+    // close the drawing even for Mercator, where they must be unselected.
     let frame = complex.sources().spherical_frame();
     let seam = frame.longitude().half_period();
     let pole = frame.pole();
     let windows = [Bounds::new_raw(-seam, -pole, seam, pole)];
     let source = SphericalWindowSource::build(complex, &windows, axes, context, precision, budget)?;
     let layout = source.selected_layout();
-    select_window_source(source, layout, &windows, axes, coordinates, field_demand)
+    if coordinates.is_literal_cartesian_identity() {
+        select_open_chart_identity(source, layout, axes, coordinates, field_demand)
+    } else {
+        select_window_source(source, layout, &windows, axes, coordinates, field_demand)
+    }
 }
 
 /// Map an unmapped seed through the ordinary native-coordinate consumer.

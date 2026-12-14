@@ -131,31 +131,30 @@ fn settle_original_cuts(
 /// Gather strict receipts without conflating literal bank roles with one
 /// physical contact. Finite side overlaps are reported by their two exact
 /// endpoints, which can be resolved after all windows have been settled.
-fn collect_original_band(
+fn collect_original_window(
     source: &RetainedSphericalSource,
-    band: Bounds,
+    bounds: Bounds,
     window: usize,
-    actual_sides: u8,
     cuts: &mut [Vec<(SphericalWindowContact, usize, u8)>],
     contacts: &mut Vec<ContactSides>,
     mut visit_overlap: impl FnMut(u32, [&OriginalWindowSite; 2], u8) -> Result<()>,
 ) -> Result<()> {
     let mut isolated = Vec::new();
-    source.visit_window_band(
-        band,
-        |node, mask| {
-            if mask & actual_sides != 0 {
+    source.visit_drawing_window(
+        bounds,
+        |node, sides| {
+            if sides != 0 {
                 isolated.push(ContactSides {
                     node,
                     window,
-                    sides: mask & actual_sides,
+                    sides,
                 });
             }
             Ok(())
         },
         |dart, points, overlaps| {
             for (index, (site, mask)) in points.iter().enumerate() {
-                let roles = mask & actual_sides;
+                let roles = *mask;
                 let incident_overlap = index
                     .checked_sub(1)
                     .and_then(|i| overlaps.get(i))
@@ -171,7 +170,7 @@ fn collect_original_band(
                         });
                     },
                     OriginalWindowSite::Interior(contact)
-                        if roles | (incident_overlap & actual_sides) != 0 =>
+                        if roles | incident_overlap != 0 =>
                     {
                         #[expect(clippy::indexing_slicing, reason = "window contacts name darts in the cut column's computational atlas")]
                         let piece_cuts = &mut cuts[(dart / 2) as usize];
@@ -180,8 +179,7 @@ fn collect_original_band(
                     OriginalWindowSite::Port(_) | OriginalWindowSite::Interior(_) => {},
                 }
             }
-            for (ends, mask) in points.array_windows::<2>().zip(overlaps) {
-                let mask = mask & actual_sides;
+            for (ends, &mask) in points.array_windows::<2>().zip(overlaps) {
                 if mask != 0 {
                     visit_overlap(dart, [&ends[0].0, &ends[1].0], mask)?;
                 }
@@ -406,25 +404,22 @@ fn prepare_original_cuts(
         .take(atlas.span_count())
         .collect::<Vec<_>>();
     for (window, &bounds) in windows.iter().enumerate() {
-        for (bank, mask) in source.window_banks(bounds) {
-            collect_original_band(
-                source,
-                bank,
-                window,
-                mask,
-                &mut cuts,
-                &mut contacts,
-                |dart, [first, last], sides| {
-                    #[expect(
-                        clippy::indexing_slicing,
-                        reason = "overlap callbacks use the issuing computational atlas's span order"
-                    )]
-                    let piece_overlaps = &mut overlaps[(dart / 2) as usize];
-                    piece_overlaps.push(([first.clone(), last.clone()], window, sides));
-                    Ok(())
-                },
-            )?;
-        }
+        collect_original_window(
+            source,
+            bounds,
+            window,
+            &mut cuts,
+            &mut contacts,
+            |dart, [first, last], sides| {
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "overlap callbacks use the issuing computational atlas's span order"
+                )]
+                let piece_overlaps = &mut overlaps[(dart / 2) as usize];
+                piece_overlaps.push(([first.clone(), last.clone()], window, sides));
+                Ok(())
+            },
+        )?;
     }
     let mut pieces = cuts
         .into_iter()
