@@ -76,6 +76,8 @@ async def _response(
                     conn.acknowledge_received_data(
                         event.flow_controlled_length, event.stream_id
                     )
+                elif isinstance(event, h2.events.StreamReset):
+                    pytest.fail(f'unexpected response reset: {event.error_code}')
                 elif isinstance(event, h2.events.StreamEnded):
                     assert event.stream_id == stream_id
                     assert status is not None
@@ -96,6 +98,7 @@ async def _send_h2_pair(
     second_path: bytes = b'/sibling',
     ping: bytes | None = None,
     first_body_received: asyncio.Event | None = None,
+    first_reset: asyncio.Event | None = None,
 ) -> tuple[dict[int, int], dict[int, bytes], set[int], set[bytes]]:
     reader, writer, conn, authority = await open_h2_connection(port=port)
     try:
@@ -154,6 +157,8 @@ async def _send_h2_pair(
                     bodies[event.stream_id] = bytes(chunks[event.stream_id])
                 elif isinstance(event, h2.events.StreamReset):
                     resets.add(event.stream_id)
+                    if event.stream_id == first and first_reset is not None:
+                        first_reset.set()
                 elif isinstance(event, h2.events.ConnectionTerminated):
                     pytest.fail('one response error terminated the HTTP/2 connection')
                 elif isinstance(event, h2.events.PingAckReceived):
@@ -728,6 +733,34 @@ async def test_invalid_response_header_can_be_caught_and_replaced(
     assert (status, body) == (418, b'replaced')
 
 
+@pytest.mark.parametrize('protocol', ['h1', 'h2'])
+@pytest.mark.parametrize(
+    ('method', 'status'), [('GET', 200), ('HEAD', 200), ('GET', 304)]
+)
+async def test_app_failure_before_response_commit_returns_500(
+    protocol: str, method: str, status: int, capfd: pytest.CaptureFixture[str]
+) -> None:
+    async def app(scope, receive, send):
+        await send({
+            'type': 'http.response.start',
+            'status': status,
+            'headers': [(b'x-original', b'yes')],
+        })
+        if method == 'HEAD' or status == 304:
+            # The server still holds the headers while measuring the body.
+            await send({'type': 'http.response.body', 'body': b'a', 'more_body': True})
+        raise ValueError('representation failed')
+
+    async with running_server(app, Config(port=0, lifespan='off')) as server:
+        received, headers, body = await _response(
+            protocol, server_port(server), method=method, h1_bodyless=method == 'HEAD'
+        )
+
+    assert (received, body) == (500, b'')
+    assert b'x-original' not in headers
+    assert 'ValueError: representation failed' in capfd.readouterr().err
+
+
 async def test_uncaught_invalid_response_header_is_complete_http1_500_and_closes() -> (
     None
 ):
@@ -935,8 +968,8 @@ async def test_reaching_content_length_with_more_body_true_stays_open(
     assert isinstance(errors[0], SendAfterCloseError)
 
 
-@pytest.mark.parametrize('mismatch', ['short', 'long'])
-async def test_streaming_content_length_mismatch_closes_http1(mismatch: str) -> None:
+@pytest.mark.parametrize('failure', ['short', 'long', 'app-error'])
+async def test_streaming_failure_closes_http1(failure: str) -> None:
     seen = []
 
     async def app(scope, receive, send):
@@ -947,7 +980,9 @@ async def test_streaming_content_length_mismatch_closes_http1(mismatch: str) -> 
             'headers': [(b'content-length', b'3')],
         })
         await send({'type': 'http.response.body', 'body': b'a', 'more_body': True})
-        tail = b'b' if mismatch == 'short' else b'bcd'
+        if failure == 'app-error':
+            raise ValueError('stream failed')
+        tail = b'b' if failure == 'short' else b'bcd'
         await send({'type': 'http.response.body', 'body': tail})
 
     async with running_server(app, Config(port=0)) as server:
@@ -970,14 +1005,16 @@ async def test_streaming_content_length_mismatch_closes_http1(mismatch: str) -> 
     assert seen == ['/bad']
 
 
-@pytest.mark.parametrize('mismatch', ['short', 'long'])
-async def test_streaming_content_length_mismatch_resets_only_h2_stream(
-    mismatch: str,
-) -> None:
+@pytest.mark.parametrize('failure', ['short', 'long', 'app-error'])
+async def test_streaming_failure_resets_only_h2_stream(failure: str) -> None:
     prefix_received = asyncio.Event()
+    reset_received = asyncio.Event()
 
     async def app(scope, receive, send):
         if scope['path'] == '/sibling':
+            # Prove the sibling can still write *after* the reset, not just
+            # that its response reached the client before the stream failed.
+            await reset_received.wait()
             await send({'type': 'http.response.start', 'status': 200, 'headers': []})
             await send({'type': 'http.response.body', 'body': b'sibling survives'})
             return
@@ -988,7 +1025,9 @@ async def test_streaming_content_length_mismatch_resets_only_h2_stream(
         })
         await send({'type': 'http.response.body', 'body': b'a', 'more_body': True})
         await prefix_received.wait()
-        tail = b'b' if mismatch == 'short' else b'bcd'
+        if failure == 'app-error':
+            raise ValueError('stream failed')
+        tail = b'b' if failure == 'short' else b'bcd'
         await send({'type': 'http.response.body', 'body': tail})
 
     async with running_server(app, Config(port=0)) as server:
@@ -996,6 +1035,7 @@ async def test_streaming_content_length_mismatch_resets_only_h2_stream(
             port=server_port(server),
             first_path=b'/bad',
             first_body_received=prefix_received,
+            first_reset=reset_received,
         )
 
     assert statuses[1] == 200

@@ -53,13 +53,35 @@ Requests are distributed round-robin and stay on one loop. Each loop runs its ow
 
 ### Slow HTTP/2 readers
 
-`await send(...)` waits for local admission, not for the client to read the bytes. A download can therefore advance several chunks before the application sees backpressure. When the client resets a stream, pending sends can raise [`SendAfterCloseError`][h2corn.SendAfterCloseError] or the request task can be cancelled. Release resources in `finally`; do not retry an interrupted write.
+`await send(...)` waits for local admission, not for the client to read the bytes. A download can therefore advance several chunks before the application sees backpressure. If the client resets the stream, stop sending and [release the download resources](#cleanup-after-a-client-disconnect). Do not retry an interrupted write.
 
 Each connection shares a 2 MiB response credit budget. Within that budget, h2corn keeps 32 KiB available for the first 16 KiB of individual HTTP responses. A short reply can still make progress while a download is waiting for stream credit, even if the reply arrives in several ASGI body events. The allowance is shared, not a buffer allocated for every stream.
 
 HTTP/2 WebSockets use the same connection budget. A paused stream queues its frames in order without holding the writer slots that short HTTP replies need. Tiny frames have a minimum charge to bound queue overhead. A second WebSocket still competes for ordinary credit; the short-response allowance is for HTTP bodies.
 
 This is not a memory cap or a latency guarantee. A single ASGI body larger than the budget takes all the credit until it finishes or is discarded. Use bounded chunks for large downloads. Other stalled replies, a depleted connection window or a blocked socket can still delay a short response. Use [the response stall timeout](../configuration.md#option-timeout_h2_response_stall) to bound a flow-control stall and [the write timeout](../configuration.md#option-timeout_h2_write) for a blocked connection.
+
+### Cleanup after a client disconnect
+
+On HTTP/1.1 and HTTP/2, h2corn can cancel the request task **after** `receive()` returns [`http.disconnect`](../asgi.md#http-disconnects) or `send()` raises [`SendAfterCloseError`][h2corn.SendAfterCloseError]. That cancellation can interrupt an `await` even inside `finally`.
+
+Release synchronous resources in `finally`. If a download source supports closing in a separate task, call `await close_stream(stream)` in `finally` instead of awaiting `stream.aclose()` directly:
+
+```python
+import asyncio
+
+
+async def close_stream(stream):
+    closing = asyncio.create_task(asyncio.wait_for(stream.aclose(), timeout=1))
+    try:
+        await asyncio.wait({closing})
+    finally:
+        await closing
+```
+
+Cancelling `asyncio.wait()` leaves the close task running. The `finally` block waits for it to finish before propagating cancellation. If closing fails or times out, that exception propagates instead. A second cancellation can interrupt the wait.
+
+Choose a timeout that fits your shutdown budget. The example gives `aclose()` one second before requesting cancellation.
 
 ## Reload and scale
 

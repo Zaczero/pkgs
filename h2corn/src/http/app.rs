@@ -64,16 +64,20 @@ pub(crate) async fn run_http_request<T: HttpResponseTransport>(
 ) -> Result<(), H2CornError> {
     let mut access_log = HttpAccessLogState::new(&ctx, read_body_bytes);
     let response_log = &mut access_log.response;
-    let mut controller = ResponseController::new(
-        ctx.request.method == Method::HEAD,
-        ctx.request.accepts_trailers(),
-    );
+    let head_only = ctx.request.method == Method::HEAD;
+    let mut controller = ResponseController::new(head_only, ctx.request.accepts_trailers());
     let input = match &request_body {
         HttpRequestBody::Stream { disconnect, .. } => Some(Arc::clone(disconnect)),
         HttpRequestBody::NoBody | HttpRequestBody::Single(_) => None,
     };
     let (send_state, mut send_buffer) = transport.new_http_send_state(input);
-    let failure = send_state.failure_notification();
+    // HEAD never queues a body behind peer credit. Let the controller
+    // finish measuring it or substitute a 500 if the producer fails.
+    let failure = if head_only {
+        None
+    } else {
+        send_state.failure_notification()
+    };
     let app_task = start_app_call(
         Arc::clone(&ctx.connection),
         AppCallArgs::http(ctx, request_body, send_state),

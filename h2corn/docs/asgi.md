@@ -151,6 +151,10 @@ ASGI exchange, not necessarily the connection. It does not confirm that
 the client received the bytes. Read any input you still need before
 sending the final body or promised trailers.
 
+A client can close the connection as soon as it receives the response. Even
+after a successful final `send()`, h2corn can then cancel the request task.
+Finish required work before that send or hand it off to a durable queue first.
+
 On HTTP/1.1, a client that closes its sending half after the request, such as a
 piped `ncat` or `nc` invocation that shuts down on input EOF, is treated as
 disconnected; use `ncat --no-shutdown` for scripted probes. Pipelined bytes
@@ -180,7 +184,12 @@ failure can end the response or WebSocket session even if that `send()` succeede
 | `RuntimeError` | An invalid message sequence — a body before `http.response.start`, `http.response.pathsend` mixed with a body, or trailers at the wrong point. The response driver may detect it after the message was queued, so it is not necessarily catchable around that message's `send()`. |
 | [`SendAfterCloseError`][h2corn.SendAfterCloseError] (`OSError`) | `send()` called after the stream has closed, even if the message is malformed. |
 
-An exception raised by the application itself propagates unchanged.
+An exception raised by the application itself propagates unchanged. If the
+response headers are still pending, h2corn replaces the response with an
+empty `500`. This includes a failure after `http.response.start` but before
+the first body event, or while measuring a suppressed `HEAD` body. Once
+headers are committed, a failure partway through a stream closes the HTTP/1.1
+connection or resets the HTTP/2 stream instead of sending a second response.
 
 Later failures include a WebSocket handshake timeout, compression failure, an unexpected session
 event, or the application returning before completing an HTTP response. A failed handshake ends

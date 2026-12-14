@@ -11,7 +11,8 @@ use crate::bridge::{
 use crate::buffered_events::BufferedState;
 #[cfg(unix)]
 use crate::config::QUEUED_FILE_SEGMENT_MIN_CHARGE;
-use crate::http::response::{ResponseByteBudget, ResponseBytePermit};
+use crate::http::response::{ResponseByteBudget, ResponseBytePermit, ResponsePayload};
+use crate::http::types::FinalResponseStatus;
 use crate::runtime::ApplicationFailure;
 
 enum HttpSendMode {
@@ -47,6 +48,7 @@ impl InlineAdmissions {
 enum HttpSendPhase {
     AwaitingStart,
     Body {
+        status: FinalResponseStatus,
         expects_trailers: bool,
         // None before the first body, including a zero-length body. Count
         // cumulatively so a long stream of tiny chunks cannot use the reserve.
@@ -73,19 +75,28 @@ impl HttpSendPhase {
 
     fn after(self, event: &HttpOutboundEvent) -> Self {
         match (self, event) {
-            (Self::AwaitingStart, HttpOutboundEvent::Start { trailers, .. }) => Self::Body {
+            (
+                Self::AwaitingStart,
+                HttpOutboundEvent::Start {
+                    status, trailers, ..
+                },
+            ) => Self::Body {
+                status: *status,
                 expects_trailers: *trailers,
                 sent: None,
             },
             (
                 Self::Body {
-                    expects_trailers, ..
+                    status,
+                    expects_trailers,
+                    ..
                 },
                 HttpOutboundEvent::Body {
                     body,
                     more_body: true,
                 },
             ) => Self::Body {
+                status,
                 expects_trailers,
                 sent: Some(
                     self.prior_bytes()
@@ -95,12 +106,15 @@ impl HttpSendPhase {
             #[cfg(unix)]
             (
                 Self::Body {
-                    expects_trailers, ..
+                    status,
+                    expects_trailers,
+                    ..
                 },
                 HttpOutboundEvent::ZeroCopySend {
                     more_body: true, ..
                 },
             ) => Self::Body {
+                status,
                 expects_trailers,
                 sent: Some(u32::MAX),
             },
@@ -125,6 +139,7 @@ impl HttpSendPhase {
                 Self::Body {
                     expects_trailers,
                     sent: None,
+                    ..
                 },
                 HttpOutboundEvent::PathSend { .. },
             ) => terminal_or_trailers(expects_trailers),
@@ -634,12 +649,19 @@ impl RequestInput {
 impl ApplicationFailure for HttpSendShared {
     fn application_failed(&self) {
         let mut inner = self.events.lock();
-        let committed = matches!(
-            inner.state.phase,
-            HttpSendPhase::Terminal
-                | HttpSendPhase::Trailers
-                | HttpSendPhase::Body { sent: Some(_), .. }
-        );
+        let committed = match inner.state.phase {
+            HttpSendPhase::Terminal | HttpSendPhase::Trailers => true,
+            // Only non-HEAD requests install this observer. A suppressed
+            // chunk counts against the queue budget, but commits no headers.
+            HttpSendPhase::Body {
+                status,
+                sent: Some(_),
+                ..
+            } => ResponsePayload::resolve(false, status.get()) == ResponsePayload::Send,
+            HttpSendPhase::AwaitingStart
+            | HttpSendPhase::Body { sent: None, .. }
+            | HttpSendPhase::Retired => false,
+        };
         if !committed {
             return;
         }

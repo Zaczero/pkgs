@@ -10,7 +10,7 @@ pub(crate) use crate::http::response::actions::{
     FileSegment, FinalResponseBody, ResponseAction, ResponseActions, ResponseStart,
 };
 pub(crate) use crate::http::response::budget::{ResponseByteBudget, ResponseBytePermit};
-pub(crate) use crate::http::response::controller::ResponseController;
+pub(crate) use crate::http::response::controller::{ResponseController, ResponsePayload};
 pub(crate) use crate::http::response::driver::{
     apply_admitted_http_event, apply_http_event, finalize_response,
 };

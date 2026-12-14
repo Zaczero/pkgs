@@ -115,7 +115,7 @@ pub(crate) enum ResponsePayload {
 }
 
 impl ResponsePayload {
-    const fn resolve(head_only: bool, status: http::types::HttpStatusCode) -> Self {
+    pub(crate) const fn resolve(head_only: bool, status: http::types::HttpStatusCode) -> Self {
         match status.get() {
             204 => Self::Suppressed(SuppressedLengthMode::Absent),
             205 => Self::Suppressed(SuppressedLengthMode::Zero),
@@ -558,12 +558,22 @@ impl ResponseController {
     ) -> Result<(), error::H2CornError> {
         let state = mem::replace(&mut self.state, ResponseState::Complete);
         match (state, app_result) {
-            (ResponseState::WaitingForStart, result) => {
+            (ResponseState::WaitingForStart, Ok(())) => {
                 actions.push(actions::ResponseAction::InternalError);
-                match result {
-                    Err(err) => Err(err),
-                    Ok(()) => error::HttpResponseError::AppReturnedWithoutStartingResponse.err(),
-                }
+                error::HttpResponseError::AppReturnedWithoutStartingResponse.err()
+            },
+            // A start event is not a commitment: headers stay here until
+            // the first body action, or the end of a suppressed body.
+            (
+                ResponseState::WaitingForStart
+                | ResponseState::Started(StartedResponse {
+                    phase: StartedPhase::Unsent { .. } | StartedPhase::Suppressing { .. },
+                    ..
+                }),
+                Err(err),
+            ) => {
+                actions.push(actions::ResponseAction::InternalError);
+                Err(err)
             },
             (
                 ResponseState::Started(StartedResponse {
