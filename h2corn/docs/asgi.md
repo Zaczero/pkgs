@@ -84,6 +84,13 @@ also releases the duplicate. Keep the underlying contents stable: if a file
 ends early after headers were sent, the transfer aborts rather than completing
 with a shorter body.
 
+For `zerocopysend`, `count` is an upper bound. Without `Content-Length`,
+h2corn sends only the bytes available at `send()` time (none if `offset`
+is past EOF). If you declare `Content-Length`, the whole body must match it,
+even for a single file segment. A mismatch closes the HTTP/1.1 connection or
+resets the HTTP/2 stream rather than silently changing the length. Declare
+the range length when sending a `206` with `Content-Range`.
+
 The range is sized from the descriptor's reported size, so a file whose size is not its length —
 anything under `/proc` or `/sys` — is rejected rather than served as an empty body. Read those and
 send them with `http.response.body`.

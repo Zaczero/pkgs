@@ -282,23 +282,31 @@ impl ResponseController {
                 start,
                 payload: ResponsePayload::Send,
             } => {
-                if final_chunk && !expects_trailers {
-                    actions.push(actions::ResponseAction::Final {
-                        start,
-                        body: payload.into_final_body(),
-                    });
-                    self.state = ResponseState::Complete;
-                    return Ok(());
-                }
-                let mut length_check = start
-                    .declared_content_length()
-                    .map(|expected| StreamLengthCheck { expected, sent: 0 });
+                let single = final_chunk && !expects_trailers;
+                // A complete byte string supplies its own framing. A file range
+                // may have been shortened at EOF since the application selected
+                // it, so check the declared length even for a single segment.
+                let mut length_check = if single && matches!(payload, BodyPayload::Bytes(_)) {
+                    None
+                } else {
+                    start
+                        .declared_content_length()
+                        .map(|expected| StreamLengthCheck { expected, sent: 0 })
+                };
                 if let Some(check) = &mut length_check
                     && let Err(err) = check.record(payload.len(), final_chunk)
                 {
                     actions.push(actions::ResponseAction::AbortIncomplete);
                     self.state = ResponseState::Aborted;
                     return Err(err);
+                }
+                if single {
+                    actions.push(actions::ResponseAction::Final {
+                        start,
+                        body: payload.into_final_body(),
+                    });
+                    self.state = ResponseState::Complete;
+                    return Ok(());
                 }
                 actions.push(actions::ResponseAction::Start {
                     start,

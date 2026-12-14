@@ -81,7 +81,11 @@ async def test_offset_and_count_select_a_range(tmp_path: Path) -> None:
     path = _payload_file(tmp_path, b'0123456789')
 
     async def app(scope, receive, send):
-        await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+        await send({
+            'type': 'http.response.start',
+            'status': 200,
+            'headers': [(b'content-length', b'4')],
+        })
         await send({
             'type': 'http.response.zerocopysend',
             'file': handle,
@@ -94,6 +98,52 @@ async def test_offset_and_count_select_a_range(tmp_path: Path) -> None:
             port = server_port(server)
             assert await _http1(port) == (200, b'3456')
             assert await h2_request(port=port) == (200, b'3456')
+
+
+@pytest.mark.parametrize('protocol', ['h1', 'h2'])
+@pytest.mark.parametrize('status', [200, 206])
+async def test_truncation_before_send_aborts_a_declared_file_body(
+    tmp_path: Path, protocol: str, status: int
+) -> None:
+    """Never turn a short file into a success with stale representation headers."""
+    path = _payload_file(tmp_path, b'0123456789')
+    offset = 3 if status == 206 else 0
+    count = path.stat().st_size - offset
+    headers = [(b'content-length', str(count).encode())]
+    if status == 206:
+        headers.append((b'content-range', b'bytes 3-9/10'))
+
+    async def app(scope, receive, send):
+        await send({
+            'type': 'http.response.start',
+            'status': status,
+            'headers': headers,
+        })
+        await send({
+            'type': 'http.response.zerocopysend',
+            'file': handle,
+            'offset': offset,
+            'count': count,
+        })
+
+    with path.open('rb') as handle:
+        os.truncate(path, 5)
+        async with _serving(app) as server:
+            port = server_port(server)
+            if protocol == 'h2':
+                with pytest.raises(ConnectionAbortedError, match='stream 1 reset'):
+                    await h2_request(port=port)
+            else:
+                reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                try:
+                    writer.write(
+                        b'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'
+                    )
+                    await writer.drain()
+                    assert await asyncio.wait_for(reader.read(), timeout=5) == b''
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
 
 
 async def test_absent_offset_starts_at_the_current_position(tmp_path: Path) -> None:
@@ -116,7 +166,7 @@ async def test_absent_offset_starts_at_the_current_position(tmp_path: Path) -> N
 async def test_a_range_is_clamped_to_what_the_file_actually_holds(
     tmp_path: Path,
 ) -> None:
-    """The framing length is the file's, never the application's claim.
+    """Without a declared length, frame the response from the available bytes.
 
     A `count` past the end, or an `offset` past it entirely, describes bytes
     that do not exist. Trusting either would declare a `Content-Length` the
@@ -147,6 +197,7 @@ async def test_a_range_is_clamped_to_what_the_file_actually_holds(
             )
             assert (status, body) == (200, b'56789')
             assert headers[b'content-length'] == b'5'
+            assert await h2_request(port=port, path='/overshoot') == (200, b'56789')
             # Wholly past the end is an empty body, not an error: the range is
             # simply satisfied by nothing.
             assert await _http1(port, b'/past-eof') == (200, b'')
