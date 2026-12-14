@@ -20,8 +20,7 @@ pub(crate) trait HttpResponseTransport {
     /// Charge an event that did not come through `HttpSendState` to the
     /// connection's byte budget.
     ///
-    /// Only the WebSocket handshake takes this route — a denial response is
-    /// driven straight from the handshake loop, so it never passes the ASGI
+    /// Static responses and WebSocket denials never pass the ASGI
     /// admission that charges an ordinary response body. HTTP/1 has no
     /// connection budget and keeps the default.
     async fn admit_outbound_event(

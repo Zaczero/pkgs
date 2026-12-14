@@ -25,6 +25,7 @@ use crate::error::{ConfigError, H2CornError, unexpected_join_error};
 use crate::http::header::{configured_response_field_is_forbidden, lowercase_header_name_is_valid};
 use crate::http::header_value::header_value_is_valid;
 use crate::http::policy::{RequestPolicies, ResolvedRequestPolicy};
+use crate::http::static_responses::StaticResponses;
 use crate::log::emit_banner as emit_access_banner;
 use crate::proxy_protocol::{ProxyProtocolMode, TrustedPeer, parse_trusted_peer};
 use crate::pyapi::errors::{IntoPyResult as _, into_pyerr};
@@ -577,6 +578,14 @@ fn install_prepared_application(
     prepared: &Bound<'_, PyAny>,
     shard: &Shard,
 ) -> PyResult<()> {
+    let responses = prepared.getattr("static_responses")?;
+    if !responses.is_none() {
+        let responses = responses.cast::<StaticResponses>()?;
+        shard
+            .static_responses
+            .set(Arc::clone(&responses.get().0))
+            .map_err(|_| PyRuntimeError::new_err("static responses already initialized"))?;
+    }
     shard.install_application(
         py,
         prepared.getattr("app")?.unbind(),
@@ -1504,6 +1513,7 @@ mod tests {
             prepared.setattr("app", original.bind(py)).unwrap();
             prepared.setattr("state", state).unwrap();
             prepared.setattr("notify_drain", py.None()).unwrap();
+            prepared.setattr("static_responses", py.None()).unwrap();
             let shard = ShardHandle::test_stub(py);
 
             install_prepared_application(py, &prepared, &shard).unwrap();

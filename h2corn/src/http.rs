@@ -10,4 +10,5 @@ pub(crate) mod planner;
 pub(crate) mod policy;
 pub(crate) mod response;
 pub(crate) mod scope;
+pub(crate) mod static_responses;
 pub(crate) mod types;

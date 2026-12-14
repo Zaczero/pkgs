@@ -1,4 +1,4 @@
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from typing import Never, Self, final
 
 from h2corn._config import Config
@@ -8,6 +8,7 @@ from h2corn._server import TlsMaterial
 __all__ = [
     'SendAfterCloseError',
     '_PreparedConfig',
+    '_StaticResponses',
     'duration_fits_monotonic_clock',
     'emit_banner',
     'prepare_config',
@@ -17,6 +18,14 @@ __all__ = [
 
 class SendAfterCloseError(OSError):
     """Raised when an application sends on an HTTP or WebSocket stream the server has already closed."""
+
+@final
+class _StaticResponses:
+    """Immutable loop-local table of complete identity responses."""
+
+    def __new__(
+        cls, entries: Iterable[tuple[bytes, tuple[tuple[bytes, bytes], ...], bytes]]
+    ) -> Self: ...
 
 @final
 class _PreparedConfig:

@@ -57,6 +57,10 @@ per-scope place for an application's namespaced key.
     options:
       show_signature: false
 
+::: h2corn.types.StaticExtension
+    options:
+      show_signature: false
+
 ::: h2corn.types.ExtensionParameters
     options:
       show_signature: false
@@ -105,3 +109,7 @@ A [`TLSExtension`][h2corn.types.TLSExtension] mapping; see [Direct TLS](../guide
 ### `LifespanExtensions["h2corn.drain"]` { #h2corn.types.LifespanExtensions.h2corn.drain }
 
 A [`DrainExtension`][h2corn.types.DrainExtension] mapping; see [Graceful drain notification](../asgi.md#graceful-drain-notification).
+
+### `LifespanExtensions["h2corn.http.static"]` { #h2corn.types.LifespanExtensions.h2corn.http.static }
+
+A [`StaticExtension`][h2corn.types.StaticExtension] mapping; see [Constant GET responses](../asgi.md#constant-get-responses).

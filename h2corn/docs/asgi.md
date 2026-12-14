@@ -165,6 +165,57 @@ first. Notification doesn't extend the [shutdown budget](guide/operations.md#shu
 If you start a background listener, cancel and join it when lifespan ends.
 Startup rollback, for example, can run cleanup without any drain notice.
 
+## Constant GET responses
+
+With `--lifespan on`, the **top-level** ASGI callable can offer constant
+`200` responses through the optional `h2corn.http.static` extension.
+Only offer an unencoded, in-memory representation that is the same for
+every host and client. A hit skips the HTTP application entirely, including
+authentication, middleware, request IDs, metrics and other hooks. Server
+admission limits, access logging and HTTP/2 flow control still apply.
+
+After receiving `lifespan.startup`, before sending `lifespan.startup.complete`:
+
+```python
+cap = scope.get("extensions", {}).get("h2corn.http.static", {})
+if cap.get("version") == 1 and cap.get("app_id") == id(app):
+    await send({
+        "type": "h2corn.http.static",
+        "app": app,
+        "entries": [(b"/hello", ((b"content-type", b"text/plain"),), b"hello")],
+    })
+```
+
+`app` is the actual callable, not its factory. Don't forward registration
+from an inner app: the server checks identity. Send once per lifespan.
+The server consumes the iterable during `send`, retains immutable `bytes`
+bodies and snapshots paths and fields. Each loop installs its own table
+only after successful startup. Restart to replace it.
+
+Each triple contains a unique, unescaped ASCII path starting with `/`, a
+tuple of up to 64 lowercase ASGI header pairs, and the complete `bytes` body.
+Omit hop-by-hop fields, `Trailer`, `Set-Cookie`, `Content-Encoding` and
+`Content-Range`. If present, one `Content-Length` must equal the byte count
+in decimal. Invalid entries raise `TypeError` or `ValueError`. The table
+stops at 16,384 entries or before exceeding 128 MiB of paths, field names,
+values and bodies combined. **Always implement the ordinary HTTP fallback**:
+the server may stop consuming the iterable early or decline any hit.
+
+Only exact, bodyless GETs with no query or configured root path qualify.
+`Accept` can be absent, `*/*`, or a single list matching the unparameterized
+`Content-Type` (including wildcards). All weights must be positive. Complex
+parameters or quoted strings fall through to the app. `Accept-Encoding` must be
+absent or one field exactly equal to `identity`, `gzip`, `gzip, br`,
+`gzip, deflate`, `gzip, deflate, br` or `gzip, deflate, br, zstd`.
+The application promises the same response regardless of browser metadata
+(including `Sec-Fetch-*`, `Sec-CH-*`, priority and language), client and
+proxy addresses (`Forwarded`, `Via`, `X-Forwarded-For`, `CDN-Loop`), host,
+port or scheme. Conditions, ranges, HEAD, forwarded prefixes, `Origin`,
+`Cookie`, `Authorization`, cache directives and unknown fields go to the
+app. This includes vendor-specific forwarding and tracing fields: the
+server cannot infer which of them an application uses. It does not infer
+cache policy or negotiate variants.
+
 ## HTTP disconnects
 
 HTTP/1.1 wire chunks are not ASGI message boundaries. h2corn can combine

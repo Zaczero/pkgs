@@ -73,6 +73,25 @@ class DrainExtension(TypedDict):
     wait: Callable[[], Coroutine[Any, Any, None]]
 
 
+class StaticExtension(TypedDict):
+    """Registration capability. Compare `app_id` to `id(app)` before sending."""
+
+    version: Literal[1]
+    app_id: int
+
+
+class LifespanHTTPStatic(TypedDict):
+    """Offer (raw path, header tuple, body) triples for constant identity GETs.
+
+    Send once before startup completion, with the top-level callable as `app`.
+    The application must also serve every offered response normally.
+    """
+
+    type: Literal['h2corn.http.static']
+    app: object
+    entries: Iterable[tuple[bytes, tuple[HeaderPair, ...], bytes]]
+
+
 # Functional syntax preserves the ASGI extension names verbatim; dotted keys
 # cannot be declared with class-syntax TypedDict fields.
 #: Extensions mapping advertised on HTTP scopes.
@@ -101,7 +120,13 @@ WebSocketExtensions = TypedDict(
     },
 )
 #: Extensions advertised on the lifespan scope with `lifespan="on"`.
-LifespanExtensions = TypedDict('LifespanExtensions', {'h2corn.drain': DrainExtension})
+LifespanExtensions = TypedDict(
+    'LifespanExtensions',
+    {
+        'h2corn.drain': DrainExtension,
+        'h2corn.http.static': NotRequired[StaticExtension],
+    },
+)
 #: Union of [`HTTPExtensions`][h2corn.types.HTTPExtensions] and [`WebSocketExtensions`][h2corn.types.WebSocketExtensions].
 Extensions = HTTPExtensions | WebSocketExtensions
 
@@ -423,6 +448,7 @@ SendMessage = (
     | WebSocketHTTPResponseStart
     | WebSocketHTTPResponseBody
     | LifespanStartupComplete
+    | LifespanHTTPStatic
     | LifespanStartupFailed
     | LifespanShutdownComplete
     | LifespanShutdownFailed
@@ -484,6 +510,7 @@ __all__ = (
     'Headers',
     'LifespanASGIVersions',
     'LifespanExtensions',
+    'LifespanHTTPStatic',
     'LifespanMode',
     'LifespanScope',
     'LifespanShutdown',
@@ -504,6 +531,7 @@ __all__ = (
     'SendMessage',
     'ServerHeaderMode',
     'State',
+    'StaticExtension',
     'SupportsFileno',
     'TLSExtension',
     'WebSocketAccept',

@@ -19,7 +19,7 @@ pub(crate) use crate::http::app::buffered::{
 };
 use crate::http::response::{
     HttpResponseTransport, ResponseActions, ResponseController, apply_admitted_http_event,
-    finalize_response,
+    apply_http_event, finalize_response,
 };
 use crate::log::{HttpAccessLogState, ResponseLogState};
 use crate::runtime::{RequestAdmission, RequestContext, StreamInput, start_app_call};
@@ -66,6 +66,39 @@ pub(crate) async fn run_http_request<T: HttpResponseTransport>(
     let response_log = &mut access_log.response;
     let head_only = ctx.request.method == Method::HEAD;
     let mut controller = ResponseController::new(head_only, ctx.request.accepts_trailers());
+    let shard = ctx.connection.app.pick_shard();
+    if let Some(table) = shard.static_responses.get()
+        && matches!(request_body, HttpRequestBody::NoBody)
+        && let Some(reply) = table.lookup(&ctx)
+    {
+        // Admission remains live through delivery, including H2 byte credit
+        // and completion accounting. Never retry a failed write via the app.
+        return watch_peer(
+            async {
+                let mut actions = ResponseActions::new();
+                for event in reply.events() {
+                    apply_http_event(
+                        &mut controller,
+                        transport,
+                        &mut actions,
+                        response_log,
+                        event,
+                    )
+                    .await?;
+                }
+                finalize_response(
+                    &mut controller,
+                    transport,
+                    &mut actions,
+                    response_log,
+                    Ok(()),
+                )
+                .await
+            },
+            peer_lost,
+        )
+        .await;
+    }
     let input = match &request_body {
         HttpRequestBody::Stream { disconnect, .. } => Some(Arc::clone(disconnect)),
         HttpRequestBody::NoBody | HttpRequestBody::Single(_) => None,
@@ -79,6 +112,7 @@ pub(crate) async fn run_http_request<T: HttpResponseTransport>(
         send_state.failure_notification()
     };
     let app_task = start_app_call(
+        shard,
         Arc::clone(&ctx.connection),
         AppCallArgs::http(ctx, request_body, send_state),
         admission,
@@ -99,6 +133,13 @@ pub(crate) async fn run_http_request<T: HttpResponseTransport>(
         )
         .await
     };
+    watch_peer(response, peer_lost).await
+}
+
+async fn watch_peer(
+    response: impl Future<Output = Result<(), H2CornError>>,
+    peer_lost: impl Future<Output = io::Error>,
+) -> Result<(), H2CornError> {
     tokio::pin!(response, peer_lost);
     poll_fn(|cx| match response.as_mut().poll(cx) {
         Poll::Ready(result) => Poll::Ready(result),

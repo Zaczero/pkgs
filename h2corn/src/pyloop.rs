@@ -45,6 +45,7 @@ use tokio::task::AbortHandle;
 use crate::app_call::AppCallArgs;
 use crate::bridge::ReadyNone;
 use crate::error::H2CornError;
+use crate::http::static_responses::Table as StaticTable;
 pub(crate) use crate::pyloop::future::{
     CancelTicket, ResolveOp, ResolvePayload, RustFuture, new_rust_future,
 };
@@ -290,6 +291,7 @@ pub(crate) struct ShardHandle {
     /// per-request awaitable — a shared constant beats allocating each time.
     ready_none: Py<ReadyNone>,
     application: Mutex<Option<LoopApplication>>,
+    pub(crate) static_responses: OnceLock<Arc<StaticTable>>,
 }
 
 struct LoopApplication {
@@ -395,6 +397,7 @@ impl ShardHandle {
             pump: PyOnceLock::new(),
             ready_none: Py::new(py, ReadyNone)?,
             application: Mutex::new(None),
+            static_responses: OnceLock::new(),
         });
 
         let pump = pump::Pump::into_callable(py, &shard)?;
@@ -452,6 +455,7 @@ impl ShardHandle {
             pump: PyOnceLock::new(),
             ready_none: Py::new(py, ReadyNone).expect("test ready_none"),
             application: Mutex::new(None),
+            static_responses: OnceLock::new(),
         })
     }
 

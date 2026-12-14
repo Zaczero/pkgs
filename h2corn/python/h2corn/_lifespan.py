@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, MutableMapping
     from typing import Any
 
+    from h2corn._lib import _StaticResponses
     from h2corn.types import (
         Application,
         ApplicationFactory,
@@ -170,6 +171,7 @@ class LifespanRunner:
     def __init__(self, app: Application):
         self._app = cast('FrameworkASGIApp', app)
         self.state: State = {}
+        self.static_responses: _StaticResponses | None = None
         self.notify_drain: Callable[[], None] | None = None
         self._recv: asyncio.Queue[FrameworkMessage] = asyncio.Queue()
         self._send: asyncio.Queue[FrameworkMessage] = asyncio.Queue()
@@ -241,7 +243,10 @@ class LifespanRunner:
             # Keep auto detection on the original scope. Rejecting a new key
             # there could silently turn a failed startup into no lifespan.
             self.notify_drain, wait = _drain_signal()
-            scope['extensions'] = {'h2corn.drain': {'wait': wait}}
+            scope['extensions'] = {
+                'h2corn.drain': {'wait': wait},
+                'h2corn.http.static': {'version': 1, 'app_id': id(self._app)},
+            }
         startup_seen = False
 
         async def receive():
@@ -250,6 +255,24 @@ class LifespanRunner:
             return await self._recv.get()
 
         async def send(message: FrameworkMessage):
+            if message.get('type') == 'h2corn.http.static':
+                if (
+                    not required
+                    or not startup_seen
+                    or self._active is not None
+                    or self.static_responses is not None
+                ):
+                    raise RuntimeError(
+                        'register static responses once during required startup'
+                    )
+                if message.get('app') is not self._app:
+                    raise ValueError(
+                        'only the top-level application can register static responses'
+                    )
+                from h2corn._lib import _StaticResponses
+
+                self.static_responses = _StaticResponses(message['entries'])
+                return
             if (
                 self._active is None
                 and message.get('type') == 'lifespan.startup.complete'
@@ -461,6 +484,11 @@ class PreparedApplication:
     @property
     def state(self) -> State | None:
         return None if self._runner is None else self._runner.state
+
+    @property
+    def static_responses(self) -> _StaticResponses | None:
+        """The table for this request loop only, installed after startup."""
+        return None if self._runner is None else self._runner.static_responses
 
     @property
     def notify_drain(self) -> Callable[[], None] | None:

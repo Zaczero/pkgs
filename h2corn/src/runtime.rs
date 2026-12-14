@@ -908,12 +908,12 @@ pub(crate) fn try_acquire_request_admission(app: &AppRuntime) -> Option<RequestA
 /// Python and never fails — startup errors arrive through the returned
 /// future like any other app failure.
 pub(crate) fn start_app_call(
+    shard: Shard,
     connection: ConnectionContext,
     args: Box<AppCallArgs>,
     admission: RequestAdmission,
     failure: Option<Arc<dyn ApplicationFailure>>,
 ) -> SlotFuture<Result<(), H2CornError>, RequestTaskGuard> {
-    let shard = connection.app.pick_shard();
     let guard = RequestTaskGuard::new(admission, connection, failure);
     let slot = TaskSlot::with_guard(guard);
     shard.push(PumpEvent::StartTask {

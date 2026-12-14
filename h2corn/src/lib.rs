@@ -57,6 +57,7 @@ fn init_lib_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(h2corn_pgo_collect)]
     pyo3_extra::add_functions!(m; pgo::begin, pgo::finish);
     m.add_class::<pyapi::PreparedConfig>()?;
+    m.add_class::<http::static_responses::StaticResponses>()?;
     m.add(
         "SendAfterCloseError",
         m.py().get_type::<pyapi::errors::SendAfterCloseError>(),

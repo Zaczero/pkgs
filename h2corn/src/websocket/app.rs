@@ -248,6 +248,7 @@ pub(super) fn start_websocket_app(
     let task_send_state = send_state.clone();
 
     let app_task = start_app_call(
+        connection.app.pick_shard(),
         connection,
         AppCallArgs::websocket(
             ctx,

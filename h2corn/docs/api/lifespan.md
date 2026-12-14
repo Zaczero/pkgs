@@ -15,6 +15,10 @@ in the ASGI lifespan protocol.
     options:
       show_signature: false
 
+::: h2corn.types.LifespanHTTPStatic
+    options:
+      show_signature: false
+
 ::: h2corn.types.LifespanShutdown
     options:
       show_signature: false
