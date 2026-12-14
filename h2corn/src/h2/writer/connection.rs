@@ -1250,7 +1250,7 @@ fn initial_settings(config: &ServerConfig) -> Settings {
             .http2
             .max_header_list_size
             .map(|size| u32::try_from(size.get()).unwrap_or(u32::MAX)),
-        enable_connect_protocol: Some(true),
+        enable_connect_protocol: config.http2.extended_connect.then_some(true),
     }
 }
 

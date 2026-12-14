@@ -45,6 +45,8 @@ The repository's [Notebook service](https://github.com/Zaczero/pkgs/blob/main/h2
 
 Native gRPC requires HTTP/2 (`h2` over ALPN for [Direct TLS](tls.md), or cleartext `h2c` prior knowledge on a private upstream hop behind a [reverse proxy](proxy.md)).
 
+For [Connect WebSocket streaming](https://connectrpc.com/docs/protocol/#websocket-request), the application must receive an HTTP/1.1 `Upgrade`. With direct TLS, use [`--no-h2-extended-connect`](websockets.md#keep-websockets-on-http11) and leave HTTP/1.1 enabled. This keeps HTTP/2 available for ordinary RPCs. Behind a proxy, check the browser-facing connection too: suppress the HTTP/2 advertisement there or translate extended `CONNECT` into HTTP/1.1 `Upgrade`.
+
 ## Request policies and deadlines
 
 With `grpc=True`, unmatched native gRPC requests are exempt from global request-body size and body-idle limits, while [`timeout_h2_response_stall`](../configuration.md#option-timeout_h2_response_stall) and [`timeout_h2_write`](../configuration.md#option-timeout_h2_write) stay active.

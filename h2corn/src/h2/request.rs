@@ -156,6 +156,15 @@ impl RequestHeadError {
     }
 }
 
+/// Connection-specific rules for interpreting request fields after HPACK.
+#[derive(Clone, Copy)]
+pub(super) struct RequestHeadOptions {
+    /// TLS forces `:scheme` to `https`; plaintext keeps the peer value.
+    pub(super) force_https: bool,
+    pub(super) collect_proxy_headers: bool,
+    pub(super) extended_connect: bool,
+}
+
 struct RequestHeadBuilder {
     method: Option<Method>,
     scheme: Option<BytesStr>,
@@ -168,9 +177,7 @@ struct RequestHeadBuilder {
     cookie: Option<CookieMerge>,
     budget: HeaderBudget,
     header_meta: RequestHeaderMeta,
-    /// When true (TLS), force `:scheme` to `https`; plaintext keeps the peer value.
-    force_https: bool,
-    collect_proxy_headers: bool,
+    options: RequestHeadOptions,
 }
 
 /// Where the request's `cookie` value is being assembled.
@@ -205,7 +212,7 @@ enum HeaderSection {
 }
 
 impl RequestHeadBuilder {
-    fn new(limits: HeaderLimits, force_https: bool, collect_proxy_headers: bool) -> Self {
+    fn new(limits: HeaderLimits, options: RequestHeadOptions) -> Self {
         Self {
             method: None,
             scheme: None,
@@ -218,8 +225,7 @@ impl RequestHeadBuilder {
             cookie: None,
             budget: HeaderBudget::new(limits),
             header_meta: RequestHeaderMeta::default(),
-            force_https,
-            collect_proxy_headers,
+            options,
         }
     }
 
@@ -281,7 +287,8 @@ impl RequestHeadBuilder {
             },
             b"path" => push_request_pseudo(&mut self.path, self.section, value)
                 .map_err(RequestHeadError::stream_protocol),
-            b"protocol" => {
+            // RFC 8441 §3: without the advertised setting this is an unknown pseudo-field.
+            b"protocol" if self.options.extended_connect => {
                 let value = Protocol::from_valid_token(value).ok_or_else(|| {
                     RequestHeadError::stream_protocol(H2Error::InvalidRequestPseudoField)
                 })?;
@@ -360,7 +367,7 @@ impl RequestHeadBuilder {
                 known_name,
                 &value,
                 self.regular_headers.len(),
-                self.collect_proxy_headers,
+                self.options.collect_proxy_headers,
             );
         }
         if known_name == Some(KnownRequestHeaderName::Host) {
@@ -490,7 +497,7 @@ impl RequestHeadBuilder {
     }
 
     fn resolve_scheme(&self, scheme: BytesStr) -> BytesStr {
-        if self.force_https {
+        if self.options.force_https {
             BytesStr::from_static("https")
         } else {
             scheme
@@ -617,10 +624,9 @@ pub(super) fn decode_request_head(
     decoder: &mut Decoder,
     block: Bytes,
     limits: HeaderLimits,
-    force_https: bool,
-    collect_proxy_headers: bool,
+    options: RequestHeadOptions,
 ) -> Result<RequestHead, RequestHeadError> {
-    let mut builder = RequestHeadBuilder::new(limits, force_https, collect_proxy_headers);
+    let mut builder = RequestHeadBuilder::new(limits, options);
     let mut bytes = block;
     match decoder.decode_block(&mut bytes, |field| builder.push(field)) {
         Ok(()) => {},
@@ -686,12 +692,21 @@ mod tests {
     use bytes::{Bytes, BytesMut};
     use http::Method;
 
-    use super::{HeaderLimits, RequestHeadError, decode_request_head, decode_trailer_block};
+    use super::{
+        HeaderLimits, RequestHeadError, RequestHeadOptions, decode_request_head,
+        decode_trailer_block,
+    };
     use crate::error::H2Error;
     use crate::h2::frame::ErrorCode;
     use crate::hpack::{DecodeBlockError, Decoder, DecoderError, Encoder, HpackField};
     use crate::http::header_meta::ProxyHeaderSlots;
     use crate::http::types::{KnownRequestHeaderName, RequestHeaderNameRef, status_code};
+
+    const DIRECT_HTTP: RequestHeadOptions = RequestHeadOptions {
+        force_https: false,
+        collect_proxy_headers: false,
+        extended_connect: true,
+    };
 
     fn encode_request_block(headers: &[(&[u8], &[u8])]) -> Bytes {
         let mut encoder = Encoder::new();
@@ -786,8 +801,7 @@ mod tests {
             &mut decoder,
             block,
             HeaderLimits::new(NonZeroUsize::new(90), None),
-            false,
-            false,
+            DIRECT_HTTP,
         );
 
         assert!(matches!(
@@ -816,8 +830,7 @@ mod tests {
             &mut decoder,
             block,
             HeaderLimits::new(NonZeroUsize::new(exact_received_size), None),
-            false,
-            false,
+            DIRECT_HTTP,
         )
         .expect("received header list size should ignore synthesized host");
 
@@ -847,8 +860,7 @@ mod tests {
             &mut decoder,
             block,
             HeaderLimits::new(None, None),
-            false,
-            false,
+            DIRECT_HTTP,
         )
         .expect("valid HTTP/2 request should decode");
 
@@ -878,8 +890,7 @@ mod tests {
             &mut decoder,
             block,
             HeaderLimits::new(None, None),
-            false,
-            false,
+            DIRECT_HTTP,
         )
         .expect("valid HTTP/2 request should decode");
 
@@ -913,8 +924,10 @@ mod tests {
             &mut decoder,
             block,
             HeaderLimits::new(None, None),
-            false,
-            true,
+            RequestHeadOptions {
+                collect_proxy_headers: true,
+                ..DIRECT_HTTP
+            },
         )
         .expect("valid HTTP/2 request should decode");
 
@@ -948,8 +961,10 @@ mod tests {
             &mut decoder,
             block,
             HeaderLimits::new(None, None),
-            true,
-            false,
+            RequestHeadOptions {
+                force_https: true,
+                ..DIRECT_HTTP
+            },
         )
         .expect("valid HTTP/2 request should decode");
 
@@ -970,8 +985,7 @@ mod tests {
             &mut decoder,
             block,
             HeaderLimits::new(None, None),
-            false,
-            false,
+            DIRECT_HTTP,
         )
         .expect("valid HTTP/2 request should decode");
 
@@ -992,8 +1006,7 @@ mod tests {
             &mut decoder,
             block,
             HeaderLimits::new(None, None),
-            false,
-            false,
+            DIRECT_HTTP,
         )
         .expect("valid HTTP/2 request should decode");
 
@@ -1022,8 +1035,7 @@ mod tests {
             &mut decoder,
             block,
             HeaderLimits::new(None, NonZeroUsize::new(1)),
-            false,
-            false,
+            DIRECT_HTTP,
         );
 
         assert!(matches!(
@@ -1055,8 +1067,10 @@ mod tests {
             &mut decoder,
             block,
             HeaderLimits::new(None, None),
-            true,
-            false,
+            RequestHeadOptions {
+                force_https: true,
+                ..DIRECT_HTTP
+            },
         );
 
         assert!(
@@ -1085,8 +1099,10 @@ mod tests {
             &mut decoder,
             block,
             HeaderLimits::new(None, None),
-            true,
-            false,
+            RequestHeadOptions {
+                force_https: true,
+                ..DIRECT_HTTP
+            },
         )
         .expect("a matching Host is a valid CONNECT request");
 
@@ -1127,8 +1143,7 @@ mod tests {
             &mut decoder,
             block,
             HeaderLimits::new(None, None),
-            false,
-            false,
+            DIRECT_HTTP,
         );
 
         assert!(matches!(
@@ -1156,8 +1171,7 @@ mod tests {
             &mut decoder,
             block,
             HeaderLimits::new(None, None),
-            false,
-            false,
+            DIRECT_HTTP,
         );
         let Err(RequestHeadError::Stream { error, .. }) = result else {
             panic!("upper-case field must be rejected");
@@ -1203,8 +1217,7 @@ mod tests {
             &mut decoder,
             valid,
             HeaderLimits::new(None, None),
-            false,
-            false,
+            DIRECT_HTTP,
         )
         .expect("valid unknown field must be accepted");
 
@@ -1213,8 +1226,7 @@ mod tests {
             &mut decoder,
             invalid,
             HeaderLimits::new(None, None),
-            false,
-            false,
+            DIRECT_HTTP,
         );
         assert!(matches!(
             result,
@@ -1250,8 +1262,7 @@ mod tests {
             &mut decoder,
             block.freeze(),
             HeaderLimits::new(None, NonZeroUsize::new(1)),
-            false,
-            false,
+            DIRECT_HTTP,
         );
 
         assert!(matches!(
@@ -1281,8 +1292,7 @@ mod tests {
             &mut decoder,
             bad.freeze(),
             HeaderLimits::new(None, None),
-            false,
-            false,
+            DIRECT_HTTP,
         );
         assert!(matches!(
             first,
@@ -1312,8 +1322,7 @@ mod tests {
             &mut decoder,
             good.freeze(),
             HeaderLimits::new(None, None),
-            false,
-            false,
+            DIRECT_HTTP,
         );
         assert!(
             matches!(

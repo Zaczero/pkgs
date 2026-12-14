@@ -15,6 +15,8 @@ h2corn hello:app \
 
 ALPN advertises `h2,http/1.1` by default, or `h2` only with [`--no-http1`](../configuration.md#option-http1). Encrypted private keys, legacy TLS versions, and OpenSSL cipher strings are unsupported; decrypt keys before startup.
 
+To serve HTTP/2 and [keep WebSockets on HTTP/1.1](websockets.md#keep-websockets-on-http11), use `--no-h2-extended-connect`. This changes HTTP/2 settings, not ALPN.
+
 ## Mutual TLS
 
 Provide [`--cafile`](../configuration.md#option-cafile) and set [`--client-cert-mode`](../configuration.md#option-client_cert_mode) to `optional` or `required` (default `none`):

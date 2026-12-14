@@ -213,6 +213,7 @@ _FLOAT_FIELDS: tuple[str, ...] = (
 _BOOL_FIELDS: tuple[str, ...] = (
     'reuse_port',
     'http1',
+    'h2_extended_connect',
     'grpc',
     'access_log',
     'websocket_per_message_deflate',
@@ -670,6 +671,7 @@ def test_config_from_env_reads_layered_values(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv('H2CORN_MAX_REQUESTS_JITTER', '2')
     monkeypatch.setenv('H2CORN_TIMEOUT_WORKER_HEALTHCHECK', '3.5')
     monkeypatch.setenv('H2CORN_HTTP1', 'false')
+    monkeypatch.setenv('H2CORN_H2_EXTENDED_CONNECT', 'false')
     monkeypatch.setenv('H2CORN_GRPC', 'true')
     monkeypatch.setenv('H2CORN_PIDFILE', 'server.pid')
     monkeypatch.setenv('H2CORN_CERTFILE', 'server.crt')
@@ -719,6 +721,7 @@ def test_config_from_env_reads_layered_values(monkeypatch: pytest.MonkeyPatch) -
     assert config.max_requests_jitter == 2
     assert config.timeout_worker_healthcheck == 3.5
     assert config.http1 is False
+    assert config.h2_extended_connect is False
     assert config.grpc is True
     assert config.pidfile == Path('server.pid')
     assert config.certfile == Path('server.crt')

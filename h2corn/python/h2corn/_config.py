@@ -1154,6 +1154,7 @@ OPTION_GROUPS: tuple[OptionGroup, ...] = (
         (
             'http1',
             'grpc',
+            'h2_extended_connect',
             'h2_max_concurrent_streams',
             'limit_request_head_size',
             'limit_request_line_size',
@@ -1610,6 +1611,19 @@ class Config:
         converter=_normalize_log_format,
         cli_choices=_LOG_FORMATS,
     )
+    h2_extended_connect: bool = _option(
+        default=True,
+        doc=(
+            'Whether to advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL` and accept '
+            'HTTP/2 extended `CONNECT` (RFC 8441). Disable to keep WebSockets '
+            'on HTTP/1.1 Upgrade while serving ordinary HTTP/2 requests. '
+            'This applies to every route on the connection. Disabling both '
+            '`http1` and `h2_extended_connect` leaves no WebSocket transport.'
+        ),
+        env_parse=_parse_bool,
+        converter=_exact_bool('h2_extended_connect'),
+        cli_action='bool',
+    )
     h2_max_concurrent_streams: int = _option(
         default=256,
         doc='Maximum active HTTP/2 streams per connection. At least 1.',
@@ -2019,6 +2033,7 @@ class Config:
             grpc: bool = False,
             access_log: bool = True,
             log_format: LogFormat = 'text',
+            h2_extended_connect: bool = True,
             h2_max_concurrent_streams: int = 256,
             limit_request_head_size: int | None = 1_048_576,
             limit_request_line_size: int | None = 16_384,

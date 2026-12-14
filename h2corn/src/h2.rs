@@ -29,7 +29,7 @@ use crate::h2::frame::{
 use crate::h2::http::spawn_request_stream;
 use crate::h2::request::{
     HeaderBlockFragment, HeaderBlockTarget, PendingHeaderBlock, RequestHeadError,
-    decode_discarded_header_block, decode_request_head, decode_trailer_block,
+    RequestHeadOptions, decode_discarded_header_block, decode_request_head, decode_trailer_block,
     parse_header_block_fragment, resolve_request_head,
 };
 use crate::h2::state::{
@@ -864,8 +864,11 @@ where
                     &mut state.decoder,
                     block,
                     header_limits,
-                    state.context.security.is_tls(),
-                    state.context.config.proxy.trust_headers,
+                    RequestHeadOptions {
+                        force_https: state.context.security.is_tls(),
+                        collect_proxy_headers: state.context.config.proxy.trust_headers,
+                        extended_connect: state.context.config.http2.extended_connect,
+                    },
                 ),
             )?;
             state.refresh_body_deadline(stream_id);

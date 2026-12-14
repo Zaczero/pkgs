@@ -935,7 +935,8 @@ async def test_http1_websocket_disconnect_before_accept() -> None:
             await writer.wait_closed()
 
 
-async def test_http1_websocket_upgrade_round_trip() -> None:
+@pytest.mark.parametrize('extended', [False, True])
+async def test_http1_websocket_upgrade_round_trip(extended: bool) -> None:
     from fastapi import FastAPI, WebSocket
 
     websocket_app = FastAPI()
@@ -947,7 +948,7 @@ async def test_http1_websocket_upgrade_round_trip() -> None:
         await websocket.send_text(f'echo:{message}')
         await websocket.close()
 
-    config = Config(port=0)
+    config = Config(port=0, h2_extended_connect=extended)
     async with running_server(websocket_app, config) as server:
         headers, echoed = await asyncio.wait_for(
             _http1_websocket_round_trip(

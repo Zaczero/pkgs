@@ -218,6 +218,7 @@ impl<'py> PyConfig<'py> {
 
     fn http2(&self) -> PyResult<Http2Config> {
         Ok(Http2Config {
+            extended_connect: self.get("h2_extended_connect")?,
             max_concurrent_streams: self.get("h2_max_concurrent_streams")?,
             max_header_list_size: match self.get::<Option<u32>>("h2_max_header_list_size")? {
                 None => None,
@@ -1554,6 +1555,7 @@ mod tests {
         config.setattr("limit_request_line_size", 4_097).unwrap();
         config.setattr("limit_request_fields", 17).unwrap();
         config.setattr("limit_request_field_size", 211).unwrap();
+        config.setattr("h2_extended_connect", false).unwrap();
         config.setattr("h2_max_concurrent_streams", 321).unwrap();
         config.setattr("h2_max_header_list_size", 65_432).unwrap();
         config.setattr("h2_max_header_block_size", 76_543).unwrap();
@@ -1663,6 +1665,7 @@ mod tests {
                 .map(NonZeroUsize::get),
             Some(211),
         );
+        assert!(!extracted.http2.extended_connect);
         assert_eq!(extracted.http2.max_concurrent_streams.get(), 321);
         assert_eq!(
             extracted.http2.max_header_list_size.map(NonZeroUsize::get),

@@ -4,14 +4,14 @@ description: Run h2corn behind nginx, Caddy, or HAProxy over a private h2c upstr
 
 # Behind a reverse proxy
 
-Terminate client TLS and ALPN at the reverse proxy, and connect to h2corn over cleartext HTTP/2 (`h2c` [prior knowledge](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.3)) on a private TCP or Unix socket. Keeping the internal hop on HTTP/2 avoids HTTP/1.1 downgrade framing ambiguities ([request smuggling](https://portswigger.net/web-security/request-smuggling/advanced/http2-downgrading)). To terminate TLS directly instead, see [Direct TLS](tls.md).
+Terminate client TLS and ALPN at the reverse proxy, and forward ordinary HTTP requests to h2corn over cleartext HTTP/2 (`h2c` [prior knowledge](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.3)) on a private TCP or Unix socket. Keeping those requests on HTTP/2 avoids HTTP/1.1 downgrade framing ambiguities ([request smuggling](https://portswigger.net/web-security/request-smuggling/advanced/http2-downgrading)). To terminate TLS directly instead, see [Direct TLS](tls.md).
 
 <figure markdown>
 
 ```mermaid
 flowchart LR
   accTitle: h2corn reverse proxy protocol and trust topology
-  accDescr: A client reaches a TLS-terminating reverse proxy over HTTPS. The proxy reaches h2corn over cleartext HTTP/2 prior knowledge inside a private trust boundary. Only the proxy peer is allowed to supply forwarding identity headers.
+  accDescr: A client reaches a TLS-terminating reverse proxy over HTTPS. For ordinary HTTP requests, the proxy reaches h2corn over cleartext HTTP/2 prior knowledge inside a private trust boundary. Only the proxy peer is allowed to supply forwarding identity headers.
 
   client["client / browser<br>public network"]
   subgraph boundary["private trust boundary"]
@@ -23,7 +23,7 @@ flowchart LR
   client -- "HTTPS" --> proxy
 ```
 
-  <figcaption>The edge terminates client TLS; the private hop uses h2c and trusts forwarding metadata only from allowlisted proxy peers.</figcaption>
+  <figcaption>The edge terminates client TLS; ordinary HTTP requests use h2c on the private hop. h2corn trusts forwarding metadata only from allowlisted proxy peers.</figcaption>
 </figure>
 
 ## Proxy requirements
@@ -65,7 +65,7 @@ h2corn hello:app \
 
 ## Caddy
 
-[Caddy](https://caddyserver.com/) speaks `h2c` upstream via `h2c://` in [`reverse_proxy`](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy). The template splits HTTP/1.1 WebSocket `Upgrade` traffic to an HTTP/1.1 upstream; keep h2corn HTTP/1 enabled.
+[Caddy](https://caddyserver.com/) speaks `h2c` upstream via `h2c://` in [`reverse_proxy`](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy). The template routes HTTP/1.1 WebSocket upgrades over HTTP/1.1 and ordinary requests over h2c. It matches `Upgrade: websocket` and the `upgrade` token in the comma-separated `Connection` header, both case-insensitively. Keep h2corn HTTP/1 enabled for this split.
 
 ```caddy title="Caddyfile (configuration template)"
 --8<-- "Caddyfile"
@@ -103,7 +103,7 @@ h2corn hello:app \
 
 If the proxy runs in a container, attach it and h2corn to a dedicated backend
 network and publish only the proxy's HTTPS port. Terminate TLS at the proxy;
-keep cleartext HTTP/2 between the proxy and h2corn on that private network.
+forward ordinary HTTP requests over cleartext HTTP/2 on that private network.
 Have the proxy replace client-supplied forwarding headers as in the
 [nginx](#nginx), [Caddy](#caddy), or [HAProxy](#haproxy) recipe above. Keep HTTP/1 enabled
 if the proxy uses it for WebSocket upgrades; an HTTP/2-only listener requires

@@ -1,8 +1,8 @@
 example.com {
 	# Split HTTP/1.1 WebSocket upgrades from h2c traffic; keep h2corn HTTP/1 enabled.
 	@websockets {
-		header Connection *Upgrade*
-		header Upgrade websocket
+		header_regexp Connection "(?i)(^|,)[\t ]*upgrade[\t ]*(,|$)"
+		header_regexp Upgrade (?i)^websocket$
 	}
 	reverse_proxy @websockets 127.0.0.1:8000
 

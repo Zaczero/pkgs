@@ -44,6 +44,8 @@ pub(crate) struct Http1Config {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Http2Config {
+    /// RFC 8441: the server's initial SETTINGS and `:protocol` admission must agree.
+    pub extended_connect: bool,
     /// Never zero: a connection that admits no streams serves nothing, so
     /// the configuration rejects it rather than advertising it.
     pub max_concurrent_streams: NonZeroU32,
@@ -79,6 +81,7 @@ impl Default for ForwardedFields {
 impl Default for Http2Config {
     fn default() -> Self {
         Self {
+            extended_connect: true,
             max_concurrent_streams: NonZeroU32::new(256).expect("non-zero"),
             max_header_list_size: None,
             max_header_block_size: None,

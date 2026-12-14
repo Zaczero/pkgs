@@ -2300,11 +2300,13 @@ access_log = false
         '--port',
         '9030',
         '--http1',
+        '--no-h2-extended-connect',
         '--access-log',
         'example:app',
     ])
     assert config.bind == ('127.0.0.1:9030',)
     assert config.http1 is True
+    assert config.h2_extended_connect is False
     assert config.access_log is True
 
 

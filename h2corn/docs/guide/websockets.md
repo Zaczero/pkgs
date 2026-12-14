@@ -24,10 +24,22 @@ On an accepted HTTP/1.1 WebSocket, writing a frame can block the next ping. With
 
 Setting either option to `None` disables this write limit. An application timeout on `send()` alone does not release the connection: the server may still have queued bytes to send after the application exits. HTTP/2 has separate [output and flow-control limits](operations.md#slow-http2-readers).
 
+## Keep WebSockets on HTTP/1.1
+
+If the application requires HTTP/1.1 `Upgrade`, keep HTTP/1.1 enabled and disable only HTTP/2 extended `CONNECT`:
+
+```bash title="development command"
+h2corn ws:app --no-h2-extended-connect
+```
+
+By default, h2corn advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL` on HTTP/2. A browser that already loaded a page over HTTP/2 can then try a WebSocket on that connection instead of opening an HTTP/1.1 connection. Rejecting that handshake in the application need not make the browser retry.
+
+[`--no-h2-extended-connect`](../configuration.md#option-h2_extended_connect) (`Config(h2_extended_connect=False)`) omits the setting and refuses extended `CONNECT` before ASGI dispatch. Ordinary HTTP/2 requests still work. This choice applies to every route, not one WebSocket subprotocol. If a proxy terminates HTTP/2, configure that hop to omit the setting or translate the handshake to HTTP/1.1.
+
 ## HTTP/2-only deployment
 
 ```bash title="development command"
 h2corn ws:app --no-http1
 ```
 
-With [`--no-http1`](../configuration.md#option-http1), WebSockets require [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441) extended `CONNECT` end to end (or a proxy that translates HTTP/1.1 `Upgrade` to RFC 8441). Proxies that forward `Upgrade` over HTTP/1.1 (such as nginx and the split Caddy recipe) require HTTP/1 to remain enabled on h2corn; see [Behind a reverse proxy](proxy.md#behind-a-reverse-proxy).
+With [`--no-http1`](../configuration.md#option-http1), WebSockets require [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441) extended `CONNECT` end to end (or a proxy that translates HTTP/1.1 `Upgrade` to RFC 8441). Disabling both transports leaves an HTTP/2 server without WebSockets. Proxies that forward `Upgrade` over HTTP/1.1 (such as nginx and the split Caddy recipe) require HTTP/1 to remain enabled on h2corn; see [Behind a reverse proxy](proxy.md#behind-a-reverse-proxy).

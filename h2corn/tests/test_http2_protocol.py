@@ -975,12 +975,13 @@ async def test_refused_field_block_ends_the_connection_not_just_the_stream() -> 
     assert seen == [], 'neither request may reach the application'
 
 
-async def test_generic_connect_is_rejected_with_501() -> None:
+@pytest.mark.parametrize('extended', [False, True])
+async def test_generic_connect_is_rejected_with_501(extended: bool) -> None:
     async def app(scope, receive, send):
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'unreachable'})
 
-    config = Config(port=0)
+    config = Config(port=0, h2_extended_connect=extended)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -1054,6 +1055,63 @@ async def test_generic_connect_without_port_resets_stream_before_app_dispatch() 
     assert seen == [], 'the invalid CONNECT must not reach the application'
 
 
+async def test_disabled_extended_connect_omits_setting_and_keeps_http2() -> None:
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append((scope['type'], scope['path']))
+        await send({'type': 'http.response.start', 'status': 204})
+        await send({'type': 'http.response.body'})
+
+    config = Config(port=0, lifespan='off', h2_extended_connect=False)
+    async with running_server(app, config) as server:
+        reader, writer, _conn, authority = await open_h2_connection(
+            port=server_port(server)
+        )
+        try:
+            encoder = hpack.Encoder()
+            headers = encoder.encode([
+                (b':method', b'CONNECT'),
+                (b':protocol', b'websocket'),
+                (b':scheme', b'http'),
+                (b':authority', authority),
+                (b':path', b'/ws'),
+                (b'sec-websocket-version', b'13'),
+            ])
+            writer.write(encode_h2_frame(0x01, headers, flags=0x04, stream_id=1))
+            await writer.drain()
+            frames = await _read_until_stream_end(reader)
+            settings = next(
+                _decode_h2_settings_payload(payload)
+                for kind, flags, _, payload in frames
+                if kind == 0x04 and not flags & 0x01
+            )
+            assert h2.settings.SettingCodes.ENABLE_CONNECT_PROTOCOL not in settings
+            code = int(h2.errors.ErrorCodes.PROTOCOL_ERROR).to_bytes(4, 'big')
+            assert frames[-1] == (0x03, 0, 1, code)
+
+            # Reuse the HPACK context and connection, not just the listener.
+            sibling = encoder.encode([
+                (b':method', b'GET'),
+                (b':scheme', b'http'),
+                (b':authority', authority),
+                (b':path', b'/ready'),
+            ])
+            writer.write(encode_h2_frame(0x01, sibling, flags=0x05, stream_id=3))
+            await writer.drain()
+            response = await _read_until_stream_end(reader, stream_id=3)
+            assert response[-1][0] == 0x01
+            assert (
+                dict(hpack.Decoder().decode(response[-1][3], raw=True))[b':status']
+                == b'204'
+            )
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    assert seen == [('http', '/ready')]
+
+
 async def test_extended_connect_websocket_decodes_masked_h2_data_and_echoes() -> None:
     async def app(scope, receive, send):
         assert scope['type'] == 'websocket'
@@ -1107,6 +1165,15 @@ async def test_extended_connect_websocket_decodes_masked_h2_data_and_echoes() ->
         payload
         for frame_type, _flags, stream_id, payload in frames
         if frame_type == 0x00 and stream_id == 1
+    )
+    assert any(
+        kind == 0x04
+        and not flags & 0x01
+        and _decode_h2_settings_payload(payload).get(
+            h2.settings.SettingCodes.ENABLE_CONNECT_PROTOCOL
+        )
+        == 1
+        for kind, flags, _, payload in frames
     )
     assert websocket_bytes.startswith(b'\x82\x07payload')
     assert b'\x88\x02\x03\xe8' in websocket_bytes
