@@ -82,6 +82,18 @@
 
 ## gometry
 
+### gometry 3.0.0
+
+- **Check code that unpacks `coords.to_nested()`.** Empty multipart members now keep their positions: `()` for a point and `[]` for a line or polygon. Iterate `coords` for vertices only, or call `remove_empty_parts()` to prune empty members recursively before export. Missing array rows stay `None`.
+- **Coordinate slices have narrower types.** `coords.select('XY')[:]` gives `list[tuple[float, float]]`. If a type checker rejects an older `list[tuple[float | None, ...]]` annotation, use `Sequence` for read-only access or assign `list(coords)` to the annotated list before appending other values.
+- If you use `gres[postgis]`, upgrade Gres to 2.0.1 or later alongside Gometry. The extra in Gres 2.0.0 requires `gometry<3`.
+- **Recheck results from custom Web Mercator WKT2 definitions.** A familiar CRS name could override an explicit conversion, silently dropping offsets. Recompute affected coordinates from the original definition and source data.
+- `CRS.to_epsg()` and `identify()` recognize more WKT definitions rounded by GDAL or PROJ. Even a confidence score of 100 does not establish equivalence. Use `same_as()` to compare definitions.
+- Import projected or local coordinates directly from a mapping or `__geo_interface__` provider with `from_geo_interface()`. Use `from_geojson()` for GeoJSON features and their properties.
+- For uncut footprints known to cover less than a hemisphere, `with_space(..., interior="smaller")` selects the smaller side regardless of ring direction. The default still follows the left side.
+- Converting spherical polygons to planar longitude and latitude with `to_space()` now closes both sides of the antimeridian cut, including holes and polar caps.
+- Ellipsoidal area measurements are more accurate for long, narrow polygons where subtracting large areas could obscure the result.
+
 ### gometry 2.3.1
 
 - **Check MLT v2 caches from other writers.** A mismatched reader can silently return incorrect feature IDs or vertex measures. This release reads the interleaved FastPFOR layout used by `mlt-core` 0.28. Gometry’s own `to_mlt()` does not use FastPFOR.
