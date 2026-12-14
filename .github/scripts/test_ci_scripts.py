@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_distributions
 import ci_lib
 import distribution_metadata
+import package_version
 import plan
 import standalone_cargo
 import test_python
@@ -62,6 +63,184 @@ def _repo_cwd_and_offline(monkeypatch: pytest.MonkeyPatch) -> None:
         'resolve_rust_channel',
         lambda channel: 'nightly-2026-12-08' if channel == 'nightly' else channel,
     )
+
+
+def test_release_changelog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = Path('CHANGELOG.md')
+    with pytest.raises(SystemExit, match=r'CHANGELOG\.md'):
+        package_version.changelog_releases()
+    path.write_text(
+        '# Changelog\n\n[githead](#githead) ·\n[retired-package](#retired-package)\n\n'
+        '## retired-package\n\n### retired-package 1.0.0\n\n* Added `--version`.\n'
+        '## githead\n\n### githead 2.0.10\n\n- Fixed a pip error when\n'
+        '  unpacking an archive. Wheel installs were unaffected.\n\n'
+        '### githead 2.0.9\n\nDraft-07 schemas are accepted.\n\n'
+        '```md\n### githead 1.0.0\n- [TODO]\n```\n',
+        encoding='utf-8',
+    )
+    assert package_version.changelog_releases() == {
+        'githead 2.0.10',
+        'githead 2.0.9',
+        'retired-package 1.0.0',
+    }
+
+
+@pytest.mark.parametrize(
+    ('body', 'message'),
+    [
+        ('', 'missing releases'),
+        ('## Unreleased\n- Pending changes.', 'expected ## package'),
+        (
+            '## unreleased\n### unreleased 1.0.0\n- Pending changes.',
+            'expected ## package',
+        ),
+        (
+            '## sizestr\n### sizestr 2.0.3 (draft)\n- Pending changes.',
+            'without dates or drafts',
+        ),
+        (
+            '## sizestr\n### sizestr 2.0.3 - 2026-01-03\n- Corrected rounding.',
+            'without dates or drafts',
+        ),
+        (
+            '## sizestr\n### sizestr 2.0.3, githead 2.0.3\n- Fixed source installs.',
+            'without dates or drafts',
+        ),
+        (
+            '## sizestr\n```md\n### sizestr 2.0.3\n- Not a release.\n```',
+            'missing releases for sizestr',
+        ),
+        (
+            '## sizestr\n### githead 2.0.3\n- Fixed source installs.',
+            'does not match package sizestr',
+        ),
+        ('## sizestr\n### sizestr 2.0.3\n- <!-- write me -->', 'user-facing change'),
+        ('## sizestr\n### sizestr 2.0.3\n- **TODO**', 'user-facing change'),
+        ('## sizestr\n### sizestr 2.0.3\n- [TODO]', 'user-facing change'),
+        (
+            '## sizestr\n### sizestr 2.0.3\n* Draft: pending more work.',
+            'user-facing change',
+        ),
+        (
+            '## sizestr\n### sizestr 2.0.3\n- Fixed imports.\n- [ ] Write notes.',
+            'user-facing change',
+        ),
+        (
+            '## sizestr\n### sizestr 2.0.3\n- Fixed imports.\n~~~md\n## sizestr',
+            'unclosed code fence',
+        ),
+        ('## sizestr\n### sizestr 2.0.3\n- ...', 'user-facing change'),
+        (
+            '## sizestr\n### sizestr 2.0.3\n\n### sizestr 2.0.2\n- Fixed rounding.',
+            'missing release notes for sizestr 2.0.3',
+        ),
+        ('## sizestr\n### sizestr 2.0.3', 'missing release notes for sizestr 2.0.3'),
+        ('## sizestr\n- Fixed rounding.', 'expected a release heading'),
+        ('## sizestr', 'missing releases for sizestr'),
+        (
+            '## sizestr\n### sizestr 2.0.3\n- Fixed imports.\n### sizestr 2.0.3\n- Fixed installs.',
+            'duplicate release sizestr 2.0.3',
+        ),
+        (
+            '## sizestr\n### sizestr 2.0.9\n- Fixed imports.\n### sizestr 2.0.10\n- Fixed installs.',
+            'newest first',
+        ),
+        (
+            '## sizestr\n### sizestr 2.0.3\n- Fixed imports.\n## sizestr\n### sizestr 2.0.2\n- Fixed installs.',
+            'duplicate package sizestr',
+        ),
+    ],
+)
+def test_invalid_changelog(
+    body: str, message: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path('CHANGELOG.md').write_text(
+        f'# Changelog\n\n[sizestr](#sizestr)\n\n{body}\n', encoding='utf-8'
+    )
+    with pytest.raises(SystemExit, match=rf'CHANGELOG\.md:\d+: .*{message}'):
+        package_version.changelog_releases()
+
+
+@pytest.mark.parametrize(
+    'index',
+    [
+        '',
+        '[githead](#githead)',
+        '[githead](#githead) · [sizestr](#sizestr) · [sizestr](#sizestr)',
+        '[githead](#githead) · [sizestr](#other)',
+        '[sizestr](#githead) · [githead](#sizestr)',
+    ],
+)
+def test_invalid_changelog_index(
+    index: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path('CHANGELOG.md').write_text(
+        f'# Changelog\n\n{index}\n\n'
+        '## githead\n### githead 2.0.3\n- Fixed source installs.\n\n'
+        '## sizestr\n### sizestr 2.0.3\n- Fixed rounding.\n',
+        encoding='utf-8',
+    )
+    with pytest.raises(SystemExit, match=r'CHANGELOG\.md:\d+: .*package index'):
+        package_version.changelog_releases()
+
+
+def test_changelog_checks_release_prep_and_tag_ci(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package = 'sizestr'
+    version = ci_lib.package_info(package)['version']
+    (tmp_path / package / package).mkdir(parents=True)
+    (tmp_path / package / 'pyproject.toml').write_bytes(
+        Path(f'{package}/pyproject.toml').read_bytes()
+    )
+    (tmp_path / package / package / '__init__.py').write_text(
+        f'__version__ = "{version}"\n'
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('GITHUB_REF', f'refs/tags/{package}/{version}')
+    monkeypatch.setenv('EVENT_NAME', 'workflow_dispatch')
+    script = REPO_ROOT / '.github/scripts/package_version.py'
+    check = [sys.executable, str(script), 'check-changelog', package, version]
+    path = Path('CHANGELOG.md')
+    # Release prep runs before the bump. Neither another package's exact version
+    # nor a longer version starting with these digits covers the tagged release.
+    next_version = f'{version}0'
+    path.write_text(
+        f'# Changelog\n\n[githead](#githead) · [{package}](#{package})\n\n'
+        f'## githead\n\n### githead {version}\n\n- Fixed source installs.\n\n'
+        f'## {package}\n\n### {package} {next_version}\n\n- Fixed source installs.\n',
+        encoding='utf-8',
+    )
+    subprocess.run([*check[:-1], next_version], check=True)
+    result = subprocess.run(check, capture_output=True, text=True, check=False)
+    assert result.returncode and f'### {package} {version}' in result.stderr
+    with pytest.raises(SystemExit, match=f'### {package} {version}'):
+        plan._resolve_ci_selection()
+    path.write_text(
+        f'# Changelog\n\n[{package}](#{package})\n\n'
+        f'## {package}\n\n### {package} {version}\n\n- Fixed source installs.\n',
+        encoding='utf-8',
+    )
+    subprocess.run(check, check=True)
+    assert plan._resolve_ci_selection()[-1] == package
+
+
+def test_changelog_only_push_checks_structure_without_builds(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv('GITHUB_REF', 'refs/heads/main')
+    monkeypatch.setenv('EVENT_NAME', 'push')
+    monkeypatch.setattr(plan, '_ensure_commit', lambda _sha: True)
+    monkeypatch.setattr(plan, '_git_changed_paths', lambda *_args: ['CHANGELOG.md'])
+    assert plan._resolve_ci_selection() == ([], False, False, False, '')
+    monkeypatch.setattr(plan, 'list_packages', lambda _kind: [])
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit, match=r'CHANGELOG\.md is missing'):
+        plan._resolve_ci_selection()
 
 
 def test_catalog_separates_python_standalone_rust_and_indirect_native() -> None:

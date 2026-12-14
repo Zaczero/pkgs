@@ -471,6 +471,12 @@ uv.lock
 githead/tests/git/HEAD
 jinja2-htmlmin/tests/templates/.*
 
+# Local release drafts and supporting evidence.
+/artifacts/
+
+# Zed workspace settings
+.zed/
+
 # Benchmark runs and generated plots are external artifacts.
 **/bench/results/
 **/benches/results/*
