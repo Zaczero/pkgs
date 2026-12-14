@@ -2,7 +2,7 @@ import asyncio
 import subprocess
 import sys
 from collections.abc import Iterable
-from typing import assert_type, get_origin, get_type_hints
+from typing import Literal, assert_type, cast, get_args, get_origin, get_type_hints
 
 import h2corn
 import pytest
@@ -37,11 +37,15 @@ from h2corn.types import (
     SupportsFileno,
     TLSExtension,
     WebSocketClose,
+    WebSocketConnect,
     WebSocketDisconnect,
     WebSocketExtensions,
     WebSocketReceiveBytes,
     WebSocketReceiveText,
+    WebSocketReceiveWithUTF8,
     WebSocketScope,
+    WebSocketUTF8,
+    WebSocketUTF8Extension,
 )
 
 from tests._support import (
@@ -152,8 +156,43 @@ def _receive_type_is_discriminated(message: ReceiveMessage) -> None:
 def _send_type_is_discriminated(message: SendMessage) -> None:
     if message['type'] == 'http.response.body':
         assert_type(message, HTTPResponseBody)
+    elif message['type'] == 'h2corn.websocket.utf8':
+        assert_type(message, WebSocketUTF8)
     elif message['type'] == 'h2corn.http.static':
         assert_type(message['entries'], Iterable[StaticResponseEntry])
+
+
+async def _typed_websocket_utf8(scope: Scope, receive: Receive, send: Send) -> None:
+    # Compile a handler using the ordinary ASGI types; only the capability
+    # boundary needs a cast (exact-type identity doesn't narrow for Pyright).
+    if scope['type'] != 'websocket':
+        return
+    cap = scope['extensions'].get('h2corn.websocket.utf8')
+    assert_type(cap, WebSocketUTF8Extension | None)
+    if cap is None:
+        return
+    assert_type(cap['version'], Literal[1])
+    assert_type(cap['receive_type'], type[WebSocketReceiveWithUTF8])
+    assert_type(cap['send_type'], type)
+    if cap['version'] != 1 or type(receive) is not cap['receive_type']:
+        assert_type(await receive(), ReceiveMessage)
+        return
+    reader = cast('WebSocketReceiveWithUTF8', receive)
+    standard: Receive = reader
+    if (await standard())['type'] != 'websocket.connect':
+        return
+    await send({'type': 'websocket.accept'})
+    event = await reader.utf8()
+    assert_type(
+        event,
+        WebSocketConnect | WebSocketReceiveBytes | WebSocketUTF8 | WebSocketDisconnect,
+    )
+    if event['type'] == 'h2corn.websocket.utf8':
+        assert_type(event, WebSocketUTF8)
+        if type(send) is cap['send_type']:
+            await send(event)
+        else:
+            await send({'type': 'websocket.send', 'text': event['bytes'].decode()})
 
 
 def _extension_types_expose_supported_capabilities() -> None:
@@ -368,6 +407,15 @@ def test_published_typeddicts_have_the_declared_shape() -> None:
     assert WebSocketDisconnect.__required_keys__ == {'type', 'code'}
     assert WebSocketDisconnect.__optional_keys__ == {'reason'}
     assert WebSocketExtensions.__required_keys__ == {'websocket.http.response'}
+    assert WebSocketExtensions.__optional_keys__ == {'h2corn.websocket.utf8', 'tls'}
+    assert WebSocketUTF8Extension.__required_keys__ == {
+        'version',
+        'receive_type',
+        'send_type',
+    }
+    assert WebSocketUTF8.__required_keys__ == {'type', 'bytes'}
+    assert WebSocketUTF8 not in get_args(ReceiveMessage)
+    assert WebSocketUTF8 in get_args(SendMessage)
     assert get_type_hints(WebSocketDisconnect)['reason'] is str
     assert get_origin(ScopeHeaders) is list
     assert get_origin(Headers) is Iterable

@@ -45,6 +45,7 @@ fn parse_handshake_event(event: WebSocketOutboundEvent) -> Result<HandshakeEvent
         }),
         other @ (WebSocketOutboundEvent::SendBytes(_)
         | WebSocketOutboundEvent::SendText(_)
+        | WebSocketOutboundEvent::SendUtf8(_)
         | WebSocketOutboundEvent::HttpResponseBody { .. }) => {
             WebSocketError::unexpected_initial_event(other.message_type()).err()
         },
@@ -61,6 +62,7 @@ fn parse_denial_body_event(
         other @ (WebSocketOutboundEvent::Accept { .. }
         | WebSocketOutboundEvent::SendBytes(_)
         | WebSocketOutboundEvent::SendText(_)
+        | WebSocketOutboundEvent::SendUtf8(_)
         | WebSocketOutboundEvent::Close { .. }
         | WebSocketOutboundEvent::HttpResponseStart { .. }) => {
             WebSocketError::unexpected_denial_body_event(other.message_type()).err()
@@ -177,6 +179,7 @@ mod tests {
     use tokio::sync::{mpsc, watch};
 
     use super::{HandshakeEvent, drive_denial_response, receive_handshake_event};
+    use crate::async_util::CloseBudget;
     use crate::bridge::{
         PayloadBytes, WebSocketOutboundEvent, WebSocketSendDisposition, WebSocketSendState,
         websocket_inbound_channel,
@@ -193,7 +196,7 @@ mod tests {
     use crate::websocket::session::{
         AcceptedSessionConfig, AcceptedWebSocketState, AcceptedWebSocketTransport,
         EncodedWebSocketFrame, FrameFlushMode, TransportRead, WebSocketHandshakeTransport,
-        run_accepted_session,
+        complete_close_handshake, run_accepted_session, take_pending_close_frame,
     };
 
     #[derive(Default)]
@@ -201,8 +204,10 @@ mod tests {
         calls: Vec<&'static str>,
         body_chunks: Vec<Bytes>,
         final_bodies: Vec<Bytes>,
+        input: Bytes,
         frame_buf: BytesMut,
         wire: Vec<u8>,
+        close_remaining: Option<usize>,
     }
 
     impl HttpResponseTransport for RecordingHandshakeTransport {
@@ -277,7 +282,9 @@ mod tests {
 
     impl AcceptedWebSocketTransport for RecordingHandshakeTransport {
         fn websocket_codec(&mut self, max_message_size: Option<NonZeroUsize>) -> WebSocketCodec {
-            WebSocketCodec::with_options(max_message_size)
+            let mut codec = WebSocketCodec::with_options(max_message_size);
+            codec.push_segment(std::mem::take(&mut self.input));
+            codec
         }
 
         async fn send_frame(
@@ -309,6 +316,31 @@ mod tests {
             _state: &mut AcceptedWebSocketState,
         ) -> Result<(), H2CornError> {
             Ok(())
+        }
+
+        async fn end_after_close(&mut self, budget: CloseBudget) -> Result<(), H2CornError> {
+            self.close_remaining = Some(budget.remaining);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_counts_buffered_bytes_once_and_shares_the_drain_limit() {
+        use std::time::Duration;
+
+        // Two empty masked Pings followed by an empty Close.
+        let input = Bytes::from_static(b"\x89\x80mask\x89\x80mask\x88\x80mask");
+        for (limit, pongs, remaining) in [(17, 0, 0), (18, 2, 0), (24, 2, 6)] {
+            let mut transport = RecordingHandshakeTransport::default();
+            let mut codec = WebSocketCodec::default();
+            codec.push_segment(input.clone());
+            let mut budget = CloseBudget::new(Duration::from_secs(1));
+            budget.remaining = limit;
+            complete_close_handshake(&mut transport, codec, false, budget)
+                .await
+                .unwrap();
+            assert_eq!(transport.wire, b"\x8a\x00".repeat(pongs));
+            assert_eq!(transport.close_remaining, Some(remaining));
         }
     }
 
@@ -420,8 +452,66 @@ mod tests {
         })
         .await
         .expect("accepted session completes");
+        // A sender retained beyond app return must not refill the final drain.
+        assert!(send_tx.is_closed());
         drop(running);
         assert_eq!(transport.wire.as_slice(), b"\x82\x01a\x82\x01b");
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    async fn queued_reply_survives_peer_data_after_the_receiver_is_gone() {
+        // The ASGI coroutine released receive on return, but its task's
+        // completion hasn't yet been observed by the accepted session.
+        let mut running = running_app_with_buffered_event(
+            WebSocketOutboundEvent::Accept {
+                subprotocol: None,
+                headers: ResponseHeaders::new(),
+            },
+            completed_app_task(&test_app()),
+        );
+        assert!(matches!(
+            receive_handshake_event(&mut running).await.expect("accept"),
+            HandshakeEvent::Accept { .. }
+        ));
+        let (send_tx, send_rx) = mpsc::channel(2);
+        running.send_rx = send_rx;
+        send_tx
+            .try_send(WebSocketOutboundEvent::SendBytes(PayloadBytes::from(
+                Bytes::from_static(b"final"),
+            )))
+            .expect("queue reply");
+        send_tx
+            .try_send(WebSocketOutboundEvent::Close {
+                code: close_code::PROTOCOL_ERROR,
+                reason: None,
+            })
+            .expect("queue close");
+        drop(send_tx);
+
+        let mut transport = RecordingHandshakeTransport {
+            // A masked text frame already buffered when the driver starts.
+            input: Bytes::from_static(b"\x81\x81\x01\x02\x03\x04y"),
+            ..RecordingHandshakeTransport::default()
+        };
+        let (_shutdown_tx, shutdown) = watch::channel(ShutdownState::Running);
+        let mut outcome =
+            run_accepted_session(&mut transport, &mut running, AcceptedSessionConfig {
+                max_message_size: None,
+                per_message_deflate: false,
+                keep_alive: None,
+                shutdown,
+            })
+            .await
+            .expect("session completes");
+        drop(running);
+        outcome.result.expect("peer data needs no receiver");
+        assert_eq!(outcome.rx_bytes, 1);
+        assert_eq!(transport.wire.as_slice(), b"\x82\x05final");
+        let close = take_pending_close_frame(&mut outcome.state, &mut transport.frame_buf)
+            .expect("encode close")
+            .expect("app close");
+        assert_eq!(&close[..], b"\x88\x02\x03\xea");
     }
 
     #[tokio::test]

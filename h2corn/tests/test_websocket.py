@@ -29,6 +29,19 @@ from tests._support import (
 
 pytestmark = pytest.mark.asyncio
 
+_WS_UTF8 = 'h2corn.websocket.utf8'
+
+
+def _expected_websocket_extensions(receive, send):
+    return {
+        'websocket.http.response': {},
+        _WS_UTF8: {
+            'version': 1,
+            'receive_type': type(receive),
+            'send_type': type(send),
+        },
+    }
+
 
 @runtime_checkable
 class _PausableReader(Protocol):
@@ -510,6 +523,22 @@ async def _h2_open_websocket_stream(
         )
 
 
+def _reply_h2_websocket_close(
+    conn: h2.connection.H2Connection,
+    stream_id: int,
+    frames: list[tuple[int, bytes]],
+    start: int = 0,
+) -> bool:
+    for index in range(start, len(frames)):
+        opcode, payload = frames[index]
+        if opcode == 0x8:
+            conn.send_data(
+                stream_id, _encode_ws_client_frame(0x8, payload), end_stream=True
+            )
+            return True
+    return False
+
+
 async def _h2_websocket_handshake(
     *,
     port: int,
@@ -536,6 +565,8 @@ async def _h2_websocket_handshake(
         status = None
         response_headers = {}
         body = bytearray()
+        ws_buffer = b''
+        close_replied = False
         while True:
             data = await reader.read(65535)
             if not data:
@@ -546,6 +577,8 @@ async def _h2_websocket_handshake(
                     status = int(response_headers[b':status'])
                 elif isinstance(event, h2.events.DataReceived):
                     body.extend(event.data)
+                    if status == 200 and not close_replied:
+                        ws_buffer += event.data
                     conn.acknowledge_received_data(
                         event.flow_controlled_length, stream_id
                     )
@@ -556,6 +589,9 @@ async def _h2_websocket_handshake(
                         await writer.drain()
                     assert status is not None
                     return status, response_headers, bytes(body)
+            if ws_buffer and not close_replied:
+                frames, ws_buffer = _parse_ws_frames(ws_buffer)
+                close_replied = _reply_h2_websocket_close(conn, stream_id, frames)
             pending = conn.data_to_send()
             if pending:
                 writer.write(pending)
@@ -695,13 +731,31 @@ async def _read_ws_server_result(
     conn: h2.connection.H2Connection,
     stream_id: int,
     handshake: _H2WsHandshake | None = None,
+    *,
+    reply_to_close: bool = False,
 ) -> tuple[str, int | None, list[tuple[int, bytes]]]:
     frames = list(handshake.frames) if handshake else []
     ws_buffer = handshake.buffer if handshake else b''
     if handshake is not None and handshake.terminal is not None:
+        if reply_to_close and handshake.terminal == 'ended':
+            assert not ws_buffer
         return handshake.terminal, handshake.detail, frames
 
+    # The HTTP/2 stream can remain open after either side's WebSocket Close.
+    # Only callers that haven't initiated Close opt in to sending a reply.
+    reply_from = 0 if reply_to_close else None
     while True:
+        if reply_from is not None:
+            reply_from = (
+                None
+                if _reply_h2_websocket_close(conn, stream_id, frames, reply_from)
+                else len(frames)
+            )
+        pending = conn.data_to_send()
+        if pending:
+            writer.write(pending)
+            await writer.drain()
+
         data = await asyncio.wait_for(reader.read(65535), timeout=5)
         if not data:
             return 'closed', None, frames
@@ -712,6 +766,8 @@ async def _read_ws_server_result(
                 parsed, ws_buffer = _parse_ws_frames(ws_buffer)
                 frames.extend(parsed)
             elif isinstance(event, h2.events.StreamEnded):
+                if reply_to_close:
+                    assert not ws_buffer
                 pending = conn.data_to_send()
                 if pending:
                     writer.write(pending)
@@ -722,11 +778,6 @@ async def _read_ws_server_result(
             elif isinstance(event, h2.events.ConnectionTerminated):
                 assert event.error_code is not None
                 return 'goaway', int(event.error_code), frames
-
-        pending = conn.data_to_send()
-        if pending:
-            writer.write(pending)
-            await writer.drain()
 
 
 async def _read_http1_ws_server_result(
@@ -753,6 +804,7 @@ async def _assert_h2_websocket_close_code(
     expected_code: int,
     config: Config | None = None,
     extensions: str | None = None,
+    reply_to_close: bool = False,
 ) -> None:
     config = config or Config(port=0)
     async with running_server(app, config) as server:
@@ -773,6 +825,7 @@ async def _assert_h2_websocket_close_code(
                 conn,
                 stream_id,
                 handshake,
+                reply_to_close=reply_to_close,
             )
         finally:
             await _close_writer_after_expected_reset(writer)
@@ -820,6 +873,7 @@ async def _assert_websocket_close_code(
     expected_code: int,
     config: Config | None = None,
     extensions: str | None = None,
+    reply_to_close: bool = False,
 ) -> None:
     if transport == 'h2':
         await _assert_h2_websocket_close_code(
@@ -828,6 +882,7 @@ async def _assert_websocket_close_code(
             expected_code=expected_code,
             config=config,
             extensions=extensions,
+            reply_to_close=reply_to_close,
         )
     else:
         await _assert_http1_websocket_close_code(
@@ -840,10 +895,10 @@ async def _assert_websocket_close_code(
 
 
 def _build_websocket_denial_response_app():
-    state = {'extensions': None, 'events': []}
+    state = {'events': []}
 
     async def app(scope, receive, send):
-        state['extensions'] = scope['extensions']
+        assert scope['extensions'] == _expected_websocket_extensions(receive, send)
         state['events'].append(await receive())
         await send({
             'type': 'websocket.http.response.start',
@@ -861,10 +916,10 @@ def _build_websocket_denial_response_app():
 
 
 def _build_websocket_unary_denial_response_app():
-    state = {'extensions': None, 'events': []}
+    state = {'events': []}
 
     async def app(scope, receive, send):
-        state['extensions'] = scope['extensions']
+        assert scope['extensions'] == _expected_websocket_extensions(receive, send)
         state['events'].append(await receive())
         await send({
             'type': 'websocket.http.response.start',
@@ -1040,6 +1095,7 @@ async def test_h2_websocket_tunnel_ignores_http_body_limits() -> None:
                 conn,
                 stream_id,
                 handshake,
+                reply_to_close=True,
             )
             assert terminal == 'ended'
             http_stream = conn.get_next_available_stream_id()
@@ -1108,14 +1164,13 @@ async def test_websocket_accepts_requested_subprotocol_across_transports(
 async def test_http1_websocket_scope_exposes_required_empty_subprotocols() -> None:
     subprotocols = object()
     http_version = None
-    extensions = None
     events = []
 
     async def app(scope, receive, send):
-        nonlocal extensions, http_version, subprotocols
+        nonlocal http_version, subprotocols
         http_version = scope['http_version']
         subprotocols = scope['subprotocols']
-        extensions = scope['extensions']
+        assert scope['extensions'] == _expected_websocket_extensions(receive, send)
         events.append(await receive())
         await send({'type': 'websocket.close'})
 
@@ -1128,7 +1183,6 @@ async def test_http1_websocket_scope_exposes_required_empty_subprotocols() -> No
 
     assert http_version == '1.1'
     assert subprotocols == []
-    assert extensions == {'websocket.http.response': {}}
     assert events == [{'type': 'websocket.connect'}]
     assert status == 403
     assert body == b''
@@ -1489,6 +1543,8 @@ def _full_inbound_queue_app(
     gate: asyncio.Event,
     finished: asyncio.Event,
     received: list,
+    *,
+    utf8_text: bool = False,
 ):
     """Accept, pause, then drain every inbound message plus disconnect."""
 
@@ -1502,7 +1558,8 @@ def _full_inbound_queue_app(
         await gate.wait()
         try:
             while True:
-                message = await receive()
+                read = receive.utf8 if utf8_text and len(received) % 2 == 0 else receive
+                message = await read()
                 received.append(message)
                 if message['type'] == 'websocket.disconnect':
                     return
@@ -1531,8 +1588,10 @@ def _parked_websocket_app(done: asyncio.Event):
 
 
 @pytest.mark.parametrize('transport', ['h2', 'http1'])
+@pytest.mark.parametrize('utf8_text', [False, True], ids=['binary', 'mixed-text'])
 async def test_websocket_inbound_backpressure_preserves_ordered_messages(
     transport: str,
+    utf8_text: bool,
 ) -> None:
     """A byte-full queue stalls decoding, not ordered data delivery.
 
@@ -1545,9 +1604,10 @@ async def test_websocket_inbound_backpressure_preserves_ordered_messages(
     gate = asyncio.Event()
     finished = asyncio.Event()
     received: list = []
-    app = _full_inbound_queue_app(gate, finished, received)
+    app = _full_inbound_queue_app(gate, finished, received, utf8_text=utf8_text)
+    opcode = 0x1 if utf8_text else 0x2
     client_data = b''.join(
-        _encode_ws_client_frame(0x2, payload) for payload in payloads
+        _encode_ws_client_frame(opcode, payload) for payload in payloads
     ) + _encode_ws_client_frame(0x8, (1000).to_bytes(2, 'big'))
 
     config = Config(
@@ -1626,12 +1686,17 @@ async def test_websocket_inbound_backpressure_preserves_ordered_messages(
                 writer.close()
                 await writer.wait_closed()
 
-    messages = [
-        message['bytes']
-        for message in received
-        if message['type'] == 'websocket.receive'
-    ]
-    assert messages == payloads
+    if utf8_text:
+        assert received[:-1] == [
+            {'type': _WS_UTF8, 'bytes': payload}
+            if index % 2 == 0
+            else {'type': 'websocket.receive', 'text': payload.decode()}
+            for index, payload in enumerate(payloads)
+        ]
+    else:
+        assert received[:-1] == [
+            {'type': 'websocket.receive', 'bytes': payload} for payload in payloads
+        ]
     assert received[-1] == {'type': 'websocket.disconnect', 'code': 1000}
 
 
@@ -1920,10 +1985,8 @@ async def test_h2_websocket_ping_timeout_with_full_inbound_queue(
 ) -> None:
     """RFC 8441 local ping timeouts win at every stalled queue depth.
 
-    Peer-reset finish does not RST the H2 stream (same as other 1006 paths);
-    the load-bearing signal is that the application is aborted while the
-    inbound data plane is still full. At 33 and 64 messages this specifically
-    proves the timeout is independent of the pending-capacity wait.
+    The application must be aborted even with a pending capacity wait. A
+    local timeout also has to end the tunnel; the client did not reset it.
     """
     done = asyncio.Event()
     app = _parked_websocket_app(done)
@@ -1937,7 +2000,7 @@ async def test_h2_websocket_ping_timeout_with_full_inbound_queue(
         timeout_graceful_shutdown=5.0,
     )
     async with running_server(app, config) as server:
-        _reader, writer, conn, stream_id, handshake = await _h2_open_websocket_stream(
+        reader, writer, conn, stream_id, handshake = await _h2_open_websocket_stream(
             port=server_port(server),
             path='/ws',
         )
@@ -1953,6 +2016,11 @@ async def test_h2_websocket_ping_timeout_with_full_inbound_queue(
             await writer.drain()
 
             await asyncio.wait_for(done.wait(), timeout=(interval + timeout) * 8)
+            terminal, code, frames = await _read_ws_server_result(
+                reader, writer, conn, stream_id, handshake
+            )
+            assert (terminal, code) == ('reset', 0x8)  # CANCEL, RFC 8441 §5
+            assert frames == [(0x9, b'')]
         finally:
             await _close_writer_after_expected_reset(writer)
 
@@ -2133,10 +2201,312 @@ async def test_websocket_delivers_every_queued_message_when_the_app_returns() ->
     binary = [payload_bytes for opcode, payload_bytes in frames if opcode == 0x2]
     assert len(binary) == messages
     assert all(frame == payload for frame in binary)
-    # And it ends with a proper close, not a bare EOF: the app returning and
-    # its sender dropping are one event seen two ways, and only one of the two
-    # used to send the close.
+    # And it ends with a proper close, not a bare EOF.
     assert [opcode for opcode, _ in frames if opcode == 0x8] == [0x8]
+
+
+async def test_http1_websocket_delivers_terminal_reply_after_dropping_receive() -> None:
+    receive_dropped = asyncio.Event()
+    pong_received = asyncio.Event()
+    ping = b'ping'
+
+    async def app(scope, receive, send):
+        assert scope['type'] == 'websocket'
+        assert await receive() == {'type': 'websocket.connect'}
+        await send({'type': 'websocket.accept'})
+        del receive
+        receive_dropped.set()
+        await pong_received.wait()
+        await send({'type': 'websocket.send', 'text': 'invalid metadata'})
+        await send({'type': 'websocket.close', 'code': 1002})
+
+    async with running_server(app, Config(port=0)) as server:
+        reader, writer, _ = await _http1_open_websocket_stream(
+            port=server_port(server), path='/ws'
+        )
+        try:
+            await asyncio.wait_for(receive_dropped.wait(), timeout=5)
+            writer.write(
+                _encode_ws_client_frame(0x1, b'next message')
+                + _encode_ws_client_frame(0x9, ping)
+            )
+            await writer.drain()
+            # The Pong proves the reader processed the data ahead of the Ping
+            # before the app queued any terminal output or returned.
+            pong = await asyncio.wait_for(reader.readexactly(2 + len(ping)), timeout=5)
+            assert _parse_ws_frames(pong) == ([(0xA, ping)], b'')
+            pong_received.set()
+            frames = await _read_http1_ws_server_result(reader)
+        finally:
+            await _close_writer_after_expected_reset(writer)
+
+    assert frames == [(0x1, b'invalid metadata'), (0x8, (1002).to_bytes(2, 'big'))]
+
+
+@pytest.mark.parametrize('peer_ends_stream', [True, False], ids=['late-end', 'no-end'])
+async def test_h2_websocket_close_allows_peer_end_then_releases_stream(
+    peer_ends_stream: bool,
+) -> None:
+    async def app(scope, receive, send):
+        assert await receive() == {'type': 'websocket.connect'}
+        await send({'type': 'websocket.accept'})
+        await send({'type': 'websocket.close', 'code': 1000})
+
+    config = Config(
+        port=0, lifespan='off', timeout_keep_alive=0.2, timeout_graceful_shutdown=0.5
+    )
+    async with running_server(app, config) as server:
+        reader, writer, conn, authority = await open_h2_connection(
+            port=server_port(server)
+        )
+        try:
+            stream = _send_h2_websocket_headers(
+                conn, writer, authority=authority, path='/ws'
+            )
+            replies = H2Responses(reader, writer, conn)
+            close = b'\x03\xe8'
+            async with asyncio.timeout(5):
+                # The client acknowledges Close but waits to see the server's
+                # END_STREAM before deciding whether to end its own half.
+                while len(replies.data.get(stream, b'')) < 4:
+                    await replies.read()
+                assert stream not in replies.done
+                conn.send_data(stream, _encode_ws_client_frame(0x8, close))
+                await replies.flush()
+                assert _parse_ws_frames(await replies.wait(stream)) == (
+                    [(0x8, close)],
+                    b'',
+                )
+                assert not replies.reset
+                if peer_ends_stream:
+                    conn.end_stream(stream)
+                    await replies.flush()
+                frames = await read_raw_h2_frames(reader, until=lambda f: f[0] == 0x7)
+                resets = [
+                    (sid, int.from_bytes(data, 'big'))
+                    for kind, _, sid, data in frames
+                    if kind == 3
+                ]
+                assert resets == ([] if peer_ends_stream else [(stream, 0x8)])
+                assert frames[-1][3][4:8] == bytes(4)  # idle GOAWAY(NO_ERROR)
+                assert await reader.read(1) == b''
+        finally:
+            await _close_writer_after_expected_reset(writer)
+
+
+async def test_h2_websocket_late_reset_preserves_app_cleanup() -> None:
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    app_finished = asyncio.Event()
+    cleanup_completed = False
+
+    async def app(scope, receive, send):
+        nonlocal cleanup_completed
+        if scope['type'] == 'http':
+            assert scope['path'] == '/sibling'
+            await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+            await send({'type': 'http.response.body', 'body': b'ok'})
+            return
+        assert await receive() == {'type': 'websocket.connect'}
+        await send({'type': 'websocket.accept'})
+        await send({'type': 'websocket.close', 'code': 1000})
+        assert await receive() == {'type': 'websocket.disconnect', 'code': 1000}
+        try:
+            cleanup_started.set()
+            await release_cleanup.wait()
+            cleanup_completed = True
+        finally:
+            app_finished.set()
+
+    config = Config(port=0, lifespan='off', timeout_graceful_shutdown=10)
+    async with running_server(app, config) as server:
+        reader, writer, conn, authority = await open_h2_connection(
+            port=server_port(server)
+        )
+        replies = H2Responses(reader, writer, conn)
+        try:
+            async with asyncio.timeout(5):
+                stream = _send_h2_websocket_headers(
+                    conn, writer, authority=authority, path='/ws'
+                )
+                close = b'\x03\xe8'
+                await cleanup_started.wait()
+                while len(replies.data.get(stream, b'')) < 4:
+                    await replies.read()
+                assert stream not in replies.done
+                conn.send_data(
+                    stream, _encode_ws_client_frame(0x8, close), end_stream=False
+                )
+                await replies.flush()
+                assert _parse_ws_frames(await replies.wait(stream)) == (
+                    [(0x8, close)],
+                    b'',
+                )
+
+                # The Close exchange is complete. Reset the remaining request
+                # half, then use a sibling response to prove the reset was read.
+                conn.reset_stream(stream, error_code=8)
+                sibling = conn.get_next_available_stream_id()
+                conn.send_headers(
+                    sibling,
+                    [
+                        (b':method', b'GET'),
+                        (b':scheme', b'http'),
+                        (b':authority', authority),
+                        (b':path', b'/sibling'),
+                    ],
+                    end_stream=True,
+                )
+                await replies.flush()
+                assert await replies.wait(sibling) == b'ok'
+                release_cleanup.set()
+                await app_finished.wait()
+                assert cleanup_completed, 'late reset cancelled WebSocket cleanup'
+        finally:
+            await _close_writer_after_expected_reset(writer)
+
+
+@pytest.mark.parametrize('transport', ['h2', 'http1'])
+@pytest.mark.parametrize(
+    'peer_replies', [True, False], ids=['pong-and-reply', 'silent']
+)
+async def test_websocket_local_close_handshake(
+    transport: str,
+    peer_replies: bool,
+) -> None:
+    app_finished = asyncio.Event()
+    disconnects = []
+
+    async def app(scope, receive, send):
+        if scope['type'] == 'http':
+            assert scope['path'] == '/sibling'
+            await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+            await send({'type': 'http.response.body', 'body': b'ok'})
+            return
+        assert scope['type'] == 'websocket'
+        assert await receive() == {'type': 'websocket.connect'}
+        await send({'type': 'websocket.accept'})
+        assert await receive() == {'type': 'websocket.receive', 'text': 'finish'}
+        await send({'type': 'websocket.send', 'text': 'final message'})
+        await send({'type': 'websocket.close', 'code': 1000, 'reason': 'done'})
+        disconnects.append(await receive())
+        app_finished.set()
+
+    # Start the next data frame before the server initiates Close. A replying
+    # client completes it and probes before acknowledging Close; a silent
+    # client leaves it incomplete and checks that the server still terminates.
+    in_flight = _encode_ws_client_frame(0x1, b'in flight')
+    split = 7  # The masked header and first payload byte.
+    close = (1000).to_bytes(2, 'big') + b'done'
+    ping = b'closing probe'
+    start = _encode_ws_client_frame(0x1, b'finish') + in_flight[:split]
+    probe = in_flight[split:] + _encode_ws_client_frame(0x9, ping)
+    reply = _encode_ws_client_frame(0x8, close)
+    expected_frames = [(0x1, b'final message'), (0x8, close)]
+
+    async def check_app():
+        await asyncio.wait_for(app_finished.wait(), timeout=5)
+        assert disconnects == [
+            {'type': 'websocket.disconnect', 'code': 1000, 'reason': 'done'}
+        ]
+
+    config = Config(port=0, lifespan='off', websocket_ping_interval=None)
+    async with running_server(app, config) as server:
+        if transport == 'h2':
+            reader, writer, conn, authority = await open_h2_connection(
+                port=server_port(server)
+            )
+            responses = H2Responses(reader, writer, conn)
+            stream_id = _send_h2_websocket_headers(
+                conn, writer, authority=authority, path='/ws'
+            )
+
+            async def through(opcode):
+                async with asyncio.timeout(5):
+                    while True:
+                        frames, remainder = _parse_ws_frames(
+                            bytes(responses.data.get(stream_id, b''))
+                        )
+                        if (
+                            any(kind == opcode for kind, _ in frames)
+                            or stream_id in responses.done
+                            or stream_id in responses.reset
+                        ):
+                            assert not remainder
+                            return frames
+                        await responses.read()
+
+            try:
+                conn.send_data(stream_id, start)
+                await responses.flush()
+                assert await through(0x8) == expected_frames
+                assert responses.status[stream_id] == 200
+                await check_app()
+
+                received = expected_frames
+                ended_before_reply = False
+                if peer_replies:
+                    # The receive side can still accept data if the server
+                    # ended its send side early. Probe the sibling either way.
+                    conn.send_data(stream_id, probe)
+                    await responses.flush()
+                    received = await through(0xA)
+                    ended_before_reply = stream_id in responses.done
+                    conn.send_data(stream_id, reply, end_stream=True)
+                    await responses.flush()
+                terminal_body = await asyncio.wait_for(
+                    responses.wait(stream_id), timeout=5
+                )
+                sibling_id = conn.get_next_available_stream_id()
+                conn.send_headers(
+                    sibling_id,
+                    [
+                        (b':method', b'GET'),
+                        (b':scheme', b'http'),
+                        (b':authority', authority),
+                        (b':path', b'/sibling'),
+                    ],
+                    end_stream=True,
+                )
+                await responses.flush()
+                assert (
+                    await asyncio.wait_for(responses.wait(sibling_id), timeout=5)
+                    == b'ok'
+                )
+                assert responses.status[sibling_id] == 200
+                assert stream_id not in responses.reset
+                if peer_replies:
+                    assert (ended_before_reply, received) == (
+                        False,
+                        [*expected_frames, (0xA, ping)],
+                    )
+                assert _parse_ws_frames(terminal_body) == (received, b'')
+            finally:
+                await _close_writer_after_expected_reset(writer)
+            return
+
+        reader, writer, _ = await _http1_open_websocket_stream(
+            port=server_port(server), path='/ws'
+        )
+        try:
+            writer.write(start)
+            await writer.drain()
+            assert await _read_http1_ws_server_result(reader) == expected_frames
+            await check_app()
+
+            if peer_replies:
+                # RFC 6455 §5.5.2 requires Pong until a Close is received.
+                writer.write(probe)
+                await writer.drain()
+                pong = await asyncio.wait_for(
+                    reader.readexactly(2 + len(ping)), timeout=5
+                )
+                assert _parse_ws_frames(pong) == ([(0xA, ping)], b'')
+                writer.write(reply)
+                await writer.drain()
+            assert await asyncio.wait_for(reader.read(1), timeout=5) == b''
+        finally:
+            await _close_writer_after_expected_reset(writer)
 
 
 async def test_accepted_websocket_app_exception_still_finalizes_the_session() -> None:
@@ -2165,6 +2535,28 @@ async def test_accepted_websocket_app_exception_still_finalizes_the_session() ->
     close_frames = [payload for opcode, payload in frames if opcode == 0x8]
     assert len(close_frames) == 1, frames
     assert _decode_ws_close_payload(close_frames[0])[0] == 1000
+
+
+@pytest.mark.parametrize('transport', ['h2', 'http1'])
+async def test_websocket_second_accept_closes_with_1011(
+    transport: str, capfd: pytest.CaptureFixture[str]
+) -> None:
+    pending = []
+
+    async def app(scope, receive, send):
+        assert scope['type'] == 'websocket'
+        assert await receive() == {'type': 'websocket.connect'}
+        await send({'type': 'websocket.accept'})
+        pending.append(receive())
+        await send({'type': 'websocket.accept'})
+
+    await _assert_websocket_close_code(transport, app, expected_code=1011)
+    assert await asyncio.wait_for(pending.pop(), timeout=5) == {
+        'type': 'websocket.disconnect',
+        'code': 1011,
+    }
+    stderr = capfd.readouterr().err
+    assert 'unexpected websocket.accept after accept' in stderr, stderr
 
 
 async def test_websocket_ping_timeout_fires_when_pings_outpace_it() -> None:
@@ -2215,13 +2607,11 @@ async def test_websocket_ping_timeout_fires_when_pings_outpace_it() -> None:
 async def test_websocket_closes_normally_every_time_the_app_just_returns() -> None:
     """An app that returns without closing must always send a normal close.
 
-    Its task completing and its send channel emptying are one event observed
-    two ways, and the session used to end differently depending on which the
-    `select!` saw first — so roughly half of these connections ended in a bare
-    EOF logged as 1005. One connection cannot prove that; the repetition is
-    what makes the race visible.
+    Historically, observing send-channel EOF before task completion could
+    end the session with bare EOF. Repetition exercises both orderings.
     """
     connections = 20
+    pending = []
 
     async def app(scope, receive, send):
         if scope['type'] == 'lifespan':
@@ -2231,6 +2621,7 @@ async def test_websocket_closes_normally_every_time_the_app_just_returns() -> No
         await receive()
         await send({'type': 'websocket.accept'})
         await send({'type': 'websocket.send', 'text': 'bye'})
+        pending.append(receive())
 
     config = Config(port=0)
     closes = []
@@ -2252,6 +2643,12 @@ async def test_websocket_closes_normally_every_time_the_app_just_returns() -> No
             ])
 
     assert closes == [[(1000, '')]] * connections
+    assert len(pending) == connections
+    for read in pending:
+        assert await asyncio.wait_for(read, timeout=5) == {
+            'type': 'websocket.disconnect',
+            'code': 1000,
+        }
 
 
 async def test_websocket_multiple_messages_round_trip_on_one_stream() -> None:
@@ -2301,6 +2698,8 @@ async def test_websocket_multiple_messages_round_trip_on_one_stream() -> None:
                     writer,
                     conn,
                     stream_id,
+                    _H2WsHandshake(terminal, detail, frames, ws_buffer),
+                    reply_to_close=True,
                 )
             else:
                 frames = [
@@ -2366,6 +2765,8 @@ async def test_websocket_fragmented_text_message_round_trip() -> None:
                     writer,
                     conn,
                     stream_id,
+                    _H2WsHandshake(terminal, detail, frames, ws_buffer),
+                    reply_to_close=True,
                 )
             else:
                 frames = [
@@ -2459,22 +2860,15 @@ async def test_websocket_fragmented_text_message_with_interleaved_ping_round_tri
                     await writer.drain()
 
             if terminal is None:
-                conn.send_data(
-                    stream_id,
-                    _encode_ws_client_frame(0x8, (1000).to_bytes(2, 'big')),
-                    end_stream=True,
-                )
-                writer.write(conn.data_to_send())
-                await writer.drain()
                 terminal, detail, frames = await _read_ws_server_result(
                     reader,
                     writer,
                     conn,
                     stream_id,
+                    _H2WsHandshake(terminal, detail, close_frames, ws_buffer),
+                    reply_to_close=True,
                 )
-                close_frames.extend(
-                    (opcode, payload) for opcode, payload in frames if opcode == 0x8
-                )
+                close_frames = [(op, payload) for op, payload in frames if op == 0x8]
         finally:
             writer.close()
             await writer.wait_closed()
@@ -2529,6 +2923,8 @@ async def test_h2_websocket_single_frame_split_across_data_frames_round_trip() -
                     writer,
                     conn,
                     stream_id,
+                    _H2WsHandshake(terminal, detail, frames, ws_buffer),
+                    reply_to_close=True,
                 )
             else:
                 frames = [
@@ -2566,7 +2962,6 @@ async def test_websocket_denial_response_extension_round_trip_across_transports(
             timeout=5,
         )
 
-    assert state['extensions'] == {'websocket.http.response': {}}
     assert state['events'] == [{'type': 'websocket.connect'}]
     assert status == 401
     assert headers[b'content-type'] == b'text/plain'
@@ -2593,7 +2988,6 @@ async def test_websocket_unary_denial_response_is_fixed_length_across_transports
             timeout=5,
         )
 
-    assert state['extensions'] == {'websocket.http.response': {}}
     assert state['events'] == [{'type': 'websocket.connect'}]
     assert status == 401
     assert headers[b'content-type'] == b'text/plain'
@@ -2815,14 +3209,13 @@ async def test_websocket_denial_strips_application_connection_fields(
 async def test_h2_websocket_scope_exposes_required_empty_subprotocols() -> None:
     subprotocols = object()
     http_version = None
-    extensions = None
     events = []
 
     async def app(scope, receive, send):
-        nonlocal extensions, http_version, subprotocols
+        nonlocal http_version, subprotocols
         http_version = scope['http_version']
         subprotocols = scope['subprotocols']
-        extensions = scope['extensions']
+        assert scope['extensions'] == _expected_websocket_extensions(receive, send)
         events.append(await receive())
         await send({'type': 'websocket.close'})
 
@@ -2835,7 +3228,6 @@ async def test_h2_websocket_scope_exposes_required_empty_subprotocols() -> None:
 
     assert http_version == '2'
     assert subprotocols == []
-    assert extensions == {'websocket.http.response': {}}
     assert events == [{'type': 'websocket.connect'}]
     assert status == 403
     assert body == b''
@@ -3129,6 +3521,74 @@ async def test_websocket_client_close_is_acknowledged_and_stream_ends(
 
 
 @pytest.mark.parametrize('transport', ['h2', 'http1'])
+async def test_websocket_keeps_receiving_after_dropping_send(transport: str) -> None:
+    send_dropped = asyncio.Event()
+    text_received = asyncio.Event()
+    disconnected = asyncio.Event()
+    events = []
+
+    async def app(scope, receive, send):
+        assert scope['type'] == 'websocket'
+        assert await receive() == {'type': 'websocket.connect'}
+        await send({'type': 'websocket.accept'})
+        del send
+        send_dropped.set()
+        events.append(await receive())
+        text_received.set()
+        events.append(await receive())
+        disconnected.set()
+
+    close_payload = (1000).to_bytes(2, 'big')
+    async with running_server(app, Config(port=0)) as server:
+        port = server_port(server)
+        h2_stream = None
+        if transport == 'h2':
+            (
+                reader,
+                writer,
+                conn,
+                stream_id,
+                handshake,
+            ) = await _h2_open_websocket_stream(port=port, path='/ws')
+            h2_stream = conn, stream_id, handshake
+        else:
+            reader, writer, _ = await _http1_open_websocket_stream(
+                port=port, path='/ws'
+            )
+
+        async def send_peer_frame(opcode: int, payload: bytes) -> None:
+            frame = _encode_ws_client_frame(opcode, payload)
+            if h2_stream is not None:
+                conn, stream_id, _ = h2_stream
+                conn.send_data(stream_id, frame, end_stream=False)
+                frame = conn.data_to_send()
+            writer.write(frame)
+            await writer.drain()
+
+        try:
+            await asyncio.wait_for(send_dropped.wait(), timeout=5)
+            await send_peer_frame(0x1, b'hello')
+            await asyncio.wait_for(text_received.wait(), timeout=5)
+            await send_peer_frame(0x8, close_payload)
+            if h2_stream is not None:
+                terminal, detail, frames = await _read_ws_server_result(
+                    reader, writer, *h2_stream
+                )
+                assert (terminal, detail) == ('ended', None)
+            else:
+                frames = await _read_http1_ws_server_result(reader)
+            await asyncio.wait_for(disconnected.wait(), timeout=5)
+        finally:
+            await _close_writer_after_expected_reset(writer)
+
+    assert frames == [(0x8, close_payload)]
+    assert events == [
+        {'type': 'websocket.receive', 'text': 'hello'},
+        {'type': 'websocket.disconnect', 'code': 1000},
+    ]
+
+
+@pytest.mark.parametrize('transport', ['h2', 'http1'])
 async def test_websocket_local_close_wakes_the_reader(transport: str) -> None:
     disconnects = []
 
@@ -3150,6 +3610,7 @@ async def test_websocket_local_close_wakes_the_reader(transport: str) -> None:
         transport,
         app,
         expected_code=1008,
+        reply_to_close=True,
         config=Config(port=0, timeout_graceful_shutdown=1),
     )
     assert disconnects == [
@@ -3366,6 +3827,112 @@ async def test_h2_websocket_pending_receive_observes_disconnect_before_cancellat
 
 
 @pytest.mark.parametrize('transport', ['h2', 'http1'])
+async def test_websocket_utf8_mixes_pending_receives_and_preserves_wire_opcodes(
+    transport: str,
+) -> None:
+    text = 'e\u0301\x00😀'
+    payload = text.encode()
+    ready = asyncio.Event()
+    finished = asyncio.Event()
+    observed = []
+
+    async def app(scope, receive, send):
+        assert scope['extensions'] == _expected_websocket_extensions(receive, send)
+        observed.append(await receive.utf8())
+        await send({'type': 'websocket.accept'})
+
+        abandoned = receive.utf8()
+        first = receive()
+        cancelled = receive()
+        second = receive.utf8()
+        assert abandoned.cancel()
+        assert cancelled.cancel()
+        ready.set()
+        # Await in reverse to distinguish registration order from await order.
+        later = await second
+        observed.extend([
+            await first,
+            later,
+            await receive.utf8(),
+            await receive.utf8(),
+        ])
+
+        await send({'type': _WS_UTF8, 'bytes': later['bytes']})
+        await send({'type': 'websocket.send', 'bytes': payload})
+        await send({'type': _WS_UTF8, 'bytes': b''})
+        await send({'type': 'websocket.close', 'code': 1000, 'reason': 'done'})
+        observed.append(await receive.utf8())
+        with pytest.raises(SendAfterCloseError):
+            await send({'type': _WS_UTF8, 'bytes': payload})
+        finished.set()
+
+    client_data = b''.join([
+        _encode_ws_client_frame(0x1, b'ordinary'),
+        # Split the last code point across WebSocket frames.
+        _encode_ws_client_frame(0x1, payload[:-2], first_byte=0x01),
+        _encode_ws_client_frame(0x0, payload[-2:]),
+        _encode_ws_client_frame(0x2, payload),
+        _encode_ws_client_frame(0x1),
+    ])
+    async with running_server(app, Config(port=0, lifespan='off')) as server:
+        port = server_port(server)
+        if transport == 'h2':
+            (
+                reader,
+                writer,
+                conn,
+                stream_id,
+                handshake,
+            ) = await _h2_open_websocket_stream(port=port, path='/ws')
+            try:
+                assert handshake.terminal is None
+                await asyncio.wait_for(ready.wait(), timeout=5)
+                conn.send_data(stream_id, client_data, end_stream=False)
+                writer.write(conn.data_to_send())
+                await writer.drain()
+                terminal, detail, frames = await _read_ws_server_result(
+                    reader, writer, conn, stream_id, handshake, reply_to_close=True
+                )
+                assert (terminal, detail) == ('ended', None)
+                await asyncio.wait_for(finished.wait(), timeout=5)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        else:
+            reader, writer, _ = await _http1_open_websocket_stream(
+                port=port, path='/ws'
+            )
+            try:
+                await asyncio.wait_for(ready.wait(), timeout=5)
+                writer.write(client_data)
+                await writer.drain()
+                frames = await _read_http1_ws_server_result(reader)
+                await asyncio.wait_for(finished.wait(), timeout=5)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+    assert observed == [
+        {'type': 'websocket.connect'},
+        {'type': 'websocket.receive', 'text': 'ordinary'},
+        {'type': _WS_UTF8, 'bytes': payload},
+        {'type': 'websocket.receive', 'bytes': payload},
+        {'type': _WS_UTF8, 'bytes': b''},
+        {'type': 'websocket.disconnect', 'code': 1000, 'reason': 'done'},
+    ]
+    assert frames == [
+        (0x1, payload),
+        (0x2, payload),
+        (0x1, b''),
+        (0x8, b'\x03\xe8done'),
+    ]
+
+
+class _BytesSubclass(bytes):
+    pass
+
+
+@pytest.mark.parametrize('transport', ['h2', 'http1'])
 @pytest.mark.parametrize(
     ('message', 'expected_error'),
     [
@@ -3379,6 +3946,20 @@ async def test_h2_websocket_pending_receive_observes_disconnect_before_cancellat
             {'type': 'websocket.unsupported'},
             ValueError,
             id='unsupported-type',
+        ),
+        pytest.param(
+            {'type': _WS_UTF8, 'bytes': b'\xff'}, ValueError, id='invalid-utf8'
+        ),
+        pytest.param({'type': _WS_UTF8}, ValueError, id='utf8-missing-bytes'),
+        pytest.param(
+            {'type': _WS_UTF8, 'bytes': bytearray(b'hello')},
+            TypeError,
+            id='utf8-bytearray',
+        ),
+        pytest.param(
+            {'type': _WS_UTF8, 'bytes': _BytesSubclass(b'hello')},
+            TypeError,
+            id='utf8-bytes-subclass',
         ),
     ],
 )
@@ -3456,17 +4037,20 @@ async def test_websocket_send_after_disconnect_raises_oserror(
         try:
             if transport == 'h2':
                 assert conn is not None and stream_id is not None
-                await _read_ws_server_result(reader, writer, conn, stream_id, handshake)
+                _, _, frames = await _read_ws_server_result(
+                    reader, writer, conn, stream_id, handshake
+                )
             else:
-                await _read_http1_ws_server_result(reader)
+                frames = await _read_http1_ws_server_result(reader)
             # H2 connection EOF cancels stream apps even after the close reply.
             await asyncio.wait_for(app_finished.wait(), timeout=5)
         finally:
             writer.close()
             await writer.wait_closed()
 
-    assert state['disconnect'] == {'type': 'websocket.disconnect', 'code': 1000}
     assert state['send_while_open'] is expected_error
+    assert frames == [(0x8, b'\x03\xe8')]
+    assert state['disconnect'] == {'type': 'websocket.disconnect', 'code': 1000}
     assert state['send_after_close'] is not None
     assert issubclass(state['send_after_close'], OSError)
     assert state['valid_send_after_close'] is not None
@@ -3610,10 +4194,12 @@ async def test_deflate_offer_matrix(
         assert b'sec-websocket-extensions' not in headers
 
 
-async def test_h2_websocket_permessage_deflate_round_trip() -> None:
+@pytest.mark.parametrize('utf8_text', [False, True], ids=['standard', 'utf8'])
+async def test_h2_websocket_permessage_deflate_round_trip(utf8_text: bool) -> None:
     from fastapi import FastAPI, WebSocket
 
     websocket_app = FastAPI()
+    text = 'e\u0301😀' * 64
 
     @websocket_app.websocket('/ws')
     async def websocket_endpoint(websocket: WebSocket) -> None:
@@ -3622,8 +4208,19 @@ async def test_h2_websocket_permessage_deflate_round_trip() -> None:
         await websocket.send_text(f'echo:{message}')
         await websocket.close()
 
-    config = Config(port=0)
-    async with running_server(websocket_app, config) as server:
+    async def utf8_app(scope, receive, send):
+        assert scope['extensions'] == _expected_websocket_extensions(receive, send)
+        assert await receive() == {'type': 'websocket.connect'}
+        await send({'type': 'websocket.accept'})
+        message = await receive.utf8()
+        assert message == {'type': _WS_UTF8, 'bytes': text.encode()}
+        await send({'type': _WS_UTF8, 'bytes': b'echo:' + message['bytes']})
+        await send({'type': 'websocket.close'})
+
+    config = Config(port=0, lifespan='off')
+    async with running_server(
+        utf8_app if utf8_text else websocket_app, config
+    ) as server:
         reader, writer, conn, stream_id, handshake = await _h2_open_websocket_stream(
             port=server_port(server),
             path='/ws',
@@ -3631,15 +4228,15 @@ async def test_h2_websocket_permessage_deflate_round_trip() -> None:
         )
         try:
             assert handshake.terminal is None
-            conn.send_data(
-                stream_id,
-                _encode_ws_client_frame(
-                    0x1,
-                    _compress_permessage_deflate(b'hello'),
-                    first_byte=0xC1,
-                ),
-                end_stream=False,
+            compressed = _compress_permessage_deflate(text.encode())
+            # Only the first fragment carries RSV1.
+            client_data = (
+                _encode_ws_client_frame(0x1, compressed[:3], first_byte=0x41)
+                + _encode_ws_client_frame(0x0, compressed[3:])
+                if utf8_text
+                else _encode_ws_client_frame(0x1, compressed, first_byte=0xC1)
             )
+            conn.send_data(stream_id, client_data, end_stream=False)
             writer.write(conn.data_to_send())
             await writer.drain()
 
@@ -3675,7 +4272,7 @@ async def test_h2_websocket_permessage_deflate_round_trip() -> None:
             writer.close()
             await writer.wait_closed()
 
-    assert echoed == 'echo:hello'
+    assert echoed == f'echo:{text}'
     assert close_code == 1000
 
 
@@ -3847,8 +4444,11 @@ async def test_h2_websocket_backpressure_preserves_sibling_progress(
                 conn.increment_flow_control_window(65535, stream_id=ws)
                 await replies.flush()
                 async with asyncio.timeout(5):
-                    frames, remaining = _parse_ws_frames(await replies.wait(ws))
-                assert not remaining
+                    assert not replies.data[ws]
+                    terminal, detail, frames = await _read_ws_server_result(
+                        reader, writer, conn, ws, reply_to_close=True
+                    )
+                assert (terminal, detail) == ('ended', None)
                 assert len(frames) == 513
                 for index in range(512):
                     assert frames[index] == (2, chunk(index))
@@ -3862,7 +4462,12 @@ async def test_h2_websocket_backpressure_preserves_sibling_progress(
             await writer.wait_closed()
 
 
-async def test_h2_websocket_output_is_bounded_by_the_connection_byte_budget() -> None:
+@pytest.mark.parametrize(
+    'message_type', ['websocket.send', _WS_UTF8], ids=['binary', 'utf8']
+)
+async def test_h2_websocket_output_is_bounded_by_the_connection_byte_budget(
+    message_type: str,
+) -> None:
     """
     HTTP/2 WebSocket DATA shares the connection's outbound byte budget with
     ordinary responses.  Against a peer advertising a zero stream window the
@@ -3878,16 +4483,32 @@ async def test_h2_websocket_output_is_bounded_by_the_connection_byte_budget() ->
     chunk = b'x' * (256 * 1024)
     sends_completed = 0
     all_sent = asyncio.Event()
+    check_invalid = asyncio.Event()
+    invalid_rejected = asyncio.Event()
+
+    async def reject_invalid(send):
+        await check_invalid.wait()
+        with pytest.raises(ValueError, match='valid UTF-8'):
+            await send({'type': _WS_UTF8, 'bytes': b'\xff'})
+        invalid_rejected.set()
+
+    async def fill_output(send):
+        nonlocal sends_completed
+        for _ in range(64):
+            await send({'type': message_type, 'bytes': chunk})
+            sends_completed += 1
+        all_sent.set()
 
     async def app(scope, receive, send):
-        nonlocal sends_completed
         assert scope['type'] == 'websocket'
         await receive()
         await send({'type': 'websocket.accept'})
-        for _ in range(64):
-            await send({'type': 'websocket.send', 'bytes': chunk})
-            sends_completed += 1
-        all_sent.set()
+        if message_type == _WS_UTF8:
+            async with asyncio.TaskGroup() as group:
+                group.create_task(reject_invalid(send))
+                await fill_output(send)
+        else:
+            await fill_output(send)
 
     async with running_server(app, Config(port=0)) as server:
         _reader, writer, conn, authority = await open_h2_connection(
@@ -3898,6 +4519,11 @@ async def test_h2_websocket_output_is_bounded_by_the_connection_byte_budget() ->
         try:
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(all_sent.wait(), timeout=2)
+            if message_type == _WS_UTF8:
+                # The stream is still stalled: validation must not wait for
+                # outbound capacity.
+                check_invalid.set()
+                await asyncio.wait_for(invalid_rejected.wait(), timeout=2)
         finally:
             writer.close()
             await writer.wait_closed()

@@ -6,6 +6,9 @@ description: WebSocket scopes and connection, data, close, and HTTP-response mes
 
 Use these mappings in `h2corn.types` for a WebSocket scope and the events
 exchanged during its connection, data transfer, close, or HTTP response phase.
+Standard [`Receive`][h2corn.types.Receive] callbacks still return only
+standard ASGI events. For text represented as UTF-8 bytes, see the
+[opt-in extension](../asgi.md#websocket-text-as-utf-8-bytes).
 
 ::: h2corn.types.WebSocketScope
     options:
@@ -22,6 +25,12 @@ exchanged during its connection, data transfer, close, or HTTP response phase.
 ::: h2corn.types.WebSocketReceiveText
     options:
       show_signature: false
+
+::: h2corn.types.WebSocketUTF8
+    options:
+      show_signature: false
+
+::: h2corn.types.WebSocketReceiveWithUTF8
 
 ::: h2corn.types.WebSocketDisconnect
     options:

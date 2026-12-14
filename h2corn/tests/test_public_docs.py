@@ -417,6 +417,92 @@ def test_api_docs_partition_every_top_level_export_once() -> None:
     assert len(directives) == len(expected)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('version', 'wrap_receive', 'wrap_send', 'reads_utf8', 'sends_utf8'),
+    [
+        (1, False, False, True, True),
+        (1, True, False, False, False),
+        (1, False, True, True, False),
+        (None, False, False, False, False),
+        (2, False, False, False, False),
+    ],
+    ids=['direct', 'wrapped-receive', 'wrapped-send', 'missing', 'future-version'],
+)
+async def test_websocket_utf8_example_preserves_text_and_binary(
+    version: int | None,
+    wrap_receive: bool,
+    wrap_send: bool,
+    reads_utf8: bool,
+    sends_utf8: bool,
+) -> None:
+    path = ROOT / 'docs/asgi.md'
+    block = re.search(
+        r'^```python title="websocket_echo.py"\n(.*?)\n```$',
+        path.read_text(encoding='utf-8'),
+        re.MULTILINE | re.DOTALL,
+    )
+    assert block is not None
+    namespace: dict[str, Any] = {}
+    # Execute only the version-controlled example, not application input.
+    exec(compile(block[1], str(path), 'exec'), namespace)  # ruff: ignore[exec]
+
+    name = 'h2corn.websocket.utf8'
+    text = 'café 😀'
+    payload = text.encode()
+    utf8_event = {'type': name, 'bytes': payload}
+    binary_event = {'type': 'websocket.receive', 'bytes': payload}
+    events = iter([
+        {'type': 'websocket.connect'},
+        {'type': 'websocket.receive', 'text': text},
+        binary_event,
+        {'type': 'websocket.disconnect', 'code': 1000},
+    ])
+    calls: list[str] = []
+    sent: list[dict[str, Any]] = []
+
+    class Receive:
+        async def __call__(self) -> dict[str, Any]:
+            calls.append('standard')
+            return next(events)
+
+        async def utf8(self) -> dict[str, Any]:
+            calls.append('utf8')
+            event = next(events)
+            return utf8_event if 'text' in event else event
+
+    class Send:
+        async def __call__(self, event: dict[str, Any]) -> None:
+            sent.append(event)
+
+    # Preserve the attributes to distinguish exact identity from isinstance()
+    # or detecting receive.utf8() without consulting the metadata.
+    class WrappedReceive(Receive):
+        pass
+
+    class WrappedSend(Send):
+        pass
+
+    extensions = (
+        {}
+        if version is None
+        else {name: {'version': version, 'receive_type': Receive, 'send_type': Send}}
+    )
+    await namespace['app'](
+        {'type': 'websocket', 'extensions': extensions},
+        WrappedReceive() if wrap_receive else Receive(),
+        WrappedSend() if wrap_send else Send(),
+    )
+    assert calls == ['utf8' if reads_utf8 else 'standard'] * 4
+    assert sent == [
+        {'type': 'websocket.accept'},
+        utf8_event if sends_utf8 else {'type': 'websocket.send', 'text': text},
+        {'type': 'websocket.send', 'bytes': payload},
+    ]
+    if sends_utf8:
+        assert sent[1] is utf8_event
+
+
 # The accessible description restates the bars in words, which is the only form
 # of them a screen-reader user receives, so it drifting is invisible to sighted
 # review of the diagram.

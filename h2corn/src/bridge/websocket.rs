@@ -5,17 +5,15 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyWeakrefReference};
-#[cfg(test)]
-use tokio::sync::mpsc::error::SendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::bridge::{
-    ParkedReceive, RequestInputShared, WebSocketInboundEvent, WebSocketOutboundEvent,
+    ParkedReceive, RequestInputShared, TextFormat, WebSocketInboundEvent, WebSocketOutboundEvent,
     build_websocket_inbound_event_ref, parse_websocket_outbound_event, ready_awaitable,
     try_send_or_await,
 };
 use crate::buffered_events::BufferedState;
-use crate::error::{AsgiError, WebSocketFrameKind};
+use crate::error::AsgiError;
 use crate::http::types::BytesStr;
 use crate::pyapi::errors::{IntoPyResult as _, into_pyerr};
 use crate::pyloop::{
@@ -35,13 +33,6 @@ pub(crate) enum WebSocketInboundMessage {
 }
 
 impl WebSocketInboundMessage {
-    pub(crate) const fn frame_kind(&self) -> WebSocketFrameKind {
-        match self {
-            Self::Bytes(_) => WebSocketFrameKind::Binary,
-            Self::Text(_) => WebSocketFrameKind::Text,
-        }
-    }
-
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Bytes(bytes) => bytes.len(),
@@ -58,23 +49,15 @@ struct QueuedWebSocketInboundMessage {
     _permit: OwnedSemaphorePermit,
 }
 
-#[derive(Debug)]
-pub(crate) enum WebSocketInboundTrySendError {
-    Full(WebSocketInboundMessage),
-    Closed,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct WebSocketDisconnect {
     pub code: WebSocketCloseCode,
     pub reason: BytesStr,
 }
 
-/// Last sender drop publishes the implicit disconnect. A retained Python
-/// receiver or pending future can outlive the session without owning it.
-pub(crate) type WebSocketInboundSender = Arc<WebSocketProducer>;
-
-pub(crate) struct WebSocketProducer {
+/// The session owns the sender. A retained Python receiver or pending
+/// receive can outlive it and still observe the implicit disconnect.
+pub(crate) struct WebSocketInboundSender {
     receiver: Weak<Inbox>,
     byte_budget: Arc<Semaphore>,
     byte_capacity: u32,
@@ -82,7 +65,7 @@ pub(crate) struct WebSocketProducer {
 
 pub(crate) struct WebSocketInboundReceiver(Arc<Inbox>);
 
-impl Drop for WebSocketProducer {
+impl Drop for WebSocketInboundSender {
     fn drop(&mut self) {
         self.disconnect(WebSocketDisconnect {
             code: close_code::NO_STATUS_RECEIVED,
@@ -91,91 +74,48 @@ impl Drop for WebSocketProducer {
     }
 }
 
-impl WebSocketProducer {
-    fn permit_cost(&self, message: &WebSocketInboundMessage) -> u32 {
-        u32::try_from(message.len().max(1))
+impl WebSocketInboundSender {
+    fn permit_cost(&self, len: usize) -> u32 {
+        u32::try_from(len.max(1))
             .unwrap_or(u32::MAX)
             .min(self.byte_capacity)
     }
 
-    fn queue(
-        &self,
-        message: WebSocketInboundMessage,
-        permit: OwnedSemaphorePermit,
-    ) -> Result<(), WebSocketInboundMessage> {
-        let Some(receiver) = self.receiver.upgrade() else {
-            return Err(message);
-        };
-        receiver.publish(|state| {
-            state.messages.push_back(QueuedWebSocketInboundMessage {
-                message,
-                _permit: permit,
-            });
-        });
-        Ok(())
-    }
-
+    /// Return the message only when a live reader needs backpressure. Once
+    /// both the callable and any outstanding reads are gone, no application
+    /// can consume further data. The session still owns control frames and
+    /// outbound replies, even while the coroutine is returning.
     pub(crate) fn try_send(
         &self,
         message: WebSocketInboundMessage,
-    ) -> Result<(), WebSocketInboundTrySendError> {
-        if self.receiver.strong_count() == 0 {
-            return Err(WebSocketInboundTrySendError::Closed);
-        }
+    ) -> Option<WebSocketInboundMessage> {
+        let receiver = self.receiver.upgrade()?;
         let Ok(permit) =
-            Arc::clone(&self.byte_budget).try_acquire_many_owned(self.permit_cost(&message))
+            Arc::clone(&self.byte_budget).try_acquire_many_owned(self.permit_cost(message.len()))
         else {
-            return Err(WebSocketInboundTrySendError::Full(message));
+            return Some(message);
         };
-        self.queue(message, permit)
-            .map_err(|_| WebSocketInboundTrySendError::Closed)
+        receiver.push(message, permit);
+        None
     }
 
-    /// Wait for byte ownership without moving `message`. A session can select
-    /// this wait against Close, EOF, ping deadlines and shutdown, retaining at
-    /// most its one pending decoded message while it is stalled.
-    #[cfg(test)]
-    pub(crate) async fn acquire_capacity(
-        &self,
-        message: &WebSocketInboundMessage,
-    ) -> Result<OwnedSemaphorePermit, ()> {
-        self.acquire_bytes(message.len()).await
-    }
-
-    pub(crate) async fn acquire_bytes(
-        &self,
-        message_len: usize,
-    ) -> Result<OwnedSemaphorePermit, ()> {
-        if self.receiver.strong_count() == 0 {
-            return Err(());
-        }
+    /// Wait without retaining the inbox: dropping it releases all queued
+    /// permits. The session keeps the pending message across select turns.
+    pub(crate) async fn acquire_bytes(&self, len: usize) -> OwnedSemaphorePermit {
         Arc::clone(&self.byte_budget)
-            .acquire_many_owned(
-                u32::try_from(message_len.max(1))
-                    .unwrap_or(u32::MAX)
-                    .min(self.byte_capacity),
-            )
+            .acquire_many_owned(self.permit_cost(len))
             .await
-            .map_err(|_| ())
+            .expect("the private byte budget is never closed")
     }
 
     pub(crate) fn send_reserved(
         &self,
         message: WebSocketInboundMessage,
         permit: OwnedSemaphorePermit,
-    ) -> Result<(), WebSocketInboundMessage> {
-        self.queue(message, permit)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn send(
-        &self,
-        message: WebSocketInboundMessage,
-    ) -> Result<(), SendError<WebSocketInboundMessage>> {
-        let Ok(permit) = self.acquire_capacity(&message).await else {
-            return Err(SendError(message));
-        };
-        self.send_reserved(message, permit).map_err(SendError)
+    ) {
+        if let Some(receiver) = self.receiver.upgrade() {
+            receiver.push(message, permit);
+        }
     }
 
     /// First-value-wins terminal publication. Never waits on the data queue.
@@ -285,7 +225,7 @@ struct Inbox {
 #[derive(Default)]
 struct WebSocketReceiveState {
     messages: VecDeque<QueuedWebSocketInboundMessage>,
-    waiters: VecDeque<ParkedReceive>,
+    waiters: VecDeque<(ParkedReceive, TextFormat)>,
     next_ticket: u64,
     terminal: Option<WebSocketDisconnect>,
     disconnected: bool,
@@ -324,6 +264,15 @@ impl WebSocketReceiveState {
 }
 
 impl Inbox {
+    fn push(self: &Arc<Self>, message: WebSocketInboundMessage, permit: OwnedSemaphorePermit) {
+        self.publish(|state| {
+            state.messages.push_back(QueuedWebSocketInboundMessage {
+                message,
+                _permit: permit,
+            });
+        });
+    }
+
     /// A frame, disconnect, reader registration or pump acknowledgement can
     /// make progress. Never ring the loop or release Python handles under lock.
     fn publish(self: &Arc<Self>, update: impl FnOnce(&mut WebSocketReceiveState)) {
@@ -335,7 +284,7 @@ impl Inbox {
         let Some(event) = state.try_pull() else {
             return;
         };
-        let waiter = state.waiters.pop_front().expect("waiter present");
+        let (waiter, format) = state.waiters.pop_front().expect("waiter present");
         state.resolving = true;
         drop(state);
         waiter.shard.push(PumpEvent::Resolve {
@@ -343,6 +292,7 @@ impl Inbox {
             payload: ResolvePayload::Op(Box::new(Delivery {
                 inbox: Arc::clone(self),
                 event: Some(event),
+                format,
             })),
         });
         // A peer-end handler may cancel the request only after the resolution
@@ -357,7 +307,7 @@ impl CancelTicket for Inbox {
         let removed = state
             .waiters
             .iter()
-            .position(|w| w.ticket == ticket)
+            .position(|(w, _)| w.ticket == ticket)
             .and_then(|i| state.waiters.remove(i));
         drop(state);
         drop(removed);
@@ -367,11 +317,16 @@ impl CancelTicket for Inbox {
 struct Delivery {
     inbox: Arc<Inbox>,
     event: Option<WebSocketInboundEvent>,
+    format: TextFormat,
 }
 
 impl ResolveOp for Delivery {
     fn convert(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        build_websocket_inbound_event_ref(py, self.event.as_ref().expect("uncommitted event"))
+        build_websocket_inbound_event_ref(
+            py,
+            self.event.as_ref().expect("uncommitted event"),
+            self.format,
+        )
     }
 
     fn requeue(mut self: Box<Self>) {
@@ -404,18 +359,15 @@ impl PyWebSocketReceive {
             inbox: rx.0,
         }
     }
-}
 
-#[pymethods]
-impl PyWebSocketReceive {
-    fn __call__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn receive<'py>(&self, py: Python<'py>, format: TextFormat) -> PyResult<Bound<'py, PyAny>> {
         let mut state = self.inbox.state.lock();
         if !state.resolving
             && state.waiters.is_empty()
             && let Some(event) = state.try_pull()
         {
             drop(state);
-            return ready_awaitable(py, build_websocket_inbound_event_ref(py, &event)?);
+            return ready_awaitable(py, build_websocket_inbound_event_ref(py, &event, format)?);
         }
         let ticket = state.next_ticket;
         state.next_ticket = ticket.wrapping_add(1);
@@ -423,10 +375,14 @@ impl PyWebSocketReceive {
         let Some(shard) = self.shard.upgrade() else {
             return ready_awaitable(
                 py,
-                build_websocket_inbound_event_ref(py, &WebSocketInboundEvent::Disconnect {
-                    code: close_code::NO_STATUS_RECEIVED,
-                    reason: None,
-                })?,
+                build_websocket_inbound_event_ref(
+                    py,
+                    &WebSocketInboundEvent::Disconnect {
+                        code: close_code::NO_STATUS_RECEIVED,
+                        reason: None,
+                    },
+                    format,
+                )?,
             );
         };
         let wait_guard = self
@@ -439,14 +395,29 @@ impl PyWebSocketReceive {
         fut.get()
             .set_cancel_ticket(Arc::clone(&self.inbox) as Arc<dyn CancelTicket>, ticket);
         self.inbox.publish(|state| {
-            state.waiters.push_back(ParkedReceive {
-                ticket,
-                shard,
-                fut: weak,
-                wait_guard,
-            });
+            state.waiters.push_back((
+                ParkedReceive {
+                    ticket,
+                    shard,
+                    fut: weak,
+                    wait_guard,
+                },
+                format,
+            ));
         });
         Ok(fut.into_bound(py).into_any())
+    }
+}
+
+#[pymethods]
+impl PyWebSocketReceive {
+    fn __call__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.receive(py, TextFormat::Unicode)
+    }
+
+    /// Receive one event, returning text as an h2corn.websocket.utf8 event.
+    fn utf8<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.receive(py, TextFormat::Utf8)
     }
 }
 
@@ -543,11 +514,11 @@ pub(crate) fn websocket_inbound_channel(
         receive_signal,
     });
     (
-        Arc::new(WebSocketProducer {
+        WebSocketInboundSender {
             receiver: Arc::downgrade(&inbox),
             byte_budget: Arc::new(Semaphore::new(byte_capacity as usize)),
             byte_capacity,
-        }),
+        },
         WebSocketInboundReceiver(inbox),
     )
 }
@@ -564,7 +535,6 @@ mod tests {
         WebSocketInboundMessage, WebSocketSendState, websocket_inbound_channel,
     };
     use crate::bridge::{PayloadBytes, WebSocketOutboundEvent};
-    use crate::error::WebSocketFrameKind;
     use crate::http::types::BytesStr;
     use crate::websocket::close_code;
 
@@ -583,6 +553,7 @@ mod tests {
             Box::new(Delivery {
                 inbox: std::sync::Arc::clone(&rx.0),
                 event: Some(event),
+                format: super::TextFormat::Utf8,
             })
             .requeue();
         };
@@ -601,19 +572,29 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn dropped_text_message_is_reported_as_text() {
-        let message = WebSocketInboundMessage::Text(BytesStr::from("text"));
-        let error = crate::error::WebSocketError::receive_channel_closed(message.frame_kind());
-
-        assert_eq!(
-            error.to_string(),
-            "application stopped receiving before the connection closed; a text frame was dropped"
+    #[tokio::test]
+    async fn releasing_the_last_reader_unblocks_a_full_queue() {
+        let (tx, rx) = websocket_inbound_channel(1, None);
+        let empty = || WebSocketInboundMessage::Bytes(Bytes::new());
+        assert!(tx.try_send(empty()).is_none());
+        let message = tx
+            .try_send(WebSocketInboundMessage::Text(BytesStr::from("x")))
+            .expect("even an empty message consumed the one remaining permit");
+        let mut capacity = std::pin::pin!(tx.acquire_bytes(message.len()));
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(capacity.as_mut().poll(cx)))
+                .await
+                .is_pending()
         );
-        assert_eq!(
-            WebSocketInboundMessage::Bytes(Bytes::from_static(b"binary")).frame_kind(),
-            WebSocketFrameKind::Binary
+        drop(rx);
+        tx.send_reserved(
+            message,
+            timeout(Duration::from_secs(1), capacity)
+                .await
+                .expect("released queue credit"),
         );
+        assert!(tx.try_send(empty()).is_none());
+        assert_eq!(tx.byte_budget.available_permits(), 1);
     }
 
     #[test]
@@ -671,12 +652,12 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn disconnect_completes_while_data_queue_is_full() {
         let (tx, rx) = websocket_inbound_channel(2, None);
-        tx.send(WebSocketInboundMessage::Bytes(Bytes::from_static(b"a")))
-            .await
-            .expect("slot 1");
-        tx.send(WebSocketInboundMessage::Bytes(Bytes::from_static(b"b")))
-            .await
-            .expect("slot 2");
+        for data in [b"a", b"b"] {
+            assert!(
+                tx.try_send(WebSocketInboundMessage::Bytes(Bytes::from_static(data)))
+                    .is_none()
+            );
+        }
 
         // A full data plane must not stall terminal publication.
         timeout(Duration::from_millis(50), async {

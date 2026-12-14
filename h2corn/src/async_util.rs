@@ -13,6 +13,23 @@ use tokio::time::{Instant, timeout, timeout_at};
 const CLOSE_LINGER: Duration = Duration::from_secs(1);
 const CLOSE_DISCARD_LIMIT: usize = 256 * 1024;
 
+/// A protocol's closing handshake and the final TCP drain spend one budget.
+pub(crate) struct CloseBudget {
+    pub(crate) deadline: Instant,
+    pub(crate) remaining: usize,
+}
+
+impl CloseBudget {
+    pub(crate) fn new(grace: Duration) -> Self {
+        Self {
+            deadline: Instant::now()
+                .checked_add(CLOSE_LINGER.min(grace))
+                .expect("a linger of at most CLOSE_LINGER fits the monotonic clock"),
+            remaining: CLOSE_DISCARD_LIMIT,
+        }
+    }
+}
+
 /// Flush final protocol output and half-close before discarding bytes still
 /// arriving from the peer (RFC 9112 §9.6). An immediate drop with unread
 /// bytes can reset TCP and truncate the final response. The caller retains
@@ -21,32 +38,32 @@ const CLOSE_DISCARD_LIMIT: usize = 256 * 1024;
 pub(crate) async fn linger_close<R, E>(
     reader: &mut R,
     shutdown_write: impl Future<Output = Result<(), E>>,
-    graceful_budget: Duration,
-    server_deadline: Option<Instant>,
+    budget: CloseBudget,
 ) -> Result<(), E>
 where
     R: AsyncRead + Unpin,
     E: From<io::Error>,
 {
-    let deadline = Instant::now()
-        .checked_add(CLOSE_LINGER.min(graceful_budget))
-        .expect("a linger of at most CLOSE_LINGER fits the monotonic clock");
-    let deadline = server_deadline.map_or(deadline, |server| server.min(deadline));
-    timeout_at(deadline, shutdown_write).await.map_err(|_| {
-        io::Error::new(io::ErrorKind::TimedOut, "connection closing output stalled")
-    })??;
+    timeout_at(budget.deadline, shutdown_write)
+        .await
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "connection closing output stalled")
+        })??;
     // Discard only bytes still upstream of the protocol reader. Any bytes
     // it already buffered are out of the kernel and no longer need draining.
     // Reaching the deadline ends the drain the same way the peer's FIN does.
-    timeout_at(deadline, Box::pin(discard_closing_input(reader)))
-        .await
-        .unwrap_or_default();
+    timeout_at(
+        budget.deadline,
+        Box::pin(discard_closing_input(reader, budget.remaining)),
+    )
+    .await
+    .unwrap_or_default();
     Ok(())
 }
 
-async fn discard_closing_input<R: AsyncRead + Unpin>(reader: &mut R) {
+async fn discard_closing_input<R: AsyncRead + Unpin>(reader: &mut R, remaining: usize) {
     let mut buffer = [0; 4096];
-    let mut reader = reader.take(CLOSE_DISCARD_LIMIT as u64);
+    let mut reader = reader.take(remaining as u64);
     while let Ok(1..) = reader.read(&mut buffer).await {}
 }
 

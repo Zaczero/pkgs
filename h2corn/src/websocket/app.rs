@@ -44,8 +44,8 @@ impl WebSocketAppTask {
         }
     }
 
-    /// True once the task's completion has been observed by a join; used as
-    /// a `select!` branch guard so the handle is never re-polled.
+    /// True once the handle is no longer pollable, including after a join
+    /// during the handshake that left an inline accept to process.
     pub(super) const fn is_joined(&self) -> bool {
         match self.state {
             WebSocketAppTaskState::Running(_) => false,
@@ -191,37 +191,21 @@ impl RunningWebSocketApp {
             if let Some(event) = self.deferred.take() {
                 return AppStep::Event(event);
             }
-            match self.send_rx.try_recv() {
-                Ok(event) => return self.ordered(event),
-                Err(mpsc::error::TryRecvError::Empty) => {},
-                // Once the app has dropped its sender, it cannot produce a
-                // later event. Join it rather than selecting a permanently
-                // ready closed receiver.
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    if self.task.is_joined() {
-                        return self.finished();
-                    }
-                    self.task.join_store().await;
-                    continue;
-                },
+            if let Ok(event) = self.send_rx.try_recv() {
+                return self.ordered(event);
             }
             if self.task.is_joined() {
                 return self.finished();
             }
-            let mut received = None;
             tokio::select! {
                 // The sender places the first handshake event inline before
-                // forwarding later events, so preserve that producer order
-                // when both sources became ready while this task was parked.
+                // forwarding later events or dropping send. Even at channel
+                // EOF the inline accept can be ready and the app waiting for
+                // us to start receiving. Only task completion means Done.
                 biased;
                 () = self.send_buffer.wait_ready() => {}
-                event = self.send_rx.recv() => {
-                    received = event;
-                }
+                Some(event) = self.send_rx.recv() => return self.ordered(event),
                 () = self.task.join_store() => {}
-            }
-            if let Some(event) = received {
-                return self.ordered(event);
             }
         }
     }

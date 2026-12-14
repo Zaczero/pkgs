@@ -7,7 +7,7 @@ use bytes::BytesMut;
 use smallvec::SmallVec;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufWriter};
 
-use crate::async_util::{write_all_vectored, write_with_idle_limit};
+use crate::async_util::{CloseBudget, linger_close, write_all_vectored, write_with_idle_limit};
 use crate::config::ServerConfig;
 use crate::error::H2CornError;
 use crate::h1::http::{H1ResponseState, append_header_lines, write_empty_response};
@@ -43,6 +43,7 @@ struct H1WebSocketTransport<R, W> {
     write_idle: Option<Duration>,
     response: H1ResponseState,
     writer: BufWriter<W>,
+    closed: bool,
 }
 
 impl<R, W> WebSocketHandshakeTransport for H1WebSocketTransport<R, W>
@@ -141,15 +142,23 @@ where
         &mut self,
         codec: &mut WebSocketCodec,
     ) -> Result<TransportRead, H2CornError> {
-        if self.buffer.capacity() < READ_BUF_MIN_SPARE {
-            self.buffer.reserve(READ_BUF_CAPACITY);
-        }
-        let read = self.reader.read_buf(&mut self.buffer).await?;
-        if read == 0 {
-            return Ok(TransportRead::PeerGone);
-        }
-        hand_read_buffer_to_codec(&mut self.buffer, codec);
-        Ok(TransportRead::Progress)
+        Ok(read_frame_bytes(&mut self.reader, &mut self.buffer, codec).await?)
+    }
+
+    async fn read_closing_input(
+        &mut self,
+        codec: &mut WebSocketCodec,
+        remaining: usize,
+    ) -> Result<TransportRead, H2CornError> {
+        // As in the final TCP drain, a peer that has already gone away
+        // (including TLS EOF without close_notify) ends the read phase.
+        read_frame_bytes(
+            &mut (&mut self.reader).take(remaining as u64),
+            &mut self.buffer,
+            codec,
+        )
+        .await
+        .or(Ok(TransportRead::PeerGone))
     }
 
     async fn finish_session(
@@ -167,6 +176,32 @@ where
         .await?;
         Ok(())
     }
+
+    async fn end_after_close(&mut self, budget: CloseBudget) -> Result<(), H2CornError> {
+        self.closed = true;
+        // A cancelled Pong write can leave a strict prefix on the wire.
+        // Never try to flush or append another frame after that point.
+        if !self.pending_frames.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "closing Pong stalled").into());
+        }
+        linger_close(&mut self.reader, self.writer.shutdown(), budget).await?;
+        Ok(())
+    }
+}
+
+async fn read_frame_bytes(
+    reader: &mut (impl AsyncRead + Unpin),
+    buffer: &mut BytesMut,
+    codec: &mut WebSocketCodec,
+) -> io::Result<TransportRead> {
+    if buffer.capacity() < READ_BUF_MIN_SPARE {
+        buffer.reserve(READ_BUF_CAPACITY);
+    }
+    if reader.read_buf(buffer).await? == 0 {
+        return Ok(TransportRead::PeerGone);
+    }
+    hand_read_buffer_to_codec(buffer, codec);
+    Ok(TransportRead::Progress)
 }
 
 /// Hand the accumulated read bytes to the codec as a disjoint mutable segment.
@@ -208,8 +243,12 @@ where
             .and_then(|ping| ping.interval.checked_add(ping.timeout?)),
         response: H1ResponseState::new(true),
         writer,
+        closed: false,
     };
     let result = run_websocket(&mut transport, context).await;
+    if transport.closed || !transport.pending_frames.is_empty() {
+        return result;
+    }
     super::close_connection(
         &mut transport.reader,
         &mut transport.writer,

@@ -21,12 +21,83 @@ Advertised under `scope["extensions"]`:
 | [`http.response.trailers`](api/scopes.md#h2corn.types.HTTPExtensions.http.response.trailers) | HTTP | The client sent `TE: trailers` |
 | [`http.response.early_hint`](api/scopes.md#h2corn.types.HTTPExtensions.http.response.early_hint) | HTTP | The request is HTTP/2 |
 | [`websocket.http.response`](api/scopes.md#h2corn.types.WebSocketExtensions.websocket.http.response) | WebSocket | Always |
+| [`h2corn.websocket.utf8`](#websocket-text-as-utf-8-bytes) | WebSocket | Always on h2corn; check each callback before use |
 | [`h2corn.drain`](api/scopes.md#h2corn.types.LifespanExtensions.h2corn.drain) | Lifespan | [`lifespan="on"`](configuration.md#option-lifespan) only |
 | [`h2corn.http.static`](#constant-get-responses) | Lifespan | [`lifespan="on"`](configuration.md#option-lifespan) only |
 | [`tls`](api/scopes.md#h2corn.types.HTTPExtensions.tls) | HTTP and WebSocket | `h2corn` terminated the TLS itself |
 
 The `tls` entry carries the negotiated connection parameters, including any client certificate —
 see [Direct TLS](guide/tls.md#reading-the-connection-from-an-application).
+
+## WebSocket text as UTF-8 bytes
+
+Use `h2corn.websocket.utf8` when your application works with UTF-8 bytes but
+the peer expects WebSocket **text** messages. It avoids converting the text
+to or from a Python `str` at the ASGI boundary. Only WebSocket scopes
+advertise it, on both HTTP/1.1 and HTTP/2.
+
+Check that `version` is an `int` with value `1` and compare the **exact type of
+the callback you received** for each direction independently. The scope entry
+carries dedicated native callback types, not alternate callbacks or the shared
+type of plain Python functions. Middleware can replace `receive` or `send`
+without removing the scope entry. If the check fails, use the standard ASGI
+callback for that direction. Never unwrap a callback to get around middleware.
+
+For example, this raw ASGI app echoes text and binary messages. It also works
+when the server does not advertise the extension or middleware wraps either
+callback:
+
+```python title="websocket_echo.py"
+async def app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        raise NotImplementedError("lifespan is not supported")
+    if scope["type"] == "http":
+        await send({"type": "http.response.start", "status": 404})
+        await send({"type": "http.response.body"})
+        return
+
+    name = "h2corn.websocket.utf8"
+    cap = scope.get("extensions", {}).get(name, {})
+    version = cap.get("version")
+    version_ok = type(version) is int and version == 1
+    read = (
+        receive.utf8
+        if version_ok and type(receive) is cap.get("receive_type")
+        else receive
+    )
+    send_utf8 = version_ok and type(send) is cap.get("send_type")
+
+    if (await read())["type"] != "websocket.connect":
+        return
+    await send({"type": "websocket.accept"})
+    while True:
+        event = await read()
+        if event["type"] == "websocket.disconnect":
+            return
+        if event["type"] == name:
+            if send_utf8:
+                await send(event)
+            else:
+                text = event["bytes"].decode("utf-8")
+                await send({"type": "websocket.send", "text": text})
+        elif event["type"] == "websocket.receive":
+            text = event.get("text")
+            if text is None:
+                await send({"type": "websocket.send", "bytes": event["bytes"]})
+            else:
+                await send({"type": "websocket.send", "text": text})
+```
+
+`receive.utf8()` and `receive()` read from the same stream and can be mixed.
+Only text changes: `receive.utf8()` returns `{"type": "h2corn.websocket.utf8",
+"bytes": ...}` instead of `websocket.receive` with `text`. Binary still arrives
+as `websocket.receive` with `bytes`, and connect and disconnect are unchanged.
+After `websocket.accept`, send a `h2corn.websocket.utf8` event with exact
+`bytes` (not a subclass, mutable buffer, or view). Invalid UTF-8 raises
+`ValueError`. This sends a text message even though the payload is `bytes`;
+for binary, keep using `websocket.send` with `bytes`.
+
+See [WebSocket scope and messages](api/websockets.md) for the public types.
 
 ## Sending part of a bytes object
 
@@ -327,7 +398,8 @@ connection or resets the HTTP/2 stream instead of sending a second response.
 Later failures include a WebSocket handshake timeout, compression failure, an unexpected session
 event, or the application returning before completing an HTTP response. A failed handshake ends
 with an HTTP error response. A failure after acceptance closes the WebSocket and may abort the
-application. After acceptance, a peer close is delivered as `websocket.disconnect`.
+application. For example, a second `websocket.accept` causes a `1011` Close if the
+transport is still writable. A peer close is delivered as `websocket.disconnect`.
 `http.response.pathsend` maps a missing file to `404` and a permission failure or non-regular file
 to `403`.
 

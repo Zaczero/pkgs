@@ -69,6 +69,78 @@ impl WebSocketCodec {
         self.segmented.push_mutable(segment);
     }
 
+    pub(in crate::websocket) const fn buffered_len(&self) -> usize {
+        self.segmented.len()
+    }
+
+    /// Once the local Close is on the wire, RFC 6455 §5.5 still requires a
+    /// Pong until the peer replies. Preserve framing (even mid-mask or mid-
+    /// fragment) but release unfinished messages; no more data reaches ASGI.
+    pub(in crate::websocket) fn discard_message(&mut self) {
+        if let FragmentState::Plain { data, .. } = &mut self.fragmented {
+            *data = BytesMut::new();
+        }
+        if let Some(frame) = &mut self.current
+            && matches!(
+                frame.opcode,
+                FrameOpcode::Text | FrameOpcode::Binary | FrameOpcode::Continuation
+            )
+        {
+            frame.payload = BytesMut::new();
+        }
+    }
+
+    /// The caller bounds wire bytes and time. Skip data in place, without
+    /// unmasking, inflating or assembling it. Only control payloads (≤125 B)
+    /// need decoding, including the prefix of a control already in progress.
+    pub(in crate::websocket) fn next_closing_control<M: PerMessageDeflateMode>(
+        &mut self,
+    ) -> Result<Option<DecodedFrame>, WebSocketProtocolError> {
+        loop {
+            self.start_current_frame::<M>(None)?;
+            let Some(frame) = &mut self.current else {
+                return Ok(None);
+            };
+            match frame.opcode {
+                FrameOpcode::Close | FrameOpcode::Ping => {
+                    // A control may have been partly consumed by read_frame.
+                    // Leave the rest buffered until we have the whole suffix.
+                    if self.segmented.len() < frame.remaining {
+                        return Ok(None);
+                    }
+                    let mut frame = self.current.take().expect("control frame is present");
+                    if frame.remaining != 0 {
+                        let (suffix, _) = self.segmented.take_masked_chunk(
+                            frame.remaining,
+                            frame.mask,
+                            frame.mask_phase,
+                        );
+                        frame.payload.unsplit(suffix);
+                    }
+                    return decode_control_frame(frame.opcode, frame.payload.freeze()).map(Some);
+                },
+                FrameOpcode::Text
+                | FrameOpcode::Binary
+                | FrameOpcode::Continuation
+                | FrameOpcode::Pong => {
+                    let take = frame.remaining.min(self.segmented.len());
+                    self.segmented.skip(take);
+                    frame.remaining = frame
+                        .remaining
+                        .checked_sub(take)
+                        .expect("skip fits payload");
+                    if frame.remaining != 0 {
+                        return Ok(None);
+                    }
+                    if frame.fin && frame.opcode == FrameOpcode::Continuation {
+                        self.fragmented = FragmentState::Idle;
+                    }
+                    self.current = None;
+                },
+            }
+        }
+    }
+
     /// Return the next message or control frame. `None` means more input is needed.
     pub(crate) fn decode_next_with_inflater<M: PerMessageDeflateMode>(
         &mut self,
@@ -606,6 +678,59 @@ mod tests {
             panic!("expected the completed message");
         };
         assert_eq!(text.as_bytes(), b"hello");
+    }
+
+    #[test]
+    fn closing_preserves_a_split_control_and_skips_compressed_fragments() {
+        let mut codec = WebSocketCodec::default();
+        let mut ping = Bytes::from(encode_masked_client_frame(opcode::PING, b"closing", true));
+        codec.push_segment(ping.split_to(9)); // header, mask and three payload bytes
+        assert!(decode(&mut codec).unwrap().is_none());
+        codec.discard_message();
+        codec.push_segment(ping.split_to(1));
+        assert!(
+            codec
+                .next_closing_control::<PerMessageDeflateEnabled>()
+                .unwrap()
+                .is_none()
+        );
+        codec.push_segment(ping);
+        let Some(DecodedFrame::Ping(payload)) = codec
+            .next_closing_control::<PerMessageDeflateEnabled>()
+            .unwrap()
+        else {
+            panic!("expected a Ping");
+        };
+        assert_eq!(payload, b"closing".as_slice());
+
+        // After our Close, preserve frame boundaries but never initialize a
+        // decoder or retain application data while looking for the reply.
+        let compressed = stored_permessage_deflate(b"message");
+        codec.push_segment(Bytes::from(
+            [
+                encode_masked_client_frame_with_flags(
+                    opcode::TEXT,
+                    &compressed[..3],
+                    false,
+                    wire::RSV1,
+                ),
+                encode_masked_client_frame(opcode::PING, b"probe", true),
+                encode_masked_client_frame(opcode::CONTINUATION, &compressed[3..], true),
+                encode_masked_client_frame(FrameOpcode::Close.bits(), b"", true),
+            ]
+            .concat(),
+        ));
+        assert!(
+            matches!(codec.next_closing_control::<PerMessageDeflateEnabled>().unwrap(), Some(DecodedFrame::Ping(bytes)) if bytes == b"probe".as_slice())
+        );
+        assert!(matches!(
+            codec
+                .next_closing_control::<PerMessageDeflateEnabled>()
+                .unwrap(),
+            Some(DecodedFrame::Close(_))
+        ));
+        assert_eq!(codec.buffered_len(), 0);
+        assert_eq!(codec.fragmented, FragmentState::Idle);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::time::Instant;
 use bytes::{Bytes, BytesMut};
 use tokio::sync::watch;
 
-use crate::async_util::with_optional_timeout;
+use crate::async_util::{CloseBudget, with_optional_timeout};
 use crate::bridge::{PayloadBytes, RequestInputShared, WEBSOCKET_INBOUND_BYTE_CAPACITY};
 use crate::config::WebSocketKeepAlive;
 use crate::error::{ErrorExt as _, H2CornError, WebSocketError};
@@ -22,7 +22,9 @@ use crate::websocket::codec::{
     EncodedFrameHeader, FrameOpcode, MAX_CLOSE_REASON_LEN, ValidCloseCode, WebSocketCodec,
     encode_close_frame_into, encode_frame_header,
 };
-use crate::websocket::session::accepted::run_accepted_session;
+use crate::websocket::session::accepted::{
+    AcceptedSessionOutcome, complete_close_handshake, run_accepted_session,
+};
 use crate::websocket::session::handshake::{
     HandshakeEvent, drive_denial_response, fail_handshake, receive_handshake_event,
 };
@@ -42,10 +44,36 @@ enum CloseLifecycle {
     Queued {
         frame: PendingClose,
         reported_code: WebSocketCloseCode,
+        intent: CloseIntent,
     },
     Sent(WebSocketCloseCode),
-    PeerGone(WebSocketCloseCode),
-    PeerReset(WebSocketCloseCode),
+    Ended(TransportEnd),
+}
+
+/// No WebSocket Close can be sent. A local timeout and a peer reset
+/// report the same ASGI code, but only the former still needs a wire reset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TransportEnd {
+    PeerGone,
+    PeerReset,
+    PingTimeout,
+}
+
+impl TransportEnd {
+    const fn code(self) -> WebSocketCloseCode {
+        match self {
+            Self::PeerGone => close_code::NO_STATUS_RECEIVED,
+            Self::PeerReset | Self::PingTimeout => close_code::ABNORMAL_CLOSURE,
+        }
+    }
+}
+
+/// A local Close starts the handshake, even with an application-supplied
+/// error code. A reply or a framing failure ends it without another read.
+#[derive(Debug)]
+enum CloseIntent {
+    Initiate,
+    Final,
 }
 
 #[derive(Debug)]
@@ -70,37 +98,26 @@ impl PendingClose {
 }
 
 impl AcceptedWebSocketState {
-    pub(crate) const fn close_code_or(&self, fallback: WebSocketCloseCode) -> WebSocketCloseCode {
+    const fn close_code(&self) -> WebSocketCloseCode {
         match &self.close {
-            CloseLifecycle::Open => fallback,
+            CloseLifecycle::Open => close_code::NO_STATUS_RECEIVED,
             CloseLifecycle::Queued { reported_code, .. } => *reported_code,
-            CloseLifecycle::Sent(code)
-            | CloseLifecycle::PeerGone(code)
-            | CloseLifecycle::PeerReset(code) => *code,
+            CloseLifecycle::Sent(code) => *code,
+            CloseLifecycle::Ended(end) => end.code(),
         }
     }
 
-    pub(super) fn queue_close_if_open(
+    fn queue_close_if_open(
         &mut self,
         code: WebSocketCloseCode,
         reason: &str,
+        intent: CloseIntent,
     ) -> Result<(), H2CornError> {
-        if matches!(
-            self.close,
-            CloseLifecycle::Queued { .. } | CloseLifecycle::Sent(_)
-        ) {
+        if let CloseLifecycle::Queued { reported_code, .. } | CloseLifecycle::Sent(reported_code) =
+            &mut self.close
+        {
             let _: ValidCloseCode = code.try_into()?;
-            let reported_code = code;
-            match &mut self.close {
-                CloseLifecycle::Queued {
-                    reported_code: current,
-                    ..
-                }
-                | CloseLifecycle::Sent(current) => *current = reported_code,
-                CloseLifecycle::Open
-                | CloseLifecycle::PeerGone(_)
-                | CloseLifecycle::PeerReset(_) => unreachable!(),
-            }
+            *reported_code = code;
             return Ok(());
         }
         // `PendingClose::new` validates both the code and the reason.
@@ -108,6 +125,7 @@ impl AcceptedWebSocketState {
         self.close = CloseLifecycle::Queued {
             reported_code: code,
             frame,
+            intent,
         };
         Ok(())
     }
@@ -117,14 +135,14 @@ impl AcceptedWebSocketState {
             CloseLifecycle::Queued {
                 frame,
                 reported_code,
+                ..
             } => {
                 self.close = CloseLifecycle::Sent(reported_code);
                 Some(frame)
             },
             lifecycle @ (CloseLifecycle::Open
             | CloseLifecycle::Sent(_)
-            | CloseLifecycle::PeerGone(_)
-            | CloseLifecycle::PeerReset(_)) => {
+            | CloseLifecycle::Ended(_)) => {
                 self.close = lifecycle;
                 None
             },
@@ -136,38 +154,32 @@ impl AcceptedWebSocketState {
             self.close = CloseLifecycle::Queued {
                 frame: PendingClose::Empty,
                 reported_code: close_code::NO_STATUS_RECEIVED,
+                intent: CloseIntent::Final,
             };
         }
-    }
-
-    pub(super) const fn close_started(&self) -> bool {
-        matches!(
-            self.close,
-            CloseLifecycle::Queued { .. } | CloseLifecycle::Sent(_)
-        )
     }
 
     pub(crate) const fn has_queued_close(&self) -> bool {
         matches!(self.close, CloseLifecycle::Queued { .. })
     }
 
-    pub(crate) const fn should_reset_h2_stream(&self) -> bool {
-        matches!(
-            self.close,
-            CloseLifecycle::Open | CloseLifecycle::PeerGone(_)
-        )
+    const fn initiates_close(&self) -> bool {
+        matches!(self.close, CloseLifecycle::Queued {
+            intent: CloseIntent::Initiate,
+            ..
+        })
     }
 
-    pub(crate) const fn is_peer_reset(&self) -> bool {
-        matches!(self.close, CloseLifecycle::PeerReset(_))
+    pub(crate) const fn transport_end(&self) -> Option<TransportEnd> {
+        match self.close {
+            CloseLifecycle::Ended(end) => Some(end),
+            CloseLifecycle::Open | CloseLifecycle::Queued { .. } | CloseLifecycle::Sent(_) => None,
+        }
     }
 
-    pub(super) fn mark_peer_gone(&mut self, code: WebSocketCloseCode) {
-        self.close = CloseLifecycle::PeerGone(code);
-    }
-
-    pub(super) fn mark_peer_reset(&mut self, code: WebSocketCloseCode) {
-        self.close = CloseLifecycle::PeerReset(code);
+    fn end_transport(&mut self, end: TransportEnd) -> WebSocketCloseCode {
+        self.close = CloseLifecycle::Ended(end);
+        end.code()
     }
 }
 
@@ -254,8 +266,18 @@ pub(crate) trait AcceptedWebSocketTransport {
         codec: &mut WebSocketCodec,
     ) -> Result<TransportRead, H2CornError>;
 
-    /// Return transport input ownership after decoded WebSocket data has been
-    /// accepted by the inbound byte queue. HTTP/1 has no explicit credit;
+    /// HTTP/2 hands over a previously buffered DATA batch. The session
+    /// bounds parsing; a socket transport must also cap its final read.
+    async fn read_closing_input(
+        &mut self,
+        codec: &mut WebSocketCodec,
+        _remaining: usize,
+    ) -> Result<TransportRead, H2CornError> {
+        self.read_into_codec(codec).await
+    }
+
+    /// Return transport input ownership once data is queued or the last
+    /// reader is gone and the data discarded. HTTP/1 has no explicit credit;
     /// HTTP/2 retains it to make a stalled ASGI receiver exert real flow
     /// control instead of moving an unbounded backlog into this session.
     fn release_consumed_input(&mut self) {}
@@ -264,6 +286,10 @@ pub(crate) trait AcceptedWebSocketTransport {
         &mut self,
         state: &mut AcceptedWebSocketState,
     ) -> Result<(), H2CornError>;
+
+    /// The local Close has already been flushed. End this stream without
+    /// a second Close, spending only the remainder of the handshake budget.
+    async fn end_after_close(&mut self, budget: CloseBudget) -> Result<(), H2CornError>;
 }
 
 pub(crate) struct WebSocketContext {
@@ -349,6 +375,10 @@ where
     Box::pin(drive_websocket(transport, context))
 }
 
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the settlement future takes ownership of running_app and access_log and drops them independently of the closing handshake"
+)]
 async fn drive_websocket<T>(transport: &mut T, context: WebSocketContext) -> Result<(), H2CornError>
 where
     T: WebSocketHandshakeTransport + AcceptedWebSocketTransport,
@@ -431,7 +461,13 @@ where
     }
 
     let session_started = Instant::now();
-    let mut outcome = run_accepted_session(transport, &mut running_app, AcceptedSessionConfig {
+    let AcceptedSessionOutcome {
+        closing,
+        mut state,
+        rx_bytes,
+        tx_bytes,
+        result,
+    } = run_accepted_session(transport, &mut running_app, AcceptedSessionConfig {
         max_message_size,
         per_message_deflate,
         keep_alive,
@@ -439,24 +475,44 @@ where
     })
     .await?;
 
-    transport.finish_session(&mut outcome.state).await?;
-    running_app.task.settle(timeout_graceful_shutdown).await?;
-    access_log.emit_session(
-        outcome
-            .state
-            .close_code_or(if outcome.state.is_peer_reset() {
-                close_code::ABNORMAL_CLOSURE
-            } else {
-                close_code::NO_STATUS_RECEIVED
-            }),
-        session_started.elapsed(),
-        outcome.rx_bytes,
-        outcome.tx_bytes,
-    );
-    drop(access_log);
-    let result = outcome.result;
-    drop(running_app);
-    result
+    if closing.is_some() {
+        let frame = take_pending_close_frame(&mut state, transport.frame_buf())?
+            .expect("a local handshake starts with a queued Close");
+        transport
+            .send_frame(
+                EncodedWebSocketFrame::Contiguous(frame),
+                FrameFlushMode::Immediate,
+            )
+            .await?;
+    } else {
+        transport.finish_session(&mut state).await?;
+    }
+
+    // Neither a slow peer nor an app still unwinding after disconnect may
+    // hold the other up. Account for the app independently of the wire drain.
+    let settle = async move {
+        running_app.task.settle(timeout_graceful_shutdown).await?;
+        drop(running_app);
+        access_log.emit_session(
+            state.close_code(),
+            session_started.elapsed(),
+            rx_bytes,
+            tx_bytes,
+        );
+        result
+    };
+    if let Some(codec) = closing {
+        let handshake = complete_close_handshake(
+            transport,
+            codec,
+            per_message_deflate,
+            CloseBudget::new(timeout_graceful_shutdown),
+        );
+        let (app, wire) = tokio::join!(settle, handshake);
+        app.and(wire)
+    } else {
+        settle.await
+    }
 }
 
 #[cfg(test)]
@@ -464,8 +520,8 @@ mod tests {
     use bytes::BytesMut;
 
     use super::{
-        AcceptedWebSocketState, PERMESSAGE_DEFLATE_RESPONSE, PendingClose, WebSocketCloseCode,
-        append_ws_accept_headers, take_pending_close_frame,
+        AcceptedWebSocketState, CloseIntent, PERMESSAGE_DEFLATE_RESPONSE, PendingClose,
+        TransportEnd, WebSocketCloseCode, append_ws_accept_headers, take_pending_close_frame,
     };
     use crate::websocket::close_code;
 
@@ -488,7 +544,7 @@ mod tests {
         let mut frame_buf = BytesMut::new();
 
         state
-            .queue_close_if_open(close_code::NORMAL, "bye")
+            .queue_close_if_open(close_code::NORMAL, "bye", CloseIntent::Initiate)
             .expect("close is queued");
 
         let frame = take_pending_close_frame(&mut state, &mut frame_buf)
@@ -505,28 +561,29 @@ mod tests {
         let mut state = AcceptedWebSocketState::default();
 
         state
-            .queue_close_if_open(close_code::NORMAL, "bye")
+            .queue_close_if_open(close_code::NORMAL, "bye", CloseIntent::Initiate)
             .expect("close is queued");
 
         assert!(
             state
-                .queue_close_if_open(WebSocketCloseCode::new(1004).unwrap(), "")
+                .queue_close_if_open(
+                    WebSocketCloseCode::new(1004).unwrap(),
+                    "",
+                    CloseIntent::Final
+                )
                 .is_err()
         );
-        assert_eq!(
-            state.close_code_or(close_code::GOING_AWAY),
-            close_code::NORMAL
-        );
+        assert_eq!(state.close_code(), close_code::NORMAL);
     }
 
     #[test]
     fn queued_close_keeps_first_frame_and_latest_reported_code() {
         let mut state = AcceptedWebSocketState::default();
         state
-            .queue_close_if_open(close_code::NORMAL, "first")
+            .queue_close_if_open(close_code::NORMAL, "first", CloseIntent::Initiate)
             .expect("first close is queued");
         state
-            .queue_close_if_open(close_code::GOING_AWAY, "second")
+            .queue_close_if_open(close_code::GOING_AWAY, "second", CloseIntent::Final)
             .expect("a later valid close is harmless");
 
         let close = state.take_pending_close().expect("close remains queued");
@@ -534,24 +591,22 @@ mod tests {
             close,
             PendingClose::Coded { code, reason } if code.get() == close_code::NORMAL && reason.as_ref() == "first"
         ));
-        assert_eq!(
-            state.close_code_or(close_code::PROTOCOL_ERROR),
-            close_code::GOING_AWAY
-        );
+        assert_eq!(state.close_code(), close_code::GOING_AWAY);
         assert!(state.take_pending_close().is_none());
     }
 
     #[test]
-    fn peer_terminal_states_cannot_contain_a_queued_close() {
-        let mut gone = AcceptedWebSocketState::default();
-        gone.mark_peer_gone(close_code::NO_STATUS_RECEIVED);
-        assert!(!gone.has_queued_close());
-        assert!(gone.should_reset_h2_stream());
-
-        let mut reset = AcceptedWebSocketState::default();
-        reset.mark_peer_reset(close_code::ABNORMAL_CLOSURE);
-        assert!(!reset.has_queued_close());
-        assert!(!reset.should_reset_h2_stream());
-        assert!(reset.is_peer_reset());
+    fn transport_end_preserves_the_cause_without_sending_a_reserved_code() {
+        for (cause, code) in [
+            (TransportEnd::PeerGone, close_code::NO_STATUS_RECEIVED),
+            (TransportEnd::PeerReset, close_code::ABNORMAL_CLOSURE),
+            (TransportEnd::PingTimeout, close_code::ABNORMAL_CLOSURE),
+        ] {
+            let mut state = AcceptedWebSocketState::default();
+            assert_eq!(state.end_transport(cause), code);
+            assert!(state.take_pending_close().is_none());
+            assert_eq!(state.close_code(), code);
+            assert_eq!(state.transport_end(), Some(cause));
+        }
     }
 }

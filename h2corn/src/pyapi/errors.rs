@@ -87,6 +87,7 @@ where
         ErrorKind::WebSocket(
             err @ (WebSocketError::CloseReasonTooLong
             | WebSocketError::CloseCodeInvalid
+            | WebSocketError::InvalidUtf8
             | WebSocketError::AcceptSubprotocolEmpty
             | WebSocketError::AcceptHeadersForbidden
             | WebSocketError::AcceptSubprotocolNotRequested),
@@ -97,7 +98,6 @@ where
             err @ (WebSocketError::Protocol(_)
             | WebSocketError::HandshakeTimedOut
             | WebSocketError::CompressionFailed
-            | WebSocketError::ReceiveChannelClosed { .. }
             | WebSocketError::AppEndedBeforeHandshake
             | WebSocketError::UnexpectedEvent { .. }),
         ) => PyRuntimeError::new_err(err.to_string()),
@@ -185,7 +185,8 @@ mod tests {
     fn every_application_facing_error_has_a_decided_python_type() {
         Python::initialize();
         Python::attach(|py| {
-            let value_errors: [H2CornError; 13] = [
+            let value_errors: [H2CornError; 14] = [
+                WebSocketError::InvalidUtf8.into(),
                 WebSocketError::AcceptHeadersForbidden.into(),
                 WebSocketError::AcceptSubprotocolNotRequested.into(),
                 WebSocketError::AcceptSubprotocolEmpty.into(),

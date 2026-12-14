@@ -61,6 +61,8 @@ HTTP/2 WebSockets use the same connection budget. A paused stream queues its fra
 
 This is not a memory cap or a latency guarantee. A single ASGI body larger than the budget takes all the credit until it finishes or is discarded. Use bounded chunks for large downloads. Other stalled replies, a depleted connection window or a blocked socket can still delay a short response. Use [the response stall timeout](../configuration.md#option-timeout_h2_response_stall) to bound a flow-control stall and [the write timeout](../configuration.md#option-timeout_h2_write) for a blocked connection.
 
+After the [WebSocket closing handshake](websockets.md#closing-handshake), the server ends the HTTP/2 stream, not the connection. A client can wait to see `END_STREAM` before sending its own. If its half is still open one second after the server flushes `END_STREAM` (or sooner with a shorter `timeout_graceful_shutdown`), h2corn cancels only that stream. Neither this timeout nor a client reset after the flush cancels application cleanup. The normal shutdown deadline still applies.
+
 ### Cleanup after a client disconnect
 
 On HTTP/1.1 and HTTP/2, h2corn can cancel the request task **after** `receive()` returns [`http.disconnect`](../asgi.md#http-disconnects) or `send()` raises [`SendAfterCloseError`][h2corn.SendAfterCloseError]. That cancellation can interrupt an `await` even inside `finally`.

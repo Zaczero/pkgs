@@ -1,8 +1,9 @@
 use std::num::NonZeroUsize;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use tokio::sync::mpsc;
 
+use crate::async_util::CloseBudget;
 use crate::bridge::HttpOutboundEvent;
 use crate::error::H2CornError;
 use crate::h2::H2WriterHandle;
@@ -17,8 +18,8 @@ use crate::runtime::{H2InputCredit, StreamInput};
 use crate::websocket::WebSocketCodec;
 use crate::websocket::session::{
     AcceptedWebSocketState, AcceptedWebSocketTransport, EncodedWebSocketFrame, FrameFlushMode,
-    TransportRead, WebSocketContext, WebSocketHandshakeTransport, append_ws_accept_headers,
-    run_websocket, take_pending_close_frame,
+    TransportEnd, TransportRead, WebSocketContext, WebSocketHandshakeTransport,
+    append_ws_accept_headers, run_websocket, take_pending_close_frame,
 };
 
 const INITIAL_FRAME_BUF_CAPACITY: usize = 256;
@@ -214,9 +215,8 @@ impl AcceptedWebSocketTransport for H2WebSocketTransport {
     ) -> Result<(), H2CornError> {
         if let Some(frame) = take_pending_close_frame(state, self.frame_buf())? {
             let close_credit = self.acquire_outbound_credit(frame.len()).await?;
-            // END_STREAM rides on the close frame itself: one DATA frame on
-            // the wire, and clients observe the close payload and stream end
-            // atomically in the same flight.
+            // A reply (or a failed protocol) needs no further reads.
+            // Send it and END_STREAM in the same DATA frame.
             self.connection
                 .send_data(self.stream_id, frame, close_credit, true)
                 .await?;
@@ -224,14 +224,24 @@ impl AcceptedWebSocketTransport for H2WebSocketTransport {
         }
 
         debug_assert!(!state.has_queued_close());
-        if state.should_reset_h2_stream() {
-            drop(
-                self.connection
-                    .reset_stream(self.stream_id, ErrorCode::NO_ERROR)
-                    .await,
-            );
-        }
+        let reset = match state.transport_end() {
+            Some(TransportEnd::PeerReset) => return Ok(()),
+            // The peer is unresponsive. Unlike NO_ERROR this also abandons
+            // unsent DATA instead of waiting for the peer's flow credit.
+            Some(TransportEnd::PingTimeout) => ErrorCode::CANCEL,
+            Some(TransportEnd::PeerGone) | None => ErrorCode::NO_ERROR,
+        };
+        // A concurrent peer reset or connection teardown can win admission.
+        drop(self.connection.reset_stream(self.stream_id, reset).await);
         Ok(())
+    }
+
+    async fn end_after_close(&mut self, _budget: CloseBudget) -> Result<(), H2CornError> {
+        // The peer can still Ping between our Close and its reply. End
+        // only this stream, after any Pong, without charging an empty body.
+        self.connection
+            .send_data(self.stream_id, Bytes::new(), None, true)
+            .await
     }
 }
 

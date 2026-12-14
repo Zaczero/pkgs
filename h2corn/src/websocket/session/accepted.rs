@@ -4,28 +4,28 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use bytes::Bytes;
 use pyo3::pybacked::PyBackedStr;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::watch;
-use tokio::time::{Instant as TokioInstant, sleep_until};
+use tokio::time::{Instant as TokioInstant, sleep_until, timeout_at};
 
+use crate::async_util::CloseBudget;
 use crate::bridge::{
-    PayloadBytes, WEBSOCKET_OUTBOUND_QUEUE_CAPACITY, WebSocketInboundMessage,
-    WebSocketInboundTrySendError, WebSocketOutboundEvent,
+    PayloadBytes, WEBSOCKET_OUTBOUND_QUEUE_CAPACITY, WebSocketDisconnect, WebSocketInboundMessage,
+    WebSocketOutboundEvent,
 };
 use crate::config::WebSocketKeepAlive;
 use crate::error::{ErrorExt as _, FailureDomain, H2CornError, WebSocketError};
 use crate::http::types::BytesStr;
-use crate::runtime::{ShutdownKind, ShutdownState};
+use crate::runtime::ShutdownState;
 use crate::websocket::app::RunningWebSocketApp;
 use crate::websocket::codec::{DecodedFrame, DecodedPeerClose, WebSocketCodec, encode_frame_into};
 use crate::websocket::deflate::{
     PerMessageDeflateDisabled, PerMessageDeflateEnabled, PerMessageDeflateMode,
 };
 use crate::websocket::session::{
-    AcceptedSessionConfig, AcceptedWebSocketState, AcceptedWebSocketTransport,
-    EncodedWebSocketFrame, FrameFlushMode, TransportRead, shutdown_close_code,
+    AcceptedSessionConfig, AcceptedWebSocketState, AcceptedWebSocketTransport, CloseIntent,
+    EncodedWebSocketFrame, FrameFlushMode, TransportEnd, TransportRead, shutdown_close_code,
 };
 use crate::websocket::{WebSocketCloseCode, close_code};
 
@@ -46,6 +46,7 @@ enum OutboundBatchEnd {
 }
 
 pub(super) struct AcceptedSessionOutcome {
+    pub(super) closing: Option<WebSocketCodec>,
     pub(super) state: AcceptedWebSocketState,
     pub(super) rx_bytes: u64,
     pub(super) tx_bytes: u64,
@@ -53,7 +54,7 @@ pub(super) struct AcceptedSessionOutcome {
 }
 
 enum AcceptedOutboundEvent {
-    SendText(PyBackedStr),
+    SendText(PayloadBytes),
     SendBytes(PayloadBytes),
     Close {
         code: WebSocketCloseCode,
@@ -64,8 +65,7 @@ enum AcceptedOutboundEvent {
 impl AcceptedOutboundEvent {
     fn payload_len(&self) -> usize {
         match self {
-            Self::SendText(text) => text.len(),
-            Self::SendBytes(bytes) => bytes.len(),
+            Self::SendText(data) | Self::SendBytes(data) => data.len(),
             // A close frame ends the batch anyway.
             Self::Close { .. } => 0,
         }
@@ -160,6 +160,8 @@ struct AcceptedSession<'a, T, M: PerMessageDeflateMode> {
     rx_bytes: u64,
     tx_bytes: u64,
     ping: Option<PingState>,
+    /// EOF on the outbound channel is independent of task completion.
+    outbound_open: bool,
     /// One decoded message waits for byte capacity. While it does, the
     /// session retains transport input and does not decode past it: retaining
     /// more would turn the byte budget into an unbounded data queue, while
@@ -191,6 +193,7 @@ where
             ping: config
                 .keep_alive
                 .map(|keep_alive| PingState::new(keep_alive, TokioInstant::now())),
+            outbound_open: true,
             pending_inbound: None,
         }
     }
@@ -198,11 +201,10 @@ where
     async fn run(mut self) -> Result<AcceptedSessionOutcome, H2CornError> {
         // The handshake consumes the one inline event. If a channel receive
         // raced it, that already-dequeued event comes before every later one.
-        if let Some(first) = self.running_app.deferred.take() {
-            let first = parse_accepted_outbound_event(first)?;
-            if let ControlFlow::Break(result) = self.process_outbound_batch(Some(first)).await? {
-                return Ok(self.outcome(result));
-            }
+        if let Some(first) = self.running_app.deferred.take()
+            && let ControlFlow::Break(result) = self.process_outbound_batch(Some(first)).await?
+        {
+            return Ok(self.outcome(result));
         }
         let result = loop {
             if let ControlFlow::Break(result) = self.drain_decoded_frames().await? {
@@ -218,7 +220,12 @@ where
     }
 
     fn outcome(self, result: Result<(), H2CornError>) -> AcceptedSessionOutcome {
+        // A pending message is no longer deliverable, so its H2 credit
+        // must not stall the peer's reply. Never retain the inflater here.
+        drop(self.pending_inbound);
+        self.transport.release_consumed_input();
         AcceptedSessionOutcome {
+            closing: self.state.initiates_close().then_some(self.codec),
             state: self.state,
             rx_bytes: self.rx_bytes,
             tx_bytes: self.tx_bytes,
@@ -229,6 +236,10 @@ where
     async fn wait_session_event(
         &mut self,
     ) -> Result<ControlFlow<Result<(), H2CornError>>, H2CornError> {
+        // The handshake may have joined the task before seeing its accept.
+        if self.running_app.task.is_joined() {
+            return self.finish_after_app().await;
+        }
         let next_ping = self.ping.as_ref().and_then(PingState::ping_at);
         let pong_deadline = self.ping.as_ref().and_then(PingState::pong_at);
         let ping_sleep = sleep_until_or_pending(next_ping);
@@ -237,21 +248,9 @@ where
             .pending_inbound
             .as_ref()
             .map(WebSocketInboundMessage::len);
-        // Only the backpressure case needs the sender, so only it pays the
-        // refcount traffic; cloning unconditionally cost an atomic pair per
-        // message for a branch that is normally not taken.
-        let pending_waiter =
-            pending_inbound_len.map(|len| (std::sync::Arc::clone(&self.running_app.recv_tx), len));
-        let pending_capacity = async move {
-            match pending_waiter {
-                Some((tx, len)) => tx.acquire_bytes(len).await,
-                None => pending::<Result<_, ()>>().await,
-            }
-        };
-
         tokio::select! {
             biased;
-            () = self.running_app.task.join_store(), if !self.running_app.task.is_joined() => {
+            () = self.running_app.task.join_store() => {
                 self.finish_after_app().await
             }
             () = ping_sleep, if next_ping.is_some() => {
@@ -273,35 +272,28 @@ where
             changed = self.shutdown.changed() => {
                 let shutdown_kind = changed.ok().and_then(|()| self.shutdown.borrow().kind());
                 if let Some(kind) = shutdown_kind {
-                    self.initiate_server_shutdown(kind)?;
+                    self.close_session(shutdown_close_code(kind), None, CloseIntent::Initiate)?;
                     Ok(ControlFlow::Break(Ok(())))
                 } else {
                     Ok(ControlFlow::Continue(()))
                 }
             },
-            outbound_event = self.running_app.send_rx.recv() => {
-                if let Some(outbound_event) = outbound_event {
-                    let first = parse_accepted_outbound_event(outbound_event)?;
-                    return match self.process_outbound_batch(Some(first)).await? {
-                        ControlFlow::Break(result) => Ok(ControlFlow::Break(result)),
-                        ControlFlow::Continue(OutboundBatchEnd::Drained)
-                            if self.running_app.send_rx.is_empty() => Ok(ControlFlow::Continue(())),
-                        ControlFlow::Continue(_) => self.read_ready_input().await,
-                    };
+            outbound_event = self.running_app.send_rx.recv(), if self.outbound_open => {
+                let Some(first) = outbound_event else {
+                    // A receive-only app can still be waiting on this driver.
+                    self.outbound_open = false;
+                    return Ok(ControlFlow::Continue(()));
+                };
+                match self.process_outbound_batch(Some(first)).await? {
+                    ControlFlow::Break(result) => Ok(ControlFlow::Break(result)),
+                    ControlFlow::Continue(OutboundBatchEnd::Drained)
+                        if self.running_app.send_rx.is_empty() => Ok(ControlFlow::Continue(())),
+                    ControlFlow::Continue(_) => self.read_ready_input().await,
                 }
-                // All senders are gone, which means the application is on its
-                // way out — the same end as its task completing, reached by
-                // whichever the select observed first.
-                self.finish_after_app().await
             },
-            permit = pending_capacity, if pending_inbound_len.is_some() => {
+            permit = self.running_app.recv_tx.acquire_bytes(pending_inbound_len.unwrap_or_default()), if pending_inbound_len.is_some() => {
                 let message = self.pending_inbound.take().expect("capacity wait requires a pending message");
-                let frame_kind = message.frame_kind();
-                self.running_app.recv_tx.send_reserved(message, permit.map_err(|()| {
-                    WebSocketError::receive_channel_closed(frame_kind).into_error()
-                })?).map_err(|_| {
-                    WebSocketError::receive_channel_closed(frame_kind).into_error()
-                })?;
+                self.running_app.recv_tx.send_reserved(message, permit);
                 Ok(ControlFlow::Continue(()))
             }
             read = self.transport.read_into_codec(&mut self.codec), if pending_inbound_len.is_none() => {
@@ -321,7 +313,7 @@ where
         const MAX_INPUT_STEPS: usize = 16;
         for _ in 0..MAX_INPUT_STEPS {
             if let Some(message) = self.pending_inbound.take() {
-                self.queue_inbound(message)?;
+                self.queue_inbound(message);
                 if self.pending_inbound.is_some() {
                     break;
                 }
@@ -355,7 +347,7 @@ where
     /// quantum.
     async fn process_outbound_batch(
         &mut self,
-        first: Option<AcceptedOutboundEvent>,
+        first: Option<WebSocketOutboundEvent>,
     ) -> Result<ControlFlow<Result<(), H2CornError>, OutboundBatchEnd>, H2CornError> {
         let mut next = first;
         let mut frames = 0_usize;
@@ -369,17 +361,21 @@ where
                 outbound
             } else {
                 match self.running_app.send_rx.try_recv() {
-                    Ok(outbound) => parse_accepted_outbound_event(outbound)?,
-                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                    Ok(outbound) => outbound,
+                    Err(TryRecvError::Empty) => break OutboundBatchEnd::Drained,
+                    Err(TryRecvError::Disconnected) => {
+                        self.outbound_open = false;
                         break OutboundBatchEnd::Drained;
                     },
                 }
             };
 
-            if frames > 0 && matches!(outbound, AcceptedOutboundEvent::Close { .. }) {
-                self.transport.flush_buffered_frames().await?;
-            }
-
+            let outbound = match parse_accepted_outbound_event(outbound) {
+                Ok(event) => event,
+                Err(err) => return self.fail_session(err),
+            };
+            // A terminal Close flushes the pending messages with its own
+            // frame, preserving their order without an extra socket write.
             frames = frames
                 .checked_add(1)
                 .expect("outbound batch frame count is bounded by the fairness quantum");
@@ -395,25 +391,28 @@ where
         Ok(ControlFlow::Continue(end))
     }
 
-    /// End the session when the application exits or drops its sender.
-    ///
-    /// Either event may be observed first in `select!`; both drain queued
-    /// outbound frames, surface the app result, and send a normal close frame.
+    /// Drain the joined application's remaining sends before closing.
     async fn finish_after_app(
         &mut self,
     ) -> Result<ControlFlow<Result<(), H2CornError>>, H2CornError> {
-        // Messages sent in the same instant as the app returned are still
-        // queued; they go onto the wire before the result is acted on.
+        // Preserve sends admitted before the app returned, but don't let a
+        // task retaining send refill the queue while we're draining it.
+        self.running_app.close_outbound();
         if let ControlFlow::Break(result) = self.drain_outbound().await? {
             return Ok(ControlFlow::Break(result));
         }
-        if !self.running_app.task.is_joined() {
-            self.running_app.task.join_store().await;
-        }
-        let app_result = self.running_app.task.take_outcome().unwrap_or(Ok(()));
-        if !self.state.close_started() {
-            self.state.queue_close_if_open(close_code::NORMAL, "")?;
-        }
+        let app_result = self
+            .running_app
+            .task
+            .take_outcome()
+            .expect("joined application");
+        // A queued explicit close would already have ended the drain.
+        self.state
+            .queue_close_if_open(close_code::NORMAL, "", CloseIntent::Initiate)?;
+        self.running_app.recv_tx.disconnect(WebSocketDisconnect {
+            code: close_code::NORMAL,
+            reason: BytesStr::default(),
+        });
         // Return the application outcome inside the completed session rather
         // than through this method's error channel. The caller must always
         // run transport finalization, task settlement, and access logging
@@ -445,20 +444,19 @@ where
     ) -> Result<ControlFlow<Result<(), H2CornError>>, H2CornError> {
         match outbound {
             AcceptedOutboundEvent::SendText(text) => {
-                self.tx_bytes = self.tx_bytes.saturating_add(text.len() as u64);
-                self.send_message_frame(crate::websocket::DataOpcode::Text, text.into())
-                    .await?;
-                Ok(ControlFlow::Continue(()))
+                self.send_message_frame(crate::websocket::DataOpcode::Text, text)
+                    .await
             },
             AcceptedOutboundEvent::SendBytes(data) => {
-                self.tx_bytes = self.tx_bytes.saturating_add(data.len() as u64);
                 self.send_message_frame(crate::websocket::DataOpcode::Binary, data)
-                    .await?;
-                Ok(ControlFlow::Continue(()))
+                    .await
             },
             AcceptedOutboundEvent::Close { code, reason } => {
                 let reason = reason.as_ref().map_or("", AsRef::as_ref);
-                if let Err(err) = self.state.queue_close_if_open(code, reason) {
+                if let Err(err) =
+                    self.state
+                        .queue_close_if_open(code, reason, CloseIntent::Initiate)
+                {
                     return self.fail_session(err);
                 }
                 self.running_app.disconnect(code, BytesStr::from(reason));
@@ -477,9 +475,11 @@ where
         &mut self,
         opcode: crate::websocket::DataOpcode,
         payload: PayloadBytes,
-    ) -> Result<(), H2CornError> {
-        let compressed: Option<Bytes> = M::compress(payload.as_ref())
-            .map_err(|_| WebSocketError::CompressionFailed.into_error())?;
+    ) -> Result<ControlFlow<Result<(), H2CornError>>, H2CornError> {
+        let Ok(compressed) = M::compress(payload.as_ref()) else {
+            return self.fail_session(WebSocketError::CompressionFailed);
+        };
+        self.tx_bytes = self.tx_bytes.saturating_add(payload.len() as u64);
         let (payload, compressed) =
             compressed.map_or((payload, false), |compressed| (compressed.into(), true));
         send_segmented_frame(
@@ -489,7 +489,8 @@ where
             FrameFlushMode::Buffered,
             compressed,
         )
-        .await
+        .await?;
+        Ok(ControlFlow::Continue(()))
     }
 
     async fn send_ping_and_arm_timeout(&mut self) -> Result<(), H2CornError> {
@@ -508,32 +509,20 @@ where
     }
 
     fn abort_for_ping_timeout(&mut self) {
-        self.state.mark_peer_reset(close_code::ABNORMAL_CLOSURE);
-        self.running_app.abort_session(
-            close_code::ABNORMAL_CLOSURE,
-            BytesStr::from_static("ping timeout"),
-        );
+        let code = self.state.end_transport(TransportEnd::PingTimeout);
+        self.running_app
+            .abort_session(code, BytesStr::from_static("ping timeout"));
     }
 
-    fn initiate_server_shutdown(&mut self, kind: ShutdownKind) -> Result<(), H2CornError> {
-        self.terminate_session(shutdown_close_code(kind), None, |state, code| {
-            state.queue_close_if_open(code, "")
-        })
-    }
-
-    /// Advance close state, stop accepting app sends and publish terminal
-    /// disconnect. Publication is synchronous so a full inbound data queue
-    /// cannot block peer Close, ping timeout, or transport end.
-    fn terminate_session(
+    /// Publish disconnect synchronously, even with a full inbound queue.
+    /// Echo a peer's code but don't put an untrusted reason on the wire.
+    fn close_session(
         &mut self,
         code: WebSocketCloseCode,
         reason: Option<BytesStr>,
-        update_state: impl FnOnce(
-            &mut AcceptedWebSocketState,
-            WebSocketCloseCode,
-        ) -> Result<(), H2CornError>,
+        intent: CloseIntent,
     ) -> Result<(), H2CornError> {
-        update_state(&mut self.state, code)?;
+        self.state.queue_close_if_open(code, "", intent)?;
         self.running_app
             .disconnect(code, reason.unwrap_or_default());
         Ok(())
@@ -558,7 +547,8 @@ where
                 Ok(Some(frame)) => frame,
                 Ok(None) => return Ok(ControlFlow::Continue(())),
                 Err(error) => {
-                    self.state.queue_close_if_open(error.close_code(), "")?;
+                    self.state
+                        .queue_close_if_open(error.close_code(), "", CloseIntent::Final)?;
                     self.running_app
                         .abort_session(error.close_code(), BytesStr::default());
                     return Ok(ControlFlow::Break(WebSocketError::Protocol(error).err()));
@@ -590,19 +580,13 @@ where
                 Ok(result)
             },
             TransportRead::PeerGone => {
-                let code = close_code::NO_STATUS_RECEIVED;
-                self.terminate_session(code, None, |state, code| {
-                    state.mark_peer_gone(code);
-                    Ok(())
-                })?;
+                let code = self.state.end_transport(TransportEnd::PeerGone);
+                self.running_app.disconnect(code, BytesStr::default());
                 Ok(ControlFlow::Break(Ok(())))
             },
             TransportRead::PeerReset { reason } => {
-                let code = close_code::ABNORMAL_CLOSURE;
-                self.terminate_session(code, Some(reason), |state, code| {
-                    state.mark_peer_reset(code);
-                    Ok(())
-                })?;
+                let code = self.state.end_transport(TransportEnd::PeerReset);
+                self.running_app.disconnect(code, reason);
                 Ok(ControlFlow::Break(Ok(())))
             },
         }
@@ -615,12 +599,12 @@ where
         match frame {
             DecodedFrame::Text(text) => {
                 self.rx_bytes = self.rx_bytes.saturating_add(text.len() as u64);
-                self.queue_inbound(WebSocketInboundMessage::Text(text))?;
+                self.queue_inbound(WebSocketInboundMessage::Text(text));
                 Ok(ControlFlow::Continue(()))
             },
             DecodedFrame::Binary(data) => {
                 self.rx_bytes = self.rx_bytes.saturating_add(data.len() as u64);
-                self.queue_inbound(WebSocketInboundMessage::Bytes(data))?;
+                self.queue_inbound(WebSocketInboundMessage::Bytes(data));
                 Ok(ControlFlow::Continue(()))
             },
             DecodedFrame::Ping(payload) => {
@@ -641,9 +625,7 @@ where
                 Ok(ControlFlow::Continue(()))
             },
             DecodedFrame::Close(DecodedPeerClose::Coded { code, reason }) => {
-                self.terminate_session(code.get(), reason, |state, code| {
-                    state.queue_close_if_open(code, "")
-                })?;
+                self.close_session(code.get(), reason, CloseIntent::Final)?;
                 Ok(ControlFlow::Break(Ok(())))
             },
             DecodedFrame::Close(DecodedPeerClose::Empty) => {
@@ -655,19 +637,9 @@ where
         }
     }
 
-    fn queue_inbound(&mut self, message: WebSocketInboundMessage) -> Result<(), H2CornError> {
-        let kind = message.frame_kind();
-        match self.running_app.recv_tx.try_send(message) {
-            Ok(()) => Ok(()),
-            Err(WebSocketInboundTrySendError::Full(message)) => {
-                debug_assert!(self.pending_inbound.is_none());
-                self.pending_inbound = Some(message);
-                Ok(())
-            },
-            Err(WebSocketInboundTrySendError::Closed) => {
-                WebSocketError::receive_channel_closed(kind).err()
-            },
-        }
+    fn queue_inbound(&mut self, message: WebSocketInboundMessage) {
+        debug_assert!(self.pending_inbound.is_none());
+        self.pending_inbound = self.running_app.recv_tx.try_send(message);
     }
 
     fn release_consumed_input(&mut self) {
@@ -676,12 +648,11 @@ where
         }
     }
 
-    fn fail_session(
+    fn fail_session<C>(
         &mut self,
         err: impl Into<H2CornError>,
-    ) -> Result<ControlFlow<Result<(), H2CornError>>, H2CornError> {
+    ) -> Result<ControlFlow<Result<(), H2CornError>, C>, H2CornError> {
         let err = err.into();
-        self.running_app.close_outbound();
         let close_code = match err.failure_domain() {
             FailureDomain::PeerProtocol => Some(close_code::PROTOCOL_ERROR),
             FailureDomain::AppContract | FailureDomain::InternalInvariant => {
@@ -692,9 +663,13 @@ where
             FailureDomain::Configuration | FailureDomain::TransportIo => None,
         };
         if let Some(close_code) = close_code {
-            self.state.queue_close_if_open(close_code, "")?;
+            self.state
+                .queue_close_if_open(close_code, "", CloseIntent::Final)?;
         }
-        self.running_app.task.abort();
+        self.running_app.abort_session(
+            close_code.unwrap_or(close_code::NO_STATUS_RECEIVED),
+            BytesStr::default(),
+        );
         Ok(ControlFlow::Break(Err(err)))
     }
 }
@@ -703,7 +678,8 @@ fn parse_accepted_outbound_event(
     event: WebSocketOutboundEvent,
 ) -> Result<AcceptedOutboundEvent, H2CornError> {
     match event {
-        WebSocketOutboundEvent::SendText(text) => Ok(AcceptedOutboundEvent::SendText(text)),
+        WebSocketOutboundEvent::SendText(text) => Ok(AcceptedOutboundEvent::SendText(text.into())),
+        WebSocketOutboundEvent::SendUtf8(data) => Ok(AcceptedOutboundEvent::SendText(data.into())),
         WebSocketOutboundEvent::SendBytes(data) => Ok(AcceptedOutboundEvent::SendBytes(data)),
         WebSocketOutboundEvent::Close { code, reason } => {
             Ok(AcceptedOutboundEvent::Close { code, reason })
@@ -752,6 +728,76 @@ where
             flush,
         )
         .await
+}
+
+/// A local Close ends the application data exchange, not the transport.
+/// Wait for the peer at the current frame boundary before TCP FIN or H2
+/// END_STREAM. A proxy can otherwise tear down the other leg with the
+/// last application messages still in flight (RFC 6455 §§5.5, 7.1).
+pub(super) async fn complete_close_handshake<T: AcceptedWebSocketTransport>(
+    transport: &mut T,
+    mut codec: WebSocketCodec,
+    per_message_deflate: bool,
+    mut budget: CloseBudget,
+) -> Result<(), H2CornError> {
+    codec.discard_message();
+    let response = timeout_at(budget.deadline, async {
+        let mut added = codec.buffered_len();
+        while TokioInstant::now() < budget.deadline {
+            let Some(remaining) = budget.remaining.checked_sub(added) else {
+                budget.remaining = 0;
+                break;
+            };
+            budget.remaining = remaining;
+            let frame = if per_message_deflate {
+                codec.next_closing_control::<PerMessageDeflateEnabled>()
+            } else {
+                codec.next_closing_control::<PerMessageDeflateDisabled>()
+            };
+            match frame {
+                Ok(Some(DecodedFrame::Ping(payload))) => {
+                    send_encoded_frame(
+                        transport,
+                        crate::websocket::FrameOpcode::Pong,
+                        &payload,
+                        FrameFlushMode::Immediate,
+                        false,
+                    )
+                    .await?;
+                    added = 0;
+                },
+                Ok(None) if budget.remaining != 0 => {
+                    let buffered = codec.buffered_len();
+                    let read = transport
+                        .read_closing_input(&mut codec, budget.remaining)
+                        .await?;
+                    transport.release_consumed_input();
+                    match read {
+                        TransportRead::Progress => {
+                            added = codec
+                                .buffered_len()
+                                .checked_sub(buffered)
+                                .expect("only input was appended");
+                        },
+                        TransportRead::PeerReset { .. } => return Ok::<_, H2CornError>(false),
+                        TransportRead::PeerGone => break,
+                    }
+                },
+                // Close received, budget spent, or no longer synchronized.
+                // Never send a second Close, including for a bad peer frame.
+                _ => break,
+            }
+        }
+        Ok(true)
+    })
+    .await;
+    drop(codec);
+    if let Ok(continue_close) = response
+        && !continue_close?
+    {
+        return Ok(());
+    }
+    transport.end_after_close(budget).await
 }
 
 pub(super) async fn run_accepted_session<T>(

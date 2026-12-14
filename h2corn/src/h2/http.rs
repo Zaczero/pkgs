@@ -217,10 +217,9 @@ pub(super) fn spawn_request_stream(
         },
         RequestExecution::WebSocket {
             meta,
-            mut admission,
+            admission,
             input,
         } => {
-            context.tasks.track_admission(stream_id, &mut admission);
             let (input_tx, input_rx, _, receive_signal) = input.into_parts();
             register_inbound_stream(
                 &mut context,
@@ -273,7 +272,7 @@ fn spawn_http_request(
 /// the connection stack never reserves space for both request engines.
 fn spawn_websocket_request(
     tasks: &mut super::state::RequestTasks,
-    context: WebSocketContext,
+    mut context: WebSocketContext,
     stream_id: StreamId,
     input: mpsc::Receiver<StreamInput>,
     connection: H2WriterHandle,
@@ -288,6 +287,11 @@ fn spawn_websocket_request(
         .map_or(RequestTaskCancellation::Immediate, |signal| {
             RequestTaskCancellation::AfterPendingReceive(std::sync::Arc::clone(signal))
         });
+    // Keep tunnel input live for the Close reply without retaining the
+    // application concurrency permit for an extra network round trip.
+    let session = context
+        .admission
+        .share_completion(tasks.reserve_completion(stream_id));
     let log_format = context.request.connection.config.log_format;
     tasks.spawn(stream_id, cancellation, async move {
         crate::server::report_request_failure(
@@ -297,6 +301,7 @@ fn spawn_websocket_request(
             ))
             .await,
         );
+        drop(session);
     });
 }
 

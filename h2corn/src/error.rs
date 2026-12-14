@@ -111,6 +111,7 @@ pub(crate) enum AsgiContainer {
     HttpResponseEarlyHint,
     WebSocketAccept,
     WebSocketSend,
+    WebSocketUtf8,
     WebSocketClose,
     WebSocketHttpResponseStart,
     WebSocketHttpResponseBody,
@@ -130,6 +131,7 @@ impl fmt::Display for AsgiContainer {
             Self::HttpResponseEarlyHint => "http.response.early_hint",
             Self::WebSocketAccept => "websocket.accept",
             Self::WebSocketSend => "websocket.send",
+            Self::WebSocketUtf8 => "h2corn.websocket.utf8",
             Self::WebSocketClose => "websocket.close",
             Self::WebSocketHttpResponseStart => "websocket.http.response.start",
             Self::WebSocketHttpResponseBody => "websocket.http.response.body",
@@ -940,6 +942,8 @@ pub(crate) enum WebSocketError {
     CloseReasonTooLong,
     #[error("websocket close code is invalid")]
     CloseCodeInvalid,
+    #[error("h2corn.websocket.utf8 bytes must be valid UTF-8")]
+    InvalidUtf8,
     #[error(
         "websocket.accept headers must not include pseudo headers, sec-websocket-protocol, or sec-websocket-extensions"
     )]
@@ -948,10 +952,6 @@ pub(crate) enum WebSocketError {
     AcceptSubprotocolEmpty,
     #[error("websocket.accept subprotocol must be requested by the client")]
     AcceptSubprotocolNotRequested,
-    #[error(
-        "application stopped receiving before the connection closed; a {frame_kind} frame was dropped"
-    )]
-    ReceiveChannelClosed { frame_kind: WebSocketFrameKind },
     #[error("websocket app returned before handshake")]
     AppEndedBeforeHandshake,
     #[error(
@@ -965,10 +965,6 @@ pub(crate) enum WebSocketError {
 }
 
 impl WebSocketError {
-    pub(crate) const fn receive_channel_closed(frame_kind: WebSocketFrameKind) -> Self {
-        Self::ReceiveChannelClosed { frame_kind }
-    }
-
     pub(crate) fn unexpected_event(context: WebSocketEventContext, message_type: &str) -> Self {
         Self::UnexpectedEvent {
             context,
@@ -994,29 +990,14 @@ impl WebSocketError {
             Self::HandshakeTimedOut
             | Self::CloseReasonTooLong
             | Self::CloseCodeInvalid
+            | Self::InvalidUtf8
             | Self::AcceptHeadersForbidden
             | Self::AcceptSubprotocolEmpty
             | Self::AcceptSubprotocolNotRequested
             | Self::AppEndedBeforeHandshake
-            | Self::UnexpectedEvent { .. }
-            | Self::ReceiveChannelClosed { .. } => FailureDomain::AppContract,
+            | Self::UnexpectedEvent { .. } => FailureDomain::AppContract,
             Self::CompressionFailed => FailureDomain::InternalInvariant,
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WebSocketFrameKind {
-    Text,
-    Binary,
-}
-
-impl fmt::Display for WebSocketFrameKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Text => "text",
-            Self::Binary => "binary",
-        })
     }
 }
 
@@ -1141,7 +1122,7 @@ mod tests {
     use super::{
         AsgiChannel, AsgiContainer, AsgiError, ConfigError, FailureDomain, H2CornError, H2Error,
         Http1Error, HttpResponseError, PathsendError, ProxyError, WebSocketError,
-        WebSocketEventContext, WebSocketFrameKind, WebSocketProtocolError,
+        WebSocketEventContext, WebSocketProtocolError,
     };
 
     macro_rules! rendered {
@@ -1286,10 +1267,9 @@ mod tests {
             WebSocketError::Protocol(WebSocketProtocolError::NonCanonical16BitLengthEncoding),
             WebSocketError::HandshakeTimedOut, WebSocketError::CompressionFailed,
             WebSocketError::CloseReasonTooLong, WebSocketError::CloseCodeInvalid,
+            WebSocketError::InvalidUtf8,
             WebSocketError::AcceptHeadersForbidden, WebSocketError::AcceptSubprotocolEmpty,
             WebSocketError::AcceptSubprotocolNotRequested,
-            WebSocketError::ReceiveChannelClosed { frame_kind: WebSocketFrameKind::Text },
-            WebSocketError::ReceiveChannelClosed { frame_kind: WebSocketFrameKind::Binary },
             WebSocketError::AppEndedBeforeHandshake,
             WebSocketError::UnexpectedEvent { context: WebSocketEventContext::BeforeHandshake, message_type: "message".into() },
             WebSocketProtocolError::NonCanonical16BitLengthEncoding,
@@ -1355,21 +1335,12 @@ mod tests {
     }
 
     #[test]
-    fn pathsend_failures_and_abandoned_websocket_receivers_are_reportable() {
+    fn pathsend_failures_are_reportable() {
         let pathsend = H2CornError::from(PathsendError::open_failed(
             std::path::Path::new("/tmp/missing"),
             io::Error::from(io::ErrorKind::NotFound),
         ));
         assert_eq!(pathsend.failure_domain(), FailureDomain::AppContract);
-
-        let receiver = H2CornError::from(WebSocketError::receive_channel_closed(
-            WebSocketFrameKind::Text,
-        ));
-        assert_eq!(receiver.failure_domain(), FailureDomain::AppContract);
-        assert_eq!(
-            receiver.to_string(),
-            "application stopped receiving before the connection closed; a text frame was dropped"
-        );
     }
 
     #[rstest::rstest]

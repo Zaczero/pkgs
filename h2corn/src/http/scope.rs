@@ -10,6 +10,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyMappingProxy, PyString};
 use pyo3_extra::{cached_bytes, cached_string, dict};
 
 use crate::ascii;
+use crate::bridge::{PyWebSocketReceive, PyWebSocketSend};
 use crate::config::{ForwardedFields, ServerConfig};
 use crate::http::header_meta::{ProxyHeaderSlots, proxy_header_kind};
 pub(crate) use crate::http::scope::forwarded::{
@@ -221,8 +222,16 @@ fn websocket_scope_extensions<'py>(
     ctx: &RequestContext,
 ) -> PyResult<Bound<'py, PyDict>> {
     let empty = empty_extension_params(py)?;
+    // Advertise the types, never a second handle to the underlying session.
+    // A replaced callback must not be bypassed by its downstream consumer.
+    let utf8 = dict!(py, {
+        "version" => 1,
+        "receive_type" => py.get_type::<PyWebSocketReceive>(),
+        "send_type" => py.get_type::<PyWebSocketSend>(),
+    });
     Ok(dict!(py, {
         "websocket.http.response" => &empty,
+        "h2corn.websocket.utf8" => utf8,
         if let Some(tls) = ctx.connection.tls_scope_extension(py)? => {
             "tls" => tls,
         },

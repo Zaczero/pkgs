@@ -49,6 +49,10 @@ per-scope place for an application's namespaced key.
     options:
       show_signature: false
 
+::: h2corn.types.WebSocketUTF8Extension
+    options:
+      show_signature: false
+
 ::: h2corn.types.LifespanExtensions
     options:
       show_signature: false
@@ -109,6 +113,12 @@ See [Direct TLS](../guide/tls.md#reading-the-connection-from-an-application).
 ### `WebSocketExtensions["websocket.http.response"]` { #h2corn.types.WebSocketExtensions.websocket.http.response }
 
 An [`ExtensionParameters`][h2corn.types.ExtensionParameters] mapping; see [ASGI extensions](../asgi.md#extensions).
+
+### `WebSocketExtensions["h2corn.websocket.utf8"]` { #h2corn.types.WebSocketExtensions.h2corn.websocket.utf8 }
+
+A [`WebSocketUTF8Extension`][h2corn.types.WebSocketUTF8Extension] mapping.
+Check for integer version `1` and compare the exact callback type separately
+for receive and send. See [WebSocket text as UTF-8 bytes](../asgi.md#websocket-text-as-utf-8-bytes).
 
 ### `WebSocketExtensions["tls"]` { #h2corn.types.WebSocketExtensions.tls }
 

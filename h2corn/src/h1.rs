@@ -14,7 +14,7 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWriteExt as _, BufWriter, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
-use crate::async_util::{linger_close, send_best_effort};
+use crate::async_util::{CloseBudget, linger_close, send_best_effort};
 use crate::bridge::RequestBodyCounter;
 use crate::config::ServerConfig;
 use crate::error::{ErrorKind, H2CornError, Http1Error};
@@ -260,8 +260,7 @@ async fn close_connection<R: AsyncRead + Unpin, W: WriteTarget>(
     let closed = linger_close(
         reader,
         writer.shutdown(),
-        config.timeout_graceful_shutdown,
-        None,
+        CloseBudget::new(config.timeout_graceful_shutdown),
     )
     .await
     .map_err(H2CornError::from);

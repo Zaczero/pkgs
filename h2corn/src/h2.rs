@@ -20,7 +20,7 @@ use tokio::sync::watch;
 use tokio::task::yield_now;
 use tokio::time::{Instant as TokioInstant, sleep_until, timeout_at};
 
-use crate::async_util::{linger_close, with_optional_timeout};
+use crate::async_util::{CloseBudget, linger_close, with_optional_timeout};
 use crate::error::{ErrorExt as _, ErrorKind, H2CornError, H2Error};
 use crate::h2::frame::{
     ErrorCode, FrameFlags, FrameHeader, FrameRead, FrameReadError, FrameType, HandledFrameKind,
@@ -1240,6 +1240,10 @@ where
 {
     let writer = &mut state.writer;
     let tasks = &mut state.request_tasks;
+    let mut budget = CloseBudget::new(graceful_budget);
+    if let Some(deadline) = server_deadline {
+        budget.deadline = budget.deadline.min(deadline);
+    }
     linger_close(
         state.reader.inner_mut(),
         async {
@@ -1251,8 +1255,7 @@ where
                 }
             }
         },
-        graceful_budget,
-        server_deadline,
+        budget,
     )
     .await
 }
@@ -1277,11 +1280,20 @@ where
         for stream_id in state.request_tasks.take_retired_inputs() {
             if let Some(stream) = state.streams.get_mut(stream_id) {
                 stream.delivery.retire();
+                if stream.state == StreamLifecycle::Closed {
+                    // The retired input was the last owner of a buffered
+                    // terminal backlog; no new credit wake is guaranteed.
+                    state.remove_stream(stream_id);
+                    continue;
+                }
+                if matches!(stream.ingress, Ingress::WebSocket) {
+                    continue;
+                }
                 state
                     .request_deadlines
                     .cancel(state::RequestInputDeadlineKey::body(stream_id));
+                stop_retired_request(state, stream_id)?;
             }
-            stop_retired_request(state, stream_id)?;
         }
         prepare_connection_egress(state).await?;
         let mut stop_after_flush = false;
@@ -1467,11 +1479,22 @@ where
             state.peer_failure(header_block_abandoned())?;
         },
         RequestInputDeadline::Body(stream_id, _) => {
+            let Some(stream) = state.streams.get(stream_id) else {
+                return Ok(());
+            };
+            if matches!(stream.ingress, Ingress::WebSocket) {
+                // Our END_STREAM was flushed but the peer never ended its
+                // half. Reset only this tunnel (RFC 8441 §5), not the app
+                // that may still be unwinding after disconnect.
+                if stream.state == StreamLifecycle::ResponseClosed {
+                    state.remove_stream(stream_id);
+                    state.writer.reset_stream(stream_id, ErrorCode::CANCEL)?;
+                }
+                return Ok(());
+            }
             // ASGI can have finished while the wire response still waits for
             // WINDOW_UPDATE. Only the response-stall timer governs that wait.
-            if let Some(stream) = state.streams.get(stream_id)
-                && !stream.state.request_is_closed()
-                && state.request_tasks.response_pending(stream_id)
+            if !stream.state.request_is_closed() && state.request_tasks.response_pending(stream_id)
             {
                 state.reset_request_stream(stream_id, ErrorCode::CANCEL)?;
             }
@@ -1840,6 +1863,14 @@ where
     }
     state.writer.retire_stream(stream_id);
     if let Some(mut stream) = state.remove_stream(stream_id) {
+        if stream.state == StreamLifecycle::ResponseClosed
+            && matches!(stream.ingress, Ingress::WebSocket)
+        {
+            // END_STREAM was flushed and the tunnel writer retired. Like a
+            // late peer END_STREAM, this only releases the input half;
+            // it must not cancel the app unwinding after disconnect.
+            return Ok(());
+        }
         stream.delivery.stop_with(StreamInput::Reset(error_code));
     }
     state.request_tasks.cancel(stream_id);
@@ -2095,7 +2126,6 @@ where
         }
     }
     for (kind, stream_id) in state.writer.take_response_closes() {
-        state.apply_response_close(stream_id);
         if matches!(kind, ResponseClose::Abort | ResponseClose::ProducerFailed) {
             if let Some(mut stream) = state.remove_stream(stream_id) {
                 stream
@@ -2107,6 +2137,7 @@ where
                 state.request_tasks.cancel(stream_id);
             }
         } else {
+            state.apply_response_close(stream_id);
             stop_retired_request(state, stream_id)?;
         }
     }

@@ -39,8 +39,8 @@ pub(crate) use crate::bridge::http::{
 pub(crate) use crate::bridge::websocket::WebSocketSendDisposition;
 pub(crate) use crate::bridge::websocket::{
     PyWebSocketReceive, PyWebSocketSend, WebSocketDisconnect, WebSocketInboundMessage,
-    WebSocketInboundReceiver, WebSocketInboundSender, WebSocketInboundTrySendError,
-    WebSocketSendBuffer, WebSocketSendState, websocket_inbound_channel,
+    WebSocketInboundReceiver, WebSocketInboundSender, WebSocketSendBuffer, WebSocketSendState,
+    websocket_inbound_channel,
 };
 use crate::error::{
     AsgiChannel, AsgiContainer, AsgiError, ErrorExt as _, H2CornError, HttpResponseError,
@@ -177,6 +177,7 @@ asgi_outbound_types! {
         Close => "websocket.close",
         HttpResponseStart => "websocket.http.response.start",
         HttpResponseBody => "websocket.http.response.body",
+        Utf8 => "h2corn.websocket.utf8",
     }
 }
 
@@ -205,6 +206,13 @@ pub(crate) enum WebSocketInboundEvent {
         code: WebSocketCloseCode,
         reason: Option<BytesStr>,
     },
+}
+
+/// A choice for one receive, never a setting on the connection or queued message.
+#[derive(Clone, Copy)]
+enum TextFormat {
+    Unicode,
+    Utf8,
 }
 
 #[derive(Debug)]
@@ -263,6 +271,7 @@ pub(crate) enum WebSocketOutboundEvent {
     },
     SendBytes(PayloadBytes),
     SendText(PyBackedStr),
+    SendUtf8(PyBackedBytes),
     Close {
         code: WebSocketCloseCode,
         reason: Option<PyBackedStr>,
@@ -283,6 +292,7 @@ impl WebSocketOutboundEvent {
         match self {
             Self::Accept { .. } => "websocket.accept",
             Self::SendBytes(_) | Self::SendText(_) => "websocket.send",
+            Self::SendUtf8(_) => "h2corn.websocket.utf8",
             Self::Close { .. } => "websocket.close",
             Self::HttpResponseStart { .. } => "websocket.http.response.start",
             Self::HttpResponseBody { .. } => "websocket.http.response.body",
@@ -370,11 +380,6 @@ type ParsedHeaderPair = (ResponseHeaderName, ResponseHeaderValue);
 struct AsgiMessage<'py> {
     dict: &'py Bound<'py, PyDict>,
     message_type: Bound<'py, PyString>,
-}
-
-enum WebSocketSendPayload {
-    Text(PyBackedStr),
-    Bytes(PayloadBytes),
 }
 
 impl<'py> AsgiMessage<'py> {
@@ -715,23 +720,35 @@ impl<'py> AsgiMessage<'py> {
         Self::optional_backed_str(container, "reason", self.reason_item()?)
     }
 
-    fn websocket_send_payload(&self) -> Result<WebSocketSendPayload, H2CornError> {
+    fn websocket_send_payload(&self) -> Result<WebSocketOutboundEvent, H2CornError> {
         match (
             Self::optional_item(self.text_item()?),
             Self::optional_item(self.bytes_item()?),
         ) {
-            (Some(value), None) => Ok(WebSocketSendPayload::Text(extract_backed_str(
+            (Some(value), None) => Ok(WebSocketOutboundEvent::SendText(extract_backed_str(
                 AsgiContainer::WebSocketSend,
                 "text",
                 &value,
             )?)),
-            (None, Some(value)) => Ok(WebSocketSendPayload::Bytes(extract_payload_bytes(
+            (None, Some(value)) => Ok(WebSocketOutboundEvent::SendBytes(extract_payload_bytes(
                 AsgiContainer::WebSocketSend,
                 "bytes",
                 &value,
             )?)),
             _ => AsgiError::WebSocketSendRequiresExactlyOnePayload.err(),
         }
+    }
+
+    fn websocket_utf8(&self) -> Result<WebSocketOutboundEvent, H2CornError> {
+        let container = AsgiContainer::WebSocketUtf8;
+        let value = Self::require(container, "bytes", self.bytes_item()?)?;
+        let data = value.cast_into_exact::<PyBytes>().map_err(|error| {
+            field_type_error(container, "bytes", "exact bytes", &error.into_inner())
+        })?;
+        // Validate before admission. The immutable owner stays with the frame,
+        // so the bytes cannot change between this check and the write.
+        str::from_utf8(data.as_bytes()).map_err(|_| WebSocketError::InvalidUtf8)?;
+        Ok(WebSocketOutboundEvent::SendUtf8(PyBackedBytes::from(data)))
     }
 }
 
@@ -1181,6 +1198,7 @@ fn build_http_inbound_event_ref(py: Python<'_>, event: &HttpInboundEvent) -> PyR
 fn build_websocket_inbound_event_ref(
     py: Python<'_>,
     event: &WebSocketInboundEvent,
+    format: TextFormat,
 ) -> PyResult<Py<PyAny>> {
     let dict = match event {
         WebSocketInboundEvent::Connect => dict!(py, {
@@ -1190,6 +1208,12 @@ fn build_websocket_inbound_event_ref(
             "type" => "websocket.receive",
             "bytes" => PyBytes::new(py, body.as_ref()),
         }),
+        WebSocketInboundEvent::ReceiveText(text) if matches!(format, TextFormat::Utf8) => {
+            dict!(py, {
+                "type" => "h2corn.websocket.utf8",
+                "bytes" => PyBytes::new(py, text.as_str().as_bytes()),
+            })
+        },
         WebSocketInboundEvent::ReceiveText(text) => dict!(py, {
             "type" => "websocket.receive",
             "text" => text.as_str(),
@@ -1690,10 +1714,8 @@ pub(crate) fn parse_websocket_outbound_event(
                 headers,
             })
         },
-        WebSocketOutboundType::Send => match message.websocket_send_payload()? {
-            WebSocketSendPayload::Text(text) => Ok(WebSocketOutboundEvent::SendText(text)),
-            WebSocketSendPayload::Bytes(data) => Ok(WebSocketOutboundEvent::SendBytes(data)),
-        },
+        WebSocketOutboundType::Send => message.websocket_send_payload(),
+        WebSocketOutboundType::Utf8 => message.websocket_utf8(),
         WebSocketOutboundType::Close => {
             let code = message.close_code_or_default(AsgiContainer::WebSocketClose)?;
             let reason = message.reason(AsgiContainer::WebSocketClose)?;

@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant as TokioInstant;
 
-use crate::async_util::{TryPush, try_push};
+use crate::async_util::{CloseBudget, TryPush, try_push};
 use crate::bridge::{RequestBodyCounter, RequestInputShared};
 use crate::error::{H2CornError, unexpected_join_error};
 use crate::h2::deadline::DeadlineQueue;
@@ -619,7 +619,7 @@ impl RequestTasks {
         admission.track_completion(self.reserve_completion(stream_id));
     }
 
-    fn reserve_completion(&self, stream_id: StreamId) -> RequestSettlementCompletion {
+    pub(super) fn reserve_completion(&self, stream_id: StreamId) -> RequestSettlementCompletion {
         let permit = self
             .completed_tx
             .clone()
@@ -1102,10 +1102,24 @@ impl<R, W> H2ConnectionState<R, W> {
         )
     }
 
+    /// The writer flushed END_STREAM. A tunnel no longer consumes DATA,
+    /// but the peer may wait for our half-close before sending its own.
     pub(super) fn apply_response_close(&mut self, stream_id: StreamId) {
         if let Some(mut entry) = self.streams.occupied(stream_id) {
             let was_closed = entry.get().state == StreamLifecycle::Closed;
-            entry.get_mut().mark_response_closed();
+            let stream = entry.get_mut();
+            let closed = stream.mark_response_closed();
+            if matches!(stream.ingress, Ingress::WebSocket) {
+                stream.delivery.retire();
+                if !closed {
+                    // This is the only input deadline for tunnels. DATA
+                    // never renews it; peer END_STREAM or removal cancels it.
+                    self.request_deadlines.schedule(
+                        RequestInputDeadlineKey::body(stream_id),
+                        CloseBudget::new(self.context.config.timeout_graceful_shutdown).deadline,
+                    );
+                }
+            }
             match entry.get().closed_disposition(was_closed) {
                 ClosedStreamDisposition::Keep => {},
                 ClosedStreamDisposition::Retain => {

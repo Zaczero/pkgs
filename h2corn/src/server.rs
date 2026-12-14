@@ -59,7 +59,7 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
-use crate::async_util::{linger_close, with_optional_timeout};
+use crate::async_util::{CloseBudget, linger_close, with_optional_timeout};
 use crate::config::{BindTarget, ServerConfig};
 use crate::error::{
     ErrorKind, FailureDomain, H2CornError, H2Error, ProxyError, unexpected_join_error,
@@ -995,8 +995,7 @@ where
                 writer.write_all(&frame).await?;
                 writer.shutdown().await
             },
-            config.timeout_graceful_shutdown,
-            None,
+            CloseBudget::new(config.timeout_graceful_shutdown),
         )
         .await?;
     }

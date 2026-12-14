@@ -272,10 +272,28 @@ impl ScopedOwnerTracker {
     }
 }
 
+/// A WebSocket tunnel can still owe the closing handshake when the
+/// application returns; a cancelled application can also outlive the tunnel.
+/// Retire H2 input and release its task slot only after *both* owners finish.
+/// Plain HTTP keeps the inline, single-owner completion path.
 #[derive(Default)]
-struct RequestSettlement {
-    completion: Option<RequestSettlementCompletion>,
+enum RequestSettlement {
+    #[default]
+    None,
+    Owned(
+        #[expect(dead_code, reason = "RAII: publishes request completion")]
+        RequestSettlementCompletion,
+    ),
+    Shared(
+        #[expect(dead_code, reason = "RAII: application half of tunnel settlement")]
+        Arc<RequestSettlementCompletion>,
+    ),
 }
+
+// Sharing a completion must not grow admission on the ordinary HTTP path.
+#[cfg(all(test, target_pointer_width = "64"))]
+const _: () =
+    assert!(size_of::<RequestSettlement>() <= size_of::<Option<RequestSettlementCompletion>>());
 
 pub(crate) struct RequestSettlementCompletion {
     stream_id: StreamId,
@@ -295,7 +313,7 @@ impl Drop for RequestSettlementCompletion {
     fn drop(&mut self) {
         // Capacity is reserved before the task starts, so completion cannot
         // be lost even during cancellation bursts. More importantly, this
-        // owner lives in RequestAdmission: a reset request keeps consuming
+        // owner lives at least through RequestAdmission: a reset keeps consuming
         // the H2 task budget until the Python task's done-callback releases
         // the slot guard, including async CancelledError cleanup.
         if let Some(permit) = self.permit.take() {
@@ -306,11 +324,18 @@ impl Drop for RequestSettlementCompletion {
 
 impl RequestAdmission {
     pub(crate) fn track_completion(&mut self, completion: RequestSettlementCompletion) {
-        debug_assert!(
-            self.settlement.completion.is_none(),
-            "request completion is registered once"
-        );
-        self.settlement.completion = Some(completion);
+        debug_assert!(matches!(self.settlement, RequestSettlement::None));
+        self.settlement = RequestSettlement::Owned(completion);
+    }
+
+    pub(crate) fn share_completion(
+        &mut self,
+        completion: RequestSettlementCompletion,
+    ) -> Arc<RequestSettlementCompletion> {
+        debug_assert!(matches!(self.settlement, RequestSettlement::None));
+        let session = Arc::new(completion);
+        self.settlement = RequestSettlement::Shared(Arc::clone(&session));
+        session
     }
 }
 
@@ -1109,7 +1134,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use tokio::sync::Semaphore;
+    use tokio::sync::{Semaphore, mpsc as async_mpsc};
     use tokio::time::timeout;
 
     use super::{
@@ -1130,6 +1155,37 @@ mod tests {
 
     fn request_task_guard(app: &AppRuntimeHandle) -> RequestTaskGuard {
         super::test_fixtures::request_task_guard(app)
+    }
+
+    #[test]
+    fn shared_completion_retires_once_after_both_owners() {
+        for app_first in [true, false] {
+            let (tx, mut rx) = async_mpsc::channel(1);
+            let semaphore = Arc::new(Semaphore::new(1));
+            let mut admission = RequestAdmission {
+                permit: Some(Arc::clone(&semaphore).try_acquire_owned().unwrap()),
+                completion: RequestCompletion::default(),
+                settlement: RequestSettlement::default(),
+            };
+            let stream = StreamId::new(1).unwrap();
+            let session = admission.share_completion(super::RequestSettlementCompletion::new(
+                stream,
+                tx.try_reserve_owned().unwrap(),
+            ));
+            if app_first {
+                drop(admission);
+                assert_eq!(semaphore.available_permits(), 1);
+                assert!(rx.is_empty());
+                drop(session);
+            } else {
+                drop(session);
+                assert_eq!(semaphore.available_permits(), 0);
+                assert!(rx.is_empty());
+                drop(admission);
+            }
+            assert_eq!(rx.try_recv().unwrap(), stream);
+            assert!(rx.is_empty());
+        }
     }
 
     #[test]

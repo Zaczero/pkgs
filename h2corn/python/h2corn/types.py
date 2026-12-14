@@ -76,6 +76,21 @@ class DrainExtension(TypedDict):
     wait: Callable[[], Coroutine[Any, Any, None]]
 
 
+class WebSocketUTF8Extension(TypedDict):
+    """Version 1 of `h2corn.websocket.utf8`, advertised only on WebSocket scopes.
+
+    Check that `version` is an int with value 1, then compare the exact type
+    of the callback you received to the dedicated type for that direction.
+    For example, use `type(receive) is cap['receive_type']` before calling
+    `receive.utf8()`. If middleware replaced that callback, use it normally
+    instead; this metadata does not expose a way around middleware.
+    """
+
+    version: Literal[1]
+    receive_type: type['WebSocketReceiveWithUTF8']
+    send_type: type
+
+
 class StaticExtension(TypedDict):
     """Registration capability. Compare `app_id` to `id(app)` before sending."""
 
@@ -135,6 +150,7 @@ WebSocketExtensions = TypedDict(
     'WebSocketExtensions',
     {
         'websocket.http.response': ExtensionParameters,
+        'h2corn.websocket.utf8': NotRequired[WebSocketUTF8Extension],
         'tls': NotRequired[TLSExtension],
     },
 )
@@ -263,6 +279,44 @@ class WebSocketDisconnect(TypedDict):
     type: Literal['websocket.disconnect']
     code: int
     reason: NotRequired[str]
+
+
+class WebSocketUTF8(TypedDict):
+    """A WebSocket text message as validated UTF-8 bytes, not a binary message.
+
+    Returned by `receive.utf8()` for incoming text. Pass it to a compatible
+    v1 `send` callback after acceptance to send the same text message.
+    Sending requires exact `bytes`: subclasses and other buffers raise
+    `TypeError`, and invalid UTF-8 raises `ValueError`.
+    """
+
+    type: Literal['h2corn.websocket.utf8']
+    bytes: bytes
+
+
+class WebSocketReceiveWithUTF8(Protocol):
+    """Receive callback supporting both standard ASGI and UTF-8 text as bytes.
+
+    Both calls consume the same event stream. Only `utf8()` changes the
+    representation of text; binary, connect, and disconnect are unchanged.
+    """
+
+    def __call__(
+        self,
+    ) -> Awaitable[
+        WebSocketConnect
+        | WebSocketReceiveBytes
+        | WebSocketReceiveText
+        | WebSocketDisconnect
+    ]: ...
+
+    def utf8(
+        self,
+    ) -> Awaitable[
+        WebSocketConnect | WebSocketReceiveBytes | WebSocketUTF8 | WebSocketDisconnect
+    ]:
+        """Receive the next event, returning text as a UTF-8 bytes event."""
+        ...
 
 
 class LifespanStartup(TypedDict):
@@ -463,6 +517,7 @@ SendMessage = (
     | WebSocketAccept
     | WebSocketSendBytes
     | WebSocketSendText
+    | WebSocketUTF8
     | WebSocketClose
     | WebSocketHTTPResponseStart
     | WebSocketHTTPResponseBody
@@ -563,7 +618,10 @@ __all__ = (
     'WebSocketHTTPResponseStart',
     'WebSocketReceiveBytes',
     'WebSocketReceiveText',
+    'WebSocketReceiveWithUTF8',
     'WebSocketScope',
     'WebSocketSendBytes',
     'WebSocketSendText',
+    'WebSocketUTF8',
+    'WebSocketUTF8Extension',
 )
