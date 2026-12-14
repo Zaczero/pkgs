@@ -9,7 +9,6 @@ from pathlib import Path
 
 import h2.errors
 import h2.events
-import h2.settings
 import pytest
 from fastapi import FastAPI
 from h2corn import Config, RequestPolicy, Server
@@ -17,6 +16,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, PlainTextResponse
 
 from tests._support import (
+    H2Responses,
     gil_is_disabled,
     h2_request,
     h2_request_details,
@@ -189,70 +189,87 @@ async def test_h2_request_round_trip() -> None:
     assert body == b'hello from h2corn'
 
 
-async def test_h2_response_body_byte_budget_waits_for_flow_control_progress() -> None:
+@pytest.mark.parametrize('chunk_size', [16 * 1024, 64 * 1024, 64 * 1024 + 15])
+async def test_h2_response_budget_preserves_sibling_progress(chunk_size: int) -> None:
+    # Cover exact fill, a FIFO waiter with residual capacity and a chunk
+    # large enough to exceed the protected prefix on the first send.
+    reserve = 2 * 16 * 1024
+    depth = (H2_OUTBOUND_RESPONSE_BYTE_CAPACITY - reserve) // chunk_size
     body_admitted = asyncio.Queue()
+    sibling = b's' * (16 * 1024)
 
-    async def app(_scope, _receive, send):
+    async def app(scope, _receive, send):
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
-        for index in range(H2_OUTBOUND_RESPONSE_BYTE_CAPACITY // (64 * 1024) + 1):
+        if scope['path'] == '/small':
             await send({
                 'type': 'http.response.body',
-                'body': bytes([index]) * (64 * 1024),
+                'body': sibling[:3],
                 'more_body': True,
             })
+            await send({'type': 'http.response.body', 'body': sibling[3:]})
+            return
+        for index in range(depth + 1):
+            await send({
+                'type': 'http.response.body',
+                'body': bytes([index]) * chunk_size,
+                # Even a tiny final chunk of the stalled response isn't a new reply.
+                'more_body': index < depth,
+            })
             body_admitted.put_nowait(index)
-        await send({'type': 'http.response.body', 'body': b''})
 
     async with running_server(app, Config(port=0, lifespan='off')) as server:
         reader, writer, conn, authority = await open_h2_connection(
-            port=server_port(server)
+            port=server_port(server), initial_window_size=0
         )
-        try:
-            stream_id = conn.get_next_available_stream_id()
-            conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 0})
-            # The HTTP/2 default connection window is 65,535 bytes. Make it
-            # exactly one conventional body chunk so the following stream
-            # grant writes 64 KiB and leaves both send windows at zero.
-            conn.increment_flow_control_window(1)
+
+        replies = H2Responses(reader, writer, conn)
+
+        def request(path: bytes) -> int:
+            stream = conn.get_next_available_stream_id()
             conn.send_headers(
-                stream_id,
+                stream,
                 [
                     (b':method', b'GET'),
                     (b':scheme', b'http'),
                     (b':authority', authority),
-                    (b':path', b'/'),
+                    (b':path', path),
                 ],
                 end_stream=True,
             )
-            writer.write(conn.data_to_send())
-            await writer.drain()
+            return stream
 
-            for expected in range(H2_OUTBOUND_RESPONSE_BYTE_CAPACITY // (64 * 1024)):
+        try:
+            stream = request(b'/bulk')
+            await replies.flush()
+            for expected in range(depth):
                 assert (
                     await asyncio.wait_for(body_admitted.get(), timeout=5) == expected
                 )
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(body_admitted.get(), timeout=0.1)
 
-            conn.increment_flow_control_window(64 * 1024, stream_id=stream_id)
-            writer.write(conn.data_to_send())
-            await writer.drain()
-            assert await asyncio.wait_for(body_admitted.get(), timeout=5) == (
-                H2_OUTBOUND_RESPONSE_BYTE_CAPACITY // (64 * 1024)
-            )
+            # No credit at all for the download. Reuse the reserve after the
+            # first sibling, rather than depending on a reset for recovery.
+            for _ in range(3):
+                sid = request(b'/small')
+                conn.increment_flow_control_window(len(sibling), stream_id=sid)
+                await replies.flush()
+                async with asyncio.timeout(3):
+                    assert await replies.wait(sid) == sibling
+                assert replies.status[sid] == 200
+                assert body_admitted.empty()
 
-            status, body, _trailers = await read_h2_response(
-                reader,
-                writer,
-                conn,
-                stream_id,
-            )
+            conn.increment_flow_control_window(chunk_size)
+            conn.increment_flow_control_window(chunk_size, stream_id=stream)
+            await replies.flush()
+            assert await asyncio.wait_for(body_admitted.get(), timeout=5) == depth
+            async with asyncio.timeout(5):
+                body = await replies.wait(stream)
+            assert replies.status[stream] == 200
         finally:
             writer.close()
             await writer.wait_closed()
-
-    assert status == 200
-    assert len(body) == H2_OUTBOUND_RESPONSE_BYTE_CAPACITY + 64 * 1024
+    assert body == b''.join(bytes([index]) * chunk_size for index in range(depth + 1))
 
 
 async def test_application_failure_aborts_terminal_body_waiting_for_peer_credit() -> (

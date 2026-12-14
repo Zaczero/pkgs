@@ -48,29 +48,49 @@ enum HttpSendPhase {
     AwaitingStart,
     Body {
         expects_trailers: bool,
-        body_started: bool,
+        // None before the first body, including a zero-length body. Count
+        // cumulatively so a long stream of tiny chunks cannot use the reserve.
+        sent: Option<u32>,
     },
     Trailers,
     Terminal,
+    // The transport retired this response, even if the driver and ASGI
+    // application are still settling. No final wire action remains due.
+    Retired,
 }
 
 impl HttpSendPhase {
-    const fn after(self, event: &HttpOutboundEvent) -> Self {
+    const fn is_closed(self) -> bool {
+        matches!(self, Self::Terminal | Self::Retired)
+    }
+
+    fn prior_bytes(self) -> u32 {
+        match self {
+            Self::Body { sent, .. } => sent.unwrap_or(0),
+            Self::AwaitingStart | Self::Trailers | Self::Terminal | Self::Retired => u32::MAX,
+        }
+    }
+
+    fn after(self, event: &HttpOutboundEvent) -> Self {
         match (self, event) {
             (Self::AwaitingStart, HttpOutboundEvent::Start { trailers, .. }) => Self::Body {
                 expects_trailers: *trailers,
-                body_started: false,
+                sent: None,
             },
             (
                 Self::Body {
                     expects_trailers, ..
                 },
                 HttpOutboundEvent::Body {
-                    more_body: true, ..
+                    body,
+                    more_body: true,
                 },
             ) => Self::Body {
                 expects_trailers,
-                body_started: true,
+                sent: Some(
+                    self.prior_bytes()
+                        .saturating_add(u32::try_from(body.len()).unwrap_or(u32::MAX)),
+                ),
             },
             #[cfg(unix)]
             (
@@ -82,7 +102,7 @@ impl HttpSendPhase {
                 },
             ) => Self::Body {
                 expects_trailers,
-                body_started: true,
+                sent: Some(u32::MAX),
             },
             (
                 Self::Body {
@@ -104,7 +124,7 @@ impl HttpSendPhase {
             (
                 Self::Body {
                     expects_trailers,
-                    body_started: false,
+                    sent: None,
                 },
                 HttpOutboundEvent::PathSend { .. },
             ) => terminal_or_trailers(expects_trailers),
@@ -147,6 +167,11 @@ struct HttpSendShared {
     events: BufferedState<HttpSendControl, AdmittedHttpOutboundEvent, 2>,
     failure: Option<Arc<dyn ApplicationFailure>>,
     buffered_request_available: AtomicBool,
+}
+
+/// Abort admission without owning the response driver or finishing input.
+pub(crate) trait HttpSendGate: Send + Sync + pyo3::marker::Ungil {
+    fn retire(&self);
 }
 
 /// A pending future only needs to unregister its ticket. Do not couple the
@@ -234,6 +259,8 @@ enum Admission {
         mpsc::Sender<AdmittedHttpOutboundEvent>,
         AdmittedHttpOutboundEvent,
     ),
+    // Another sender committed first while we waited for prefix credit.
+    Retry(HttpOutboundEvent),
     Closed,
 }
 
@@ -307,9 +334,7 @@ impl HttpSendState {
             Ok(event) => event,
             Err(event) => {
                 let inner = self.shared.events.lock();
-                if matches!(inner.state.phase, HttpSendPhase::Terminal)
-                    || matches!(inner.state.mode, HttpSendMode::Closed)
-                {
+                if inner.state.phase.is_closed() {
                     return HttpSendDisposition::Closed;
                 }
                 drop(inner);
@@ -378,8 +403,7 @@ impl HttpSendState {
     /// thing from `admit`, under the lock it was taking anyway.
     pub(crate) fn is_closed(&self) -> bool {
         let inner = self.shared.events.lock();
-        matches!(inner.state.phase, HttpSendPhase::Terminal)
-            || matches!(inner.state.mode, HttpSendMode::Closed)
+        inner.state.phase.is_closed()
     }
 
     /// Admit an event into the shared state under one lock.
@@ -389,8 +413,14 @@ impl HttpSendState {
     fn admit(&self, event: AdmittedHttpOutboundEvent) -> Admission {
         let (admission, input) = {
             let mut inner = self.shared.events.lock();
-            if matches!(inner.state.phase, HttpSendPhase::Terminal) {
+            if inner.state.phase.is_closed() {
                 return Admission::Closed;
+            }
+            if let Some(credit) = &event.credit
+                && !credit.valid_after(inner.state.phase.prior_bytes())
+            {
+                drop(inner);
+                return Admission::Retry(event.into_event());
             }
             let next_phase = inner.state.phase.after(&event.event);
             let accepted = match &inner.state.mode {
@@ -464,8 +494,29 @@ impl HttpSendState {
                 state: self.clone(),
                 event: event.into_event(),
             }),
+            Admission::Retry(event) => HttpSendDisposition::Backpressured(HttpSendWaiter {
+                state: self.clone(),
+                event,
+            }),
             Admission::Closed => HttpSendDisposition::Closed,
         }
+    }
+
+    /// Snapshot prefix eligibility and subscribe to cancellation under the
+    /// same lock. Admission rechecks both after every wait.
+    fn watch_close(&self) -> Option<(watch::Receiver<()>, HttpSendPhase)> {
+        let mut inner = self.shared.events.lock();
+        if inner.state.phase.is_closed() {
+            return None;
+        }
+        let phase = inner.state.phase;
+        let closed = inner
+            .state
+            .close_signal
+            .get_or_insert_with(|| watch::channel(()).0)
+            .subscribe();
+        drop(inner);
+        Some((closed, phase))
     }
 
     async fn admit_after_backpressure(
@@ -477,21 +528,14 @@ impl HttpSendState {
                 if let Ok(credit) = budget.try_acquire(charge) {
                     credit
                 } else {
-                    let mut closed = {
-                        let mut inner = self.shared.events.lock();
-                        if matches!(inner.state.phase, HttpSendPhase::Terminal)
-                            || matches!(&inner.state.mode, HttpSendMode::Closed)
-                        {
-                            return None;
-                        }
-                        inner
-                            .state
-                            .close_signal
-                            .get_or_insert_with(|| watch::channel(()).0)
-                            .subscribe()
+                    let (mut closed, phase) = self.watch_close()?;
+                    let prior = if matches!(event, HttpOutboundEvent::Body { .. }) {
+                        phase.prior_bytes()
+                    } else {
+                        u32::MAX
                     };
                     tokio::select! {
-                        credit = budget.acquire(charge) => credit.ok()?,
+                        credit = budget.acquire_body(charge, prior) => credit.ok()?,
                         _ = closed.changed() => {
                             return None;
                         }
@@ -503,47 +547,62 @@ impl HttpSendState {
         Some(AdmittedHttpOutboundEvent { event, credit })
     }
 
-    async fn forward_after_admission(&self, event: AdmittedHttpOutboundEvent) -> bool {
-        match self.admit(event) {
-            Admission::Buffered | Admission::Started | Admission::Sent => true,
-            Admission::Full(tx, event) => {
-                let mut closed = {
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "publish under the send lock but run finish notifications only after unlocking"
+    )]
+    async fn send_waiting(&self, mut pending: HttpOutboundEvent) -> bool {
+        loop {
+            let Some(event) = self.admit_after_backpressure(pending).await else {
+                return false;
+            };
+            match self.admit(event) {
+                Admission::Buffered | Admission::Started | Admission::Sent => return true,
+                Admission::Retry(event) => pending = event,
+                Admission::Closed => return false,
+                Admission::Full(tx, event) => {
+                    let Some((mut closed, _)) = self.watch_close() else {
+                        return false;
+                    };
+                    let permit = tokio::select! {
+                        permit = tx.reserve_owned() => match permit {
+                            Ok(permit) => permit,
+                            Err(_) => return false,
+                        },
+                        _ = closed.changed() => return false,
+                    };
                     let mut inner = self.shared.events.lock();
-                    if matches!(inner.state.phase, HttpSendPhase::Terminal)
-                        || matches!(inner.state.mode, HttpSendMode::Closed)
+                    if inner.state.phase.is_closed() {
+                        return false;
+                    }
+                    if let Some(credit) = &event.credit
+                        && !credit.valid_after(inner.state.phase.prior_bytes())
                     {
-                        return false;
+                        drop(inner);
+                        pending = event.into_event();
+                        continue;
                     }
-                    inner
-                        .state
-                        .close_signal
-                        .get_or_insert_with(|| watch::channel(()).0)
-                        .subscribe()
-                };
-                let permit = tokio::select! {
-                    permit = tx.reserve_owned() => match permit {
-                        Ok(permit) => permit,
-                        Err(_) => return false,
-                    },
-                    _ = closed.changed() => {
-                        return false;
-                    }
-                };
-                let mut inner = self.shared.events.lock();
-                if matches!(inner.state.phase, HttpSendPhase::Terminal)
-                    || matches!(inner.state.mode, HttpSendMode::Closed)
-                {
-                    return false;
-                }
-                let next_phase = inner.state.phase.after(&event.event);
-                permit.send(event);
-                let input = self.publish_admission(&mut inner.state, next_phase);
-                drop(inner);
-                input.finish();
-                true
-            },
-            Admission::Closed => false,
+                    let next_phase = inner.state.phase.after(&event.event);
+                    permit.send(event);
+                    let input = self.publish_admission(&mut inner.state, next_phase);
+                    drop(inner);
+                    input.finish();
+                    return true;
+                },
+            }
         }
+    }
+}
+
+impl HttpSendGate for HttpSendShared {
+    fn retire(&self) {
+        let mut inner = self.events.lock();
+        inner.state.phase = HttpSendPhase::Retired;
+        let signal = inner.state.close_signal.take();
+        drop(inner);
+        // Both watch receivers treat sender drop as closure. Never wake them
+        // while the transport holds a lock on the send queue.
+        drop(signal);
     }
 }
 
@@ -579,10 +638,7 @@ impl ApplicationFailure for HttpSendShared {
             inner.state.phase,
             HttpSendPhase::Terminal
                 | HttpSendPhase::Trailers
-                | HttpSendPhase::Body {
-                    body_started: true,
-                    ..
-                }
+                | HttpSendPhase::Body { sent: Some(_), .. }
         );
         if !committed {
             return;
@@ -597,10 +653,7 @@ impl ApplicationFailure for HttpSendShared {
 
 impl HttpSendWaiter {
     pub(crate) async fn send(self) -> bool {
-        let Some(event) = self.state.admit_after_backpressure(self.event).await else {
-            return false;
-        };
-        self.state.forward_after_admission(event).await
+        self.state.send_waiting(self.event).await
     }
 }
 
@@ -608,9 +661,22 @@ impl HttpSendBuffer {
     /// Stop application admission without tearing down the driver's queue or
     /// request-finished observers. Finalization may await transport work, but
     /// no send that begins after finalization starts can belong to the response.
-    pub(super) fn close_send_gate(&self) {
+    /// Return false if the transport has already retired the response.
+    pub(super) fn close_send_gate(&self) -> bool {
         let mut inner = self.shared.events.lock();
+        if inner.state.phase == HttpSendPhase::Retired {
+            return false;
+        }
         HttpSendState::publish_phase(&mut inner.state, HttpSendPhase::Terminal);
+        true
+    }
+
+    pub(crate) fn retire(&self) {
+        self.shared.retire();
+    }
+
+    pub(crate) fn send_gate(&self) -> Weak<dyn HttpSendGate> {
+        Arc::downgrade(&self.shared) as Weak<dyn HttpSendGate>
     }
 
     /// Reject new app sends and wake any sender currently waiting on a full
@@ -623,7 +689,9 @@ impl HttpSendBuffer {
     fn close(&mut self, discard_queued: bool) {
         let (input, close_signal, queued) = {
             let mut inner = self.shared.events.lock();
-            inner.state.phase = HttpSendPhase::Terminal;
+            if inner.state.phase != HttpSendPhase::Retired {
+                inner.state.phase = HttpSendPhase::Terminal;
+            }
             let state = std::mem::replace(&mut inner.state.mode, HttpSendMode::Closed);
             let close_signal = inner.state.close_signal.take();
             let queued = (discard_queued && !inner.queue.is_empty())
@@ -650,6 +718,10 @@ impl HttpSendBuffer {
 
     pub(super) fn take_ready(&mut self) -> Option<AdmittedHttpOutboundEvent> {
         let mut inner = self.shared.events.lock();
+        if inner.state.phase == HttpSendPhase::Retired {
+            // No consumer remains. Leave queued payloads to buffer teardown.
+            return None;
+        }
         if let Some(event) = inner.queue.pop_front() {
             return Some(event);
         }
@@ -971,6 +1043,63 @@ mod tests {
         assert_eq!(internal_count(), 1, "the waiter owns no sender clone");
         drop(waiter);
         assert_eq!(internal_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_former_sibling_cannot_occupy_both_prefixes_after_taking_over() {
+        let budget = ResponseByteBudget::with_prefix(16, 4);
+        let first = budget.try_acquire(8).unwrap();
+        let (second, _buffer) = HttpSendState::with_response_budget(budget.clone());
+        assert_admitted(second.push_or_forward(start_event(false)));
+        assert!(second.send_waiting(body_event(b"1234")).await);
+        drop(first);
+        assert_admitted(second.push_or_forward(body_event(b"abcdefgh")));
+        let mut tail = Box::pin(second.send_waiting(final_body(b"!")));
+        assert!(
+            poll_fn(|cx| Poll::Ready(tail.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        let (third, _third_buffer) = HttpSendState::with_response_budget(budget);
+        assert_admitted(third.push_or_forward(start_event(false)));
+        assert!(
+            timeout(
+                Duration::from_secs(1),
+                third.send_waiting(final_body(b"done"))
+            )
+            .await
+            .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_prefix_cannot_be_spent_after_another_sender_commits() {
+        let budget = ResponseByteBudget::with_prefix(16, 4);
+        let bulk = budget.try_acquire(8).unwrap();
+        let (send, _buffer) = HttpSendState::with_response_budget(budget.clone());
+        assert_admitted(send.push_or_forward(start_event(false)));
+        // Both senders qualified before either committed to the ASGI queue.
+        let first = send
+            .admit_after_backpressure(body_event(b"123"))
+            .await
+            .unwrap();
+        let last = send
+            .admit_after_backpressure(final_body(b"45"))
+            .await
+            .unwrap();
+        assert_admitted(send.try_forward(first));
+        let HttpSendDisposition::Backpressured(waiter) = send.try_forward(last) else {
+            panic!("response would spend more than its prefix")
+        };
+        let mut retry = Box::pin(waiter.send());
+        assert!(
+            poll_fn(|cx| Poll::Ready(retry.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert_eq!(budget.available(), 5);
+        drop(bulk);
+        assert!(retry.await);
     }
 
     #[tokio::test]

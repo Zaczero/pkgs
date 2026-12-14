@@ -1,8 +1,6 @@
 use std::fs::File;
-use std::sync::Arc;
 
 use smallvec::SmallVec;
-use tokio::sync::{AcquireError, Semaphore, TryAcquireError};
 
 use crate::bridge::PayloadBytes;
 use crate::config::{ResponseHeaderConfig, ServerConfig};
@@ -11,135 +9,10 @@ use crate::http::header::{
     inspect_response_headers, prepare_fixed_length_response_headers_with_scan,
     prepare_response_headers_without_content_length, prepare_streaming_response_headers_with_scan,
 };
+use crate::http::response::ResponseBytePermit;
 use crate::http::types::{
     EarlyHintLinks, FinalResponseStatus, HttpStatusCode, ResponseHeaders, ResponseTrailers,
 };
-
-/// Connection-wide outbound-body capacity. A body keeps this credit from ASGI
-/// admission until its bytes leave the writer or its owning response is
-/// dropped, so event-count queues cannot turn into an unbounded payload queue.
-#[derive(Clone, Debug)]
-pub(crate) struct ResponseByteBudget {
-    permits: Arc<Semaphore>,
-    capacity: u32,
-}
-
-impl ResponseByteBudget {
-    pub(crate) fn new(capacity: u32) -> Self {
-        assert!(
-            capacity != 0,
-            "outbound response byte budget must be non-zero"
-        );
-        Self {
-            permits: Arc::new(Semaphore::new(capacity as usize)),
-            capacity,
-        }
-    }
-
-    fn charge(&self, len: usize) -> u32 {
-        u32::try_from(len).unwrap_or(u32::MAX).min(self.capacity)
-    }
-
-    pub(crate) fn try_acquire(
-        &self,
-        len: usize,
-    ) -> Result<Option<ResponseBytePermit>, TryAcquireError> {
-        let charge = self.charge(len);
-        if charge == 0 {
-            return Ok(None);
-        }
-        // Borrowed, not owned: the permit is forgotten on the next line, so
-        // an owned one only cloned the `Arc` in order to drop it again.
-        self.permits.try_acquire_many(charge)?.forget();
-        // `ResponseBytePermit` returns credit incrementally as DATA is
-        // written, which an opaque semaphore permit cannot represent.
-        Ok(Some(ResponseBytePermit::new(
-            Arc::clone(&self.permits),
-            charge,
-            len,
-        )))
-    }
-
-    pub(crate) async fn acquire(
-        &self,
-        len: usize,
-    ) -> Result<Option<ResponseBytePermit>, AcquireError> {
-        let charge = self.charge(len);
-        if charge == 0 {
-            return Ok(None);
-        }
-        self.permits.acquire_many(charge).await?.forget();
-        Ok(Some(ResponseBytePermit::new(
-            Arc::clone(&self.permits),
-            charge,
-            len,
-        )))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn available(&self) -> usize {
-        self.permits.available_permits()
-    }
-}
-
-/// A body-owned portion of a [`ResponseByteBudget`]. Credit is returned as the
-/// body reaches the wire; dropping it returns whatever is left.
-#[derive(Debug)]
-pub(crate) struct ResponseBytePermit {
-    permits: Arc<Semaphore>,
-    credit: RetainedCredit,
-}
-
-/// The unit in which this body can return its admission credit.
-#[derive(Debug)]
-enum RetainedCredit {
-    /// One credit per unwritten byte, including zero after the final write.
-    WrittenBytes { remaining: u32 },
-    /// A clamped charge has no per-byte meaning and stays held until drop.
-    WholeBody { charge: u32 },
-}
-
-impl ResponseBytePermit {
-    fn new(permits: Arc<Semaphore>, charge: u32, len: usize) -> Self {
-        Self {
-            permits,
-            credit: if usize::try_from(charge).is_ok_and(|charge| charge < len) {
-                RetainedCredit::WholeBody { charge }
-            } else {
-                RetainedCredit::WrittenBytes { remaining: charge }
-            },
-        }
-    }
-
-    /// Release per-byte credit for normal bodies; clamped oversized bodies hold
-    /// their full charge until drop so at most one body plus capacity is queued.
-    pub(crate) fn release_written(&mut self, len: usize) {
-        match &mut self.credit {
-            RetainedCredit::WrittenBytes { remaining } => {
-                let released = u32::try_from(len).unwrap_or(u32::MAX).min(*remaining);
-                if released != 0 {
-                    *remaining = remaining
-                        .checked_sub(released)
-                        .expect("released credit was bounded by retained charge");
-                    self.permits.add_permits(released as usize);
-                }
-            },
-            RetainedCredit::WholeBody { .. } => {},
-        }
-    }
-}
-
-impl Drop for ResponseBytePermit {
-    fn drop(&mut self) {
-        let credit = match self.credit {
-            RetainedCredit::WrittenBytes { remaining } => remaining,
-            RetainedCredit::WholeBody { charge } => charge,
-        };
-        if credit != 0 {
-            self.permits.add_permits(credit as usize);
-        }
-    }
-}
 
 /// Response body bytes plus their optional H2 connection credit. HTTP/1 and
 /// internal response construction use the same type with no credit.
@@ -400,10 +273,11 @@ pub(crate) type ResponseActions = SmallVec<[ResponseAction; 2]>;
 mod tests {
     use bytes::Bytes;
 
-    use super::{ResponseAction, ResponseBody, ResponseByteBudget, ResponseStart};
+    use super::{ResponseAction, ResponseBody, ResponseStart};
     use crate::bridge::PayloadBytes;
     use crate::config::ResponseHeaderConfig;
     use crate::http;
+    use crate::http::response::ResponseByteBudget;
 
     #[test]
     fn response_start_canonicalizes_duplicate_content_length_once() {
@@ -432,80 +306,6 @@ mod tests {
                 .count(),
             1,
         );
-    }
-
-    #[tokio::test]
-    async fn an_oversized_body_holds_the_whole_budget_until_it_is_written() {
-        // The charge is clamped to the capacity, so releasing it one-for-one
-        // returned everything after the first `capacity` bytes and left the
-        // rest of the body queued against a fully available budget -- the next
-        // body was then admitted for `capacity` bytes of drain while adding a
-        // whole body to the queue.
-        let budget = ResponseByteBudget::new(64);
-        let mut credit = budget
-            .try_acquire(640)
-            .expect("budget is open")
-            .expect("non-empty body consumes credit");
-        assert_eq!(budget.available(), 0);
-
-        credit.release_written(64);
-        assert_eq!(
-            budget.available(),
-            0,
-            "an oversized body's charge says nothing about its length, so no \
-             part of it can be earned back mid-body"
-        );
-
-        credit.release_written(576);
-        assert_eq!(
-            budget.available(),
-            0,
-            "still not while the body is in flight"
-        );
-
-        drop(credit);
-        assert_eq!(
-            budget.available(),
-            64,
-            "the charge returns when the body is written or abandoned"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_enormous_body_is_bounded_like_any_other() {
-        // Lengths past u32 must not be clamped into an early release: a
-        // hundreds-of-gigabytes response is rare, not a special case.
-        let budget = ResponseByteBudget::new(64);
-        let mut credit = budget
-            .try_acquire(300 * 1024 * 1024 * 1024)
-            .expect("budget is open")
-            .expect("non-empty body consumes credit");
-        assert_eq!(budget.available(), 0);
-
-        credit.release_written(64 * 1024 * 1024 * 1024);
-        assert_eq!(
-            budget.available(),
-            0,
-            "writing more bytes than the whole budget must not free it"
-        );
-
-        drop(credit);
-        assert_eq!(budget.available(), 64);
-    }
-
-    #[tokio::test]
-    async fn a_body_within_the_budget_still_releases_one_credit_per_byte() {
-        let budget = ResponseByteBudget::new(64);
-        let mut credit = budget
-            .try_acquire(40)
-            .expect("budget is open")
-            .expect("non-empty body consumes credit");
-        assert_eq!(budget.available(), 24);
-
-        credit.release_written(10);
-        assert_eq!(budget.available(), 34);
-        credit.release_written(30);
-        assert_eq!(budget.available(), 64);
     }
 
     #[tokio::test]

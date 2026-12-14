@@ -51,6 +51,14 @@ h2corn hello:app --loop-threads 4
 
 Requests are distributed round-robin and stay on one loop. Each loop runs its own ASGI lifespan and state dictionary. Use an [application factory](#application-factories) for loop-bound state; without `--factory`, the app object is shared across loops and lifespan side effects run once per loop. Combine with [`--runtime-threads`](../configuration.md#option-runtime_threads) to scale the Rust I/O pool. Secondary loops require the built-in `asyncio` or `uvloop` factory (rejected when embedded in an unknown custom loop).
 
+### Slow HTTP/2 readers
+
+`await send(...)` waits for local admission, not for the client to read the bytes. A download can therefore advance several chunks before the application sees backpressure. When the client resets a stream, pending sends can raise [`SendAfterCloseError`][h2corn.SendAfterCloseError] or the request task can be cancelled. Release resources in `finally`; do not retry an interrupted write.
+
+Each connection shares a 2 MiB response credit budget. Within that budget, h2corn keeps 32 KiB available for the first 16 KiB of individual HTTP responses. A short reply can still make progress while a download is waiting for stream credit, even if the reply arrives in several ASGI body events. The allowance is shared, not a buffer allocated for every stream.
+
+This is not a memory cap or a latency guarantee. A single ASGI body larger than the budget takes all the credit until it finishes or is discarded. Use bounded chunks for large downloads. Other stalled replies, a depleted connection window or a blocked socket can still delay a short response. Use [the response stall timeout](../configuration.md#option-timeout_h2_response_stall) to bound a flow-control stall and [the write timeout](../configuration.md#option-timeout_h2_write) for a blocked connection.
+
 ## Reload and scale
 
 ### Signals

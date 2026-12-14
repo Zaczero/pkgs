@@ -1161,8 +1161,9 @@ where
     W: AsyncWrite + Unpin + Send + 'static + WriteTarget,
 {
     let result = drive_h2_connection(&mut state).await;
-    // Every ordinary exit closes application input before cancelling tasks.
-    // `Drop` remains only the panic/abort backstop.
+    // Revoke output before a disconnect can wake the application. This is
+    // idempotent, preserving any fatal GOAWAY already submitted to the writer.
+    state.writer.begin_closing();
     state.streams.clear();
     state.request_tasks.begin_cancel_all();
     let server_deadline = state
@@ -1207,8 +1208,6 @@ where
             }
         },
         Err(error) => {
-            // Preserve a fatal GOAWAY already submitted to the writer.
-            state.writer.begin_closing();
             if !matches!(error.kind(), ErrorKind::Io(_))
                 && let Err(shutdown_error) =
                     linger_after_goaway(&mut state, graceful_budget, server_deadline).await
@@ -1222,7 +1221,6 @@ where
             Err(error)
         },
     };
-    state.writer.begin_closing();
     let mut tasks = state.into_request_tasks();
     tasks.cancel_all().await;
     result
@@ -1294,14 +1292,7 @@ where
         }
         match event {
             IngestEvent::Continue => {},
-            IngestEvent::PeerClosed => {
-                // Close body producers before cancelling the connection's
-                // application tasks. Pending receive() calls queue their
-                // disconnect first; abandoned tasks cancel immediately.
-                state.streams.clear();
-                state.request_tasks.begin_cancel_all();
-                stop_after_flush = true;
-            },
+            IngestEvent::PeerClosed => return Ok(()),
             IngestEvent::FrameLengthExceeded {
                 reset_stream,
                 error,
@@ -1844,11 +1835,11 @@ where
             H2Error::PeerResetFlood,
         ));
     }
+    state.writer.retire_stream(stream_id);
     if let Some(mut stream) = state.remove_stream(stream_id) {
         stream.delivery.stop_with(StreamInput::Reset(error_code));
     }
     state.request_tasks.cancel(stream_id);
-    state.writer.retire_stream(stream_id);
     Ok(())
 }
 

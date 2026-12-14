@@ -53,11 +53,7 @@ impl HttpResponseTransport for H2HttpTransport<'_> {
         &self,
         input: Option<std::sync::Arc<RequestInputShared>>,
     ) -> (HttpSendState, HttpSendBuffer) {
-        HttpSendState::with_control(
-            input,
-            Some(self.connection.response_byte_budget()),
-            self.connection.failure_notification(self.stream_id),
-        )
+        self.connection.http_send_state(self.stream_id, input)
     }
 
     async fn admit_outbound_event(
@@ -475,7 +471,7 @@ mod tests {
     };
     use crate::bridge::HttpOutboundEvent;
     use crate::config::ResponseHeaderConfig;
-    use crate::h2::frame::StreamId;
+    use crate::h2::frame::{ErrorCode, StreamId};
     use crate::h2::writer::{GatedWriter, ResponseClose, init_writer};
     use crate::http::app::HttpSendDisposition;
     use crate::http::header::ResponseConnectionDirective;
@@ -484,6 +480,106 @@ mod tests {
     };
     use crate::http::types::{FinalResponseStatus, ResponseHeaders, status_code};
     use crate::runtime::test_fixtures;
+
+    #[rstest::rstest]
+    #[case::reset(false)]
+    #[case::abort_incomplete(true)]
+    #[tokio::test]
+    async fn retired_sender_cannot_reclaim_body_credit(#[case] abort_incomplete: bool) {
+        use std::task::{Context, Waker};
+
+        let (mut writer, connection) = init_writer(
+            GatedWriter::new(usize::MAX, true),
+            test_fixtures::server_config(),
+            None,
+        )
+        .await
+        .unwrap();
+        let id = StreamId::new(1).unwrap();
+        let sibling = StreamId::new(3).unwrap();
+        writer.register_stream(id, None);
+        writer.register_stream(sibling, None);
+        let (send, _buffer) = H2HttpTransport::new(&connection, id).new_http_send_state(None);
+        let (other, _other_buffer) =
+            H2HttpTransport::new(&connection, sibling).new_http_send_state(None);
+        let budget = connection.response_byte_budget_ref();
+        let bytes = bytes::Bytes::from(vec![0; budget.available()]);
+        let credit = budget.try_acquire(bytes.len()).unwrap();
+        connection
+            .send_data(id, bytes, credit, false)
+            .await
+            .unwrap();
+
+        let body = || HttpOutboundEvent::Body {
+            body: bytes::Bytes::from_static(b"x").into(),
+            more_body: true,
+        };
+        let HttpSendDisposition::Backpressured(waiter) = send.push_or_forward(body()) else {
+            panic!("queued DATA holds the connection's byte budget");
+        };
+        let mut pending = std::pin::pin!(waiter.send());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+
+        // The driver can stay alive while a pending receive settles. Reset
+        // must close admission before discarding DATA wakes the byte waiter.
+        if abort_incomplete {
+            connection.abort_response(id);
+        } else {
+            writer.reset_stream(id, ErrorCode::CANCEL).unwrap();
+        }
+        assert!(!pending.await);
+        assert!(matches!(
+            send.push_or_forward(body()),
+            HttpSendDisposition::Closed
+        ));
+        assert!(matches!(
+            other.push_or_forward(body()),
+            HttpSendDisposition::Buffered
+        ));
+    }
+
+    #[tokio::test]
+    async fn dropping_writer_wakes_sends_without_returning_sibling_credit() {
+        let (mut writer, connection) = init_writer(
+            GatedWriter::new(usize::MAX, true),
+            test_fixtures::server_config(),
+            None,
+        )
+        .await
+        .unwrap();
+        let id = StreamId::new(1).unwrap();
+        writer.register_stream(id, None);
+        let transport = H2HttpTransport::new(&connection, id);
+        let (send, _buffer) = transport.new_http_send_state(None);
+        let budget = connection.response_byte_budget_ref();
+        let _held = budget.try_acquire(budget.available()).unwrap();
+        let HttpSendDisposition::Backpressured(waiter) =
+            send.push_or_forward(HttpOutboundEvent::Body {
+                body: bytes::Bytes::from_static(b"x").into(),
+                more_body: false,
+            })
+        else {
+            panic!("a sibling holds all credit")
+        };
+        let mut pending = std::pin::pin!(waiter.send());
+        let mut writer = Some(writer);
+        // Drop the writer only after the send has armed its close signal.
+        let blocked = std::future::poll_fn(|cx| {
+            let poll = pending.as_mut().poll(cx);
+            if let Some(writer) = writer.take() {
+                assert!(poll.is_pending());
+                drop(writer);
+            }
+            poll
+        });
+        assert!(
+            !tokio::time::timeout(std::time::Duration::from_secs(1), blocked)
+                .await
+                .expect("writer drop must wake the byte waiter")
+        );
+        assert!(transport.new_http_send_state(None).0.is_closed());
+    }
 
     #[tokio::test]
     async fn producer_failure_reaches_queued_output_after_send_buffer_teardown() {

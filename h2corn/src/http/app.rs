@@ -15,7 +15,7 @@ use crate::bridge::RequestInputShared;
 use crate::error::H2CornError;
 pub(crate) use crate::http::app::buffered::{
     AdmittedHttpOutboundEvent, FinishedRegistration, HttpSendBuffer, HttpSendDisposition,
-    HttpSendState, HttpSendWaiter, outbound_charge,
+    HttpSendGate, HttpSendState, HttpSendWaiter, outbound_charge,
 };
 use crate::http::response::{
     HttpResponseTransport, ResponseActions, ResponseController, apply_admitted_http_event,
@@ -142,7 +142,11 @@ where
                     apply_admitted_http_event(response, transport, actions, response_log, event)
                         .await
                 {
-                    send_buffer.close_send_gate();
+                    if !send_buffer.close_send_gate() && err.is_writer_closed() {
+                        // The writer retired during this handoff. The request
+                        // owner still settles the pending receive and task.
+                        return app_task.await;
+                    }
                     let error = match poll_app_task_once(app_task.as_mut()) {
                         Poll::Ready(Err(app_error)) => app_error,
                         Poll::Ready(Ok(())) | Poll::Pending => err,
@@ -205,7 +209,9 @@ where
         if let Err(err) =
             apply_admitted_http_event(response, transport, actions, response_log, event).await
         {
-            send_buffer.close_send_gate();
+            if !send_buffer.close_send_gate() && err.is_writer_closed() {
+                return app_result;
+            }
             return finalize_response(
                 response,
                 transport,
@@ -216,7 +222,11 @@ where
             .await;
         }
     }
-    send_buffer.close_send_gate();
+    if !send_buffer.close_send_gate() {
+        // Sending to a reset stream raises SendAfterCloseError. A normal
+        // return then is not a missing final body. Keep actual app errors.
+        return app_result;
+    }
     finalize_response(response, transport, actions, response_log, app_result).await
 }
 
@@ -483,6 +493,39 @@ mod tests {
             rejected,
             "the bridge maps this closed disposition to SendAfterCloseError"
         );
+    }
+
+    #[rstest::rstest]
+    #[case::normal_return(false)]
+    #[case::failed_app(true)]
+    #[tokio::test]
+    async fn app_return_after_transport_retirement_owes_no_final_body(#[case] failed: bool) {
+        let (send, mut buffer) = HttpSendState::new();
+        let mut transport = RecordingTransport::default();
+        assert!(app_send(&send, body_event(b"queued", true)).await);
+        buffer.retire();
+        let result = super::finish_response(
+            &mut streaming_response(),
+            &mut buffer,
+            &mut ResponseActions::new(),
+            if failed {
+                Err(HttpResponseError::StartAlreadyReceived.into())
+            } else {
+                Ok(())
+            },
+            &mut transport,
+            &mut ResponseLogState::default(),
+        )
+        .await;
+        if failed {
+            assert!(matches!(
+                result.unwrap_err().kind(),
+                ErrorKind::HttpResponse(HttpResponseError::StartAlreadyReceived)
+            ));
+        } else {
+            result.expect("disconnect is not an incomplete application response");
+        }
+        assert!(transport.calls.is_empty());
     }
 
     #[tokio::test]

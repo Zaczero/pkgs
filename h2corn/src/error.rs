@@ -72,6 +72,15 @@ impl H2CornError {
         *self.0
     }
 
+    /// A closed channel alone remains an invariant failure. Only an owner
+    /// that observed response retirement can treat it as cancellation.
+    pub(crate) const fn is_writer_closed(&self) -> bool {
+        matches!(
+            self.kind(),
+            ErrorKind::H2(H2Error::StreamChannelClosed | H2Error::ConnectionWriterClosed)
+        )
+    }
+
     pub(crate) const fn failure_domain(&self) -> FailureDomain {
         match self.kind() {
             ErrorKind::Io(_) => FailureDomain::TransportIo,

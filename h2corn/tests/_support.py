@@ -168,54 +168,71 @@ async def read_raw_h2_stream(
     return frames
 
 
+class H2Responses:
+    """One socket reader for finite responses that may finish out of order."""
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        conn: h2.connection.H2Connection,
+    ) -> None:
+        self.reader = reader
+        self.writer = writer
+        self.conn = conn
+        self.status: dict[int, int] = {}
+        self.data: dict[int, bytearray] = {}
+        self.trailers: dict[int, list[tuple[bytes, bytes]]] = {}
+        self.done: set[int] = set()
+        self.reset: dict[int, int] = {}
+
+    async def flush(self) -> None:
+        pending = self.conn.data_to_send()
+        if pending:
+            self.writer.write(pending)
+            await self.writer.drain()
+
+    async def read(self) -> None:
+        data = await self.reader.read(65535)
+        if not data:
+            raise ConnectionAbortedError('response stream ended unexpectedly')
+        for event in self.conn.receive_data(data):
+            if isinstance(event, h2.events.ResponseReceived):
+                self.status[event.stream_id] = int(dict(event.headers)[b':status'])
+                self.data[event.stream_id] = bytearray()
+            elif isinstance(event, h2.events.TrailersReceived):
+                self.trailers.setdefault(event.stream_id, []).extend(event.headers)
+            elif isinstance(event, h2.events.DataReceived):
+                self.data[event.stream_id].extend(event.data)
+                self.conn.acknowledge_received_data(
+                    event.flow_controlled_length, event.stream_id
+                )
+            elif isinstance(event, h2.events.StreamEnded):
+                self.done.add(event.stream_id)
+            elif isinstance(event, h2.events.StreamReset):
+                self.reset[event.stream_id] = int(event.error_code)
+        await self.flush()
+
+    async def wait(self, stream_id: int) -> bytes:
+        while stream_id not in self.done:
+            if stream_id in self.reset:
+                raise ConnectionAbortedError(
+                    f'stream {stream_id} reset: {self.reset[stream_id]}'
+                )
+            await self.read()
+        return bytes(self.data[stream_id])
+
+
 async def read_h2_response(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     conn: h2.connection.H2Connection,
     stream_id: int,
 ) -> tuple[int, bytes, list[tuple[bytes, bytes]]]:
-    status = None
-    response_body = bytearray()
-    response_trailers: list[tuple[bytes, bytes]] = []
-
-    while True:
-        data = await reader.read(65535)
-        if not data:
-            break
-        for event in conn.receive_data(data):
-            if isinstance(event, h2.events.ResponseReceived):
-                if event.stream_id == stream_id:
-                    status = int(dict(event.headers)[b':status'])
-            elif isinstance(event, h2.events.TrailersReceived):
-                if event.stream_id == stream_id:
-                    response_trailers.extend(event.headers)
-            elif isinstance(event, h2.events.DataReceived):
-                if event.stream_id == stream_id:
-                    response_body.extend(event.data)
-                conn.acknowledge_received_data(
-                    event.flow_controlled_length,
-                    event.stream_id,
-                )
-            elif (
-                isinstance(event, h2.events.StreamEnded)
-                and event.stream_id == stream_id
-            ):
-                pending = conn.data_to_send()
-                if pending:
-                    writer.write(pending)
-                    await writer.drain()
-                assert status is not None
-                return status, bytes(response_body), response_trailers
-        pending = conn.data_to_send()
-        if pending:
-            writer.write(pending)
-            await writer.drain()
-
-    # The peer closed before END_STREAM. That is a transport outcome, not a
-    # helper defect, and callers that tolerate a server going away mid-request
-    # must be able to catch it as one -- a bare RuntimeError forces them to
-    # swallow genuine test bugs to do so.
-    raise ConnectionAbortedError('response stream ended unexpectedly')
+    """Read a single reply. For multiplexed requests retain one H2Responses."""
+    responses = H2Responses(reader, writer, conn)
+    body = await responses.wait(stream_id)
+    return responses.status[stream_id], body, responses.trailers.get(stream_id, [])
 
 
 async def finish_h2_connection(

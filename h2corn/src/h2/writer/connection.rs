@@ -14,7 +14,7 @@ use tokio::sync::futures::Notified;
 use tokio::time::Instant;
 
 use crate::async_util::with_optional_timeout;
-use crate::bridge::PayloadBytes;
+use crate::bridge::{PayloadBytes, RequestInputShared};
 use crate::config::ServerConfig;
 use crate::error::H2CornError;
 use crate::h2::deadline::DeadlineQueue;
@@ -35,6 +35,7 @@ use crate::h2::writer::{
     H2_WRITER_BUFFER_CAPACITY, ResponseClose, ResponseCloseBatch, WRITER_CHANNEL_CAPACITY,
     WindowTarget, WriterCommand, WriterCommandBatch,
 };
+use crate::http::app::{HttpSendBuffer, HttpSendState};
 use crate::http::header::apply_default_response_headers;
 use crate::http::pathsend::FileStreamer;
 use crate::http::response::{ResponseByteBudget, ResponseBytePermit};
@@ -71,6 +72,14 @@ pub(crate) struct WriterState<W> {
     dirty: bool,
     flushing: bool,
     output_started: Option<Instant>,
+}
+
+impl<W> Drop for WriterState<W> {
+    fn drop(&mut self) {
+        // Cancellation can drop the connection future without begin_closing.
+        // Request tasks still own handles to ingress when local DATA drops.
+        self.ingress.close();
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,8 +131,13 @@ impl H2WriterHandle {
     pub(crate) fn outbound_notified(&self) -> Notified<'_> {
         self.ingress.notify.notified()
     }
-    pub(crate) fn response_byte_budget(&self) -> ResponseByteBudget {
-        self.response_budget.clone()
+    pub(crate) fn http_send_state(
+        &self,
+        stream_id: StreamId,
+        input: Option<Arc<RequestInputShared>>,
+    ) -> (HttpSendState, HttpSendBuffer) {
+        self.ingress
+            .http_send_state(stream_id, input, self.response_budget.clone())
     }
     pub(crate) const fn response_byte_budget_ref(&self) -> &ResponseByteBudget {
         &self.response_budget
@@ -503,11 +517,12 @@ impl<W: WriteTarget> WriterState<W> {
     }
 
     fn retire_response(&mut self, stream_id: StreamId, kind: ResponseClose) {
-        self.drained_app_writes.remove_stream(stream_id);
-        let owned = self.ingress.gate(stream_id).is_some()
+        // Even a drained batch can return the credit of a pending ASGI send.
+        // Revoke admission first, while all of this stream's credit is held.
+        let owned = self.ingress.drop_stream(stream_id)
             || self.streams.contains_key(stream_id)
             || self.unflushed_closes.contains(&stream_id);
-        self.ingress.drop_stream(stream_id);
+        self.drained_app_writes.remove_stream(stream_id);
         self.streams.remove(stream_id);
         self.response_deadlines.cancel(stream_id);
         self.unflushed_closes.retain(|id| *id != stream_id);
@@ -1085,7 +1100,7 @@ impl<W: WriteTarget> WriterState<W> {
         Ok(())
     }
     pub(crate) fn begin_closing(&mut self) {
-        if self.ingress.is_closed() {
+        if !self.ingress.close() {
             return;
         }
         let mut streams: Vec<_> = self
@@ -1099,7 +1114,6 @@ impl<W: WriteTarget> WriterState<W> {
         for id in streams {
             self.retire_stream(id);
         }
-        self.ingress.close();
         self.commands.clear();
     }
     pub(crate) fn stop_request(&mut self, stream_id: StreamId) -> Result<(), H2CornError> {
@@ -1267,7 +1281,12 @@ pub(crate) async fn init_writer<W: WriteTarget>(
     let handle = H2WriterHandle {
         ingress: Arc::clone(&state.ingress),
         config,
-        response_budget: ResponseByteBudget::new(H2_OUTBOUND_RESPONSE_BYTE_CAPACITY),
+        // Use the default DATA frame as a short response prefix. Negotiated
+        // frame sizes don't change our memory budget.
+        response_budget: ResponseByteBudget::with_prefix(
+            H2_OUTBOUND_RESPONSE_BYTE_CAPACITY,
+            frame::DEFAULT_MAX_FRAME_SIZE as u32,
+        ),
     };
     Ok((state, handle))
 }

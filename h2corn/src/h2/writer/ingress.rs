@@ -5,10 +5,13 @@ use std::sync::{Arc, Weak};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore};
 
+use crate::bridge::RequestInputShared;
 use crate::error::{ErrorExt as _, H2CornError, H2Error};
 use crate::h2::frame::StreamId;
 use crate::h2::stream_map::InlineStreamMap;
 use crate::h2::writer::{WRITER_CHANNEL_CAPACITY, WriterCommandBatch};
+use crate::http::app::{HttpSendBuffer, HttpSendGate, HttpSendState};
+use crate::http::response::ResponseByteBudget;
 use crate::inline_fifo::InlineFifo;
 use crate::runtime::ApplicationFailure;
 
@@ -72,19 +75,22 @@ impl ApplicationFailure for StreamGate {
         self.closed.notify_waiters();
         if let Some(ingress) = self.ingress.upgrade() {
             let mut queue = ingress.queue.lock();
-            let mut released = 0_usize;
-            let mut discarded = None;
-            if let WriterIngressQueue::Open(queue) = &mut *queue
-                && let Some(stream) = queue.streams.get_mut(self.stream_id)
-            {
-                let taken = std::mem::take(&mut stream.commands);
-                released = WriterIngress::queued_permits(&taken);
-                discarded = Some(taken);
-                queue.aborts.push_back(self.stream_id);
-                ingress.aborted.store(true, Ordering::Release);
-            }
+            let WriterIngressQueue::Open(open) = &mut *queue else {
+                return;
+            };
+            let Some(stream) = open.streams.get_mut(self.stream_id) else {
+                return;
+            };
+            // A response-controller abort can precede driver teardown too.
+            let http = stream.http.as_ref().and_then(Weak::upgrade);
+            let discarded = std::mem::take(&mut stream.commands);
+            open.aborts.push_back(self.stream_id);
+            ingress.aborted.store(true, Ordering::Release);
             drop(queue);
-            ingress.release_permits(released);
+            if let Some(http) = http {
+                http.retire();
+            }
+            ingress.release_permits(WriterIngress::queued_permits(&discarded));
             drop(discarded);
             ingress.notify.notify_one();
         }
@@ -153,6 +159,18 @@ impl Drop for DrainedIngressWrites {
 struct PendingAppWrites {
     commands: QueuedStreamCommands,
     gate: Arc<StreamGate>,
+    http: Option<Weak<dyn HttpSendGate>>,
+}
+
+impl PendingAppWrites {
+    // Only on abort. A successful flush can precede application completion
+    // (for example, trailers suppressed on the wire).
+    fn abort(&self) {
+        if let Some(http) = self.http.as_ref().and_then(Weak::upgrade) {
+            http.retire();
+        }
+        self.gate.close();
+    }
 }
 
 struct OpenWriterIngressQueue {
@@ -249,14 +267,6 @@ impl OpenWriterIngressQueue {
     const fn has_pending(&self) -> bool {
         !self.ready_streams.is_empty()
     }
-
-    fn drop_stream(&mut self, stream_id: StreamId) -> usize {
-        if let Some(stream) = self.streams.remove(stream_id) {
-            stream.gate.close();
-            return WriterIngress::queued_permits(&stream.commands);
-        }
-        0
-    }
 }
 
 impl WriterIngressQueue {
@@ -266,20 +276,6 @@ impl WriterIngressQueue {
             Self::Open(queue) => queue.has_pending(),
             Self::Closed => false,
         }
-    }
-
-    fn close(&mut self) -> usize {
-        let mut released = 0_usize;
-        if let Self::Open(queue) = self {
-            for stream in queue.streams.values() {
-                released = released
-                    .checked_add(WriterIngress::queued_permits(&stream.commands))
-                    .expect("released ingress permits fit usize");
-                stream.gate.close();
-            }
-        }
-        *self = Self::Closed;
-        released
     }
 }
 
@@ -331,9 +327,37 @@ impl WriterIngress {
                         closed: Notify::new(),
                         ingress: Arc::downgrade(self),
                     }),
+                    http: None,
                 });
         }
         drop(guard);
+    }
+
+    /// Bind both directions under the same lock as retirement. A request
+    /// first polled after a reset must not start with a fresh open sender.
+    pub(super) fn http_send_state(
+        &self,
+        stream_id: StreamId,
+        input: Option<Arc<RequestInputShared>>,
+        budget: ResponseByteBudget,
+    ) -> (HttpSendState, HttpSendBuffer) {
+        let mut guard = self.queue.lock();
+        if let WriterIngressQueue::Open(queue) = &mut *guard
+            && let Some(stream) = queue.streams.get_mut(stream_id)
+            && stream.gate.is_open()
+        {
+            let (send, buffer) = HttpSendState::with_control(
+                input,
+                Some(budget),
+                Some(Arc::clone(&stream.gate) as Arc<dyn ApplicationFailure>),
+            );
+            stream.http = Some(buffer.send_gate());
+            return (send, buffer);
+        }
+        drop(guard);
+        let (send, buffer) = HttpSendState::with_control(input, None, None);
+        buffer.retire();
+        (send, buffer)
     }
 
     pub(super) fn gate(&self, stream_id: StreamId) -> Option<Arc<StreamGate>> {
@@ -377,10 +401,6 @@ impl WriterIngress {
             WriterIngressQueue::Open(queue) => std::mem::take(&mut queue.aborts),
             WriterIngressQueue::Closed => VecDeque::new(),
         }
-    }
-
-    pub(super) fn is_closed(&self) -> bool {
-        matches!(*self.queue.lock(), WriterIngressQueue::Closed)
     }
 
     pub(super) async fn enqueue(
@@ -477,22 +497,36 @@ impl WriterIngress {
         self.queue.lock().has_pending()
     }
 
-    pub(super) fn drop_stream(&self, stream_id: StreamId) {
-        let mut queue = self.queue.lock();
-        let released = if let WriterIngressQueue::Open(queue) = &mut *queue {
-            queue.drop_stream(stream_id)
-        } else {
-            0
+    pub(super) fn drop_stream(&self, stream_id: StreamId) -> bool {
+        let mut guard = self.queue.lock();
+        let WriterIngressQueue::Open(queue) = &mut *guard else {
+            return false;
         };
-        drop(queue);
-        self.release_permits(released);
+        let Some(stream) = queue.streams.remove(stream_id) else {
+            return false;
+        };
+        drop(guard);
+        stream.abort();
+        self.release_permits(Self::queued_permits(&stream.commands));
+        true
     }
 
-    pub(super) fn close(&self) {
-        let mut queue = self.queue.lock();
-        let released = queue.close();
-        drop(queue);
-        self.release_permits(released);
+    pub(super) fn close(&self) -> bool {
+        let old = std::mem::replace(&mut *self.queue.lock(), WriterIngressQueue::Closed);
+        if let WriterIngressQueue::Open(queue) = old {
+            // Wake senders outside the ingress lock. Close every gate before
+            // dropping any batch can release credit to a sibling.
+            let mut released = 0_usize;
+            for stream in queue.streams.values() {
+                stream.abort();
+                released = released
+                    .checked_add(Self::queued_permits(&stream.commands))
+                    .expect("released ingress permits fit usize");
+            }
+            self.release_permits(released);
+            return true;
+        }
+        false
     }
 }
 

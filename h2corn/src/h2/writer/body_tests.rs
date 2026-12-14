@@ -32,26 +32,25 @@ async fn flush_pending_data(
     header_state: &mut HeaderEncodeState,
     response_closes: &mut ResponseCloseBatch,
 ) -> Result<(), H2CornError> {
-    let buffered = std::mem::replace(writer, BufWriter::new(RecordingWriter::default()));
     let mut state = WriterState::new_test(RecordingWriter::default());
-    state.writer = buffered;
-    state.streams = std::mem::take(streams);
+    std::mem::swap(writer, &mut state.writer);
+    std::mem::swap(streams, &mut state.streams);
     let mut ids: Vec<_> = state.streams.keys().copied().collect();
     ids.sort_unstable();
     for id in ids {
         state.ingress.register(id);
     }
-    state.ready_streams = std::mem::replace(ready_streams, ReadyStreamQueue::new());
+    std::mem::swap(ready_streams, &mut state.ready_streams);
     state.connection_send_window = *connection_send_window;
     state.peer_max_frame_size = peer_max_frame_size;
-    state.header_state = std::mem::replace(header_state, HeaderEncodeState::new());
+    std::mem::swap(header_state, &mut state.header_state);
     state.flush().await?;
-    *writer = state.writer;
-    *streams = state.streams;
-    *ready_streams = state.ready_streams;
+    std::mem::swap(writer, &mut state.writer);
+    std::mem::swap(streams, &mut state.streams);
+    std::mem::swap(ready_streams, &mut state.ready_streams);
     *connection_send_window = state.connection_send_window;
-    *header_state = state.header_state;
-    response_closes.extend(state.response_closes);
+    std::mem::swap(header_state, &mut state.header_state);
+    response_closes.append(&mut state.response_closes);
     Ok(())
 }
 

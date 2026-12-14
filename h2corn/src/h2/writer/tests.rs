@@ -1142,8 +1142,7 @@ impl WriteTarget for FailingWriter {
 
 #[test]
 fn initial_settings_saturate_an_oversized_header_list_limit() {
-    let mut config = Arc::into_inner(WriterState::new_test(TestWriter).config)
-        .expect("test writer owns its configuration");
+    let mut config = test_fixtures::server_config_parts();
     let max_wire_value = usize::try_from(u32::MAX).expect("64-bit test host");
     config.http2.max_header_list_size = NonZeroUsize::new(max_wire_value + 1);
 
