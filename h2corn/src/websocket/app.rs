@@ -138,6 +138,17 @@ impl RunningWebSocketApp {
             .disconnect(WebSocketDisconnect { code, reason });
     }
 
+    /// Fatal errors abandon the app rather than joining it. Queue cancellation
+    /// first: resuming the task with a disconnect just before abandonment can
+    /// make a framework's disconnect exception unraisable. Independent readers
+    /// still receive the terminal event. Normal peer Close is not an abort.
+    pub(super) fn abort_session(&mut self, code: WebSocketCloseCode, reason: BytesStr) {
+        self.close_outbound();
+        self.task.abort();
+        self.recv_tx
+            .disconnect(WebSocketDisconnect { code, reason });
+    }
+
     /// Order a channel event behind the buffered first event.
     ///
     /// The producer fills the buffer under the same lock that flips the stream

@@ -240,7 +240,8 @@ where
         // Only the backpressure case needs the sender, so only it pays the
         // refcount traffic; cloning unconditionally cost an atomic pair per
         // message for a branch that is normally not taken.
-        let pending_waiter = pending_inbound_len.map(|len| (self.running_app.recv_tx.clone(), len));
+        let pending_waiter =
+            pending_inbound_len.map(|len| (std::sync::Arc::clone(&self.running_app.recv_tx), len));
         let pending_capacity = async move {
             match pending_waiter {
                 Some((tx, len)) => tx.acquire_bytes(len).await,
@@ -508,11 +509,10 @@ where
 
     fn abort_for_ping_timeout(&mut self) {
         self.state.mark_peer_reset(close_code::ABNORMAL_CLOSURE);
-        self.running_app.disconnect(
+        self.running_app.abort_session(
             close_code::ABNORMAL_CLOSURE,
             BytesStr::from_static("ping timeout"),
         );
-        self.running_app.task.abort();
     }
 
     fn initiate_server_shutdown(&mut self, kind: ShutdownKind) -> Result<(), H2CornError> {
@@ -558,10 +558,9 @@ where
                 Ok(Some(frame)) => frame,
                 Ok(None) => return Ok(ControlFlow::Continue(())),
                 Err(error) => {
-                    self.terminate_session(error.close_code(), None, |state, code| {
-                        state.queue_close_if_open(code, "")
-                    })?;
-                    self.running_app.task.abort();
+                    self.state.queue_close_if_open(error.close_code(), "")?;
+                    self.running_app
+                        .abort_session(error.close_code(), BytesStr::default());
                     return Ok(ControlFlow::Break(WebSocketError::Protocol(error).err()));
                 },
             };

@@ -4010,3 +4010,40 @@ async def test_h2_websocket_denial_body_is_bounded_by_the_connection_byte_budget
         f'the application queued all 64 denial chunks '
         f'({sends_completed * len(chunk)} bytes) into a zero window'
     )
+
+
+async def test_multiple_parked_websocket_receives_survive_cancellation() -> None:
+    ready = asyncio.Event()
+    observed = []
+
+    async def app(scope, receive, send):
+        await receive()
+        await send({'type': 'websocket.accept'})
+        abandoned, first, cancelled, second = (receive() for _ in range(4))
+        assert cancelled.cancel()
+        assert abandoned.cancel()
+        ready.set()
+        # Await out of order: admission order, not scheduling order, decides.
+        later = await second
+        observed.extend([await first, later, await receive()])
+        await send({'type': 'websocket.close'})
+
+    async with running_server(app, Config(port=0, lifespan='off')) as server:
+        reader, writer, _ = await _http1_open_websocket_stream(
+            port=server_port(server), path='/ws'
+        )
+        try:
+            async with asyncio.timeout(5):
+                await ready.wait()
+                writer.write(
+                    b''.join(
+                        _encode_ws_client_frame(2, value)
+                        for value in (b'a', b'b', b'c')
+                    )
+                )
+                await writer.drain()
+                await _read_http1_ws_server_result(reader)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    assert [event['bytes'] for event in observed] == [b'a', b'b', b'c']
