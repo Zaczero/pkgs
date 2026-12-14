@@ -189,12 +189,17 @@ fn http_scope_extensions<'py>(
     py: Python<'py>,
     ctx: &RequestContext,
 ) -> PyResult<Bound<'py, PyDict>> {
+    static BYTE_SPAN: PyOnceLock<Py<PyMappingProxy>> = PyOnceLock::new();
     // Outer dict is per-request (apps may add namespaced keys); inner param
     // mappings are shared read-only proxies. Early hints are advertised on
     // HTTP/2 only (h2corn policy; RFC 8297 permits refraining on HTTP/1.1 for
     // compatibility); zerocopysend is Unix-only.
     let empty = empty_extension_params(py)?;
+    let span = BYTE_SPAN.get_or_try_init(py, || -> PyResult<_> {
+        Ok(PyMappingProxy::try_new(py, dict!(py, { "version" => 1 }).as_any())?.unbind())
+    })?;
     Ok(dict!(py, {
+        "h2corn.http.bytespan" => span.bind(py),
         "http.response.pathsend" => &empty,
         if cfg!(unix) => {
             "http.response.zerocopysend" => &empty,

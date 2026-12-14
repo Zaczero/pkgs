@@ -69,6 +69,11 @@ per-scope place for an application's namespaced key.
 
 ASGI extension keys use dotted names and map to their parameter types.
 
+### `HTTPExtensions["h2corn.http.bytespan"]` { #h2corn.types.HTTPExtensions.h2corn.http.bytespan }
+
+A read-only [`ExtensionParameters`][h2corn.types.ExtensionParameters] mapping with `version: 1`.
+See [Sending part of a bytes object](../asgi.md#sending-part-of-a-bytes-object).
+
 ### `HTTPExtensions["http.response.pathsend"]` { #h2corn.types.HTTPExtensions.http.response.pathsend }
 
 An [`ExtensionParameters`][h2corn.types.ExtensionParameters] mapping; see [Sending a file](../asgi.md#sending-a-file).

@@ -418,6 +418,7 @@ async def test_http_scope_advertises_pathsend_extension() -> None:
         )
 
     expected = {
+        'h2corn.http.bytespan': {'version': 1},
         'http.response.pathsend': {},
         'http.response.early_hint': {},
     }
@@ -451,6 +452,7 @@ async def test_http_scope_advertises_trailer_extension_when_request_accepts_it()
         )
 
     expected = {
+        'h2corn.http.bytespan': {'version': 1},
         'http.response.pathsend': {},
         'http.response.trailers': {},
         'http.response.early_hint': {},
@@ -1303,6 +1305,7 @@ async def test_response_trailers_are_sent_when_request_accepts_them() -> None:
         )
 
     expected = {
+        'h2corn.http.bytespan': {'version': 1},
         'http.response.pathsend': {},
         'http.response.trailers': {},
         'http.response.early_hint': {},
@@ -1335,6 +1338,7 @@ async def test_response_trailers_require_request_te_trailers() -> None:
         )
 
     expected = {
+        'h2corn.http.bytespan': {'version': 1},
         'http.response.pathsend': {},
         'http.response.early_hint': {},
     }
@@ -1754,6 +1758,7 @@ async def test_http_response_pathsend_can_be_followed_by_trailers(
         )
 
     expected = {
+        'h2corn.http.bytespan': {'version': 1},
         'http.response.pathsend': {},
         'http.response.trailers': {},
         'http.response.early_hint': {},

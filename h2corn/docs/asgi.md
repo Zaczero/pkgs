@@ -15,6 +15,7 @@ Advertised under `scope["extensions"]`:
 
 | Extension | Scope | Offered when |
 | --------- | ----- | ------------ |
+| [`h2corn.http.bytespan`](api/scopes.md#h2corn.types.HTTPExtensions.h2corn.http.bytespan) | HTTP | Always |
 | [`http.response.pathsend`](api/scopes.md#h2corn.types.HTTPExtensions.http.response.pathsend) | HTTP | Always |
 | [`http.response.zerocopysend`](api/scopes.md#h2corn.types.HTTPExtensions.http.response.zerocopysend) | HTTP | Unix only |
 | [`http.response.trailers`](api/scopes.md#h2corn.types.HTTPExtensions.http.response.trailers) | HTTP | The client sent `TE: trailers` |
@@ -25,6 +26,35 @@ Advertised under `scope["extensions"]`:
 
 The `tls` entry carries the negotiated connection parameters, including any client certificate —
 see [Direct TLS](guide/tls.md#reading-the-connection-from-an-application).
+
+## Sending part of a bytes object
+
+After `http.response.start`, send a span instead of allocating a Python slice:
+
+```python title="partial application fragment"
+async def send_part(scope, send, data: bytes, start: int, count: int):
+    name = "h2corn.http.bytespan"
+    if scope.get("extensions", {}).get(name, {}).get("version") == 1:
+        await send({"type": name, "body": data, "offset": start, "count": count})
+    else:
+        await send({"type": "http.response.body", "body": data[start:start + count]})
+```
+
+`body` must be immutable `bytes`, not a mutable buffer or view. Both byte
+positions (`offset` and `count`) must be nonnegative integers. The entire
+interval must fit; it is never clipped. As with `http.response.body`, set
+`more_body=True` to continue. For multipart ranges, interleave spans with
+ordinary body events carrying your boundaries and headers. Content length
+and flow control count the selected bytes, not the backing storage.
+
+Each nonempty span pins its **whole** bytes object, potentially beyond
+`await send()`, until written or discarded (including on disconnect).
+Admission charges the whole owner against the response byte budget for
+**each** queued span. A canceled send does not retract data already accepted.
+For short pieces of a much larger, otherwise disposable object, consider a
+slice instead. This avoids copying at the Python boundary, not necessarily
+in TLS or the transport. Middleware that handles only standard body events
+should remove the capability from the downstream scope.
 
 ## Sending a file
 

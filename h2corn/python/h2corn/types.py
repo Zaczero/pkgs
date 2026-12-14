@@ -79,6 +79,7 @@ class DrainExtension(TypedDict):
 HTTPExtensions = TypedDict(
     'HTTPExtensions',
     {
+        'h2corn.http.bytespan': NotRequired[ExtensionParameters],
         'http.response.pathsend': ExtensionParameters,
         # Unix only: the descriptor handling it needs has no Windows
         # equivalent, so the key is absent there rather than advertising a
@@ -262,6 +263,21 @@ class HTTPResponseBody(TypedDict):
     more_body: NotRequired[bool]
 
 
+class HTTPResponseByteSpan(TypedDict):
+    """One body segment backed by immutable bytes (`h2corn.http.bytespan` v1).
+
+    Send exactly `count` bytes starting at `offset`. The whole owner is
+    retained and charged against the queue budget, even for a short segment.
+    Set `more_body` for another segment, file or ordinary body event.
+    """
+
+    type: Literal['h2corn.http.bytespan']
+    body: bytes
+    offset: int
+    count: int
+    more_body: NotRequired[bool]
+
+
 class HTTPResponseTrailers(TypedDict):
     """An HTTP response-trailers event in [`SendMessage`][h2corn.types.SendMessage]."""
 
@@ -395,6 +411,7 @@ class LifespanShutdownFailed(TypedDict):
 SendMessage = (
     HTTPResponseStart
     | HTTPResponseBody
+    | HTTPResponseByteSpan
     | HTTPResponseTrailers
     | HTTPResponsePathsend
     | HTTPResponseZeroCopySend
@@ -456,6 +473,7 @@ __all__ = (
     'HTTPExtensions',
     'HTTPRequest',
     'HTTPResponseBody',
+    'HTTPResponseByteSpan',
     'HTTPResponseEarlyHint',
     'HTTPResponsePathsend',
     'HTTPResponseStart',

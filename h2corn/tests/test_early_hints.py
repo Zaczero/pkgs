@@ -171,7 +171,7 @@ async def test_the_extension_is_not_offered_on_http1() -> None:
             request=b'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n',
         )
 
-    expected = ['http.response.pathsend']
+    expected = ['h2corn.http.bytespan', 'http.response.pathsend']
     if sys.platform != 'win32':
         expected.append('http.response.zerocopysend')
     assert seen == [expected]

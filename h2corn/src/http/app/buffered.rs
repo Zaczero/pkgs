@@ -100,7 +100,7 @@ impl HttpSendPhase {
                 expects_trailers,
                 sent: Some(
                     self.prior_bytes()
-                        .saturating_add(u32::try_from(body.len()).unwrap_or(u32::MAX)),
+                        .saturating_add(u32::try_from(body.retained_len()).unwrap_or(u32::MAX)),
                 ),
             },
             #[cfg(unix)]
@@ -792,7 +792,7 @@ const fn terminal_or_trailers(expects_trailers: bool) -> HttpSendPhase {
 /// otherwise be nearly free.
 pub(crate) fn outbound_charge(event: &HttpOutboundEvent) -> Option<usize> {
     match event {
-        HttpOutboundEvent::Body { body, .. } => Some(body.len()),
+        HttpOutboundEvent::Body { body, .. } => Some(body.retained_len()),
         #[cfg(unix)]
         HttpOutboundEvent::ZeroCopySend { len, .. } => {
             Some((*len).max(QUEUED_FILE_SEGMENT_MIN_CHARGE))

@@ -355,6 +355,7 @@ def test_published_typeddicts_have_the_declared_shape() -> None:
     assert DrainExtension.__required_keys__ == {'wait'}
     assert HTTPExtensions.__required_keys__ == {'http.response.pathsend'}
     assert HTTPExtensions.__optional_keys__ == {
+        'h2corn.http.bytespan',
         # Unix only, so the key is absent on Windows -- see `_types.py`.
         'http.response.zerocopysend',
         'http.response.trailers',

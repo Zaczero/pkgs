@@ -103,6 +103,7 @@ pub(crate) enum AsgiContainer {
     Message,
     HttpResponseStart,
     HttpResponseBody,
+    HttpResponseByteSpan,
     HttpResponsePathsend,
     #[cfg(unix)]
     HttpResponseZeroCopySend,
@@ -121,6 +122,7 @@ impl fmt::Display for AsgiContainer {
             Self::Message => "ASGI message",
             Self::HttpResponseStart => "http.response.start",
             Self::HttpResponseBody => "http.response.body",
+            Self::HttpResponseByteSpan => "h2corn.http.bytespan",
             Self::HttpResponsePathsend => "http.response.pathsend",
             #[cfg(unix)]
             Self::HttpResponseZeroCopySend => "http.response.zerocopysend",
@@ -450,6 +452,8 @@ pub(crate) enum HttpResponseError {
     TrailersNotAdvertised,
     #[error("http.response.body received before response start")]
     BodyBeforeStart,
+    #[error("h2corn.http.bytespan offset + count exceeds the body length")]
+    ByteSpanOutOfBounds,
     #[error("http.response.pathsend received before response start")]
     PathsendBeforeStart,
     #[error("http.response.pathsend must not be mixed with http.response.body")]

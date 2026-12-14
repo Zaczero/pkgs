@@ -57,6 +57,7 @@ where
         ) => PyValueError::new_err(err.to_string()),
         ErrorKind::HttpResponse(
             err @ (HttpResponseError::InvalidResponseHeaderName
+            | HttpResponseError::ByteSpanOutOfBounds
             | HttpResponseError::InvalidResponseHeaderValue
             | HttpResponseError::InvalidResponseTrailerField
             | HttpResponseError::StatusMustBeThreeDigitCode { .. }

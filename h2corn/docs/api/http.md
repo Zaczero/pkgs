@@ -27,6 +27,10 @@ response events exchanged with an ASGI application.
     options:
       show_signature: false
 
+::: h2corn.types.HTTPResponseByteSpan
+    options:
+      show_signature: false
+
 ::: h2corn.types.HTTPResponseTrailers
     options:
       show_signature: false

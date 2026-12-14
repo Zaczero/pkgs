@@ -158,6 +158,7 @@ asgi_outbound_types! {
     HttpOutboundType, AsgiChannel::Http, interned_http_outbound_type, http_outbound_type {
         Start => "http.response.start",
         Body => "http.response.body",
+        ByteSpan => "h2corn.http.bytespan",
         Pathsend => "http.response.pathsend",
         #[cfg(unix)]
         ZeroCopySend => "http.response.zerocopysend",
@@ -298,10 +299,27 @@ impl WebSocketOutboundEvent {
 pub(crate) enum PayloadBytes {
     Rust(Bytes),
     Python(PyBackedBytes),
+    Span(Box<ByteSpan>),
     Text(PyBackedStr),
 }
 
+/// A checked interval of immutable bytes. Box only the uncommon span so it
+/// does not enlarge every response event and WebSocket frame.
+#[derive(Debug)]
+pub(crate) struct ByteSpan {
+    owner: PyBackedBytes,
+    range: std::ops::Range<usize>,
+}
+
 impl PayloadBytes {
+    /// Even a tiny slice pins the entire owner until the writer drops it.
+    pub(crate) fn retained_len(&self) -> usize {
+        match self {
+            Self::Span(span) => span.owner.len(),
+            Self::Rust(_) | Self::Python(_) | Self::Text(_) => self.len(),
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.as_slice().len()
     }
@@ -314,6 +332,10 @@ impl PayloadBytes {
         match self {
             Self::Rust(bytes) => bytes.as_ref(),
             Self::Python(bytes) => bytes.as_ref(),
+            Self::Span(span) => span
+                .owner
+                .get(span.range.clone())
+                .expect("span was checked against immutable bytes"),
             Self::Text(text) => text.as_bytes(),
         }
     }
@@ -363,9 +385,7 @@ impl<'py> AsgiMessage<'py> {
     asgi_item!(path_item, "path");
     #[cfg(unix)]
     asgi_item!(file_item, "file");
-    #[cfg(unix)]
     asgi_item!(offset_item, "offset");
-    #[cfg(unix)]
     asgi_item!(count_item, "count");
     asgi_item!(links_item, "links");
     asgi_item!(more_trailers_item, "more_trailers");
@@ -475,6 +495,32 @@ impl<'py> AsgiMessage<'py> {
 
     fn body_or_empty(&self, container: AsgiContainer) -> Result<PayloadBytes, H2CornError> {
         Self::payload_bytes_or_empty(container, "body", self.body_item()?)
+    }
+
+    fn byte_span(&self, container: AsgiContainer) -> Result<PayloadBytes, H2CornError> {
+        let body = Self::require(container, "body", self.body_item()?)?;
+        let bytes = cast_exact_first::<PyBytes>(&body)
+            .map_err(|_| field_type_error(container, "body", "bytes", &body))?;
+        let offset = Self::require(container, "offset", self.offset_item()?)?;
+        let count = Self::require(container, "count", self.count_item()?)?;
+        let start = extract_unsigned(container, "offset", &offset)?;
+        let len = extract_unsigned(container, "count", &count)?;
+        let end = start
+            .checked_add(len)
+            .filter(|&end| end <= bytes.as_bytes().len() as u64)
+            .ok_or(HttpResponseError::ByteSpanOutOfBounds)?;
+        if len == 0 {
+            return Ok(Bytes::new().into());
+        }
+        let owner = PyBackedBytes::from(bytes.to_owned());
+        if len == owner.len() as u64 {
+            return Ok(owner.into());
+        }
+        // Both indices fit usize because the end fits the backing slice.
+        Ok(PayloadBytes::Span(Box::new(ByteSpan {
+            owner,
+            range: start as usize..end as usize,
+        })))
     }
 
     fn more_body_flag(&self, container: AsgiContainer) -> Result<bool, H2CornError> {
@@ -1453,7 +1499,6 @@ fn extract_backed_str(
 /// nonsensical range. The range is named in the message: a Python integer of
 /// 2^64 is both an int and non-negative, so reporting it as neither would send
 /// the caller looking for the wrong mistake.
-#[cfg(unix)]
 fn extract_unsigned(
     container: AsgiContainer,
     field: &'static str,
@@ -1578,6 +1623,12 @@ pub(crate) fn parse_http_outbound_event(
         HttpOutboundType::Body => {
             let body = message.body_or_empty(AsgiContainer::HttpResponseBody)?;
             let more_body = message.more_body_flag(AsgiContainer::HttpResponseBody)?;
+            Ok(HttpOutboundEvent::Body { body, more_body })
+        },
+        HttpOutboundType::ByteSpan => {
+            let container = AsgiContainer::HttpResponseByteSpan;
+            let body = message.byte_span(container)?;
+            let more_body = message.more_body_flag(container)?;
             Ok(HttpOutboundEvent::Body { body, more_body })
         },
         HttpOutboundType::EarlyHint => Ok(HttpOutboundEvent::EarlyHint(
