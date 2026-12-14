@@ -392,6 +392,11 @@ impl SquaredDistanceKey {
     ) -> Result<bool> {
         debug_assert!(cutoff.is_finite() && cutoff >= 0.0);
         debug_assert!(scale.is_finite() && scale > 0.0);
+        // In native units the existing distance filter can decide disjoint
+        // intervals. Don't round cutoff / scale to force that path otherwise.
+        if scale.to_bits() == 1.0_f64.to_bits() {
+            return self.within_distance(cutoff);
+        }
         let squared = self.witness.squared()?;
         let factor = ExactDyadic::from_f64(scale);
         let threshold = ExactDyadic::from_f64(cutoff);

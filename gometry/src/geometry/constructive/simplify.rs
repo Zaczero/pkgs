@@ -670,7 +670,9 @@ fn affine_window_score(
         end: points.point_at(after).xy(),
     };
     let window = || original_span_window(before, after, points.coord_count());
-    for index in window().chain(std::iter::once(after)) {
+    // Both chord endpoints have zero deviation. The original window is
+    // half-open even across a ring closure; keep every interior source row.
+    for index in window().skip(1) {
         if !point_segment_exact_distance_key(points.point_at(index).xy(), target)
             .within_scaled_distance(tolerance, scale)?
         {
@@ -1685,6 +1687,23 @@ mod keep_identity_tests {
         assert_eq!(out.ring_interior(0), surface.then_some(SurfaceSide::Right));
         assert_eq!(out.ring_interior(1), surface.then_some(SurfaceSide::Left));
         assert_eq!(out.ring_interior(2), surface.then_some(SurfaceSide::Right));
+    }
+
+    #[test]
+    fn guarded_dp_wraps_at_the_exact_closed_cutoff() {
+        // Across closure the only interior vertex is row zero. Its projection
+        // onto (0,0)..(6,8) is exactly five units away at y=1. One step down
+        // puts it outside even though the distance still rounds to five.
+        let score = |y, scale, tolerance| {
+            let points =
+                CoordSeq::try_from_vecs(vec![7.0, 6.0, 0.0, 7.0], vec![y, 8.0, 0.0, y], None, None)
+                    .unwrap();
+            super::affine_window_score(&points, 2, 1, tolerance, scale).unwrap()
+        };
+        for (scale, tolerance) in [(1.0, 5.0), (2.0, 10.0)] {
+            assert_eq!(score(1.0, scale, tolerance), Some(2.0));
+            assert_eq!(score(1.0_f64.next_down(), scale, tolerance), None);
+        }
     }
 
     #[test]
