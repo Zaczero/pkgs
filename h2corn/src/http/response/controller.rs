@@ -503,31 +503,32 @@ impl ResponseController {
 
     /// Handle an RFC 8297 `http.response.early_hint` event.
     ///
-    /// Emitting a hint does not commit `FinalResponseStatus`. Errors before
-    /// `http.response.start`; ignored once final headers are committed without
-    /// aborting the response.
+    /// ASGI permits hints before `http.response.start`. Also accept them after
+    /// start while final headers are still buffered. A hint does not advance
+    /// the response state or commit a final status.
     pub(crate) fn handle_early_hint(
         &self,
         actions: &mut actions::ResponseActions,
         links: http::types::EarlyHintLinks,
-    ) -> Result<(), error::H2CornError> {
+    ) {
         match &self.state {
-            ResponseState::WaitingForStart => {
-                Err(error::HttpResponseError::EarlyHintBeforeStart.into_error())
+            ResponseState::WaitingForStart
+            | ResponseState::Started(StartedResponse {
+                phase: StartedPhase::Unsent { .. } | StartedPhase::Suppressing { .. },
+                ..
+            }) => {
+                actions.push(actions::ResponseAction::EarlyHint(links));
             },
-            ResponseState::Started(started) => match started.phase {
-                StartedPhase::Unsent { .. } | StartedPhase::Suppressing { .. } => {
-                    actions.push(actions::ResponseAction::EarlyHint(links));
-                    Ok(())
-                },
-                StartedPhase::Streaming { .. } => Ok(()),
-            },
-            // Final HEADERS are already committed; RFC 9113 §8.1 forbids another
-            // interim HEADERS block and ASGI permits ignoring late hints.
-            ResponseState::WaitingForTrailers { .. }
+            // Once final HEADERS are committed, RFC 9113 §8.1 forbids further
+            // interim HEADERS blocks. Drop the hint without aborting the response.
+            ResponseState::Started(StartedResponse {
+                phase: StartedPhase::Streaming { .. },
+                ..
+            })
+            | ResponseState::WaitingForTrailers { .. }
             | ResponseState::DiscardingTrailers
             | ResponseState::Complete
-            | ResponseState::Aborted => Ok(()),
+            | ResponseState::Aborted => {},
         }
     }
 
@@ -707,7 +708,8 @@ mod tests {
         actions.clear();
         match event {
             bridge::HttpOutboundEvent::EarlyHint(links) => {
-                controller.handle_early_hint(actions, links).map(|()| false)
+                controller.handle_early_hint(actions, links);
+                Ok(false)
             },
             bridge::HttpOutboundEvent::Start {
                 status,

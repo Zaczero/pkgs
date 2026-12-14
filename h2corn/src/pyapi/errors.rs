@@ -81,7 +81,6 @@ where
             | HttpResponseError::PathsendBeforeStart
             | HttpResponseError::PathsendMixedWithBody
             | HttpResponseError::TrailersBeforeBodyCompleted
-            | HttpResponseError::EarlyHintBeforeStart
             | HttpResponseError::AppReturnedWithoutStartingResponse
             | HttpResponseError::AppReturnedWithoutCompletingResponse),
         ) => PyRuntimeError::new_err(err.to_string()),
@@ -218,7 +217,7 @@ mod tests {
                 WebSocketError::AppEndedBeforeHandshake.into(),
                 HttpResponseError::StartAlreadyReceived.into(),
                 HttpResponseError::TrailersNotAdvertised.into(),
-                HttpResponseError::EarlyHintBeforeStart.into(),
+                HttpResponseError::BodyBeforeStart.into(),
             ];
             for error in runtime_errors {
                 let rendered = error.to_string();

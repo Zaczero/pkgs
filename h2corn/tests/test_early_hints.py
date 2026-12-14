@@ -40,7 +40,7 @@ def _headers(event: ExchangeEvent) -> list[tuple[bytes, bytes]]:
     return payload
 
 
-async def _h2_exchange(app, path: bytes = b'/'):
+async def _h2_exchange(app, *, hint_received: asyncio.Event | None = None):
     """Drive one H2 request, returning every interim and final event in order."""
     async with running_server(app, Config(port=0, lifespan='off')) as server:
         reader, writer, conn, authority = await open_h2_connection(
@@ -53,7 +53,7 @@ async def _h2_exchange(app, path: bytes = b'/'):
                 (b':method', b'GET'),
                 (b':scheme', b'http'),
                 (b':authority', authority),
-                (b':path', path),
+                (b':path', b'/'),
             ],
             end_stream=True,
         )
@@ -66,11 +66,12 @@ async def _h2_exchange(app, path: bytes = b'/'):
         try:
             while not ended:
                 data = await asyncio.wait_for(reader.read(65535), timeout=5)
-                if not data:
-                    break
+                assert data, 'connection closed before the response stream ended'
                 for event in conn.receive_data(data):
                     if isinstance(event, h2.events.InformationalResponseReceived):
                         events.append(('interim', list(event.headers)))
+                        if hint_received is not None:
+                            hint_received.set()
                     elif isinstance(event, h2.events.ResponseReceived):
                         events.append(('final', dict(event.headers)[b':status']))
                     elif isinstance(event, h2.events.DataReceived):
@@ -177,25 +178,32 @@ async def test_the_extension_is_not_offered_on_http1() -> None:
     assert seen == [expected]
 
 
-async def test_a_hint_before_start_is_an_application_error() -> None:
-    """ASGI places the hint after `http.response.start`, and that is enforced.
-
-    The window is asymmetric on purpose: before start nothing is committed, so
-    an error points at a fixable ordering mistake, whereas a hint after the
-    final headers is ignored because the wire cannot carry another block. The
-    rule costs nothing -- `http.response.start` writes no bytes, so a hint sent
-    immediately after it still reaches the peer ahead of the response.
-    """
+@pytest.mark.parametrize('app_fails', [False, True], ids=['success', 'app_error'])
+async def test_hints_before_start_reach_the_client(app_fails: bool) -> None:
+    hint_received = asyncio.Event()
 
     async def app(scope, receive, send):
-        await send({'type': 'http.response.early_hint', 'links': LINKS})
+        assert 'http.response.early_hint' in scope['extensions']
+        # Neither starting a response nor failing the app can flush the hints:
+        # only receipt by the client releases each wait.
+        for link in LINKS:
+            hint_received.clear()
+            await send({'type': 'http.response.early_hint', 'links': [link]})
+            await hint_received.wait()
+        if app_fails:
+            msg = 'application failed before response start'
+            raise RuntimeError(msg)
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
-        await send({'type': 'http.response.body', 'body': b''})
+        await send({'type': 'http.response.body', 'body': b'done'})
 
-    events, _ = await _h2_exchange(app)
+    events, body = await _h2_exchange(app, hint_received=hint_received)
 
-    assert [kind for kind, _ in events] == ['final']
-    assert events[0][1] == b'500'
+    assert events[:2] == [
+        ('interim', [(b':status', b'103'), (b'link', link)]) for link in LINKS
+    ]
+    assert events[2:] == [('final', b'500' if app_fails else b'200')]
+    if not app_fails:
+        assert body == b'done'
 
 
 async def test_response_start_with_103_is_still_rejected() -> None:

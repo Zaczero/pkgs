@@ -502,10 +502,6 @@ pub(crate) enum HttpResponseError {
         container: AsgiContainer,
         status: u16,
     },
-    #[error(
-        "http.response.early_hint must follow http.response.start; an early hint precedes the final response but not the response itself"
-    )]
-    EarlyHintBeforeStart,
     #[error("streamed response body exceeds its declared content-length")]
     StreamedBodyExceedsContentLength,
     #[error("streamed response body does not match its declared content-length")]

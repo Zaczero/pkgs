@@ -137,9 +137,10 @@ fn handle_http_event_sync(
                 more_body,
             )
             .map(|()| HttpEventEffect::None),
-        bridge::HttpOutboundEvent::EarlyHint(links) => controller
-            .handle_early_hint(actions, links)
-            .map(|()| HttpEventEffect::None),
+        bridge::HttpOutboundEvent::EarlyHint(links) => {
+            controller.handle_early_hint(actions, links);
+            Ok(HttpEventEffect::None)
+        },
         bridge::HttpOutboundEvent::PathSend { path } => Ok(HttpEventEffect::PathSend(path)),
         // The descriptor was already duplicated and measured while parsing, so
         // unlike pathsend there is no path to open and nothing to defer.

@@ -92,7 +92,12 @@ An [`ExtensionParameters`][h2corn.types.ExtensionParameters] mapping; see [ASGI 
 
 ### `HTTPExtensions["http.response.early_hint"]` { #h2corn.types.HTTPExtensions.http.response.early_hint }
 
-An [`ExtensionParameters`][h2corn.types.ExtensionParameters] mapping; see [ASGI extensions](../asgi.md#extensions).
+Advertised only on HTTP/2. If this key is present, the application may send one
+or more [`HTTPResponseEarlyHint`][h2corn.types.HTTPResponseEarlyHint] events
+before `http.response.start`. Each sends a separate `103 Early Hints` response;
+the application must still send a final response. h2corn also accepts hints
+after `http.response.start` until the final headers are committed, and drops
+later hints without interrupting the response.
 
 ### `HTTPExtensions["tls"]` { #h2corn.types.HTTPExtensions.tls }
 

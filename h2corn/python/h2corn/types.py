@@ -364,10 +364,10 @@ class HTTPResponseZeroCopySend(TypedDict):
 class HTTPResponseEarlyHint(TypedDict):
     """An RFC 8297 `103 Early Hints` interim response in [`SendMessage`][h2corn.types.SendMessage].
 
-    Sent after `http.response.start` and before the first body message commits
-    final headers (ignored afterwards). Each value becomes one `link` field;
-    ordering and duplicates are preserved. Offered only on HTTP/2 — check
-    `scope["extensions"]`.
+    Send one or more before `http.response.start`. h2corn also accepts hints
+    after start while the final headers are not yet committed; later hints are
+    ignored. Each value becomes one `link` field, preserving order and
+    duplicates. Offered only on HTTP/2 — check `scope["extensions"]`.
     """
 
     type: Literal['http.response.early_hint']
