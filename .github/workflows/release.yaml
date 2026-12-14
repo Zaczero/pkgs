@@ -73,6 +73,10 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Check release notes before bumping the version
+        if: steps.tag.outputs.exists == 'false'
+        run: python3 .github/scripts/package_version.py check-changelog "$PACKAGE" "$VERSION"
+
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         if: steps.tag.outputs.exists == 'false'
         with:

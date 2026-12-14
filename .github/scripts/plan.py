@@ -44,7 +44,11 @@ from ci_lib import (
     submodule_consumers,
     write_outputs,
 )
-from package_version import require_release_package
+from package_version import (
+    changelog_releases,
+    require_changelog_entry,
+    require_release_package,
+)
 
 VERSION_RE = re.compile(
     r"""
@@ -871,8 +875,6 @@ def _resolve_ci_selection() -> tuple[list[str], bool, bool, bool, str]:
     """Resolve (selected_packages, lint_python, lint_rust, check_tooling, release_pkg)."""
     ref = os.environ.get('GITHUB_REF', '')
     event_name = os.environ.get('EVENT_NAME', '')
-    all_test = list_packages('test')
-
     if ref.startswith('refs/tags/'):
         tag = ref.removeprefix('refs/tags/')
         if '/' not in tag:
@@ -885,9 +887,11 @@ def _resolve_ci_selection() -> tuple[list[str], bool, bool, bool, str]:
                 f'version mismatch for {package}: '
                 f'expected {version}, got {info["version"]}'
             )
+        require_changelog_entry(package, version)
         lint_rust = (Path(package) / 'Cargo.toml').is_file()
         return [package], True, lint_rust, True, package
 
+    all_test = list_packages('test')
     if event_name == 'workflow_dispatch':
         dispatch_pkg = os.environ.get('DISPATCH_PACKAGE', '').strip()
         if dispatch_pkg:
@@ -912,6 +916,8 @@ def _resolve_ci_selection() -> tuple[list[str], bool, bool, bool, str]:
     if changed is None:
         return all_test, True, True, True, ''
 
+    if 'CHANGELOG.md' in changed:
+        changelog_releases()
     flags = classify_paths(changed)
     selected = route_paths(changed)
     return selected, flags['python'], flags['rust'], flags['tooling'], ''

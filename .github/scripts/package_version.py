@@ -20,6 +20,7 @@ from ci_lib import (
 
 __all__ = [
     'VERSION_RE',
+    'changelog_releases',
     'ci_package_sort_key',
     'fail',
     'list_packages',
@@ -27,12 +28,17 @@ __all__ = [
     'package_info',
     'package_path',
     'read_python_version',
+    'require_changelog_entry',
     'require_release_package',
     'validate_version',
     'write_outputs',
 ]
 
 VERSION_RE = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+\Z')
+PACKAGE_RE = re.compile(r'[a-z0-9][a-z0-9-]*')
+PLACEHOLDER_RE = re.compile(
+    r'^(?:todo|tbd|wip|unreleased)\b|^draft(?:\s*[:—]|\s+-|$)', re.IGNORECASE
+)
 
 
 def validate_version(version: str) -> None:
@@ -43,6 +49,116 @@ def validate_version(version: str) -> None:
 def require_release_package(package: str) -> None:
     if package not in list_packages('release'):
         fail(f'{package!r} is not a release package')
+
+
+def changelog_releases() -> set[str]:
+    """Validate the package index and notes, returning the listed 'package X.Y.Z' pairs.
+
+    Only the checked-out changelog is read; retired packages can keep their notes.
+    """
+    path = Path('CHANGELOG.md')
+    if not path.is_file():
+        fail(f'{path} is missing; add release notes before tagging')
+    lines = path.read_text(encoding='utf-8').splitlines()
+    if not lines or lines[0].rstrip() != '# Changelog':
+        fail(f'{path}:1: expected # Changelog')
+
+    releases: set[str] = set()
+    packages: set[str] = set()
+    links: list[tuple[str, str]] = []
+    package = None
+    previous_version = None
+    pending_note = None
+    fence = ''
+    for number, raw in enumerate(lines[1:], 2):
+        # An example must not supply a release heading or stand in for its notes.
+        line = raw.strip()
+        if not line:
+            continue
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = ''
+            continue
+        if match := re.match(r'`{3,}|~{3,}', line):
+            fence = match[0]
+            continue
+        if '<!--' in line:
+            fail(f'{path}:{number}: replace comments with a user-facing change')
+        if raw.startswith(('    ', '\t')):
+            continue
+        if line.startswith('#') and pending_note:
+            fail(f'{path}:{number}: missing release notes for {pending_note}')
+        if line.startswith('## '):
+            if package and previous_version is None:
+                fail(f'{path}:{number}: missing releases for {package}')
+            name = line[3:].strip()
+            if not PACKAGE_RE.fullmatch(name) or PLACEHOLDER_RE.match(name):
+                fail(f'{path}:{number}: expected ## package')
+            if name in packages:
+                fail(f'{path}:{number}: duplicate package {name}')
+            packages.add(name)
+            package = name
+            previous_version = None
+        elif package and line.startswith('### '):
+            entry = ' '.join(line[4:].split())
+            name, _, version = entry.partition(' ')
+            if not VERSION_RE.fullmatch(version):
+                fail(
+                    f'{path}:{number}: expected ### {package} X.Y.Z without dates or drafts'
+                )
+            if name != package:
+                fail(
+                    f'{path}:{number}: release {entry} does not match package {package}'
+                )
+            if entry in releases:
+                fail(f'{path}:{number}: duplicate release {entry}')
+            parsed_version = tuple(map(int, version.split('.')))
+            if previous_version is not None and parsed_version >= previous_version:
+                fail(f'{path}:{number}: list {package} versions newest first')
+            releases.add(entry)
+            previous_version = parsed_version
+            pending_note = entry
+        elif line.startswith('#'):
+            fail(f'{path}:{number}: expected a package or release heading')
+        else:
+            note = re.sub(r'^[-*+]\s+', '', line)
+            if note.startswith('[ ]') or PLACEHOLDER_RE.match(note.strip('*_`~ []')):
+                fail(
+                    f'{path}:{number}: replace the placeholder with a user-facing change'
+                )
+            if not package:
+                links.extend(re.findall(r'\[([^\]]+)\]\(#([^)]+)\)', line))
+            elif previous_version is None:
+                fail(f'{path}:{number}: expected a release heading for {package}')
+            elif not any(c.isalnum() for c in note):
+                fail(f'{path}:{number}: expected a user-facing change')
+            else:
+                pending_note = None
+    if fence:
+        fail(f'{path}:{len(lines)}: unclosed code fence')
+    if pending_note:
+        fail(f'{path}:{len(lines)}: missing release notes for {pending_note}')
+    if previous_version is None:
+        fail(
+            f'{path}:{len(lines)}: missing releases for {package or "the first package"}'
+        )
+    if sorted(links) != [(p, p) for p in sorted(packages)]:
+        fail(f'{path}:2: package index must link once to each package heading')
+    return releases
+
+
+def require_changelog_entry(package: str, version: str) -> None:
+    if f'{package} {version}' not in changelog_releases():
+        fail(
+            f'CHANGELOG.md: add ### {package} {version} under ## {package} '
+            'with its user-facing changes before release'
+        )
+
+
+def command_check_changelog(args: argparse.Namespace) -> None:
+    require_release_package(args.package)
+    validate_version(args.version)
+    require_changelog_entry(args.package, args.version)
 
 
 def set_rust_version(path: Path, version: str) -> None:
@@ -252,6 +368,11 @@ def main() -> None:
     check_parser.add_argument('package')
     check_parser.add_argument('version')
     check_parser.set_defaults(func=command_check)
+
+    notes_parser = subparsers.add_parser('check-changelog')
+    notes_parser.add_argument('package')
+    notes_parser.add_argument('version')
+    notes_parser.set_defaults(func=command_check_changelog)
 
     api_parser = subparsers.add_parser('check-api')
     api_parser.add_argument('package')
