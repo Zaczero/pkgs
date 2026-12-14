@@ -302,10 +302,36 @@ except gm.InvalidGeometryError as e:
 
 ## `__geo_interface__`
 
-gometry geometries implement the `__geo_interface__` protocol, so they interoperate
-with any library that speaks it. [`gm.from_geojson`][gometry.from_geojson] is the
-inverse — it ingests anything exposing that protocol (or a raw GeoJSON-like
-mapping), including GeoJSON features with their properties and IDs.
+Use [`gm.from_geo_interface`][gometry.from_geo_interface] when an external
+object or a Python mapping contains **geometry coordinates in an existing
+coordinate plane**, rather than a GeoJSON document. The reader defaults to
+an unreferenced planar `Space()`. If you know the frame, supply a planar
+`space=`; this assigns the frame without reprojecting or changing the values.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+site = {"type": "Point", "coordinates": (500_000, 5_800_000)}
+point = gm.from_geo_interface(site, space=gm.Space(crs=32632))
+print(point.to_wkt())
+```
+
+The reader takes one geometry, including a nested geometry collection, not
+text, bytes, feature records, or native gometry objects. Geometry type names
+are case-insensitive. Open polygon rings with at least three positions are
+closed by appending their first position; a ring already closed in XY must
+also close in Z, if present. Coordinates need not be WGS 84 longitude and
+latitude. A `bbox` does not affect the resulting geometry; a `crs` key, even
+on a collection member, is rejected rather than inferred or overwritten.
+Malformed geometry mappings raise `ParseError` with `format="geo_interface"`
+and a `path` locating the error within the mapping.
+
+Use [`gm.from_geojson`][gometry.from_geojson] instead to read the GeoJSON wire
+format or preserve feature properties and IDs. It also accepts Python
+mappings and `__geo_interface__` providers, but applies GeoJSON validation.
+Gometry's `__geo_interface__` **output** still follows the same restrictions
+as `to_geojson()`; importing projected coordinates does not make them
+writable as GeoJSON.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -322,9 +348,7 @@ feature = gm.from_geojson(
 print("round-trip:", back.to_wkt(), "| Feature:", feature.geometry.to_wkt())
 ```
 
-[`gm.from_geojson`][gometry.from_geojson] is the one entry point for everything
-GeoJSON-shaped: JSON strings, mappings, Features, FeatureCollections, and any object
-exposing `__geo_interface__`. GeoJSON is WGS 84 lon/lat by specification
+GeoJSON is WGS 84 lon/lat by specification
 ([RFC 7946](https://www.rfc-editor.org/info/rfc7946) / OGC:CRS84), so decoded
 geometry declares `OGC:CRS84` by default (matching GeoParquet); pass
 `crs=4326` for EPSG:4326, `crs=None` to opt out, or `crs=4979` for a

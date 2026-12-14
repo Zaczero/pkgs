@@ -222,6 +222,26 @@ def test_to_geojson_and_geo_interface_reject_unrepresentable_states(
         _ = geometry.__geo_interface__
 
 
+@pytest.mark.parametrize(
+    ('kind', 'wkt'),
+    [
+        ('MultiPoint', 'MULTIPOINT (EMPTY, (0 0))'),
+        ('MultiLineString', 'MULTILINESTRING ((0 0,1 1),EMPTY)'),
+        ('MultiPolygon', 'MULTIPOLYGON (EMPTY, ((0 0,1 0,0 1,0 0)))'),
+    ],
+)
+def test_empty_member_diagnostic_names_the_unrepresentable_slot(
+    kind: str, wkt: str
+) -> None:
+    direct = gm.from_wkt(wkt)
+    for geometry in (direct, gm.GeometryCollection([direct])):
+        assert geometry.coordinate_axes == 'XY'
+        with pytest.raises(gm.InvalidGeometryError, match=f'empty {kind} member.*WKB'):
+            geometry.to_geojson()
+        with pytest.raises(gm.InvalidGeometryError, match=f'empty {kind} member.*WKB'):
+            _ = geometry.__geo_interface__
+
+
 def test_geojson_rejects_nonplanar_curve_models() -> None:
     crossing = gm.from_wkt(
         'LINESTRING (170 0, -170 0)',

@@ -920,12 +920,13 @@ mod wkt;
 #[cfg(test)]
 pub(crate) use geojson::parse_geojson;
 pub(crate) use geojson::{
-    DefiningMembers, GEOJSON_M_ERROR, GeoJsonCrs, GeoJsonMemberKind, GeometrySink,
+    DefiningMembers, GEOJSON_M_ERROR, GeoJsonCrs, GeoJsonMemberKind, GeometrySink, JsonPath,
     LegacyGeoJsonCrsPolicy, emit_geojson, geojson_domain_for_shape, geojson_domain_for_space,
-    parse_geojson_at, reject_rfc7946_cross_type_members, reject_rfc7946_value_object,
-    to_geojson_feature_geometry, to_geojson_string, to_geojson_string_for_space,
-    validate_geojson_bbox, validate_geojson_bbox_member, validate_geojson_feature_id,
-    validate_geojson_feature_members, validate_geojson_feature_properties, write_json_python_float,
+    inexact_coordinate, parse_geo_interface, parse_geojson_at, reject_rfc7946_cross_type_members,
+    reject_rfc7946_value_object, to_geojson_feature_geometry, to_geojson_string,
+    to_geojson_string_for_space, validate_geojson_bbox, validate_geojson_bbox_member,
+    validate_geojson_feature_id, validate_geojson_feature_members,
+    validate_geojson_feature_properties, write_json_python_float,
 };
 #[expect(
     unused_imports,

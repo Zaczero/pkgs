@@ -946,6 +946,7 @@ def test_public_all_exports_every_curated_facade_symbol() -> None:
         'frechet_distance',
         'from_arrow',
         'from_arrow_batches',
+        'from_geo_interface',
         'from_geojson',
         'from_geopandas',
         'from_geoparquet',

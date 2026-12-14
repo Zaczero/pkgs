@@ -100,7 +100,7 @@ create_exception!(
     gometry,
     ParseError,
     GeometryError,
-    "Serialized, grid-cell, or point-code input is malformed."
+    "Serialized, mapping, grid-cell, or point-code input is malformed."
 );
 create_exception!(
     gometry,

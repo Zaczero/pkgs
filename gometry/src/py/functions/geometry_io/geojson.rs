@@ -4,7 +4,9 @@ use std::fmt;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyString,
+};
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -204,6 +206,97 @@ pub(crate) fn from_geojson(
     require_geojson_crs(crs.as_ref().map(Crs::as_str))?;
     guard_epoch_frame(parsed_epoch, crs.as_ref())?;
     parse_features_input(py, data, crs, parsed_epoch, as_features)
+}
+
+/// Import one geometry from a Python mapping or external ``__geo_interface__``.
+///
+/// Coordinates are interpreted literally in a planar space. Unlike
+/// ``from_geojson``, this reader does not apply WGS 84 longitude or latitude
+/// bounds. Geometry type names are case-insensitive, and open polygon rings
+/// with at least three positions are closed by appending the first position.
+/// A ring already closed in XY must also close in Z, if present.
+///
+/// Parameters
+/// ----------
+/// value : mapping or SupportsGeoInterface
+///     A geometry mapping of lists or tuples, or an external object whose
+///     ``__geo_interface__`` gives such a mapping. Features, serialized data,
+///     and native gometry values are not accepted. ``bbox`` and other foreign
+///     metadata do not affect the geometry; a ``crs`` member is rejected.
+/// space : Space, optional
+///     Planar space to assign without changing any coordinates. The default
+///     is an unreferenced planar space.
+///
+/// Returns
+/// -------
+/// Geometry
+///     The decoded geometry, including typed empty shapes.
+///
+/// Raises
+/// ------
+/// TypeError
+///     If the input carrier is not a geometry mapping or provider, or if
+///     ``space`` has a non-Planar geometry model.
+/// ParseError
+///     If the mapping has malformed geometry, non-finite coordinates,
+///     non-exact binary64 integer coordinates, or axes other than uniform
+///     XY or XYZ within each geometry. Individual GeometryCollection members
+///     may have different axes. ``format`` is ``"geo_interface"`` and
+///     ``path`` identifies the offending member or coordinate.
+///
+/// See Also
+/// --------
+/// from_geojson : Import RFC 7946 geometry or features.
+///
+/// Examples
+/// --------
+/// >>> import gometry as gm
+/// >>> point = gm.from_geo_interface(
+/// ...     {"type": "Point", "coordinates": (500_000, 5_800_000)},
+/// ...     space=gm.Space(crs=32632),
+/// ... )
+/// >>> point.to_wkt()
+/// 'POINT (500000 5800000)'
+#[pyfunction]
+#[pyo3(signature = (value, *, space = None))]
+pub(crate) fn from_geo_interface(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+    space: Option<&PySpace>,
+) -> PyResult<Py<PyAny>> {
+    let space = space.map_or_else(Space::default, |space| space.value.clone());
+    if space.model() != GeometryModel::Planar {
+        return Err(PyTypeError::new_err(
+            "from_geo_interface requires a Planar space",
+        ));
+    }
+    let carrier_error = || {
+        PyTypeError::new_err(
+            "from_geo_interface expects a geometry mapping or external __geo_interface__ provider",
+        )
+    };
+    if exact_geometry(value).is_some()
+        || exact_geometry_array(value).is_some()
+        || value.is_instance_of::<PyString>()
+        || value.is_instance_of::<PyBytes>()
+        || value.is_instance_of::<PyByteArray>()
+        || value.is_instance_of::<PyMemoryView>()
+    {
+        return Err(carrier_error());
+    }
+    if value.is_instance(support::feature_type(py)?)?
+        || value.is_instance(support::features_type(py)?)?
+    {
+        return Err(carrier_error());
+    }
+    let interface = value.getattr_opt(pyo3::intern!(py, "__geo_interface__"))?;
+    let mapping =
+        mapping_as_dict(interface.as_ref().unwrap_or(value))?.ok_or_else(carrier_error)?;
+    let projected = support::project_geo_interface(&mapping)?;
+    let shape = py.detach(|| io::parse_geo_interface(&projected))?;
+    Ok(Typed(PyGeometry::with_frame(shape, space))
+        .into_pyobject(py)?
+        .unbind())
 }
 
 fn parse_features_input(

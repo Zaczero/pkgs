@@ -2833,6 +2833,7 @@ ParseFormat: TypeAlias = Literal[
     'wkt',
     'wkb',
     'geojson',
+    'geo_interface',
     'geoarrow',
     'geoparquet',
     'mvt',

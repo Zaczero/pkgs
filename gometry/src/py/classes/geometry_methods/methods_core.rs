@@ -408,6 +408,11 @@ impl PyGeometry {
     }
     /// Whether a geographic geometry crosses the antimeridian.
     ///
+    /// Tests the paths represented in the current Space, not the size of the
+    /// longitude jumps in the input. In EPSG:4326 a segment from 170° to -170°
+    /// passes through Greenwich in Planar Space and crosses the antimeridian
+    /// in Chart Space.
+    ///
     /// Returns
     /// -------
     /// bool
@@ -415,13 +420,23 @@ impl PyGeometry {
     /// Raises
     /// ------
     /// CRSError
-    ///     If the CRS is projected (a geographic CRS or CRS-free lon/lat is
-    ///     required).
+    ///     If the CRS is missing or is not geographic.
     #[getter]
     pub fn crosses_antimeridian(&self, py: Python<'_>) -> PyResult<bool> {
         unary::crosses_antimeridian_scalar(py, self)
     }
 
+    /// GeoJSON-like mapping for the ``__geo_interface__`` protocol.
+    ///
+    /// Planar paths are exported as stored, without inferring antimeridian
+    /// crossings. Convert Chart or Spherical geometry to Planar Space first.
+    /// Even CRS-free coordinates must be within the WGS84 longitude/latitude
+    /// domain. Z is preserved, M is rejected, and coordinate epoch is omitted.
+    ///
+    /// Returns
+    /// -------
+    /// dict
+    ///     A geometry mapping with ``type`` and ``coordinates`` or ``geometries``.
     #[getter("__geo_interface__")]
     pub fn geo_interface<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.reject_curves("__geo_interface__")?;

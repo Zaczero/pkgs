@@ -77,7 +77,7 @@ pub(crate) use geojson::{
     classify_scalar_or_iterator, coerce_geojson_geometry_value, coerce_geojson_geometry_value_at,
     deserialize_json, geojson_feature_properties, geojson_property_error, is_concrete_batch,
     is_mapping_like, is_wgs84_family_crs, is_wkt_string, mapping_as_dict, normalize_format_column,
-    parse_geojson_geometry_value, parse_geojson_slice, parse_geojson_text,
+    parse_geojson_geometry_value, parse_geojson_slice, parse_geojson_text, project_geo_interface,
     py_to_geojson_data_value, py_to_geojson_json_value, py_to_json_value,
     py_to_json_value_classified, require_geojson_crs, validate_finite_json_number,
     validate_geojson_json_value, write_geojson_feature_properties, write_json_id_string,

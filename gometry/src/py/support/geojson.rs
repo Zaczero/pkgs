@@ -4,6 +4,8 @@ use pyo3::PyErr;
 use pyo3::exceptions::{PyOverflowError, PyTypeError};
 use pyo3::types::{PyBytesMethods as _, PyDict, PyFloat, PyList, PyString};
 
+use crate::error::{Error, ParseFormat};
+use crate::io::{IoError, JsonPath};
 use crate::py::errors::parse_error;
 use crate::py::support::{
     Bound, CRSError, GeometryError, Py, PyAny, PyAnyMethods as _, PyBool, PyBoolMethods as _,
@@ -203,12 +205,15 @@ pub(crate) fn normalize_format_column<'py>(
 }
 
 #[derive(Clone, Copy)]
-enum JsonProjection {
+enum JsonProjection<'a> {
     Full,
     GeoJsonFull,
     /// Geometry-shaped keys only (plus nested legacy ``crs``), so feature
     /// metadata is checked without being used to construct the geometry.
     Geometry,
+    /// In-memory geometry only: ignore foreign fields and retain defining
+    /// members (and forbidden legacy CRS declarations) for shape admission.
+    GeoInterface(&'a JsonPath<'a>),
     /// JSON data whose numeric values are not geometry coordinates. Large
     /// Python integers remain JSON numbers even when binary64 would round them.
     Data,
@@ -287,9 +292,8 @@ impl JsonValueError {
 ///   binary64 (same rule as TEXT coordinate integer tokens); non-exact
 ///   integers raise rather than silently round.
 ///
-/// Coordinate exactness for the i64/u64 range is enforced later by the shared
-/// Value decoder via [`crate::io::json_number_to_f64`].
-fn py_int_to_json_number(value: &Bound<'_, PyAny>) -> PyResult<Value> {
+/// The native coordinate decoder checks exactness for the i64/u64 range.
+fn py_int_to_json_number(value: &Bound<'_, PyAny>, path: Option<&JsonPath<'_>>) -> PyResult<Value> {
     if let Ok(i) = value.extract::<i64>() {
         return Ok(Value::Number(i.into()));
     }
@@ -298,13 +302,9 @@ fn py_int_to_json_number(value: &Bound<'_, PyAny>) -> PyResult<Value> {
     }
     // Magnitude outside i64/u64: platform float conversion, then require
     // int(float) == value so only exact binary64 integers pass.
-    let float = json_integer_float(value)?;
+    let float = json_integer_float(value, path)?;
     if !float.is_finite() {
-        return Err(crate::io::IoError::geojson(format!(
-            "GeoJSON coordinate {} is not exactly representable as f64",
-            value.str()?
-        ))
-        .into());
+        return Err(inexact_python_coordinate(value, path)?);
     }
     let as_int = value.py().get_type::<PyInt>().call1((float,))?;
     if value.eq(&as_int)? {
@@ -312,12 +312,22 @@ fn py_int_to_json_number(value: &Bound<'_, PyAny>) -> PyResult<Value> {
             .map(Value::Number)
             .ok_or_else(|| GeometryError::new_err("JSON number must be finite"))
     } else {
-        Err(crate::io::IoError::geojson(format!(
-            "GeoJSON coordinate {} is not exactly representable as f64",
-            value.str()?
-        ))
-        .into())
+        Err(inexact_python_coordinate(value, path)?)
     }
+}
+
+fn inexact_python_coordinate(
+    value: &Bound<'_, PyAny>,
+    path: Option<&JsonPath<'_>>,
+) -> PyResult<PyErr> {
+    let value = value.str()?;
+    let error = if let Some(path) = path {
+        crate::io::inexact_coordinate(ParseFormat::GeoInterface, value)
+            .with_parse_path(&path.render())
+    } else {
+        crate::io::inexact_coordinate(ParseFormat::GeoJson, value)
+    };
+    Ok(error.into())
 }
 
 fn py_int_to_json_data_number(value: &Bound<'_, PyAny>) -> Result<Value, JsonValueError> {
@@ -327,19 +337,26 @@ fn py_int_to_json_data_number(value: &Bound<'_, PyAny>) -> Result<Value, JsonVal
     if let Ok(u) = value.extract::<u64>() {
         return Ok(Value::Number(u.into()));
     }
-    let float = json_integer_float(value)?;
+    let float = json_integer_float(value, None)?;
     serde_json::Number::from_f64(float)
         .map(Value::Number)
         .ok_or(JsonValueError::NonFinite)
 }
 
-fn json_integer_float(value: &Bound<'_, PyAny>) -> PyResult<f64> {
+fn json_integer_float(value: &Bound<'_, PyAny>, path: Option<&JsonPath<'_>>) -> PyResult<f64> {
     let float = match value.call_method0(pyo3::intern!(value.py(), "__float__")) {
         Ok(float) => float,
         Err(error) if error.is_instance_of::<PyOverflowError>(value.py()) => {
-            return Err(
-                crate::io::IoError::geojson("JSON number is outside the supported range").into(),
-            );
+            return Err(path.map_or_else(
+                || IoError::geojson("JSON number is outside the supported range").into(),
+                |path| {
+                    geo_interface_conversion_error(
+                        path,
+                        "coordinate integer is outside the supported range",
+                    )
+                    .into()
+                },
+            ));
         },
         Err(error) => return Err(error),
     };
@@ -379,7 +396,7 @@ fn python_json_type_summary(
 
 fn py_to_json_value_mapping(
     dict: &Bound<'_, PyDict>,
-    projection: JsonProjection,
+    projection: JsonProjection<'_>,
     depth: usize,
 ) -> Result<Value, JsonValueError> {
     let mut map = serde_json::Map::new();
@@ -387,7 +404,32 @@ fn py_to_json_value_mapping(
         let key = key
             .cast::<PyString>()
             .map_err(|_| JsonValueError::NonStringKey)?;
-        let key_str = key.to_cow()?.into_owned();
+        let key_str = key.to_cow()?;
+        if let JsonProjection::GeoInterface(path) = projection {
+            match key_str.as_ref() {
+                "type" | "coordinates" | "geometries" => {
+                    let member = match key_str.as_ref() {
+                        "type" => "type",
+                        "coordinates" => "coordinates",
+                        _ => "geometries",
+                    };
+                    let child = path.key(member);
+                    let converted = py_to_json_value_inner(
+                        &val,
+                        JsonProjection::GeoInterface(&child),
+                        depth.wrapping_add(1),
+                    )?;
+                    map.insert(key_str.into_owned(), converted);
+                },
+                // Presence is sufficient to reject these where forbidden.
+                "crs" | "geometry" | "features" | "properties" => {
+                    map.insert(key_str.into_owned(), Value::Null);
+                },
+                _ => {},
+            }
+            continue;
+        }
+        let key_str = key_str.into_owned();
         if matches!(projection, JsonProjection::Geometry)
             && matches!(key_str.as_str(), "properties" | "id")
         {
@@ -421,6 +463,7 @@ fn py_to_json_value_mapping(
                 JsonProjection::Geometry
             },
             JsonProjection::Geometry => JsonProjection::Data,
+            JsonProjection::GeoInterface(_) => unreachable!("handled above"),
         };
         let converted = py_to_json_value_inner(&val, child_projection, depth.wrapping_add(1))?;
         map.insert(key_str, converted);
@@ -433,14 +476,52 @@ fn py_to_json_value_mapping(
 /// validating discarded Feature metadata and extension members as JSON.
 fn py_to_json_value_inner(
     value: &Bound<'_, PyAny>,
-    projection: JsonProjection,
+    projection: JsonProjection<'_>,
+    depth: usize,
+) -> Result<Value, JsonValueError> {
+    let result = convert_json_value(value, projection, depth);
+    if let JsonProjection::GeoInterface(path) = projection {
+        result.map_err(|error| JsonValueError::Python(geo_interface_py_error(error, path)))
+    } else {
+        result
+    }
+}
+
+fn geo_interface_conversion_error(path: &JsonPath<'_>, detail: impl Into<Box<str>>) -> Error {
+    IoError::parse(ParseFormat::GeoInterface, detail).with_parse_path(&path.render())
+}
+
+fn geo_interface_py_error(error: JsonValueError, path: &JsonPath<'_>) -> PyErr {
+    // Provider exceptions (and errors with positions already assigned by an
+    // inner conversion) propagate without reinterpretation.
+    let detail = match error {
+        JsonValueError::Python(error) => return error,
+        JsonValueError::NonFinite => "coordinate number must be finite".into(),
+        JsonValueError::NonStringKey => "geometry mapping keys must be strings".into(),
+        JsonValueError::NestingLimit(max_depth) => {
+            format!("mapping nesting exceeds the structural limit of {max_depth}").into_boxed_str()
+        },
+        JsonValueError::UnsupportedType(name) => {
+            format!("unsupported value type {name}").into_boxed_str()
+        },
+        JsonValueError::FeatureDataNestingLimit => {
+            unreachable!("feature data is not traversed for geometry mapping import")
+        },
+    };
+    geo_interface_conversion_error(path, detail).into()
+}
+
+fn convert_json_value(
+    value: &Bound<'_, PyAny>,
+    projection: JsonProjection<'_>,
     depth: usize,
 ) -> Result<Value, JsonValueError> {
     let max_depth = match projection {
         JsonProjection::Full => crate::geometry::MAX_NESTING,
-        JsonProjection::GeoJsonFull | JsonProjection::Geometry | JsonProjection::Data => {
-            MAX_JSON_NESTING
-        },
+        JsonProjection::GeoJsonFull
+        | JsonProjection::Geometry
+        | JsonProjection::Data
+        | JsonProjection::GeoInterface(_) => MAX_JSON_NESTING,
     };
     if depth > max_depth {
         if matches!(projection, JsonProjection::Full) {
@@ -469,23 +550,15 @@ fn py_to_json_value_inner(
     }
     if let Ok(list) = value.cast::<PyList>() {
         let mut values = Vec::with_capacity(list.len());
-        for item in list.iter() {
-            values.push(py_to_json_value_inner(
-                &item,
-                projection,
-                depth.wrapping_add(1),
-            )?);
+        for (index, item) in list.iter().enumerate() {
+            values.push(convert_json_array_item(&item, projection, depth, index)?);
         }
         return Ok(Value::Array(values));
     }
     if let Ok(tuple) = value.cast::<PyTuple>() {
         let mut values = Vec::with_capacity(tuple.len());
-        for item in tuple.iter() {
-            values.push(py_to_json_value_inner(
-                &item,
-                projection,
-                depth.wrapping_add(1),
-            )?);
+        for (index, item) in tuple.iter().enumerate() {
+            values.push(convert_json_array_item(&item, projection, depth, index)?);
         }
         return Ok(Value::Array(values));
     }
@@ -494,8 +567,20 @@ fn py_to_json_value_inner(
     if value.cast::<PyInt>().is_ok() && value.cast::<PyBool>().is_err() {
         return if matches!(projection, JsonProjection::Data) {
             Ok(py_int_to_json_data_number(value)?)
+        } else if let JsonProjection::GeoInterface(path) = projection {
+            // Inspect the actual integer, not a subclass's potentially
+            // overridden __float__ or equality used by large-int conversion.
+            if value.cast_exact::<PyInt>().is_ok() {
+                Ok(py_int_to_json_number(value, Some(path))?)
+            } else {
+                let integer = value
+                    .py()
+                    .get_type::<PyInt>()
+                    .call_method1("__index__", (value,))?;
+                Ok(py_int_to_json_number(&integer, Some(path))?)
+            }
         } else {
-            Ok(py_int_to_json_number(value)?)
+            Ok(py_int_to_json_number(value, None)?)
         };
     }
     if let Ok(f) = value.cast::<PyFloat>() {
@@ -507,6 +592,30 @@ fn py_to_json_value_inner(
     Err(JsonValueError::UnsupportedType(
         value.get_type().name()?.to_cow()?.into_owned(),
     ))
+}
+
+fn convert_json_array_item(
+    item: &Bound<'_, PyAny>,
+    projection: JsonProjection<'_>,
+    depth: usize,
+    index: usize,
+) -> Result<Value, JsonValueError> {
+    if let JsonProjection::GeoInterface(path) = projection {
+        let path = path.index(index);
+        py_to_json_value_inner(
+            item,
+            JsonProjection::GeoInterface(&path),
+            depth.wrapping_add(1),
+        )
+    } else {
+        py_to_json_value_inner(item, projection, depth.wrapping_add(1))
+    }
+}
+
+pub(crate) fn project_geo_interface(mapping: &Bound<'_, PyDict>) -> PyResult<Value> {
+    let root = JsonPath::Root("$");
+    py_to_json_value_mapping(mapping, JsonProjection::GeoInterface(&root), 0)
+        .map_err(|error| geo_interface_py_error(error, &root))
 }
 
 pub(crate) fn py_to_json_value(value: &Bound<'_, PyAny>) -> PyResult<Value> {
@@ -558,7 +667,7 @@ fn validate_python_json_value_inner(
     if value.cast::<PyInt>().is_ok() {
         if value.extract::<i64>().is_err()
             && value.extract::<u64>().is_err()
-            && !json_integer_float(value)?.is_finite()
+            && !json_integer_float(value, None)?.is_finite()
         {
             return Err(JsonValueError::NonFinite);
         }

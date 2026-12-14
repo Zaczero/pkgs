@@ -102,6 +102,13 @@ from gometry._types import (
     GeoJsonFeatureCollection,
     GeoJsonFeatureNonNull,
     GeoJsonGeometry,
+    GeoJsonGeometryCollectionGeometry,
+    GeoJsonLineStringGeometry,
+    GeoJsonMultiLineStringGeometry,
+    GeoJsonMultiPointGeometry,
+    GeoJsonMultiPolygonGeometry,
+    GeoJsonPointGeometry,
+    GeoJsonPolygonGeometry,
     GeometryType,
     GeoPandasSeries,
     GridOrigin,
@@ -284,6 +291,7 @@ __all__ = [
     'equals_exact',
     'equals_identical',
     'frechet_distance',
+    'from_geo_interface',
     'from_geojson',
     'from_polyline',
     'from_wkb',
@@ -520,7 +528,7 @@ class TransformError(CRSError):
     """The target CRS of the failed transform (else ``None``)."""
 
 class ParseError(GeometryError):
-    """Serialized, grid-cell, or point-code input is malformed."""
+    """Serialized, mapping, grid-cell, or point-code input is malformed."""
 
     format: ParseFormat | None
     """Which codec rejected the input."""
@@ -1431,20 +1439,17 @@ class Geometry:
         """
     @property
     def __geo_interface__(self) -> GeoJsonGeometry:
-        """GeoJSON-like mapping for the `__geo_interface__` protocol.
+        """GeoJSON-like mapping for the ``__geo_interface__`` protocol.
 
-        Coordinates are interpreted as WGS84 longitude/latitude, including
-        when the geometry is CRS-free; out-of-domain coordinates raise and
-        antimeridian crossings are split according to RFC 7946.
-        Z ordinates are included when present. M ordinates and coordinate epochs
-        are not representable by GeoJSON and therefore raise. Use an explicit
-        export operation with its metadata-dropping option when loss is intended.
+        Planar paths are exported as stored, without inferring antimeridian
+        crossings. Convert Chart or Spherical geometry to Planar Space first.
+        Even CRS-free coordinates must be within the WGS84 longitude/latitude
+        domain. Z is preserved, M is rejected, and coordinate epoch is omitted.
 
         Returns
         -------
         dict
-            A mapping with ``type`` and ``coordinates`` (or ``geometries`` for
-            collections).
+            A geometry mapping with ``type`` and ``coordinates`` or ``geometries``.
         """
     def __eq__(self, other: object, /) -> bool:
         """Return self==value."""
@@ -1687,6 +1692,11 @@ class Geometry:
     def crosses_antimeridian(self) -> bool:
         """Whether a geographic geometry crosses the antimeridian.
 
+        Tests the paths represented in the current Space, not the size of the
+        longitude jumps in the input. In EPSG:4326 a segment from 170° to -170°
+        passes through Greenwich in Planar Space and crosses the antimeridian
+        in Chart Space.
+
         Returns
         -------
         bool
@@ -1694,8 +1704,7 @@ class Geometry:
         Raises
         ------
         CRSError
-            If the CRS is projected (a geographic CRS or CRS-free lon/lat is
-            required).
+            If the CRS is missing or is not geographic.
         """
     def __replace__(self, *, space: Space | None = ...) -> Self:
         """Return a copy with the complete Space replaced.
@@ -4913,6 +4922,8 @@ class Point(Geometry):
     __match_args__: Final = ('x', 'y')
 
     @property
+    def __geo_interface__(self) -> GeoJsonPointGeometry: ...
+    @property
     def parts(self) -> GeometryParts[Point]:
         """Lazy view over this geometry's top-level parts.
 
@@ -5565,6 +5576,8 @@ class MultiPoint(Geometry, Sequence[Point]):
     __match_args__: Final = ('parts',)
 
     @property
+    def __geo_interface__(self) -> GeoJsonMultiPointGeometry: ...
+    @property
     def parts(self) -> GeometryParts[Point]:
         """The component geometries.
 
@@ -5906,6 +5919,8 @@ class LineString(Geometry):
     __match_args__: Final = ('coords',)
 
     @property
+    def __geo_interface__(self) -> GeoJsonLineStringGeometry: ...
+    @property
     def parts(self) -> GeometryParts[LineString]:
         """Lazy view over this geometry's top-level parts.
 
@@ -6032,6 +6047,8 @@ class MultiLineString(Geometry, Sequence[LineString]):
         """
     __match_args__: Final = ('parts',)
 
+    @property
+    def __geo_interface__(self) -> GeoJsonMultiLineStringGeometry: ...
     @property
     def parts(self) -> GeometryParts[LineString]:
         """The component geometries.
@@ -6283,6 +6300,8 @@ class Polygon(Geometry):
     __match_args__: Final = ('exterior', 'interiors')
 
     @property
+    def __geo_interface__(self) -> GeoJsonPolygonGeometry: ...
+    @property
     def parts(self) -> GeometryParts[Polygon]:
         """Lazy view over this geometry's top-level parts.
 
@@ -6404,6 +6423,8 @@ class MultiPolygon(Geometry, Sequence[Polygon]):
         """
     __match_args__: Final = ('parts',)
 
+    @property
+    def __geo_interface__(self) -> GeoJsonMultiPolygonGeometry: ...
     @property
     def parts(self) -> GeometryParts[Polygon]:
         """The component geometries.
@@ -6589,6 +6610,8 @@ class GeometryCollection(Geometry, Sequence[Geometry]):
         """
     __match_args__: Final = ('parts',)
 
+    @property
+    def __geo_interface__(self) -> GeoJsonGeometryCollectionGeometry: ...
     @property
     def parts(self) -> GeometryParts[Geometry]:
         """The component geometries.
@@ -25677,6 +25700,62 @@ def _to_feature_collection(
     >>> fc = gm.Features(gm.GeometryArray([gm.Point(1, 2)])).__geo_interface__
     >>> fc["type"], len(fc["features"])
     ('FeatureCollection', 1)
+    """
+
+def from_geo_interface(
+    value: Mapping[str, object] | SupportsGeoInterface[Mapping[str, object]],
+    *,
+    space: Space | None = None,
+) -> Geometry:
+    """Import one geometry from a Python mapping or external ``__geo_interface__``.
+
+    Coordinates are interpreted literally in a planar space. Unlike
+    ``from_geojson``, this reader does not apply WGS 84 longitude or latitude
+    bounds. Geometry type names are case-insensitive, and open polygon rings
+    with at least three positions are closed by appending the first position.
+    A ring already closed in XY must also close in Z, if present.
+
+    Parameters
+    ----------
+    value : mapping or SupportsGeoInterface
+        A geometry mapping of lists or tuples, or an external object whose
+        ``__geo_interface__`` gives such a mapping. Features, serialized data,
+        and native gometry values are not accepted. ``bbox`` and other foreign
+        metadata do not affect the geometry; a ``crs`` member is rejected.
+    space : Space, optional
+        Planar space to assign without changing any coordinates. The default
+        is an unreferenced planar space.
+
+    Returns
+    -------
+    Geometry
+        The decoded geometry, including typed empty shapes.
+
+    Raises
+    ------
+    TypeError
+        If the input carrier is not a geometry mapping or provider, or if
+        ``space`` has a non-Planar geometry model.
+    ParseError
+        If the mapping has malformed geometry, non-finite coordinates,
+        non-exact binary64 integer coordinates, or axes other than uniform
+        XY or XYZ within each geometry. Individual GeometryCollection members
+        may have different axes. ``format`` is ``"geo_interface"`` and
+        ``path`` identifies the offending member or coordinate.
+
+    See Also
+    --------
+    from_geojson : Import RFC 7946 geometry or features.
+
+    Examples
+    --------
+    >>> import gometry as gm
+    >>> point = gm.from_geo_interface(
+    ...     {"type": "Point", "coordinates": (500_000, 5_800_000)},
+    ...     space=gm.Space(crs=32632),
+    ... )
+    >>> point.to_wkt()
+    'POINT (500000 5800000)'
     """
 
 @overload

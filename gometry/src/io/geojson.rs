@@ -217,35 +217,26 @@ fn validate_geojson_empty_axes(axes: CoordinateAxes) -> Result<()> {
     }
 }
 
+fn require_nonempty_members(has_empty: bool, kind: &str) -> Result<()> {
+    if has_empty {
+        return Err(GeometryErrorKind::Invalid(format!(
+            "GeoJSON cannot represent an empty {kind} member; omit empty members or use WKT or WKB to preserve them"
+        ).into()).into());
+    }
+    Ok(())
+}
+
 fn validate_geojson_structure(shape: &Shape, owners: &mut SharedShapeOwners) -> Result<()> {
     match shape {
         Shape::Empty(_, axes) => validate_geojson_empty_axes(*axes),
         Shape::MultiPoint(points) => {
-            if points.has_empty_members() {
-                return Err(GeometryErrorKind::OrdinateDropped(
-                    "GeoJSON empty MultiPoint member".into(),
-                )
-                .into());
-            }
-            Ok(())
+            require_nonempty_members(points.has_empty_members(), "MultiPoint")
         },
         Shape::MultiLineString(lines) => {
-            if lines.has_empty_members() {
-                return Err(GeometryErrorKind::OrdinateDropped(
-                    "GeoJSON empty MultiLineString member".into(),
-                )
-                .into());
-            }
-            Ok(())
+            require_nonempty_members(lines.has_empty_members(), "MultiLineString")
         },
         Shape::MultiPolygon(polygons) => {
-            if polygons.has_empty_members() {
-                return Err(GeometryErrorKind::OrdinateDropped(
-                    "GeoJSON empty MultiPolygon member".into(),
-                )
-                .into());
-            }
-            Ok(())
+            require_nonempty_members(polygons.has_empty_members(), "MultiPolygon")
         },
         Shape::GeometryCollection(geometries) => {
             if !owners.first_collection(geometries.as_slice(), geometries.members_are_shared()) {
@@ -569,7 +560,13 @@ pub(crate) fn parse_geojson(value: &Value) -> Result<Shape> {
 /// geometry.
 pub(crate) fn parse_geojson_at(value: &Value, path: &str) -> Result<Shape> {
     let path = JsonPath::Root(path);
-    parse_geojson_inner(value, &path)
+    parse_mapping_geometry::<false>(value, &path)
+}
+
+/// Decode literal planar coordinates from an already-projected Python
+/// geometry mapping, not a document claiming the GeoJSON wire convention.
+pub(crate) fn parse_geo_interface(value: &Value) -> Result<Shape> {
+    parse_mapping_geometry::<true>(value, &JsonPath::Root("$"))
 }
 
 #[path = "geojson_object.rs"]
@@ -578,7 +575,7 @@ mod geojson_object;
 mod geojson_stream;
 // Crate-visible for feature decoding and the shared §7.1 check.
 pub(crate) use geojson_object::{
-    DefiningMembers, GeoJsonMemberKind, json_number_to_f64, reject_rfc7946_cross_type_members,
+    DefiningMembers, GeoJsonMemberKind, inexact_coordinate, reject_rfc7946_cross_type_members,
     validate_geojson_bbox, validate_geojson_bbox_member, validate_geojson_feature_id,
     validate_geojson_feature_members, validate_geojson_feature_properties,
 };
@@ -587,11 +584,14 @@ pub(crate) use geojson_stream::{
     parse_geojson_str_streaming,
 };
 
-fn json_number(value: &Value, message: &'static str) -> Result<f64> {
+fn json_number<const GEO_INTERFACE: bool>(value: &Value, message: &'static str) -> Result<f64> {
     match value {
-        Value::Number(number) => json_number_to_f64(number),
+        Value::Number(number) => geojson_object::coordinate_number_to_f64(
+            number,
+            mapping_parse_format::<GEO_INTERFACE>(),
+        ),
         Value::Null | Value::Bool(_) | Value::String(_) | Value::Array(_) | Value::Object(_) => {
-            Err(IoError::geojson(message))
+            Err(mapping_error::<GEO_INTERFACE>(message))
         },
     }
 }
@@ -600,36 +600,41 @@ fn json_is_empty_array(value: &Value) -> bool {
     value.as_array().is_some_and(Vec::is_empty)
 }
 
-fn parse_point(value: &Value, path: &JsonPath<'_>) -> Result<Point> {
+fn parse_point<const GEO_INTERFACE: bool>(value: &Value, path: &JsonPath<'_>) -> Result<Point> {
     let pair = value
         .as_array()
         .map(Vec::as_slice)
-        .ok_or_else(|| IoError::geojson("coordinate must be an array"))
+        .ok_or_else(|| mapping_error::<GEO_INTERFACE>("coordinate must be an array"))
         .map_err(|error| error.with_parse_path(&path.render()))?;
     let Some([raw_x, raw_y]) = pair.first_chunk::<2>() else {
-        return Err(IoError::geojson("coordinate requires x and y").with_parse_path(&path.render()));
+        return Err(
+            mapping_error::<GEO_INTERFACE>("coordinate requires x and y")
+                .with_parse_path(&path.render()),
+        );
     };
     if pair.len() > 3 {
-        return Err(IoError::geojson(
-            "GeoJSON coordinates support XY or XYZ only; M coordinates are not supported",
-        )
+        return Err(mapping_error::<GEO_INTERFACE>(if GEO_INTERFACE {
+            "coordinates support XY or XYZ only; M coordinates are not supported"
+        } else {
+            "GeoJSON coordinates support XY or XYZ only; M coordinates are not supported"
+        })
         .with_parse_path(&path.render()));
     }
     let z = pair
         .get(2)
         .map(|value| {
-            json_number(value, "z coordinate must be numeric")
+            json_number::<GEO_INTERFACE>(value, "z coordinate must be numeric")
                 .map_err(|error| error.with_parse_path(&path.index(2).render()))
         })
         .transpose()?;
-    let x = json_number(raw_x, "x coordinate must be numeric")
+    let x = json_number::<GEO_INTERFACE>(raw_x, "x coordinate must be numeric")
         .map_err(|error| error.with_parse_path(&path.index(0).render()))?;
-    let y = json_number(raw_y, "y coordinate must be numeric")
+    let y = json_number::<GEO_INTERFACE>(raw_y, "y coordinate must be numeric")
         .map_err(|error| error.with_parse_path(&path.index(1).render()))?;
     // RFC 7946 §4 fixes GeoJSON coordinates to the WGS84 lon/lat domain: a
     // parsed document claiming a position outside it is malformed, not planar
     // data to trust silently.
-    if let Some((label, value)) = geojson_domain_violation(x, y) {
+    if !GEO_INTERFACE && let Some((label, value)) = geojson_domain_violation(x, y) {
         return Err(IoError::geojson(format!(
             "GeoJSON {label} {value} is outside the WGS84 domain (longitude \
              [-180, 180], latitude [-90, 90])"
@@ -643,66 +648,88 @@ fn parse_point(value: &Value, path: &JsonPath<'_>) -> Result<Point> {
 /// Error text for within-sequence mixed XY/XYZ (and siblings). Shared by the
 /// Value decoder so every GeoJSON frontend stays in lockstep.
 pub(super) const fn geojson_mixed_axes_message() -> &'static str {
-    "GeoJSON coordinate sequences must be dimensionally uniform \
-     (every position in one sequence shares the same axes); \
-     this one mixes XY and XYZ positions"
+    mixed_axes_message::<false>()
 }
 
-fn parse_points(value: &Value, path: &JsonPath<'_>) -> Result<CoordSeq> {
+const fn mixed_axes_message<const GEO_INTERFACE: bool>() -> &'static str {
+    if GEO_INTERFACE {
+        "coordinate sequences must be dimensionally uniform; this one mixes XY and XYZ positions"
+    } else {
+        "GeoJSON coordinate sequences must be dimensionally uniform \
+         (every position in one sequence shares the same axes); \
+         this one mixes XY and XYZ positions"
+    }
+}
+
+fn parse_points<const GEO_INTERFACE: bool>(value: &Value, path: &JsonPath<'_>) -> Result<CoordSeq> {
     let positions = value
         .as_array()
         .map(Vec::as_slice)
-        .ok_or_else(|| IoError::geojson("coordinates must be an array"))
+        .ok_or_else(|| mapping_error::<GEO_INTERFACE>("coordinates must be an array"))
         .map_err(|error| error.with_parse_path(&path.render()))?;
     let Some((first, rest)) = positions.split_first() else {
         return Ok(CoordSeq::empty(CoordinateAxes::XY));
     };
-    let first = parse_point(first, &path.index(0))?;
+    let first = parse_point::<GEO_INTERFACE>(first, &path.index(0))?;
     let axes = CoordinateAxes::from_point(first);
     let mut points = CoordSeqBuilder::with_capacity(axes, positions.len());
     points.push(first);
     for (index, position) in rest.iter().enumerate() {
         let position_path = path.index(index.wrapping_add(1));
-        let point = parse_point(position, &position_path)?;
+        let point = parse_point::<GEO_INTERFACE>(position, &position_path)?;
         // See `geojson_mixed_axes_message`: no NaN-fill promotion — non-finite
         // coordinates are illegal and 0 would invent elevation.
         if CoordinateAxes::from_point(point) != axes {
-            return Err(IoError::geojson(geojson_mixed_axes_message())
-                .with_parse_path(&position_path.render()));
+            return Err(
+                mapping_error::<GEO_INTERFACE>(mixed_axes_message::<GEO_INTERFACE>())
+                    .with_parse_path(&position_path.render()),
+            );
         }
         points.push(point);
     }
     points.finish()
 }
 
-fn parse_polygon(value: &Value, path: &JsonPath<'_>) -> Result<Polygon> {
+fn parse_polygon<const GEO_INTERFACE: bool>(value: &Value, path: &JsonPath<'_>) -> Result<Polygon> {
     let rings = value
         .as_array()
         .map(Vec::as_slice)
-        .ok_or_else(|| IoError::geojson("Polygon coordinates must be an array"))
+        .ok_or_else(|| mapping_error::<GEO_INTERFACE>("Polygon coordinates must be an array"))
         .map_err(|error| error.with_parse_path(&path.render()))?;
     let Some((shell, remaining)) = rings.split_first() else {
-        return Err(IoError::geojson("Polygon requires a shell").with_parse_path(&path.render()));
+        return Err(mapping_error::<GEO_INTERFACE>("Polygon requires a shell")
+            .with_parse_path(&path.render()));
     };
-    let shell = parse_geojson_ring(shell, &path.index(0))?;
+    let shell = parse_geojson_ring::<GEO_INTERFACE>(shell, &path.index(0))?;
     let mut holes = Vec::with_capacity(remaining.len());
     for (index, ring) in remaining.iter().enumerate() {
-        holes.push(parse_geojson_ring(
+        holes.push(parse_geojson_ring::<GEO_INTERFACE>(
             ring,
             &path.index(index.wrapping_add(1)),
         )?);
     }
     let polygon = Polygon::new(shell, holes);
     crate::io::polygon_output_axes_with(&polygon, |index, detail| {
-        IoError::geojson(detail).with_parse_path(&path.index(index).render())
+        let detail = if GEO_INTERFACE {
+            "Polygon rings must share one coordinate axes layout (XY or XYZ)".into()
+        } else {
+            detail
+        };
+        mapping_error::<GEO_INTERFACE>(detail).with_parse_path(&path.index(index).render())
     })?;
     Ok(polygon)
 }
 
-fn parse_geojson_ring(value: &Value, path: &JsonPath<'_>) -> Result<Ring> {
-    let points = parse_points(value, path)?;
+fn parse_geojson_ring<const GEO_INTERFACE: bool>(
+    value: &Value,
+    path: &JsonPath<'_>,
+) -> Result<Ring> {
+    let points = parse_points::<GEO_INTERFACE>(value, path)?;
+    if GEO_INTERFACE {
+        return Ring::closed_coordseq(points).map_err(|error| geo_interface_path(error, path));
+    }
     let Some(ring) = Ring::from_closed(points) else {
-        return Err(IoError::geojson(format!(
+        return Err(mapping_error::<GEO_INTERFACE>(format!(
             "Polygon ring requires at least {} coordinates",
             Ring::MIN_VERTICES_CLOSED
         ))
@@ -714,17 +741,22 @@ fn parse_geojson_ring(value: &Value, path: &JsonPath<'_>) -> Result<Ring> {
     // RFC 7946 §3.1.6: first and last position values must be identical on
     // every active ordinate (X/Y/Z/M), not just the planar XY pair.
     if !crate::geometry::same_active_position(first, last) {
-        return Err(IoError::geojson("Polygon ring must be explicitly closed")
-            .with_parse_path(&path.render()));
+        return Err(
+            mapping_error::<GEO_INTERFACE>("Polygon ring must be explicitly closed")
+                .with_parse_path(&path.render()),
+        );
     }
     Ok(ring)
 }
 
-fn parse_geojson_multipoint(value: &Value, path: &JsonPath<'_>) -> Result<MultiPoint> {
+fn parse_geojson_multipoint<const GEO_INTERFACE: bool>(
+    value: &Value,
+    path: &JsonPath<'_>,
+) -> Result<MultiPoint> {
     let positions = value
         .as_array()
         .map(Vec::as_slice)
-        .ok_or_else(|| IoError::geojson("MultiPoint coordinates must be an array"))
+        .ok_or_else(|| mapping_error::<GEO_INTERFACE>("MultiPoint coordinates must be an array"))
         .map_err(|error| error.with_parse_path(&path.render()))?;
     let mut axes = None;
     let mut members = Vec::with_capacity(positions.len());
@@ -733,28 +765,35 @@ fn parse_geojson_multipoint(value: &Value, path: &JsonPath<'_>) -> Result<MultiP
             members.push(MultiMember::Empty);
             continue;
         }
-        let point = parse_point(position, &path.index(index))?;
+        let point = parse_point::<GEO_INTERFACE>(position, &path.index(index))?;
         let point_axes = CoordinateAxes::from_point(point);
         if *axes.get_or_insert(point_axes) != point_axes {
-            return Err(IoError::geojson(geojson_mixed_axes_message())
-                .with_parse_path(&path.index(index).render()));
+            return Err(
+                mapping_error::<GEO_INTERFACE>(mixed_axes_message::<GEO_INTERFACE>())
+                    .with_parse_path(&path.index(index).render()),
+            );
         }
         members.push(MultiMember::Value(point));
     }
     MultiPoint::try_new(axes.unwrap_or(CoordinateAxes::XY), members)
 }
 
-fn parse_geojson_multilinestring(value: &Value, path: &JsonPath<'_>) -> Result<MultiLineString> {
+fn parse_geojson_multilinestring<const GEO_INTERFACE: bool>(
+    value: &Value,
+    path: &JsonPath<'_>,
+) -> Result<MultiLineString> {
     let lines = value
         .as_array()
         .map(Vec::as_slice)
-        .ok_or_else(|| IoError::geojson("MultiLineString coordinates must be an array"))
+        .ok_or_else(|| {
+            mapping_error::<GEO_INTERFACE>("MultiLineString coordinates must be an array")
+        })
         .map_err(|error| error.with_parse_path(&path.render()))?;
     let mut axes = None;
     let mut members = Vec::with_capacity(lines.len());
     for (index, line) in lines.iter().enumerate() {
         let line_path = path.index(index);
-        let points = parse_points(line, &line_path)?;
+        let points = parse_points::<GEO_INTERFACE>(line, &line_path)?;
         if points.is_empty() {
             members.push(MultiMember::Empty);
             continue;
@@ -762,21 +801,31 @@ fn parse_geojson_multilinestring(value: &Value, path: &JsonPath<'_>) -> Result<M
         let line_axes = points.axes();
         if *axes.get_or_insert(line_axes) != line_axes {
             return Err(
-                IoError::geojson(geojson_mixed_axes_message()).with_parse_path(&line_path.render())
+                mapping_error::<GEO_INTERFACE>(mixed_axes_message::<GEO_INTERFACE>())
+                    .with_parse_path(&line_path.render()),
             );
         }
-        members.push(MultiMember::Value(
-            LineSeq::try_new(points).map_err(|error| error.with_parse_path(&line_path.render()))?,
-        ));
+        members.push(MultiMember::Value(LineSeq::try_new(points).map_err(
+            |error| {
+                if GEO_INTERFACE {
+                    geo_interface_path(error, &line_path)
+                } else {
+                    error.with_parse_path(&line_path.render())
+                }
+            },
+        )?));
     }
     MultiLineString::try_new(axes.unwrap_or(CoordinateAxes::XY), members)
 }
 
-fn parse_geojson_multipolygon(value: &Value, path: &JsonPath<'_>) -> Result<MultiPolygon> {
+fn parse_geojson_multipolygon<const GEO_INTERFACE: bool>(
+    value: &Value,
+    path: &JsonPath<'_>,
+) -> Result<MultiPolygon> {
     let polygons = value
         .as_array()
         .map(Vec::as_slice)
-        .ok_or_else(|| IoError::geojson("MultiPolygon coordinates must be an array"))
+        .ok_or_else(|| mapping_error::<GEO_INTERFACE>("MultiPolygon coordinates must be an array"))
         .map_err(|error| error.with_parse_path(&path.render()))?;
     let mut axes = None;
     let mut members = Vec::with_capacity(polygons.len());
@@ -786,11 +835,13 @@ fn parse_geojson_multipolygon(value: &Value, path: &JsonPath<'_>) -> Result<Mult
             members.push(MultiMember::Empty);
             continue;
         }
-        let polygon = parse_polygon(polygon, &polygon_path)?;
+        let polygon = parse_polygon::<GEO_INTERFACE>(polygon, &polygon_path)?;
         let polygon_axes = polygon.axes();
         if *axes.get_or_insert(polygon_axes) != polygon_axes {
-            return Err(IoError::geojson(geojson_mixed_axes_message())
-                .with_parse_path(&polygon_path.render()));
+            return Err(
+                mapping_error::<GEO_INTERFACE>(mixed_axes_message::<GEO_INTERFACE>())
+                    .with_parse_path(&polygon_path.render()),
+            );
         }
         members.push(MultiMember::Value(polygon));
     }
@@ -944,6 +995,14 @@ pub(crate) fn reject_rfc7946_value_object(object: &serde_json::Map<String, Value
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| IoError::geojson("GeoJSON geometry requires a type"))?;
+    reject_cross_type_value_members(object, geometry_type, ParseFormat::GeoJson)
+}
+
+fn reject_cross_type_value_members(
+    object: &serde_json::Map<String, Value>,
+    geometry_type: &str,
+    format: ParseFormat,
+) -> Result<()> {
     let mut members = DefiningMembers::default();
     if object.contains_key("coordinates") {
         members.set(DefiningMembers::COORDINATES);
@@ -960,30 +1019,30 @@ pub(crate) fn reject_rfc7946_value_object(object: &serde_json::Map<String, Value
     if object.contains_key("features") {
         members.set(DefiningMembers::FEATURES);
     }
-    reject_rfc7946_cross_type_members(geometry_type, members)
+    geojson_object::reject_cross_type_members(geometry_type, members, format)
 }
 
 /// A geometry member's position. Successful parses retain only this borrowed
 /// stack; the user-facing string is materialized when an error needs it.
-enum JsonPath<'a> {
+pub(crate) enum JsonPath<'a> {
     Root(&'a str),
     Key { parent: &'a Self, key: &'static str },
     Index { parent: &'a Self, index: usize },
 }
 
 impl JsonPath<'_> {
-    const fn key(&self, key: &'static str) -> JsonPath<'_> {
+    pub(crate) const fn key(&self, key: &'static str) -> JsonPath<'_> {
         JsonPath::Key { parent: self, key }
     }
 
-    const fn index(&self, index: usize) -> JsonPath<'_> {
+    pub(crate) const fn index(&self, index: usize) -> JsonPath<'_> {
         JsonPath::Index {
             parent: self,
             index,
         }
     }
 
-    fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         let mut rendered = String::with_capacity(self.rendered_len());
         self.write_to(&mut rendered);
         rendered
@@ -1019,32 +1078,119 @@ impl JsonPath<'_> {
     }
 }
 
+/// Keep the diagnostics tied to the input, not the intermediate `Value`.
+const fn mapping_parse_format<const GEO_INTERFACE: bool>() -> ParseFormat {
+    if GEO_INTERFACE {
+        ParseFormat::GeoInterface
+    } else {
+        ParseFormat::GeoJson
+    }
+}
+
+fn mapping_error<const GEO_INTERFACE: bool>(detail: impl Into<Box<str>>) -> crate::error::Error {
+    IoError::parse(mapping_parse_format::<GEO_INTERFACE>(), detail)
+}
+
 /// Geometry-slot `Value` decoder: Geometry objects only (RFC 7946 §3.1).
 /// A Feature or FeatureCollection in a geometry slot is always an error —
 /// top-level Feature unwrap lives in document/context decoders, not here.
-fn parse_geojson_inner(value: &Value, path: &JsonPath<'_>) -> Result<Shape> {
-    parse_geojson_inner_impl(value, path, 0)
-        .map_err(|error| parse_content(ParseFormat::GeoJson, error))
+fn parse_mapping_geometry<const GEO_INTERFACE: bool>(
+    value: &Value,
+    path: &JsonPath<'_>,
+) -> Result<Shape> {
+    parse_mapping_geometry_at::<GEO_INTERFACE>(value, path, 0)
+        .map_err(|error| parse_content(mapping_parse_format::<GEO_INTERFACE>(), error))
         .map_err(|error| error.with_parse_path(&path.render()))
 }
 
-fn parse_geojson_inner_impl(value: &Value, path: &JsonPath<'_>, depth: usize) -> Result<Shape> {
+// Only the opt-in Python interface projects geometry errors at their precise
+// path before the shared boundary converts Geometry errors to ParseError.
+fn geo_interface_path(error: crate::error::Error, path: &JsonPath<'_>) -> crate::error::Error {
+    use crate::error::ErrorKind;
+    if matches!(error.kind(), ErrorKind::Io(error) if error.path().is_some()) {
+        return error;
+    }
+    parse_content(ParseFormat::GeoInterface, error).with_parse_path(&path.render())
+}
+
+fn parse_mapping_geometry_at<const GEO_INTERFACE: bool>(
+    value: &Value,
+    path: &JsonPath<'_>,
+    depth: usize,
+) -> Result<Shape> {
+    let parsed = parse_mapping_geometry_impl::<GEO_INTERFACE>(value, path, depth);
+    if GEO_INTERFACE {
+        parsed.map_err(|error| geo_interface_path(error, path))
+    } else {
+        parsed
+    }
+}
+
+fn parse_mapping_geometry_impl<const GEO_INTERFACE: bool>(
+    value: &Value,
+    path: &JsonPath<'_>,
+    depth: usize,
+) -> Result<Shape> {
+    let geometry_prefix = if GEO_INTERFACE { "" } else { "GeoJSON " };
     if depth > crate::io::MAX_NESTING {
-        return Err(IoError::geojson(format!(
-            "GeoJSON geometry nesting exceeds the limit of {}",
+        return Err(mapping_error::<GEO_INTERFACE>(format!(
+            "{geometry_prefix}geometry nesting exceeds the limit of {}",
             crate::io::MAX_NESTING
         )));
     }
-    let object = value
-        .as_object()
-        .ok_or_else(|| IoError::geojson("GeoJSON geometry must be an object"))?;
+    let object = value.as_object().ok_or_else(|| {
+        mapping_error::<GEO_INTERFACE>(if GEO_INTERFACE {
+            "geometry must be a mapping"
+        } else {
+            "GeoJSON geometry must be an object"
+        })
+    })?;
     // §7.1 before kind dispatch so Point+properties / GC+coordinates reject.
-    reject_rfc7946_value_object(object)?;
-    validate_geojson_bbox_member(object)?;
-    let geometry_type = object
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| IoError::geojson("GeoJSON geometry requires a type"))?;
+    if GEO_INTERFACE {
+        if object.contains_key("crs") {
+            return Err(mapping_error::<GEO_INTERFACE>(
+                "from_geo_interface does not accept a crs member; supply space= explicitly",
+            )
+            .with_parse_path(&path.key("crs").render()));
+        }
+    } else {
+        reject_rfc7946_value_object(object)?;
+        validate_geojson_bbox_member(object)?;
+    }
+    let geometry_type = object.get("type").and_then(Value::as_str).ok_or_else(|| {
+        mapping_error::<GEO_INTERFACE>(if GEO_INTERFACE {
+            "geometry requires a type"
+        } else {
+            "GeoJSON geometry requires a type"
+        })
+    })?;
+    let geometry_type = if GEO_INTERFACE {
+        // Canonicalize only the type token, with no allocation or changes to
+        // keys or coordinate values. The wire reader still compares exactly.
+        let canonical = [
+            "Point",
+            "MultiPoint",
+            "LineString",
+            "MultiLineString",
+            "Polygon",
+            "MultiPolygon",
+            "GeometryCollection",
+            "Feature",
+            "FeatureCollection",
+        ]
+        .into_iter()
+        .find(|kind| kind.eq_ignore_ascii_case(geometry_type))
+        .unwrap_or(geometry_type);
+        if matches!(canonical, "Feature" | "FeatureCollection") {
+            return Err(mapping_error::<GEO_INTERFACE>(
+                "from_geo_interface expects a geometry, not a Feature or FeatureCollection",
+            ));
+        }
+        reject_cross_type_value_members(object, canonical, ParseFormat::GeoInterface)?;
+        canonical
+    } else {
+        geometry_type
+    };
     if geometry_type == "Feature" {
         return Err(IoError::geojson(
             "GeoJSON geometry must be a Geometry object, not a Feature",
@@ -1059,8 +1205,12 @@ fn parse_geojson_inner_impl(value: &Value, path: &JsonPath<'_>, depth: usize) ->
     let coordinates_path = path.key("coordinates");
     let coordinates = || {
         object.get("coordinates").ok_or_else(|| {
-            IoError::geojson("GeoJSON geometry requires coordinates")
-                .with_parse_path(&coordinates_path.render())
+            mapping_error::<GEO_INTERFACE>(if GEO_INTERFACE {
+                "geometry requires coordinates"
+            } else {
+                "GeoJSON geometry requires coordinates"
+            })
+            .with_parse_path(&coordinates_path.render())
         })
     };
     match geometry_type {
@@ -1070,12 +1220,12 @@ fn parse_geojson_inner_impl(value: &Value, path: &JsonPath<'_>, depth: usize) ->
                 .get("geometries")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
-                    IoError::geojson("GeometryCollection requires geometries")
+                    mapping_error::<GEO_INTERFACE>("GeometryCollection requires geometries")
                         .with_parse_path(&geometries_path.render())
                 })?;
             let mut parsed = Vec::with_capacity(geometries.len());
             for (index, geometry) in geometries.iter().enumerate() {
-                parsed.push(parse_geojson_inner_impl(
+                parsed.push(parse_mapping_geometry_at::<GEO_INTERFACE>(
                     geometry,
                     &geometries_path.index(index),
                     depth.wrapping_add(1),
@@ -1088,7 +1238,10 @@ fn parse_geojson_inner_impl(value: &Value, path: &JsonPath<'_>, depth: usize) ->
             if coords.as_array().is_some_and(Vec::is_empty) {
                 Ok(Shape::empty_point())
             } else {
-                Ok(Shape::Point(parse_point(coords, &coordinates_path)?))
+                Ok(Shape::Point(parse_point::<GEO_INTERFACE>(
+                    coords,
+                    &coordinates_path,
+                )?))
             }
         },
         "MultiPoint" => {
@@ -1099,19 +1252,24 @@ fn parse_geojson_inner_impl(value: &Value, path: &JsonPath<'_>, depth: usize) ->
                     CoordinateAxes::XY,
                 ))
             } else {
-                Ok(Shape::MultiPoint(parse_geojson_multipoint(
-                    coords,
-                    &coordinates_path,
-                )?))
+                Ok(Shape::MultiPoint(
+                    parse_geojson_multipoint::<GEO_INTERFACE>(coords, &coordinates_path)?,
+                ))
             }
         },
         "LineString" => {
-            let points = parse_points(coordinates()?, &coordinates_path)?;
+            let points = parse_points::<GEO_INTERFACE>(coordinates()?, &coordinates_path)?;
             if points.is_empty() {
                 Ok(Shape::typed_empty(GeometryKind::LineString, points.axes()))
             } else {
                 Ok(Shape::LineString(LineSeq::try_new(points).map_err(
-                    |error| error.with_parse_path(&coordinates_path.render()),
+                    |error| {
+                        if GEO_INTERFACE {
+                            geo_interface_path(error, &coordinates_path)
+                        } else {
+                            error.with_parse_path(&coordinates_path.render())
+                        }
+                    },
                 )?))
             }
         },
@@ -1124,7 +1282,7 @@ fn parse_geojson_inner_impl(value: &Value, path: &JsonPath<'_>, depth: usize) ->
                 ))
             } else {
                 Ok(Shape::MultiLineString(
-                    parse_geojson_multilinestring(coords, &coordinates_path)
+                    parse_geojson_multilinestring::<GEO_INTERFACE>(coords, &coordinates_path)
                         .map_err(|error| error.with_parse_path(&coordinates_path.render()))?,
                 ))
             }
@@ -1134,7 +1292,10 @@ fn parse_geojson_inner_impl(value: &Value, path: &JsonPath<'_>, depth: usize) ->
             if coords.as_array().is_some_and(Vec::is_empty) {
                 Ok(Shape::empty_polygon())
             } else {
-                Ok(Shape::Polygon(parse_polygon(coords, &coordinates_path)?))
+                Ok(Shape::Polygon(parse_polygon::<GEO_INTERFACE>(
+                    coords,
+                    &coordinates_path,
+                )?))
             }
         },
         "MultiPolygon" => {
@@ -1146,13 +1307,13 @@ fn parse_geojson_inner_impl(value: &Value, path: &JsonPath<'_>, depth: usize) ->
                 ))
             } else {
                 Ok(Shape::MultiPolygon(
-                    parse_geojson_multipolygon(coords, &coordinates_path)
+                    parse_geojson_multipolygon::<GEO_INTERFACE>(coords, &coordinates_path)
                         .map_err(|error| error.with_parse_path(&coordinates_path.render()))?,
                 ))
             }
         },
-        value => Err(IoError::geojson(format!(
-            "unsupported GeoJSON geometry type {value:?}"
+        value => Err(mapping_error::<GEO_INTERFACE>(format!(
+            "unsupported {geometry_prefix}geometry type {value:?}"
         ))),
     }
 }

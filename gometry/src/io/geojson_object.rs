@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 
+use crate::error::{Error, ParseFormat};
 use crate::io::{IoError, Result};
 
 /// Presence of RFC 7946 defining members used for §7.1 cross-type checks.
@@ -30,6 +31,25 @@ pub(crate) fn reject_rfc7946_cross_type_members(
     geometry_type: &str,
     members: DefiningMembers,
 ) -> Result<()> {
+    reject_cross_type_members(geometry_type, members, ParseFormat::GeoJson)
+}
+
+pub(super) fn reject_cross_type_members(
+    geometry_type: &str,
+    members: DefiningMembers,
+    format: ParseFormat,
+) -> Result<()> {
+    let (prefix, suffix) = if format == ParseFormat::GeoJson {
+        ("GeoJSON ", " (RFC 7946 §7.1)")
+    } else {
+        ("", "")
+    };
+    let forbidden = |member: &str| {
+        Err(IoError::parse(
+            format,
+            format!("{prefix}{geometry_type} must not contain a {member} member{suffix}"),
+        ))
+    };
     let is_feature = geometry_type == "Feature";
     let is_feature_collection = geometry_type == "FeatureCollection";
     let is_geometry = !is_feature && !is_feature_collection;
@@ -37,37 +57,24 @@ pub(crate) fn reject_rfc7946_cross_type_members(
     if (is_feature || is_feature_collection)
         && (members.has(DefiningMembers::COORDINATES) || members.has(DefiningMembers::GEOMETRIES))
     {
-        return Err(IoError::geojson(format!(
-            "GeoJSON {geometry_type} must not contain a \"coordinates\" or \"geometries\" member \
-             (RFC 7946 §7.1)"
-        )));
+        return forbidden(r#""coordinates" or "geometries""#);
     }
     if (is_feature_collection || is_geometry)
         && (members.has(DefiningMembers::GEOMETRY) || members.has(DefiningMembers::PROPERTIES))
     {
-        return Err(IoError::geojson(format!(
-            "GeoJSON {geometry_type} must not contain a \"geometry\" or \"properties\" member \
-             (RFC 7946 §7.1)"
-        )));
+        return forbidden(r#""geometry" or "properties""#);
     }
     if (is_feature || is_geometry) && members.has(DefiningMembers::FEATURES) {
-        return Err(IoError::geojson(format!(
-            "GeoJSON {geometry_type} must not contain a \"features\" member (RFC 7946 §7.1)"
-        )));
+        return forbidden(r#""features""#);
     }
     if geometry_type == "GeometryCollection" && members.has(DefiningMembers::COORDINATES) {
-        return Err(IoError::geojson(
-            "GeoJSON GeometryCollection must not contain a \"coordinates\" member \
-             (RFC 7946 §7.1)",
-        ));
+        return forbidden(r#""coordinates""#);
     }
     if is_geometry
         && geometry_type != "GeometryCollection"
         && members.has(DefiningMembers::GEOMETRIES)
     {
-        return Err(IoError::geojson(format!(
-            "GeoJSON {geometry_type} must not contain a \"geometries\" member (RFC 7946 §7.1)"
-        )));
+        return forbidden(r#""geometries""#);
     }
     Ok(())
 }
@@ -164,39 +171,62 @@ pub(crate) fn validate_geojson_feature_members(
 /// Admit a signed integer coordinate only when it is exactly representable as
 /// binary64. Non-exact integers are rejected rather than silently rounded.
 pub(crate) fn i64_to_exact_f64(value: i64) -> Result<f64> {
+    i64_coordinate(value, ParseFormat::GeoJson)
+}
+
+fn i64_coordinate(value: i64, format: ParseFormat) -> Result<f64> {
     let float = value as f64;
     if float as i128 == i128::from(value) {
         Ok(float)
     } else {
-        Err(IoError::geojson(format!(
-            "GeoJSON coordinate {value} is not exactly representable as f64"
-        )))
+        Err(inexact_coordinate(format, value))
     }
 }
 
 /// Same exactness rule for unsigned JSON integer tokens.
 pub(crate) fn u64_to_exact_f64(value: u64) -> Result<f64> {
+    u64_coordinate(value, ParseFormat::GeoJson)
+}
+
+fn u64_coordinate(value: u64, format: ParseFormat) -> Result<f64> {
     let float = value as f64;
     if float as u128 == u128::from(value) {
         Ok(float)
     } else {
-        Err(IoError::geojson(format!(
-            "GeoJSON coordinate {value} is not exactly representable as f64"
-        )))
+        Err(inexact_coordinate(format, value))
     }
 }
 
+pub(crate) fn inexact_coordinate<T: std::fmt::Display>(format: ParseFormat, value: T) -> Error {
+    let prefix = if format == ParseFormat::GeoInterface {
+        ""
+    } else {
+        "GeoJSON "
+    };
+    IoError::parse(
+        format,
+        format!("{prefix}coordinate {value} is not exactly representable as f64"),
+    )
+}
+
 pub(crate) fn json_number_to_f64(number: &serde_json::Number) -> Result<f64> {
+    coordinate_number_to_f64(number, ParseFormat::GeoJson)
+}
+
+pub(super) fn coordinate_number_to_f64(
+    number: &serde_json::Number,
+    format: ParseFormat,
+) -> Result<f64> {
     if let Some(value) = number.as_i64() {
-        return i64_to_exact_f64(value);
+        return i64_coordinate(value, format);
     }
     if let Some(value) = number.as_u64() {
-        return u64_to_exact_f64(value);
+        return u64_coordinate(value, format);
     }
     number
         .as_f64()
         .filter(|value| value.is_finite())
-        .ok_or_else(|| IoError::geojson("coordinate must be numeric"))
+        .ok_or_else(|| IoError::parse(format, "coordinate must be numeric"))
 }
 
 #[cfg(test)]

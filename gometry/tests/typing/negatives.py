@@ -248,6 +248,8 @@ if TYPE_CHECKING:
     gm.from_wkb(b'\x00', space=gm.Space(crs=4326, model='spherical'), model='spherical')  # type: ignore[call-overload]
     gm.from_polyline('_seK_ibE', space=gm.Space(crs=4326), crs=4326)  # type: ignore[call-overload]
     gm.from_geojson(POINT.__geo_interface__, space=POINT.space, crs=4326)  # type: ignore[call-overload]
+    gm.from_geo_interface('{}')  # type: ignore[arg-type]
+    gm.from_geo_interface(POINT.__geo_interface__, space=32632)  # type: ignore[arg-type]
     gm.from_arrow_batches(ARROW_READER, space=gm.Space(crs=4326), crs=4326)  # type: ignore[call-overload]
     # Point constructor rejects non-numeric coordinates.
     gm.Point('x', 'y')  # type: ignore[call-overload]

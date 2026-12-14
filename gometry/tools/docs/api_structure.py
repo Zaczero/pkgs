@@ -212,6 +212,7 @@ PAGES: tuple[Page, ...] = (
             section(
                 'from_arrow',
                 'from_arrow_batches',
+                'from_geo_interface',
                 'from_geojson',
                 'from_polyline',
                 'from_wkb',

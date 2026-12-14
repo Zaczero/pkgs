@@ -201,13 +201,14 @@ impl From<std::convert::Infallible> for Error {
     }
 }
 
-/// A `ParseError` format tag identifying the malformed serialized, grid-cell,
-/// or point-code input. PyErr decoration lives in `crate::py::errors`.
+/// A `ParseError` format tag identifying the malformed serialized, mapping,
+/// grid-cell, or point-code input. PyErr decoration lives in `crate::py::errors`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ParseFormat {
     Wkt,
     Wkb,
     GeoJson,
+    GeoInterface,
     GeoArrow,
     GeoParquet,
     Mvt,
@@ -224,10 +225,11 @@ pub(crate) enum ParseFormat {
 }
 
 impl ParseFormat {
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 17] = [
         Self::Wkt,
         Self::Wkb,
         Self::GeoJson,
+        Self::GeoInterface,
         Self::GeoArrow,
         Self::GeoParquet,
         Self::Mvt,
@@ -248,6 +250,7 @@ impl ParseFormat {
             Self::Wkt => "wkt",
             Self::Wkb => "wkb",
             Self::GeoJson => "geojson",
+            Self::GeoInterface => "geo_interface",
             Self::GeoArrow => "geoarrow",
             Self::GeoParquet => "geoparquet",
             Self::Mvt => "mvt",
@@ -269,6 +272,7 @@ impl ParseFormat {
             Self::Wkt => "WKT",
             Self::Wkb => "WKB",
             Self::GeoJson => "GeoJSON",
+            Self::GeoInterface => "__geo_interface__ mapping",
             Self::GeoArrow => "GeoArrow",
             Self::GeoParquet => "GeoParquet",
             Self::Mvt => "MVT",
