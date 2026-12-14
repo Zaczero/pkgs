@@ -58,6 +58,18 @@ def test_crs84h_4979_operational() -> None:
     assert gm.distance(a, b) == 0.0
 
 
+@pytest.mark.parametrize('name', ['WGS 84 / Pseudo-Mercator', 'WGS_1984_Web_Mercator'])
+def test_web_mercator_wkt2_name_cannot_override_conversion(name: str) -> None:
+    """Legacy ESRI name repair must not discard an explicit WKT2 conversion."""
+    standard = gm.CRS(3857)
+    wkt = standard.to_wkt().replace('WGS 84 / Pseudo-Mercator', name)
+    assert gm.CRS(wkt).to_epsg(min_confidence=100) == 3857
+    shifted = gm.CRS(wkt.replace('"False easting",0,', '"False easting",1200,', 1))
+    assert shifted.to_epsg(min_confidence=100) is None
+    assert not shifted.same_as(standard, mode='equivalent')
+    assert gm.crs_transform(4326, shifted, 0, 0) == pytest.approx((1200, 0))
+
+
 def test_same_as_ignore_axis_order_matches_operations() -> None:
     assert gm.CRS(4326).same_as('OGC:CRS84', mode='ignore_axis_order') is True
     assert gm.CRS('OGC:CRS84').same_as(4326, mode='ignore_axis_order') is True

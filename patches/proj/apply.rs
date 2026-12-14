@@ -827,18 +827,165 @@ PJ *PJ_CONVERSION(unitconvert, 0) {"#,
                 1e-10 * conversionToSI()) {"#,
         "            if (proj_angular_units[i].factor == conversionToSI()) {",
     )?;
+    // GDAL and stock PROJ write unit scales and measures with only 14–15
+    // significant digits. Accept the actual serialized catalogue numbers in
+    // identification only, never a tolerance around user input. Do not snap
+    // parsed factors or relax operational equivalence: both
+    // would silently change coordinates. Only the synchronous public identify
+    // call opts in, never PROJ's own internal searches during operation setup.
+    replace_pinned_source(
+        source_dir,
+        "src/iso19111/c_api.cpp",
+        "using namespace NS_PROJ::internal;",
+        r#"using namespace NS_PROJ::internal;
+
+thread_local bool gometry_identifying_crs = false;"#,
+    )?;
+    replace_pinned_source(
+        source_dir,
+        "src/iso19111/c_api.cpp",
+        "            auto res = crs->identify(factory);",
+        r#"            auto res = [&]() {
+                struct Scope {
+                    bool previous = gometry_identifying_crs;
+                    Scope() { gometry_identifying_crs = true; }
+                    ~Scope() { gometry_identifying_crs = previous; }
+                } scope;
+                return crs->identify(factory);
+            }();"#,
+    )?;
+    replace_pinned_source(
+        source_dir,
+        "src/iso19111/common.cpp",
+        "using namespace NS_PROJ::internal;",
+        r#"#include <sstream>
+using namespace NS_PROJ::internal;
+
+extern thread_local bool gometry_identifying_crs;
+
+// Match the stock PROJ writer, not a symmetric rounding of both operands:
+// 500000.00000000006 would round to 500000, but not the other way round.
+static bool gometry_catalogue_number(double input, double reference) {
+    if (input == reference) return true;
+    if (!std::isfinite(reference) || !std::isfinite(input)) return false;
+    std::ostringstream stream;
+    stream.imbue(std::locale::classic());
+    stream.precision(15);
+    stream << reference;
+    if (stream.str().find("9999999999") != std::string::npos) {
+        stream.str("");
+        stream.clear();
+        stream.precision(14);
+        stream << reference;
+    }
+    bool ok = false;
+    const double serialized = c_locale_stod(stream.str(), ok);
+    return ok && input == serialized;
+}"#,
+    )?;
     replace_pinned_source(
         source_dir,
         "src/iso19111/common.cpp",
         r#"    return std::fabs(conversionToSI() - other.conversionToSI()) <=
            1e-10 * std::fabs(conversionToSI());"#,
-        "    return type() == other.type() && conversionToSI() == other.conversionToSI();",
+        r#"    return type() == other.type() &&
+           (conversionToSI() == other.conversionToSI() ||
+            (gometry_identifying_crs && ci_equal(name(), other.name()) &&
+             gometry_catalogue_number(conversionToSI(), other.conversionToSI())));"#,
     )?;
     replace_pinned_source(
         source_dir,
         "src/iso19111/common.cpp",
-        "           maxRelativeError * std::fabs(SIValue);",
-        "           0.0 * std::fabs(SIValue);",
+        "    return std::fabs(SIValue - otherSIValue) <=\n           maxRelativeError * std::fabs(SIValue);",
+        r#"    (void)maxRelativeError;
+    // Multiplication by the same scale can collapse adjacent input doubles.
+    if (unit()._isEquivalentTo(other.unit(), criterion))
+        return value() == other.value() ||
+               (gometry_identifying_crs &&
+                gometry_catalogue_number(value(), other.value()));
+    return SIValue == otherSIValue;"#,
+    )?;
+
+    // Keep the catalogue on the right, including when PROJ searches by
+    // ellipsoid or compares a bound CRS's transformation to candidate ops.
+    for (before, after) in [
+        (
+            "crsDatum->ellipsoid()->_isEquivalentTo(\n                                    ellps.get(),",
+            "thisEllipsoid->_isEquivalentTo(\n                                    crsDatum->ellipsoid().get(),",
+        ),
+        (
+            "crsDatum->primeMeridian()->_isEquivalentTo(\n                                    thisDatum->primeMeridian().get(),",
+            "thisDatum->primeMeridian()->_isEquivalentTo(\n                                    crsDatum->primeMeridian().get(),",
+        ),
+        (
+            "opNormalized->_isEquivalentTo(\n                            refTransf.get(),",
+            "refTransf->_isEquivalentTo(\n                            opNormalized.get(),",
+        ),
+    ] {
+        replace_pinned_source(source_dir, "src/iso19111/crs.cpp", before, after)?;
+    }
+    let single_operation = "src/iso19111/operation/singleoperation.cpp";
+    replace_pinned_source(
+        source_dir,
+        single_operation,
+        "                return otherSO->_isEquivalentTo(this, criterion, dbContext);",
+        r#"                auto conv = dynamic_cast<const Conversion *>(otherSO);
+                if (!conv) return false;
+                auto as1SP = conv->convertToOtherMethod(methodEPSGCode);
+                return as1SP && _isEquivalentTo(as1SP.get(), criterion, dbContext);"#,
+    )?;
+    // Two 2SP definitions can move the false origin and compensate with
+    // northing. The parallel pair must still agree (in either order): the
+    // 1SP conversion alone is lossy enough to hide a changed parallel.
+    replace_pinned_source(
+        source_dir,
+        single_operation,
+        "        if (conv && otherConv) {\n            auto thisAs1SP = conv->convertToOtherMethod(",
+        r#"        if (conv && otherConv) {
+            const auto matches = [&](int lhs, int rhs) {
+                return parameterValueMeasure(lhs)._isEquivalentTo(
+                    otherSO->parameterValueMeasure(rhs), criterion);
+            };
+            const int first = EPSG_CODE_PARAMETER_LATITUDE_1ST_STD_PARALLEL;
+            const int second = EPSG_CODE_PARAMETER_LATITUDE_2ND_STD_PARALLEL;
+            const int lat = EPSG_CODE_PARAMETER_LATITUDE_FALSE_ORIGIN;
+            const int north = EPSG_CODE_PARAMETER_NORTHING_FALSE_ORIGIN;
+            if (matches(lat, lat) || matches(north, north) ||
+                !((matches(first, first) && matches(second, second)) ||
+                  (matches(first, second) && matches(second, first))))
+                return false;
+            auto thisAs1SP = conv->convertToOtherMethod("#,
+    )?;
+    // Preserve whole-turn azimuth aliases without a relative tolerance or
+    // the rounding incurred by adding 360 to every angle before reduction.
+    replace_pinned_source(
+        source_dir,
+        single_operation,
+        r#"            const double a = std::fmod(parameterValue()->value().convertToUnit(
+                                           common::UnitOfMeasure::DEGREE) +
+                                           360.0,
+                                       360.0);
+            const double b =
+                std::fmod(otherOPV->parameterValue()->value().convertToUnit(
+                              common::UnitOfMeasure::DEGREE) +
+                              360.0,
+                          360.0);
+            return std::fabs(a - b) <= 1e-10 * std::fabs(a);"#,
+        r#"            const auto &degree = common::UnitOfMeasure::DEGREE;
+            const double a = parameterValue()->value().convertToUnit(degree);
+            const double b = otherOPV->parameterValue()->value().convertToUnit(degree);
+            if (a == b) return false; // Non-wrapped measures already compared.
+            const double x = std::remainder(a, 360.0);
+            const double y = std::remainder(b, 360.0);
+            return x == y || (std::fabs(x) == 180 && std::fabs(y) == 180);"#,
+    )?;
+    // Presence flags alone allow a second, conflicting false easting to
+    // pass the UTM shortcut, bypassing normal parameter comparison.
+    replace_pinned_source(
+        source_dir,
+        "src/iso19111/operation/conversion.cpp",
+        "        if (bLatitudeNatOriginUTM && zone > 0 && bScaleFactorUTM &&",
+        "        if (parameterValues().size() == 5 &&\n            bLatitudeNatOriginUTM && zone > 0 && bScaleFactorUTM &&",
     )?;
 
     // Parsed Cartesian axes can have independent scales; normalization must
@@ -864,7 +1011,7 @@ PJ *PJ_CONVERSION(unitconvert, 0) {"#,
         r#"    const auto &m1 = meridian();
     const auto &m2 = otherCSA->meridian();
     if (bool(m1) != bool(m2) ||
-        (m1 && m1->longitude().getSIValue() != m2->longitude().getSIValue()))
+        (m1 && !m1->longitude()._isEquivalentTo(m2->longitude(), criterion)))
         return false;
     // Direction and scale define the coordinate mapping.
     if (!(*(d->direction) == *(otherCSA->d->direction) &&
@@ -1080,6 +1227,15 @@ PJ *PJ_CONVERSION(unitconvert, 0) {"#,
         ROUNDTRIP_DOUBLE_FORMAT,
     )?;
 
+    // The legacy name-based Web Mercator repair discards an explicit WKT2
+    // CONVERSION, even nonzero false eastings. Keep the legacy WKT1 route
+    // until upstream limits this workaround to records without a conversion.
+    replace_pinned_source(
+        source_dir,
+        "src/iso19111/io.cpp",
+        "    // WGS_1984_Web_Mercator: deprecated ESRI:102113\n    if (cartesianCS && (metadata::Identifier::isEquivalentName(",
+        "    // WGS_1984_Web_Mercator: deprecated ESRI:102113\n    if (isNull(conversionNode) && cartesianCS && (metadata::Identifier::isEquivalentName(",
+    )?;
     replace_pinned_source(
         source_dir,
         "src/iso19111/io.cpp",

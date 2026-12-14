@@ -9,6 +9,10 @@ use crate::py::crs::{
 impl PyCrs {
     /// EPSG integer code, or ``None`` if it cannot be determined.
     ///
+    /// Identification recognizes limited-precision catalogue numbers in external
+    /// WKT. Even a confidence of 100 does not replace the input definition or
+    /// imply operational equivalence. Use ``same_as`` to compare CRS meaning.
+    ///
     /// Parameters
     /// ----------
     /// min_confidence : int, optional
@@ -34,6 +38,9 @@ impl PyCrs {
     }
 
     /// ``(authority, code)`` pair, or ``None`` if it cannot be determined.
+    ///
+    /// As with ``to_epsg``, this identifies catalogue metadata without changing
+    /// the definition used for transformations.
     ///
     /// Parameters
     /// ----------

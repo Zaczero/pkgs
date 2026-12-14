@@ -211,6 +211,10 @@ impl PyCrs {
 
     /// Candidate authority matches for this CRS, best first.
     ///
+    /// Limited-precision catalogue numbers in external WKT can identify a CRS
+    /// without being interchangeable with the catalogue definition. Neither
+    /// the input CRS nor its transformation parameters are modified.
+    ///
     /// Parameters
     /// ----------
     /// authority : str, optional

@@ -40,8 +40,9 @@ impl PyCrs {
     ///     accurate fallback operation.
     ///
     /// force_over : bool, optional
-    ///     Keep coordinates on the source side of the antimeridian instead of
-    ///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
+    ///     Disable longitude wrapping (PROJ ``FORCE_OVER=YES``). Otherwise a
+    ///     computed longitude may use -180 instead of +180, even between
+    ///     equivalent CRS definitions.
     ///
     /// Returns
     /// -------
@@ -154,9 +155,10 @@ impl PyCrs {
     ///     accurate fallback operation.
     ///
     /// force_over : bool, optional
-    ///     Keep coordinates on the source side of the antimeridian instead of
-    ///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
-    ///     ``only_best``, this also collapses operation selection to a single
+    ///     Disable longitude wrapping (PROJ ``FORCE_OVER=YES``). Otherwise a
+    ///     computed longitude may use -180 instead of +180, even between
+    ///     equivalent CRS definitions. Like ``only_best``, this also
+    ///     collapses operation selection to a single
     ///     candidate, so enumerating surfaces return exactly one operation.
     ///
     /// Returns

@@ -207,8 +207,10 @@ crate::tokens::token_from_pyobject!(DomainErrors);
 ///     fallback operation.
 ///
 /// force_over : bool, optional
-///     Keep coordinates on the source side of the antimeridian instead of
-///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
+///     Disable longitude wrapping (PROJ ``FORCE_OVER=YES``). By default a
+///     computed geographic result uses the canonical longitude branch; an
+///     identity preserves the input numbers. Equivalent but distinct CRS
+///     definitions may still compute a result, e.g. -180 instead of +180.
 /// domain_errors : {'raise', 'mask'}
 ///     By default a projection-domain miss raises ``TransformError``. With
 ///     ``'mask'``, append a boolean scalar or array to the result: ``False``
@@ -500,9 +502,10 @@ fn coordinates_to_py(
 ///     fallback operation.
 ///
 /// force_over : bool, optional
-///     Keep coordinates on the source side of the antimeridian instead of
-///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
-///     Bounds use literal longitude values in this mode: geographic source
+///     Disable longitude wrapping (PROJ ``FORCE_OVER=YES``). Otherwise a
+///     computed longitude may use -180 instead of +180, even between
+///     equivalent CRS definitions.
+///     With ``force_over=True``, geographic source
 ///     bounds sample the closed numeric segment between west and east, and
 ///     geographic target bounds return numeric longitude extrema rather than
 ///     a periodic cover. Literal identity bounds retain out-of-period values;
@@ -825,8 +828,9 @@ fn classify_bounds_shape(
 ///     fallback operation.
 ///
 /// force_over : bool, optional
-///     Keep coordinates on the source side of the antimeridian instead of
-///     wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
+///     Disable longitude wrapping (PROJ ``FORCE_OVER=YES``). Otherwise a
+///     computed longitude may use -180 instead of +180, even between
+///     equivalent CRS definitions.
 ///
 /// Returns
 /// -------

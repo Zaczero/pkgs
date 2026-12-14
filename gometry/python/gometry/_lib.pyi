@@ -15427,6 +15427,10 @@ class CRS:
     def to_epsg(self, *, min_confidence: int = 70) -> int | None:
         """EPSG integer code, or ``None`` if it cannot be determined.
 
+        Identification recognizes limited-precision catalogue numbers in external
+        WKT. Even a confidence of 100 does not replace the input definition or
+        imply operational equivalence. Use ``same_as`` to compare CRS meaning.
+
         Parameters
         ----------
         min_confidence : int, optional
@@ -15451,6 +15455,9 @@ class CRS:
         self, *, authority: str | None = None, min_confidence: int = 70
     ) -> tuple[str, str] | None:
         """``(authority, code)`` pair, or ``None`` if it cannot be determined.
+
+        As with ``to_epsg``, this identifies catalogue metadata without changing
+        the definition used for transformations.
 
         Parameters
         ----------
@@ -15733,6 +15740,10 @@ class CRS:
     def identify(self, *, authority: str | None = None) -> list[CrsIdentifyCandidate]:
         """Candidate authority matches for this CRS, best first.
 
+        Limited-precision catalogue numbers in external WKT can identify a CRS
+        without being interchangeable with the catalogue definition. Neither
+        the input CRS nor its transformation parameters are modified.
+
         Parameters
         ----------
         authority : str, optional
@@ -15931,8 +15942,9 @@ class CRS:
             accurate fallback operation.
 
         force_over : bool, optional
-            Keep coordinates on the source side of the antimeridian instead of
-            wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
+            Disable longitude wrapping (PROJ ``FORCE_OVER=YES``). Otherwise a
+            computed longitude may use -180 instead of +180, even between
+            equivalent CRS definitions.
 
         Returns
         -------
@@ -16000,9 +16012,10 @@ class CRS:
             accurate fallback operation.
 
         force_over : bool, optional
-            Keep coordinates on the source side of the antimeridian instead of
-            wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``). Like
-            ``only_best``, this also collapses operation selection to a single
+            Disable longitude wrapping (PROJ ``FORCE_OVER=YES``). Otherwise a
+            computed longitude may use -180 instead of +180, even between
+            equivalent CRS definitions. Like ``only_best``, this also
+            collapses operation selection to a single
             candidate, so enumerating surfaces return exactly one operation.
 
         Returns
@@ -26610,8 +26623,9 @@ def crs_roundtrip(
         fallback operation.
 
     force_over : bool, optional
-        Keep coordinates on the source side of the antimeridian instead of
-        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
+        Disable longitude wrapping (PROJ ``FORCE_OVER=YES``). Otherwise a
+        computed longitude may use -180 instead of +180, even between
+        equivalent CRS definitions.
 
     Returns
     -------
@@ -27646,8 +27660,10 @@ def crs_transform(
         fallback operation.
 
     force_over : bool, optional
-        Keep coordinates on the source side of the antimeridian instead of
-        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
+        Disable longitude wrapping (PROJ ``FORCE_OVER=YES``). By default a
+        computed geographic result uses the canonical longitude branch; an
+        identity preserves the input numbers. Equivalent but distinct CRS
+        definitions may still compute a result, e.g. -180 instead of +180.
     domain_errors : {'raise', 'mask'}
         By default a projection-domain miss raises ``TransformError``. With
         ``'mask'``, append a boolean scalar or array to the result: ``False``
@@ -27814,9 +27830,10 @@ def crs_transform_bounds(
         fallback operation.
 
     force_over : bool, optional
-        Keep coordinates on the source side of the antimeridian instead of
-        wrapping into ``[-180, 180]`` (PROJ ``FORCE_OVER=YES``).
-        Bounds use literal longitude values in this mode: geographic source
+        Disable longitude wrapping (PROJ ``FORCE_OVER=YES``). Otherwise a
+        computed longitude may use -180 instead of +180, even between
+        equivalent CRS definitions.
+        With ``force_over=True``, geographic source
         bounds sample the closed numeric segment between west and east, and
         geographic target bounds return numeric longitude extrema rather than
         a periodic cover. Literal identity bounds retain out-of-period values;

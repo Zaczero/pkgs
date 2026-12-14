@@ -763,3 +763,155 @@ def test_crs_metadata_properties_agree_with_info_dict() -> None:
     assert crs.ellipsoid is not None
     if 'ellipsoid' in info:
         assert crs.ellipsoid['name'] == info['ellipsoid']['name']
+
+
+@pytest.mark.parametrize(
+    'code', [4326, 32632, 3035, 2263, 4807, 3413, 3031, 32661, 32761, 29873]
+)
+def test_catalogue_accepts_external_decimal_precision(code: int) -> None:
+    external = pyproj.CRS.from_epsg(code)
+    for text in (external.to_wkt(), external.to_json()):
+        parsed = gm.CRS(text)
+        before = parsed.to_wkt()
+        assert parsed.to_epsg(min_confidence=100) == code
+        assert parsed.to_authority(authority='EPSG', min_confidence=100) == (
+            'EPSG',
+            str(code),
+        )
+        assert parsed.to_wkt() == before
+
+
+def test_catalogue_does_not_ignore_polar_axis_meridians() -> None:
+    text = pyproj.CRS.from_epsg(32661).to_wkt()
+    rotated = text.replace('MERIDIAN[180,', 'MERIDIAN[179,')
+    assert rotated != text
+    assert gm.CRS(rotated).to_epsg(min_confidence=100) is None
+
+
+@pytest.mark.parametrize('code', [4326, 32632, 3035, 2263, 4807])
+def test_legacy_wkt_must_keep_the_same_axes_and_meridian(code: int) -> None:
+    parsed = gm.CRS(pyproj.CRS.from_epsg(code).to_wkt(version='WKT1_GDAL'))
+    if code == 3035:
+        # GDAL's WKT1 has implicit XY, not EPSG:3035's northing/easting.
+        assert parsed.axis_order != gm.CRS(code).axis_order
+        assert parsed.to_epsg(min_confidence=100) is None
+    elif code == 4807:
+        # This dialect writes PRIMEM in degrees even when GEOGCS says grad.
+        # The unqualified WKT reader must not guess or silently move Paris.
+        assert parsed.info['prime_meridian']['longitude'] == 2.33722917
+        assert parsed.to_epsg(min_confidence=100) is None
+    else:
+        assert parsed.to_epsg(min_confidence=100) == code
+
+
+def test_catalogue_rounding_does_not_change_operational_equivalence() -> None:
+    crs = gm.CRS(32632)
+    wkt = crs.to_wkt()
+    rounded = wkt.replace('0.017453292519943295', '0.0174532925199433')
+    assert rounded != wkt
+    candidate = gm.CRS(rounded)
+    assert candidate.to_epsg(min_confidence=100) == 32632
+    assert not candidate.same_as(crs, mode='equivalent')
+    assert not crs.same_as(candidate, mode='ignore_axis_order')
+    for tampered in (
+        rounded.replace('0.0174532925199433', '0.01745329252'),
+        rounded.replace('0.0174532925199433', '0.017453292519943292'),
+        rounded.replace('"degree"', '"authored degree"'),
+        rounded.replace(
+            '"False easting",500000,', '"False easting",500000.00000000006,'
+        ),
+        rounded.replace('"False easting",500000,', '"False easting",500000.001,'),
+    ):
+        assert tampered != rounded
+        assert gm.CRS(tampered).to_epsg(min_confidence=100) is None
+
+
+@pytest.mark.parametrize(
+    ('code', 'unit', 'capitalized'),
+    [(32631, 'degree', 'Degree'), (2227, 'US survey foot', 'US Survey Foot')],
+)
+def test_catalogue_unit_case_in_legacy_wkt(
+    code: int, unit: str, capitalized: str
+) -> None:
+    wkt = pyproj.CRS(code).to_wkt(version='WKT1_GDAL')
+    parsed = gm.CRS(wkt.replace(f'"{unit}"', f'"{capitalized}"'))
+    assert f'"{capitalized}"' in parsed.to_wkt()
+    assert parsed.to_epsg(min_confidence=100) == code
+    assert not parsed.same_as(gm.CRS(code), mode='equivalent')
+
+
+@pytest.mark.parametrize(
+    ('code', 'parameter', 'value'),
+    [
+        (32651, 'Longitude of natural origin', 123.00000000000001),  # same SI double
+        (29873, 'Azimuth at projection centre', 53.31582047322222),
+        (29873, 'Angle from Rectified to Skew Grid', 53.13010236111112),
+        (2154, 'Latitude of 1st standard parallel', 49.00000000000001),
+    ],
+)
+def test_catalogue_keeps_distinct_projection_angles(
+    code: int, parameter: str, value: float
+) -> None:
+    original = gm.CRS(code)
+    data = json.loads(original.to_projjson())
+    params = data['conversion']['parameters']
+    next(p for p in params if p['name'] == parameter)['value'] = value
+    changed = gm.CRS(data)
+    assert changed.to_epsg(min_confidence=100) is None
+    assert not changed.same_as(original, mode='equivalent')
+    assert not original.same_as(changed, mode='equivalent')
+
+
+def test_utm_does_not_ignore_duplicate_easting() -> None:
+    data = json.loads(gm.CRS(32631).to_projjson())
+    params = data['conversion']['parameters']
+    easting = next(p for p in params if p['name'] == 'False easting')
+    params.insert(0, {**easting, 'value': 500001})
+    assert gm.CRS(data).to_epsg(min_confidence=100) is None
+
+
+def test_azimuth_wrap() -> None:
+    wkt = gm.CRS(29873).to_wkt()
+    angle = '53.31582047222222'
+    assert angle in wkt
+    positive = gm.CRS(wkt.replace(angle, '45'))
+    negative = gm.CRS(wkt.replace(angle, '-315'))
+    assert positive.same_as(negative, mode='equivalent')
+
+
+def test_lambert_conic_equivalent_forms() -> None:
+    one = gm.CRS('+proj=lcc +lat_0=30 +lat_1=30 +type=crs')
+    two = gm.CRS('+proj=lcc +lat_0=30 +lat_1=30 +lat_2=30 +type=crs')
+    assert one.same_as(two, mode='equivalent')
+    assert two.same_as(one, mode='equivalent')
+
+
+def test_lambert_conic_catalogue_comparison_is_directional() -> None:
+    original = gm.CRS(2154)
+    data = json.loads(original.to_projjson())
+    params = data['conversion']['parameters']
+    params[2]['value'], params[3]['value'] = 44, 49
+    swapped = gm.CRS(data)
+    assert swapped.to_epsg(min_confidence=100) == 2154
+    assert swapped.same_as(original, mode='equivalent')
+
+    # Lambert-93 converted to 1SP. Converting the catalogue's 2SP to compare
+    # must not round the caller's easting back to the catalogue's 700000.
+    data['conversion'] = {
+        'name': 'Lambert-93',
+        'method': {'name': 'Lambert Conic Conformal (1SP)'},
+        'parameters': [
+            {'name': name, 'value': value, 'unit': unit}
+            for name, value, unit in (
+                ('Latitude of natural origin', 46.51943022398677, 'degree'),
+                ('Longitude of natural origin', 3, 'degree'),
+                ('Scale factor at natural origin', 0.9990510286374692, 'unity'),
+                ('False easting', 700000.0000000001, 'metre'),
+                ('False northing', 6602157.8388103265, 'metre'),
+            )
+        ],
+    }
+    changed = gm.CRS(data)
+    assert '700000.0000000001' in changed.to_wkt()
+    assert changed.to_epsg(min_confidence=100) is None
+    assert not changed.same_as(original, mode='equivalent')

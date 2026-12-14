@@ -969,6 +969,35 @@ projection parameters. The difference can be tiny over the radar grid but
 reach metres near the projection's antipode. Preserve the full factors on
 export. Authority and code are metadata queries, not replacement definitions.
 
+`identify()`, `to_authority()` and `to_epsg()` allow for the limited decimal
+precision of unit factors and measures in GDAL and PROJ output. Even a match
+at `min_confidence=100` does not prove that the definitions are interchangeable.
+Use `same_as()` to compare meaning. Transformations use the supplied definition,
+not the catalogue match.
+
+For example, the rounded degree above puts a polar origin of 90° just beyond
+the pole. If a data product specifies an EPSG CRS and the WKT is only its
+limited-precision rendering, check the match and request the catalogue
+definition explicitly:
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+# Simulate a product with the common 15-digit WKT rendering of degrees.
+wkt = gm.CRS(32661).to_wkt().replace('0.017453292519943295', '0.0174532925199433')
+reported = gm.CRS(wkt)
+if reported.to_epsg(min_confidence=100) != 32661:
+    raise ValueError('Expected the product in WGS 84 / UPS North (N,E)')
+lon, lat = gm.crs_transform(32661, 4326, 2_000_000, 1_000_000)
+print(round(lon, 4), round(lat, 4))
+```
+
+For a custom CRS, request the full-precision definition from the producer.
+Prefer WKT2 or PROJJSON over legacy WKT1: WKT1 can omit axis order, and
+some GDAL exports express the Paris prime meridian in degrees even when
+the geographic unit is grad. Gometry does not infer a different unit from
+the name or silently substitute an EPSG definition.
+
 Per-CRS introspection lives on the object as properties — [`definition`][gometry.CRS.definition],
 [`is_geographic`][gometry.CRS.is_geographic],
 [`is_projected`][gometry.CRS.is_projected], [`kind`][gometry.CRS.kind], [`name`][gometry.CRS.name], [`authority`][gometry.CRS.authority], [`code`][gometry.CRS.code], [`axis_order`][gometry.CRS.axis_order], [`axes`][gometry.CRS.axes],
@@ -1052,6 +1081,13 @@ source bounds sample the closed segment from `min(west, east)` to
 `max(west, east)`, and geographic target bounds return numeric extrema rather
 than a periodic cover. Identity bounds retain out-of-period longitudes in
 literal mode.
+
+For **points**, an identity operation keeps the supplied numbers. A computed
+geographic result normally wraps longitude: `+180` can become `-180` even
+between equivalent definitions such as WKT and an EPSG code. If a raster
+edge must stay on the same side of the cut, keep the original coordinates
+when they are already in the target frame, or request `force_over=True`
+for the transformation. This disables wrapping, not floating-point rounding.
 
 ### Keep the shape of a raster
 
