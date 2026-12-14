@@ -6,20 +6,16 @@ import math
 import textwrap
 from typing import TYPE_CHECKING, Any
 
-import matplotlib as mpl
-from benchroom.plot import PALETTE, save, theme
-from matplotlib.figure import Figure
-
 if TYPE_CHECKING:
     from pathlib import Path
 
-SERVER_COLORS = {
-    'h2corn': PALETTE['blue'],
-    'gunicorn': PALETTE['green'],
-    'hypercorn': PALETTE['red'],
-    'uvicorn': PALETTE['gold'],
-    'grpcio': PALETTE['green'],
-    'grpclib': PALETTE['gold'],
+_SERVER_PALETTE_KEYS = {
+    'h2corn': 'blue',
+    'gunicorn': 'green',
+    'hypercorn': 'red',
+    'uvicorn': 'gold',
+    'grpcio': 'green',
+    'grpclib': 'gold',
 }
 SERVER_MARKERS = {
     'h2corn': 'o',
@@ -152,6 +148,9 @@ def plot_variants(path: Path) -> tuple[Path, ...]:
 
 def plot_results(record: dict[str, Any], path: Path) -> tuple[Path, ...]:
     """Render wide and narrow, light and dark variants of one scenario."""
+    # Measurement and text reports do not need Matplotlib.
+    from benchroom.plot import theme
+
     plots = plot_variants(path)
     styles = ((False, False), (False, True), (True, False), (True, True))
     for destination, (narrow, dark) in zip(plots, styles, strict=True):
@@ -163,6 +162,10 @@ def plot_results(record: dict[str, Any], path: Path) -> tuple[Path, ...]:
 def _plot_results(
     record: dict[str, Any], path: Path, *, dark: bool, narrow: bool
 ) -> None:
+    import matplotlib as mpl
+    from benchroom.plot import PALETTE, save
+    from matplotlib.figure import Figure
+
     results = record['aggregate']
     title = record['scenario']
     websocket = record['type'] == 'ws'
@@ -180,11 +183,11 @@ def _plot_results(
 
     names = sorted(
         record.get('requested_servers', [*results, *failures]),
-        key=lambda name: list(SERVER_COLORS).index(name),
+        key=lambda name: list(_SERVER_PALETTE_KEYS).index(name),
     )
     labels = [record.get('stack_labels', {}).get(name, name) for name in names]
     rates = [results[name]['rps'] if name in results else math.nan for name in names]
-    colors = [SERVER_COLORS[name][dark] for name in names]
+    colors = [PALETTE[_SERVER_PALETTE_KEYS[name]][dark] for name in names]
     foreground = mpl.rcParams['text.color']
 
     throughput = axes[0]
@@ -268,7 +271,7 @@ def _plot_results(
 
     latency = axes[1]
     plotted = False
-    for name, label in zip(names, labels, strict=True):
+    for name, label, color in zip(names, labels, colors, strict=True):
         if name not in results:
             continue
         percentiles = results[name]['latency_percentiles']
@@ -280,7 +283,7 @@ def _plot_results(
         latency.plot(
             [float(key.removeprefix('p')) for key, _ in points],
             [value * 1000 for _, value in points],
-            color=SERVER_COLORS[name][dark],
+            color=color,
             linestyle=SERVER_LINESTYLES.get(name, '-'),
             marker=SERVER_MARKERS.get(name, 'o'),
             label=label,
