@@ -3,7 +3,7 @@ import socket
 import struct
 import zlib
 from contextlib import suppress
-from typing import NamedTuple
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import h2.config
 import h2.connection
@@ -18,6 +18,7 @@ from tests._support import (
     close_on_error,
     finish_h2_connection,
     h2_request,
+    http1_request,
     open_h2_connection,
     read_h2_response,
     read_http1_response,
@@ -27,6 +28,12 @@ from tests._support import (
 )
 
 pytestmark = pytest.mark.asyncio
+
+
+@runtime_checkable
+class _PausableReader(Protocol):
+    # uvloop's TCPTransport supports this without subclassing asyncio.ReadTransport.
+    def pause_reading(self) -> None: ...
 
 
 class _H2WsHandshake(NamedTuple):
@@ -1766,6 +1773,101 @@ async def test_h2_websocket_peer_close_drains_full_inbound_queue() -> None:
     assert messages == payloads
     assert received[-1]['type'] == 'websocket.disconnect'
     assert received[-1]['code'] == 1000
+
+
+async def test_http1_websocket_answers_ping_before_outbound_queue_drains() -> None:
+    """A busy sender must leave turns for client control frames."""
+    count = 64
+    payload = b'x' * (256 << 10)
+
+    async def app(scope, receive, send):
+        await receive()
+        await send({'type': 'websocket.accept'})
+        for _ in range(count):
+            await send({'type': 'websocket.send', 'bytes': payload})
+        await receive()
+
+    config = Config(port=0, lifespan='off', websocket_ping_interval=None)
+    async with running_server(app, config) as server:
+        reader, writer, _ = await _http1_open_websocket_stream(
+            port=server_port(server), path='/ws'
+        )
+        try:
+            async with asyncio.timeout(5):
+                # Ping as soon as the first frame starts, before draining its payload.
+                pending = await reader.readexactly(2)
+                writer.write(_encode_ws_client_frame(0x9, b'probe'))
+                await writer.drain()
+                received = 0
+                pong_after = None
+                while received < count or pong_after is None:
+                    chunk = await reader.read(256 << 10)
+                    assert chunk
+                    await asyncio.sleep(0.001)  # Keep the sender backpressured.
+                    frames, pending = _parse_ws_frames(pending + chunk)
+                    for opcode, data in frames:
+                        if opcode == 0xA:
+                            assert data == b'probe'
+                            pong_after = received
+                        else:
+                            assert opcode == 0x2 and data == payload
+                            received += 1
+                assert 0 < pong_after < count
+        finally:
+            await _close_writer_after_expected_reset(writer)
+
+
+@pytest.mark.parametrize('app_returns', [False, True])
+async def test_http1_websocket_ping_timeout_releases_blocked_writer(
+    app_returns: bool,
+) -> None:
+    """Keepalive must free the only connection even if a frame can't drain."""
+    start = asyncio.Event()
+
+    async def app(scope, receive, send):
+        if scope['type'] == 'http':
+            await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+            await send({'type': 'http.response.body', 'body': b'available'})
+            return
+
+        assert await receive() == {'type': 'websocket.connect'}
+        await send({'type': 'websocket.accept'})
+        await start.wait()
+        with suppress(SendAfterCloseError):
+            await send({'type': 'websocket.send', 'bytes': b'x' * (8 << 20)})
+            if not app_returns:
+                await receive()
+
+    config = Config(
+        port=0,
+        lifespan='off',
+        limit_connections=1,
+        websocket_ping_interval=0.25,
+        timeout_websocket_ping=0.1,
+    )
+    async with running_server(app, config) as server:
+        port = server_port(server)
+        reader, writer, _ = await _http1_open_websocket_stream(port=port, path='/ws')
+        try:
+            sock = writer.get_extra_info('socket')
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            start.set()
+            header = await asyncio.wait_for(reader.readexactly(1), timeout=2)
+            assert header[0] & 0x0F == 0x2  # Binary frame in progress.
+            transport = writer.transport
+            assert isinstance(transport, _PausableReader)
+            transport.pause_reading()
+
+            # Don't resume or close the WebSocket to unblock the server.
+            status, _, body, _ = await asyncio.wait_for(
+                http1_request(
+                    port=port, request=b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n'
+                ),
+                timeout=4,
+            )
+            assert (status, body) == (200, b'available')
+        finally:
+            await _close_writer_after_expected_reset(writer)
 
 
 @pytest.mark.parametrize('queued_messages', [32, 33, 64])

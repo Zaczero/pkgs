@@ -1880,9 +1880,16 @@ class Config:
     )
     timeout_websocket_ping: float | None = _option(
         default=30.0,
-        doc='Time limit in seconds to wait for a pong after a server WebSocket ping. Use None (or "none") to disable. No effect while `websocket_ping_interval` is None.',
+        doc=(
+            'Seconds to wait for a pong after a server WebSocket ping. '
+            'On accepted HTTP/1.1 WebSockets, a blocked write or flush also times out '
+            'after the ping interval plus this timeout without progress. '
+            'Use None (or "none") to disable both limits. No effect while '
+            '`websocket_ping_interval` is None.'
+        ),
         cli_help=(
-            'Seconds to wait for a pong after a server WebSocket ping '
+            'Seconds to wait for a WebSocket pong; added to the ping interval '
+            'for the HTTP/1.1 WebSocket write idle limit '
             '(use "none" to disable; inactive when ping interval is none).'
         ),
         env_parse=_parse_optional_float,

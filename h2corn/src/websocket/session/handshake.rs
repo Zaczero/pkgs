@@ -170,9 +170,11 @@ where
 #[cfg(test)]
 mod tests {
 
-    use bytes::Bytes;
+    use std::num::NonZeroUsize;
+
+    use bytes::{Bytes, BytesMut};
     use pyo3::Python;
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, watch};
 
     use super::{HandshakeEvent, drive_denial_response, receive_handshake_event};
     use crate::bridge::{
@@ -184,16 +186,23 @@ mod tests {
     use crate::http::response::{FinalResponseBody, HttpResponseTransport, ResponseAction};
     use crate::http::types::{FinalResponseStatus, HttpStatusCode, ResponseHeaders, status_code};
     use crate::pyloop::TaskSlot;
-    use crate::runtime::{AppRuntimeHandle, test_fixtures};
+    use crate::runtime::{AppRuntimeHandle, ShutdownState, test_fixtures};
     use crate::websocket::app::{RunningWebSocketApp, WebSocketAppTask};
     use crate::websocket::close_code;
-    use crate::websocket::session::WebSocketHandshakeTransport;
+    use crate::websocket::codec::WebSocketCodec;
+    use crate::websocket::session::{
+        AcceptedSessionConfig, AcceptedWebSocketState, AcceptedWebSocketTransport,
+        EncodedWebSocketFrame, FrameFlushMode, TransportRead, WebSocketHandshakeTransport,
+        run_accepted_session,
+    };
 
     #[derive(Default)]
     struct RecordingHandshakeTransport {
         calls: Vec<&'static str>,
         body_chunks: Vec<Bytes>,
         final_bodies: Vec<Bytes>,
+        frame_buf: BytesMut,
+        wire: Vec<u8>,
     }
 
     impl HttpResponseTransport for RecordingHandshakeTransport {
@@ -266,6 +275,43 @@ mod tests {
         }
     }
 
+    impl AcceptedWebSocketTransport for RecordingHandshakeTransport {
+        fn websocket_codec(&mut self, max_message_size: Option<NonZeroUsize>) -> WebSocketCodec {
+            WebSocketCodec::with_options(max_message_size)
+        }
+
+        async fn send_frame(
+            &mut self,
+            frame: EncodedWebSocketFrame,
+            _flush: FrameFlushMode,
+        ) -> Result<(), H2CornError> {
+            let (head, payload) = frame.segments();
+            self.wire.extend_from_slice(head);
+            if let Some(payload) = payload {
+                self.wire.extend_from_slice(payload);
+            }
+            Ok(())
+        }
+
+        fn frame_buf(&mut self) -> &mut BytesMut {
+            &mut self.frame_buf
+        }
+
+        async fn read_into_codec(
+            &mut self,
+            _codec: &mut WebSocketCodec,
+        ) -> Result<TransportRead, H2CornError> {
+            std::future::pending().await
+        }
+
+        async fn finish_session(
+            &mut self,
+            _state: &mut AcceptedWebSocketState,
+        ) -> Result<(), H2CornError> {
+            Ok(())
+        }
+    }
+
     fn final_status(status: HttpStatusCode) -> FinalResponseStatus {
         FinalResponseStatus::new(status).expect("test status is final")
     }
@@ -332,6 +378,50 @@ mod tests {
 
         running_app.task.abort();
         drop(running_app);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    async fn accepted_session_sends_deferred_message_before_queued_message() {
+        let mut running = running_app_with_buffered_event(
+            WebSocketOutboundEvent::Accept {
+                subprotocol: None,
+                headers: ResponseHeaders::new(),
+            },
+            completed_app_task(&test_app()),
+        );
+        assert!(matches!(
+            receive_handshake_event(&mut running)
+                .await
+                .expect("accept handshake"),
+            HandshakeEvent::Accept { .. }
+        ));
+
+        // Recreate the handoff when ordered() took the first channel send
+        // before noticing the inline Accept. The next send is still queued.
+        running.deferred = Some(WebSocketOutboundEvent::SendBytes(PayloadBytes::from(
+            Bytes::from_static(b"a"),
+        )));
+        let (send_tx, send_rx) = mpsc::channel(1);
+        running.send_rx = send_rx;
+        send_tx
+            .try_send(WebSocketOutboundEvent::SendBytes(PayloadBytes::from(
+                Bytes::from_static(b"b"),
+            )))
+            .expect("second send fits");
+
+        let (_shutdown_tx, shutdown) = watch::channel(ShutdownState::Running);
+        let mut transport = RecordingHandshakeTransport::default();
+        run_accepted_session(&mut transport, &mut running, AcceptedSessionConfig {
+            max_message_size: None,
+            per_message_deflate: false,
+            keep_alive: None,
+            shutdown,
+        })
+        .await
+        .expect("accepted session completes");
+        drop(running);
+        assert_eq!(transport.wire.as_slice(), b"\x82\x01a\x82\x01b");
     }
 
     #[tokio::test]

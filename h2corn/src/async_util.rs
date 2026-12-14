@@ -1,4 +1,7 @@
+use std::future::poll_fn;
 use std::io::{self, IoSlice};
+use std::pin::pin;
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -96,11 +99,30 @@ pub(crate) async fn send_best_effort<T>(tx: &mpsc::Sender<T>, value: T) {
     }
 }
 
-/// Drive `write_vectored` to completion over `slices`. Owns only completion:
-/// callers keep protocol framing, batching, and buffered-writer flush policy.
+/// No timer or clock access for an immediately ready operation. A pending
+/// write retains its cursor; after expiry the caller must discard the connection.
+pub(crate) async fn write_with_idle_limit<T>(
+    idle: Option<Duration>,
+    write: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    let Some(limit) = idle else {
+        return write.await;
+    };
+    let mut write = pin!(write);
+    if let Poll::Ready(result) = poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx))).await {
+        return result;
+    }
+    timeout(limit, write)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "transport output stalled"))?
+}
+
+/// Drive nonempty slices to completion. Only a positive write renews the
+/// idle budget. Callers own framing, batching and buffered-writer flushing.
 pub(crate) async fn write_all_vectored<W>(
     writer: &mut W,
     slices: &mut [IoSlice<'_>],
+    idle: Option<Duration>,
 ) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -108,7 +130,7 @@ where
     let mut bufs = slices;
     IoSlice::advance_slices(&mut bufs, 0);
     while !bufs.is_empty() {
-        let written = writer.write_vectored(bufs).await?;
+        let written = write_with_idle_limit(idle, writer.write_vectored(bufs)).await?;
         if written == 0 {
             return Err(io::Error::from(io::ErrorKind::WriteZero));
         }
@@ -236,7 +258,7 @@ mod write_all_vectored_tests {
             max_per_call: 3,
             ..ThrottledWriter::default()
         };
-        write_all_vectored(&mut writer, &mut slices)
+        write_all_vectored(&mut writer, &mut slices, None)
             .await
             .expect("throttled writer eventually completes");
         assert_eq!(writer.bytes, b"abcdefgh");
@@ -246,7 +268,7 @@ mod write_all_vectored_tests {
     #[tokio::test]
     async fn all_empty_slices_succeed_without_write_zero() {
         let mut slices = [IoSlice::new(b""), IoSlice::new(b"")];
-        write_all_vectored(&mut ZeroWriter, &mut slices)
+        write_all_vectored(&mut ZeroWriter, &mut slices, None)
             .await
             .expect("empty vectors must not call write_vectored");
     }
@@ -254,7 +276,7 @@ mod write_all_vectored_tests {
     #[tokio::test]
     async fn zero_progress_with_remaining_bytes_is_write_zero() {
         let mut slices = [IoSlice::new(b"x")];
-        let err = write_all_vectored(&mut ZeroWriter, &mut slices)
+        let err = write_all_vectored(&mut ZeroWriter, &mut slices, None)
             .await
             .expect_err("zero progress must fail");
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);

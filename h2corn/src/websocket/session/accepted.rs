@@ -1,5 +1,7 @@
-use std::future::pending;
+use std::future::{pending, poll_fn};
 use std::ops::ControlFlow;
+use std::pin::pin;
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,7 +15,7 @@ use crate::bridge::{
     WebSocketInboundTrySendError, WebSocketOutboundEvent,
 };
 use crate::config::WebSocketKeepAlive;
-use crate::error::{ErrorExt as _, FailureDomain, H2CornError, WebSocketError, WebSocketFrameKind};
+use crate::error::{ErrorExt as _, FailureDomain, H2CornError, WebSocketError};
 use crate::http::types::BytesStr;
 use crate::runtime::{ShutdownKind, ShutdownState};
 use crate::websocket::app::RunningWebSocketApp;
@@ -194,10 +196,15 @@ where
     }
 
     async fn run(mut self) -> Result<AcceptedSessionOutcome, H2CornError> {
-        let result = loop {
-            if let ControlFlow::Break(result) = self.flush_ready_outbound().await? {
-                break result;
+        // The handshake consumes the one inline event. If a channel receive
+        // raced it, that already-dequeued event comes before every later one.
+        if let Some(first) = self.running_app.deferred.take() {
+            let first = parse_accepted_outbound_event(first)?;
+            if let ControlFlow::Break(result) = self.process_outbound_batch(Some(first)).await? {
+                return Ok(self.outcome(result));
             }
+        }
+        let result = loop {
             if let ControlFlow::Break(result) = self.drain_decoded_frames().await? {
                 break result;
             }
@@ -207,12 +214,16 @@ where
             }
         };
 
-        Ok(AcceptedSessionOutcome {
+        Ok(self.outcome(result))
+    }
+
+    fn outcome(self, result: Result<(), H2CornError>) -> AcceptedSessionOutcome {
+        AcceptedSessionOutcome {
             state: self.state,
             rx_bytes: self.rx_bytes,
             tx_bytes: self.tx_bytes,
             result,
-        })
+        }
     }
 
     async fn wait_session_event(
@@ -242,24 +253,19 @@ where
             () = self.running_app.task.join_store(), if !self.running_app.task.is_joined() => {
                 self.finish_after_app().await
             }
-            outbound_event = self.running_app.send_rx.recv() => {
-                if let Some(outbound_event) = outbound_event {
-                    let first = parse_accepted_outbound_event(outbound_event)?;
-                    return Ok(self
-                        .process_outbound_batch(Some(first))
-                        .await?
-                        .map_continue(|_| ()));
-                }
-                // All senders are gone, which means the application is on its
-                // way out — the same end as its task completing, reached by
-                // whichever the select observed first.
-                self.finish_after_app().await
-            },
             () = ping_sleep, if next_ping.is_some() => {
                 self.send_ping_and_arm_timeout().await?;
                 Ok(ControlFlow::Continue(()))
             },
             () = pong_timeout, if pong_deadline.is_some() => {
+                // A long inline write may have delayed processing of an
+                // already-arrived Pong. Give ready input one bounded turn.
+                if let ControlFlow::Break(result) = self.read_ready_input().await? {
+                    return Ok(ControlFlow::Break(result));
+                }
+                if self.ping.as_ref().and_then(PingState::pong_at).is_none() {
+                    return Ok(ControlFlow::Continue(()));
+                }
                 self.abort_for_ping_timeout();
                 Ok(ControlFlow::Break(Ok(())))
             },
@@ -271,6 +277,21 @@ where
                 } else {
                     Ok(ControlFlow::Continue(()))
                 }
+            },
+            outbound_event = self.running_app.send_rx.recv() => {
+                if let Some(outbound_event) = outbound_event {
+                    let first = parse_accepted_outbound_event(outbound_event)?;
+                    return match self.process_outbound_batch(Some(first)).await? {
+                        ControlFlow::Break(result) => Ok(ControlFlow::Break(result)),
+                        ControlFlow::Continue(OutboundBatchEnd::Drained)
+                            if self.running_app.send_rx.is_empty() => Ok(ControlFlow::Continue(())),
+                        ControlFlow::Continue(_) => self.read_ready_input().await,
+                    };
+                }
+                // All senders are gone, which means the application is on its
+                // way out — the same end as its task completing, reached by
+                // whichever the select observed first.
+                self.finish_after_app().await
             },
             permit = pending_capacity, if pending_inbound_len.is_some() => {
                 let message = self.pending_inbound.take().expect("capacity wait requires a pending message");
@@ -288,9 +309,42 @@ where
         }
     }
 
-    /// Drain the outbound events that are already available — `first`, then
-    /// the buffered handshake queue, then anything sitting in the channel —
-    /// flushing buffered frames once at the end of the batch.
+    /// One bounded input turn between busy output batches. A ready producer
+    /// must not starve a returned byte permit, a peer Close or a Pong behind
+    /// several reads. Never wait here or read past a backpressured message.
+    async fn read_ready_input(
+        &mut self,
+    ) -> Result<ControlFlow<Result<(), H2CornError>>, H2CornError> {
+        // A partial frame can span many segments without publishing any
+        // messages. Sixteen ordinary 4 KiB H1 reads match a 64 KiB batch.
+        const MAX_INPUT_STEPS: usize = 16;
+        for _ in 0..MAX_INPUT_STEPS {
+            if let Some(message) = self.pending_inbound.take() {
+                self.queue_inbound(message)?;
+                if self.pending_inbound.is_some() {
+                    break;
+                }
+                if let ControlFlow::Break(result) =
+                    self.handle_transport_read(TransportRead::Progress).await?
+                {
+                    return Ok(ControlFlow::Break(result));
+                }
+                continue;
+            }
+            let read = poll_fn(|cx| {
+                let mut read = pin!(self.transport.read_into_codec(&mut self.codec));
+                Poll::Ready(read.as_mut().poll(cx))
+            })
+            .await;
+            let Poll::Ready(event) = read else { break };
+            if let ControlFlow::Break(result) = self.handle_transport_read(event?).await? {
+                return Ok(ControlFlow::Break(result));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Drain the first event and ready channel messages. Flush once per batch.
     ///
     /// Bounded on both frames and payload bytes: every receive frees a
     /// channel slot the application can refill at once, so without a bound one
@@ -312,8 +366,6 @@ where
             }
             let outbound = if let Some(outbound) = next.take() {
                 outbound
-            } else if let Some(outbound) = self.running_app.send_buffer.take_ready() {
-                parse_accepted_outbound_event(outbound)?
             } else {
                 match self.running_app.send_rx.try_recv() {
                     Ok(outbound) => parse_accepted_outbound_event(outbound)?,
@@ -384,24 +436,6 @@ where
                 },
             }
         }
-    }
-
-    async fn flush_ready_outbound(
-        &mut self,
-    ) -> Result<ControlFlow<Result<(), H2CornError>>, H2CornError> {
-        let Some(outbound_event) = self
-            .running_app
-            .send_buffer
-            .take_ready()
-            .map(parse_accepted_outbound_event)
-            .transpose()?
-        else {
-            return Ok(ControlFlow::Continue(()));
-        };
-        Ok(self
-            .process_outbound_batch(Some(outbound_event))
-            .await?
-            .map_continue(|_| ()))
     }
 
     async fn handle_outbound(
@@ -582,17 +616,13 @@ where
         match frame {
             DecodedFrame::Text(text) => {
                 self.rx_bytes = self.rx_bytes.saturating_add(text.len() as u64);
-                self.queue_inbound(
-                    WebSocketInboundMessage::Text(text),
-                    WebSocketFrameKind::Text,
-                )
+                self.queue_inbound(WebSocketInboundMessage::Text(text))?;
+                Ok(ControlFlow::Continue(()))
             },
             DecodedFrame::Binary(data) => {
                 self.rx_bytes = self.rx_bytes.saturating_add(data.len() as u64);
-                self.queue_inbound(
-                    WebSocketInboundMessage::Bytes(data),
-                    WebSocketFrameKind::Binary,
-                )
+                self.queue_inbound(WebSocketInboundMessage::Bytes(data))?;
+                Ok(ControlFlow::Continue(()))
             },
             DecodedFrame::Ping(payload) => {
                 send_encoded_frame(
@@ -626,17 +656,14 @@ where
         }
     }
 
-    fn queue_inbound(
-        &mut self,
-        message: WebSocketInboundMessage,
-        kind: WebSocketFrameKind,
-    ) -> Result<ControlFlow<Result<(), H2CornError>>, H2CornError> {
+    fn queue_inbound(&mut self, message: WebSocketInboundMessage) -> Result<(), H2CornError> {
+        let kind = message.frame_kind();
         match self.running_app.recv_tx.try_send(message) {
-            Ok(()) => Ok(ControlFlow::Continue(())),
+            Ok(()) => Ok(()),
             Err(WebSocketInboundTrySendError::Full(message)) => {
                 debug_assert!(self.pending_inbound.is_none());
                 self.pending_inbound = Some(message);
-                Ok(ControlFlow::Continue(()))
+                Ok(())
             },
             Err(WebSocketInboundTrySendError::Closed) => {
                 WebSocketError::receive_channel_closed(kind).err()

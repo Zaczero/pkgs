@@ -20,6 +20,10 @@ Defaults and flags live in [WebSocket configuration](../configuration.md#websock
 - [`websocket_per_message_deflate`](../configuration.md#option-websocket_per_message_deflate) negotiates [RFC 7692](https://datatracker.ietf.org/doc/html/rfc7692) `permessage-deflate` when offered by the client.
 - [`websocket_ping_interval`](../configuration.md#option-websocket_ping_interval) and [`timeout_websocket_ping`](../configuration.md#option-timeout_websocket_ping) detect dead peers; setting `websocket_ping_interval` to `None` / `none` disables both pings and the pong timeout.
 
+On an accepted HTTP/1.1 WebSocket, writing a frame can block the next ping. With both keep-alive settings enabled, h2corn drops the connection if a write or flush stays blocked for the ping interval plus the pong timeout. Each successful partial write starts a fresh window. A large message can take longer than one window as long as it keeps moving. If a frame is already partially written, the server cannot append a Close frame safely.
+
+Setting either option to `None` disables this write limit. An application timeout on `send()` alone does not release the connection: the server may still have queued bytes to send after the application exits. HTTP/2 has separate [output and flow-control limits](operations.md#slow-http2-readers).
+
 ## HTTP/2-only deployment
 
 ```bash title="development command"

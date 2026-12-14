@@ -421,7 +421,7 @@ where
                     io::IoSlice::new(head.as_slice()),
                     io::IoSlice::new(body.as_ref()),
                 ];
-                write_all_vectored(writer.get_mut(), &mut slices).await?;
+                write_all_vectored(writer.get_mut(), &mut slices, None).await?;
                 return Ok(());
             }
             write_response_head(writer, status, &headers, close_after, framing).await?;
@@ -549,7 +549,7 @@ where
         io::IoSlice::new(b"\r\n"),
     ];
     // Caller already flushed the BufWriter so write order is preserved.
-    write_all_vectored(writer.get_mut(), &mut slices).await?;
+    write_all_vectored(writer.get_mut(), &mut slices, None).await?;
     Ok(())
 }
 

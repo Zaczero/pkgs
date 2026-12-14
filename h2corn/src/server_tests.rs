@@ -344,7 +344,7 @@ async fn prefixed_io_forwards_vectored_tcp_write_progress_and_errors() {
     resume_reader.send(()).expect("reader is waiting");
     tokio::time::timeout(
         Duration::from_secs(5),
-        write_all_vectored(&mut writer, remaining_slices),
+        write_all_vectored(&mut writer, remaining_slices, None),
     )
     .await
     .expect("writer resumes after peer reads")

@@ -1,11 +1,13 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 use std::{io, mem};
 
 use bytes::BytesMut;
 use smallvec::SmallVec;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufWriter};
 
+use crate::async_util::{write_all_vectored, write_with_idle_limit};
 use crate::config::ServerConfig;
 use crate::error::H2CornError;
 use crate::h1::http::{H1ResponseState, append_header_lines, write_empty_response};
@@ -38,6 +40,7 @@ struct H1WebSocketTransport<R, W> {
     buffer: BytesMut,
     frame_buf: BytesMut,
     pending_frames: SmallVec<[EncodedWebSocketFrame; 4]>,
+    write_idle: Option<Duration>,
     response: H1ResponseState,
     writer: BufWriter<W>,
 }
@@ -124,7 +127,8 @@ where
         if self.pending_frames.is_empty() {
             return Ok(());
         }
-        write_websocket_frames_vectored(&mut self.writer, &self.pending_frames).await?;
+        write_websocket_frames_vectored(&mut self.writer, &self.pending_frames, self.write_idle)
+            .await?;
         self.pending_frames.clear();
         Ok(())
     }
@@ -192,6 +196,16 @@ where
         buffer,
         frame_buf: BytesMut::with_capacity(INITIAL_FRAME_BUF_CAPACITY),
         pending_frames: SmallVec::new(),
+        // An inline H1 write can prevent the next keepalive probe. Bound
+        // *inactivity* by one probe window, not the size or duration of a
+        // message. Neither pings nor a timeout alone enable this limit.
+        write_idle: context
+            .request
+            .connection
+            .config
+            .websocket
+            .keep_alive
+            .and_then(|ping| ping.interval.checked_add(ping.timeout?)),
         response: H1ResponseState::new(true),
         writer,
     };
@@ -205,14 +219,17 @@ where
     .await
 }
 
+/// A timed-out batch may have sent a partial frame. Propagate the I/O
+/// error directly: neither linger nor a Close write can safely follow it.
 async fn write_websocket_frames_vectored<W>(
     writer: &mut BufWriter<W>,
     frames: &[EncodedWebSocketFrame],
+    idle: Option<Duration>,
 ) -> Result<(), H2CornError>
 where
     W: AsyncWrite + Unpin,
 {
-    writer.flush().await?;
+    write_with_idle_limit(idle, writer.flush()).await?;
     let mut slices = SmallVec::<[io::IoSlice<'_>; 8]>::new();
     for frame in frames {
         let (header, payload) = frame.segments();
@@ -221,8 +238,8 @@ where
             slices.push(io::IoSlice::new(payload));
         }
     }
-    crate::async_util::write_all_vectored(writer.get_mut(), slices.as_mut_slice()).await?;
-    writer.get_mut().flush().await?;
+    write_all_vectored(writer.get_mut(), slices.as_mut_slice(), idle).await?;
+    write_with_idle_limit(idle, writer.get_mut().flush()).await?;
     Ok(())
 }
 
@@ -341,6 +358,62 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn blocked_partial_frame_stops_at_keep_alive_deadline() {
+        let (writer, mut reader) = tokio::io::duplex(1);
+        let frames = [EncodedWebSocketFrame::Contiguous(Bytes::from_static(
+            b"\x89\x00",
+        ))];
+        let deadline = tokio::time::Instant::now()
+            .checked_add(std::time::Duration::from_secs(2))
+            .unwrap();
+        let mut writer = BufWriter::new(writer);
+        let error = write_websocket_frames_vectored(
+            &mut writer,
+            &frames,
+            Some(std::time::Duration::from_secs(2)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error.kind(), crate::error::ErrorKind::Io(e) if e.kind() == io::ErrorKind::TimedOut)
+        );
+        assert_eq!(tokio::time::Instant::now(), deadline);
+        drop(writer);
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut bytes)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"\x89");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reading_peer_can_take_longer_than_one_probe_window() {
+        use tokio::io::AsyncReadExt as _;
+        let (writer, mut reader) = tokio::io::duplex(1);
+        let mut writer = BufWriter::new(writer);
+        let frames = [EncodedWebSocketFrame::Contiguous(Bytes::from_static(
+            b"\x82\x02ab",
+        ))];
+        let (sent, received) = tokio::join!(
+            write_websocket_frames_vectored(
+                &mut writer,
+                &frames,
+                Some(std::time::Duration::from_secs(2))
+            ),
+            async {
+                let mut bytes = [0; 4];
+                for byte in &mut bytes {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    *byte = reader.read_u8().await.unwrap();
+                }
+                bytes
+            }
+        );
+        sent.unwrap();
+        assert_eq!(&received, b"\x82\x02ab");
+    }
+
     #[tokio::test]
     async fn h1_vectored_frames_preserve_segments_and_handle_partial_writes() {
         let payload = Bytes::from_static(b"payload");
@@ -356,7 +429,7 @@ mod tests {
         assert_eq!(frames[1].segments().1.unwrap().as_ptr(), payload_ptr);
 
         let mut writer = BufWriter::new(PartialVectoredWriter::default());
-        write_websocket_frames_vectored(&mut writer, &frames)
+        write_websocket_frames_vectored(&mut writer, &frames, None)
             .await
             .unwrap();
 
