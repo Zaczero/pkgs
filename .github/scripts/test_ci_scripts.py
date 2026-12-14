@@ -15,6 +15,8 @@ from typing import Any
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -291,6 +293,7 @@ def test_route_vendored_markdown_compiled_by_rust() -> None:
 
 def test_path_classification_and_codeql_languages_stay_in_sync() -> None:
     assert ci_lib.classify_paths(['pyproject.toml'])['python'] is True
+    assert ci_lib.classify_paths(['gres/pyproject.toml'])['tooling'] is True
     assert ci_lib.classify_paths(['vendor/pyo3/src/lib.rs'])['rust'] is True
     assert ci_lib.classify_paths(['gometry/docs/index.md']) == {
         'python': False,
@@ -417,6 +420,26 @@ def test_release_workflow_choices_match_release_packages() -> None:
     triggers = release_yaml.get('on', release_yaml.get(True))
     options = triggers['workflow_dispatch']['inputs']['package']['options']
     assert options == ci_lib.list_packages('release')
+
+
+def test_published_requirements_leave_newer_versions_eligible() -> None:
+    # Only exempt a specific upper bound with a regression for the known break.
+    caps = []
+    for package in ci_lib.list_packages('release'):
+        project = ci_lib.load_toml(Path(package) / 'pyproject.toml')['project']
+        requirements = [('Python', SpecifierSet(project.get('requires-python', '')))]
+        extras = project.get('optional-dependencies', {})
+        for deps in (project.get('dependencies', []), *extras.values()):
+            requirements.extend(
+                (req.name, req.specifier) for req in map(Requirement, deps)
+            )
+        for name, specifiers in requirements:
+            caps.extend(
+                f'{package}: {name}{spec}'
+                for spec in specifiers
+                if spec.operator not in {'>=', '>', '!='}
+            )
+    assert not caps, f'Published requirements block newer releases: {caps}'
 
 
 def test_gres_cargo_and_wheel_paths_omit_libtiff_but_source_uv_keeps_it() -> None:

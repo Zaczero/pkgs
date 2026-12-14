@@ -36,6 +36,7 @@ IGNORED_PATHS = re.compile(
 )
 TOOLING_PATHS = re.compile(
     r'^(?:\.github/|tools/|package\.json$|bun\.lock$|tsconfig\.json$|pyproject\.toml$|ruff\.toml$|shell\.nix$)'
+    r'|^[^/]+/pyproject\.toml$'
     r'|^(?:[^/]+/)?(?:docs|overrides)/'
     r'|^(?:[^/]+/)?tools/docs/'
     r'|^[^/]+/properdocs\.yml$'

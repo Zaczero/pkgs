@@ -27,3 +27,11 @@ workflow requires the exact package and version before creating a tag; tag CI
 checks the tagged copy before scheduling builds. Ordinary development needs no
 release entry. Review the content yourself: the check cannot tell whether an
 upgrade step is missing.
+
+# Python dependencies
+
+Consumers inherit version constraints through dependencies and extras. If a
+library needs version 2 or later, write `>=2`, not `>=2,<3` or `~=2.0`.
+An upper bound needs a known breaking release. Document the incompatibility
+next to the requirement and cover it with a regression test. Exclude only the
+affected versions. Keep reproducibility pins out of runtime requirements.
