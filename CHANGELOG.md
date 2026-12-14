@@ -162,6 +162,11 @@
 
 ## gres
 
+### gres 2.0.1
+
+- `gres[postgis]` now installs alongside Gometry 3 and still supports Gometry 2. The SQLAlchemy and OpenTelemetry extras also keep their minimum versions without blocking newer releases.
+- Fixed a false “no unique database SRID” error when a local `spatial_ref_sys` entry matches a geometry’s CRS but a rounded definition also suggests a different EPSG code. Query parameters and GeoArrow COPY now check equivalence before choosing the SRID.
+
 ### gres 2.0.0
 
 - **Breaking:** Typed fields now convert like `scalar(T)` and enforce `Literal` choices. For example, requesting `int` for `2.7` returns `2`.
@@ -371,6 +376,10 @@
 - Run an application with `h2corn module:app` or embed it with `Server`. Multi-worker deployments support graceful shutdown, rolling reload, live scaling, and worker recycling; trusted proxies can pass client metadata through forwarded headers or PROXY protocol v1/v2.
 
 ## httpx-secure
+
+### httpx-secure 2.0.5
+
+- You can install `httpx-secure` with HTTPX 0.29. The package no longer caps HTTPX, HTTPCore or AnyIO versions. Minimum versions and request handling are unchanged.
 
 ### httpx-secure 2.0.4
 
