@@ -326,7 +326,9 @@ html {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 1.75rem 2.75rem;
-  align-items: center;
+  /* The example can arrive in a later response chunk or grow while editing.
+     Neither should move the headline or a link the reader is about to hit. */
+  align-items: start;
   padding: clamp(1.25rem, 4vw, 3.25rem) 0 clamp(1.25rem, 3vw, 2.25rem);
   text-align: start;
 }
@@ -334,6 +336,10 @@ html {
 @media screen and (min-width: 60em) {
   .md-typeset .hero-split {
     grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+  }
+
+  .md-typeset .hero-split .hero-copy {
+    padding-block-start: var(--hero-copy-inset, 0);
   }
 }
 
@@ -424,6 +430,48 @@ html {
 .md-typeset :is(.hero-copy, .hero-panel) pre > code {
   font-size: var(--docs-text-small);
   line-height: 1.6;
+}
+
+/* The examples on the landing pages should be readable without panning.
+   Reserve space for Copy on just the first line, even before it mounts. */
+.md-typeset .hero-panel pre > code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding-inline-end: 1.15em;
+}
+
+.md-typeset .hero-panel pre > code::before {
+  content: "";
+  float: inline-end;
+  width: 1.35rem;
+  height: 1lh;
+}
+
+@media screen and (max-width: 29.9375em) {
+  .md-typeset .hero-split {
+    --example-size: var(--docs-text-micro);
+    --example-padding: 0.6rem;
+  }
+
+  .md-typeset .hero-panel pre > code,
+  .md-typeset .hero-panel .python-example :is(pre, .cm-scroller) {
+    font-size: var(--example-size);
+    letter-spacing: -0.02em;
+  }
+
+  .md-typeset .hero-panel pre > code,
+  .md-typeset .hero-panel .python-example :is(pre, .cm-content) {
+    padding-inline: var(--example-padding);
+  }
+}
+
+/* Leave room for 40 columns even on a narrow phone. */
+@media screen and (width < 22.5em) {
+  .md-typeset .hero-split {
+    --example-size: 0.6rem;
+    --example-padding: 0.4rem;
+    margin-inline: -0.4rem;
+  }
 }
 
 /* The runner's status line is a paragraph too; it keeps its own size, not the hero copy's. */

@@ -1,4 +1,4 @@
-import { rename, unlink } from "node:fs/promises";
+import { rename, rm, unlink } from "node:fs/promises";
 import { basename, dirname, join, posix } from "node:path";
 
 export async function finalizeAssets(
@@ -6,6 +6,7 @@ export async function finalizeAssets(
     siteURL: string,
     mapping: Record<string, string>,
     stylesheets: string[],
+    fontHead: string,
 ) {
     // Material treats every alternate representation as a language site.
     // Markdown alternates have no sitemap; only hreflang links belong here.
@@ -26,6 +27,7 @@ export async function finalizeAssets(
         await Bun.write(join(site, target), patched);
         mapping[path] = target;
         await unlink(join(site, path));
+        await rm(join(site, `${path}.map`), { force: true });
     }
     for await (const path of new Bun.Glob("assets/**/*").scan({ cwd: site })) {
         if (
@@ -74,6 +76,9 @@ export async function finalizeAssets(
         );
     }
 
+    // Both placements and both themes share these few bytes. An eager request
+    // competes with the first paint, a lazy one leaves a hole in the header.
+    const marks = new Map<string, string>();
     for await (const page of new Bun.Glob("**/*.html").scan({ cwd: site })) {
         const html = new HTMLRewriter()
             .on("*", {
@@ -99,8 +104,14 @@ export async function finalizeAssets(
                     for (const attribute of ["href", "src", "poster"]) {
                         const value = element.getAttribute(attribute);
                         if (!value) continue;
+                        if (
+                            element.tagName === "link" &&
+                            localPath(value, page) === "assets/shared/fonts.css"
+                        ) {
+                            element.replace(fontHead, { html: true });
+                            return;
+                        }
                         const changed = rewrite(value, page);
-                        element.setAttribute(attribute, changed);
                         const isAsset =
                             attribute !== "href" ||
                             (element.tagName === "link" &&
@@ -111,6 +122,33 @@ export async function finalizeAssets(
                         if (path && !(await Bun.file(join(site, path)).exists())) {
                             throw new Error(`${page}: missing asset ${path}`);
                         }
+                        if (
+                            path &&
+                            element.tagName === "img" &&
+                            /\b(?:logo--on-(?:light|dark)|hero-wordmark)\b/.test(
+                                element.getAttribute("class") ?? "",
+                            )
+                        ) {
+                            let mark = marks.get(path);
+                            if (!mark) {
+                                const file = Bun.file(join(site, path));
+                                if (!path.endsWith(".svg") || file.size > 1024)
+                                    throw new Error(
+                                        `Use a small SVG (≤1 KiB) for the header mark: ${path}`,
+                                    );
+                                mark = `data:image/svg+xml;base64,${Buffer.from(await file.arrayBuffer()).toString("base64")}`;
+                                marks.set(path, mark);
+                            }
+                            element.setAttribute(
+                                attribute,
+                                mark + new URL(changed, canonical).hash,
+                            );
+                            continue;
+                        }
+                        // Keep script order without blocking the HTML parser.
+                        if (path && element.tagName === "script")
+                            element.setAttribute("defer", "");
+                        element.setAttribute(attribute, changed);
                     }
                     const srcset = element.getAttribute("srcset");
                     if (srcset) {

@@ -235,8 +235,12 @@ if (!result.success)
     throw new AggregateError(result.logs, "Browser asset build failed");
 
 const mapping: Record<string, string> = {};
+let fontHead = "";
 if (config.fonts) {
-    const fontRoot = resolve(import.meta.dir, "../../../node_modules/@fontsource-variable");
+    const fontRoot = resolve(
+        import.meta.dir,
+        "../../../node_modules/@fontsource-variable",
+    );
     const fontSpecs = [
         {
             family: "Inter Variable",
@@ -266,22 +270,28 @@ if (config.fonts) {
     await mkdir(sharedDirectory, { recursive: true });
     const rules: string[] = [];
     for (const spec of fontSpecs) {
-        const bytes = await Bun.file(join(fontRoot, spec.pkg, "files", spec.file)).arrayBuffer();
-        const digest = new Bun.CryptoHasher("sha256").update(bytes).digest("hex").slice(0, 16);
+        const bytes = await Bun.file(
+            join(fontRoot, spec.pkg, "files", spec.file),
+        ).arrayBuffer();
+        const digest = new Bun.CryptoHasher("sha256")
+            .update(bytes)
+            .digest("hex")
+            .slice(0, 16);
         const hashed = spec.file.replace(/\.woff2$/, `.${digest}.woff2`);
         await Bun.write(join(sharedDirectory, hashed), bytes);
+        // Discover the fonts with the document, without waiting for another stylesheet.
+        const url = new URL(`assets/shared/${hashed}`, config.siteURL).pathname;
+        if (spec.file === "inter-latin-wght-normal.woff2") {
+            fontHead = `<link rel="preload" as="font" type="font/woff2" crossorigin fetchpriority="low" href="${url}">`;
+        }
         rules.push(
-            `@font-face{font-family:"${spec.family}";font-style:normal;font-display:swap;font-weight:100 900;src:url(./${hashed}) format("woff2-variations");unicode-range:${spec.range}}`,
+            `@font-face{font-family:"${spec.family}";font-style:normal;font-display:optional;font-weight:100 900;src:url("${url}") format("woff2-variations");unicode-range:${spec.range}}`,
         );
     }
     rules.push(
         ':root{--md-text-font:"Inter Variable",system-ui,sans-serif;--md-code-font:"JetBrains Mono Variable",ui-monospace,monospace}',
     );
-    const fontCss = rules.join("");
-    const fontCssDigest = new Bun.CryptoHasher("sha256").update(fontCss).digest("hex").slice(0, 16);
-    const fontCssName = `fonts.${fontCssDigest}.css`;
-    await Bun.write(join(sharedDirectory, fontCssName), fontCss);
-    mapping["assets/shared/fonts.css"] = `assets/shared/${fontCssName}`;
+    fontHead += `<style>${rules.join("")}</style>`;
 }
 const published = await publish(result.outputs);
 for (const output of result.outputs.filter(
@@ -301,4 +311,5 @@ await finalizeAssets(
     config.siteURL,
     mapping,
     Object.keys(config.stylesheets ?? {}),
+    fontHead,
 );

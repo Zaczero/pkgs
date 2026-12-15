@@ -8,8 +8,8 @@ hide:
 <div class="hero hero-split hero-statement" markdown>
 <div class="hero-copy" markdown>
 
-<img src="assets/wordmark.svg#only-light" alt="Gres" class="hero-wordmark">
-<img src="assets/wordmark-light.svg#only-dark" alt="Gres" class="hero-wordmark">
+<img src="assets/wordmark.svg#only-light" alt="Gres" class="hero-wordmark" width="1903" height="540">
+<img src="assets/wordmark-light.svg#only-dark" alt="Gres" class="hero-wordmark" width="1903" height="540">
 
 # <span>Rust speed.</span> <span>Python feel.</span> <span>All of PostgreSQL.</span>
 
@@ -30,10 +30,9 @@ import asyncio
 from dataclasses import dataclass
 from gres import Pool
 
-STATION = """
-    SELECT id, name
-    FROM (VALUES (1, 'Harbour'), (2, 'Airport')) AS s(id, name)
-    WHERE id = $1
+SQL = """
+    SELECT $1::int AS id,
+           'Harbour' AS name
 """
 
 @dataclass
@@ -43,8 +42,10 @@ class Station:
 
 async def main() -> None:
     async with Pool() as db:
-        station = await db.fetch_one(STATION, (1,), row=Station)
-        print(station)  # Station(id=1, name='Harbour')
+        row = await db.fetch_one(
+            SQL, (1,), row=Station
+        )
+        print(row.name)  # Harbour
 
 asyncio.run(main())
 ```

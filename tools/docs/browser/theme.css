@@ -18,6 +18,15 @@
   --docs-text-micro: 0.65rem;
 }
 
+/* Use the active palette for the viewport and scrollbar, even on an explicit override. */
+html:has(> body[data-md-color-scheme="default"]) {
+  color-scheme: light;
+}
+
+html:has(> body[data-md-color-scheme="slate"]) {
+  color-scheme: dark;
+}
+
 /* `body[scheme]` outranks Material's `[data-md-color-scheme]` palette rules. */
 body[data-md-color-scheme="default"] {
   --md-default-bg-color: #ffffff;
@@ -95,20 +104,60 @@ body[data-md-color-scheme][data-md-color-primary] {
   }
 }
 
+/* Material lets the title fill the space between controls. While the header
+   is streaming, reserve the palette, search and repository tracks, including
+   the gap before the repository. Once that last control arrives, leave the
+   full layout (including search expansion) to Material. */
+.js .md-header__inner:not(:has(> .md-header__source)) {
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-columns: auto 1fr 2.4rem 2.4rem;
+  min-height: 2.4rem;
+
+  & > label:empty {
+    width: 2rem;
+    height: 2rem;
+  }
+
+  @media screen and (min-width: 60em) {
+    grid-template-columns: auto 1fr 2.4rem repeat(2, 11.7rem) 1rem;
+
+    & > .md-search {
+      min-height: 2.4rem;
+    }
+  }
+
+  @media screen and (min-width: 76.25em) {
+    grid-template-columns: auto 1fr 2.4rem repeat(2, 11.7rem) 1.4rem;
+
+    & > .md-logo {
+      box-sizing: content-box;
+      min-width: 1.8rem;
+      min-height: 1.8rem;
+    }
+  }
+}
+
 .md-header__title {
   font-weight: 650;
   letter-spacing: -0.01em;
 }
 
-/* The header carries the mark for the current scheme; the other stays in the markup so a
-   scheme switch needs no script. */
-.md-logo img.logo--on-dark,
-[data-md-color-scheme="slate"] .md-logo img.logo--on-light {
-  display: none;
+.docs-palette {
+  width: 2.4rem;
+  height: 2.4rem;
 }
 
-[data-md-color-scheme="slate"] .md-logo img.logo--on-dark {
-  display: inline-block;
+.md-logo img {
+  aspect-ratio: 1;
+  object-fit: contain;
+}
+
+/* Hide the inactive mark in both placements. Scope to the body's scheme so this also
+   overrides Material's more specific display rule for images in the navigation drawer. */
+body:not([data-md-color-scheme="slate"]) .md-logo img.logo--on-dark,
+body[data-md-color-scheme="slate"] .md-logo img.logo--on-light {
+  display: none;
 }
 
 /* Material spaces the repository name from its icon with the whitespace between two inline
@@ -243,8 +292,7 @@ body[data-md-color-scheme][data-md-color-primary] {
     .md-search__input,
     .md-header__button,
     .md-header a
-  ):focus-visible,
-.md-header__option:has(.md-option.focus-visible) label.md-header__button:not([hidden]) {
+  ):focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: 2px;
   border-radius: var(--docs-radius-sm);
@@ -337,7 +385,7 @@ body[data-md-color-scheme][data-md-color-primary] {
 }
 
 .md-typeset table:is(:not([class]), .docs-table) :is(td, th) {
-  padding: 0.7em 1.1em;
+  padding: 0.7em;
 }
 
 /* Alternate rows carry the surface tint so the eye can follow a row across wide columns;

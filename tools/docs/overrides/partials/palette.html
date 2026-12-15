@@ -1,0 +1,10 @@
+{#- A single button keeps focus when the icon and the next action change. -#}
+<div class="md-header__option docs-palette">
+  <button type="button" class="md-header__button md-icon" hidden>
+    {% for option in config.theme.palette %}
+      <span data-action="{{ option.toggle.name }}" aria-hidden="true" hidden>
+        {% include ".icons/" ~ option.toggle.icon ~ ".svg" %}
+      </span>
+    {% endfor %}
+  </button>
+</div>

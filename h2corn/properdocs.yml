@@ -23,7 +23,7 @@ theme:
   font: false
   icon:
     repo: fontawesome/brands/github
-  logo: assets/logo-light.svg
+  logo: assets/mark-light.svg
   favicon: assets/favicon.ico
   palette:
     - media: '(prefers-color-scheme)'
@@ -70,7 +70,7 @@ extra_javascript:
 
 extra:
   brand:
-    logo: assets/logo.svg
+    logo: assets/mark.svg
     tagline: The fastest ASGI server for Python
   social:
     - icon: fontawesome/brands/github

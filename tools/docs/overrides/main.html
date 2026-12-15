@@ -15,10 +15,81 @@
 {% endblock %}
 
 {% block extrahead %}
-  {#- The browser chrome matches the header surface of the active scheme (`theme.css`). -#}
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
-  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0d11">
+  {#- Apply even a first visitor's system preference as soon as the body exists.
+      The response can pause before any of the header has arrived. -#}
+  <script>
+    document.documentElement.classList.replace("no-js", "js");
+    const mountPalette = (() => {
+      const palette = [
+        {%- for option in config.theme.palette %}
+        { media: {{ option.media | tojson }}, scheme: {{ option.scheme | tojson }} },
+        {%- endfor %}
+      ];
+      function preference() {
+        try {
+          const saved = __md_get("__palette")?.index;
+          return Number.isInteger(saved) && palette[saved] ? saved : 0;
+        } catch (error) {
+          // A malformed preference is not a storage failure. The next click
+          // can still save a valid choice.
+          if (error instanceof SyntaxError) return 0;
+          // Keep Material's other preferences usable without localStorage.
+          const memory = new Map();
+          __md_get = key => memory.get(key) ?? null;
+          __md_set = (key, value) => memory.set(key, value);
+          return 0;
+        }
+      }
+      let index = preference();
+      const theme = document.createElement("meta");
+      theme.name = "theme-color";
+      document.head.append(theme);
+      const system = palette.slice(1).map(({ media }) => matchMedia(media));
+      function apply() {
+        const body = document.body;
+        const { scheme } = palette[index || (1 + system.findIndex(query => query.matches))];
+        // The global transition override invalidates every token in a long
+        // reference. Apply it only on an actual change, never during startup.
+        if (theme.content && body.dataset.mdColorScheme !== scheme) {
+          body.setAttribute("data-md-color-switching", "");
+          requestAnimationFrame(() => requestAnimationFrame(() => body.removeAttribute("data-md-color-switching")));
+        }
+        body.dataset.mdColorScheme = scheme;
+        theme.content = scheme === "slate" ? "#0b0d11" : "#ffffff";
+      }
+      const observer = new MutationObserver(() => {
+        if (!document.body) return;
+        observer.disconnect();
+        apply();
+        system[0].addEventListener("change", () => { if (!index) apply(); });
+      });
+      observer.observe(document.documentElement, { childList: true });
+      return button => {
+        function show() {
+          for (const [i, icon] of Array.from(button.children).entries()) {
+            icon.hidden = i !== index;
+            if (!icon.hidden) button.title = button.ariaLabel = icon.dataset.action;
+          }
+        }
+        button.onclick = () => {
+          index = (index + 1) % palette.length;
+          __md_set("__palette", { index, color: palette[index] });
+          apply();
+          show();
+        };
+        // Back can restore a page saved before a change on the next page.
+        addEventListener("pageshow", event => {
+          if (!event.persisted) return;
+          index = preference();
+          apply();
+          show();
+        });
+        show();
+        button.hidden = false;
+      };
+    })();
+  </script>
   {% include "partials/javascripts/fragment.html" %}
   <link rel="apple-touch-icon" href="{{ 'assets/favicon-192.png' | url }}">
   <link rel="author" href="https://monicz.dev/">

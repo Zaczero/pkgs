@@ -56,10 +56,13 @@ runbooks own their domain-specific checks.
   a warm cache. Compare the first visible frame with the settled page on a phone
   and desktop, in both color schemes. Text, marks, code and results should not
   move or change appearance as scripts and fonts arrive. A low layout shift
-  score alone can miss replaced content. Open a heading deep in a long reference,
-  select a search hit and use Back and Forward. Verify the heading, address and
-  scroll position together. Check that the page is still readable without
-  JavaScript.
+  score alone can miss replaced content. When updating Material, pause the
+  HTML response after the theme switch and again after the search form. Both
+  controls should stay in place as the header fills in, including on either
+  side of the search and drawer breakpoints.
+- Open a heading deep in a long reference, select a search hit and use Back
+  and Forward. Verify the heading, address and scroll position together.
+  Check that the page is still readable without JavaScript.
 
 Use ordinary links across pages. Swapping the article under the previous
 document loses edits on Back and can restore the next page's scroll position

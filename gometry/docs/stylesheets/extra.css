@@ -10,6 +10,7 @@
   --brand: var(--gometry-teal);
   --brand-solid: var(--gometry-teal);
   --brand-accent: var(--gometry-amber);
+  --hero-copy-inset: 5rem;
 }
 
 [data-md-color-scheme="slate"] {
