@@ -51,96 +51,122 @@
   }
 }
 
-/* A table too wide for the text column stacks instead of scrolling sideways; `tables.ts`
-   measures the fit. Each row becomes a block titled by its first cell, and every other
-   value appears under its column header. mkdocstrings forces `display: table !important`
-   on docstring section tables, so the stacked state overrides it the same way. */
-.md-typeset__table:has(> table[data-stacked]) {
-  display: block !important;
+/* Reserve each column's longest token plus cell padding (tables.py). Container
+   queries cannot use var() in the condition, but em resolves on the container:
+   one wrapper em is the table's width budget. Only the table contains text and
+   it always uses the normal Material size, independent of that budget. */
+.table-frame {
+  container: table-frame / inline-size;
+  margin-block: 0.8rem 1.2rem;
+  font-size: calc(0.34rem * var(--table-chars) + 1.5rem * var(--table-columns));
 }
 
-.md-typeset table[data-stacked]:not([class]) {
-  display: block !important;
-  overflow: visible;
+.md-typeset table.docs-table {
+  font-size: 0.64rem;
+  width: 100%;
 }
 
-.md-typeset table[data-stacked]:not([class]) :is(tbody, tr) {
-  display: block;
+.md-typeset table.docs-table :is(td, th) {
+  vertical-align: top;
+  text-align: start;
 }
 
-.md-typeset table[data-stacked]:not([class]) thead {
-  /* `display: block` so `overflow` applies: on a table-header-group it does not, and the
-     header cells then lay out at full width and widen the page even though `clip-path`
-     hides them. The row stays in the accessibility tree. */
-  display: block;
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
+.md-typeset table.docs-table td {
+  border-top: 1px solid var(--md-typeset-table-color);
 }
 
-.md-typeset table[data-stacked]:not([class]) tr {
-  padding: 0.9375em 1.25em;
-  border-top: 0.05rem solid var(--md-typeset-table-color);
+/* Material treats role=columnheader as sortable; these are plain headers. */
+.md-typeset table.docs-table th[role="columnheader"] {
+  cursor: auto;
 }
 
-.md-typeset table[data-stacked]:not([class]) tbody tr:first-child {
-  border-top: 0;
+.md-typeset table.docs-table th[role="columnheader"]::after {
+  content: none;
 }
 
-.md-typeset table[data-stacked]:not([class]) :is(td, tbody th) {
-  display: block;
-  padding: 0;
-  border: 0;
-}
-
-.md-typeset table[data-stacked]:not([class]) :is(td, tbody th):first-child {
-  font-weight: 700;
-}
-
-.md-typeset table[data-stacked]:not([class]) :is(td, tbody th) + :is(td, th) {
-  margin-top: 0.5em;
-}
-
-.md-typeset table[data-stacked]:not([class]) :is(td, th):empty {
-  display: none;
-}
-
-/* A stacked value has the full row width, so a token breaks only when it is longer. */
-.md-typeset table[data-stacked]:not([class]) .code-token {
-  display: inline-block;
-  max-width: 100%;
-  white-space: normal;
-}
-
-.md-typeset table[data-stacked]:not([class]) .code-token wbr {
-  display: inline;
-}
-
-/* The cell's role already ties it to its header, so the visible label is not read twice. */
-.md-typeset table[data-stacked]:not([class]) :is(td, th):not(:first-child)[data-label]::before {
-  content: attr(data-label) / "";
-  display: block;
-  color: var(--md-default-fg-color--light);
-  font-size: 0.9em;
-  font-weight: 700;
-}
-
-/* With room beside the value, the label sits to its left like a property list. The cell
-   contains its floated label, so a wrapped label never overlaps the next value. */
-@media screen and (min-width: 45em) {
-  .md-typeset table[data-stacked]:not([class]) :is(td, th):not(:first-child)[data-label] {
-    display: flow-root;
-    padding-inline-start: 8rem;
+/* Each row becomes a block titled by its first cell. */
+@container table-frame (width < 1em) {
+  .md-typeset table.docs-table {
+    display: block;
+    overflow-wrap: anywhere;
   }
 
-  .md-typeset
-    table[data-stacked]:not([class])
-    :is(td, th):not(:first-child)[data-label]::before {
-    float: inline-start;
-    width: 7.5rem;
-    margin-inline-start: -8rem;
+  .md-typeset table.docs-table :is(tbody, tr) {
+    display: block;
+  }
+
+  .md-typeset table.docs-table thead {
+    /* `display: block` so `overflow` applies: on a table-header-group it does not, and the
+       header cells then lay out at full width and widen the page even though `clip-path`
+       hides them. The row stays in the accessibility tree. */
+    display: block;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .md-typeset table.docs-table tr {
+    padding: 0.9375em 1.25em;
+    border-top: 0.05rem solid var(--md-typeset-table-color);
+  }
+
+  .md-typeset table.docs-table tbody tr:first-child {
+    border-top: 0;
+  }
+
+  .md-typeset .table-frame table.docs-table tbody :is(td, th) {
+    display: block;
+    padding: 0;
+    border: 0;
+  }
+
+  .md-typeset table.docs-table :is(td, tbody th):first-child {
+    font-weight: 700;
+  }
+
+  .md-typeset table.docs-table :is(td, tbody th) + :is(td, th) {
+    margin-top: 0.5em;
+  }
+
+  .md-typeset table.docs-table tbody :is(td, th):empty {
+    margin-top: 0;
+  }
+
+  /* A stacked value has the full row width, so a token breaks only when it is longer. */
+  .md-typeset table.docs-table .code-token {
+    display: inline-block;
+    max-width: 100%;
+    white-space: normal;
+  }
+
+  .md-typeset table.docs-table .code-token wbr {
+    display: inline;
+  }
+
+  /* The cell's role already ties it to its header, so the visible label is not read twice. */
+  .md-typeset table.docs-table :is(td, th)[data-label]:not(:empty)::before {
+    content: attr(data-label) / "";
+    display: block;
+    color: var(--md-default-fg-color--light);
+    font-size: 0.9em;
+    font-weight: 700;
+  }
+
+  /* With room beside the value, the label sits to its left like a property list. The cell
+     contains its floated label, so a wrapped label never overlaps the next value. */
+  @container table-frame (width >= 28rem) {
+    .md-typeset table.docs-table :is(td, th)[data-label]:not(:empty) {
+      display: flow-root;
+      padding-inline-start: 8rem;
+    }
+
+    .md-typeset table.docs-table :is(td, th)[data-label]:not(:empty)::before {
+      float: inline-start;
+      width: 7.5rem;
+      margin-inline-start: -8rem;
+    }
   }
 }
 

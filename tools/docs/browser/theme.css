@@ -315,33 +315,33 @@ body[data-md-color-scheme][data-md-color-primary] {
 
 /* ---------------------------------------------------------- content parts */
 
-.md-typeset table:not([class]) {
+.md-typeset table:is(:not([class]), .docs-table) {
   border: 1px solid var(--docs-rule);
   border-radius: var(--docs-radius);
   box-shadow: none;
 }
 
-.md-typeset table:not([class]) th {
+.md-typeset table:is(:not([class]), .docs-table) th {
   background-color: var(--docs-surface);
   font-weight: 600;
 }
 
-.md-typeset table:not([class]) :is(td, th) {
+.md-typeset table:is(:not([class]), .docs-table) :is(td, th) {
   padding: 0.7em 1.1em;
 }
 
 /* Alternate rows carry the surface tint so the eye can follow a row across wide columns;
    hovering changes nothing, since a row is not a control. */
-.md-typeset table:not([class]) tbody tr:nth-child(even),
-.md-typeset table:not([class]) tbody tr:nth-child(even):hover {
+.md-typeset table:is(:not([class]), .docs-table) tbody tr:nth-child(even),
+.md-typeset table:is(:not([class]), .docs-table) tbody tr:nth-child(even):hover {
   background-color: color-mix(in srgb, var(--md-default-fg-color) 4%, transparent);
 }
 
-.md-typeset table:not([class]) tbody tr:nth-child(odd):hover {
+.md-typeset table:is(:not([class]), .docs-table) tbody tr:nth-child(odd):hover {
   background-color: transparent;
 }
 
-.md-typeset table:not([class]) tbody tr:hover {
+.md-typeset table:is(:not([class]), .docs-table) tbody tr:hover {
   box-shadow: none;
 }
 

@@ -6,7 +6,7 @@ which splits `--root-path`, `lower_bounds=(0,`, `SRID=<code>` or
 `scope["extensions"]["tls"]` across lines.
 Each such space-free run is wrapped in a `.code-token` span that the shared stylesheet
 keeps whole. Table cells keep tokens of any length whole, because a table too wide for its
-column stacks its rows instead (`browser/tables.ts`); in prose, longer tokens keep their
+column stacks its rows instead (`tables.py`); in prose, longer tokens keep their
 natural break points. A token too long for a phone-width line is also marked
 `.code-token--wide` and may break there, so a narrow page never scrolls sideways. Such a
 token gets `<wbr>` break points at its syntactic boundaries: after an opening bracket, a
