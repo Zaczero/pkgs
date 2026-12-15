@@ -16,6 +16,22 @@ sys.path.insert(0, str(ROOT))
 from bench.publication import README_PLOT  # ruff: ignore[module-import-not-at-top-of-file]
 
 
+def _pictures(plots: tuple[Path, ...], description: str, *, prefix: str) -> str:
+    # Use integer dimensions at the plots' exact 5.2:8.4 and 10.5:5.6 ratios.
+    # Lazy loading keeps the CSS-hidden theme off the network.
+    light, dark, narrow_light, narrow_dark = plots
+    return '\n'.join(
+        '<picture>\n'
+        f'  <source width="494" height="798" media="(max-width: 600px)" srcset="{prefix}{narrow.name}">\n'
+        f'  <img loading="lazy" width="1005" height="536" src="{prefix}{wide.name}#only-{theme}" alt="{escape(description)}">\n'
+        '</picture>'
+        for theme, wide, narrow in (
+            ('light', light, narrow_light),
+            ('dark', dark, narrow_dark),
+        )
+    )
+
+
 def _render_family(family: dict[str, Any], directory: Path, title: str) -> str:
     import mkdocs_gen_files
 
@@ -48,37 +64,26 @@ def _render_family(family: dict[str, Any], directory: Path, title: str) -> str:
             if name == README_PLOT
             else plot_results(record, directory / f'{name}.svg')
         )
-        plot_path, dark_plot, narrow_plot, narrow_dark_plot = plots
-        for plot in (plot_path, dark_plot, narrow_plot, narrow_dark_plot):
+        for plot in plots:
             with mkdocs_gen_files.open(
                 f'assets/benchmarks/{plot.name}', 'wb'
             ) as handle:
                 handle.write(plot.read_bytes())
-        relative_plot = f'../assets/benchmarks/{plot_path.name}'
         results = record['aggregate']
         unit = record.get(
             'rate_unit', 'sessions/s' if record['type'] == 'ws' else 'requests/s'
         )
-        description = escape(
-            alt_text(
-                scenario,
-                results,
-                unit,
-                record.get('failures'),
-                record.get('stack_labels'),
-            ),
-            quote=True,
+        description = alt_text(
+            scenario,
+            results,
+            unit,
+            record.get('failures'),
+            record.get('stack_labels'),
         )
         sections.extend((
             f'### {scenario}\n\n',
-            '<picture>\n'
-            f'  <source media="(max-width: 600px)" srcset="../assets/benchmarks/{narrow_plot.name}">\n'
-            f'  <img src="{relative_plot}#only-light" alt="{description}">\n'
-            '</picture>\n'
-            '<picture>\n'
-            f'  <source media="(max-width: 600px)" srcset="../assets/benchmarks/{narrow_dark_plot.name}">\n'
-            f'  <img src="../assets/benchmarks/{dark_plot.name}#only-dark" alt="{description}">\n'
-            '</picture>\n\n',
+            _pictures(plots, description, prefix='../assets/benchmarks/'),
+            '\n\n',
             '<details markdown="1">\n<summary>Detailed results</summary>\n\n',
             render_accessible_results(record),
             '\n</details>\n\n',
@@ -114,6 +119,8 @@ def _ratio(record: dict[str, Any], peer: str) -> float:
 
 
 def _headlines() -> dict[str, str]:
+    from bench.report import plot_variants
+
     http = publication['http']['scenarios']
     one = http[README_PLOT]
     four = http['benchmark_http_1_get_4_workers-loopback']
@@ -172,6 +179,13 @@ def _headlines() -> dict[str, str]:
     return {
         'hero': f'  Up to <strong>{fastest:.0f}\u00d7 the throughput</strong> of Uvicorn, Hypercorn, and Gunicorn.',
         'comparison': comparison,
+        'figure': _pictures(
+            plot_variants(Path(f'{README_PLOT}.svg')),
+            'One-worker HTTP/1.1 text-response comparison: request rate, latency percentiles, '
+            'and sampled deployment memory for four servers. Exact data and paired comparisons '
+            'are on the benchmark page.',
+            prefix='assets/benchmarks/',
+        ),
         'results': f"""**h2corn delivered {http_range(one)} the throughput of Gunicorn, Uvicorn, and Hypercorn**
 on one worker over loopback TCP (**{rate(one)} req/s** median; **{http_range(four)}** at 4
 workers, **{rate(four)} req/s**), and **{http_range(uds)}** over Unix sockets
@@ -195,7 +209,7 @@ def _sync_headlines(*, write: bool) -> None:
     headlines = _headlines()
     for filename, sections in {
         'README.md': ('hero', 'comparison'),
-        'docs/index.md': ('comparison',),
+        'docs/index.md': ('comparison', 'figure'),
         'docs/benchmarks.md': ('results',),
     }.items():
         path = ROOT / filename

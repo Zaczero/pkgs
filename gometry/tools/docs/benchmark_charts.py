@@ -382,9 +382,11 @@ def on_pre_build(config, **_kwargs):
             theme = 'dark' if dark else 'light'
             save(figure, _ROOT / f'docs/assets/benchmark-{name}-{theme}.svg')
             plt.close(figure)
+            # Reserve the exact 5.4:3.2 figure ratio while the visible theme loads.
             cards.extend((
                 f'![{label}. Median call times — {measurement_text}.]'
-                f'(assets/benchmark-{name}-{theme}.svg#only-{theme})',
+                f'(assets/benchmark-{name}-{theme}.svg#only-{theme})'
+                '{ loading="lazy" width="513" height="304" }',
                 '',
             ))
         last = curve['points'][-1]
