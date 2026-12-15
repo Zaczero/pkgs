@@ -233,7 +233,7 @@ if (!result.success)
     throw new AggregateError(result.logs, "Browser asset build failed");
 
 const mapping: Record<string, string> = {};
-let fontHead = "";
+const fontFamilies: string[] = [];
 if (config.fonts) {
     const fontRoot = resolve(
         import.meta.dir,
@@ -260,6 +260,7 @@ if (config.fonts) {
             Bun.file(join(directory, "LICENSE")),
         );
         const name = `"${family} Variable"`;
+        fontFamilies.push(name);
         variables.push(`--md-${role}-font:${name},${fallback}`);
         for (const subset of ["latin", "latin-ext"]) {
             const range = ranges[subset];
@@ -268,18 +269,25 @@ if (config.fonts) {
             const bytes = await Bun.file(
                 join(directory, "files", `${stem}.woff2`),
             ).arrayBuffer();
-            const hashed = `${stem}.${assetHash(bytes)}.woff2`;
-            await Bun.write(join(sharedDirectory, hashed), bytes);
-            const url = new URL(`assets/shared/${hashed}`, config.siteURL).pathname;
+            // Deliver the common faces with the stylesheet, before first paint.
+            // Keep extended Latin on demand and allow late loads to replace fallback.
+            let url: string;
+            if (subset === "latin") {
+                url = `data:font/woff2;base64,${Buffer.from(bytes).toString("base64")}`;
+            } else {
+                url = `${stem}.${assetHash(bytes)}.woff2`;
+                await Bun.write(join(sharedDirectory, url), bytes);
+            }
             rules.push(
-                `@font-face{font-family:${name};font-style:normal;font-display:optional;font-weight:${weight.min} ${weight.max};src:url("${url}") format("woff2-variations");unicode-range:${range}}`,
+                `@font-face{font-family:${name};font-style:normal;font-display:swap;font-weight:${weight.min} ${weight.max};src:url("${url}") format("woff2-variations");unicode-range:${range}}`,
             );
         }
     }
     rules.push(`:root{${variables.join(";")}}`);
-    // Inline the faces, not a preload. Even a low-priority font preload can
-    // hold first paint while the browser waits for an optional face.
-    fontHead = `<style>${rules.join("")}</style>`;
+    const css = rules.join("");
+    const path = `assets/shared/fonts.${assetHash(css)}.css`;
+    await Bun.write(join(destination, path), css);
+    mapping["assets/shared/fonts.css"] = path;
 }
 const published = await publish(result.outputs);
 for (const output of result.outputs.filter(
@@ -299,5 +307,5 @@ await finalizeAssets(
     config.siteURL,
     mapping,
     Object.keys(config.stylesheets ?? {}),
-    fontHead,
+    fontFamilies,
 );

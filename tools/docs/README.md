@@ -55,8 +55,10 @@ runbooks own their domain-specific checks.
 - Watch a cold load with a slow connection and CPU, then revisit the page with
   a warm cache. Compare the first visible frame with the settled page on a phone
   and desktop, in both color schemes. Text, marks, code and results should not
-  move or change appearance as scripts and fonts arrive. A low layout shift
-  score alone can miss replaced content. When updating Material, pause the
+  move or change appearance as scripts and fonts arrive. Check **Rendered Fonts**
+  in Chromium DevTools for the heading (Inter) and a code sample (JetBrains Mono)
+  on both visits. A font can finish downloading without replacing the fallback,
+  even with zero layout shift. When updating Material, pause the
   HTML response after the theme switch and again after the search form. Both
   controls should stay in place as the header fills in, including on either
   side of the search and drawer breakpoints. Check the package repository link

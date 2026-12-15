@@ -11,7 +11,7 @@ export async function finalizeAssets(
     siteURL: string,
     mapping: Record<string, string>,
     stylesheets: string[],
-    fontHead: string,
+    fontFamilies: string[],
 ) {
     // Material treats every alternate representation as a language site.
     // Markdown alternates have no sitemap; only hreflang links belong here.
@@ -101,13 +101,6 @@ export async function finalizeAssets(
                     for (const attribute of ["href", "src", "poster"]) {
                         const value = element.getAttribute(attribute);
                         if (!value) continue;
-                        if (
-                            element.tagName === "link" &&
-                            localPath(value, page) === "assets/shared/fonts.css"
-                        ) {
-                            element.replace(fontHead, { html: true });
-                            return;
-                        }
                         const changed = rewrite(value, page);
                         const isAsset =
                             attribute !== "href" ||
@@ -116,6 +109,17 @@ export async function finalizeAssets(
                                     element.getAttribute("rel") ?? "",
                                 ));
                         const path = isAsset ? localPath(changed, page) : undefined;
+                        if (path && path === mapping["assets/shared/fonts.css"]) {
+                            // Start decoding the embedded faces before layout. Without
+                            // this hint even a cached stylesheet can paint fallback first.
+                            const font = JSON.stringify(
+                                `1em ${fontFamilies.join(",")}`,
+                            );
+                            element.after(
+                                `<script>document.fonts.load(${font}).catch(()=>{})</script>`,
+                                { html: true },
+                            );
+                        }
                         if (path && !(await Bun.file(join(site, path)).exists())) {
                             throw new Error(`${page}: missing asset ${path}`);
                         }

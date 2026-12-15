@@ -322,6 +322,11 @@ html {
   white-space: nowrap;
 }
 
+/* Reserve the home cards' columns while the rest of the list streams in. */
+.md-typeset .hero-split ~ .grid.cards {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+}
+
 /* A home page that opens on a statement beside its proof: copy on the left, the product in
    use on the right. Below 60em the proof follows the copy. */
 .md-typeset .hero-split {
