@@ -12,6 +12,9 @@ import textwrap
 from pathlib import Path
 
 from bs4 import BeautifulSoup
+from pygments import highlight
+from pygments.formatters import HtmlFormatter
+from pygments.lexers import PythonLexer
 
 _ROOT = Path(__file__).resolve().parents[2]
 # https://developers.cloudflare.com/workers/platform/limits/#static-assets
@@ -88,28 +91,74 @@ def on_page_markdown(markdown, *, page, config, **_kwargs):
     return _PYTHON_FENCE.sub(wrap, markdown)
 
 
-def on_page_content(html, *, config, **_kwargs):
-    if not config.extra.get('browser_python') or 'language-pycon' not in html:
-        return html
-    soup = BeautifulSoup(html, 'html.parser')
+def on_post_page(output: str, *, page, config, **_kwargs) -> str:
+    """Publish the complete, readable example after search and Markdown export.
+
+    The form is also the runner's only copy of the source and expected output.
+    Keep the highlighted spans directly in a pre: Material would otherwise
+    mount a second set of controls on every pre > code, including results.
+    """
+    content = page.content
+    if (
+        not config.extra.get('browser_python')
+        or not content
+        or ('data-python-example' not in content and 'language-pycon' not in content)
+    ):
+        return output
+    # Material inserts page.content verbatim. Keep the surrounding theme,
+    # metadata and scripts out of the HTML round trip.
+    before, article, after = output.partition(content)
+    if not article:
+        raise ValueError(f'{page.url}: cannot locate the rendered article')
+    soup = BeautifulSoup(article, 'html.parser')
     parser = doctest.DocTestParser()
-    for block in soup.select('.language-pycon.highlight'):
-        code = block.find('code')
+    lexer = PythonLexer(stripnl=False, ensurenl=False)
+    formatter = HtmlFormatter(nowrap=True)
+    for block in soup.select('[data-python-example], .language-pycon.highlight'):
+        code = block.select_one('pre code')
         if code is None:
-            continue
-        examples = parser.get_examples(code.get_text())
-        if not examples:
-            continue
-        wrapper = soup.new_tag('div')
-        wrapper['data-python-example'] = ''
-        wrapper['data-python-code'] = ''.join(
-            example.source for example in examples
-        ).rstrip()
-        wrapper['data-python-output'] = ''.join(
-            example.want for example in examples
-        ).rstrip()
-        block.wrap(wrapper)
-    return str(soup)
+            raise ValueError('Missing Python example source')
+        if block.has_attr('data-python-example'):
+            source = code.get_text().rstrip()
+            result = '\n'.join(
+                p.get_text() for p in block.select('.result pre')
+            ).rstrip()
+        else:
+            examples = parser.get_examples(code.get_text())
+            if not examples:
+                continue
+            source = ''.join(e.source for e in examples).rstrip()
+            result = ''.join(e.want for e in examples).rstrip()
+
+        status = (
+            'Runs locally in your browser.'
+            if block.has_attr('data-python-intro')
+            else ''
+        )
+        markup = highlight(source, lexer, formatter).removesuffix('\n')
+        form = BeautifulSoup(
+            '<form class="python-example">'
+            f'<pre class="python-example-source highlight" aria-label="Python code">{markup}</pre>'
+            '<div class="python-example-toolbar">'
+            '<div class="python-example-controls">'
+            '<button type="submit" disabled>Run</button>'
+            '<button type="button" disabled>Edit</button></div>'
+            f'<p role="status">{status}</p></div>'
+            '<div class="python-example-results">'
+            f'<pre aria-label="Python output"{"" if result else " hidden"}>'
+            f'{html_lib.escape(result, quote=False)}</pre></div></form>',
+            'html.parser',
+        ).form
+        assert form is not None
+        heading = block.find_previous(['h1', 'h2', 'h3', 'h4', 'h5', 'h6'], id=True)
+        if heading:
+            form['aria-labelledby'] = heading['id']
+        else:
+            form['aria-label'] = 'Python example'
+        if prelude := block.get('data-python-prelude'):
+            form['data-python-prelude'] = prelude
+        block.replace_with(form)
+    return before + str(soup) + after
 
 
 def on_post_build(config, **_kwargs):

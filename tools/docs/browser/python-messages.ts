@@ -1,13 +1,12 @@
 /** Messages exchanged by the Python example editor and its dedicated worker. */
-export type PythonRequest =
-    | { type: "warmup" }
-    | { type: "run"; code: string; prelude?: string };
+export type PythonRequest = { code: string; prelude?: string };
 
-/** Completion has no text payload; all other responses carry displayable text. */
+/** A load error needs a fresh worker; a Python error does not. */
 export type PythonResponse =
     | { type: "ready" }
     | { type: "status"; text: string }
     | { type: "output"; text: string }
     | { type: "svg"; text: string }
+    | { type: "load-error"; text: string }
     | { type: "error"; text: string }
     | { type: "done" };

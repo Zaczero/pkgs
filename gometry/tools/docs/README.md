@@ -2,6 +2,16 @@
 
 From `gometry/`, follow the [site build and publication runbook](../../../tools/docs/README.md).
 
+## Runnable examples
+
+Check that the code and expected output are readable before JavaScript runs.
+Selecting text, scrolling and tabbing must not start Python or open the editor.
+Edit loads the editor; Run starts a dedicated Python worker for the page.
+Run the homepage example unchanged, edit it and run again with Shift+Enter.
+Verify Stop, retry and Reset. Leaving the page stops an unfinished run. A new
+page starts its own worker on demand; Back may restore a cached page with its
+edits and results.
+
 ## Gometry reference and figures
 
 The generated reference reads NumPy-style docstrings and the shipped stubs.

@@ -27,20 +27,24 @@ uv add gometry
 import gometry as gm
 
 wgs84 = gm.Space(crs=4326)
-origin = gm.Point(2.2945, 48.8584, space=wgs84)
-landmarks = {
-    "Arc de Triomphe": (2.2950, 48.8738),
+tower = gm.Point(
+    2.2945, 48.8584, space=wgs84
+)
+sites = {
+    "Arc de Triomphe": (2.295, 48.8738),
     "Louvre": (2.3376, 48.8606),
-    "Notre-Dame": (2.3499, 48.8530),
+    "Notre-Dame": (2.3499, 48.853),
     "Versailles": (2.1204, 48.8049),
 }
+places = gm.points(
+    sites.values(), space=wgs84
+)
+km = gm.distance(tower, places) / 1_000
 
 print("Within 5 km of the Eiffel Tower")
-for name, coordinates in landmarks.items():
-    place = gm.Point(*coordinates, space=wgs84)
-    distance = gm.distance(origin, place)
-    if distance <= 5_000:
-        print(f"{name:<18} {distance / 1_000:>4.1f} km")
+for name, d in zip(sites, km):
+    if d <= 5:
+        print(f"{name:<19} {d:.1f} km")
 ```
 
 With EPSG:4326 attached, [`distance`][gometry.distance] is geodesic and in meters.

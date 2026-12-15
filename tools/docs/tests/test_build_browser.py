@@ -4,12 +4,54 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from bs4 import BeautifulSoup
 
 from tools.docs import build_browser
 
 _INSTALL = ['bun', 'install', '--frozen-lockfile']
 _TYPECHECK = ['bun', 'run', 'typecheck']
 _BUNDLE = ['bun', 'run', 'docs:browser']
+
+
+def test_examples_have_final_source_controls_and_results_before_scripts(config):
+    config.extra['browser_python'] = {}
+    html = """<article><h2 id="measure">Measurement</h2>
+<div data-python-example data-python-intro data-python-prelude="a = 1&#10;b = 2">
+  <div class="language-python highlight"><pre><code>print(a &lt; b)\n</code></pre></div>
+  <div class="result"><pre><code>True\n</code></pre></div>
+</div>
+<div class="language-pycon highlight"><pre><code>&gt;&gt;&gt; for name in ['&lt;a&gt;']:
+...     print(name)
+&lt;a&gt;
+</code></pre></div>
+<div class="language-pycon highlight"><pre><code>&gt;&gt;&gt; x = 1</code></pre></div>
+<div class="language-python highlight"><pre><code>pass</code></pre></div></article>"""
+    page = SimpleNamespace(content=html, url='guide/')
+    prefix = '<!doctype html><svg viewBox="0 0 24 24"></svg>'
+    suffix = '<script src="theme.js" defer></script>'
+    output = prefix + html + suffix
+    assert build_browser.on_post_page(output, page=page, config=config) == output
+    config.extra['browser_python'] = {'packages': ['numpy']}
+    rendered = build_browser.on_post_page(output, page=page, config=config)
+    assert rendered.startswith(prefix) and rendered.endswith(suffix)
+    soup = BeautifulSoup(rendered, 'html.parser')
+    first, console, empty = soup.select('form.python-example')
+    for form in (first, console, empty):
+        assert form['aria-labelledby'] == 'measure'
+        assert form.select_one('.python-example-source span')
+        assert not form.select('pre > code, [data-python-code], a')
+        assert [b.text for b in form.select('button[disabled]')] == ['Run', 'Edit']
+    assert first['data-python-prelude'] == 'a = 1\nb = 2'
+    assert first.select_one('.python-example-source').text == 'print(a < b)'
+    assert first.select_one('[role=status]').text == 'Runs locally in your browser.'
+    assert not console.select_one('[role=status]').text
+    assert first.select_one('.python-example-results pre').text == 'True'
+    assert console.select_one('.python-example-source').text == (
+        "for name in ['<a>']:\n    print(name)"
+    )
+    assert console.select_one('.python-example-results pre').text == '<a>'
+    assert empty.select_one('.python-example-results pre[hidden]')
+    assert soup.select_one('pre code').text == 'pass'
 
 
 @pytest.fixture()

@@ -37,8 +37,7 @@
   color: var(--brand);
 }
 
-.md-typeset .hero-panel .python-example,
-.md-typeset .hero-panel [data-python-example] > .highlight {
+.md-typeset .hero-panel .python-example {
   margin-top: 0;
 }
 

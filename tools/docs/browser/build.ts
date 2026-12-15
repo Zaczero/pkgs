@@ -181,10 +181,15 @@ async function stagePython(config: NonNullable<Configuration["python"]>) {
 const sharedDirectory = join(destination, "assets/shared");
 const naming = { entry: "[name].[hash].[ext]", asset: "[name].[hash].[ext]" };
 let workerPath: string | undefined;
+let editorPath: string | undefined;
 if (config.python) {
     const python = await stagePython(config.python);
-    const worker = await Bun.build({
-        entrypoints: [join(import.meta.dir, "python-worker.ts")],
+    // Both modules are loaded by URL, not static imports of the page controller.
+    const modules = await Bun.build({
+        entrypoints: [
+            join(import.meta.dir, "python-worker.ts"),
+            join(import.meta.dir, "python-editor.ts"),
+        ],
         outdir: sharedDirectory,
         target: "browser",
         minify: true,
@@ -206,10 +211,14 @@ if (config.python) {
             },
         ],
     });
-    if (!worker.success)
-        throw new AggregateError(worker.logs, "Python worker build failed");
-    const published = await publish(worker.outputs);
-    workerPath = published.get(basename(worker.outputs[0].path));
+    if (!modules.success)
+        throw new AggregateError(modules.logs, "Python example build failed");
+    const published = await publish(modules.outputs);
+    for (const [name, path] of published) {
+        if (name.startsWith("python-worker.")) workerPath = path;
+        if (name.startsWith("python-editor.")) editorPath = path;
+    }
+    if (!workerPath || !editorPath) throw new Error("Missing Python example module");
 }
 
 const result = await Bun.build({
@@ -229,7 +238,10 @@ const result = await Bun.build({
     target: "browser",
     minify: true,
     naming,
-    define: { PYTHON_WORKER_URL: JSON.stringify(workerPath ?? "") },
+    define: {
+        PYTHON_WORKER_URL: JSON.stringify(workerPath ?? ""),
+        PYTHON_EDITOR_URL: JSON.stringify(editorPath ?? ""),
+    },
 });
 if (!result.success)
     throw new AggregateError(result.logs, "Browser asset build failed");

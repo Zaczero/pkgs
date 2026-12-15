@@ -7,7 +7,8 @@
   text-align: start;
 }
 
-.python-example .cm-editor {
+.python-example .cm-editor,
+.python-example pre {
   background: var(--md-code-bg-color);
   color: var(--md-code-fg-color);
 }
@@ -27,11 +28,25 @@
   font:
     0.7rem/1.6 var(--md-code-font),
     monospace;
+  font-variant-ligatures: none;
+}
+
+.python-example pre {
+  margin: 0;
+  overflow: auto;
+  padding: 0.8rem;
+}
+
+.python-example .python-example-source {
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Wrapped code should grow with the page, not capture a swipe inside the editor. */
 @media (min-width: 60em) and (pointer: fine) {
-  .python-example .cm-scroller {
+  .python-example .cm-scroller,
+  .python-example pre {
     max-height: 28rem;
   }
 }
@@ -43,6 +58,7 @@
 
 .python-example .cm-line {
   padding: 0;
+  scroll-margin-block-start: 4rem;
 }
 
 .python-example-controls {
@@ -52,6 +68,7 @@
 }
 
 .python-example button {
+  min-inline-size: 4.5rem;
   min-height: 2.2rem;
   padding: 0.4rem 1rem;
   border: 1px solid transparent;
@@ -62,7 +79,6 @@
 }
 
 .python-example button[type="submit"] {
-  min-inline-size: 4.5rem;
   background: var(--brand-solid);
   color: #ffffff;
   border-color: var(--brand-solid);
@@ -73,8 +89,13 @@
 }
 
 .python-example button:disabled {
-  opacity: 0.5;
-  cursor: default;
+  cursor: wait;
+}
+
+@media (scripting: none) {
+  .python-example-toolbar {
+    display: none;
+  }
 }
 
 .python-example button:focus-visible {
@@ -88,21 +109,19 @@
 }
 
 .python-example [role="status"] {
-  flex-basis: 16rem;
+  flex-basis: 10rem;
   flex-grow: 1;
   margin: 0;
   font-size: 0.7rem;
   text-align: end;
 }
 
-.python-example pre {
-  margin: 0;
-  max-height: 28rem;
-  overflow: auto;
-  padding: 0.8rem;
+.python-example-results pre {
   border-top: 1px solid var(--md-default-fg-color--lightest);
-  background: var(--md-code-bg-color);
-  color: var(--md-code-fg-color);
+}
+
+.python-example [role="status"]:empty {
+  display: none;
 }
 
 .python-example img {
@@ -113,11 +132,12 @@
   padding: 0.8rem;
 }
 
-.python-example img[hidden] {
+/* Material explicitly sets display on pre, including empty results. */
+.python-example-results > [hidden] {
   display: none;
 }
 
-.python-example-results > * {
+.python-example-results {
   transition: opacity 160ms ease;
 }
 
@@ -126,7 +146,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .python-example-results > * {
+  .python-example-results {
     transition: none;
   }
 }

@@ -12,7 +12,6 @@ const IMPORT_HINTS: Array<[string, RegExp]> = Object.entries(PYTHON_IMPORT_HINTS
 const CORE_PACKAGES = PYTHON_PACKAGE_URLS.map((path) =>
     path.startsWith(".") ? new URL(path, import.meta.url).href : path,
 );
-const loadedHints = new Set<string>();
 
 type ReadyRuntime = {
     pyodide: PyodideInterface;
@@ -27,16 +26,47 @@ function respond(message: PythonResponse) {
     self.postMessage(message);
 }
 
-function ensureRuntime(reportStatus: boolean): Promise<ReadyRuntime> {
+class PackageLoadError extends Error {}
+
+type PackageLoadOptions = NonNullable<Parameters<PyodideInterface["loadPackage"]>[1]>;
+
+async function loadNamedPackages(load: (options: PackageLoadOptions) => Promise<unknown>) {
+    let failed = false;
+    await load({
+        messageCallback: () => {},
+        // Pyodide reports failed installs (including dependencies) to the
+        // callback without rejecting. These loads use distribution names, not
+        // custom URLs, so they cannot trigger a custom URL conflict warning.
+        errorCallback: (detail) => {
+            failed = true;
+            console.error(detail);
+        },
+    });
+    if (failed) throw new PackageLoadError();
+}
+
+function ensureRuntime(): Promise<ReadyRuntime> {
     if (!runtimePromise) {
-        if (reportStatus) {
-            respond({ type: "status", text: "Loading Python packages…" });
-        }
+        respond({ type: "status", text: "Loading Python packages…" });
         runtimePromise = (async () => {
             const pyodide = await loadPyodide({
                 indexURL: new URL(PYTHON_RUNTIME_URL, import.meta.url).href,
                 packages: CORE_PACKAGES,
             });
+            // Startup downloads overlap runtime initialization. A resolved
+            // bootstrap still does not guarantee that its packages installed.
+            for (const specifier of CORE_PACKAGES) {
+                const wheel = specifier.endsWith(".whl");
+                const installed = wheel
+                    ? Object.values(pyodide.loadedPackages).includes(specifier)
+                    : Object.hasOwn(pyodide.loadedPackages, specifier);
+                if (!installed) {
+                    const name = wheel
+                        ? specifier.slice(specifier.lastIndexOf("/") + 1).split("-")[0]
+                        : specifier;
+                    throw new PackageLoadError(`Could not load the ${name} package.`);
+                }
+            }
             pyodide.setStdout({ batched: () => {} });
             pyodide.setStderr({ batched: () => {} });
             const runExample = pyodide.runPython(`
@@ -104,34 +134,29 @@ _run_prelude
 }
 
 self.onmessage = async ({ data }: MessageEvent<PythonRequest>) => {
-    if (data.type === "warmup") {
-        try {
-            await ensureRuntime(false);
-        } catch {
-            // Silent warmup failure; an explicit Run will surface errors cleanly.
-        }
-        return;
-    }
-
     const { code, prelude } = data;
     const fullSource = prelude ? `${prelude}\n${code}` : code;
+    let pyodide: PyodideInterface | undefined;
+    let loadFailure: string | undefined = "Could not load the Python runtime.";
     let globals: PyProxy | undefined;
     let result: unknown;
     try {
-        const { pyodide, runExample, runPrelude } = await ensureRuntime(true);
+        const { pyodide: ready, runExample, runPrelude } = await ensureRuntime();
+        pyodide = ready;
         pyodide.setStdout({ batched: () => {} });
         pyodide.setStderr({ batched: () => {} });
+        const { loadedPackages } = pyodide;
         const pendingHints = IMPORT_HINTS.filter(
-            ([name, pattern]) => !loadedHints.has(name) && pattern.test(fullSource),
+            ([name, pattern]) => !Object.hasOwn(loadedPackages, name) && pattern.test(fullSource),
         ).map(([name]) => name);
         if (pendingHints.length) {
             respond({ type: "status", text: "Loading optional packages…" });
-            await pyodide.loadPackage(pendingHints, { messageCallback: () => {} });
-            for (const name of pendingHints) loadedHints.add(name);
+            loadFailure = `Could not load the optional Python ${pendingHints.length === 1 ? "package" : "packages"}: ${pendingHints.join(", ")}.`;
+            await loadNamedPackages((options) => ready.loadPackage(pendingHints, options));
         }
-        await pyodide.loadPackagesFromImports(fullSource, {
-            messageCallback: () => {},
-        });
+        loadFailure = "Could not load a Python package imported by the example.";
+        await loadNamedPackages((options) => ready.loadPackagesFromImports(fullSource, options));
+        loadFailure = undefined;
         const namespace = pyodide.toPy({ __name__: "__main__" });
         globals = namespace;
         respond({ type: "status", text: "Running…" });
@@ -155,16 +180,18 @@ self.onmessage = async ({ data }: MessageEvent<PythonRequest>) => {
         }
         respond({ type: "done" });
     } catch (error) {
-        respond({ type: "error", text: String(error) });
-    } finally {
-        if (runtimePromise) {
-            try {
-                const { pyodide } = await runtimePromise;
-                if (result instanceof pyodide.ffi.PyProxy) result.destroy();
-            } catch {
-                // Runtime failed during init; nothing to destroy.
-            }
+        // The import scan itself parses Python source (e.g. it can raise SyntaxError).
+        if (loadFailure && !(pyodide && error instanceof pyodide.ffi.PythonError)) {
+            if (!(error instanceof PackageLoadError)) console.error(error);
+            const text = error instanceof PackageLoadError && error.message
+                ? error.message
+                : loadFailure;
+            respond({ type: "load-error", text });
+        } else {
+            respond({ type: "error", text: String(error) });
         }
+    } finally {
+        if (pyodide && result instanceof pyodide.ffi.PyProxy) result.destroy();
         globals?.destroy();
     }
 };
