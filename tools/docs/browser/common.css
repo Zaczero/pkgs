@@ -1,5 +1,59 @@
 @import "./theme.css";
 
+html {
+  scrollbar-gutter: stable;
+}
+
+/* Match Material's sticky-header offsets before the browser applies :target.
+   A scroll correction must not put the floating control over the heading. */
+.md-typeset :where(h1, h2, h3)[id] {
+  scroll-margin-top: 3.4rem;
+}
+
+.md-typeset h4[id] {
+  scroll-margin-top: 3.45rem;
+}
+
+.md-typeset :where(h5, h6)[id] {
+  scroll-margin-top: 3.6rem;
+}
+
+/* Leave the middle of the page clear for the reader, including on narrow
+   screens. The button's text still supplies its accessible name. */
+[dir] .md-top {
+  top: auto !important; /* Material writes the header height inline. */
+  bottom: calc(0.8rem + env(safe-area-inset-bottom));
+  inset-inline-end: calc(0.8rem + env(safe-area-inset-right));
+  margin: 0;
+  transform: none;
+  padding: 0;
+  width: 2.2rem;
+  height: 2.2rem;
+  font-size: 0;
+}
+
+.md-top svg {
+  width: 1.2rem;
+  height: 1.2rem;
+}
+
+.md-top:focus-visible {
+  outline: 2px solid var(--md-typeset-a-color);
+  outline-offset: 2px;
+}
+
+.md-search__scrollwrap {
+  overscroll-behavior: contain;
+}
+
+@media screen and (width < 60em) {
+  /* Full-screen search needs no backdrop. Material expands it from the search
+     icon to 45–75 times its size, widening the layout viewport on phones. */
+  .md-search__overlay {
+    display: none;
+  }
+}
+
 .md-typeset h1,
 .md-typeset h2,
 .md-typeset h3,
@@ -24,6 +78,12 @@
 .md-typeset :not(pre) > code {
   word-break: normal;
   overflow-wrap: break-word;
+}
+
+/* Let the surrounding prose set the line height. Otherwise tiny differences
+   between monospace fonts accumulate above deep links in long references. */
+.md-typeset .doc-contents p code {
+  line-height: 1.5;
 }
 
 .md-typeset .code-token {
@@ -174,6 +234,10 @@
    that is leaving so it cannot overlap the search field or repository link. */
 .md-header__ellipsis {
   overflow: hidden;
+}
+
+.md-header__title.docs-fragment-title .md-header__topic {
+  transition: none;
 }
 
 .md-header__button.md-logo img {
@@ -653,4 +717,14 @@
     font-size: 0.67rem;
     color: var(--benchmark-muted);
   }
+}
+
+/* A fixed body reports scrollY = 0 to heading tracking and history restoration.
+   Lock the viewport instead while search fills the screen. */
+html:has(> body[data-md-scrolllock]) {
+  overflow: hidden;
+}
+
+html:has(> body[data-md-scrolllock]) > body {
+  position: static;
 }

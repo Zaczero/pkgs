@@ -52,6 +52,19 @@ runbooks own their domain-specific checks.
   site; a figure or example is a release artifact too. A failed applicable check
   blocks publication. Extend an existing gate for a reader-visible defect
   rather than testing authoring conventions.
+- Watch a cold load with a slow connection and CPU, then revisit the page with
+  a warm cache. Compare the first visible frame with the settled page on a phone
+  and desktop, in both color schemes. Text, marks, code and results should not
+  move or change appearance as scripts and fonts arrive. A low layout shift
+  score alone can miss replaced content. Open a heading deep in a long reference,
+  select a search hit and use Back and Forward. Verify the heading, address and
+  scroll position together. Check that the page is still readable without
+  JavaScript.
+
+Use ordinary links across pages. Swapping the article under the previous
+document loses edits on Back and can restore the next page's scroll position
+against the wrong content. Keep those checks when updating the theme, including
+search links that change the query on the current page.
 
 A dry run does not authorize an upload. For an authorized publication, deploy
 the intended release checkout and check the public reference against the build.

@@ -52,8 +52,6 @@ theme:
     - content.tabs.link
     - navigation.footer
     - navigation.indexes
-    - navigation.instant
-    - navigation.instant.progress
     - navigation.sections
     - navigation.tabs
     - navigation.top
