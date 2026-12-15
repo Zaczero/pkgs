@@ -90,7 +90,6 @@
       };
     })();
   </script>
-  {% include "partials/javascripts/fragment.html" %}
   <link rel="apple-touch-icon" href="{{ 'assets/favicon-192.png' | url }}">
   <link rel="author" href="https://monicz.dev/">
   {%- if not page -%}
@@ -178,6 +177,12 @@
     {%- set ld = {"@context": "https://schema.org", "@graph": graph} -%}
     <script type="application/ld+json">{{ ld | tojson | replace('<', '\\u003c') | safe }}</script>
   {%- endif -%}
+{% endblock %}
+
+{% block header %}
+  {#- The fragment script observes body growth, before the article arrives. -#}
+  {% include "partials/javascripts/fragment.html" %}
+  {{ super() }}
 {% endblock %}
 
 {% block content %}

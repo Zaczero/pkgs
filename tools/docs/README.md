@@ -62,11 +62,20 @@ runbooks own their domain-specific checks.
   side of the search and drawer breakpoints. Check the package repository link
   in the header and drawer with external requests allowed. It should stay put
   without querying GitHub for a release or counters for the whole monorepo.
+  Check that a nested page advertises its Markdown alternate without requesting
+  a sitemap beside it. Remove the selector workaround in `browser/assets.ts`
+  when Material limits alternate sitemap lookups to language links.
   On desktop, pause a reference page just before the article. “On this page”
   should already be on the right, not where the article will appear.
-- Open a heading deep in a long reference, select a search hit and use Back
-  and Forward. Verify the heading, address and scroll position together.
-  Check that the page is still readable without JavaScript.
+- Open a deep link into a long reference. Pause the HTML just after the linked
+  heading and again a few sections later, before the theme scripts run. The
+  first pause should not jump to the preceding section. At the second, the
+  heading should already be below the sticky header, with the page title in
+  place. Check that selecting text during the first pause prevents an early
+  scripted jump. The browser still owns final fragment navigation and focus.
+- Select a search hit, scroll past it and use Back and Forward. Verify the
+  heading, address and reading position together. Check that the page is
+  still readable without JavaScript.
 
 Use ordinary links across pages. Swapping the article under the previous
 document loses edits on Back and can restore the next page's scroll position

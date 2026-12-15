@@ -1,6 +1,6 @@
 import { mkdir, unlink } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { finalizeAssets } from "./assets";
+import { assetHash, finalizeAssets } from "./assets";
 
 type Configuration = {
     site: string;
@@ -26,19 +26,6 @@ for (const name of config.python ? ["pyodide", "cpython"] : []) {
     await Bun.write(
         join(destination, "assets/licenses", `${name}.txt`),
         Bun.file(join(import.meta.dir, "licenses", `${name}.txt`)),
-    );
-}
-for (const name of config.fonts ? ["inter", "jetbrains-mono"] : []) {
-    await Bun.write(
-        join(destination, "assets/licenses", `${name}.txt`),
-        Bun.file(
-            resolve(
-                import.meta.dir,
-                "../../../node_modules/@fontsource-variable",
-                name,
-                "LICENSE",
-            ),
-        ),
     );
 }
 if (config.python) {
@@ -79,11 +66,10 @@ async function publish(outputs: Bun.BuildArtifact[]) {
                 text = text.replaceAll(original, target);
             bytes = new TextEncoder().encode(text);
         }
-        const digest = new Bun.CryptoHasher("sha256")
-            .update(bytes)
-            .digest("hex")
-            .slice(0, 16);
-        const name = basename(output.path).replace(/\.[^.]+(\.[^.]+)$/, `.${digest}$1`);
+        const name = basename(output.path).replace(
+            /\.[^.]+(\.[^.]+)$/,
+            `.${assetHash(bytes)}$1`,
+        );
         await Bun.write(join(dirname(output.path), name), bytes);
         if (basename(output.path) !== name) await unlink(output.path);
         renamed.set(basename(output.path), name);
@@ -253,52 +239,44 @@ if (config.fonts) {
         import.meta.dir,
         "../../../node_modules/@fontsource-variable",
     );
-    const fontSpecs = [
-        {
-            family: "Inter Variable",
-            pkg: "inter",
-            file: "inter-latin-wght-normal.woff2",
-            range: "U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD",
-        },
-        {
-            family: "Inter Variable",
-            pkg: "inter",
-            file: "inter-latin-ext-wght-normal.woff2",
-            range: "U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF",
-        },
-        {
-            family: "JetBrains Mono Variable",
-            pkg: "jetbrains-mono",
-            file: "jetbrains-mono-latin-wght-normal.woff2",
-            range: "U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD",
-        },
-        {
-            family: "JetBrains Mono Variable",
-            pkg: "jetbrains-mono",
-            file: "jetbrains-mono-latin-ext-wght-normal.woff2",
-            range: "U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF",
-        },
-    ];
-    await mkdir(sharedDirectory, { recursive: true });
     const rules: string[] = [];
-    for (const spec of fontSpecs) {
-        const bytes = await Bun.file(
-            join(fontRoot, spec.pkg, "files", spec.file),
-        ).arrayBuffer();
-        const digest = new Bun.CryptoHasher("sha256")
-            .update(bytes)
-            .digest("hex")
-            .slice(0, 16);
-        const hashed = spec.file.replace(/\.woff2$/, `.${digest}.woff2`);
-        await Bun.write(join(sharedDirectory, hashed), bytes);
-        const url = new URL(`assets/shared/${hashed}`, config.siteURL).pathname;
-        rules.push(
-            `@font-face{font-family:"${spec.family}";font-style:normal;font-display:optional;font-weight:100 900;src:url("${url}") format("woff2-variations");unicode-range:${spec.range}}`,
+    const variables: string[] = [];
+    for (const [pkg, role, fallback] of [
+        ["inter", "text", "system-ui,sans-serif"],
+        ["jetbrains-mono", "code", "ui-monospace,monospace"],
+    ]) {
+        const directory = join(fontRoot, pkg);
+        const { family, variable } = await Bun.file(
+            join(directory, "metadata.json"),
+        ).json();
+        const weight = variable?.wght;
+        if (!family || !weight?.min || !weight.max)
+            throw new Error(`Missing font family or weight range: ${pkg}`);
+        const ranges: Record<string, string> = await Bun.file(
+            join(directory, "unicode.json"),
+        ).json();
+        await Bun.write(
+            join(destination, "assets/licenses", `${pkg}.txt`),
+            Bun.file(join(directory, "LICENSE")),
         );
+        const name = `"${family} Variable"`;
+        variables.push(`--md-${role}-font:${name},${fallback}`);
+        for (const subset of ["latin", "latin-ext"]) {
+            const range = ranges[subset];
+            if (!range) throw new Error(`Missing Unicode range: ${pkg}/${subset}`);
+            const stem = `${pkg}-${subset}-wght-normal`;
+            const bytes = await Bun.file(
+                join(directory, "files", `${stem}.woff2`),
+            ).arrayBuffer();
+            const hashed = `${stem}.${assetHash(bytes)}.woff2`;
+            await Bun.write(join(sharedDirectory, hashed), bytes);
+            const url = new URL(`assets/shared/${hashed}`, config.siteURL).pathname;
+            rules.push(
+                `@font-face{font-family:${name};font-style:normal;font-display:optional;font-weight:${weight.min} ${weight.max};src:url("${url}") format("woff2-variations");unicode-range:${range}}`,
+            );
+        }
     }
-    rules.push(
-        ':root{--md-text-font:"Inter Variable",system-ui,sans-serif;--md-code-font:"JetBrains Mono Variable",ui-monospace,monospace}',
-    );
+    rules.push(`:root{${variables.join(";")}}`);
     // Inline the faces, not a preload. Even a low-priority font preload can
     // hold first paint while the browser waits for an optional face.
     fontHead = `<style>${rules.join("")}</style>`;

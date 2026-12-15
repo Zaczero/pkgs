@@ -1,6 +1,11 @@
 import { rename, rm, unlink } from "node:fs/promises";
 import { basename, dirname, join, posix } from "node:path";
 
+/** Content key for immutable asset filenames. Hash the bytes after rewriting. */
+export function assetHash(content: string | ArrayBuffer | Uint8Array): string {
+    return Bun.SHA256.hash(content, "hex").slice(0, 16);
+}
+
 export async function finalizeAssets(
     site: string,
     siteURL: string,
@@ -19,11 +24,7 @@ export async function finalizeAssets(
             .replaceAll('"link[rel=alternate]"', '"link[rel=alternate][hreflang]"')
             .replace(/\n\/\/# sourceMappingURL=\S+\s*$/, "\n");
         if (patched === source) continue;
-        const digest = new Bun.CryptoHasher("sha256")
-            .update(patched)
-            .digest("hex")
-            .slice(0, 16);
-        const target = join(dirname(path), `bundle.${digest}.min.js`);
+        const target = join(dirname(path), `bundle.${assetHash(patched)}.min.js`);
         await Bun.write(join(site, target), patched);
         mapping[path] = target;
         await unlink(join(site, path));
@@ -38,11 +39,7 @@ export async function finalizeAssets(
         )
             continue;
         const bytes = await Bun.file(join(site, path)).arrayBuffer();
-        const digest = new Bun.CryptoHasher("sha256")
-            .update(bytes)
-            .digest("hex")
-            .slice(0, 16);
-        const target = path.replace(/(\.[^.]+)$/, `.${digest}$1`);
+        const target = path.replace(/(\.[^.]+)$/, `.${assetHash(bytes)}$1`);
         mapping[path] = target;
         await rename(join(site, path), join(site, target));
     }

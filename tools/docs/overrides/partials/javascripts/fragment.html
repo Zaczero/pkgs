@@ -1,49 +1,54 @@
-{#- On a fresh deep link, don't paint the top of a long reference while
-    deferred scripts run. Let the browser own history, focus and disclosures. -#}
+{#- A browser can wait for deferred scripts before following a fragment. Show
+    the requested section earlier, without taking over focus or history. -#}
 <script>
   (() => {
-    if (!location.hash || history.state || performance.getEntriesByType("navigation")[0]?.type !== "navigate") return;
+    const { hash } = location;
+    if (!hash || performance.getEntriesByType("navigation")[0]?.type !== "navigate") return;
     let id;
-    try { id = decodeURIComponent(location.hash.slice(1)); } catch { return; }
-    // A native link can carry sticky activation from the previous page.
-    // Only input in this document should cancel its initial landing.
-    const landing = new AbortController();
-    for (const type of ["pointerdown", "keydown", "wheel"]) {
-      addEventListener(type, event => {
-        if (event.isTrusted) landing.abort();
-      }, { capture: true, passive: true, signal: landing.signal });
-    }
-    function show() {
-      if (landing.signal.aborted) return;
-      const heading = document.getElementById(id);
-      // Parsing can span several frames. Don't force layout on partial content
-      // or keep looking for a missing fragment after the parser finishes.
-      if (!heading) {
-        if (document.readyState === "loading") requestAnimationFrame(show);
-        else landing.abort();
-        return;
-      }
-      if (!heading.matches("article :is(h1,h2,h3,h4,h5,h6)") || heading.closest("details,.tabbed-set")) {
-        landing.abort();
-        return;
-      }
-      if (!heading.offsetHeight) {
-        if (document.readyState !== "loading") landing.abort();
-        return;
-      }
-      landing.abort();
-      if (!scrollY) heading.scrollIntoView({ block: "start", behavior: "instant" });
+    try { id = decodeURIComponent(hash.slice(1)); } catch { return; }
 
-      // Start in Material's scrolled title state if the first heading is
-      // already above the sticky header (including a native fragment jump).
-      const first = document.querySelector(".md-content h1");
-      const title = document.querySelector(".md-header__title");
-      if (!scrollY || !first?.offsetHeight || !title || first.getBoundingClientRect().bottom > title.getBoundingClientRect().bottom) return;
-      title.classList.add("docs-fragment-title", "md-header__title--active");
-      // Let the nonanimated state paint, then leave future scrolls to Material.
-      requestAnimationFrame(() => requestAnimationFrame(() => title.classList.remove("docs-fragment-title")));
+    const observer = new ResizeObserver(land);
+    const listeners = new AbortController();
+    const { signal } = listeners;
+    function stop() {
+      observer.disconnect();
+      listeners.abort();
     }
-    requestAnimationFrame(show);
-    document.addEventListener("readystatechange", show, { once: true, signal: landing.signal });
+
+    function land() {
+      const target = document.getElementById(id);
+      // The parser can pause just after the heading. Scrolling then shows
+      // the preceding section and causes a second jump when the rest arrives.
+      if (document.readyState === "loading" && !scrollY) {
+        if (!target) return;
+        const page = document.documentElement;
+        const remaining = page.scrollHeight - target.getBoundingClientRect().top;
+        if (remaining < page.clientHeight) return;
+      }
+      stop();
+      if (location.hash !== hash || !target?.matches("article :is(h1,h2,h3,h4,h5,h6)")) return;
+      if (target.closest("details, .tabbed-set") || !target.offsetHeight) return;
+      if (!scrollY) target.scrollIntoView({ behavior: "instant" });
+
+      // Use Material's watchHeaderTitle threshold, including when a positioned
+      // hero is the heading's offset parent. Skip only the initial crossfade.
+      const first = document.querySelector(".md-content h1");
+      const header = document.querySelector(".md-header");
+      const title = header?.querySelector(".md-header__title");
+      if (!scrollY || !first?.offsetHeight || !title) return;
+      if (scrollY + header.offsetHeight < first.offsetTop + first.offsetHeight) return;
+      title.classList.add("md-header__title--active");
+      for (const animation of title.getAnimations({ subtree: true })) {
+        if (animation instanceof CSSTransition) animation.cancel();
+      }
+    }
+
+    // At the end of parsing, even short last sections can land at their final offset.
+    observer.observe(document.body);
+    document.addEventListener("readystatechange", land, { signal });
+    // After input in this document, leave the jump to the browser.
+    for (const type of ["pointerdown", "keydown", "wheel"]) {
+      addEventListener(type, stop, { capture: true, passive: true, signal });
+    }
   })();
 </script>
