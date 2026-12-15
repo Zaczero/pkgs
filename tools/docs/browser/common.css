@@ -4,6 +4,12 @@ html {
   scrollbar-gutter: stable;
 }
 
+/* Material sends the contents sidebar before the article. Keep it at the
+   far edge until the article grows into the remaining space. */
+.md-sidebar--secondary {
+  margin-inline-start: auto;
+}
+
 /* Match Material's sticky-header offsets before the browser applies :target.
    A scroll correction must not put the floating control over the heading. */
 .md-typeset :where(h1, h2, h3)[id] {

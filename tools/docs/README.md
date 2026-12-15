@@ -59,7 +59,11 @@ runbooks own their domain-specific checks.
   score alone can miss replaced content. When updating Material, pause the
   HTML response after the theme switch and again after the search form. Both
   controls should stay in place as the header fills in, including on either
-  side of the search and drawer breakpoints.
+  side of the search and drawer breakpoints. Check the package repository link
+  in the header and drawer with external requests allowed. It should stay put
+  without querying GitHub for a release or counters for the whole monorepo.
+  On desktop, pause a reference page just before the article. “On this page”
+  should already be on the right, not where the article will appear.
 - Open a heading deep in a long reference, select a search hit and use Back
   and Forward. Verify the heading, address and scroll position together.
   Check that the page is still readable without JavaScript.

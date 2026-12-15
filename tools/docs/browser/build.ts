@@ -291,11 +291,7 @@ if (config.fonts) {
             .slice(0, 16);
         const hashed = spec.file.replace(/\.woff2$/, `.${digest}.woff2`);
         await Bun.write(join(sharedDirectory, hashed), bytes);
-        // Discover the fonts with the document, without waiting for another stylesheet.
         const url = new URL(`assets/shared/${hashed}`, config.siteURL).pathname;
-        if (spec.file === "inter-latin-wght-normal.woff2") {
-            fontHead = `<link rel="preload" as="font" type="font/woff2" crossorigin fetchpriority="low" href="${url}">`;
-        }
         rules.push(
             `@font-face{font-family:"${spec.family}";font-style:normal;font-display:optional;font-weight:100 900;src:url("${url}") format("woff2-variations");unicode-range:${spec.range}}`,
         );
@@ -303,7 +299,9 @@ if (config.fonts) {
     rules.push(
         ':root{--md-text-font:"Inter Variable",system-ui,sans-serif;--md-code-font:"JetBrains Mono Variable",ui-monospace,monospace}',
     );
-    fontHead += `<style>${rules.join("")}</style>`;
+    // Inline the faces, not a preload. Even a low-priority font preload can
+    // hold first paint while the browser waits for an optional face.
+    fontHead = `<style>${rules.join("")}</style>`;
 }
 const published = await publish(result.outputs);
 for (const output of result.outputs.filter(
