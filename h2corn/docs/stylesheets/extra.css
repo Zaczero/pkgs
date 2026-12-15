@@ -17,7 +17,9 @@
 .hero::before {
   content: "";
   position: absolute;
-  top: 30%;
+  /* The example can arrive later. Anchor the glow to the headline, not the
+     changing height of the whole hero. */
+  top: 8rem;
   left: 50%;
   transform: translate(-50%, -50%);
   width: 1400px;
@@ -44,12 +46,24 @@
   );
 }
 
-/* The claim is the page: the heading carries the brand gradient. */
+/* The logo's amber on white is 1.9:1. Deepen it for large text and bars. */
+[data-md-color-scheme="default"] .hero h1,
+[data-md-color-scheme="default"] .shutdown-budget {
+  --brand-accent: #bb7000;
+}
+
 .md-typeset .hero.hero-split h1 {
   background: linear-gradient(135deg, var(--brand) 0%, var(--brand-accent) 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
+}
+
+@media (forced-colors: active) {
+  .md-typeset .hero.hero-split h1 {
+    background: none;
+    color: CanvasText;
+  }
 }
 
 .benchmark-highlight {
@@ -61,109 +75,94 @@
   height: auto;
 }
 
-/* Mermaid caps each rendered diagram at its own natural width, so a compact
-   diagram sits small in the middle of a wide column while a wide one is scaled
-   down until its labels are unreadable. Filling the content column instead
-   keeps the deployment figures legible and the same size as each other. */
-.md-typeset .mermaid {
-  text-align: center;
-}
-
-.md-typeset .mermaid > svg {
+/* Keep the diagrams in document flow. At narrow widths the proxy hops
+   stack instead of shrinking the labels with the drawing. */
+.md-typeset .proxy-route,
+.md-typeset .shutdown-budget {
   width: 100%;
-  max-width: 100% !important;
-  height: auto;
+  font-size: var(--docs-text-small);
 }
 
-/* Material themes Mermaid through 26 --md-mermaid-* variables, but none of
-   them name a sequence activation bar and none name any Gantt element, so
-   those keep Mermaid's built-in light palette. Under slate that paints a
-   near-white activation bar with 1.29:1 message text over it, black note text
-   at 1.3:1, and a Gantt in stock blue/yellow whose labels measure 2.95:1 in
-   *both* schemes. Mermaid's own rules are `#<svg-id> .class`, so overriding
-   them needs !important rather than more selector.
-
-   Bar text is --md-default-bg-color because it inverts with the scheme, which
-   is what keeps one rule legible on both: white on #6c1ffc (7.8:1) and
-   near-black on #b48aff (8.0:1). */
-[data-md-color-primary="deep-purple"] {
-  --h2corn-mermaid-bar: var(--h2corn-purple);
-  --h2corn-mermaid-bar-fg: var(--md-default-bg-color);
-  /* The deadline bar stays amber in both schemes, so its label cannot follow
-     the scheme: light-on-amber is 1.9:1. It is pinned dark for both. */
-  --h2corn-mermaid-bar-alt: var(--h2corn-amber);
-  --h2corn-mermaid-bar-alt-fg: #1e2129;
+.proxy-route {
+  container-type: inline-size;
 }
 
-[data-md-color-scheme="slate"][data-md-color-primary="deep-purple"] {
-  --h2corn-mermaid-bar: var(--h2corn-purple-light);
+.proxy-route .hops,
+.proxy-route .private {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6em;
 }
 
-/* The bar gets its presence from the branded stroke, not the fill: message
-   text crosses it, and at --lighter (0.32 alpha) that text measures 4.1:1
-   light / 3.8:1 slate. The 0.07 token clears 7:1 in both. */
-.md-typeset .mermaid rect[class*="activation"] {
-  fill: var(--md-default-fg-color--lightest) !important;
-  stroke: var(--md-typeset-a-color) !important;
+.proxy-route .private {
+  position: relative;
+  border: 1px dashed var(--brand);
+  border-radius: var(--docs-radius);
+  padding: 2em 0.65em 0.65em;
 }
 
-.md-typeset .mermaid rect.note {
-  fill: var(--md-code-bg-color) !important;
-  stroke: var(--md-default-fg-color--lighter) !important;
+.proxy-route .private > strong {
+  position: absolute;
+  top: 0.25em;
+  color: var(--brand);
 }
 
-.md-typeset .mermaid .noteText,
-.md-typeset .mermaid .noteText tspan,
-.md-typeset .mermaid text.actor,
-.md-typeset .mermaid text.actor tspan {
-  fill: var(--md-default-fg-color) !important;
+.md-typeset .proxy-route p {
+  margin: 0;
+  background: var(--md-code-bg-color);
+  padding: 0.6em 0.8em;
+  border-radius: var(--docs-radius-sm);
 }
 
-.md-typeset .mermaid .section {
-  fill: var(--md-default-fg-color--lightest) !important;
-  opacity: 1 !important;
+.proxy-route span::after {
+  content: "⟶";
+  display: block;
+  line-height: 1;
+  color: var(--brand);
+  font-size: 1.4em;
 }
 
-.md-typeset .mermaid .section1,
-.md-typeset .mermaid .section3 {
-  fill: transparent !important;
+@container (width < 44em) {
+  .proxy-route .hops,
+  .proxy-route .private {
+    flex-direction: column;
+  }
+
+  .proxy-route .private {
+    width: 100%;
+  }
+
+  .proxy-route span::after {
+    content: "↓";
+  }
 }
 
-.md-typeset .mermaid rect.task {
-  fill: var(--h2corn-mermaid-bar) !important;
-  stroke: var(--h2corn-mermaid-bar) !important;
+/* One percent per second of the default 100-second stop budget. */
+.md-typeset .shutdown-budget p {
+  text-align: left;
+  margin: 0.7em 0;
+  overflow-wrap: anywhere;
 }
 
-.md-typeset .mermaid rect[class*="crit"] {
-  fill: var(--h2corn-mermaid-bar-alt) !important;
-  stroke: var(--md-default-fg-color--light) !important;
+.shutdown-budget strong {
+  display: inline-block;
+  min-width: 5.2em;
+  font-variant-numeric: tabular-nums;
 }
 
-.md-typeset .mermaid .taskText,
-.md-typeset .mermaid .taskText tspan {
-  fill: var(--h2corn-mermaid-bar-fg) !important;
+.shutdown-budget p::after {
+  content: "";
+  display: block;
+  margin-top: 0.25em;
+  margin-left: calc(var(--start) * 1%);
+  width: calc((var(--end) - var(--start)) * 1%);
+  border-bottom: 0.5em solid var(--brand);
+  border-radius: var(--docs-radius-sm);
 }
 
-/* Mermaid suffixes these with the task index -- the class is `critText2`,
-   never a bare `critText` -- so an exact-class selector silently matches
-   nothing. Must follow the .taskText rule: the element carries both. */
-.md-typeset .mermaid [class*="critText"],
-.md-typeset .mermaid [class*="critText"] tspan {
-  fill: var(--h2corn-mermaid-bar-alt-fg) !important;
-}
-
-.md-typeset .mermaid .sectionTitle,
-.md-typeset .mermaid .sectionTitle tspan,
-.md-typeset .mermaid .titleText,
-.md-typeset .mermaid .grid .tick text,
-.md-typeset .mermaid [class*="taskTextOutside"],
-.md-typeset .mermaid [class*="taskTextOutside"] tspan {
-  fill: var(--md-default-fg-color) !important;
-}
-
-.md-typeset .mermaid .grid path,
-.md-typeset .mermaid .grid line {
-  stroke: var(--md-default-fg-color--lighter) !important;
+.shutdown-budget .deadline::after {
+  border-color: var(--brand-accent);
 }
 
 /* Pygments tags every integer/float as a Number token (.m, .mi, .mf, ...),

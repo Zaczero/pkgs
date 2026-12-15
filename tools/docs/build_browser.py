@@ -14,7 +14,6 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 
 _ROOT = Path(__file__).resolve().parents[2]
-_MERMAID_PATH = 'assets/javascripts/mermaid-12.2.0.min.js'
 # https://developers.cloudflare.com/workers/platform/limits/#static-assets
 _MAX_STATIC_ASSET_BYTES = 25 * 1024**2
 _reloading = False
@@ -111,21 +110,6 @@ def on_page_content(html, *, config, **_kwargs):
         ).rstrip()
         block.wrap(wrapper)
     return str(soup)
-
-
-def on_files(files, *, config, **_kwargs):
-    if _MERMAID_PATH in config.extra_javascript:
-        from mkdocs.structure.files import File
-
-        files.append(
-            File(
-                path=_MERMAID_PATH,
-                src_dir=str(_ROOT / 'vendor' / 'mermaid'),
-                dest_dir=config.site_dir,
-                use_directory_urls=config.use_directory_urls,
-            )
-        )
-    return files
 
 
 def on_post_build(config, **_kwargs):

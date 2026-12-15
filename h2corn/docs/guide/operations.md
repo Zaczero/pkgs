@@ -174,25 +174,14 @@ requests, not lifespan shutdown. Setting `timeout_lifespan_shutdown` to `none`
 removes its deadline, so no finite service manager timeout can guarantee that
 lifespan shutdown finishes. With `lifespan=off` there is no lifespan phase.
 
-<figure markdown>
-
-```mermaid
-gantt
-  accTitle: h2corn shutdown budget at the default timeouts
-  accDescr: Request draining, cancellation-resistant cleanup, and lifespan shutdown each run for up to thirty seconds in sequence, totaling ninety seconds. Ten seconds of signal delivery and reaping margin bring the worker total to one hundred seconds, which is what the service manager stop budget must cover before it sends SIGKILL.
-  dateFormat X
-  axisFormat %M:%S
-  todayMarker off
-  section worker
-    request drain — timeout_graceful_shutdown        :a1, 0, 30
-    cancellation cleanup — timeout_graceful_shutdown :a2, 30, 60
-    lifespan shutdown — timeout_lifespan_shutdown    :a3, 60, 90
-  section supervisor
-    signal delivery + reaping margin                 :a4, 90, 100
-  section service manager
-    TimeoutStopSec=100s, then SIGKILL                :crit, b1, 0, 100
-```
-
+<figure class="shutdown-budget">
+  <div role="img" aria-label="Request draining, cancellation-resistant cleanup, and lifespan shutdown each run for up to thirty seconds in sequence, totaling ninety seconds. Ten seconds of signal delivery and reaping margin bring the stop budget to one hundred seconds before the service manager sends SIGKILL.">
+    <p class="worker" style="--start: 0; --end: 30"><strong>0–30 s</strong> Worker: request drain (<code>timeout_graceful_shutdown</code>)</p>
+    <p class="worker" style="--start: 30; --end: 60"><strong>30–60 s</strong> Worker: cancellation cleanup (<code>timeout_graceful_shutdown</code>)</p>
+    <p class="worker" style="--start: 60; --end: 90"><strong>60–90 s</strong> Worker: lifespan shutdown (<code>timeout_lifespan_shutdown</code>)</p>
+    <p class="supervisor" style="--start: 90; --end: 100"><strong>90–100 s</strong> Supervisor: signal delivery and reaping margin</p>
+    <p class="deadline" style="--start: 0; --end: 100"><strong>0–100 s</strong> Service manager: <code>TimeoutStopSec=100s</code>, then SIGKILL</p>
+  </div>
   <figcaption>Phases run sequentially; a shorter service-manager timeout sends SIGKILL into whichever phase is still running.</figcaption>
 </figure>
 

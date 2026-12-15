@@ -6,23 +6,17 @@ description: Run h2corn behind nginx, Caddy, or HAProxy over a private h2c upstr
 
 Terminate client TLS and ALPN at the reverse proxy, and forward ordinary HTTP requests to h2corn over cleartext HTTP/2 (`h2c` [prior knowledge](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.3)) on a private TCP or Unix socket. Keeping those requests on HTTP/2 avoids HTTP/1.1 downgrade framing ambiguities ([request smuggling](https://portswigger.net/web-security/request-smuggling/advanced/http2-downgrading)). To terminate TLS directly instead, see [Direct TLS](tls.md).
 
-<figure markdown>
-
-```mermaid
-flowchart LR
-  accTitle: h2corn reverse proxy protocol and trust topology
-  accDescr: A client reaches a TLS-terminating reverse proxy over HTTPS. For ordinary HTTP requests, the proxy reaches h2corn over cleartext HTTP/2 prior knowledge inside a private trust boundary. Only the proxy peer is allowed to supply forwarding identity headers.
-
-  client["client / browser<br>public network"]
-  subgraph boundary["private trust boundary"]
-    direction LR
-    proxy["reverse proxy<br>TLS edge / ALPN"]
-    app["h2corn<br>ASGI application"]
-    proxy -- "h2c" --> app
-  end
-  client -- "HTTPS" --> proxy
-```
-
+<figure class="proxy-route">
+  <div class="hops" role="img" aria-label="A public client reaches the reverse proxy over HTTPS. Inside the private trust boundary the proxy forwards ordinary requests to h2corn over cleartext HTTP/2 with prior knowledge.">
+    <p><strong>Client</strong><br>Public network</p>
+    <span>HTTPS</span>
+    <div class="private">
+      <strong>Private trust boundary</strong>
+      <p><strong>Reverse proxy</strong><br>TLS edge / ALPN</p>
+      <span>h2c</span>
+      <p><strong>h2corn</strong><br>ASGI application</p>
+    </div>
+  </div>
   <figcaption>The edge terminates client TLS; ordinary HTTP requests use h2c on the private hop. h2corn trusts forwarding metadata only from allowlisted proxy peers.</figcaption>
 </figure>
 

@@ -1,6 +1,7 @@
 import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -513,35 +514,22 @@ def _operations_page() -> str:
     return (ROOT / 'docs/guide/operations.md').read_text(encoding='utf-8')
 
 
-def _gantt(text: str) -> tuple[str, list[tuple[str, str, tuple[str, ...], int, int]]]:
-    """The shutdown budget as its description and `(section, label, tags, start, end)` bars."""
-    block = re.search(
-        r'^```mermaid\n(gantt\n.*?)\n```$', text, re.MULTILINE | re.DOTALL
-    )
-    assert block is not None, 'operations.md no longer publishes a gantt diagram'
-    described = re.search(r'^\s*accDescr:\s*(.+)$', block[1], re.MULTILINE)
-    assert described is not None, 'the shutdown budget gantt has no accDescr'
-
-    bars: list[tuple[str, str, tuple[str, ...], int, int]] = []
-    section = ''
-    for line in block[1].splitlines():
-        stripped = line.strip()
-        if stripped.startswith('section '):
-            section = stripped.removeprefix('section ').strip()
-            continue
-        label, _, spec = stripped.partition(':')
-        fields = [field.strip() for field in spec.split(',')]
-        # A bar ends in a start and an end; every other directive does not.
-        if len(fields) < 3 or not fields[-1].isdigit() or not fields[-2].isdigit():
-            continue
-        bars.append((
-            section,
-            label.strip(),
-            tuple(fields[:-2]),
-            int(fields[-2]),
-            int(fields[-1]),
-        ))
-    return described[1].strip(), bars
+def _gantt(text: str) -> tuple[str, list[tuple[str, str, int, int]]]:
+    """Read the actual CSS bar endpoints and compare them with the printed ranges."""
+    block = re.search(r'<figure class="shutdown-budget">.*?</figure>', text, re.DOTALL)
+    assert block is not None, 'operations.md no longer publishes a shutdown diagram'
+    # Only the checked-in figure from operations.md is parsed.
+    diagram = ET.fromstring(block[0]).find('div[@role="img"]')  # ruff: ignore[suspicious-xml-element-tree-usage]
+    assert diagram is not None
+    bars: list[tuple[str, str, int, int]] = []
+    for row in diagram.findall('p'):
+        style = dict(item.strip().split(':') for item in row.attrib['style'].split(';'))
+        start, end = int(style['--start']), int(style['--end'])
+        assert row.findtext('strong') == f'{start}\u2013{end} s', (
+            'bar and label disagree'
+        )
+        bars.append((row.attrib['class'], ''.join(row.itertext()), start, end))
+    return diagram.attrib['aria-label'], bars
 
 
 def _check_shutdown_budget(text: str, config: h2corn.Config) -> None:
@@ -553,7 +541,7 @@ def _check_shutdown_budget(text: str, config: h2corn.Config) -> None:
     }
 
     bounded = 0
-    for _section, label, _tags, start, end in bars:
+    for _section, label, start, end in bars:
         for name, default in timeouts.items():
             if name in label:
                 assert end - start == default, (
@@ -562,16 +550,16 @@ def _check_shutdown_budget(text: str, config: h2corn.Config) -> None:
                 bounded += 1
     assert bounded == 3, f'expected three option-bounded phases, matched {bounded}'
 
-    envelope = [bar for bar in bars if 'crit' in bar[2]]
+    envelope = [bar for bar in bars if bar[0] == 'deadline']
     assert len(envelope) == 1, 'expected one service-manager envelope bar'
-    sequential = [bar for bar in bars if 'crit' not in bar[2]]
+    sequential = [bar for bar in bars if bar[0] != 'deadline']
 
     boundary = 0
-    for _section, label, _tags, start, end in sequential:
+    for _section, label, start, end in sequential:
         assert start == boundary, f'{label!r} starts at {start}s, not {boundary}s'
         boundary = end
 
-    _, envelope_label, _, envelope_start, envelope_end = envelope[0]
+    _, envelope_label, envelope_start, envelope_end = envelope[0]
     assert envelope_start == 0, 'the stop budget has to start with the first phase'
     assert envelope_end == boundary, (
         f'the stop budget covers {envelope_end}s against {boundary}s of phases'
@@ -586,18 +574,16 @@ def _check_shutdown_budget(text: str, config: h2corn.Config) -> None:
         f'TimeoutStopSec values {sorted(budgets)} against a {envelope_end}s envelope'
     )
 
-    spans = {end - start for _section, _label, _tags, start, end in sequential}
-    spans.add(
-        max(end for section, _l, _t, _s, end in sequential if section == 'worker')
-    )
+    spans = {end - start for _section, _label, start, end in sequential}
+    spans.add(max(end for section, _l, _s, end in sequential if section == 'worker'))
     spans.add(envelope_end)
     for value in sorted(spans):
         spelled = _SPELLED_SECONDS.get(value)
         assert spelled is not None, (
-            f'accDescr cannot be checked for {value}s; add it to _SPELLED_SECONDS'
+            f'aria-label cannot be checked for {value}s; add it to _SPELLED_SECONDS'
         )
         assert f'{spelled} seconds' in described.lower(), (
-            f'accDescr no longer states {spelled} seconds for the {value}s span'
+            f'aria-label no longer states {spelled} seconds for the {value}s span'
         )
 
 
@@ -613,8 +599,18 @@ def test_shutdown_budget_gate_rejects_a_default_the_diagram_never_followed() -> 
 
 
 def test_shutdown_budget_gate_rejects_a_phase_that_outlives_its_timeout() -> None:
-    text = _operations_page().replace(':a3, 60, 90', ':a3, 60, 85')
+    text = (
+        _operations_page()
+        .replace('--end: 90', '--end: 85')
+        .replace('60\u201390 s', '60\u201385 s')
+    )
     with pytest.raises(AssertionError, match='timeout_lifespan_shutdown'):
+        _check_shutdown_budget(text, h2corn.Config())
+
+
+def test_shutdown_budget_gate_rejects_a_label_that_contradicts_the_bar() -> None:
+    text = _operations_page().replace('60\u201390 s', '60\u201385 s')
+    with pytest.raises(AssertionError, match='bar and label disagree'):
         _check_shutdown_budget(text, h2corn.Config())
 
 
@@ -626,7 +622,7 @@ def test_shutdown_budget_gate_rejects_a_stop_budget_that_undercuts_the_phases() 
 
 def test_shutdown_budget_gate_rejects_alt_text_that_contradicts_the_bars() -> None:
     text = _operations_page().replace('one hundred seconds', 'two hundred seconds')
-    with pytest.raises(AssertionError, match='accDescr'):
+    with pytest.raises(AssertionError, match='aria-label'):
         _check_shutdown_budget(text, h2corn.Config())
 
 

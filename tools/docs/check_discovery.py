@@ -126,10 +126,8 @@ class _PageParser(HTMLParser):
             self._in_pre = True
             self._pre_has_highlight = (
                 'highlight' in classes
-                or 'mermaid' in classes
                 or any(c.startswith('language-') for c in classes)
                 or self._has_ancestor_class('highlight')
-                or self._has_ancestor_class('mermaid')
                 or self._has_ancestor_class_prefix('language-')
             )
             if 'doc-signature' in classes or self._has_ancestor_class('doc-signature'):
@@ -139,7 +137,6 @@ class _PageParser(HTMLParser):
             code_highlighted = (
                 self._pre_has_highlight
                 or 'highlight' in classes
-                or 'mermaid' in classes
                 or any(c.startswith('language-') for c in classes)
             )
             if not code_highlighted:
