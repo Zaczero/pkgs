@@ -36,6 +36,7 @@ dependencies = ["Pillow>=9.0.0"]
 dynamic = ["version"]
 
 [project.urls]
+Changelog = "https://github.com/Zaczero/pkgs/blob/main/CHANGELOG.md#blurhash-rs"
 Issues = "https://github.com/Zaczero/pkgs/issues"
 Repository = "https://github.com/Zaczero/pkgs/tree/main/blurhash-rs"
 

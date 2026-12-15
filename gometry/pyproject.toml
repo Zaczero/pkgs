@@ -49,6 +49,7 @@ dependencies = [
 dynamic = ["version"]
 
 [project.urls]
+Changelog = "https://github.com/Zaczero/pkgs/blob/main/CHANGELOG.md#gometry"
 Documentation = "https://gometry.monicz.dev/"
 Homepage = "https://gometry.monicz.dev/"
 Issues = "https://github.com/Zaczero/pkgs/issues"

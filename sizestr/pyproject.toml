@@ -22,6 +22,7 @@ classifiers = [
 dynamic = ["version"]
 
 [project.urls]
+Changelog = "https://github.com/Zaczero/pkgs/blob/main/CHANGELOG.md#sizestr"
 Issues = "https://github.com/Zaczero/pkgs/issues"
 Repository = "https://github.com/Zaczero/pkgs/tree/main/sizestr"
 

@@ -14,7 +14,9 @@ Put each release under its `## package` heading, newest version first. Use
 `### package X.Y.Z` so readers can search for the full name and version or link
 directly to that release. No dates, drafts, placeholders or unreleased section.
 Keep packages alphabetical and add each new package to the navigation at the
-top, e.g. `[blurhash-rs](#blurhash-rs) · [githead](#githead)`.
+top, e.g. `[blurhash-rs](#blurhash-rs) · [githead](#githead)`. In the package's
+`[project.urls]`, point `Changelog` to its section on `main`, for example
+`https://github.com/Zaczero/pkgs/blob/main/CHANGELOG.md#githead`.
 
 Use short bullets. Lead with breaking changes and what to do. Describe the
 affected behavior, not the implementation: “Fixed a `pip` error when unpacking

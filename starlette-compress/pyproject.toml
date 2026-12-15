@@ -50,6 +50,7 @@ dependencies = [
 dynamic = ["version"]
 
 [project.urls]
+Changelog = "https://github.com/Zaczero/pkgs/blob/main/CHANGELOG.md#starlette-compress"
 Issues = "https://github.com/Zaczero/pkgs/issues"
 Repository = "https://github.com/Zaczero/pkgs/tree/main/starlette-compress"
 

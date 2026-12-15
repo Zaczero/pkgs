@@ -30,6 +30,7 @@ sqlalchemy = ["SQLAlchemy[asyncio]>=2.1"]
 "postgresql.gres" = "gres._sqlalchemy:Dialect"
 
 [project.urls]
+Changelog = "https://github.com/Zaczero/pkgs/blob/main/CHANGELOG.md#gres"
 Documentation = "https://gres.monicz.dev/"
 Homepage = "https://gres.monicz.dev/"
 Issues = "https://github.com/Zaczero/pkgs/issues"
