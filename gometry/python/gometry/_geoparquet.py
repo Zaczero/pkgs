@@ -8,7 +8,7 @@ import numbers
 import os
 import stat
 import tempfile
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast, overload
@@ -257,7 +257,10 @@ def _attributes_table(
         raise TypeError(
             'attributes must be a pyarrow Table, mapping of columns, or None'
         )
-    if geometry_name in table.column_names:
+    names = set(table.column_names)
+    if len(names) != table.num_columns:
+        raise GeometryError('GeoParquet column names must be unique')
+    if geometry_name in names:
         raise GeometryError(
             f'attributes must not contain the geometry column {geometry_name!r}'
         )
@@ -273,6 +276,8 @@ def to_geoparquet(
     path: str | os.PathLike[str] | BinaryIO | pa.NativeFile,
     *,
     attributes: pa.Table | Mapping[str, Any] | None = None,
+    geometry: str | None = None,
+    id_column: str | None = None,
     encoding: Literal['wkb', 'geoarrow', 'geometry'] = 'wkb',
     **kwargs: Any,
 ) -> None:
@@ -291,7 +296,14 @@ def to_geoparquet(
         Local files are replaced atomically after a successful write. Streams
         and remote filesystems may retain partial output if writing fails.
     attributes : pyarrow.Table or mapping, optional
-        Aligned non-geometry columns to preserve beside the geometry column.
+        Aligned non-geometry columns with unique names. All are properties,
+        even if the table retains feature ID metadata. Write ``Features``
+        instead to preserve IDs.
+    geometry : str or None, optional
+        Output geometry name. Defaults to the retained name for Features
+        and ``'geometry'`` for a scalar or array.
+    id_column : str or None, optional
+        Rename an existing Features ID column. Defaults to its retained name.
     encoding : {'wkb', 'geoarrow', 'geometry'}, default 'wkb'
         Plain WKB or separated GeoArrow (homogeneous arrays) in GeoParquet
         1.1, or native Parquet GEOMETRY with GeoParquet 2.0 metadata.
@@ -300,7 +312,8 @@ def to_geoparquet(
         or pole closures. These are finite planar drawings, not geodesic curves
         or a promise of identical source-point incidence.
     kwargs : mapping, optional
-        Options forwarded to ``pyarrow.parquet.write_table``.
+        Options forwarded to ``pyarrow.parquet.write_table``. The writer
+        requires schema metadata and unchanged field names.
 
     Raises
     ------
@@ -310,20 +323,22 @@ def to_geoparquet(
         If ``attributes`` is supplied with ``Features`` or has an unsupported
         type.
     GeometryError
-        If attributes are misaligned, clash with the geometry column, or native
-        encoding is not possible.
+        If attributes are misaligned, column names conflict, or native encoding
+        is not possible.
     """
     pa = _pyarrow()
     from gometry._types import Features
 
+    role_name = None
     properties: dict[str, Any] = {}
     if isinstance(values, Features):
         if attributes is not None:
             raise TypeError('attributes are already supplied by Features')
-        from gometry._feature_arrow import _property_columns
+        from gometry._feature_arrow import _export_columns
 
-        geometry_name = values._geometry_name
-        properties = _property_columns(values, classify=True)
+        geometry_name, role_name, properties = _export_columns(
+            values, geometry=geometry, id_column=id_column
+        )
         geometries = {
             geometry_name: values.geometries,
             **{
@@ -333,7 +348,9 @@ def to_geoparquet(
             },
         }
     else:
-        geometry_name = 'geometry'
+        if id_column is not None:
+            raise TypeError('id_column requires Features')
+        geometry_name = 'geometry' if geometry is None else geometry
         geometries = {geometry_name: _as_array(values)}
     if encoding not in {'wkb', 'geoarrow', 'geometry'}:
         raise GeometryError(
@@ -355,27 +372,24 @@ def to_geoparquet(
     if isinstance(values, Features):
         from gometry._feature_arrow import _feature_table
 
-        source_table = _feature_table(
+        table = _feature_table(
             values,
-            geometry=geometry_name,
-            id_column=None,
+            geometry_name=geometry_name,
+            role_name=role_name,
             encoding='auto',
             columns=properties,
             geometry_columns=geometry_columns,
         )
-        attributes = source_table.drop([geometry_name])
-    attributes_table = _attributes_table(
-        pa, attributes, len(geometries[geometry_name]), geometry_name
-    )
-    if attributes_table is None:
-        table = pa.table({geometry_name: geometry_columns[geometry_name]})
     else:
-        table = attributes_table.add_column(
-            0, geometry_name, geometry_columns[geometry_name]
+        attributes_table = _attributes_table(
+            pa, attributes, len(geometries[geometry_name]), geometry_name
         )
-    for name, column in geometry_columns.items():
-        if name != geometry_name:
-            table = table.set_column(table.schema.get_field_index(name), name, column)
+        if attributes_table is None:
+            table = pa.table({geometry_name: geometry_columns[geometry_name]})
+        else:
+            table = attributes_table.add_column(
+                0, geometry_name, geometry_columns[geometry_name]
+            )
     geo_metadata = {
         'version': '2.0.0' if encoding == 'geometry' else '1.1.0',
         'primary_column': geometry_name,
@@ -385,10 +399,21 @@ def to_geoparquet(
         from gometry._geoparquet_bbox import add_covering
 
         for name, array in published.items():
-            table = add_covering(pa, table, array, column_metadata[name])
+            table = add_covering(pa, table, name, array, column_metadata[name])
     metadata = dict(table.schema.metadata or {})
+    # PyArrow writes the output schema. A copied footer can shadow it.
+    metadata.pop(b'ARROW:schema', None)
+    if role_name is None:
+        # Arrow projections retain schema metadata even after dropping the ID.
+        metadata.pop(b'gometry:feature_id', None)
     metadata[b'geo'] = json.dumps(geo_metadata, separators=(',', ':')).encode('utf-8')
-    table = table.replace_schema_metadata(metadata)
+    fields = []
+    columns = []
+    for i, field in enumerate(table.schema):
+        stored, column = _parquet_column(pa, field, table.column(i))
+        fields.append(stored)
+        columns.append(column)
+    table = pa.Table.from_arrays(columns, schema=pa.schema(fields, metadata=metadata))
     _write_table(table, path, kwargs)
 
 
@@ -454,8 +479,121 @@ def _publish_geometry(
     return geometry_column, published, parquet_encoding
 
 
+def _trim_map_children(pa: Any, chunk: Any) -> Any:
+    """Keep logical rows, dropping child values hidden by slices or nulls."""
+    import pyarrow.compute as pc
+
+    try:
+        # A null mask entry emits a null row without copying its children.
+        mask = pc.if_else(chunk.is_valid(), True, None)
+        return chunk.filter(mask, null_selection_behavior='emit_null')
+    except pa.ArrowNotImplementedError:
+        # No take kernel for a string_view sibling. Concatenation still trims
+        # slices; the caller checks the resulting key array before any cast.
+        return pa.concat_arrays([chunk])
+
+
+def _parquet_column(pa: Any, source: Any, column: Any) -> tuple[Any, Any]:
+    """Decode only dictionary leaves that cannot round-trip through Parquet."""
+    decode_views = False
+    null_key = False
+
+    def stored(field: Any, chunks: Callable[[], Iterable[Any]]) -> Any:
+        nonlocal decode_views, null_key
+        dtype = field.type
+        if pa.types.is_dictionary(dtype):
+            value = dtype.value_type
+            # Null indices are fine. PyArrow rejects nulls in the dictionary
+            # itself, even if a particular label is never referenced.
+            has_null_label = False
+            for chunk in chunks():
+                if not chunk.dictionary.null_count:
+                    continue
+                has_null_label = True
+                if field.nullable:
+                    break
+                if chunk.dictionary.is_null().take(chunk.indices).true_count:
+                    field = field.with_nullable(True)
+                    break
+            if pa.types.is_string_view(value) or pa.types.is_binary_view(value):
+                # Arrow can't take view labels directly. Convert the dictionary
+                # first, then decode it only if it contains null labels.
+                decode_views |= has_null_label
+                labels = (
+                    pa.large_string()
+                    if pa.types.is_string_view(value)
+                    else pa.large_binary()
+                )
+                return field.with_type(
+                    pa.dictionary(dtype.index_type, labels, ordered=dtype.ordered)
+                )
+            # Otherwise PyArrow reads durations as int64 and named zones as UTC.
+            if (
+                has_null_label
+                or pa.types.is_duration(value)
+                or (pa.types.is_timestamp(value) and value.tz)
+            ):
+                return field.with_type(value)
+        elif pa.types.is_struct(dtype):
+
+            def member(index: int, child: Any) -> Any:
+                return stored(child, lambda: (chunk.field(index) for chunk in chunks()))
+
+            fields = [member(i, child) for i, child in enumerate(dtype)]
+            return field.with_type(pa.struct(fields))
+        elif pa.types.is_map(dtype):
+            key = stored(dtype.key_field, lambda: (chunk.keys for chunk in chunks()))
+            if key.nullable:
+                null_key = True
+                return field
+            item = stored(dtype.item_field, lambda: (chunk.items for chunk in chunks()))
+            return field.with_type(pa.map_(key, item, keys_sorted=dtype.keys_sorted))
+        elif (
+            pa.types.is_large_list(dtype)
+            or pa.types.is_list(dtype)
+            or pa.types.is_fixed_size_list(dtype)
+        ):
+            child = stored(
+                dtype.value_field, lambda: (chunk.values for chunk in chunks())
+            )
+            if pa.types.is_large_list(dtype):
+                return field.with_type(pa.large_list(child))
+            return field.with_type(pa.list_(child, getattr(dtype, 'list_size', -1)))
+        return field
+
+    target = stored(source, column.iterchunks)
+    if null_key:
+        # Arrow can abort casting a null key even beyond the end of a slice.
+        # Trim backing children to the logical rows, then recheck before cast.
+        column = pa.chunked_array([
+            _trim_map_children(pa, chunk) for chunk in column.iterchunks()
+        ])
+        null_key = False
+        target = stored(source, column.iterchunks)
+        if null_key:
+            raise GeometryError(
+                f'GeoParquet column {source.name!r} has null keys in its map key array'
+            )
+    if source.type != target.type:
+        column = column.cast(target.type)
+    if decode_views:
+        target = stored(target, column.iterchunks)
+        column = column.cast(target.type)
+    return target, column
+
+
 def _write_table(table: Any, path: Any, options: dict[str, Any]) -> None:
     from pyarrow import fs
+
+    if not options.get('store_schema', True):
+        raise GeometryError('store_schema=False would discard GeoParquet metadata')
+    # PyArrow's Spark flavor sanitizes top-level names without updating
+    # references in geo or gometry:feature_id metadata.
+    flavor = options.get('flavor')
+    if flavor is not None and 'spark' in flavor:
+        for name in table.column_names:
+            if not set(' ,;{}()\n\t=').isdisjoint(name):
+                raise GeometryError(f"flavor='spark' would rename column {name!r}")
 
     filesystem = options.get('filesystem')
     local_path = None
@@ -892,6 +1030,43 @@ def _predicate_columns(filters: Any) -> list[str] | None:
     return names
 
 
+def _check_batch_storage(
+    pa: Any, schema: Any, fields: list[str] | None, read_options: dict[str, Any]
+) -> None:
+    """Reject repeated extension dictionaries before Arrow can abort on an empty list."""
+
+    def unsupported(dtype: Any, repeated: bool = False) -> bool:
+        storage = getattr(dtype, 'storage_type', dtype)
+        if repeated and storage is not dtype and pa.types.is_dictionary(storage):
+            return True
+        if not storage.num_fields:
+            return False
+        # A Parquet struct has one value per parent. A list or map can have
+        # zero child values even in a batch of nonempty parent rows.
+        repeated = repeated or not pa.types.is_struct(storage)
+        return any(
+            unsupported(storage.field(i).type, repeated)
+            for i in range(storage.num_fields)
+        )
+
+    selected = None if fields is None else set(fields)
+    if selected is not None and read_options.get('use_pandas_metadata'):
+        selected.update(
+            index
+            for index in (schema.pandas_metadata or {}).get('index_columns', [])
+            if isinstance(index, str)
+        )
+    for field in schema:
+        if unsupported(field.type) and (
+            selected is None
+            or field.name in selected
+            or any(name.startswith(field.name + '.') for name in selected)
+        ):
+            raise pa.ArrowNotImplementedError(
+                f'Cannot read Parquet column {field.name!r}: dictionary-backed extension types inside lists or maps are unsupported'
+            )
+
+
 def _matching_row_groups(
     pa: Any, file: Any, groups: list[int] | None, expression: Any
 ) -> list[int] | None:
@@ -929,38 +1104,6 @@ def _matching_row_groups(
         return groups
     order = range(file.num_row_groups) if groups is None else groups
     return [group for group in order if group in matching]
-
-
-def _read_filtered_groups(
-    pa: Any,
-    pq: Any,
-    parquet_file: Any,
-    path: Any,
-    filesystem: Any,
-    groups: list[int],
-    columns: list[str],
-    expression: Any,
-    options: dict[str, Any],
-) -> Any:
-    if not groups:
-        return parquet_file.read_row_groups([], columns=columns)
-    dataset_options = {
-        key: value
-        for key, value in options.items()
-        if key not in {'use_threads', 'use_pandas_metadata'}
-    }
-    dataset = pq.ParquetDataset(path, filesystem=filesystem, **dataset_options)
-    (fragment,) = dataset.fragments
-    # A multi-group fragment sorts and deduplicates row groups. Scan each
-    # requested occurrence to preserve the caller's order and repetitions.
-    return pa.concat_tables([
-        fragment.subset(row_group_ids=[group]).to_table(
-            columns=columns,
-            filter=expression,
-            use_threads=options.get('use_threads', True),
-        )
-        for group in groups
-    ])
 
 
 @overload
@@ -1045,7 +1188,7 @@ def from_geoparquet(
         by default. Covering columns remain available by explicit selection.
         One-shot iterables (e.g. generators) are materialized once.
     filters : object, optional
-        Predicate filters forwarded to ``pyarrow.parquet.read_table``.
+        PyArrow Parquet predicates or a PyArrow compute expression.
     row_groups : iterable of int, optional
         Row groups to read from a single file, in the requested order, including
         repetitions. One-shot iterables are materialized once.
@@ -1065,7 +1208,9 @@ def from_geoparquet(
         Maximum input rows per page with streaming (default 8192), not a byte
         limit. Individual features, dictionaries and Parquet pages may be large.
     kwargs : mapping, optional
-        Curated options forwarded to ``pyarrow.parquet.read_table``.
+        PyArrow Parquet file and batch read options. As in PyArrow, dataset
+        discovery options ``partitioning`` and ``ignore_prefixes`` do not
+        affect a single file; streaming and explicit row groups reject them.
 
     Returns
     -------
@@ -1168,6 +1313,9 @@ def _read_geoparquet(
             raise TypeError(
                 f'streaming a single file does not support dataset options: {unsupported!r}'
             )
+    # Don't initiate speculative I/O on a caller's stream, or on a reader
+    # which may be closed between pages. Explicit prefetch remains opt-in.
+    if batch_size is not None or not isinstance(path, (str, os.PathLike)):
         parquet_file_options.setdefault('pre_buffer', False)
     with pq.ParquetFile(
         path, filesystem=filesystem, **parquet_file_options
@@ -1287,9 +1435,7 @@ def _read_geoparquet(
                 name for name in attribute_columns if name not in auxiliary_columns
             ]
 
-        predicate_columns = (
-            _predicate_columns(filters) if batch_size is not None else None
-        )
+        predicate_columns = _predicate_columns(filters)
         rectangle = None
         if bbox is not None:
             from gometry import Space
@@ -1338,6 +1484,10 @@ def _read_geoparquet(
 
         def decode_geometry(table: Any, name: str) -> GeometryArray[Geometry | None]:
             column = table[name]
+            if not column.num_chunks:
+                # Filtering away every row can leave no chunks from which
+                # to infer the decoded storage type, notably for dictionaries.
+                column = pa.chunked_array([pa.nulls(0, type=column.type)])
             if name in native_columns:
                 column = pa.chunked_array(
                     [getattr(chunk, 'storage', chunk) for chunk in column.chunks],
@@ -1396,41 +1546,9 @@ def _read_geoparquet(
                 selected_geometry,
             )
 
-        if batch_size is None:
-            if selected_row_groups is not None and filters is not None:
-                table = _read_filtered_groups(
-                    pa,
-                    pq,
-                    parquet_file,
-                    path,
-                    filesystem,
-                    selected_row_groups,
-                    projected_columns,
-                    pq.filters_to_expression(filters),
-                    kwargs,
-                )
-            elif selected_row_groups is not None:
-                row_group_read_options = {
-                    key: value
-                    for key, value in kwargs.items()
-                    if key in _ROW_GROUP_OPTIONS
-                }
-                table = parquet_file.read_row_groups(
-                    selected_row_groups or [],
-                    columns=projected_columns,
-                    **row_group_read_options,
-                )
-            else:
-                table = pq.read_table(
-                    path,
-                    columns=projected_columns,
-                    filters=filters,
-                    filesystem=filesystem,
-                    **kwargs,
-                )
-            yield decode(table)
-            return
-
+        # Keep the payload on the same reader as the footer. Dataset scans can
+        # release a second reader's Python extension types on a worker after
+        # interpreter finalization starts (apache/arrow#50482).
         expression = None if filters is None else pq.filters_to_expression(filters)
         # Keep decryption and its metadata inside the caller-configured reader.
         if parquet_file_options.get('decryption_properties') is None:
@@ -1441,21 +1559,66 @@ def _read_geoparquet(
             key: value for key, value in kwargs.items() if key in _ROW_GROUP_OPTIONS
         }
 
+        if batch_size is not None:
+            read_options['batch_size'] = batch_size
+        groups = (
+            range(parquet_file.num_row_groups)
+            if selected_row_groups is None
+            else selected_row_groups
+        )
+
         def tables(names: list[str]) -> Generator[Any, None, None]:
-            with closing(
-                parquet_file.iter_batches(
-                    batch_size=batch_size,
-                    row_groups=selected_row_groups,
-                    columns=None
-                    if predicate_columns is None
-                    else list(dict.fromkeys([*names, *predicate_columns])),
-                    **read_options,
-                )
-            ) as batches:
-                for batch in batches:
-                    if expression is not None:
-                        batch = batch.filter(expression).select(names)
-                    yield pa.Table.from_batches([batch])
+            # Opaque expressions may bind by position, so keep the full input
+            # schema until after filtering. Named predicates need only their
+            # own fields in addition to the requested output.
+            fields = (
+                None
+                if predicate_columns is None
+                else list(dict.fromkeys([*names, *predicate_columns]))
+            )
+            _check_batch_storage(pa, schema, fields, read_options)
+            # Keep each row group's dictionaries local, preserving repetitions.
+            # Arrow 26 can abort building a zero-row batch for extension types
+            # over dictionaries, including on the final EOF probe. Stop at the
+            # group's declared input count, before filtering.
+            seen = False
+            for group in groups:
+                remaining = parquet_file.metadata.row_group(group).num_rows
+                if remaining < 0:
+                    raise pa.ArrowInvalid('Negative Parquet row count')
+                if not remaining:
+                    continue
+                seen = True
+                with closing(
+                    parquet_file.iter_batches(
+                        row_groups=[group], columns=fields, **read_options
+                    )
+                ) as batches:
+                    for batch in batches:
+                        remaining -= batch.num_rows
+                        if remaining < 0:
+                            break
+                        table = pa.Table.from_batches([batch])
+                        if expression is not None:
+                            table = table.filter(expression).select(names)
+                        yield table
+                        if not remaining:
+                            break
+                if remaining:
+                    raise pa.ArrowInvalid(
+                        'Parquet row count does not match file metadata'
+                    )
+            if not seen:
+                # Bind the predicate even when the file or selection is empty.
+                empty = schema.empty_table()
+                if expression is not None:
+                    empty = empty.filter(expression)
+                yield empty.select(names)
+
+        if batch_size is None:
+            with closing(tables(projected_columns)) as source:
+                yield decode(pa.concat_tables(list(source)))
+            return
 
         # SQL NULL does not determine the Space of an EWKB column. Probe only
         # columns without an authoritative frame, then replay on the same file.
@@ -1509,4 +1672,4 @@ def _read_geoparquet(
                     yield page
                 del page, table
         if not emitted:
-            yield decode(parquet_file.read_row_groups([], columns=projected_columns))
+            yield decode(schema.empty_table().select(projected_columns))

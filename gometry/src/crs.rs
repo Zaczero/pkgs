@@ -164,8 +164,8 @@ use proj::{
 #[cfg(test)]
 pub(crate) use rhumb::distance_rhumb_crs;
 pub(crate) use rhumb::{
-    distance_rhumb_metric, rhumb_bearing_metric, rhumb_destination_metric,
-    rhumb_point_between_metric,
+    distance_rhumb_metric, rhumb_bearing_metric, rhumb_departure_longitude,
+    rhumb_destination_metric, rhumb_point_between_metric,
 };
 pub(crate) use runtime::{
     ConfigUpdate, clear_cache, configure_runtime, coordinate_identity_crs, cstring, definition,
@@ -175,8 +175,8 @@ pub(crate) use space_transform::{
     CoordinateBoxDomain, CoordinateBoxImage, CoordinateChartAffine, CoordinateDomainRelation,
     CoordinateDomainRequirement, CoordinateGeographicBoxRegularity, CoordinateMapDomain,
     CoordinateMapUse, CoordinateNormalArc, CoordinateObservation, CoordinateSurfaceRegularity,
-    FixedCoordinateAffine, ForwardGridCell, ForwardGridPartition, GridSubdivision, NativeInputAxis,
-    NativeInputProduct, NativePhaseKind, NativePhaseMap, ObservedCoordinateBranch,
+    FixedCoordinateAffine, ForwardGridCell, ForwardGridPartition, GridSubdivision, InverseDomain,
+    NativeInputAxis, NativeInputProduct, NativePhaseKind, NativePhaseMap, ObservedCoordinateBranch,
     ObservedCoordinateExecution, PhaseSample, RawCoordinateSample, SourceCoordinateSheet,
     SourceNominationCell, SpaceCoordinateRequest, SpaceCoordinateTransform, WorkingGridCell,
     binary64_cell,

@@ -1,7 +1,31 @@
-"""Independent shared-boundary witnesses for polygon tile preparation."""
+"""Independent shared-boundary witnesses for tile preparation."""
 
 import gometry as gm
 import pytest
+
+
+def test_interior_lines_still_route_intersections_and_omit_collapsed_parts() -> None:
+    frame = gm.TileBounds((0, 0, 64, 64))
+    rows = gm.Features(
+        gm.from_wkt([
+            'MULTILINESTRING ((0 60,63 60),(12.5 63,12.5 0),(20.1 40,20.2 40))',
+            'LINESTRING (60 60,68 56)',
+        ])
+    )
+    # The first row needs joint rounding, but no clip. The second needs
+    # both the tile-edge anchor at 64 and the buffered cut at 66.
+    expected = [
+        'MULTILINESTRING ((0 4, 13 4, 63 4), (13 1, 13 4, 13 64))',
+        'LINESTRING (60 4, 64 6, 66 7)',
+    ]
+    layer = gm.mvt_prepare(rows, frame=frame, extent=64, buffer=2)
+    assert layer.features.geometries.to_wkt() == expected
+    tile = gm.to_mlt(rows, layer='roads', frame=frame, extent=64, buffer=2)
+    assert (
+        gm.from_mlt(tile, layer='roads').to_features().geometries.to_wkt() == expected
+    )
+    with pytest.raises(gm.GeometryError, match='collapsed'):
+        gm.mvt_prepare(rows, frame=frame, extent=64, buffer=2, on_collapse='raise')
 
 
 @pytest.mark.parametrize(

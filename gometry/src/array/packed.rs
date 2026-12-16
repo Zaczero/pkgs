@@ -60,12 +60,6 @@ impl PyGeometryArray {
         self.rows.storage()
     }
 
-    /// The first curve or surface kind among the rows. Packed storage holds only
-    /// simple features, so only mixed rows are scanned.
-    pub(crate) fn extended_kind(&self) -> Option<crate::geometry::GeometryKind> {
-        self.storage().extended_kind()
-    }
-
     pub(crate) const fn storage_arc(&self) -> &Arc<GeometryArrayStorage> {
         self.rows.storage_arc()
     }

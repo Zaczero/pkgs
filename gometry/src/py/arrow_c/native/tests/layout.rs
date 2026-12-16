@@ -2,10 +2,22 @@
 fn null_count_accepts_unknown_minus_one_and_known_in_range() {
     assert_eq!(NullCount::parse(-1, 10).unwrap(), NullCount::Unknown);
     assert_eq!(NullCount::parse(-1, 0).unwrap(), NullCount::Unknown);
-    assert_eq!(NullCount::parse(0, 10).unwrap(), NullCount::Known(0));
-    assert_eq!(NullCount::parse(3, 10).unwrap(), NullCount::Known(3));
-    assert_eq!(NullCount::parse(10, 10).unwrap(), NullCount::Known(10));
-    assert_eq!(NullCount::parse(0, 0).unwrap(), NullCount::Known(0));
+    assert_eq!(NullCount::parse(0, 10).unwrap(), NullCount::Known {
+        nulls: 0,
+        valid: 10
+    });
+    assert_eq!(NullCount::parse(3, 10).unwrap(), NullCount::Known {
+        nulls: 3,
+        valid: 7
+    });
+    assert_eq!(NullCount::parse(10, 10).unwrap(), NullCount::Known {
+        nulls: 10,
+        valid: 0
+    });
+    assert_eq!(NullCount::parse(0, 0).unwrap(), NullCount::Known {
+        nulls: 0,
+        valid: 0
+    });
 }
 
 #[test]
@@ -52,7 +64,7 @@ fn validity_snapshot_uses_offset_plus_length_not_null_count() {
     let buffers: [*const c_void; 2] = [validity.as_ptr().cast(), values.as_ptr().cast()];
     let mut array = stack_array(5, 5, 0, 2, 0, buffers.as_ptr(), ptr::null_mut());
     try_with_stack_layout(&mut array, ArrowFormat::Float64, 0, |layout| {
-        let slots = snapshot_native_buffers(layout)?;
+        let (slots, _) = snapshot_native_buffers(layout)?;
         let OwnedBuffer::Bytes(bitmap) = slots.get(0).expect("owned validity") else {
             panic!("validity is a byte bitmap")
         };
@@ -106,7 +118,6 @@ fn validated_array_accepts_unknown_null_count() {
     let mut array = stack_array(4, 0, -1, 3, 0, bufs.as_ptr(), ptr::null_mut());
     with_stack_layout(&mut array, ArrowFormat::Binary, 0, |validated| {
         assert_eq!(validated.null_count, NullCount::Unknown);
-        assert_eq!(validated.null_count, NullCount::Unknown);
     });
 }
 
@@ -156,7 +167,6 @@ fn struct_child_rejects_visible_end_beyond_raw_allocation() {
 #[test]
 fn struct_child_null_count_validated_against_raw_not_projected() {
     // Parent offset=2, length=3; child raw length=10, null_count=6.
-    // Old code rejected 6 > 3; fixed code accepts and exposes Unknown.
     let bufs = dummy_buffers(2);
     let mut child = stack_array(10, 0, 6, 2, 0, bufs.as_ptr(), ptr::null_mut());
     if child.release.is_none() {
@@ -170,20 +180,10 @@ fn struct_child_null_count_validated_against_raw_not_projected() {
     }
     .unwrap();
     assert_eq!(validated.length, 3);
-    assert_eq!(validated.null_count, NullCount::Unknown);
-    // Known(0) is preserved under projection.
-    let mut child = stack_array(10, 0, 0, 2, 0, bufs.as_ptr(), ptr::null_mut());
-    if child.release.is_none() {
-        child.release = Some(test_stack_array_release);
-    }
-
-    let shell = unsafe { MovedArrowShell::take(&raw mut child) }.unwrap();
-
-    let validated = unsafe {
-        CaptureLayout::struct_child(&shell, shell.as_ptr(), ArrowFormat::Float64, 2, 3, 0)
-    }
-    .unwrap();
-    assert_eq!(validated.null_count, NullCount::Known(0));
+    assert!(validated.null_count.check(3, Some(0)).is_ok());
+    assert!(validated.null_count.check(3, None).is_err());
+    assert!(validated.null_count.check(5, Some(0)).is_err());
+    assert!(validated.null_count.check(7, Some(7)).is_err());
     // Full-view (parent covers raw range) preserves the known count.
     // Bitmap must match: 6 nulls of 10 rows (bits 0..5 clear, 6..9 set).
     let validity: [u8; 2] = [0b1100_0000, 0b0000_0011];
@@ -196,11 +196,20 @@ fn struct_child_null_count_validated_against_raw_not_projected() {
 
     let shell = unsafe { MovedArrowShell::take(&raw mut child) }.unwrap();
 
+    // SAFETY: the live child owns a two-byte validity bitmap and ten values.
+    let mut empty = unsafe {
+        CaptureLayout::struct_child(&shell, shell.as_ptr(), ArrowFormat::Float64, 3, 0, 0)
+    }
+    .unwrap();
+    let (slots, missing) = snapshot_native_buffers(&mut empty).unwrap();
+    assert!(missing.is_none());
+    assert!(matches!(slots.get(0), Some(OwnedBuffer::Bytes(bytes)) if bytes.is_empty()));
     let validated = unsafe {
         CaptureLayout::struct_child(&shell, shell.as_ptr(), ArrowFormat::Float64, 0, 10, 0)
     }
     .unwrap();
-    assert_eq!(validated.null_count, NullCount::Known(6));
+    assert!(validated.null_count.check(10, Some(6)).is_ok());
+    assert!(validated.null_count.check(10, Some(5)).is_err());
 }
 
 #[test]

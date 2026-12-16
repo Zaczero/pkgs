@@ -95,9 +95,8 @@ fn squared_distance_intervals_contain_the_exact_stored_double_distance() {
             .witness
             .squared()
             .expect("ordinary point-pair exact square")
-            .rounded_trustworthy()
+            .rounded()
             .expect("ordinary point-pair square rounds normally")
-            .expect("ordinary point-pair square is normal")
             .to_bits(),
         point_pair.filter.hi.to_bits(),
     );

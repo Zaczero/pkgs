@@ -2,8 +2,8 @@
 
 use super::shape::{EditedSequence, SequenceRole, map_shape};
 use super::{
-    ChartEdge, GeometryErrorKind, NormalDistanceCurve, Point, ResolvedMetric, Result, Segment,
-    TopologyDomain, near, same_point, same_position,
+    GeometryErrorKind, NormalDistanceCurve, Point, ResolvedMetric, Result, Segment, TopologyDomain,
+    near, same_point, same_position,
 };
 use crate::crs::NormalDistanceSection;
 use crate::geographic::ChartSpanGuard;
@@ -35,6 +35,7 @@ fn qualified_window(
     metric: &ResolvedMetric,
     domain: TopologyDomain,
     tolerance: f64,
+    chart_spans: Option<&ChartSpanGuard<'_>>,
 ) -> Result<bool> {
     let first = *range.start();
     let last = *range.end();
@@ -46,53 +47,52 @@ fn qualified_window(
         RetainedSupport::Edge(ends) => ends,
     };
     if let TopologyDomain::Chart(frame) | TopologyDomain::Spherical(frame) = domain {
-        if matches!(domain, TopologyDomain::Chart(_))
-            && matches!(target, RetainedSupport::Edge(_))
-            && ChartSpanGuard::new(points.xs(), frame.longitude()).rejects_span(first, last)
+        if matches!(target, RetainedSupport::Edge(_))
+            && chart_spans.is_some_and(|guard| guard.rejects_span(first, last))
         {
             return Ok(false);
         }
-        // A pole's distinct longitude records carry incoming/outgoing branches.
+        // A ring can end with extra copies of its closure. At zero tolerance
+        // the one moving edge may occur anywhere between two constant runs.
+        let exact = tolerance.abs().to_bits() == 0;
+        let mut motion = None;
         for index in first..last {
             let a = points.point_at(index);
             let b = points.point_at(index.wrapping_add(1));
-            if same_position(domain, a, b)
-                && !same_point(a, b)
-                && (crate::geometry::same_topological_coordinate(a.y.abs(), frame.pole().abs())
-                    || crate::geometry::same_topological_coordinate(b.y.abs(), frame.pole().abs()))
+            if same_point(a, b) {
+                continue;
+            }
+            if same_position(domain, a, b) {
+                // Pole longitudes carry incoming/outgoing branches.
+                if crate::geometry::same_topological_coordinate(a.y.abs(), frame.pole().abs())
+                    || crate::geometry::same_topological_coordinate(b.y.abs(), frame.pole().abs())
+                {
+                    return Ok(false);
+                }
+            } else if exact {
+                if motion.is_some() || matches!(target, RetainedSupport::Point(_)) {
+                    return Ok(false);
+                }
+                motion = Some((a, b));
+            }
+        }
+        if exact {
+            if matches!(domain, TopologyDomain::Chart(_))
+                && let Some((a, b)) = motion
+                && !(same_point(a, start) && same_point(b, end))
             {
-                return Ok(false);
+                // Only the endpoint spellings can differ. The connection
+                // also compares the direction of an exact half-turn.
+                let connection = |from, to| {
+                    frame
+                        .longitude()
+                        .chart_connection(from, to)
+                        .map_err(|error| GeometryErrorKind::message(error.to_string()))
+                };
+                return Ok(connection(a.x, b.x)? == connection(start.x, end.x)?);
             }
+            return Ok(true);
         }
-    }
-    if tolerance.abs().to_bits() == 0 {
-        // Exact cleanup removes constant prefixes, not merely endpoint-equal
-        // nonconstant laps. The last source edge must read as the retained edge.
-        let final_edge = if matches!(target, RetainedSupport::Edge(_)) {
-            last.wrapping_sub(1)
-        } else {
-            last
-        };
-        for index in first..final_edge {
-            if !same_position(
-                domain,
-                points.point_at(index),
-                points.point_at(index.wrapping_add(1)),
-            ) {
-                return Ok(false);
-            }
-        }
-        if let TopologyDomain::Chart(frame) = domain
-            && matches!(target, RetainedSupport::Edge(_))
-        {
-            let edge = ChartEdge::new(
-                points.point_at(last.wrapping_sub(1)),
-                points.point_at(last),
-                frame,
-            )?;
-            return edge.source_interval_reads_correctly(0.0, 1.0, start, end);
-        }
-        return Ok(true);
     }
     if let ResolvedMetric::Planar { to_metre } = metric {
         let segment = Segment {
@@ -198,35 +198,44 @@ pub(super) fn prune_sequence(
     }
     let ring = matches!(role, SequenceRole::Ring);
     let end = if ring { count.wrapping_sub(1) } else { count };
+    let exact = tolerance.abs().to_bits() == 0;
+    let candidate = |a, b| {
+        let a = points.point_at(a);
+        let b = points.point_at(b);
+        if exact {
+            Ok(same_position(domain, a, b))
+        } else {
+            near(metric, a, b, tolerance)
+        }
+    };
     let mut keep = Vec::with_capacity(count);
     keep.push(0);
     for index in 1..end {
         let previous = *keep.last().expect("the first source record is retained");
-        let a = points.point_at(previous);
-        let b = points.point_at(index);
-        let near = if tolerance.abs().to_bits() == 0 {
-            same_position(domain, a, b)
-        } else {
-            near(metric, a, b, tolerance)?
-        };
-        if !near {
+        if !candidate(previous, index)? {
             keep.push(index);
         }
     }
     if ring {
-        while keep.len() > 1
-            && near(
-                metric,
-                points.point_at(*keep.last().expect("nonempty retained cycle")),
-                points.point_at(count.wrapping_sub(1)),
-                tolerance,
-            )?
-        {
+        while keep.len() > 1 && candidate(*keep.last().expect("nonempty retained cycle"), end)? {
             keep.pop();
         }
-        keep.push(count.wrapping_sub(1));
+        keep.push(end);
     }
-    if !matches!(role, SequenceRole::Points) {
+    // Literal XY equality already proves a Cartesian path unchanged. Only
+    // physical shortcuts or geographic aliases need span qualification.
+    if keep.len() < count
+        && !matches!(role, SequenceRole::Points)
+        && !(exact && matches!(domain, TopologyDomain::Cartesian))
+    {
+        let chart_spans = match domain {
+            TopologyDomain::Chart(frame) if !exact => {
+                Some(ChartSpanGuard::new(points.xs(), frame.longitude()))
+            },
+            TopologyDomain::Cartesian | TopologyDomain::Spherical(_) | TopologyDomain::Chart(_) => {
+                None
+            },
+        };
         let mut admitted = Vec::with_capacity(count);
         for pair in keep.array_windows::<2>() {
             admitted.push(pair[0]);
@@ -238,6 +247,7 @@ pub(super) fn prune_sequence(
                     metric,
                     domain,
                     tolerance,
+                    chart_spans.as_ref(),
                 )?
             {
                 admitted.extend(pair[0].wrapping_add(1)..pair[1]);
@@ -253,14 +263,23 @@ pub(super) fn prune_sequence(
                 metric,
                 domain,
                 tolerance,
+                chart_spans.as_ref(),
             )?
         {
             admitted.extend(last.wrapping_add(1)..count);
         }
-        keep = admitted;
-        if !ring && count >= 2 && keep.len() == 1 {
-            keep.push(count.wrapping_sub(1));
+        if admitted.len() > keep.len() {
+            // An uncertified shortcut restores the branch-defining records,
+            // not literal duplicates beside them. Keep the closing Z/M, too.
+            admitted.dedup_by(|a, b| same_point(points.point_at(*a), points.point_at(*b)));
+            if ring {
+                *admitted.last_mut().expect("source start retained") = end;
+            }
         }
+        keep = admitted;
+    }
+    if matches!(role, SequenceRole::Line) && count >= 2 && keep.len() == 1 {
+        keep.push(count.wrapping_sub(1));
     }
     if ring && keep.len() < crate::geometry::Ring::MIN_VERTICES_CLOSED {
         return Ok(None);

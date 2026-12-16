@@ -1,21 +1,6 @@
 use super::*;
-use crate::boundary::reserve::collect_with_first;
-use crate::geometry::space::{DirectedRegionAdmission, ModelConstraint, SpaceResolver};
-
-/// Finish coordinate interpretation after native source context has resolved.
-///
-/// Native planar curves cannot pass a geographic result's Space admission.
-/// Remaining Planar polygon payloads therefore came from coordinate-only input;
-/// already-selected geographic values keep their stored boundary sides.
-pub(super) fn admit_coordinate_polygons(shape: Shape, space: &Space) -> Shape {
-    use crate::geometry::space::GeometryModel;
-    if matches!(space.model(), GeometryModel::Planar) {
-        return shape;
-    }
-    DirectedRegionAdmission::default()
-        .admit(&shape)
-        .unwrap_or(shape)
-}
+use crate::boundary::reserve::visit_py_iter_from_iter;
+use crate::geometry::space::{ModelConstraint, SpaceResolver};
 
 pub(super) fn geometry_from_buffer(
     buffer: crate::CoordSeqBuffer,
@@ -200,28 +185,18 @@ pub(super) fn geometry_from_data_item(
             None,
         )?)?),
         GeometryKind::Polygon => polygon_from_coordinates_item(item),
-        GeometryKind::MultiPoint => Ok(build_multi_point_parts(
-            Some(item),
-            None,
-            None,
-            None,
-            None,
-            SpaceRequest::default(),
-        )?
-        .collect_sources(resolver)?
-        .0),
-        GeometryKind::MultiLineString => Ok(build_multi_line_string_parts(
-            Some(item),
-            SpaceRequest::default(),
-        )?
-        .collect_sources(resolver)?
-        .0),
-        GeometryKind::MultiPolygon => Ok(build_multi_polygon_parts(
-            Some(item),
-            SpaceRequest::default(),
-        )?
-        .collect_sources(resolver)?
-        .0),
+        GeometryKind::MultiPoint => {
+            Ok(
+                build_multi_point_parts(Some(item), None, None, None, None, resolver)?
+                    .into_shape()?,
+            )
+        },
+        GeometryKind::MultiLineString => {
+            Ok(build_multi_line_string_parts(Some(item), resolver)?.into_shape()?)
+        },
+        GeometryKind::MultiPolygon => {
+            Ok(build_multi_polygon_parts(Some(item), resolver)?.into_shape()?)
+        },
         GeometryKind::Point | GeometryKind::GeometryCollection => {
             unreachable!("coordinate-array factory kind")
         },
@@ -250,11 +225,7 @@ pub(super) fn polygon_from_coordinates_item(item: &Bound<'_, PyAny>) -> PyResult
             PolygonBufferContext::Polygon,
         )?);
     }
-    // Materialize once, then classify. Speculative `extract_points` on the
-    // parent would consume the first ring of a one-shot iterator and leave
-    // only holes for the ring-list path (shell silently dropped).
-    let members = crate::collect_py_iter(item, Ok)?;
-    let shape = polygon_from_coordinate_members(&members)?;
+    let shape = polygon_from_coordinate_members(item)?;
     crate::io::require_serializable_axes(&shape).map_err(PyErr::from)?;
     Ok(shape)
 }
@@ -377,15 +348,17 @@ fn ring_from_buffer_coordinates(
     Ring::closed_coordseq(coordinates)
 }
 
-enum PolygonMember<'py> {
+enum PolygonMember {
     Coordinate(Point),
-    Nested(Vec<Bound<'py, PyAny>>),
-    Buffer(CoordSeq),
+    Ring(Ring),
 }
 
-fn materialize_polygon_member<'py>(member: &Bound<'py, PyAny>) -> PyResult<PolygonMember<'py>> {
+fn polygon_member(member: &Bound<'_, PyAny>) -> PyResult<PolygonMember> {
     if let Some(coords) = try_native_vertices(member, None, None)? {
-        return Ok(PolygonMember::Buffer(coords));
+        return Ok(PolygonMember::Ring(ring_from_buffer_coordinates(
+            coords,
+            PolygonBufferContext::Polygon,
+        )?));
     }
     if let Some(buffer) = crate::try_coordseq_from_nd_buffer(
         member,
@@ -393,20 +366,29 @@ fn materialize_polygon_member<'py>(member: &Bound<'py, PyAny>) -> PyResult<Polyg
         None,
         crate::CoordSeqBufferMode::Geometry(crate::CoordSeqStructure::Sequence),
     )? {
-        return Ok(PolygonMember::Buffer(buffer.coordinates));
+        return Ok(PolygonMember::Ring(ring_from_buffer_coordinates(
+            buffer.coordinates,
+            PolygonBufferContext::Polygon,
+        )?));
     }
     let mut iter = crate::py_iter_or_error(member, || {
         PyTypeError::new_err("polygon member must be a coordinate sequence")
     })?;
     let Some(first_item) = iter.next() else {
-        return Ok(PolygonMember::Nested(Vec::new()));
+        return Ok(PolygonMember::Ring(Ring::closed(Vec::new())?));
     };
     let first_item = first_item?;
     let Some(first) = crate::f64_scalar_named("coordinate", &first_item)? else {
         // Ring cardinality is variable; only the coordinate-member branch is
         // bounded by the four-ordinate contract.
-        let values = collect_with_first(member, first_item, iter)?;
-        return Ok(PolygonMember::Nested(values));
+        let mut points = Vec::with_capacity(crate::optional_len(member)?.unwrap_or(1));
+        points.push(extract_coordinate(&first_item)?);
+        visit_py_iter_from_iter(member, iter, |item| {
+            points.push(extract_coordinate(&item)?);
+            Ok(())
+        })?;
+        ensure_homogeneous_axes(&points)?;
+        return Ok(PolygonMember::Ring(Ring::closed(points)?));
     };
     if !first.is_finite() {
         return Err(InvalidGeometryError::new_err("x must be finite"));
@@ -436,76 +418,43 @@ fn materialize_polygon_member<'py>(member: &Bound<'py, PyAny>) -> PyResult<Polyg
     )))
 }
 
-/// Classify a materialized top-level polygon item as a bare shell or ring list.
-fn polygon_from_coordinate_members(members: &[Bound<'_, PyAny>]) -> PyResult<Shape> {
-    let Some((first_member, remaining_members)) = members.split_first() else {
+/// Classify once by the first member. A provider may reuse a vertex buffer
+/// or yield a ring sharing its iterator, so consume each before advancing.
+fn polygon_from_coordinate_members(item: &Bound<'_, PyAny>) -> PyResult<Shape> {
+    let mut iter = item.try_iter()?;
+    let count = crate::optional_len(item)?.unwrap_or(1);
+    let Some(first) = iter.next() else {
         return Ok(Shape::empty_polygon());
     };
-    let first = materialize_polygon_member(first_member)?;
-    match first {
+    let polygon = match polygon_member(&first?)? {
         PolygonMember::Coordinate(first) => {
-            // Bare shell `[(x, y), ...]`: each top-level member is admitted
-            // once as one coordinate.
-            let mut points = Vec::with_capacity(members.len());
+            let mut points = Vec::with_capacity(count);
             points.push(first);
-            for member in remaining_members {
-                let PolygonMember::Coordinate(point) = materialize_polygon_member(member)? else {
+            visit_py_iter_from_iter(item, iter, |member| {
+                let PolygonMember::Coordinate(point) = polygon_member(&member)? else {
                     return Err(PyTypeError::new_err(
                         "polygon shell must contain only coordinate values",
                     ));
                 };
                 points.push(point);
-            }
+                Ok(())
+            })?;
             ensure_homogeneous_axes(&points)?;
-            Ok(Shape::Polygon(Polygon::new(
-                Ring::closed(points)?,
-                Vec::new(),
-            )))
+            Polygon::new(Ring::closed(points)?, Vec::new())
         },
-        PolygonMember::Buffer(shell) => {
-            let shell = ring_from_buffer_coordinates(shell, PolygonBufferContext::Polygon)?;
-            let mut holes = Vec::with_capacity(remaining_members.len());
-            for member in remaining_members {
-                let ring = materialize_polygon_member(member)?;
-                holes.push(polygon_ring_from_member(ring)?);
-            }
-            Ok(Shape::Polygon(Polygon::new(shell, holes)))
+        PolygonMember::Ring(shell) => {
+            let mut holes = Vec::with_capacity(count.saturating_sub(1));
+            visit_py_iter_from_iter(item, iter, |member| {
+                let PolygonMember::Ring(ring) = polygon_member(&member)? else {
+                    return Err(PyTypeError::new_err(
+                        "polygon holes must contain coordinate sequences",
+                    ));
+                };
+                holes.push(ring);
+                Ok(())
+            })?;
+            Polygon::new(shell, holes)
         },
-        PolygonMember::Nested(first) => {
-            // Ring list: each ring source is materialized once before the
-            // shell/holes distinction, so one-shot ring iterators survive.
-            let shell = Ring::closed(points_from_coordinate_members(&first)?)?;
-            let mut holes = Vec::with_capacity(remaining_members.len());
-            for member in remaining_members {
-                let ring = materialize_polygon_member(member)?;
-                holes.push(polygon_ring_from_member(ring)?);
-            }
-            Ok(Shape::Polygon(Polygon::new(shell, holes)))
-        },
-    }
-}
-
-fn polygon_ring_from_member(member: PolygonMember<'_>) -> PyResult<Ring> {
-    match member {
-        PolygonMember::Buffer(coordinates) => Ok(ring_from_buffer_coordinates(
-            coordinates,
-            PolygonBufferContext::Polygon,
-        )?),
-        PolygonMember::Nested(coordinates) => {
-            Ring::closed(points_from_coordinate_members(&coordinates)?).map_err(PyErr::from)
-        },
-        PolygonMember::Coordinate(_) => Err(PyTypeError::new_err(
-            "polygon holes must contain coordinate sequences",
-        )),
-    }
-}
-
-/// Parse every top-level member as a coordinate (bare-shell form).
-fn points_from_coordinate_members(members: &[Bound<'_, PyAny>]) -> PyResult<Vec<Point>> {
-    let mut points = Vec::with_capacity(members.len());
-    for member in members {
-        points.push(extract_coordinate(member)?);
-    }
-    ensure_homogeneous_axes(&points)?;
-    Ok(points)
+    };
+    Ok(Shape::Polygon(polygon))
 }

@@ -8,15 +8,15 @@ use crate::py::crs::PyCrs;
 use crate::py::index::{
     Bound, DistanceUnit, GeometryError, HeapSize as _, IndexPredicate, IntoPyObject as _,
     NearestCount, NearestOptions, Py, PyAny, PyAnyMethods as _, PyResult, PySpatialIndex, Python,
-    build_spatial_index, exact_geometry, exact_geometry_array, format_nearest, geometry_items,
-    index_ids, join_indexed, nearest_columns, parse_max_distance, parse_nearest_count, pyfunction,
-    pymethods, query_distance, restore_spatial_index, spatial_index,
+    build_spatial_index, exact_geometry, exact_geometry_array, format_nearest, index_ids,
+    join_indexed, nearest_columns, parse_max_distance, parse_nearest_count, pyfunction, pymethods,
+    query_distance, restore_spatial_index, spatial_index,
 };
 use crate::py::metric::parse_metric;
 use crate::py::numpy::int64_array;
 use crate::py::sizeof::python_sizeof;
 use crate::py::space::PySpace;
-use crate::py::support::native_geometry_column;
+use crate::py::support::geometry_source;
 
 type SpatialIndexReduce = (
     Py<PyAny>,
@@ -128,7 +128,7 @@ impl PySpatialIndex {
     /// values : Geometry, GeometryArray, Features, iterable, or None, default None
     ///     Geometries to index. A ``Features`` collection supplies its geometry
     ///     column and Space, not its properties or IDs. Iterable rows may be native geometries, WKB
-    ///     buffers, GeoJSON mappings, or objects exposing
+    ///     buffers, planar mappings, or objects exposing
     ///     ``__geo_interface__``. ``None`` builds an empty mutable index for
     ///     later ``insert`` calls. Every indexed geometry must share the same
     ///     complete Space, including the retained CRS label. Missing rows are skipped but retain their
@@ -140,7 +140,7 @@ impl PySpatialIndex {
     /// space : Space, optional
     ///     Bind the index to this complete interpretation, including when input
     ///     is empty or all missing. Native values must already have this exact
-    ///     Space. Raw WKB and GeoJSON rows can complete absent source metadata
+    ///     Space. Raw WKB and mapping rows can complete absent source metadata
     ///     from it. Without a selection, a native column declares the binding
     ///     or the first admitted value supplies it; anonymous empty input leaves
     ///     the index unbound.
@@ -979,8 +979,9 @@ impl PySpatialIndex {
     /// generic iterable of geometries returns a writable `int64` ndarray of
     /// handles in input order. Batch inserts follow the same Space rules as
     /// scalar insert: the first inserted row fixes an empty index's Space,
-    /// and later inserts must match it. A GeometryArray containing a
-    /// missing row is rejected. All input-validation failures leave the index
+    /// and later inserts must match it. Even an empty column must match a
+    /// bound index, but cannot bind a fresh one. An iterator stops at the
+    /// first invalid row. All input-validation failures leave the index
     /// unchanged; this is not a transaction guarantee for allocation or
     /// publication failures.
     ///
@@ -1004,8 +1005,7 @@ impl PySpatialIndex {
     ///     If the geometry or geometries have a different retained CRS label
     ///     or coordinate epoch from the index.
     /// GeometryError
-    ///     If an inserted geometry has a different model, is empty, or a
-    ///     GeometryArray contains a missing row.
+    ///     If an inserted geometry has a different model, is empty, or is missing.
     ///
     /// Examples
     /// --------
@@ -1023,12 +1023,12 @@ impl PySpatialIndex {
             };
             return handle.into_py_any(py);
         }
-        let handles = if let Some(column) = native_geometry_column(values)? {
-            let array = column.array();
+        let source = geometry_source(values)?;
+        let values = source.as_ref().unwrap_or(values);
+        let handles = if let Some(array) = crate::exact_geometry_array(values) {
             py.detach(|| self.insert_array(array).map(index_ids))?
         } else {
-            let items = geometry_items(values)?;
-            py.detach(|| self.insert_items(items).map(index_ids))?
+            self.insert_iterable(values)?
         };
         int64_array(py, handles)
     }

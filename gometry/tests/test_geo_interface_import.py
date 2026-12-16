@@ -35,27 +35,28 @@ def test_provider_preserves_projected_coordinates_and_explicit_space() -> None:
     assert value['type'] == 'pOiNt'
     with pytest.raises(gm.CRSError, match='WGS84'):
         point.to_geojson()
-    with pytest.raises(gm.CRSError, match='WGS84'):
-        _ = point.__geo_interface__
+    assert point.__geo_interface__ == {
+        'type': 'Point',
+        'coordinates': [500_000, 5_800_000, 3],
+    }
+    assert gm.from_geo_interface(point.__geo_interface__, space=space) == point
 
 
 @pytest.mark.parametrize('xy', [(181, 2), (1, 91)])
-def test_literal_coordinate_admission_does_not_change_other_readers_or_writers(
+def test_literal_coordinate_admission_does_not_change_geojson(
     xy: tuple[int, int],
 ) -> None:
-    """Legacy readers and output still enforce the wire coordinate domain."""
+    """The mapping round-trip is literal; wire readers and writers are not."""
     mapping = {'type': 'Point', 'coordinates': xy}
     point = gm.from_geo_interface(mapping)
     assert point.space == gm.Space()
     assert isinstance(point, gm.Point)
     assert (point.x, point.y) == xy
-    for read in (gm.from_geojson, gm.require, lambda item: gm.GeometryArray([item])):
-        with pytest.raises(gm.ParseError, match='outside the WGS84 domain'):
-            read(mapping)
+    with pytest.raises(gm.ParseError, match='outside the WGS84 domain'):
+        gm.from_geojson(mapping)
     with pytest.raises(gm.InvalidGeometryError, match='outside the WGS84 domain'):
         point.to_geojson()
-    with pytest.raises(gm.InvalidGeometryError, match='outside the WGS84 domain'):
-        _ = point.__geo_interface__
+    assert point.__geo_interface__ == {'type': 'Point', 'coordinates': list(xy)}
 
 
 def test_nested_collection_and_case_insensitive_types() -> None:
@@ -186,19 +187,29 @@ def test_exact_large_integers_remain_numeric() -> None:
     assert (point.x, point.y) == (2**70, -(2**70))
 
 
-def test_crs_metadata_is_rejected_at_every_geometry_level() -> None:
+def test_named_crs_is_checked_at_every_geometry_level() -> None:
     """Explicit space is not permission to overwrite a source declaration."""
     point = {'type': 'Point', 'coordinates': (1, 2), 'crs': None}
     with pytest.raises(gm.ParseError, match='crs member') as root:
         gm.from_geo_interface(point)
     assert root.value.path == '$.crs'
     point['crs'] = {'type': 'name', 'properties': {'name': 'EPSG:32632'}}
-    with pytest.raises(gm.ParseError, match='crs member') as nested:
-        gm.from_geo_interface(
-            {'type': 'GeometryCollection', 'geometries': [point]},
-            space=gm.Space(crs=32632),
-        )
-    assert nested.value.path == '$.geometries[0].crs'
+    collection = {'type': 'geometrycollection', 'geometries': [point]}
+    target = gm.Space(crs=32632)
+    assert gm.from_geo_interface(collection).space == target
+    assert gm.GeometryArray([collection], space=target).space == target
+    for other in (gm.Space(), gm.Space(crs=4326)):
+        with pytest.raises(gm.ParseError, match='crs member') as nested:
+            gm.from_geo_interface(collection, space=other)
+        assert nested.value.path == '$.geometries[0].crs'
+    feature = {
+        'type': 'fEaTuRe',
+        'geometry': collection,
+        'crs': {'type': 'name', 'properties': {'name': 'EPSG:3857'}},
+    }
+    with pytest.raises(gm.ParseError) as conflict:
+        gm.require(feature)
+    assert conflict.value.path == '$.geometry.geometries[0].crs'
 
 
 def test_unsupported_carriers_and_nonplanar_space() -> None:
@@ -218,12 +229,14 @@ def test_unsupported_carriers_and_nonplanar_space() -> None:
             gm.from_geo_interface(carrier)
     with pytest.raises(TypeError, match='Planar'):
         gm.from_geo_interface(value, space=gm.Space(crs=4326, model='spherical'))
-    for feature in (
-        {'type': 'fEaTuRe', 'geometry': value, 'properties': {}},
+    feature = {'type': 'fEaTuRe', 'geometry': value, 'properties': {}}
+    assert gm.from_geo_interface(_Provider(feature)) == gm.Point(1, 2)
+    for invalid in (
+        {'type': 'Feature', 'geometry': feature},
         {'type': 'FEATURECOLLECTION', 'features': []},
     ):
         with pytest.raises(gm.ParseError, match='not a Feature'):
-            gm.from_geo_interface(_Provider(feature))
+            gm.from_geo_interface(_Provider(invalid))
 
 
 def test_cross_type_member_error_names_input_format() -> None:
@@ -248,3 +261,140 @@ def test_cyclic_geometry_mapping_hits_a_nesting_limit() -> None:
     with pytest.raises(gm.ParseError, match='nesting') as caught:
         gm.from_geo_interface(mapping)
     assert caught.value.path.startswith('$.geometries[0].geometries[0]')
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_projected_geometry_handoff_does_not_depend_on_the_consumer(
+    wrapped: bool,
+) -> None:
+    # A GeoPandas iterfeatures() record can have non-JSON attributes.
+    space = gm.Space(crs=32632, epoch=2025)
+    mapping = {'type': 'Point', 'coordinates': (500_000, 5_800_000)}
+    value = (
+        {'type': 'Feature', 'properties': {'when': object()}, 'geometry': mapping}
+        if wrapped
+        else mapping
+    )
+    point = gm.Point(500_000, 5_800_000, space=space)
+    assert gm.from_geo_interface(value, space=space) == point
+    assert gm.require(value, space=space) == point
+    assert gm.require(iter([value]), space=space)[0] == point
+    assert gm.GeometryArray([value], space=space)[0] == point
+    assert gm.SpatialIndex([value], space=space)[0] == point
+    assert gm.union_all([value]) == point.with_space(gm.Space())
+    with pytest.raises(gm.ParseError):
+        gm.from_geojson(value)
+
+
+def test_require_keeps_geojson_documents_distinct_from_raw_coordinates() -> None:
+    for value in (
+        '{"type":"Point","coordinates":[500000,5200000]}',
+        b'{"type":"Point","coordinates":[500000,5200000]}',
+    ):
+        with pytest.raises(gm.ParseError) as caught:
+            gm.require(value)
+        assert caught.value.format == 'geojson'
+    with pytest.raises(gm.CRSError, match='WGS84'):
+        gm.require('{"type":"Point","coordinates":[1,2]}', crs=3857)
+
+
+def test_native_feature_projection_keeps_space_and_missing_rows() -> None:
+    point = gm.Point(1, 2, m=3, space=gm.Space(crs=3857, epoch=2010.5))
+    feature = gm.Feature(point, properties={'opaque': b'bytes'})
+    rows = [gm.Feature(None), feature]
+    assert gm.require(feature) == point
+    assert list(gm.require(iter(rows))) == [None, point]
+    assert gm.GeometryArray(rows).space == point.space
+    assert gm.SpatialIndex(rows)[1] == point
+    with pytest.raises(gm.CRSMismatchError):
+        gm.require(feature, crs=4326)
+    with pytest.raises(gm.CRSMismatchError):
+        gm.GeometryArray(rows, space=gm.Space(crs=4326))
+    with pytest.raises(TypeError, match='geometry is None'):
+        gm.require(rows[0])
+    index = gm.SpatialIndex()
+    with pytest.raises(gm.GeometryError, match='missing'):
+        index.insert(rows)
+    assert index.space is None and len(index) == 0
+
+
+def test_native_objects_never_implicitly_become_unlabelled_wire_values() -> None:
+    point = gm.Point(1, 2, space=gm.Space(crs=3857))
+    feature = gm.Feature(point)
+    for value in (
+        point,
+        feature,
+        [feature],
+        gm.Features([point]),
+        {'type': 'Feature', 'geometry': point, 'properties': {}},
+    ):
+        with pytest.raises(TypeError, match='already decoded'):
+            gm.from_geojson(value)
+    # Passing a mapping explicitly is the caller's choice of interpretation.
+    assert gm.from_geojson(point.__geo_interface__).crs == gm.CRS('OGC:CRS84')
+
+
+def test_shapely_preserves_srid_without_reinterpreting_planar_edges() -> None:
+    shapely = pytest.importorskip('shapely')
+    raw = shapely.LineString([(179, 2), (-179, 2)])
+    tagged = shapely.set_srid(raw, 4326)
+    space = gm.Space(crs=4326)
+    expected = gm.LineString([(179, 2), (-179, 2)], space=space)
+    assert gm.from_geo_interface(tagged) == expected
+    assert gm.require(tagged) == expected
+    for rows in ([tagged], [None, tagged], (tagged,)):
+        assert gm.GeometryArray(rows).space == space
+        assert gm.SpatialIndex(rows).space == space
+        for ctor in (gm.GeometryArray, gm.SpatialIndex, gm.require):
+            with pytest.raises(gm.CRSMismatchError):
+                ctor(rows, space=gm.Space(crs=3857))
+            with pytest.raises(gm.GeometryError):
+                ctor(rows, space=gm.Space(crs=4326, model='chart'))
+    for mixed in ([tagged, raw], [raw, tagged]):
+        assert list(gm.GeometryArray(mixed, space=space)) == [expected, expected]
+        with pytest.raises(gm.GeometryError):
+            gm.GeometryArray(mixed)
+    with pytest.raises(gm.CRSMismatchError):
+        gm.from_geo_interface(tagged, space=gm.Space())
+    assert (
+        gm.from_geo_interface(shapely.from_wkt('POINT Z EMPTY')).coordinate_axes
+        == 'XYZ'
+    )
+
+
+def test_feature_null_is_missing_only_when_the_caller_accepts_missing_rows() -> None:
+    missing = {'type': 'Feature', 'geometry': None, 'properties': {}}
+    located = {'type': 'Point', 'coordinates': (500_000, 5_800_000)}
+    rows = [missing, located, missing]
+    expected = gm.Point(500_000, 5_800_000)
+    assert list(gm.GeometryArray(rows)) == [None, expected, None]
+    assert list(gm.require(iter(rows))) == [None, expected, None]
+    assert gm.SpatialIndex(rows).query(expected).tolist() == [1]
+    with pytest.raises(gm.ParseError) as caught:
+        gm.from_geo_interface(missing)
+    assert caught.value.path == '$.geometry'
+    with pytest.raises(TypeError, match='geometry is None'):
+        gm.require(missing)
+    with pytest.raises(gm.ParseError) as caught:
+        gm.GeometryArray([{'type': 'Feature', 'properties': {}}])
+    assert caught.value.path == '$.geometry'
+    text = '{"type":"Feature","geometry":null,"properties":{}}'
+    serialized = gm.require([text, text.encode()])
+    assert list(serialized) == [None, None]
+    assert serialized.space == gm.Space(crs='OGC:CRS84')
+
+
+def test_missing_feature_does_not_erase_a_crs_declaration() -> None:
+    missing = {
+        'type': 'Feature',
+        'geometry': None,
+        'crs': {'type': 'name', 'properties': {'name': 'EPSG:32632'}},
+    }
+    space = gm.Space(crs=32632)
+    conflict = gm.Point(0, 0, space=gm.Space(crs=4326))
+    for reader in (gm.GeometryArray, gm.SpatialIndex, gm.require):
+        assert reader([None, missing]).space == space
+        with pytest.raises(gm.CRSMismatchError):
+            reader([missing, conflict])
+        with pytest.raises(gm.ParseError):
+            reader([missing], space=gm.Space())

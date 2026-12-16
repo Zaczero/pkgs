@@ -695,17 +695,20 @@ def test_geojson_feature_and_feature_collection_inputs() -> None:
     assert gm.from_geojson(feature, crs=4326).geometry.to_wkt() == 'POINT (1 2)'
     assert gm.from_geojson(json.dumps(feature)).geometry.to_wkt() == 'POINT (1 2)'
     assert gm.from_geojson(feature).geometry.to_wkt() == 'POINT (1 2)'
-    assert gm.from_geojson(GeoInterfaceObject()).to_wkt() == 'POINT (1 2)'
+    with pytest.raises(TypeError, match='from_geo_interface'):
+        gm.from_geojson(GeoInterfaceObject())
+    mapping = GeoInterfaceObject().__geo_interface__
+    assert gm.from_geojson(mapping).to_wkt() == 'POINT (1 2)'
     with pytest.raises(TypeError, match='already decoded'):
         gm.from_geojson(gm.Point(1, 2))
     geo_interface_array = gm.from_geojson(
-        [GeoInterfaceObject(), {'type': 'Point', 'coordinates': [3, 4]}], crs=4326
+        [mapping, {'type': 'Point', 'coordinates': [3, 4]}], crs=4326
     )
     assert isinstance(geo_interface_array, gm.GeometryArray)
     assert geo_interface_array.crs == gm.CRS('EPSG:4326')
     assert geo_interface_array.to_wkt() == ['POINT (1 2)', 'POINT (3 4)']
     with pytest.raises(TypeError, match='array element 1'):
-        gm.from_geojson([GeoInterfaceObject(), gm.Point(3, 4)], crs=4326)
+        gm.from_geojson([mapping, gm.Point(3, 4)], crs=4326)
     parsed = gm.from_geojson(collection)
     assert isinstance(parsed, gm.Features)
     assert parsed.geometries.crs == gm.CRS('OGC:CRS84')
@@ -1021,7 +1024,7 @@ def test_geometry_array_and_geometry_item_coercion_accept_wkb_and_geo_interface(
     assert [row.epoch for row in framed] == [2020.0, 2020.0]
     with pytest.raises(gm.ParseError, match='invalid WKB') as parse_error:
         gm.GeometryArray([wkbs[0], b'\x01\xff\xff\xff\xff'])
-    assert not hasattr(parse_error.value, '__notes__')
+    assert parse_error.value.__notes__ == ['while processing array element 1']
     points = gm.GeometryArray([gm.Point(1, 2), gm.Point(3, 4)])
     assert points.to_wkt() == ['POINT (1 2)', 'POINT (3 4)']
     with pytest.raises(
@@ -1104,7 +1107,7 @@ def test_geometry_array_accepts_direct_geojson_mapping_rows() -> None:
     assert array[0].crs == gm.CRS('EPSG:4326')
     assert array[1].epoch == 2020.0
 
-    with pytest.raises(gm.ParseError, match='invalid GeoJSON'):
+    with pytest.raises(gm.ParseError, match='invalid __geo_interface__'):
         gm.GeometryArray([{'type': 'Point', 'coordinates': [1]}])
 
 

@@ -285,6 +285,11 @@ impl Coverer {
                 }
                 return Ok(());
             }
+            if ctx.requires_split(certificate.id.level()) {
+                // A complete boundary pass has no soft target. Reject the
+                // pass rather than publishing an enclosing search cell.
+                ensure_cover_budget(projected, self.hard_budget())?;
+            }
             // Optional split does not fit — emit the conforming parent
             // (never below min_level; F7 purity preserved).
         }

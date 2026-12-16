@@ -20,7 +20,46 @@ fn malformed(message: impl Into<String>) -> NativeArrowImportError {
     NativeArrowImportError::geoarrow(message)
 }
 
-fn span(start: usize, length: usize, width: usize) -> Result<Range<usize>> {
+/// Counts refer to the raw array even when a parent selects only a subrange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NullCount {
+    Unknown,
+    Known { nulls: usize, valid: usize },
+}
+
+impl NullCount {
+    pub(super) fn parse(raw: i64, length: usize) -> Result<Self> {
+        if raw == -1 {
+            return Ok(Self::Unknown);
+        }
+        let nulls = usize::try_from(raw)
+            .map_err(|_| Type("Arrow array null_count is below -1 or too large"))?;
+        let valid = length
+            .checked_sub(nulls)
+            .ok_or(Type("Arrow array null_count exceeds length"))?;
+        Ok(Self::Known { nulls, valid })
+    }
+
+    /// Neither selected population can exceed its raw total. This becomes
+    /// equality for full captures without reading any unselected bitmap bits.
+    /// A missing bitmap asserts all rows valid, even for an unknown count.
+    pub(super) fn check(self, length: usize, selected_nulls: Option<usize>) -> Result<()> {
+        let Self::Known { nulls, valid } = self else {
+            return Ok(());
+        };
+        match selected_nulls {
+            None if nulls != 0 => Err(malformed("Arrow null_count requires a validity bitmap")),
+            Some(actual) if actual > nulls || length.saturating_sub(actual) > valid => {
+                Err(malformed(format!(
+                    "Arrow null_count ({nulls}) does not match validity bitmap ({actual} null rows in {length} selected rows)"
+                )))
+            },
+            _ => Ok(()),
+        }
+    }
+}
+
+pub(super) fn span(start: usize, length: usize, width: usize) -> Result<Range<usize>> {
     let start = start
         .checked_mul(width)
         .ok_or(Overflow("Arrow offset window length overflows"))?;
@@ -30,6 +69,33 @@ fn span(start: usize, length: usize, width: usize) -> Result<Range<usize>> {
         .filter(|&end| isize::try_from(end).is_ok())
         .ok_or(Overflow("Arrow offset window length overflows"))?;
     Ok(start..end)
+}
+
+/// Check a schema-directed array address before forming any Rust reference.
+/// The provider remains responsible for allocation, initialization and lifetime.
+pub(super) fn check_array_pointer(pointer: *const ArrowArray) -> Result<()> {
+    if pointer.is_null() || !pointer.is_aligned() {
+        return Err(malformed("Arrow child array pointer is null or unaligned"));
+    }
+    Ok(())
+}
+
+/// Shared preconditions for walking a pointer table, either densely for
+/// generic Arrow values or by selected slots for native geometry capture.
+pub(super) fn check_child_table(array: &ArrowArray, n_children: usize) -> Result<()> {
+    span(0, n_children, size_of::<*mut ArrowArray>())?;
+    if n_children != 0 && (array.children.is_null() || !array.children.is_aligned()) {
+        return Err(malformed("Arrow array child table is null or unaligned"));
+    }
+    Ok(())
+}
+
+pub(super) fn check_buffer_table(array: &ArrowArray, n_buffers: usize) -> Result<()> {
+    span(0, n_buffers, size_of::<*const c_void>())?;
+    if n_buffers != 0 && (array.buffers.is_null() || !array.buffers.is_aligned()) {
+        return Err(Type("Arrow array buffer table is null or unaligned"));
+    }
+    Ok(())
 }
 
 /// # Safety
@@ -120,9 +186,7 @@ unsafe fn capture(
     data_type: &DataType,
     window: Option<Range<usize>>,
 ) -> Result<ArrayData> {
-    if pointer.is_null() || !pointer.is_aligned() {
-        return Err(malformed("Arrow child array pointer is null or unaligned"));
-    }
+    check_array_pointer(pointer)?;
     // SAFETY: the root owner pins this live array shell.
     let array = unsafe { &*pointer };
     let raw_length = usize::try_from(array.length)
@@ -142,16 +206,7 @@ unsafe fn capture(
     let end = offset
         .checked_add(length)
         .ok_or(Overflow("Arrow array end overflows"))?;
-    let null_count = if array.null_count == -1 {
-        None
-    } else {
-        let count = usize::try_from(array.null_count)
-            .map_err(|_| Type("Arrow array null_count is below -1"))?;
-        if count > raw_length {
-            return Err(Type("Arrow array null_count exceeds length"));
-        }
-        Some(count)
-    };
+    let null_count = NullCount::parse(array.null_count, raw_length)?;
     if matches!(data_type, DataType::FixedSizeBinary(width) | DataType::FixedSizeList(_, width) if *width < 0)
     {
         return Err(Type("Arrow fixed-size width is negative"));
@@ -189,11 +244,7 @@ unsafe fn capture(
     if n_children != fields.len() {
         return Err(Type("Arrow array n_children does not match schema"));
     }
-    span(0, n_buffers, size_of::<*const c_void>())?;
-    span(0, n_children, size_of::<*mut ArrowArray>())?;
-    if n_children != 0 && (array.children.is_null() || !array.children.is_aligned()) {
-        return Err(malformed("Arrow array child table is null or unaligned"));
-    }
+    check_child_table(array, n_children)?;
     let children = if n_children == 0 {
         &[][..]
     } else {
@@ -203,9 +254,7 @@ unsafe fn capture(
     if children.iter().any(|child| child.is_null()) {
         return Err(malformed("Arrow child array pointer is null"));
     }
-    if n_buffers != 0 && (array.buffers.is_null() || !array.buffers.is_aligned()) {
-        return Err(Type("Arrow array buffer table is null or unaligned"));
-    }
+    check_buffer_table(array, n_buffers)?;
     let buffers = if n_buffers == 0 {
         &[][..]
     } else {
@@ -215,9 +264,9 @@ unsafe fn capture(
     let nulls = if layout.can_contain_null_mask {
         let validity = *buffers.first().expect("validated validity slot");
         if validity.is_null() {
-            if null_count.is_some_and(|count| count != 0) {
-                return Err(malformed("Arrow null_count requires a validity bitmap"));
-            }
+            null_count.check(length, None)?;
+            None
+        } else if length == 0 {
             None
         } else {
             let last_byte = end
@@ -233,12 +282,7 @@ unsafe fn capture(
             }?;
             let bits = BooleanBuffer::new(bytes, offset % 8, length);
             let actual = length.saturating_sub(bits.count_set_bits());
-            if requested == (0..raw_length) && null_count.is_some_and(|count| count != actual) {
-                return Err(malformed(format!(
-                    "Arrow null_count ({}) does not match validity bitmap ({actual} null rows)",
-                    array.null_count
-                )));
-            }
+            null_count.check(length, Some(actual))?;
             let normalized = if offset % 8 == 0 {
                 bits
             } else {

@@ -1,26 +1,22 @@
 use super::buffers::{OwnedBuffer, checked_byte_span, snapshot_one_buffer_range};
-use super::layout::NullCount;
-use super::{Arc, CaptureLayout, HashMap, PyResult, PyTypeError, arc_from_vec};
+use super::{CaptureLayout, HashMap, PyResult, PyTypeError, arc_from_vec};
+use crate::geometry::storage::ValidityMask;
 
 /// Validate the four-byte BinaryView inline prefix against the selected owned
 /// payload.  The descriptor and data are already copied, so this check never
 /// re-borrows producer memory and remains safe for sparse high-index buffers.
 pub(super) fn validate_binary_view_prefixes(
-    validity: &OwnedBuffer,
+    missing: Option<&ValidityMask>,
     views: &OwnedBuffer,
     data: &HashMap<usize, OwnedBuffer>,
     array: &CaptureLayout,
 ) -> PyResult<()> {
-    let OwnedBuffer::Bytes(validity) = validity else {
-        return Ok(());
-    };
     let OwnedBuffer::Bytes(views) = views else {
         return Ok(());
     };
-    let validity_buffer = OwnedBuffer::Bytes(Arc::clone(validity));
     let (descriptors, _) = views.as_chunks::<16>();
     for (row, view) in descriptors.iter().take(array.length).enumerate() {
-        if !owned_binary_view_row_is_valid(array, &validity_buffer, row)? {
+        if missing.is_some_and(|mask| mask.is_missing(row)) {
             continue;
         }
         let length = i32::from_le_bytes([view[0], view[1], view[2], view[3]]);
@@ -84,7 +80,7 @@ fn binary_view_declared_data_size(sizes: &[u8], buffer_index: usize) -> PyResult
 /// producer fragments or a dense sizes table.
 pub(super) fn scan_binary_view_data_ranges_owned(
     array: &CaptureLayout,
-    validity: &OwnedBuffer,
+    missing: Option<&ValidityMask>,
     views: &OwnedBuffer,
 ) -> PyResult<HashMap<usize, std::ops::Range<usize>>> {
     let mut ranges = HashMap::default();
@@ -108,7 +104,7 @@ pub(super) fn scan_binary_view_data_ranges_owned(
         ));
     }
     for (row, view) in descriptors.iter().take(array.length).enumerate() {
-        if !owned_binary_view_row_is_valid(array, validity, row)? {
+        if missing.is_some_and(|mask| mask.is_missing(row)) {
             continue;
         }
         let length = i32::from_le_bytes([view[0], view[1], view[2], view[3]]);
@@ -183,8 +179,7 @@ pub(super) fn scan_binary_view_data_ranges_owned(
 /// against the declared producer size, and before the producer payloads are
 /// captured, so later generic decode sees a self-contained Arrow view.
 pub(super) fn rebase_owned_binary_view_offsets(
-    array: &CaptureLayout,
-    validity: &OwnedBuffer,
+    missing: Option<&ValidityMask>,
     views: &OwnedBuffer,
     ranges: &HashMap<usize, std::ops::Range<usize>>,
 ) -> PyResult<OwnedBuffer> {
@@ -198,7 +193,7 @@ pub(super) fn rebase_owned_binary_view_offsets(
         // Null BinaryView descriptors are explicitly inert: their control
         // bytes may be arbitrary and must neither establish a range nor be
         // parsed/rebased (the same rule as the owned range scan).
-        if !owned_binary_view_row_is_valid(array, validity, row)? {
+        if missing.is_some_and(|mask| mask.is_missing(row)) {
             continue;
         }
         let length = i32::from_le_bytes([view[0], view[1], view[2], view[3]]);
@@ -224,37 +219,4 @@ pub(super) fn rebase_owned_binary_view_offsets(
         view[12..16].copy_from_slice(&local.to_le_bytes());
     }
     Ok(OwnedBuffer::Bytes(arc_from_vec(rebased)))
-}
-
-/// Owned-bitmap BinaryView validity (no producer slice).
-fn owned_binary_view_row_is_valid(
-    array: &CaptureLayout,
-    validity: &OwnedBuffer,
-    row: usize,
-) -> PyResult<bool> {
-    match array.null_count {
-        NullCount::Known(0) => Ok(true),
-        NullCount::Known(n) if n == array.length => Ok(false),
-        NullCount::Known(_) | NullCount::Unknown => {
-            let OwnedBuffer::Bytes(bitmap) = validity else {
-                if matches!(array.null_count, NullCount::Known(n) if n > 0) {
-                    return Err(PyTypeError::new_err(
-                        "Arrow binary-view validity bitmap is required when null_count > 0",
-                    ));
-                }
-                return Ok(true);
-            };
-            if bitmap.is_empty() {
-                return Ok(true);
-            }
-            let bit = (array.offset % 8).checked_add(row).ok_or_else(|| {
-                PyTypeError::new_err("Arrow binary-view validity index overflows")
-            })?;
-            let byte_index = bit / 8;
-            let byte = bitmap.get(byte_index).copied().ok_or_else(|| {
-                PyTypeError::new_err("Arrow binary-view validity bitmap is shorter than declared")
-            })?;
-            Ok((byte & (1 << (bit % 8))) != 0)
-        },
-    }
 }

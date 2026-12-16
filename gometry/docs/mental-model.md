@@ -20,7 +20,7 @@ Three rules govern every pipeline:
    represented shape into another target `Space` (reprojecting through PROJ
    and/or converting curve models).
 3. **Refine** spatial candidates — a [`SpatialIndex.candidates`][gometry.SpatialIndex.candidates]
-   bbox lookup or a grid cover narrows the search; it is not an exact geometry
+   bounding-box lookup narrows the search; it is not an exact geometry
    answer. Keep the source geometry and refine candidates with an exact
    predicate ([`SpatialIndex.query`][gometry.SpatialIndex.query],
    [`gm.covers`][gometry.covers], [`gm.intersects`][gometry.intersects]).
@@ -46,9 +46,9 @@ instead of conflating them:
   [CRS, units & measurement](guide/crs.md).
 - **Discrete grid keys** — [H3](https://h3geo.org/),
   [S2](https://s2geometry.io/), geohash, and XYZ tiles assign typed
-  [`CellArray`][gometry.CellArray] keys for grouping, joins, and prefiltering.
-  Cell covers return candidates that should be refined with exact predicates
-  against the source geometry. See [Grids & geocodes](guide/grids.md).
+  [`CellArray`][gometry.CellArray] keys for grouping and partitioning.
+  A cover selects cells by geometry; it need not include every independently
+  assigned point key. See [Grids & geocodes](guide/grids.md).
 
 ```python exec="on" html="true"
 from _figures import panels
@@ -80,7 +80,7 @@ print(panels(
         (
             f'3. Discrete grid keys ({len(cells)} H3 cells)',
             {'candidate': cells.polygon, 'source': region},
-            'Discrete grid keys cover the source region with candidate H3 cells that extend past its edges and require predicate refinement.',
+            'These H3 cells touch the region and extend past its edges. Use the region itself to test membership.',
         ),
     ],
     caption='One geographic region viewed through gometry’s spatial layers: ellipsoidal measurement, topology, and discrete grid keys.',

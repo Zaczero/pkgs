@@ -340,6 +340,7 @@ mod attribute_values;
 mod build;
 mod capsule_lifecycle;
 pub(crate) mod column;
+mod dictionary;
 mod export;
 mod export_plan;
 mod foreign_buffer;

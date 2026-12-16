@@ -72,7 +72,7 @@ fn with_owned_content_layout<R>(
     f: impl FnOnce(&mut CaptureLayout<'_>, &OwnedBufferSlots) -> R,
 ) -> PyResult<R> {
     try_with_stack_layout(array, format, schema_n_children, |layout| {
-        let buffers = snapshot_native_buffers(layout)?;
+        let (buffers, _) = snapshot_native_buffers(layout)?;
         Ok(f(layout, &buffers))
     })
 }

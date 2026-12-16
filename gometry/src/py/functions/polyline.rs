@@ -18,6 +18,7 @@ use crate::geometry::{
 use crate::py::errors::InvalidGeometryError;
 use crate::py::functions::bulk_rows::{StreamedRow, stream_bulk};
 use crate::py::space::PySpace;
+use crate::py::support::GeometryRow;
 use crate::py::{errors, support};
 use crate::{
     CRSError, Coordinates, GeometryError, PyGeometry, PyGeometryArray, PyTypeError, Shape,
@@ -465,7 +466,7 @@ pub(crate) fn from_polyline(
 ) -> PyResult<Py<PyAny>> {
     let factor = polyline_precision_factor(precision)?;
     let space = resolve_polyline_space(crs, epoch, model, space)?;
-    let column = support::normalize_format_column(data)?;
+    let column = support::normalize_column(data, support::ColumnReader::Rows)?;
     let data = column.as_ref().map_or(data, |column| column.as_any());
     let decode_tagged = |text: &str| -> PyResult<Shape> {
         let points = decode_line(text, factor)
@@ -483,15 +484,21 @@ pub(crate) fn from_polyline(
     }
     let error = || PyTypeError::new_err("expected polyline string or iterable of strings");
     let iter = crate::py_iter_or_error(data, error)?;
-    let array = stream_bulk(data, iter, space.clone(), None, |item, _row| {
-        let text = item
-            .cast::<pyo3::types::PyString>()
-            .map_err(|_| error())?
-            .to_cow()?;
-        Ok(StreamedRow {
-            shape: decode_tagged(text.as_ref())?,
-            space: space.clone(),
-        })
-    })?;
+    let array = stream_bulk(
+        crate::optional_len(data)?.unwrap_or_default(),
+        iter,
+        space.clone(),
+        None,
+        |item, _row| {
+            let text = item
+                .cast::<pyo3::types::PyString>()
+                .map_err(|_| error())?
+                .to_cow()?;
+            Ok(GeometryRow::Present(StreamedRow {
+                shape: decode_tagged(text.as_ref())?,
+                space: space.clone(),
+            }))
+        },
+    )?;
     Ok(array.into_pyobject(py)?.unbind().into())
 }

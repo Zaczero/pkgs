@@ -504,9 +504,10 @@ method_doc! {
 
 Candidates are measured from the last retained vertex. Deletion also checks the
 complete original span against its retained shortcut, including removed detail.
-Unresolved spans retain their vertices. Zero uses exact model positions; necessary
-longitude laps, directed half-turn records and pole departures survive. Retained
-vertices keep their own Z/M and selected polygon interiors are not reselected.
+Unresolved spans retain their distinct vertices. Zero uses exact model positions;
+necessary longitude laps, directed half-turn records and pole departures survive.
+Rings lose extra copies of the closing position but keep the original closing
+vertex. Survivors keep their own Z/M. Polygon interiors are not reselected.
 
 Parameters
 ----------";

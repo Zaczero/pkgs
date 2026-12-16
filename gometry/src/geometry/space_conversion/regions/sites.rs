@@ -264,6 +264,7 @@ impl SitePlan<NativeStage<'_, '_, RegionBase>> {
                         member,
                         &point_roots,
                         catalog,
+                        coordinates,
                         |point| {
                             self.recipients
                                 .point_image(point)

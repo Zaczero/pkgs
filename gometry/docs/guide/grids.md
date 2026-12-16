@@ -4,8 +4,8 @@ description: H3, S2, geohash, and XYZ tile grids in gometry, plus point geocodes
 
 # Grids & geocodes
 
-Discrete global grids turn geometry into compact cell IDs for grouping and
-candidate filtering before exact geometry.
+Discrete global grids turn locations into compact cell IDs for grouping,
+partitioning data, and drawing coverage maps.
 
 gometry covers four grids in one API — [H3](https://h3geo.org/),
 [S2](https://s2geometry.io/), [Geohash](https://en.wikipedia.org/wiki/Geohash),
@@ -22,10 +22,9 @@ and XYZ tiles — that other ecosystems split across separate packages:
 All four share **one cell-array shape** and the same `cell_rule` semantics.
 [`gm.Cell`][gometry.Cell] is the structural protocol every cell type satisfies.
 
-Cover factories materialize cell keys. A grid cover narrows the search; it is not
-an exact geometry answer. Retain the source geometry and use an exact predicate to
-refine those candidates into exact matches. The chosen `cell_rule`, rather than a
-bbox prefilter, determines which cells are candidates.
+Use `*_cells` to assign a key to each point, `*_cover` to select cells by geometry,
+and [a spatial index](#exact-membership-with-the-source-geometry) to find all
+matching source rows. The three operations answer different questions.
 
 ## Cells from points
 
@@ -274,15 +273,21 @@ print("missing row:", groups[1])
 ### `cell_rule` is explicit semantics
 
 The `cell_rule` argument selects which cells are included. The same four
-modes apply to H3, S2, geohash, and tiles. It defaults to `"overlap"`, the
-complete-coverage superset used for candidate keys.
+modes apply to H3, S2, geohash, and tiles. They test the geometry **after**
+[normalization to WGS 84](#input-is-normalized-to-wgs-84-lonlat).
 
 | `cell_rule` | A cell is included when… | Typical use |
 | --- | --- | --- |
 | `"within"` | the cell lies **entirely inside** the geometry | a *subset* — cells the area fully owns |
-| `"center"` | the cell's **center** falls inside the geometry | h3-py-style polygon-to-cell selection; boundary cells may be omitted |
-| `"overlap"` (default) | the cell **intersects** the geometry at any point (interior or boundary) | a *superset* — safe join/prefilter keys, never misses a true hit |
-| `"bbox"` | the cell meets the geometry's **envelope** (one window per part, split at the antimeridian) | loosest and fastest candidate rule: no shape test decides it |
+| `"center"` | the geometry covers the cell's **center** | select by a representative site; boundary cells may be omitted |
+| `"overlap"` (default) | the cell **intersects** the geometry at any point (interior or boundary) | draw every cell touched by a route or area |
+| `"bbox"` | the cell meets the geometry's **envelope** (one window per part, split at the antimeridian) | select cells without testing the detailed shape |
+
+For Chart and Spherical inputs, `bbox` follows the selected region. A polygon
+that selects the complement of a small patch can have a world envelope. At
+the antimeridian, a point touches cells on both banks; at a pole, it touches
+every geohash in the outermost row. Neither contact widens the rest of the
+envelope.
 
 ```python exec="on" source="block" result="text" session="grid-rules"
 import gometry as gm
@@ -335,6 +340,25 @@ inside, the cell intersects the shape, or the cell reaches the envelope.
 The returned cell set depends on `cell_rule`; exact geometry predicates still use
 the source geometry.
 
+A point key and an overlap cover answer different questions. `gm.s2_cells`
+assigns one identifier to a point. At a shared corner, a fixed-level
+`gm.s2_cover` can instead return four cells. For spherical inputs, contact is
+tested against the great-circle edges of `cell.polygon`, including its published
+corners. Select a fixed level when comparing neighboring cell polygons; an
+adaptive cover may stop at a parent, whose rounded edges need not pass through
+every finer corner. Spherical points and curves retain their original angular
+coordinates for close calls. For spherical areas in other angular frames,
+the cell corners are expressed in the area's axes, units and prime meridian
+before resolving close contacts. That conversion can round the coordinates.
+The S2 `center` rule checks whether the source covers the center expressed
+in its angular frame. A spherical line through the center qualifies even if
+the center isn't one of its vertices.
+
+For Chart data, tiles and geohashes can touch the antimeridian without
+crossing it. A line ending on the seam can meet cells on both sides. A line
+that only approaches it does not select a whole column of cells just because
+its bounding box reaches that column.
+
 For H3 `within`, a Planar or Chart source must contain the entire spherical
 cell, including its corners and the great-circle arcs between them. Rebuilding
 a polygon from `cell.polygon.exterior.coords` in a Chart space draws different
@@ -375,36 +399,44 @@ print('projected candidate:', gm.covers(projected, gm.Point(21.0, 52.0, space=ar
 
 ## Exact membership with the source geometry
 
-The returned `CellArray` contains the cell keys selected by `cell_rule`; it does
-not retain the source geometry or provide exact source-membership results. Keep
-the source geometry and apply [`gm.covers`][gometry.covers], [`gm.contains`][gometry.contains], or [`gm.intersects`][gometry.intersects] to
-determine exact membership for candidate rows.
+**Don't discard points whose IDs are absent from a cover.** A projected line
+can curve between its transformed vertices. Near a cell corner, a point on the
+original line can land in a tile the normalized line misses. Even without
+reprojection, a grid's point assignment can differ from contact with its
+published cell polygon at a rounded edge. Neither `overlap` nor `bbox` guarantees
+that a join on point IDs keeps every match. Refinement can't recover a row
+already discarded.
+
+For a single area, use [`gm.covers(area, points)`][gometry.covers]. For repeated
+queries, index the points in their original Space. Here the index admits two
+candidates, but only one is in the triangle. Take its H3 key **after** matching:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-area = gm.box(20.0, 51.0, 22.0, 53.0, space=gm.Space(crs=4326, model='chart'))
-points = gm.points([21.0, 22.1, 30.0], [52.0, 52.0, 52.0], space=gm.Space(crs=4326, model='chart'))
-cover_tokens = {cell.token for cell in gm.h3_cover(area, resolution=5)}
-point_cells = gm.h3_cells(points.coords.x, points.coords.y, resolution=5)
-candidate_rows = [i for i, cell in enumerate(point_cells) if cell.token in cover_tokens]
-exact_rows = [i for i, point in enumerate(points) if gm.covers(area, point)]
+chart = gm.Space(crs=4326, model='chart')
+area = gm.Polygon([(20, 51), (22, 51), (20, 53), (20, 51)], space=chart)
+points = gm.points([20.5, 21.8, 30], [52, 52, 52], space=chart)
+keys = gm.h3_cells(points, resolution=5)
+index = gm.SpatialIndex(points)
+rows = index.query(area, predicate='covers')
 
-print("candidate rows:", candidate_rows)
-print("exact covered rows:", exact_rows)
-assert candidate_rows == [0, 1]
-assert exact_rows == [0]
+print('candidates:', index.candidates(area).tolist())
+print('covered rows:', rows.tolist())
+print('matched cell IDs:', keys[rows].token)
+assert rows.tolist() == [0]
 
 ```
 
-The H3 key join admits row 1 because its cell overlaps the source cover; the
-source-geometry predicate removes that candidate. The cell key is a candidate,
-not an exact point-in-polygon result.
+To match a **stream of points** against fixed regions, build
+`areas = gm.SpatialIndex(regions)` once and use
+`areas.query(batch, predicate='covered_by').to_pairs()` for each batch. The
+query is the left operand, so the pairs give point rows first, then region
+rows. For a one-off many-to-many join, use [`gm.join`][gometry.join].
 
 ```python exec="on" source="block" result="text" interactive="off"
 import gometry as gm
 area = gm.box(20.0, 51.0, 22.0, 53.0, space=gm.Space(crs=4326, model='chart'))
-cells = gm.h3_cover(area, resolution=5)
 points = gm.points([21.0, 30.0], [52.0, 52.0], space=gm.Space(crs=4326, model='chart'))
 print('covers:', repr(gm.covers(area, points)))
 print('edge point:', gm.covers(area, gm.Point(20.0, 52.0, space=gm.Space(crs=4326, model='chart'))), '| strictly inside:', gm.contains(area, gm.Point(20.0, 52.0, space=gm.Space(crs=4326, model='chart'))))
@@ -419,17 +451,17 @@ area = gm.box(20.0, 51.0, 22.0, 53.0, space=gm.Space(crs=4326, model='chart'))
 cells = gm.h3_cover(area, resolution=5)
 print(figure(
     {'candidate': cells.polygon, 'source': area},
-    'H3 overlap cells are candidate join keys, not membership answers.',
+    'These cells touch the area. A point in one can still lie outside it.',
     alt='H3 overlap cells can extend beyond the source area, so exact membership still uses the source geometry.',
 ))
 
 ```
 
-!!! tip "Joins at scale"
-    Use the default `"overlap"` cells as join keys (a superset never loses a
-    candidate), join on cell IDs in your database or stream, then finish with
-    `gm.covers(area, matched)` for the exact answer. For in-memory many-to-many joins,
-    [`gm.join`][gometry.join] does both stages for you.
+!!! tip "Querying a database or partitioned dataset"
+    Keep the IDs for layout. To skip reads, [index the original bounds of
+    each partition](indexing.md#filter-database-or-file-partitions), including
+    any rows with a missing key. If the store exposes only cell IDs, request
+    the source rows without an ID filter or add those summaries first.
 
 ## From cells back to geometry
 
@@ -585,6 +617,15 @@ retain coarser cells within the requested level range when children would
 exceed `max_cells`. A fixed `level` cannot be combined with non-default
 adaptive controls.
 
+An adaptive `overlap` cover of isolated points tries the finest level of the
+form `min_level + k * level_mod` up to `max_level` first. It steps back as
+needed to fit all the closed contacts together, counting shared cells once.
+For example, with `min_level=1`, `level_mod=2` and `max_level=30`, the
+finest eligible level is 29. Spherical lines and areas instead refine the
+boundary together from `min_level`, keeping the previous complete cover if
+the next step does not fit. Fully covered cells can stay coarser. Neither
+approach assumes a finer published corner lies on the coarser published arc.
+
 Both S2 modes default `max_cells` to `1_000_000`; grouped calls apply it to the
 total returned cells. Discarded candidates do not consume the cap. Pass
 `max_cells=None` for an unlimited cover (bounded only by memory). The cap does
@@ -629,9 +670,23 @@ token lookup alone is not the answer. Cell-set methods operate on the returned
 and `CellArray` adds the set operations (`cells.compact()` /
 `cells.uncompact(depth)`) while H3 vertex/edge arrays expose only their valid
 topological surfaces. `Tile` keeps the quadkey constructor
-(`gm.Tile('0313102310')`). Tiles reject latitudes outside the square Web Mercator
-tile grid (±85.0511°), a representational extent distinct from the finite
-projection domain; they do not clamp coordinates.
+(`gm.Tile('0313102310')`).
+
+The square Web Mercator tile grid ends at ±85.0511287798066°, even where the
+projection itself is finite. `Tile`, `tile_cells` and `tile_bounding_cell`
+reject positions or bounds outside that closed band. They never clamp.
+
+`tile_cover` checks each point, line and polygon (shell and holes together)
+before applying any cell rule. It checks the occupied latitude range, not
+just the vertices. For example, the spherical arc from (0°, 85°) to
+(60°, 85°) reaches about 85.67° north and raises `InvalidGeometryError`;
+the straight Chart edge stays at 85° and fits.
+
+Only a part that covers the north pole may extend beyond the northern edge;
+the same rule applies independently in the south. A pole in another part
+doesn't count, nor does a pole excluded by a hole. A line to a pole can
+therefore include intermediate vertices outside the grid. The rule still
+selects only existing tiles: a lone pole gives an empty cover.
 
 ## Aggregate by cell, then refine
 
@@ -669,9 +724,8 @@ print("refined district rows:", point_to_district.values.tolist())
 handoff shape for pandas/NumPy-style grouping: `codes[i]` points at a row in the
 returned unique `CellArray`.
 
-Cell equality is a candidate join, not polygon truth. After exporting cells
-to a DataFrame or lakehouse, refine matched rows with [`SpatialIndex.query`][gometry.SpatialIndex.query],
-`gm.join`, or the corresponding exact predicate against the original geometry.
+Join on cell equality when you mean *same bin*. For district membership,
+match the original geometries as above, not the bins.
 
 ## Render point counts as a cluster layer
 
@@ -821,6 +875,11 @@ coordinate columns. [`pluscode_shorten`][gometry.pluscode_shorten] and
 broadcast longitude and latitude columns; one scalar code is applied to each
 coordinate row. [`osm_shortlink_location`][gometry.osm_shortlink_location]
 accepts the legacy `@` spelling.
+
+`pluscode_polygon` returns a planar CRS84 rectangle. Its east edge can be
++180°: `6VGX0000+` spans 179° to 180°. Encoding a shared edge chooses the
+cell to the north or east, using those same floating-point bounds. Longitude
++180° encodes like −180°; latitude +90° stays in the northernmost row.
 
 Coming from h3-py or s2sphere? See [Migrating](../migrating/index.md#coming-from-h3-py-s2sphere).
 

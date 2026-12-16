@@ -637,6 +637,17 @@ def test_seeded_4097_site_padded_diagram_completes_under_the_public_budget() -> 
     assert all(cell.is_valid for cell in cells)
 
 
+def test_dense_interior_separators_fit_the_embedding_budget() -> None:
+    # Staggered rows give six neighbors in the interior, not four-way ties.
+    sites = [(x + (y % 2) * 0.5, y) for y in range(72) for x in range(72)]
+    cells = gm.MultiPoint(sites).voronoi()
+
+    assert len(cells) == len(sites)
+    assert gm.coverage_is_valid(cells)
+    xs, ys = zip(*sites, strict=True)
+    assert np.all(gm.covers(cells, gm.points(xs, ys)))
+
+
 def test_convex_position_completes_with_certified_frame_walk() -> None:
     # Six is the smallest input that retains the public dual (>5 sites) and
     # puts every site on the same convex parabola chain.

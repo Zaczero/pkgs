@@ -8,7 +8,7 @@ use pyo3::types::{
 
 use crate::GeometryError;
 use crate::collections::{HashSet, try_hash_set};
-use crate::py::support::is_mapping_like;
+use crate::py::support::{is_mapping_like, loaded_class, loaded_modules};
 
 fn atomic(value: &Bound<'_, PyAny>) -> bool {
     value.is_none()
@@ -44,6 +44,13 @@ fn snapshot_sequence<'py, T: pyo3::BoundObject<'py, PyAny>>(
     })();
     active.remove(&identity);
     result
+}
+
+fn is_arrow_scalar(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let Some(scalar) = loaded_class(&loaded_modules(value.py())?, "pyarrow", "Scalar")? else {
+        return Ok(false);
+    };
+    value.get_type().is_subclass(&scalar)
 }
 
 fn snapshot(
@@ -95,8 +102,11 @@ fn snapshot(
         return snapshot_sequence(value, path, active, children.into_iter());
     }
 
+    // Arrow struct and map cells also have keys(), but must keep their
+    // validity and field positions just like a cell read from a column.
     if let Some(keys) = value.getattr_opt(pyo3::intern!(py, "keys"))?
         && keys.is_callable()
+        && !is_arrow_scalar(value)?
     {
         let identity = value.as_ptr() as usize;
         if !active.insert(identity) {
@@ -180,9 +190,25 @@ fn snapshot(
     }
 }
 
+/// Unlike an individual property value, the whole record must be a mapping.
+fn snapshot_properties(
+    value: &Bound<'_, PyAny>,
+    path: &str,
+    active: &mut HashSet<usize>,
+) -> PyResult<Py<PyAny>> {
+    if !value.is_instance_of::<PyDict>() && is_arrow_scalar(value)? {
+        let mapping = value
+            .py()
+            .import("gometry._feature_values")?
+            .call_method1("arrow_properties", (value, path))?;
+        return snapshot(&mapping, path, active);
+    }
+    snapshot(value, path, active)
+}
+
 #[pyfunction(name = "_snapshot_feature_value")]
 pub(crate) fn snapshot_feature_value(value: &Bound<'_, PyAny>, path: &str) -> PyResult<Py<PyAny>> {
-    snapshot(value, path, &mut try_hash_set()?)
+    snapshot_properties(value, path, &mut try_hash_set()?)
 }
 
 #[pyfunction(name = "_snapshot_feature_rows")]
@@ -205,7 +231,7 @@ pub(crate) fn snapshot_feature_rows(
                         "properties rows must be mappings or None",
                     ));
                 }
-                snapshot(&value, &format!("properties[{index}]"), &mut active)?
+                snapshot_properties(&value, &format!("properties[{index}]"), &mut active)?
             };
             index = index.saturating_add(1);
             Ok(row)
@@ -235,6 +261,7 @@ const SPECIAL: u16 = 32;
 const WIDE: u16 = 64;
 const INEXACT: u16 = 128;
 const TEXT: u16 = 256;
+const BYTES: u16 = 512;
 
 fn mark(flags: &mut u16, value: &Bound<'_, PyAny>) {
     *flags |= if value.is_exact_instance_of::<PyInt>() {
@@ -253,8 +280,10 @@ fn mark(flags: &mut u16, value: &Bound<'_, PyAny>) {
         FLOAT
     } else if value.is_exact_instance_of::<PyBool>() {
         BOOL
-    } else if value.is_exact_instance_of::<PyString>() || value.is_exact_instance_of::<PyBytes>() {
+    } else if value.is_exact_instance_of::<PyString>() {
         TEXT
+    } else if value.is_exact_instance_of::<PyBytes>() {
+        BYTES
     } else if value.is_exact_instance_of::<PyTuple>()
         || value.is_exact_instance_of::<PyDict>()
         || value.is_exact_instance_of::<PyList>()
@@ -332,7 +361,9 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     pyo3_extra::add_functions!(module; snapshot_feature_value, snapshot_feature_rows, snapshot_feature_column, feature_property_flags);
     module.add(
         "_FEATURE_PROPERTY_FLAGS",
-        (NULL, INT, FLOAT, BOOL, NESTED, SPECIAL, WIDE, INEXACT),
+        (
+            NULL, INT, FLOAT, BOOL, NESTED, SPECIAL, WIDE, INEXACT, TEXT, BYTES,
+        ),
     )?;
     Ok(())
 }

@@ -30,6 +30,34 @@ selections, and boolean masks return [`Features`][gometry.Features], carrying
 the corresponding [`properties`][gometry.Features.properties] and
 [`ids`][gometry.Features.ids] with the [`geometries`][gometry.Features.geometries].
 
+## Complete feature rows
+
+If you already have `Feature` objects, use
+[`Features.from_rows`][gometry.Features.from_rows]. It consumes an iterator once
+and keeps each geometry, its properties and its ID together, even when the
+geometry is missing.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+rows = [
+    gm.Feature(gm.Point(1, 2), properties={"name": "A"}, id=10),
+    gm.Feature(None, properties={"name": "B"}, id=11),
+]
+places = gm.Features.from_rows(reversed(rows))
+print(list(places.column("name")))
+print(list(places.ids))
+```
+
+For an existing table, `gm.Features.from_rows(places)` returns `places` itself.
+Prefer `places[indices]` over rebuilding a selection from individual rows:
+rows alone cannot retain a table schema, an all-null ID column declaration,
+or the Space of an empty or entirely missing geometry column.
+
+`gm.Features(...)`, `from_columns` and `with_geometries` expect a geometry
+column, not complete features. Pass `places.geometries` to use only the
+geometries. For GeoJSON features, use [`gm.from_geojson`][gometry.from_geojson].
+
 ## Property rows or columns
 
 Use one mapping per geometry, as above, when your data arrives as records.
@@ -89,10 +117,33 @@ own compact storage instead.
 
 ## Exchange features
 
-- [GeoJSON](../ecosystem/text-formats.md#__geo_interface__) reads features with
-  [`gm.from_geojson`][gometry.from_geojson] and writes them with
-  [`Feature.to_geojson()`][gometry.Feature.to_geojson],
-  [`Features.to_geojson()`][gometry.Features.to_geojson], or `__geo_interface__`.
+GeoJSON can carry a feature ID and a property called `id` in the same row.
+A flat table needs distinct column names. Choose `geometry=` and `id_column=`
+on export rather than changing the properties:
+
+```python exec="on" source="block" result="text" interactive="off"
+import gometry as gm
+
+parcel = gm.Feature(gm.Point(2, 3), id=91,
+                    properties={"id": "A7", "geometry": "marker"})
+rows = gm.Features.from_rows([parcel])
+frame = rows.to_geopandas(geometry="shape", id_column="fid")
+print(frame.active_geometry_name, frame["fid"][0], frame["id"][0])
+
+```
+
+The same keywords work on `to_pandas`, `to_polars`, `to_arrow`,
+`to_geoparquet` and `gm.explore`. They apply to one export. Omit them to
+keep imported names or use the defaults `geometry` and `id`. `id_column=`
+renames an existing ID column; it never promotes a property to an ID.
+
+- Read [GeoJSON](../ecosystem/text-formats.md#geojson) with
+  [`gm.from_geojson`][gometry.from_geojson]. Write WGS 84 longitude and latitude with
+  [`Feature.to_geojson()`][gometry.Feature.to_geojson] or
+  [`Features.to_geojson()`][gometry.Features.to_geojson].
+- Use [`__geo_interface__`](../ecosystem/text-formats.md#features__geo_interface__)
+  to pass literal Planar coordinates, properties and IDs to another Python library.
+  This also works for projected or pixel coordinates. It does not carry a CRS.
 - [Arrow & GeoParquet](../ecosystem/arrow.md#feature-tables) exchange typed
   columns through [`Features.to_arrow`][gometry.Features.to_arrow],
   [`Features.to_geoparquet`][gometry.Features.to_geoparquet],

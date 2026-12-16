@@ -6,7 +6,7 @@
 
 use super::affine::longitude::NATIVE_LONGITUDE_LIMIT;
 use super::linear::{
-    GEOCENTRIC_CARTESIAN, GEOCENTRIC_LATITUDE, LinearRun, NativeInputAxis, OVER, RADIANS,
+    DEGREES, GEOCENTRIC_CARTESIAN, GEOCENTRIC_LATITUDE, LinearRun, NativeInputAxis, OVER, RADIANS,
     SKIP_FINALIZE, SKIP_PREPARE, WHATEVER,
 };
 use super::path::clip_source_cover;
@@ -18,9 +18,13 @@ use crate::crs::{
 };
 use crate::error::{ErrorKind, Result};
 use crate::geographic::{GeodeticPole, GeographicFrame};
-use crate::geometry::TopologyDomain;
 use crate::geometry::interval::Interval;
+use crate::geometry::{Bounds, TopologyDomain};
 
+mod inverse;
+pub(crate) use inverse::InverseDomain;
+pub(in crate::crs::space_transform) use inverse::InverseSurface;
+mod mercator;
 mod normal_basis;
 mod polar_plane;
 #[cfg(test)]
@@ -35,6 +39,8 @@ pub(crate) struct CoordinateSurfaceRegularity<'map, 'request> {
     request: &'map SpaceCoordinateRequest<'request>,
     receipt: Option<SelectionPolicyReceipt<'request>>,
     reversed: bool,
+    /// Physical normal-sphere reflection, not the native latitude sign.
+    reflect_z: Option<bool>,
 }
 
 impl CoordinateSurfaceRegularity<'_, '_> {
@@ -44,6 +50,21 @@ impl CoordinateSurfaceRegularity<'_, '_> {
             return Err(ErrorKind::SelectionPolicyChanged.into());
         }
         Ok(self.reversed)
+    }
+
+    /// Transport an exact native ray by signs only. A rotated normal or a
+    /// nonzero prime-meridian change cannot be inferred from this parity.
+    pub(crate) fn normal_map(&self) -> Result<Option<impl Fn([f64; 3]) -> [f64; 3]>> {
+        let reversed = self.reversed()?;
+        Ok(self.reflect_z.map(|reflect_z| {
+            move |[x, y, z]: [f64; 3]| {
+                [
+                    x,
+                    if reversed ^ reflect_z { -y } else { y },
+                    if reflect_z { -z } else { z },
+                ]
+            }
+        }))
     }
 }
 
@@ -79,11 +100,7 @@ impl<'request> SpaceCoordinateRequest<'request> {
         if program.receipt != self.selection_policy_receipt() {
             return Err(ErrorKind::SelectionPolicyChanged.into());
         }
-        Ok(result?.map(|reversed| CoordinateSurfaceRegularity {
-            request: self,
-            receipt: program.receipt,
-            reversed,
-        }))
+        result
     }
 }
 
@@ -98,7 +115,7 @@ const fn frame_reversed(frame: GeographicFrame) -> bool {
     frame.orientation().longitude_east() != frame.orientation().latitude_north()
 }
 
-impl StageProgram<'_, '_> {
+impl<'map, 'request> StageProgram<'map, 'request> {
     fn spherical_seam_is_continuous(&self) -> Result<bool> {
         let TopologyDomain::Spherical(source) = self.request.source_domain() else {
             return Ok(false);
@@ -155,7 +172,7 @@ impl StageProgram<'_, '_> {
                 .is_some())
     }
 
-    fn surface_regularity(&self) -> Result<Option<bool>> {
+    fn surface_regularity(&self) -> Result<Option<CoordinateSurfaceRegularity<'map, 'request>>> {
         let (Some(source), Some(target)) = (
             geographic(self.request.source_domain()),
             geographic(self.request.target_domain()),
@@ -208,9 +225,29 @@ impl StageProgram<'_, '_> {
                 }
             }
         }
-        Ok(run
-            .finishes(target)
-            .then_some(run.reversed ^ frame_reversed(source) ^ frame_reversed(target)))
+        let reversed = run.reversed ^ frame_reversed(source) ^ frame_reversed(target);
+        Ok(run.finishes(target).then(|| CoordinateSurfaceRegularity {
+            request: self.request,
+            receipt: self.receipt,
+            reversed,
+            // In a centered walk the latitude lane and endpoint conventions
+            // fix Z; orientation then fixes the longitude sign. Physical
+            // longitude is p_target ± (longitude − p_source), so X is fixed
+            // and Y needs only that sign exactly when the primes cancel.
+            reflect_z: run.latitude_reversed.and_then(|latitude| {
+                let z = latitude
+                    ^ source.orientation().latitude_north()
+                    ^ target.orientation().latitude_north();
+                let prime = source.prime_meridian_radians();
+                let expected = if reversed ^ z { -prime } else { prime };
+                #[expect(
+                    clippy::float_cmp,
+                    reason = "only exact cancellation, including signed zeros, preserves the ray"
+                )]
+                let cancels = target.prime_meridian_radians() == expected;
+                (!run.longitude_shifted && cancels).then_some(z)
+            }),
+        }))
     }
 }
 
@@ -290,6 +327,44 @@ fn plane_walk(run: &mut LinearRun, events: NativeWalk<'_>) -> Result<bool> {
 }
 
 impl StageProgram<'_, '_> {
+    fn inverse_polar_origin(
+        &self,
+        source: Bounds,
+    ) -> Result<Option<(GeodeticPole, crate::geometry::Point)>> {
+        let Some(NativePrograms::Fixed(events)) = self.native_programs() else {
+            return Ok(None);
+        };
+        let Some((index, stage, _)) = polar_events(events).next() else {
+            return Ok(None);
+        };
+        let Some(law) = self.polar_physical_law()? else {
+            return Ok(None);
+        };
+        let Some(frame) = self.request.target_geographic_frame() else {
+            return Ok(None);
+        };
+        if self.external_motion || law.direction >= 0 || law.reversed != frame_reversed(frame) {
+            return Ok(None);
+        }
+        let input = super::linear::source_box_input(source);
+        let mut plane = LinearRun::new(input);
+        let (prefix, _) = events.split_around(index);
+        if !plane_walk(&mut plane, prefix)?
+            || !plane.prepare_kernel(stage)?
+            || !plane.native_xy_defined()
+            || !self
+                .directional_path(input, None)?
+                .is_some_and(|path| path.ordinary_success())
+        {
+            return Ok(None);
+        }
+        let Some(relation) = plane.take_affine_relation() else {
+            return Ok(None);
+        };
+        Ok(polar_plane::source_origin(&relation)?
+            .map(|[x, y]| (law.excluded, crate::geometry::Point::new_raw_xy(x, y))))
+    }
+
     /// Compose the actual single-polar physical map without selecting or executing.
     pub(super) fn polar_physical_law(&self) -> Result<Option<PolarPhysicalLaw>> {
         if self.receipt != self.request.selection_policy_receipt() {
@@ -521,6 +596,28 @@ impl AngularAxis {
     const fn uses_quantum(self, input: f64) -> bool {
         self.quantum.to_bits() == input.to_bits()
     }
+
+    /// With `force_over`, PROJ uses a plain multiply or divide instead of
+    /// pinning angular endpoints. Check the actual map of the half-turn or
+    /// pole in the declared direction; a scale near 180/π is not evidence.
+    fn conventional_quantum(self, stage: &Stage, factor: f64) -> Option<f64> {
+        let degrees = match self.kind {
+            AxisKind::Longitude => 180.0_f64,
+            AxisKind::Latitude => 90.0_f64,
+        };
+        let radians = degrees.to_radians();
+        let (input, output) = match stage.units {
+            [RADIANS, DEGREES] => (radians, degrees),
+            [DEGREES, RADIANS] => (degrees, radians),
+            _ => return None,
+        };
+        let actual = if stage.key.direction > 0 {
+            input * factor
+        } else {
+            input / factor
+        };
+        (self.uses_quantum(input) && actual.to_bits() == output.to_bits()).then_some(output)
+    }
 }
 
 /// One output lane's admitted signed input projection and native translation.
@@ -570,6 +667,8 @@ pub(super) struct AngularSurface {
     pub(super) reversed: bool,
     /// Latitude endpoint correspondence; a nonaxial rotation makes it unknown.
     latitude_reversed: Option<bool>,
+    /// A translation removes the native equatorial axis correspondence.
+    longitude_shifted: bool,
     /// Requested only by a correlated source loan; ordinary angular inspection
     /// neither allocates nor composes exact normal coefficients.
     normal_basis: Option<Result<Box<NormalBasis>>>,
@@ -589,6 +688,7 @@ impl AngularSurface {
             ],
             reversed: false,
             latitude_reversed: Some(false),
+            longitude_shifted: false,
             normal_basis: None,
         }
     }
@@ -613,6 +713,7 @@ impl AngularSurface {
             ],
             reversed: false,
             latitude_reversed: Some(false),
+            longitude_shifted: false,
             normal_basis: None,
         }
     }
@@ -647,6 +748,7 @@ impl AngularSurface {
             return false;
         }
         if offset != 0.0 {
+            self.longitude_shifted = true;
             longitude.bounds = longitude.bounds.add(Interval::exact(offset));
             let quantum = longitude.quantum;
             self.normal_basis = self.normal_basis.take().map(|basis| {
@@ -706,6 +808,9 @@ impl AngularSurface {
         }
         match (stage.key.direction > 0, stage.units[0]) {
             (_, WHATEVER) => true,
+            // PJ_IO_UNITS_DEGREES has no native wrapper arithmetic. Still
+            // require the actual angular unit operation to use degree quanta.
+            (_, DEGREES) => self.has_angular_axes([180.0, 90.0]),
             (true, RADIANS) => {
                 if !self.radian_axes() {
                     return false;
@@ -735,6 +840,7 @@ impl AngularSurface {
         }
         match (stage.key.direction > 0, stage.units[1]) {
             (_, WHATEVER) => self.finite(),
+            (_, DEGREES) => self.has_angular_axes([180.0, 90.0]) && self.finite(),
             (true, RADIANS) => {
                 self.radian_axes()
                     && matches!(stage.frame.vertical_from_metre, 1.0)
@@ -833,14 +939,19 @@ impl AngularSurface {
                     if mode == 0 && matches!(factor, 1.0) {
                         continue;
                     }
-                    if !(1..=3).contains(&mode)
-                        || mode != 3 && (!factor.is_finite() || factor <= 0.0)
-                    {
-                        return Ok(false);
-                    }
-                    // A rounded scale alone does not certify circle degree or
-                    // pole correspondence. Use the native angular quanta.
-                    let (input, output) = lane.directed_quanta(forward);
+                    let (input, output) = match mode {
+                        0 => {
+                            let Some(output) = next.conventional_quantum(stage, factor) else {
+                                return Ok(false);
+                            };
+                            (next.quantum, output)
+                        },
+                        1 | 2 if factor.is_finite() && factor > 0.0 => {
+                            lane.directed_quanta(forward)
+                        },
+                        3 => lane.directed_quanta(forward),
+                        _ => return Ok(false),
+                    };
                     if !next.uses_quantum(input) || !output.is_finite() || output <= 0.0 {
                         return Ok(false);
                     }
@@ -919,6 +1030,7 @@ impl AngularSurface {
                 }
             }
             if offset != 0.0 {
+                self.longitude_shifted = true;
                 axis.bounds = axis.bounds.add(Interval::exact(offset));
             }
             self.normal_basis = self.normal_basis.take().map(|basis| {

@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
 
 use crate::check_python_signals;
-use crate::py::arrow::{ArrowSourceContext, NativeArrowAccumulator, arrow_import_error};
+use crate::py::arrow::{ArrowSourceContext, NativeArrowAccumulator};
 use crate::py::arrow_c::{
     ArrowArrayStream, ArrowReleaseGuard, ArrowSchema, MovedArrowShell, NativeArrowClassification,
     admit_and_classify_raw_schema, admitted, empty_array, ffi, native_arrow_batch_from_capsules,
@@ -23,9 +23,7 @@ pub(crate) fn geometries_from_arrow_c(
 ) -> PyResult<Option<Py<PyAny>>> {
     // Pure C export has only its exported schema; do not inspect wrapper
     // objects or globals to invent field/type conflicts.
-    if let Some(export_array) =
-        value.getattr_opt(pyo3::intern!(py, "__arrow_c_array__"))?
-    {
+    if let Some(export_array) = value.getattr_opt(pyo3::intern!(py, "__arrow_c_array__"))? {
         let capsules = export_array.call1((py.None(),))?;
         let tuple = capsules.cast::<PyTuple>()?;
         if tuple.len() != 2 {
@@ -44,9 +42,7 @@ pub(crate) fn geometries_from_arrow_c(
         )
         .map(Some);
     }
-    if let Some(export_stream) =
-        value.getattr_opt(pyo3::intern!(py, "__arrow_c_stream__"))?
-    {
+    if let Some(export_stream) = value.getattr_opt(pyo3::intern!(py, "__arrow_c_stream__"))? {
         let capsule = export_stream.call1((py.None(),))?;
         let stream = admitted::take_arrow_capsule::<ArrowArrayStream>(&capsule)?;
         return import_moved_stream(py, stream, context, namespace);
@@ -62,12 +58,10 @@ pub(crate) fn geometries_from_native_capsules_classified(
     namespace: Option<InputNamespace>,
 ) -> PyResult<Py<PyAny>> {
     let (batch, classification) = native_arrow_batch_from_capsules(schema_capsule, array_capsule)?;
-    let collect_namespace_srids = namespace.is_some();
-    let mut accumulator = NativeArrowAccumulator::new(classification, namespace);
-    py.detach(|| accumulator.push_decoded(batch.decode(collect_namespace_srids)?))
-        .map_err(arrow_import_error)?;
+    let mut accumulator = NativeArrowAccumulator::new(classification, context, namespace)?;
+    accumulator.push(py, batch)?;
     Ok(accumulator
-        .finish(py, context)?
+        .finish(py)?
         .into_pyobject(py)?
         .into_any()
         .unbind())
@@ -210,9 +204,8 @@ fn import_moved_stream(
         }
         let (admitted_schema, classified) = admit_and_classify_raw_schema(schema_guard.as_ptr())?;
         let (classification, struct_child) = NativeArrowClassification::from_schema(classified);
-        let collect_namespace_srids = namespace.is_some();
         let layout = classification.layout();
-        let mut accumulator = NativeArrowAccumulator::new(classification, namespace);
+        let mut accumulator = NativeArrowAccumulator::new(classification, context, namespace)?;
         let mut batch_index: usize = 0;
 
         loop {
@@ -242,13 +235,12 @@ fn import_moved_stream(
                 layout,
                 struct_child,
             )?;
-            py.detach(|| accumulator.push_decoded(batch.decode(collect_namespace_srids)?))
-                .map_err(arrow_import_error)?;
+            accumulator.push(py, batch)?;
             batch_index = batch_index.wrapping_add(1);
         }
         Ok(Some(
             accumulator
-                .finish(py, context)?
+                .finish(py)?
                 .into_pyobject(py)?
                 .into_any()
                 .unbind(),

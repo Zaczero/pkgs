@@ -1,11 +1,10 @@
 //! Provider-independent immutable Arrow values and their capsule ownership.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
+use arrow_buffer::Buffer;
 use arrow_data::ArrayData;
-use arrow_data::transform::MutableArrayData;
 use arrow_schema::ffi::Flags;
 use arrow_schema::{ArrowError, DataType, UnionMode};
 use pyo3::IntoPyObjectExt as _;
@@ -16,7 +15,6 @@ use pyo3::types::{PyCapsule, PyTuple};
 
 use super::admitted::{AdmittedArrowSchema, AdmittedDictionary};
 use super::{ArrowArray, ArrowSchema};
-use crate::py::arrow::arrow_import_error;
 use crate::py::errors::GeometryError;
 use crate::py::support::gometry_lib_module;
 
@@ -97,32 +95,6 @@ pub(super) fn export_schema(
     Ok(exported)
 }
 
-pub(super) fn snapshot(data: &ArrayData) -> Result<ArrayData, ArrowError> {
-    if data.offset() != 0 {
-        return compact(data);
-    }
-    let nulls = data.nulls().map(|nulls| {
-        let bits = nulls.inner();
-        NullBuffer::new(BooleanBuffer::new(
-            Buffer::from_slice_ref(bits.values()),
-            bits.offset(),
-            bits.len(),
-        ))
-    });
-    ArrayData::builder(data.data_type().clone())
-        .len(data.len())
-        .offset(data.offset())
-        .nulls(nulls)
-        .buffers(data.buffers().iter().map(Buffer::from_slice_ref).collect())
-        .child_data(
-            data.child_data()
-                .iter()
-                .map(snapshot)
-                .collect::<Result<Vec<_>, _>>()?,
-        )
-        .build()
-}
-
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "only fixed-size lists and sparse unions need child-window normalization"
@@ -166,13 +138,6 @@ pub(super) fn normalize_offset(data: &ArrayData) -> Result<ArrayData, ArrowError
     }
 }
 
-pub(super) fn compact(data: &ArrayData) -> Result<ArrayData, ArrowError> {
-    let normalized = normalize_offset(data)?;
-    let mut output = MutableArrayData::try_new(vec![&normalized], true, data.len())?;
-    output.try_extend(0, 0, data.len())?;
-    snapshot(&output.freeze())
-}
-
 #[pyclass(name = "_ArrowArray", module = "gometry._lib", frozen, immutable_type)]
 pub(crate) struct OwnedArrowArray {
     pub(super) schema: Arc<AdmittedArrowSchema>,
@@ -191,6 +156,7 @@ impl OwnedArrowArray {
                 flags: Flags::NULLABLE.bits(),
                 dictionary: AdmittedDictionary::Absent,
                 children: Arc::default(),
+                repeated_child: OnceLock::new(),
             }),
             data: data.into_data(),
         }
@@ -299,12 +265,11 @@ impl ArrowValue {
     /// ------
     /// GeometryError
     ///     If a temporal value cannot be represented exactly in Python.
+    /// TypeError
+    ///     If the type has no exact Python representation, such as a struct
+    ///     with repeated field names. Use ``pa.array(value)`` to keep the fields
+    ///     in order with PyArrow.
     fn as_py(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        if let Some((kind, value, timezone, unit)) =
-            super::attribute_values::temporal_parts(&self.data, 0)
-        {
-            return super::attribute_values::temporal_as_py(py, kind, value, timezone, unit);
-        }
         super::attribute_values::cell(py, &self.data, &self.schema, 0, false)
     }
 
@@ -327,10 +292,10 @@ impl ArrowValue {
                     .len(1)
                     .buffers(vec![Buffer::from_slice_ref([raw])])
                     .build()
+                    .map_err(|error| arrow_error(&error))?
             } else {
-                compact(&value.data)
-            }
-            .map_err(|error| arrow_error(&error))?;
+                super::column::scalar_window(&value.data, 0, true)?
+            };
             Python::attach(|py| {
                 Py::new(py, Self {
                     schema: Arc::clone(&value.schema),
@@ -385,7 +350,7 @@ fn arrow_value(
     }
     Py::new(py, ArrowValue {
         schema: Arc::clone(&array.schema),
-        data: array.data.slice(index, 1),
+        data: super::column::scalar_window(&array.data, index, false)?,
     })
 }
 
@@ -439,8 +404,7 @@ pub(crate) fn snapshot_arrow_array_data_from_callable(
     let data_type = DataType::try_from(&export_schema(&admitted, false)?)
         .map_err(|error| arrow_error(&error))?;
     // SAFETY: the moved shell keeps all producer buffers live and quiescent.
-    let data = unsafe { super::snapshot_admission::snapshot_array(array.as_ptr(), &data_type) }
-        .map_err(arrow_import_error)?;
+    let data = unsafe { super::snapshot_admission::snapshot_array(array.as_ptr(), &data_type) }?;
     drop(array);
     drop(schema);
     Ok((Arc::new(admitted), data))
@@ -485,6 +449,7 @@ mod tests {
             flags: 2,
             dictionary: AdmittedDictionary::Absent,
             children: Arc::new(Vec::new()),
+            repeated_child: OnceLock::new(),
         }
     }
 
@@ -545,7 +510,17 @@ mod tests {
         .child_data(vec![values])
         .build()
         .expect("dictionary");
-        let owned = snapshot(&source.slice(1, 2)).expect("snapshot");
+        let exported = FFI_ArrowArray::new(&source.slice(1, 2));
+        // SAFETY: this Arrow C export owns the immutable dictionary and codes
+        // built above. Its schema has one primitive key and one UTF-8 child.
+        let owned = unsafe {
+            super::super::snapshot_admission::snapshot_array(
+                std::ptr::from_ref(&exported).cast(),
+                source.data_type(),
+            )
+        }
+        .expect("snapshot");
+        drop(exported);
         assert_ne!(
             source.buffer::<i8>(0).as_ptr(),
             owned.buffer::<i8>(0).as_ptr()

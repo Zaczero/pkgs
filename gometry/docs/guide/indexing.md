@@ -163,6 +163,53 @@ assert index.query(alias, predicate="intersects").tolist() == [0]
 The Chart bounding-box search reaches the pole's alternate longitude spelling,
 and the exact predicate confirms that both spellings identify the same point.
 
+### Filter database or file partitions
+
+If the data is in memory, use [`SpatialIndex.query`][gometry.SpatialIndex.query]
+directly. If you have to choose which files or row groups to read first, store
+[`page.total_index_windows`][gometry.GeometryArray.total_index_windows] for each
+physical page. A page may contain several grid keys, or none. Summarize the
+**actual stored geometries** after any rounding, not the cells they fall in.
+
+At query time, compare [`area.index_windows`][gometry.Geometry.index_windows]
+with those stored windows in the same `Space`. Each window is an ordinary
+`(minx, miny, maxx, maxy)` rectangle, even across the antimeridian. A page
+can have two windows, so keep it if **any** pair overlaps, including edges.
+Read each selected page once and check its actual rows:
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+chart = gm.Space(crs=4326, model='chart')
+pages = [
+    gm.points([179, -179], [20, 23], space=chart),
+    gm.points([0, 1], [20, 21], space=chart),
+]
+stored = [page.total_index_windows for page in pages]
+area = gm.box(178, 19, -178, 21, space=chart)
+query = area.index_windows
+
+for i, windows in enumerate(stored):
+    if any(x0 <= r and x1 >= l and y0 <= t and y1 >= b
+           for x0, y0, x1, y1 in windows for l, b, r, t in query):
+        page = pages[i]  # Read this page from storage.
+        print('page:', i, 'covered:', gm.covers(area, page).tolist())
+```
+
+Only page 0 is read. Its first point is covered, the second is not. In SQL,
+use the same four inclusive comparisons and select distinct **page IDs**,
+not distinct feature IDs. Preserve duplicate rows when refining.
+
+- Store the Space, including epoch, and tie summaries to a data snapshot.
+  Recompute on replacement or append. Scan pages with absent, incomplete
+  or stale summaries. A known `()` means only empty or missing rows.
+- Use these windows on **both** sides, not raw coordinate extrema. They
+  account for curved edges, seam aliases and the full longitude range at
+  a pole. Keep binary64 endpoints or round outwards.
+- This filter is for topological contact, not proximity or disjointness.
+  For distances, use [`candidates`][gometry.SpatialIndex.candidates] with
+  `distance=` or [`query`][gometry.SpatialIndex.query] with `predicate='dwithin'`.
+
 ## Predicates
 
 `query` accepts any of the standard spatial predicates via
@@ -274,6 +321,10 @@ selected regions in the shared Space. Conservative model-aware bounds may prune
 candidates; refined distances determine the returned order.
 
 - `max_distance=` caps the search radius.
+- `ties=True` includes every match at the k-th computed distance. For example,
+  a Cartesian point query returns both directions of a two-way street when the
+  two nearest lines have exactly reversed coordinates. Nearby distances are
+  not grouped by a tolerance.
 - `return_distance=True` returns `(indices, distances)` for a scalar query or
   `(matches, distances)` for an array query; scalar `indices` is a writable
   `int64` NumPy array, array `matches` is CSR [`ListArray`][gometry.ListArray], and `distances` is a
@@ -297,6 +348,56 @@ for i, station in enumerate(list(stations)):
 
 The top-level function [`gm.nearest(geometry, values, k=..., unit=...)`][gometry.nearest] builds an
 index for one-shot queries.
+
+### Keep both directions of the nearest street
+
+A stop can match two directed edges or none within the search radius.
+Use `matches.to_pairs()` to get the original stop and edge positions for
+each distance. Zipping the distances with the input stops would mislabel them.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+# Local planar coordinates in meters
+street = [(0, 0), (40, 0)]
+edges = [gm.LineString(street), gm.LineString(street[::-1])]
+edge_ids = [(17, 42, 0), (42, 17, 0)]  # (u, v, key)
+stops = gm.points([5, 10, 30], [8, 3, 1])
+matches, meters = gm.nearest(
+    stops, edges, metric="cartesian", max_distance=3,
+    ties=True, return_distance=True,
+)
+i, j = matches.to_pairs()
+for stop, edge, distance in zip(i, j, meters, strict=True):
+    print(f"stop {stop} → {edge_ids[edge]}: {distance} m")
+```
+
+Stop 0 has no match; stop 1 is exactly at the inclusive radius. The cutoff
+and ties here use computed binary64 distances, not rounded display values.
+Distance alone cannot decide which direction a rider needs.
+
+Start from an OSMnx graph `G` and a GeoPandas point GeoSeries `stops`
+in the same projected CRS with meter units. Cartesian
+distances on longitude and latitude would be in degrees. Store each edge's
+full `(u, v, key)` tuple from the MultiIndex to distinguish parallel edges:
+
+```python title="partial: match projected stops to OSMnx edges"
+import gometry as gm
+import osmnx as ox
+import pandas as pd
+
+roads = ox.graph_to_gdfs(G, nodes=False)
+matches, meters = gm.nearest(
+    gm.from_geopandas(stops), gm.from_geopandas(roads.geometry),
+    metric="cartesian", max_distance=3, ties=True, return_distance=True,
+)
+i, j = matches.to_pairs()
+result = pd.DataFrame({
+    "stop": stops.index.take(i),
+    "edge": roads.index.take(j).to_list(),
+    "meters": meters,
+})
+```
 
 ## Measure candidate selectivity
 
@@ -362,6 +463,35 @@ the threshold result.
     approach O(N·M). Vectorized predicates reject mismatched non-scalar lengths;
     `join` returns the many-to-many result.
 
+### Find neighboring polygons once per pair
+
+For a polygon coverage, [`self_join`][gometry.SpatialIndex.self_join] with
+`touches` counts both shared corners and shared borders (queen adjacency).
+To require a shared border (rook adjacency), filter envelope candidates with
+the DE-9IM pattern for disjoint interiors and a one-dimensional boundary
+intersection. `query` would already test `intersects` by default.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+cells = gm.GeometryArray([
+    gm.box(0, 0, 1, 1), gm.box(1, 0, 2, 1), gm.box(1, 1, 2, 2),
+])
+idx = gm.SpatialIndex(cells)
+left, right = idx.self_join(predicate="touches")
+print("queen:", list(zip(left.tolist(), right.tolist(), strict=True)))
+
+i, j = idx.candidates(cells).to_pairs()
+once = i < j
+i, j = i[once], j[once]
+border = gm.relate_pattern(cells[i], cells[j], "F***1****")
+print("rook:", list(zip(i[border].tolist(), j[border].tolist(), strict=True)))
+```
+
+Cells 0 and 2 meet only at a corner. Neither rule accepts overlapping
+interiors, even if vertices coincide. For a directed neighbor list, include
+each pair in both orders and keep the original rows to identify isolates.
+
 ## Insert and remove
 
 An index is mutable, and its integer handles identify live rows. Lookup and
@@ -375,9 +505,11 @@ and [`remove`][gometry.SpatialIndex.remove] removes a row by
 handle. Queries include inserted rows and exclude removed ones without
 renumbering the remaining handles.
 
-Batch insertion rejects empty geometries and GeometryArrays containing missing
-rows. It validates the complete input and frame before changing the index, so
-input-validation errors leave its rows and frame unchanged.
+Batch insertion rejects missing rows and empty geometries. Every row must match
+the index's exact Space, including the model even for points. An iterator stops
+at the first invalid row. A rejected input adds no rows, consumes no handles and
+leaves the index's Space unchanged. An empty column's declared Space must match
+a bound index, but inserting it into a fresh index leaves that index unbound.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -406,7 +538,7 @@ as [WKB or EWKB](../ecosystem/text-formats.md) and construct a new index.
 ## See also
 
 - [Predicates](predicates.md) — the exact relationships [`query`][gometry.SpatialIndex.query] refines with.
-- [Discrete grids](grids.md) — cell coverages as another candidate layer.
+- [Discrete grids](grids.md) — cell assignment, geometric coverage and partitioning.
 - [Arrays & performance](arrays.md) — array query → [`ListArray`][gometry.ListArray], vectorized refine.
 - [API: SpatialIndex][gometry.SpatialIndex] ·
   [SpatialIndex.candidates][gometry.SpatialIndex.candidates] ·

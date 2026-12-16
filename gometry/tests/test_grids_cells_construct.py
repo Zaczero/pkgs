@@ -1134,6 +1134,19 @@ def test_geohash_numpy_docstrings_describe_its_object_identity() -> None:
     assert 'Geohash' in token_doc and 'public string identity' in token_doc
 
 
+def test_numeric_cell_numpy_dtype_follows_selected_rows() -> None:
+    for cell in (gm.H3Cell(1, 1, resolution=5), gm.S2Cell('30a4'), gm.Tile('132200')):
+        rows = gm.CellArray([cell, None])
+        for result in (rows.to_numpy(), np.asarray(rows)):
+            assert result.dtype == np.dtype(object)
+            assert result.tolist() == [cell, None]
+        with pytest.raises(gm.GeometryError, match='masked'):
+            np.asarray(rows, dtype=np.uint64)
+        for selected in (rows[:1].to_numpy(), np.asarray(rows[:1])):
+            assert selected.dtype == np.dtype(np.uint64)
+            assert selected.tolist() == [cell.id]
+
+
 def test_cell_array_set_algebra_and_operators_across_all_grids() -> None:
     cells = [
         gm.H3Cell(21.0, 52.0, resolution=5),

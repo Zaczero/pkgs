@@ -6,12 +6,13 @@ use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 
+use crate::collections::try_hash_set_with_capacity;
 use crate::geometry::space::GeometryModel;
 use crate::py::arrow::WkbOffsetWidth;
 use crate::py::arrow_c::import::schema_metadata_pairs_owned;
@@ -256,6 +257,8 @@ pub(crate) struct AdmittedArrowSchema {
         reason = "the sharing handle must remain Arc<Vec<T>> so capacity stays part of heap accounting"
     )]
     pub(crate) children: Arc<Vec<Self>>,
+    /// Derived only when projecting a struct cell into a Python mapping.
+    pub(super) repeated_child: OnceLock<Option<usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -391,6 +394,7 @@ impl AdmittedArrowSchema {
                 AdmittedDictionary::Unselected
             },
             children: arc_from_vec(children),
+            repeated_child: OnceLock::new(),
         })
     }
 
@@ -468,7 +472,24 @@ impl AdmittedArrowSchema {
             flags: schema.flags,
             dictionary,
             children: arc_from_vec(children),
+            repeated_child: OnceLock::new(),
         })
+    }
+
+    pub(super) fn repeated_child_name(&self) -> PyResult<Option<&str>> {
+        if self.children.len() < 2 {
+            return Ok(None);
+        }
+        let repeated = self.repeated_child.get_or_try_init(|| -> PyResult<_> {
+            let mut names = try_hash_set_with_capacity(self.children.len())?;
+            Ok(self
+                .children
+                .iter()
+                .position(|field| !names.insert(field.name())))
+        })?;
+        Ok(repeated
+            .and_then(|index| self.children.get(index))
+            .map(Self::name))
     }
 
     pub(crate) fn format(&self) -> &str {
@@ -625,7 +646,7 @@ fn classify_stream_geometry_schema_admitted(
     classify_admitted_geometry_array(schema)
 }
 
-fn classify_admitted_geometry_array(
+pub(super) fn classify_admitted_geometry_array(
     schema: &AdmittedArrowSchema,
 ) -> PyResult<ClassifiedGeometrySchema> {
     if schema.has_dictionary() {

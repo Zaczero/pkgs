@@ -1,9 +1,45 @@
 //! Explicit optional-framework boundaries for `GeometryArray`.
 
 use crate::array::{
-    Bound, Py, PyAny, PyAnyMethods as _, PyDict, PyDictMethods as _, PyGeometryArray, PyResult,
-    Python, pymethods,
+    Bound, GeometryError, Py, PyAny, PyAnyMethods as _, PyDict, PyDictMethods as _,
+    PyGeometryArray, PyResult, Python, pymethods,
 };
+use crate::error::BatchError;
+use crate::geometry::storage::GeometryArrayStorage;
+use crate::geometry::{CoordinateAxes, GeometryErrorKind, Shape, SharedShapeOwners};
+use crate::py::arrow;
+
+/// GEOS derives multipart axes from members. Zero members differs from
+/// members that are all empty: the latter still carry their declared axes.
+fn check_geopandas_shape(
+    shape: &Shape,
+    row: usize,
+    owners: &mut SharedShapeOwners,
+) -> PyResult<()> {
+    if let Shape::GeometryCollection(parts) = shape {
+        if owners.first_collection(parts.as_slice(), parts.members_are_shared()) {
+            for part in parts {
+                check_geopandas_shape(part, row, owners)?;
+            }
+        }
+    } else if let Some(kind) = shape.extended_kind() {
+        return Err(BatchError::from((
+            row,
+            GeometryErrorKind::curve_or_surface("to_geopandas", kind),
+        ))
+        .into());
+    } else if let Shape::Empty(kind, axes) = shape
+        && *axes != CoordinateAxes::XY
+        && shape.part_count() == 0
+    {
+        return Err(GeometryError::new_err(format!(
+            "to_geopandas: GEOS cannot preserve {} axes on an empty {} at array row {row}; use to_wkb() instead",
+            axes.as_str(),
+            kind.geometry_type()
+        )));
+    }
+    Ok(())
+}
 
 #[pymethods]
 impl PyGeometryArray {
@@ -12,7 +48,9 @@ impl PyGeometryArray {
     /// Parameters
     /// ----------
     /// index : sequence or pandas.Index, optional
-    ///     Forwarded to ``pandas.Series``.
+    ///     One label per row, assigned in order. A pandas Index retains its
+    ///     dtype and names. Other sequences preserve labels without inferring
+    ///     a common numeric type.
     /// name : hashable, optional
     ///     Series name.
     ///
@@ -115,6 +153,14 @@ impl PyGeometryArray {
 
     /// Convert this array to a GeoPandas GeoSeries through vectorized WKB.
     ///
+    /// Parameters
+    /// ----------
+    /// index : sequence or pandas.Index, optional
+    ///     One label per row in array order. Defaults to a RangeIndex.
+    ///     Use ``index=frame.index`` when assigning back to the same rows.
+    /// name : hashable, optional
+    ///     Name of the GeoSeries.
+    ///
     /// Returns
     /// -------
     /// object
@@ -125,6 +171,7 @@ impl PyGeometryArray {
     /// GeometryError
     ///     If this array does not have Planar Space; GeoPandas cannot retain
     ///     gometry's spherical or chart curves and selected global regions.
+    ///     Also raised if Shapely cannot retain the declared coordinate axes.
     /// ModuleNotFoundError
     ///     If GeoPandas is not installed.
     ///
@@ -133,12 +180,26 @@ impl PyGeometryArray {
     /// >>> import gometry as gm
     /// >>> type(gm.GeometryArray([gm.Point(1, 2, space=gm.Space(crs=4326))]).to_geopandas()).__name__
     /// 'GeoSeries'
-    pub fn to_geopandas(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.reject_curves("to_geopandas")?;
+    #[pyo3(signature = (*, index = None, name = None), text_signature = "($self, *, index=None, name=None)")]
+    pub fn to_geopandas(
+        &self,
+        py: Python<'_>,
+        index: Option<&Bound<'_, PyAny>>,
+        name: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        // Packed storage contains only points, lines and polygons.
+        if matches!(self.storage(), GeometryArrayStorage::Mixed(_)) {
+            let mut owners = SharedShapeOwners::for_collections();
+            for row in self.row_operation().present_rows() {
+                row.row().try_with_shape(|shape| {
+                    check_geopandas_shape(shape, row.logical(), &mut owners)
+                })?;
+            }
+        }
         let module = py.import("gometry._geopandas")?;
         Ok(module
             .getattr(pyo3::intern!(py, "_to_geoseries"))?
-            .call1((self.clone(),))?
+            .call1((self.clone(), index, name))?
             .unbind())
     }
 
@@ -152,6 +213,9 @@ impl PyGeometryArray {
     /// attributes : pyarrow.Table or mapping, optional
     ///     Per-row attribute columns written beside the geometry column
     ///     (lengths must match).
+    /// geometry : str or None, optional
+    ///     Output column name (default ``'geometry'``). Choose a different
+    ///     name if an attribute already uses it.
     /// encoding : str, default "wkb"
     ///     ``'wkb'`` (portable default) and ``'geoarrow'`` (separated coordinates
     ///     for homogeneous arrays) write GeoParquet 1.1 with a bbox covering.
@@ -162,6 +226,8 @@ impl PyGeometryArray {
     ///     of identical source-point incidence.
     /// kwargs : mapping, optional
     ///     Additional options forwarded to ``pyarrow.parquet.write_table``.
+    ///     The writer rejects ``store_schema=False`` because it drops metadata
+    ///     and ``flavor='spark'`` if it would rename fields referenced by metadata.
     ///
     /// Raises
     /// ------
@@ -179,24 +245,15 @@ impl PyGeometryArray {
     /// >>> gm.GeometryArray([gm.Point(1, 2, space=gm.Space(crs=4326))]).to_geoparquet(path)
     /// >>> os.path.getsize(path) > 0
     /// True
-    #[pyo3(signature = (path, *, attributes = None, encoding = "wkb", **kwargs))]
+    #[pyo3(signature = (path, *, attributes = None, geometry = None, encoding = "wkb", **kwargs))]
     pub fn to_geoparquet(
-        &self,
-        py: Python<'_>,
+        slf: &Bound<'_, Self>,
         path: &Bound<'_, PyAny>,
         attributes: Option<&Bound<'_, PyAny>>,
+        geometry: Option<&str>,
         encoding: &str,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
-        let forwarded = match kwargs {
-            Some(existing) => existing.copy()?,
-            None => PyDict::new(py),
-        };
-        forwarded.set_item("attributes", attributes)?;
-        forwarded.set_item("encoding", encoding)?;
-        py.import("gometry._geoparquet")?
-            .getattr(pyo3::intern!(py, "to_geoparquet"))?
-            .call((self.clone(), path), Some(&forwarded))?;
-        Ok(())
+        arrow::to_geoparquet(slf.as_any(), path, attributes, geometry, encoding, kwargs)
     }
 }

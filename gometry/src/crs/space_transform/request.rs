@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 
+use super::stages::{InverseDomain, InverseSurface};
 use super::{SourceCoordinateSheet, SpaceCoordinateTransform, missing_physical_z};
 use crate::crs::in_core::bounds::{PreparedFixed, ProjectionImage, raw_mercator};
 use crate::crs::in_core::raw_web_mercator_longitude_cell;
@@ -24,12 +25,27 @@ use crate::geometry::space::Space;
 use crate::geometry::storage::{ArrayRows, ShapeRow};
 use crate::geometry::{Bounds, MOrdinate, Point, Shape, TopologyDomain, ZOrdinate};
 
+mod mercator;
+pub(super) use mercator::MercatorCut;
+
+/// A conversion opens at most one sheet of its actual held operation.
+/// No cut survives a change of selection policy.
+enum ProjectionCut {
+    Geographic {
+        frame: crate::geographic::GeographicFrame,
+        center: f64,
+        inverse: InverseSurface,
+    },
+    Mercator(MercatorCut),
+}
+
 /// One coordinate owner with invocation-scoped, exclusive native execution.
 ///
 /// The optional backend is absent only for an unreferenced coordinate identity.
 /// This type cannot outlive `SpaceCoordinateTransform::with_request`.
 pub(crate) struct SpaceCoordinateRequest<'scope> {
     owner: &'scope SpaceCoordinateTransform,
+    projection_cut: RefCell<Option<ProjectionCut>>,
     request: Option<RefCell<TransformRequest<'scope>>>,
     /// Present only while the geometry controller owns provisional admission.
     selection: Cell<Option<SelectionPolicyReceipt<'scope>>>,
@@ -184,6 +200,58 @@ impl SpaceCoordinateTransform {
             .map_err(|failure| failure.error)
     }
 
+    /// Keep a projected inverse on the selected executor even where canonical
+    /// longitude is discontinuous. Draw on the physical chart first and lend
+    /// a same-frame identity for opening it. A polar inverse has an intrinsic
+    /// cut even with `force_over`, centred on its own central meridian.
+    pub(crate) fn with_shape_request<T>(
+        &self,
+        whole: Option<&Shape>,
+        mut run: impl for<'scope> FnMut(&SpaceCoordinateRequest<'scope>, Option<Self>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_request(|request| {
+            request.with_stable_selection(|| {
+                request.projection_cut.take();
+                let Some(shape) = whole else {
+                    return run(request, None);
+                };
+                if let Some(cut) = request.forward_mercator_cut(shape)? {
+                    request
+                        .projection_cut
+                        .replace(Some(ProjectionCut::Mercator(cut)));
+                } else if matches!(self.target_domain(), TopologyDomain::Cartesian)
+                    && let Some(operation) = &self.operation
+                    && let Some(frame) = operation.target_geographic_frame()
+                    && operation.source_geographic_frame().is_none()
+                    && let Some(bounds) = shape.bounds()
+                    && request.coordinate_box_regularity(bounds)?.is_none()
+                    && let Some(inverse) = request.inverse_surface(bounds)?
+                    && let Some(center) = request.longitude_cut(inverse.domain, operation)?
+                {
+                    request
+                        .projection_cut
+                        .replace(Some(ProjectionCut::Geographic {
+                            frame,
+                            center,
+                            inverse,
+                        }));
+                    let chart = super::Space::restored(
+                        self.target.frame().clone(),
+                        super::GeometryModel::Chart,
+                    );
+                    let opening = Self::new_at(
+                        &chart,
+                        self.target.clone(),
+                        crate::crs::TransformOptions::default(),
+                        std::sync::Arc::clone(operation.runtime_state()),
+                    )?;
+                    return run(request, Some(opening));
+                }
+                run(request, None)
+            })
+        })
+    }
+
     /// Finish dependent groups together on their actual held coordinate owners.
     ///
     /// Requests retain input order, including unreferenced identities. The
@@ -206,6 +274,7 @@ impl SpaceCoordinateTransform {
                 .iter()
                 .map(|&owner| SpaceCoordinateRequest {
                     owner,
+                    projection_cut: RefCell::default(),
                     request: owner.operation.as_ref().map(|_| {
                         RefCell::new(native.next().expect("referenced owner has a held request"))
                     }),
@@ -272,6 +341,7 @@ impl SpaceCoordinateTransform {
             operation.with_request(|request| {
                 run(&SpaceCoordinateRequest {
                     owner: self,
+                    projection_cut: RefCell::default(),
                     request: Some(RefCell::new(request)),
                     selection: Cell::new(None),
                     projection_preparation: RefCell::default(),
@@ -281,6 +351,7 @@ impl SpaceCoordinateTransform {
         } else {
             run(&SpaceCoordinateRequest {
                 owner: self,
+                projection_cut: RefCell::default(),
                 request: None,
                 selection: Cell::new(None),
                 projection_preparation: RefCell::default(),
@@ -635,8 +706,82 @@ impl<'scope> SpaceCoordinateRequest<'scope> {
     }
     /// Requested target curve and point-identity domain.
     pub(crate) fn target_domain(&self) -> TopologyDomain {
-        self.owner.target_domain()
+        self.chart_cut().map_or_else(
+            || self.owner.target_domain(),
+            |(frame, _)| TopologyDomain::Chart(frame),
+        )
     }
+
+    fn chart_cut(&self) -> Option<(crate::geographic::GeographicFrame, f64)> {
+        match self.projection_cut.borrow().as_ref()? {
+            ProjectionCut::Geographic { frame, center, .. } => Some((*frame, *center)),
+            ProjectionCut::Mercator(_) => None,
+        }
+    }
+
+    /// Projected cut and original-longitude partition of a shifted Mercator.
+    pub(crate) fn shifted_mercator(&self) -> Option<MercatorCut> {
+        match self.projection_cut.borrow().as_ref()? {
+            ProjectionCut::Mercator(cut) => Some(*cut),
+            ProjectionCut::Geographic { .. } => None,
+        }
+    }
+
+    fn longitude_cut(
+        &self,
+        domain: InverseDomain,
+        operation: &TransformPlan,
+    ) -> Result<Option<f64>> {
+        if operation.computed_geographic_frame().is_some() {
+            return Ok(Some(0.0));
+        }
+        // Force-over preserves travel on an unrolled cylinder. A polar
+        // inverse still has atan2's branch, relative to its emitted origin.
+        match domain {
+            InverseDomain::Polar { origin, .. } => Ok(Some(self.map_sample_xy(origin)?.x)),
+            InverseDomain::Mercator { .. } | InverseDomain::Regional { .. } => Ok(None),
+        }
+    }
+
+    /// Use the cut's existing whole-source admission, or qualify the
+    /// supplied planar complex for a physical geographic target.
+    pub(crate) fn inverse_domain(
+        &self,
+        bounds: impl FnOnce() -> Result<Option<Bounds>>,
+    ) -> Result<Option<InverseDomain>> {
+        if let Some(ProjectionCut::Geographic { inverse, .. }) = &*self.projection_cut.borrow() {
+            return Ok(Some(inverse.domain));
+        }
+        if self.is_coordinate_identity()
+            || matches!(self.target_domain(), TopologyDomain::Cartesian)
+            || self.source_geographic_frame().is_some()
+        {
+            return Ok(None);
+        }
+        if let Some((excluded, origin)) = self.polar_inverse_reference() {
+            return Ok(Some(InverseDomain::Polar { excluded, origin }));
+        }
+        let Some(source) = bounds()? else {
+            return Ok(None);
+        };
+        Ok(self.inverse_surface(source)?.map(|inverse| inverse.domain))
+    }
+
+    pub(crate) fn inverse_partitions(
+        &self,
+        source: impl FnOnce() -> Result<[Point; 2]>,
+    ) -> Result<Vec<f64>> {
+        let borrow = self.projection_cut.borrow();
+        let Some(ProjectionCut::Geographic { inverse, .. }) = &*borrow else {
+            unreachable!("geographic cut requested")
+        };
+        inverse.partitions(self, source)
+    }
+
+    pub(crate) fn cut_center(&self) -> Option<f64> {
+        self.chart_cut().map(|(_, center)| center)
+    }
+
     /// Omitted source pole and physical orientation of the actual polar forward.
     ///
     /// Local and captured native constructors lend the same source-domain fact.
@@ -659,8 +804,7 @@ impl<'scope> SpaceCoordinateRequest<'scope> {
     pub(crate) fn polar_inverse_reference(&self) -> Option<(GeodeticPole, Point)> {
         self.owner.polar_inverse_reference()
     }
-    /// Existing inverse Mercator's source travel per conditioning interval.
-    pub(crate) fn mercator_inverse_longitude_step(&self) -> Option<f64> {
+    pub(super) fn fixed_mercator_quarter(&self) -> Option<f64> {
         self.owner.mercator_inverse_longitude_step()
     }
 
@@ -680,10 +824,19 @@ impl<'scope> SpaceCoordinateRequest<'scope> {
     /// first pass continuum admission; original records retain their independent
     /// physical-height requirement.
     pub(crate) fn map_sample_xy(&self, point: Point) -> Result<Point> {
+        if let Some(cut) = self.shifted_mercator() {
+            return cut.project(self, point, None);
+        }
         if self.is_coordinate_identity() {
             self.execute_sample(point.to_xy()).map(|(point, _)| point)
         } else {
-            self.map_sample_record(point.to_xy())
+            let mapped = self.map_sample_record(point.to_xy())?;
+            if let Some((frame, center)) = self.chart_cut() {
+                return frame
+                    .canonical_computed_point(mapped.with_xy_raw(mapped.x - center, mapped.y))
+                    .map_err(|error| crate::crs::CrsError::invalid(error.to_string()));
+            }
+            Ok(mapped)
         }
     }
 
@@ -769,10 +922,20 @@ impl<'scope> SpaceCoordinateRequest<'scope> {
     /// This is also the point/point-member path inside represented conversion;
     /// it must not call the ambient plan while its cache borrow is held.
     pub(crate) fn transform_vertices(&self, shape: &Shape) -> Result<Shape> {
+        self.transform_vertices_on_sheet(shape, self.source_coordinate_sheet())
+    }
+
+    /// A coordinate identity can still change the source longitude spelling
+    /// when a geographic point is drawn in a literal plane.
+    pub(crate) fn transform_vertices_on_sheet(
+        &self,
+        shape: &Shape,
+        sheet: SourceCoordinateSheet,
+    ) -> Result<Shape> {
         if let Some(admission) = &self.owner.identity_admission {
             admission.row(ShapeRow::Shape(shape))?;
         }
-        if self.is_coordinate_identity() {
+        if self.is_coordinate_identity() && matches!(sheet, SourceCoordinateSheet::Literal) {
             // Validate the borrowed shape through the identity executor. The
             // coordinate image is already present, including shared members.
             self.owner.admit_source_axes(ShapeRow::Shape(shape))?;
@@ -786,7 +949,7 @@ impl<'scope> SpaceCoordinateRequest<'scope> {
             return self.owner.admit_vertices(image);
         }
         let shape = self
-            .map_vertices_indexed(&[shape])
+            .map_vertices_indexed(&[shape], sheet)
             .map_err(|failure| failure.error)?
             .pop()
             .expect("one input shape has one vertex image");
@@ -801,21 +964,24 @@ impl<'scope> SpaceCoordinateRequest<'scope> {
     pub(crate) fn transform_vertices_rows(
         &self,
         source: &ArrayRows,
+        sheet: SourceCoordinateSheet,
     ) -> crate::error::BatchResult<ArrayRows> {
-        self.owner.transform_vertices_rows_in_request(source, self)
+        self.owner
+            .transform_vertices_rows_in_request(source, self, sheet)
     }
 
     /// Bulk stored-record mapping with failures in the input shape namespace.
     fn map_vertices_indexed(
         &self,
         shapes: &[&Shape],
+        sheet: SourceCoordinateSheet,
     ) -> std::result::Result<Vec<Shape>, TransformFailure> {
         if self.owner.requires_physical_z {
             for (index, shape) in shapes.iter().enumerate() {
                 if let Err(error) = self.owner.admit_source_axes(ShapeRow::Shape(shape)) {
                     if index != 0 {
                         let (prior, _) = shapes.split_at(index);
-                        self.map_vertices_indexed(prior)?;
+                        self.map_vertices_indexed(prior, sheet)?;
                     }
                     return Err(TransformFailure::at(error, index));
                 }
@@ -824,8 +990,7 @@ impl<'scope> SpaceCoordinateRequest<'scope> {
         let mut output = TransformOutputPlan::try_new(shapes)?;
         output.execute_indexed(|x, y, z| {
             for (index, longitude) in x.iter_mut().enumerate() {
-                *longitude = self
-                    .source_coordinate_sheet()
+                *longitude = sheet
                     .longitude(*longitude)
                     .map_err(|error| TransformFailure::at(error, index))?;
             }
@@ -872,6 +1037,10 @@ impl<'scope> SpaceCoordinateRequest<'scope> {
 
     /// Admit the final emitted target interpretation without native execution.
     pub(crate) fn admit_shape_output(&self, shape: Shape) -> Result<Shape> {
+        if let Some((frame, _)) = self.chart_cut() {
+            super::ReinterpretationAdmission::Chart(frame).row(ShapeRow::Shape(&shape))?;
+            return Ok(shape);
+        }
         self.owner.admit_shape_output(shape)
     }
 

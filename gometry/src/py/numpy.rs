@@ -53,7 +53,9 @@ pub(crate) fn reject_fixed_width_binary_array(
     value: &Bound<'_, PyAny>,
     hint: &str,
 ) -> PyResult<()> {
-    if PyModule::get_loaded(value.py(), pyo3::intern!(value.py(), "numpy"))?.is_none() {
+    if super::support::is_builtin_buffer(value)
+        || PyModule::get_loaded(value.py(), pyo3::intern!(value.py(), "numpy"))?.is_none()
+    {
         return Ok(());
     }
     if let Ok(array) = value.cast::<PyUntypedArray>()
@@ -154,7 +156,10 @@ pub(crate) fn requested_dtype<'py>(
     py: Python<'py>,
     dtype: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Option<Bound<'py, PyArrayDescr>>> {
-    dtype.map_or_else(|| Ok(None), |value| PyArrayDescr::from_object_opt(py, value))
+    dtype.map_or_else(
+        || Ok(None),
+        |value| PyArrayDescr::from_object_opt(py, value),
+    )
 }
 
 pub(crate) fn optional_float64_array(

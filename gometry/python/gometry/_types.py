@@ -25,7 +25,7 @@ import itertools
 import math
 import operator
 import sys
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from types import EllipsisType  # ruff: ignore[typing-only-standard-library-import] — core runtime annotations
 from typing import (
     TYPE_CHECKING,
@@ -93,7 +93,7 @@ if TYPE_CHECKING:
     )
     from pyproj.aoi import AreaOfInterest as PyprojAreaOfInterest
 
-    from gometry._lib import ArrowValue
+    from gometry._lib import ArrowValue, _ArrowColumn
 
     PyArrowArray: TypeAlias = pa.Array | pa.ExtensionArray
     PyArrowChunkedArray: TypeAlias = pa.ChunkedArray
@@ -230,10 +230,30 @@ else:
     _FeatureV_co = TypeVar('_FeatureV_co', covariant=True)
     _FeatureId_co = TypeVar('_FeatureId_co', bound=str | int | float, covariant=True)
 
+
+class SupportsArrowArray(Protocol):
+    """An object exporting Arrow C Data ``(schema, array)`` capsules."""
+
+    def __arrow_c_array__(
+        self, requested_schema: PyArrowSchemaCapsule | None = None, /
+    ) -> tuple[PyArrowCapsule, PyArrowCapsule]: ...
+
+
+class SupportsArrowStream(Protocol):
+    """An object exporting an Arrow C stream capsule."""
+
+    def __arrow_c_stream__(
+        self, requested_schema: PyArrowSchemaCapsule | None = None, /
+    ) -> PyArrowCapsule: ...
+
+
+_ArrowColumnInput: TypeAlias = SupportsArrowArray | SupportsArrowStream
+
 if TYPE_CHECKING:
     _NewFeatureG = _DefaultTypeVar(
         '_NewFeatureG', bound=Geometry | None, default=Geometry | None
     )
+    _NewFeatureV = _DefaultTypeVar('_NewFeatureV', default=object)
     _NewFeatureId = _DefaultTypeVar(
         '_NewFeatureId', bound=str | int | float, default=str | int | float
     )
@@ -273,9 +293,10 @@ if TYPE_CHECKING:
         '_FeatureScalarT', bound=_FeatureScalar, default=_FeatureScalar
     )
     _FeatureIdInput: TypeAlias = str | int | float | np.integer[Any] | np.floating[Any]
-    _FeatureIdArray: TypeAlias = np.ndarray[
-        Any, np.dtype[np.integer[Any] | np.floating[Any]]
-    ]
+    _FeatureIdArray: TypeAlias = (
+        _ArrowColumnInput
+        | np.ndarray[Any, np.dtype[np.integer[Any] | np.floating[Any]]]
+    )
     _IntArray0D: TypeAlias = np.ndarray[
         tuple[()], np.dtype[np.signedinteger[Any] | np.unsignedinteger[Any]]
     ]
@@ -288,6 +309,7 @@ if TYPE_CHECKING:
     _BoolArray1D: TypeAlias = np.ndarray[tuple[int], np.dtype[np.bool_]]
 else:
     _NewFeatureG = TypeVar('_NewFeatureG', bound=Geometry | None)
+    _NewFeatureV = TypeVar('_NewFeatureV')
     _NewFeatureId = TypeVar('_NewFeatureId', bound=str | int | float)
     _FeatureScalarT = TypeVar('_FeatureScalarT')
 
@@ -768,6 +790,21 @@ GeoJsonPosition: TypeAlias = list[float] | tuple[float, ...]
 FeatureId: TypeAlias = str | int | float | None
 
 
+def _pandas_index(index: PandasIndex | Sequence[Hashable]) -> PandasIndex:
+    """Keep existing axes intact; tuples in a label sequence are single labels."""
+    import pandas as pd
+
+    if isinstance(index, pd.Index):
+        return index
+    if isinstance(index, (str, bytes)):
+        raise TypeError('index must be a sequence of labels, not a string')
+    if isinstance(index, range):
+        return pd.RangeIndex(index)
+    # Letting pandas infer a common dtype can round distinct integer IDs to
+    # the same float whenever another label is fractional or missing.
+    return pd.Index(list(index), dtype=object, tupleize_cols=False)
+
+
 def _feature_id(value: Any) -> FeatureId:
     if value is None or type(value) in (str, int):
         return value
@@ -1061,7 +1098,11 @@ class Feature(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
 
     @property
     def __geo_interface__(self) -> GeoJsonFeature:
-        """A detached GeoJSON Feature mapping with the same limits as ``to_geojson``."""
+        """A detached Feature mapping with literal Planar XY or XYZ coordinates.
+
+        Preserves ring order and omits CRS and epoch. Properties must be JSON
+        values. Use ``to_geojson()`` for RFC 7946 bounds and ring orientation.
+        """
         from gometry._lib import _to_feature
 
         return _to_feature(self)
@@ -1156,27 +1197,6 @@ def _restore_feature_v1(
     return Feature(geometry, properties=properties, id=id)
 
 
-def _nullable_numpy_column(values: np.ma.MaskedArray) -> Iterable[Any]:
-    """Keep masked cells out of snapshots; retain the dense path when no mask is set."""
-    if values.ndim != 1:
-        raise GeometryError('masked feature columns must be one-dimensional')
-    mask = np.ma.getmask(values)
-    if not isinstance(mask, np.ndarray) or not mask.any():
-        return values.data
-    # Numeric scalars box in bulk; never visit masked payloads through Python's
-    # scalar-normalization protocol. Other dtypes retain their lossless adapters.
-    if (
-        type(values) is np.ma.MaskedArray
-        and values.dtype.kind in 'biuf'
-        and values.dtype.itemsize <= 8
-    ):
-        return values.tolist()
-    return (
-        None if missing else value
-        for value, missing in zip(values.data, mask, strict=True)
-    )
-
-
 class _MissingFeatureIds(Sequence[None]):
     """Immutable all-null logical column with no per-row allocation."""
 
@@ -1234,23 +1254,31 @@ class _MissingFeatureIds(Sequence[None]):
         return tuple, (tuple(self),)
 
 
-def _snapshot_feature_ids(ids: Iterable[Any] | None, rows: int) -> Sequence[FeatureId]:
+def _arrow_feature_ids(ids: _ArrowColumn | None, rows: int) -> Sequence[FeatureId]:
+    """Publish IDs that have passed admission at their source batch."""
     if ids is None:
         return _MissingFeatureIds(rows)
+    if len(ids) != rows:
+        raise GeometryError(
+            f'ids length {len(ids)} does not match geometries length {rows}'
+        )
+    return cast(
+        'Sequence[FeatureId]',
+        PropertyRows.from_columns({'id': ids}, rows).column('id'),
+    )
+
+
+def _snapshot_feature_ids(
+    ids: Iterable[Any] | _ArrowColumnInput | None, rows: int
+) -> Sequence[FeatureId]:
+    if ids is None:
+        return _MissingFeatureIds(rows)
+    from gometry._feature_values import feature_column
     from gometry._lib import _ArrowColumn
 
+    ids = feature_column(ids, None, rows)
     if isinstance(ids, _ArrowColumn):
-        if len(ids) != rows:
-            raise GeometryError(
-                f'ids length {len(ids)} does not match geometries length {rows}'
-            )
-        ids._validate_ids()
-        return cast(
-            'Sequence[FeatureId]',
-            PropertyRows.from_columns({'id': ids}, rows).column('id'),
-        )
-    if isinstance(ids, np.ma.MaskedArray):
-        ids = _nullable_numpy_column(ids)
+        return _arrow_feature_ids(ids, rows)
     if isinstance(ids, np.ndarray):
         array = np.asarray(ids)
         if array.ndim != 1:
@@ -1271,41 +1299,6 @@ def _snapshot_feature_ids(ids: Iterable[Any] | None, rows: int) -> Sequence[Feat
                 'Sequence[FeatureId]',
                 _snapshot_feature_columns({'id': array}, rows).column('id'),
             )
-    pa = sys.modules.get('pyarrow')
-    if pa is not None and isinstance(ids, (pa.Array, pa.ChunkedArray)):
-        arrow_ids = cast('Any', ids)
-        if len(arrow_ids) != rows:
-            raise GeometryError(
-                f'ids length {len(arrow_ids)} does not match geometries length {rows}'
-            )
-        data_type = arrow_ids.type
-        value_type = (
-            data_type.value_type if pa.types.is_dictionary(data_type) else data_type
-        )
-        if not (
-            pa.types.is_null(value_type)
-            or pa.types.is_integer(value_type)
-            or pa.types.is_floating(value_type)
-            or pa.types.is_string(value_type)
-            or pa.types.is_large_string(value_type)
-            or pa.types.is_string_view(value_type)
-        ):
-            raise TypeError('Arrow feature IDs must be strings, numbers, or null')
-        if pa.types.is_floating(value_type):
-            import pyarrow.compute as pc
-
-            values = (
-                pc.cast(arrow_ids, value_type) if value_type != data_type else arrow_ids
-            )
-            if (
-                pc.all(pc.fill_null(pc.is_finite(values), pa.scalar(True))).as_py()
-                is False
-            ):
-                raise GeometryError('numeric feature ids must be finite')
-        return cast(
-            'Sequence[FeatureId]',
-            _snapshot_feature_columns({'id': arrow_ids}, rows).column('id'),
-        )
     if isinstance(ids, (str, bytes, bytearray)) or not isinstance(ids, Iterable):
         raise TypeError('ids must be an iterable or None')
     result = tuple(
@@ -1340,24 +1333,17 @@ def _snapshot_property_rows(
 
 
 def _snapshot_feature_columns(
-    columns: Mapping[str, Iterable[Any]], rows: int
+    columns: Mapping[str, Iterable[Any] | _ArrowColumnInput], rows: int
 ) -> PropertyRows:
-    from gometry._feature_values import check_arrow_type
-    from gometry._lib import (
-        _arrow_column,
-        _ArrowColumn,
-        _snapshot_arrow_array,
-        _snapshot_feature_column,
-    )
+    from gometry._feature_values import feature_column
+    from gometry._lib import _ArrowColumn, _snapshot_feature_column
 
-    pa = sys.modules.get('pyarrow')
     owned: dict[str, Any] = {}
     summaries: dict[str, int] = {}
     for name, values in mapping_as_dict(columns).items():
         if not isinstance(name, str):
             raise TypeError('column names must be strings')
-        if isinstance(values, np.ma.MaskedArray):
-            values = _nullable_numpy_column(values)
+        values = feature_column(values, name, rows)
         if isinstance(values, (_ArrowColumn, GeometryArray)):
             if len(values) != rows:
                 raise GeometryError(
@@ -1375,23 +1361,6 @@ def _snapshot_feature_columns(
                     f'column {name!r} length {len(array)} does not match geometries length {rows}'
                 )
             owned[name] = np.frombuffer(array.tobytes(), dtype=array.dtype)
-        elif pa is not None and isinstance(values, (pa.Array, pa.ChunkedArray)):
-            arrow_values = cast('Any', values)
-            if len(arrow_values) != rows:
-                raise GeometryError(
-                    f'column {name!r} length {len(arrow_values)} does not match geometries length {rows}'
-                )
-            check_arrow_type(pa, arrow_values.type, f'columns.{name}')
-            chunks = (
-                arrow_values.chunks
-                if isinstance(arrow_values, pa.ChunkedArray)
-                else [arrow_values]
-            )
-            if not chunks:
-                chunks = [pa.array([], type=arrow_values.type)]
-            owned[name] = _arrow_column(
-                tuple(_snapshot_arrow_array(chunk) for chunk in chunks)
-            )
         else:
             if isinstance(values, (str, bytes, bytearray)) or not isinstance(
                 values, Iterable
@@ -1399,6 +1368,20 @@ def _snapshot_feature_columns(
                 raise TypeError(f'column {name!r} must be an iterable')
             owned[name], summaries[name] = _snapshot_feature_column(values, name, rows)
     return PropertyRows.from_columns(owned, rows, summaries)
+
+
+def _geometry_column(
+    values: GeometryArray[Geometry | None] | Iterable[Geometry | None],
+) -> GeometryArray[Geometry | None]:
+    """Admit a geometry column without silently discarding feature data."""
+    if isinstance(values, GeometryArray):
+        return values
+    if isinstance(values, Features):
+        raise TypeError(
+            'expected a geometry column, not Features; use Features.from_rows(rows) '
+            'to keep complete features or pass features.geometries for geometry only'
+        )
+    return GeometryArray._from_geometry_column(values)
 
 
 class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
@@ -1527,14 +1510,15 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         properties: Mapping[str, Any]
         | Iterable[Mapping[str, Any] | None]
         | None = None,
-        ids: Iterable[Any] | None = None,
+        ids: Iterable[Any] | _ArrowColumnInput | None = None,
     ) -> None:
         """Build row-aligned feature columns.
 
         Parameters
         ----------
         geometries : GeometryArray[Geometry | None] or iterable
-            One geometry or ``None`` for each input feature.
+            One geometry or ``None`` for each input feature. For complete
+            ``Feature`` rows, use ``Features.from_rows(rows)`` instead.
         properties : Mapping[str, Any] or Iterable[Mapping[str, Any] | None] or None
             A mapping or object with a callable ``keys()`` is snapshotted once
             and broadcast as one shared property row, even if its values are
@@ -1543,7 +1527,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             properties. If you have one array per property, use
             ``Features.from_columns(geometries, columns={"rank": [2, 1]})``
             for two input geometries.
-        ids : Iterable[FeatureId] or None
+        ids : Iterable[FeatureId], Arrow column or None
             One string, non-boolean integer, finite float, or ``None`` per
             geometry. ``None`` supplies one missing id per geometry.
 
@@ -1555,15 +1539,14 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         Raises
         ------
         TypeError
-            If a property input is not a mapping or row iterable, a property
-            key is not a string, or an id is not a string, non-boolean integer,
-            finite float, or ``None``.
+            If ``geometries`` contains features, a property input is not a
+            mapping or row iterable, a property key is not a string, or an id
+            is not a string, non-boolean integer, finite float, or ``None``.
         GeometryError
             If property or id rows do not match the geometry count, property
             keys repeat, or a numeric id is not finite.
         """
-        if not isinstance(geometries, GeometryArray):
-            geometries = GeometryArray(geometries)
+        geometries = _geometry_column(geometries)
         rows = len(geometries)
         property_rows = _snapshot_property_rows(properties, rows)
         id_rows = _snapshot_feature_ids(ids, rows)
@@ -1576,18 +1559,77 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         object.__setattr__(self, '_geometry_column', None)
 
     @classmethod
+    def from_rows(
+        cls, rows: Iterable[Feature[_NewFeatureG, _NewFeatureV, _NewFeatureId]]
+    ) -> Features[_NewFeatureG, _NewFeatureV, _NewFeatureId]:
+        """Build a collection from complete feature rows in iteration order.
+
+        Parameters
+        ----------
+        rows : iterable of Feature
+            Native rows, consumed once. An existing ``Features`` collection
+            is returned unchanged, including its table metadata.
+
+        Returns
+        -------
+        Features
+            Aligned geometries, properties and IDs. Individual rows do not
+            carry a table schema or a Space for missing geometries.
+
+        Raises
+        ------
+        TypeError
+            If an item is not a ``Feature``.
+        GeometryError
+            If the geometries cannot share a geometry column.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> places = gm.Features.from_rows([gm.Feature(None, id=7)])
+        >>> places[0].id
+        7
+        """
+        if isinstance(rows, Features):
+            return rows
+
+        properties: list[Mapping[str, Any] | None] = []
+        ids: list[FeatureId] = []
+
+        def geometries() -> Iterator[Geometry | None]:
+            for index, row in enumerate(rows):
+                if not isinstance(row, Feature):
+                    raise TypeError(
+                        f'Features.from_rows expected a Feature at row {index}, '
+                        f'got {type(row).__name__}'
+                    )
+                # A subclass may provide mutable or unvalidated field overrides.
+                if type(row) is not Feature:
+                    row = Feature(
+                        row.geometry, properties=cast('Any', row.properties), id=row.id
+                    )
+                properties.append(row.properties)
+                ids.append(row.id)
+                yield row.geometry
+
+        column = GeometryArray(geometries())
+        return cast(
+            'Features[_NewFeatureG, _NewFeatureV, _NewFeatureId]',
+            cls._from_normalized(column, tuple(properties), tuple(ids)),
+        )
+
+    @classmethod
     def _from_normalized(
         cls,
         geometries: GeometryArray[Geometry | None],
-        properties: Sequence[Mapping[str, Any] | None],
+        properties: tuple[Mapping[str, Any] | None, ...],
         ids: tuple[FeatureId, ...],
     ) -> Self:
-        """Finish native decoding after side-data admission and alignment."""
-        rows = len(geometries)
+        """Publish aligned feature rows with admitted IDs."""
         has_ids = any(value is not None for value in ids)
         return cls._from_property_rows(
             geometries,
-            _snapshot_property_rows(properties, rows),
+            PropertyRows.from_snapshots(properties),
             ids if has_ids else None,
             'id' if has_ids else None,
         )
@@ -1631,7 +1673,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         cls,
         geometries: GeometryArray[_NewFeatureG] | Iterable[_NewFeatureG],
         *,
-        columns: Mapping[str, Iterable[_FeatureInput]],
+        columns: Mapping[str, Iterable[_FeatureInput] | _ArrowColumnInput],
         ids: _FeatureIdArray,
     ) -> Features[_NewFeatureG, _FeatureValue, str | int | float]: ...
 
@@ -1651,7 +1693,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         cls,
         geometries: GeometryArray[_NewFeatureG] | Iterable[_NewFeatureG],
         *,
-        columns: Mapping[str, Iterable[_FeatureInput]],
+        columns: Mapping[str, Iterable[_FeatureInput] | _ArrowColumnInput],
         ids: Iterable[_NewFeatureId | None] | None = None,
     ) -> Features[_NewFeatureG, _FeatureValue, _NewFeatureId]: ...
 
@@ -1671,7 +1713,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         cls,
         geometries: GeometryArray[_NewFeatureG] | Iterable[_NewFeatureG],
         *,
-        columns: Mapping[str, Iterable[_FeatureInput]],
+        columns: Mapping[str, Iterable[_FeatureInput] | _ArrowColumnInput],
         ids: Iterable[_FeatureIdInput | None],
     ) -> Features[_NewFeatureG, _FeatureValue, str | int | float]: ...
 
@@ -1680,20 +1722,22 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         cls,
         geometries: GeometryArray[Geometry | None] | Iterable[Geometry | None],
         *,
-        columns: Mapping[str, Iterable[Any]],
-        ids: Iterable[Any] | None = None,
+        columns: Mapping[str, Iterable[Any] | _ArrowColumnInput],
+        ids: Iterable[Any] | _ArrowColumnInput | None = None,
     ) -> Any:
         """Build features from aligned named attribute columns.
 
         Parameters
         ----------
         geometries : GeometryArray or iterable
-            One geometry or ``None`` per row.
+            One geometry or ``None`` per row. Use ``Features.from_rows``
+            instead for complete features.
         columns : mapping
             Property names and equally sized value columns. Inputs are
             snapshotted so later changes cannot alter the features. Masked NumPy
-            cells in columns and IDs become ``None``.
-        ids : iterable or None
+            cells in columns and IDs become ``None``. Both accept individual
+            Arrow C arrays or streams, including chunked arrays.
+        ids : iterable, Arrow column or None
             Optional row-aligned feature IDs.
 
         Returns
@@ -1717,8 +1761,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         >>> list(features.column("rank"))
         [2, 1]
         """
-        if not isinstance(geometries, GeometryArray):
-            geometries = GeometryArray(geometries)
+        geometries = _geometry_column(geometries)
         rows = len(geometries)
         return cls._from_property_rows(
             geometries,
@@ -1780,7 +1823,16 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         return result
 
     def _retain_metadata(self, result: Features) -> Any:
-        object.__setattr__(result, '_arrow_schema', self._arrow_schema)
+        schema = self._arrow_schema
+        if (
+            self._id_column != result._id_column
+            and schema is not None
+            and not isinstance(schema, tuple)
+        ):
+            # On the first ID addition/removal retain the imported role
+            # alongside the schema. Any subsequent IDs have no source field.
+            schema = (schema, self._id_column)
+        object.__setattr__(result, '_arrow_schema', schema)
         object.__setattr__(result, '_geometry_column', self._geometry_column)
         return result
 
@@ -1792,7 +1844,8 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         Parameters
         ----------
         geometries : GeometryArray or iterable
-            Replacement geometries, with the same number of rows.
+            Replacement geometries, with the same number of rows. To use
+            another table's geometry column, pass ``other.geometries``.
 
         Returns
         -------
@@ -1801,20 +1854,21 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
 
         Raises
         ------
+        TypeError
+            If ``geometries`` contains features instead of geometries.
         GeometryError
             If ``geometries`` length does not match the feature count.
         """
-        if not isinstance(geometries, GeometryArray):
-            geometries = GeometryArray(geometries)
-        if len(geometries) != len(self):
+        column = _geometry_column(geometries)
+        if len(column) != len(self):
             raise GeometryError(
-                f'geometries length {len(geometries)} does not match feature count {len(self)}'
+                f'geometries length {len(column)} does not match feature count {len(self)}'
             )
         return cast(
             'Features[_NewFeatureG, _FeatureV_co, _FeatureId_co]',
             self._retain_metadata(
                 type(self)._from_property_rows(
-                    geometries, self._properties, self.ids, self._id_column
+                    column, self._properties, self.ids, self._id_column
                 )
             ),
         )
@@ -1834,12 +1888,12 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         self, ids: Iterable[_FeatureIdInput | None]
     ) -> Features[_FeatureG_co, _FeatureV_co, str | int | float]: ...
 
-    def with_ids(self, ids: Iterable[Any] | None) -> Any:
+    def with_ids(self, ids: Iterable[Any] | _ArrowColumnInput | None) -> Any:
         """Replace the feature IDs while retaining geometry and properties.
 
         Parameters
         ----------
-        ids : iterable or None
+        ids : iterable, Arrow column or None
             One ID or ``None`` per row, or ``None`` to clear all IDs.
 
         Returns
@@ -1873,16 +1927,19 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
 
     @overload
     def with_columns(
-        self, columns: Mapping[str, Iterable[_FeatureInput]]
+        self, columns: Mapping[str, Iterable[_FeatureInput] | _ArrowColumnInput]
     ) -> Features[_FeatureG_co, _FeatureV_co | _FeatureValue, _FeatureId_co]: ...
 
-    def with_columns(self, columns: Mapping[str, Iterable[Any]]) -> Any:
+    def with_columns(
+        self, columns: Mapping[str, Iterable[Any] | _ArrowColumnInput]
+    ) -> Any:
         """Add or replace aligned property columns.
 
         Parameters
         ----------
         columns : mapping
             Property names and value columns, each with one value per row.
+            Accepts the same inputs as ``from_columns``.
 
         Returns
         -------
@@ -2047,6 +2104,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
     def to_pandas(
         self,
         *,
+        index: PandasIndex | Sequence[Hashable] | None = None,
         geometry: str | None = None,
         id_column: str | None = None,
     ) -> PandasDataFrame:
@@ -2057,6 +2115,8 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
 
         Parameters
         ----------
+        index : sequence or pandas.Index, optional
+            One label per row in feature order. Defaults to a RangeIndex.
         geometry : str or None, default None
             Geometry column name. ``None`` retains the imported name when
             available, otherwise uses ``'geometry'``.
@@ -2079,30 +2139,13 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             If ``id_column`` is supplied when features have no ID column, or if
             the geometry or ID column name conflicts with another column.
         """
-        from gometry._feature_arrow import _property_columns
+        from gometry._feature_arrow import _export_columns
         from gometry._feature_columns import property_column
         from gometry._pandas import pd
 
-        geometry_name = self._geometry_name if geometry is None else geometry
-        if not isinstance(geometry_name, str):
-            raise TypeError('geometry must be a column name or None')
-        if id_column is not None and not isinstance(id_column, str):
-            raise TypeError('id_column must be a column name or None')
-        role_name = self._id_column if id_column is None else id_column
-        if self._id_column is None and id_column is not None:
-            raise GeometryError('features have no ID column to rename')
-
-        columns = _property_columns(self, classify=True)
-        if geometry_name in columns:
-            raise GeometryError(
-                f'geometry column {geometry_name!r} conflicts with a property'
-            )
-        if role_name is not None and (
-            role_name == geometry_name or role_name in columns
-        ):
-            raise GeometryError(
-                f'ID column {role_name!r} conflicts with another column'
-            )
+        geometry_name, role_name, columns = _export_columns(
+            self, geometry=geometry, id_column=id_column
+        )
 
         data: dict[str, Any] = {geometry_name: self.geometries.to_pandas()}
         for name, values in columns.items():
@@ -2113,6 +2156,9 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         if role_name is not None:
             data[role_name] = pd.Series(list(self.ids), dtype=object)
         frame = pd.DataFrame(data)
+        if index is not None:
+            # Constructor index= would reindex each Series by label.
+            frame.index = _pandas_index(index)
         if role_name is not None:
             frame.attrs['gometry:feature_id'] = role_name
         return frame
@@ -2158,31 +2204,14 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             If ``id_column`` is supplied when features have no ID column, if a
             column name conflicts, or if a selected region has no WKB form.
         """
-        from gometry._feature_arrow import _property_columns
+        from gometry._feature_arrow import _export_columns
         from gometry._feature_columns import property_column
         from gometry._polars import _polars, to_polars
 
         pl = _polars()
-        geometry_name = self._geometry_name if geometry is None else geometry
-        if not isinstance(geometry_name, str):
-            raise TypeError('geometry must be a column name or None')
-        if id_column is not None and not isinstance(id_column, str):
-            raise TypeError('id_column must be a column name or None')
-        role_name = self._id_column if id_column is None else id_column
-        if self._id_column is None and id_column is not None:
-            raise GeometryError('features have no ID column to rename')
-
-        columns = _property_columns(self, classify=True)
-        if geometry_name in columns:
-            raise GeometryError(
-                f'geometry column {geometry_name!r} conflicts with a property'
-            )
-        if role_name is not None and (
-            role_name == geometry_name or role_name in columns
-        ):
-            raise GeometryError(
-                f'ID column {role_name!r} conflicts with another column'
-            )
+        geometry_name, role_name, columns = _export_columns(
+            self, geometry=geometry, id_column=id_column
+        )
 
         # Pass names as mapping keys: Polars treats nameless Series in a list
         # as positional columns and would replace a real empty name with column_0.
@@ -2198,8 +2227,23 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
             series[role_name] = property_column(pl, list(self.ids), 'polars', role_name)
         return pl.DataFrame(series)
 
-    def to_geopandas(self) -> GeoPandasDataFrame:
+    def to_geopandas(
+        self,
+        *,
+        index: PandasIndex | Sequence[Hashable] | None = None,
+        geometry: str | None = None,
+        id_column: str | None = None,
+    ) -> GeoPandasDataFrame:
         """Export aligned geometries, properties, and IDs as a GeoDataFrame.
+
+        Parameters
+        ----------
+        index : sequence or pandas.Index, optional
+            One label per row in feature order. Defaults to a RangeIndex.
+        geometry : str or None, default None
+            Output geometry name. Defaults to the imported name or ``'geometry'``.
+        id_column : str or None, default None
+            Rename the existing ID column for this export only.
 
         Returns
         -------
@@ -2211,17 +2255,19 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         ModuleNotFoundError
             If geopandas is not installed.
         GeometryError
-            If a geometry column does not have Planar Space or if column names
-            conflict.
+            If a geometry column does not have Planar Space, column names
+            conflict, or there is no ID column to rename.
         """
         from gometry._geopandas import to_geopandas
 
-        return to_geopandas(self)
+        return to_geopandas(self, index=index, geometry=geometry, id_column=id_column)
 
     def to_geoparquet(
         self,
         path: str | PathLike[str] | BinaryIO | PyArrowNativeFile,
         *,
+        geometry: str | None = None,
+        id_column: str | None = None,
         encoding: Literal['wkb', 'geoarrow', 'geometry'] = 'wkb',
         **kwargs: Any,
     ) -> None:
@@ -2231,6 +2277,10 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         ----------
         path : path-like or file-like
             Destination accepted by PyArrow.
+        geometry : str or None, default None
+            Output geometry name. Defaults to the imported name or ``'geometry'``.
+        id_column : str or None, default None
+            Rename the existing ID column for this export only.
         encoding : {'wkb', 'geoarrow', 'geometry'}, default 'wkb'
             Geometry encoding.
         **kwargs
@@ -2241,11 +2291,19 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         ModuleNotFoundError
             If pyarrow is not installed.
         GeometryError
-            If encoding options or column names are invalid.
+            If encoding options or column names are invalid or there is no
+            ID column to rename.
         """
         from gometry._geoparquet import to_geoparquet
 
-        to_geoparquet(self, path, encoding=encoding, **kwargs)
+        to_geoparquet(
+            self,
+            path,
+            geometry=geometry,
+            id_column=id_column,
+            encoding=encoding,
+            **kwargs,
+        )
 
     @overload
     def __replace__(
@@ -2276,7 +2334,10 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         | Iterable[Mapping[str, _FeatureInput] | None]
         | EllipsisType
         | None = ...,
-        ids: Iterable[_FeatureIdInput | None] | EllipsisType | None = ...,
+        ids: Iterable[_FeatureIdInput | None]
+        | _ArrowColumnInput
+        | EllipsisType
+        | None = ...,
     ) -> Features[_NewFeatureG, _FeatureValue, str | int | float]: ...
 
     @overload
@@ -2288,7 +2349,10 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         | Iterable[Mapping[str, _FeatureInput] | None]
         | EllipsisType
         | None = ...,
-        ids: Iterable[_FeatureIdInput | None] | EllipsisType | None = ...,
+        ids: Iterable[_FeatureIdInput | None]
+        | _ArrowColumnInput
+        | EllipsisType
+        | None = ...,
     ) -> Features[_FeatureG_co, _FeatureValue, str | int | float]: ...
 
     def __replace__(
@@ -2302,7 +2366,7 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         | Iterable[Mapping[str, Any] | None]
         | EllipsisType
         | None = ...,
-        ids: Iterable[Any] | EllipsisType | None = ...,
+        ids: Iterable[Any] | _ArrowColumnInput | EllipsisType | None = ...,
     ) -> Any:
         """Return a new ``Features`` with the given fields replaced.
 
@@ -2310,9 +2374,9 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
         through the validating constructor, which checks row alignment and
         normalizes properties and ids.
         """
-        geometry_rows = self.geometries if geometries is ... else geometries
-        if not isinstance(geometry_rows, GeometryArray):
-            geometry_rows = GeometryArray(geometry_rows)
+        geometry_rows = (
+            self.geometries if geometries is ... else _geometry_column(geometries)
+        )
         rows = len(geometry_rows)
         if properties is ...:
             if len(self._properties) != rows:
@@ -2345,7 +2409,11 @@ class Features(Generic[_FeatureG_co, _FeatureV_co, _FeatureId_co]):
 
     @property
     def __geo_interface__(self) -> GeoJsonFeatureCollection:
-        """A detached GeoJSON FeatureCollection with the same limits as ``to_geojson``."""
+        """A detached FeatureCollection with literal Planar XY or XYZ coordinates.
+
+        Preserves ring order and omits CRS and epoch. Properties must be JSON
+        values. Use ``to_geojson()`` for RFC 7946 bounds and ring orientation.
+        """
         from gometry._lib import _to_feature_collection
 
         return _to_feature_collection(self)
@@ -2752,22 +2820,6 @@ class SupportsGeoInterface(Protocol[_GeoJsonInterfaceT_co]):
     def __geo_interface__(self) -> _GeoJsonInterfaceT_co: ...
 
 
-class SupportsArrowArray(Protocol):
-    """An object exporting Arrow C Data ``(schema, array)`` capsules."""
-
-    def __arrow_c_array__(
-        self, requested_schema: PyArrowSchemaCapsule | None = None, /
-    ) -> tuple[PyArrowCapsule, PyArrowCapsule]: ...
-
-
-class SupportsArrowStream(Protocol):
-    """An object exporting an Arrow C stream capsule."""
-
-    def __arrow_c_stream__(
-        self, requested_schema: PyArrowSchemaCapsule | None = None, /
-    ) -> PyArrowCapsule: ...
-
-
 class SupportsToWkt(Protocol):
     """An object that serializes itself to WKT — e.g. a ``gometry.CRS`` or
     ``pyproj.CRS``.
@@ -2927,7 +2979,10 @@ GeoJsonGeometry: TypeAlias = (
     | GeoJsonMultiPolygonGeometry
     | GeoJsonGeometryCollectionGeometry
 )
-"""A gometry-parseable GeoJSON geometry object (RFC 7946 §3.1).
+"""Geometry mapping shape shared by GeoJSON and ``__geo_interface__``.
+
+The type describes structure, not the RFC 7946 coordinate domain. Protocol
+mappings can contain pixel or projected coordinates and preserve ring order.
 
 Every geometry kind requires its payload key: ``coordinates`` for all kinds
 except ``GeometryCollection``, which requires ``geometries``. A Feature may
@@ -2937,7 +2992,7 @@ keys are rejected at parse time.
 
 
 class GeoJsonFeature(TypedDict):
-    """A gometry-parseable GeoJSON Feature object (RFC 7946 §3.2).
+    """Feature mapping shape shared by GeoJSON and ``__geo_interface__``.
 
     ``geometry`` may be ``None`` to represent a missing geometry.
     """
@@ -2958,7 +3013,7 @@ class GeoJsonFeatureNonNull(TypedDict):
 
 
 class GeoJsonFeatureCollection(TypedDict):
-    """A GeoJSON FeatureCollection object (RFC 7946 §3.3)."""
+    """FeatureCollection shape shared by GeoJSON and ``__geo_interface__``."""
 
     type: Literal['FeatureCollection']
     features: Sequence[GeoJsonFeature]

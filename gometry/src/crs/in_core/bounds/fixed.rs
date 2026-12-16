@@ -346,6 +346,39 @@ impl PreparedFixed {
         Some(Self { program })
     }
 
+    pub(in crate::crs) fn inverse_longitude_turns(
+        &self,
+        source: [crate::geometry::Point; 2],
+    ) -> Vec<f64> {
+        let FixedProgram::One(step) = &self.program else {
+            return Vec::new();
+        };
+        let Family::Transverse(terms) = &step.family else {
+            return Vec::new();
+        };
+        let ends = source.map(|point| {
+            step.projected_input([Interval::exact(point.x), Interval::exact(point.y)])
+        });
+        transverse::longitude_turns(terms, ends)
+    }
+
+    /// One regular inverse before longitude reduction, in Greenwich radians.
+    /// A physical image can straddle adjlon's cut without supplying a literal
+    /// geographic box or a common unwrapped bank to the ordinary range walk.
+    pub(in crate::crs) fn inverse_sheet(&self, source: Bounds) -> Option<ProjectionImage> {
+        let FixedProgram::One(step) = &self.program else {
+            return None;
+        };
+        if step.forward || !matches!(step.family, Family::Transverse(_)) {
+            return None;
+        }
+        let mut image = step.family_image(false, step.projected_input(rectangle(source)))?;
+        let origin = Interval::exact(step.frame.lon_0_deg)
+            .mul(Interval::exact(super::super::kernel::DEG_TO_RAD));
+        image.xy[0] = image.xy[0].add(origin);
+        Some(image)
+    }
+
     /// Actual one-stage forward guard, in its fixed Greenwich-degree input.
     pub(in crate::crs) fn selected_forward_guard(&self, bounds: Bounds) -> Option<Interval> {
         let FixedProgram::One(step) = &self.program else {

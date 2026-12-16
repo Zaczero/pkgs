@@ -371,3 +371,82 @@ impl<Frame: CartesianFrame> RegionPosition for CartesianPosition<Frame> {
         )
     }
 }
+
+/// Place date-line crossings on the original sampler clock, not on the
+/// approximate target chord. The chart opening subsequently duplicates this
+/// station with both literal seam spellings. Poles have their own incident
+/// ports and are never inferred from longitude jumps.
+pub(super) fn seam_stations(
+    frame: crate::geographic::GeographicFrame,
+    [start, end]: [&Point; 2],
+    turns: Vec<f64>,
+    mut sample: impl FnMut(f64) -> Result<Point>,
+) -> Result<Vec<(f64, Point)>> {
+    let mut cuts = Vec::new();
+    let half = frame.longitude().half_period();
+    let mut previous = (0.0, *start);
+    for t in turns.into_iter().chain([1.0]) {
+        let b = if t < 1.0 { sample(t)? } else { *end };
+        let (mut lo, a) = previous;
+        let mut hi = t;
+        previous = (hi, b);
+        if frame.is_pole_latitude(a.y) || frame.is_pole_latitude(b.y) {
+            continue;
+        }
+        if frame.is_literal_seam(b.x) {
+            if hi < 1.0 && !frame.is_literal_seam(a.x) {
+                cuts.push((hi, b));
+            }
+            continue;
+        }
+        if frame.is_literal_seam(a.x) || !frame.longitude().edge_exceeds_half_period(a.x, b.x) {
+            continue;
+        }
+        // Bisect in the original positive parameter's ordered bits. This
+        // reaches even a cut next to zero in at most 62 evaluations.
+        loop {
+            let mid = f64::from_bits(lo.to_bits().midpoint(hi.to_bits()));
+            if mid <= lo {
+                let fraction = if lo > 0.0 { lo } else { hi };
+                let point = sample(fraction)?;
+                cuts.push((fraction, point.with_xy_raw(-half, point.y)));
+                break;
+            }
+            let point = sample(mid)?;
+            if frame.is_literal_seam(point.x) {
+                cuts.push((mid, point));
+                break;
+            }
+            if frame.longitude().edge_exceeds_half_period(a.x, point.x) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+    }
+    // An excursion with both endpoints on the cut needs a witness on
+    // the actual intervening bank even at the loosest drawing tolerance.
+    if cuts.len() >= 2 || frame.is_literal_seam(start.x) || frame.is_literal_seam(end.x) {
+        let mut stations = Vec::with_capacity(cuts.len());
+        let mut last = frame.is_literal_seam(start.x).then_some(0.0_f64);
+        for (t, point) in cuts.into_iter().chain([(1.0, *end)]) {
+            if let Some(lo) = last
+                && frame.is_literal_seam(point.x)
+            {
+                let mid = lo.midpoint(t);
+                if mid > lo && mid < t {
+                    let witness = sample(mid)?;
+                    if !frame.is_literal_seam(witness.x) {
+                        stations.push((mid, witness));
+                    }
+                }
+            }
+            last = Some(t);
+            if t < 1.0 {
+                stations.push((t, point));
+            }
+        }
+        return Ok(stations);
+    }
+    Ok(cuts)
+}

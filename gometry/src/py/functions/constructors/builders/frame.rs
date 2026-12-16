@@ -6,13 +6,13 @@ pub(super) fn geometry_from_source(
     source: &Space,
     request: SpaceRequest,
 ) -> PyResult<PyGeometry> {
-    let mut resolver = SpaceResolver::default();
+    let mut resolver = SpaceResolver::from(request);
     resolver.push(
         source,
         ModelConstraint::of(&shape),
         0,
         "geometry construction",
     )?;
-    let frame = resolver.finish(request, "geometry construction")?;
+    let frame = resolver.finish("geometry construction")?;
     Ok(PyGeometry::with_frame(shape, frame))
 }

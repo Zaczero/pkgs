@@ -121,7 +121,7 @@ pub(super) fn geohash_cells(
 /// 'u33'
 #[pyfunction]
 pub(super) fn geohash_bounding_cell(value: &Bound<'_, PyAny>) -> PyResult<PyGeohashCell> {
-    let query = bounding_query_region(value)?;
+    let query = bounding_query_region(value)?.rectangular();
     if query.crosses_antimeridian {
         return Err(GeometryError::new_err(
             "no single geohash cell contains the bounds (they span the antimeridian)",

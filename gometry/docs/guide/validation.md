@@ -146,12 +146,18 @@ print("valid:", polygon.is_valid)
 ## Repair with `make_valid` { #fixing-repair }
 
 When repair succeeds, it returns a valid geometry; it can refuse input it
-cannot reconstruct. It offers two strategies via `method`:
+cannot reconstruct. For polygons, `method` determines how to fill **each
+ring separately**:
 
 | `method` | Strategy |
 |----------|----------|
-| `'linework'` (default) | re-node the boundary **linework** and reassemble — boundary-faithful |
-| `'structure'` | rebuild valid polygonal **areas** from the input — area-faithful |
+| `'linework'` (default) | Fill regions where the ring winds an odd number of times. |
+| `'structure'` | Fill regions where the ring's net winding is nonzero. |
+
+Both methods subtract the holes from each polygon's shell, then take the
+union of the repaired `MultiPolygon` members. A hole inside another hole
+doesn't restore an island. A shell inside another member's filled area
+doesn't cut a hole.
 
 The bowtie repairs into a valid geometry:
 
@@ -180,18 +186,20 @@ print(before_after(with_vertices(bowtie), with_vertices(bowtie.make_valid()),
 
 ```
 
-The two strategies genuinely differ once regions overlap: `linework` folds
-by even-odd parity (a doubly-covered overlap cancels), `structure` unions the
-enclosed areas:
+Consider a square traced twice in the same direction. As a **single ring**,
+it has winding number two inside: `linework` returns an empty polygon and
+`structure` keeps the square. As **two polygon members**, each ring winds
+once and both methods keep the square:
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-overlap = gm.from_wkt(
-    "MULTIPOLYGON (((0 0, 4 0, 4 4, 0 4, 0 0)), ((2 2, 6 2, 6 6, 2 6, 2 2)))"
-)
-print("linework:", overlap.make_valid().area)
-print("structure:", overlap.make_valid(method="structure").area)
+twice = gm.from_wkt("POLYGON ((0 0, 4 0, 4 4, 0 4, 0 0, 4 0, 4 4, 0 4, 0 0))")
+square = "((0 0, 4 0, 4 4, 0 4, 0 0))"
+members = gm.from_wkt(f"MULTIPOLYGON ({square}, {square})")
+for shape in (twice, members):
+    print(shape.geometry_type, shape.make_valid().area,
+          shape.make_valid(method="structure").area)
 
 ```
 
@@ -220,7 +228,9 @@ invalid crossing is repaired from the seam-split topology. The same
 rule powers `snap_to_grid(..., repair=True)`.
 
 `make_valid` can split, merge, or drop parts to reach validity. Choose the method
-whose boundary or area interpretation matches your data.
+whose fill rule matches your data. If you need to reproduce a repair from
+another library, repair there before converting: the same method name need
+not imply the same treatment of nested shells.
 
 ## Enforcing contracts at the boundary
 
@@ -231,11 +241,29 @@ existing geometry or an external geometry-like object, returns the geometry
 with its coordinate values unchanged on success, and raises the matching
 specific exception otherwise.
 
-With `crs=`, it stamps CRS-free coordinates,
-relabels an operationally equivalent existing CRS to the requested spelling,
-and rejects a conflicting frame with [`CRSMismatchError`][gometry.CRSMismatchError].
-When `crs` is omitted or `None`, an existing CRS is preserved. Coordinate
-epochs are preserved and revalidated against the resulting CRS.
+For native geometries and features, `crs=` **checks** the existing label.
+Equivalent spellings are accepted without changing the source. A missing or
+conflicting CRS raises [`CRSMismatchError`][gometry.CRSMismatchError]. To
+assign a frame you know is correct, use `with_space` explicitly.
+
+For raw input, `crs=` can supply a missing label. A Python mapping or
+`__geo_interface__` provider supplies [literal coordinates](../ecosystem/text-formats.md#__geo_interface__);
+serialized GeoJSON supplies WGS 84 longitude and latitude and defaults to
+CRS84. That affects units: a line along the equator from 0° to 1° has
+`.length` about 111,319 meters when read with `gm.require(geojson_text)`.
+Use `gm.require(geojson_text, space=gm.Space())` for an explicitly
+unreferenced result (length 1 in coordinate units).
+
+In a nullable iterable a Feature with `geometry=None` retains its
+position and any declared frame. A feature mapping without a `geometry` key
+is malformed.
+
+Pass `space=` to check the **whole** interpretation. For example,
+`crs=4326` accepts a point with a coordinate epoch, but `space=gm.Space(crs=4326)`
+requires a Planar point with no epoch. When a CRS or epoch check fails,
+`CRSMismatchError.left` is the required value and `.right` is what the input
+carried. For a conflict in an iterable, `.row` counts from zero, including
+missing rows.
 
 The `crs=` parameter uses the `CrsInput` contract documented by
 [`CRS`][gometry.CRS]. Accepted forms include an EPSG integer, an authority,
@@ -277,7 +305,7 @@ print("meets contract:", area.crs == gm.CRS(4326), area.coordinate_axes)
 
 ```
 
-Use `axes='xy'` when your storage accepts only 2D geometry.
+Use `axes='XY'` when your storage accepts only 2D geometry.
 
 ## Cleaning: `quantize` and `remove_repeated_points`
 

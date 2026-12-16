@@ -235,16 +235,15 @@ impl crate::io::GeometrySink<false> for MappingSink<'_> {
     }
 }
 
-pub(crate) fn geojson_mapping<'py>(
+pub(crate) fn geo_interface_mapping<'py>(
     py: Python<'py>,
     shape: &Shape,
-    domain: crate::geometry::TopologyDomain,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mut sink = MappingSink {
         py,
         stack: Vec::new(),
         geometry: None,
     };
-    crate::io::emit_geojson(&mut sink, shape, domain)?;
+    crate::io::emit_geo_interface(&mut sink, shape)?;
     Ok(sink.geometry.expect("one complete geometry"))
 }

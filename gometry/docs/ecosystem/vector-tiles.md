@@ -226,6 +226,13 @@ raises `RepresentabilityError`; rebuilding outlines from triangles would
 change the geometry. A fresh feature input with a null-valued key inside a
 nested map is rejected rather than quietly removing that key.
 
+`from_mlt` checks the tile structure, not polygon validity. For example,
+two polygons in a `MultiPolygon` can overlap even when their rings decode
+correctly. For an ordinary XY layer, inspect
+`layer.to_features().geometries.is_valid` before spatial analysis.
+`from_mvt` rejects such overlaps in selected layers, and both writers reject
+invalid source polygons when preparing features for a tile or frame.
+
 ### Upgrading an MLT cache
 
 Include the writer build in cache keys. The [experimental MLT v2 wire format](https://maplibre.org/maplibre-tile-spec/specification/v2/)

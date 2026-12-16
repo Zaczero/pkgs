@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     import io
 
     import pyarrow as pa
+    from lonboard import Map
 
 POINT = gm.Point(1, 1)
 LINE = gm.LineString([(0, 0), (1, 1), (2, 0)])
@@ -582,6 +583,23 @@ def _drop_missing_generic(
     return values.drop_missing()
 
 
+def _check_feature_projection(
+    row: gm.Feature[gm.Point], nullable: gm.Feature[gm.Point | None]
+) -> None:
+    assert_type(gm.require(row), gm.Point)
+    assert_type(gm.require([row]), gm.GeometryArray[gm.Point])
+    assert_type(gm.GeometryArray([row]), gm.GeometryArray[gm.Point])
+    assert_type(gm.GeometryArray([nullable]), gm.GeometryArray[gm.Point | None])
+    assert_type(gm.require([nullable]), gm.GeometryArray[gm.Point | None])
+    features = gm.Features.from_rows([nullable])
+    assert_type(gm.GeometryArray(features), gm.GeometryArray[gm.Point | None])
+    assert_type(gm.require(features), gm.GeometryArray[gm.Point | None])
+    assert_type(
+        gm.SpatialIndex([nullable]).query(features),
+        gm.ListArray[np.ndarray[tuple[int], np.dtype[np.int64]] | None],
+    )
+
+
 def _check_require_row_types(
     nullable_array: gm.GeometryArray[gm.Point | None],
     nullable_groups: gm.ListArray[gm.GeometryArray[gm.Point | None]],
@@ -637,8 +655,13 @@ def _check_geoparquet_binary_stream_types(
         gm.from_geoparquet(arrow_file, stream=stream),
         gm.Features | Generator[gm.Features, None, None],
     )
-    POINTS.to_geoparquet(binary_stream)
+    assert_type(POINT.to_geoparquet(binary_stream, geometry='shape'), None)
+    assert_type(POINTS.to_geoparquet(binary_stream, geometry='shape'), None)
     POINTS.to_geoparquet(arrow_file)
+    features = gm.Features(POINTS, ids=[1, 2])
+    assert_type(
+        features.to_geoparquet(binary_stream, geometry='shape', id_column='fid'), None
+    )
 
 
 def _check_complete_space_import_overloads(
@@ -1705,7 +1728,9 @@ if TYPE_CHECKING:
 
         reveal_type(gm.from_geojson([serialized_text, None], as_features=True))
         reveal_type(gm.from_geojson([serialized_bytes, None], as_features=True))
-        reveal_type(gm.from_geojson(_FeatureInterface(), as_features=True))
+        reveal_type(
+            gm.from_geojson(_FeatureInterface().__geo_interface__, as_features=True)
+        )
         assert_type(
             gm.from_geojson([serialized_text, None], as_features=True),
             gm.Features,
@@ -1714,9 +1739,13 @@ if TYPE_CHECKING:
             gm.from_geojson([serialized_bytes, None], as_features=True),
             gm.Features,
         )
-        assert_type(gm.from_geojson(_FeatureInterface(), as_features=True), gm.Features)
         assert_type(
-            gm.from_geojson([_FeatureInterface()], as_features=True), gm.Features
+            gm.from_geojson(_FeatureInterface().__geo_interface__, as_features=True),
+            gm.Features,
+        )
+        assert_type(
+            gm.from_geojson([_FeatureInterface().__geo_interface__], as_features=True),
+            gm.Features,
         )
 
     def _feature_interface_roundtrips(
@@ -1732,8 +1761,8 @@ if TYPE_CHECKING:
             def __geo_interface__(self) -> sht.GeoJsonFeatureCollection:
                 return feature_collection
 
-        nullable_feature = _NullableFeatureInterface()
-        collection = _FeatureCollectionInterface()
+        nullable_feature = _NullableFeatureInterface().__geo_interface__
+        collection = _FeatureCollectionInterface().__geo_interface__
         assert_type(
             gm.from_geojson(features.__geo_interface__, as_features=True),
             gm.Features,
@@ -1782,7 +1811,23 @@ if TYPE_CHECKING:
         gm.GeometryArray[gm.Geometry | None],
     )
 
-    geopandas_series = POINTS.to_geopandas()
+    labels = pd.Index(['origin'])
+    assert_type(POINTS.to_pandas(index=labels), pd.Series)
+    assert_type(gm.to_geopandas(POINTS, index=[1], name=0), gpd.GeoSeries)
+    indexed_features = gm.Features(POINTS)
+    assert_type(indexed_features.to_pandas(index=[1]), pd.DataFrame)
+    assert_type(indexed_features.to_geopandas(index=labels), gpd.GeoDataFrame)
+    assert_type(gm.to_geopandas(indexed_features, index=labels), gpd.GeoDataFrame)
+    named = gm.Features(POINTS, ids=[1, 2])
+    assert_type(gm.explore(named, geometry='shape', id_column='fid'), Map)
+    assert_type(
+        gm.explore(POINTS, attributes={'geometry': ['a', 'b']}, geometry='point'), Map
+    )
+    assert_type(named.to_geopandas(geometry='shape', id_column='fid'), gpd.GeoDataFrame)
+    assert_type(
+        gm.to_geopandas(named, geometry='shape', id_column='fid'), gpd.GeoDataFrame
+    )
+    geopandas_series = POINTS.to_geopandas(index=labels, name='shape')
     assert_type(geopandas_series, gpd.GeoSeries)
     assert_type(
         gm.from_geopandas(geopandas_series), gm.GeometryArray[gm.Geometry | None]
@@ -1976,8 +2021,12 @@ if TYPE_CHECKING:
     binary_geometry_rows: list[gm.Geometry | bytes] = [POINT, POINT.to_wkb()]
     mixed_array = gm.GeometryArray(geometry_like_rows)
     assert_type(mixed_array, gm.GeometryArray[gm.Geometry | None])
-    present_array = gm.GeometryArray(present_geometry_like_rows)
-    assert_type(present_array, gm.GeometryArray[gm.Geometry])
+    # Even a present mapping or provider can carry a Feature with null geometry.
+    assert_type(
+        gm.GeometryArray(present_geometry_like_rows),
+        gm.GeometryArray[gm.Geometry | None],
+    )
+    assert_type(gm.GeometryArray(binary_geometry_rows), gm.GeometryArray[gm.Geometry])
     mixed_index = gm.SpatialIndex(geometry_like_rows)
     assert_type(mixed_index, gm.SpatialIndex)
     assert_type(mixed_index.insert(binary_geometry_rows), _Int64Array1D)

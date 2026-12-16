@@ -194,6 +194,26 @@ def test_scalar_float_classification_does_not_reprobe_stateful_values() -> None:
     assert at.calls == 1
 
 
+def test_crs_transform_bounds_captures_each_yield() -> None:
+    boxes = [(0.0, 0.0, 1.0, 1.0), (2.0, 2.0, 3.0, 3.0)]
+
+    def rows() -> Iterable[list[float]]:
+        row: list[float] = []
+        for box in boxes:
+            row[:] = box
+            yield row
+
+    np.testing.assert_array_equal(gm.crs_transform_bounds(4326, 4326, rows()), boxes)
+
+    def ordinates():
+        value = np.zeros(())
+        for x in boxes[1]:
+            value[()] = x
+            yield value
+
+    assert gm.crs_transform_bounds(4326, 4326, ordinates()) == boxes[1]
+
+
 def test_crs_transform_bounds_preserves_second_next_error_identity() -> None:
     error = RuntimeError('bounds iterator boom')
 
@@ -1142,3 +1162,169 @@ def test_real_numpy_coordinate_dtypes_agree_across_constructors(dtype) -> None:
 def test_uint64_column_rounds_as_scalar_without_narrowing_to_signed() -> None:
     x = np.array([2**64 - 1], dtype=np.uint64)
     assert gm.points(x, [0])[0].x == gm.Point(x[0], 0).x == float(2**64 - 1)
+
+
+def test_spatial_index_captures_rows_before_advancing() -> None:
+    a, b = gm.Point(0, 0), gm.Point(1, 1)
+
+    def rows():
+        buf = bytearray(a.to_wkb())
+        yield buf
+        yield None
+        buf[:] = b.to_wkb()
+        yield buf
+
+    index = gm.SpatialIndex(rows())
+    assert index.query(a).tolist() == [0]
+    assert index.query(b).tolist() == [2]
+    with pytest.raises(gm.ParseError) as failure:
+        gm.SpatialIndex([None, b'invalid'])
+    assert 'while processing array element 1' in failure.value.__notes__
+
+
+def test_geometry_array_list_subclass_uses_iterable_admission() -> None:
+    class Records(list):
+        def __iter__(self):
+            buf = bytearray()
+            for geometry in super().__iter__():
+                buf[:] = geometry.to_wkb()
+                yield buf
+
+    points = [gm.Point(0, 0), gm.Point(1, 1)]
+    assert list(gm.GeometryArray(Records(points))) == points
+
+
+def test_shapely_measure_is_not_reinterpreted_as_height() -> None:
+    shapely = pytest.importorskip('shapely')
+    if shapely.geos_version < (3, 12, 0):
+        pytest.skip('M requires GEOS 3.12')
+    measured = shapely.from_wkt('POINT M (1 2 3)')
+    expected = gm.Point(1, 2, m=3)
+    assert gm.GeometryArray([measured])[0] == expected
+    assert gm.GeometryArray(iter([measured]))[0] == expected
+    assert gm.GeometryArray([None, measured])[1] == expected
+    assert gm.GeometryArray([gm.Point(0, 0), measured])[1] == expected
+    assert gm.SpatialIndex([measured])[0] == expected
+    assert gm.require(measured, axes='XYM') == expected
+    assert gm.require(iter([measured]), axes='XYM')[0] == expected
+    ewkb = shapely.to_wkb(shapely.set_srid(measured, 4326), include_srid=True)
+    assert gm.GeometryArray([ewkb])[0] == expected.with_space(
+        gm.Space(crs=4326, model='planar')
+    )
+
+
+@pytest.mark.parametrize('carrier', [list, tuple, iter])
+def test_shapely_rows_admit_in_logical_order(carrier) -> None:
+    shapely = pytest.importorskip('shapely')
+    xy = shapely.Point(1, 2)
+    tagged = shapely.set_srid(xy, 3857)
+    # A later CRS conflict must not pre-empt the earlier row's axes error.
+    with pytest.raises(gm.InvalidGeometryError) as invalid:
+        gm.require(carrier([None, xy, shapely.Point(1, 2, 3), tagged]), axes='XY')
+    assert invalid.value.row == 2
+    for reader in (gm.GeometryArray, gm.SpatialIndex, gm.require):
+        with pytest.raises(gm.CRSMismatchError) as mismatch:
+            reader(carrier([None, tagged, xy]))
+        assert mismatch.value.row == 2
+        assert mismatch.value.__notes__ == ['while processing array element 2']
+
+
+def test_bulk_shapely_rows_keep_positions_before_another_carrier() -> None:
+    shapely = pytest.importorskip('shapely')
+    first, last = shapely.Point(1, 2), shapely.Point(3, 4)
+    rows = (None, first, last) * 6000
+    third = gm.Point(5, 6)
+    expected = [gm.Point(1, 2), gm.Point(3, 4), None, gm.Point(1, 2), gm.Point(3, 4)]
+    for reader in (gm.GeometryArray, gm.require):
+        values = reader((*rows, third.to_wkb()))
+        assert len(values) == len(rows) + 1
+        assert list(values[-6:-1]) == expected
+        assert values[-1] == third
+        assert list(values[16381:16386]) == expected
+
+
+def test_geo_interface_preserves_shapely_measures_unlike_xyz_mapping() -> None:
+    shapely = pytest.importorskip('shapely')
+    if shapely.geos_version < (3, 12, 0):
+        pytest.skip('M requires GEOS 3.12')
+    point = shapely.from_wkt('POINT M (1 2 3)')
+    feature = {'type': 'Feature', 'geometry': point, 'properties': {}}
+    for read in (
+        lambda: gm.from_geojson(point),
+        lambda: gm.from_geojson([point]),
+        lambda: gm.from_geojson(feature, as_features=True),
+    ):
+        with pytest.raises(TypeError, match='from_geo_interface'):
+            read()
+    with pytest.raises(TypeError, match=r'(?:gm|gometry)\.require'):
+        gm.distance(point, gm.Point())
+    imported = gm.from_geo_interface(point)
+    assert imported.coordinate_axes == 'XYM'
+    assert imported == gm.Point(1, 2, m=3)
+    assert gm.from_geo_interface(shapely.set_srid(point, 3857)) == imported.with_space(
+        gm.Space(crs=3857, model='planar')
+    )
+    assert gm.from_geo_interface(point.__geo_interface__) == gm.Point(1, 2, z=3)
+    xyz = shapely.Point(1, 2, 3)
+    with pytest.raises(TypeError, match='from_geo_interface'):
+        gm.from_geojson(xyz)
+    assert gm.from_geojson(xyz.__geo_interface__).coordinate_axes == 'XYZ'
+    expected = gm.from_wkb(shapely.to_wkb(point, include_srid=True))
+    assert expected == gm.Point(1, 2, m=3)
+    assert gm.Features.from_columns((point,), columns={}).geometries[0] == expected
+
+    for wkt in (
+        'GEOMETRYCOLLECTION (POINT M (1 2 3), POINT (4 5))',
+        'GEOMETRYCOLLECTION (POINT Z (1 2 3), GEOMETRYCOLLECTION (POINT M (4 5 6)))',
+    ):
+        collection = shapely.from_wkt(wkt)
+        with pytest.raises(TypeError, match='from_geo_interface'):
+            gm.from_geojson(collection)
+        assert gm.from_geo_interface(collection).has_m
+        assert gm.GeometryArray([collection])[0].has_m
+
+
+@pytest.mark.parametrize('ctor', [gm.GeometryArray, gm.SpatialIndex])
+@pytest.mark.parametrize('carrier', [list, tuple, iter])
+def test_geometry_ingress_reports_first_logical_row(ctor, carrier) -> None:
+    a = gm.Point(1, 2, space=gm.Space(crs=4326))
+    b = gm.Point(1, 2, space=gm.Space(crs=3857))
+    for rows, kind, row in (
+        ([None, 'bad'], TypeError, 1),
+        ([None, b'bad', 'bad'], gm.ParseError, 1),
+        ([None, a, b, b'bad'], gm.CRSMismatchError, 2),
+    ):
+        with pytest.raises(kind) as failure:
+            ctor(carrier(rows))
+        assert failure.value.__notes__ == [f'while processing array element {row}']
+
+
+@pytest.mark.parametrize('ctor', [gm.GeometryArray, gm.SpatialIndex])
+def test_geometry_ingress_does_not_read_past_bad_generator_row(ctor) -> None:
+    class Records(list):
+        calls = 0
+
+        def __iter__(self):
+            self.calls += 1
+            yield None
+            yield b'bad'
+            pytest.fail('read past bad row')
+
+    records = Records()
+    with pytest.raises(gm.ParseError):
+        ctor(records)
+    assert records.calls == 1
+
+
+def test_sparse_ingress_preserves_missing_runs_across_batches() -> None:
+    point = gm.Point(1, 2)
+    gap = [None] * 32_768
+    rows = [*gap, point, None, point, *gap]
+    array = gm.GeometryArray(rows)
+    assert len(array) == len(rows)
+    expected = [len(gap), len(gap) + 2]
+    assert np.flatnonzero(~array.is_missing).tolist() == expected
+    assert sorted(gm.SpatialIndex(tuple(rows)).query(point)) == expected
+    with pytest.raises(gm.ParseError) as failure:
+        gm.GeometryArray([*rows, b'bad', 'later'])
+    assert failure.value.__notes__ == [f'while processing array element {len(rows)}']

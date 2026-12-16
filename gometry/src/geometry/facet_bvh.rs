@@ -3,7 +3,7 @@
 //! Linework segments are grouped into *facets* of up to [`FACET_SEGMENTS`]
 //! consecutive segments, and a flat binary AABB tree over the facets drives
 //! branch-and-bound point probes. The rounded point-vs-facet magnitude kernel
-//! evaluates all eight segment distances in one vector op. Exact nearest
+//! classifies eight endpoint pairs at once. Exact nearest
 //! selection refines segments behind directed AABB lower bounds.
 //!
 //! There is deliberately NO segment×segment machinery: distance callers
@@ -19,9 +19,8 @@
 //! AABB and strip bounds reject only when a certified source-space lower bound
 //! strictly exceeds the exact incumbent; uncertain comparisons use exact
 //! arithmetic. Magnitude-only paths retain their squared/hypot kernels and
-//! established pruning bounds. The SIMD kernel computes the same
-//! clamped-projection distance as the scalar kernel (lane math may reassociate —
-//! measurement arithmetic per the project float policy).
+//! established pruning bounds. SIMD accelerates endpoint decisions only;
+//! every interior projection shares the scalar measurement owner.
 
 mod aabb;
 mod engine;

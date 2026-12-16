@@ -36,6 +36,9 @@ fn admitted_point_dwithin(
     distance: f64,
 ) -> Result<bool> {
     if distance == 0.0 {
+        if radius.is_some() {
+            return frame.same_spherical_site(left, right);
+        }
         return Ok(frame.quotient_vertex(left.x, left.y) == frame.quotient_vertex(right.x, right.y));
     }
     Ok(admitted_point_distance(metric, radius, frame, left, right)? <= distance)
@@ -71,14 +74,9 @@ pub(crate) fn geodesic_point_pair_distances(
             std::iter::zip(left_xs, left_ys),
             std::iter::zip(right_xs, right_ys),
         ) {
-            if let Some((angle, scale)) = angles.measure([lx, rx], [ly, ry])
-                && scale.to_bits() == 1.0_f64.to_bits()
-            {
-                let d = angle * r;
-                if d.is_normal() || angle == 0.0 {
-                    values.push(d);
-                    continue;
-                }
+            if let Some(d) = angles.ordinary_point_distance([lx, rx], [ly, ry], r) {
+                values.push(d);
+                continue;
             }
             values.push(crate::geometry::round_nonnegative_distance(
                 crate::crs::spherical_point_distance_wide(
@@ -264,14 +262,9 @@ pub(crate) fn geodesic_point_distances(
             let angles = super::edge_distance::SphericalPointAngles::new(frame);
             let r = radius.get();
             for (&x, &y) in std::iter::zip(xs, ys) {
-                if let Some((angle, scale)) = angles.measure([x, target.x], [y, target.y])
-                    && scale.to_bits() == 1.0_f64.to_bits()
-                {
-                    let d = angle * r;
-                    if d.is_normal() || angle == 0.0 {
-                        values.push(d);
-                        continue;
-                    }
+                if let Some(d) = angles.ordinary_point_distance([x, target.x], [y, target.y], r) {
+                    values.push(d);
+                    continue;
                 }
                 values.push(crate::geometry::round_nonnegative_distance(
                     crate::crs::spherical_point_distance_wide(

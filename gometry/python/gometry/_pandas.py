@@ -129,6 +129,72 @@ def _is_missing_scalar(value: object) -> bool:
     return False
 
 
+_INVALID_INDEX = (
+    'only integers, slices (`:`), ellipsis (`...`), numpy.newaxis '
+    '(`None`) and integer or boolean arrays are valid indices'
+)
+_INTEGER_NA = 'Cannot index with an integer indexer containing NA values'
+
+
+def _positions(
+    key: Any, size: int, *, allow_mask: bool = False, allow_fill: bool = False
+) -> IndexArray:
+    """Capture one-dimensional positions before pandas or NumPy narrows them."""
+    if not hasattr(key, 'dtype') and not hasattr(key, '__array__'):
+        if not _pd.api.types.is_list_like(key):
+            raise IndexError(_INVALID_INDEX)
+        # Inspect the original scalars. Even a mixture of signed and unsigned
+        # integers can otherwise acquire a floating-point common dtype.
+        items = list(key)
+        if not items:
+            return np.empty(0, dtype=np.intp)
+        kind = _pd.api.types.infer_dtype(items, skipna=True)
+        if kind == 'boolean':
+            key = _pd.array(items, dtype='boolean')
+        elif kind == 'integer':
+            if _pd.api.types.infer_dtype(items, skipna=False) != 'integer':
+                raise ValueError(_INTEGER_NA)
+            # Python integers preserve arbitrary precision, including uint64.
+            key = np.array([int(v) for v in items], dtype=object)
+        else:
+            raise IndexError(_INVALID_INDEX)
+    else:
+        dtype = getattr(key, 'dtype', None)
+        if isinstance(dtype, _pd.api.extensions.ExtensionDtype):
+            if _pd.api.types.is_integer_dtype(dtype) and key.isna().any():
+                raise ValueError(_INTEGER_NA)
+        else:
+            key = np.asarray(key)
+        if not (
+            _pd.api.types.is_integer_dtype(key.dtype)
+            or _pd.api.types.is_bool_dtype(key.dtype)
+        ):
+            raise IndexError(_INVALID_INDEX)
+
+    if key.ndim != 1:
+        raise IndexError(_INVALID_INDEX)
+    if _pd.api.types.is_bool_dtype(key.dtype):
+        if not allow_mask:
+            raise IndexError('take requires integer indices')
+        mask = _pd.api.indexers.check_array_indexer(range(size), key)
+        return np.flatnonzero(mask)
+
+    values = np.asarray(key)
+    if not values.size:
+        return np.empty(0, dtype=np.intp)
+    low, high = int(values.min()), int(values.max())
+    if allow_fill and low < -1:
+        raise ValueError('take with allow_fill accepts only -1 as a fill index')
+    if high >= size or (not allow_fill and low < -size):
+        if not size:
+            raise IndexError('cannot do a non-empty take from an empty axes')
+        raise IndexError('take index out of bounds')
+    positions = values.astype(np.intp, copy=False)
+    if low < 0 and not allow_fill:
+        positions = np.where(positions < 0, positions + size, positions)
+    return positions
+
+
 def _unpickle_geometry_extension_array_v1(
     state: list[GeometryArray[Geometry | None]],
     readonly: bool,
@@ -206,21 +272,14 @@ class GeometryExtensionArray(_ExtensionArray):  # type: ignore[valid-type, misc]
         self,
         item: int | slice | BoolArray | IndexArray | Sequence[int],
     ) -> Geometry | GeometryExtensionArray | None:
-        from pandas.api.indexers import check_array_indexer
-
         if isinstance(item, tuple):
             # numpy-style (..., :) forms from block slicing
             parts = [part for part in item if part is not Ellipsis]
             if len(parts) > 1:
                 raise IndexError('too many indices for GeometryExtensionArray')
             item = parts[0] if parts else slice(None)
-        if isinstance(item, str) or (isinstance(item, float) and not np.isnan(item)):
-            raise IndexError(
-                'only integers, slices (`:`), ellipsis (`...`), numpy.newaxis '
-                '(`None`) and integer or boolean arrays are valid indices'
-            )
-        if isinstance(item, (int, np.integer)) and not isinstance(item, bool):
-            index = int(item)
+        if _pd.api.types.is_integer(item):
+            index = int(cast('int', item))
             if index < 0:
                 index += len(self)
             if not 0 <= index < len(self):
@@ -235,66 +294,37 @@ class GeometryExtensionArray(_ExtensionArray):  # type: ignore[valid-type, misc]
             result = type(self)(self._geoms[item])
             result._readonly = self._readonly
             return result
-        # pandas accepts the full runtime indexer protocol represented above;
-        # its stubs do not include the bool/tuple forms after narrowing.
-        key = check_array_indexer(self, item)  # type: ignore[arg-type]  # pyright: ignore[reportCallIssue, reportArgumentType]
-        if isinstance(key, slice):
-            result = type(self)(self._geoms[key])
-            result._readonly = self._readonly
-            return result
-        key_arr = np.asarray(key)
-        if key_arr.ndim != 1:
-            raise IndexError(
-                'only integers, slices (`:`), ellipsis (`...`), numpy.newaxis '
-                '(`None`) and integer or boolean arrays are valid indices'
-            )
-        if key_arr.dtype == np.bool_:
-            key_arr = np.flatnonzero(key_arr)
+        key_arr = _positions(item, len(self), allow_mask=True)
         # Fancy selection always materializes a copy; do not propagate
         # readonly (only real views/slices share the parent flag).
         return type(self)(self._geoms[key_arr])
 
     def __setitem__(self, key: int | np.integer[Any] | ListLike, value: object) -> None:
-        from pandas.api.indexers import check_array_indexer
-
         if self._readonly:
             raise ValueError('cannot modify read-only array')
         size = len(self)
-        if isinstance(key, (int, np.integer)) and not isinstance(key, bool):
-            idx = int(key)
+        positions: IndexArray
+        if _pd.api.types.is_integer(key):
+            idx = int(cast('int', key))
             if not -size <= idx < size:
                 raise IndexError(
                     f'index {idx} is out of bounds for axis 0 with size {size}'
                 )
             positions = np.array([idx + size if idx < 0 else idx], dtype=np.intp)
-        else:
-            key = check_array_indexer(self, key)
-            if isinstance(key, slice):
-                start, stop, step = key.indices(size)
-                selected = range(start, stop, step)
-                selected_count = len(selected)
-                if selected_count == 0:
-                    return
-                if selected_count == 1:
-                    positions = np.array([start], dtype=np.intp)
-                else:
-                    # More than one selected row bounds the step by the
-                    # admitted array length, so it fits the native index dtype.
-                    positions = np.arange(start, stop, step, dtype=np.intp)
+        elif isinstance(key, slice):
+            start, stop, step = key.indices(size)
+            selected = range(start, stop, step)
+            selected_count = len(selected)
+            if selected_count == 0:
+                return
+            if selected_count == 1:
+                positions = np.array([start], dtype=np.intp)
             else:
-                key_arr = np.asarray(key)
-                if key_arr.dtype == np.bool_:
-                    positions = np.flatnonzero(key_arr)
-                else:
-                    # Bounds-check + normalize negatives (never modulo-wrap).
-                    positions = key_arr.astype(np.intp)
-                    out_of_bounds = (positions < -size) | (positions >= size)
-                    if out_of_bounds.any():
-                        bad = int(positions[out_of_bounds][0])
-                        raise IndexError(
-                            f'index {bad} is out of bounds for axis 0 with size {size}'
-                        )
-                    positions = np.where(positions < 0, positions + size, positions)
+                # More than one selected row bounds the step by the
+                # admitted array length, so it fits the native index dtype.
+                positions = np.arange(start, stop, step, dtype=np.intp)
+        else:
+            positions = _positions(key, size, allow_mask=True)
         if len(positions) == 0:
             return
         fill_values: list[Geometry | None]
@@ -386,27 +416,11 @@ class GeometryExtensionArray(_ExtensionArray):  # type: ignore[valid-type, misc]
         allow_fill: bool = False,
         fill_value: object = None,
     ) -> GeometryExtensionArray:
-        indices_arr: IndexArray = np.asarray(indices, dtype=np.intp)
+        indices_arr = _positions(indices, len(self), allow_fill=allow_fill)
         if not allow_fill:
-            length = len(self)
-            if length == 0 and len(indices_arr):
-                raise IndexError('cannot do a non-empty take from an empty axes')
-            indices_arr = np.where(indices_arr < 0, indices_arr + length, indices_arr)
-            if len(indices_arr) and (
-                (indices_arr < 0).any() or (indices_arr >= length).any()
-            ):
-                raise IndexError('take index out of bounds')
             return type(self)(self._geoms[indices_arr])
 
-        if (indices_arr < -1).any():
-            raise ValueError('take with allow_fill accepts only -1 as a fill index')
         fill_positions = indices_arr == -1
-        real = indices_arr[~fill_positions]
-        if len(real) and len(self) == 0:
-            raise IndexError('cannot do a non-empty take from an empty axes')
-        if len(real) and (real >= len(self)).any():
-            raise IndexError('take index out of bounds')
-
         fill_missing = _is_missing_scalar(fill_value)
         if not fill_missing and not isinstance(fill_value, Geometry):
             raise TypeError(
@@ -566,16 +580,18 @@ def to_pandas(
     values : GeometryArray
         Geometries to wrap (zero-copy; the Series shares the array).
     index, name : optional
-        Forwarded to the Series constructor.
+        Existing axes retain their dtype. Sequences label rows in order.
 
     Returns
     -------
     pandas.Series
         A ``gometry.geometry``-dtyped Series.
     """
+    from gometry._types import _pandas_index
+
     return _pd.Series(
         GeometryExtensionArray(values),
-        index=index,
+        index=None if index is None else _pandas_index(index),
         name=name,
         dtype=GeometryDtype(),
     )

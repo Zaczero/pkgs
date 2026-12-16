@@ -2,7 +2,9 @@
 splitting, explicit Z/M axes, lon/lat range validation, and point equality.
 """
 
-from typing import Any, cast
+from collections.abc import Iterator
+from itertools import groupby
+from typing import Any, Literal, cast
 
 import gometry as gm
 import numpy as np
@@ -140,6 +142,54 @@ def test_seam_crossing_box_keeps_wide_and_degenerate_intervals() -> None:
         assert gm.covers(degenerate, gm.Point(longitude, 0, space=chart))
     assert not gm.covers(degenerate, gm.Point(0, 0, space=chart))
     assert degenerate.area == 0.0
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_zero_height_boxes_retrace_the_selected_longitude_interval(
+    model: Literal['chart', 'spherical'],
+) -> None:
+    space = gm.Space(crs=4326, model=model)
+    sites = gm.points([-120, 0, 120], [0, 0, 0], space=space)
+    assert sites.total_bounds == (-120, 0, 120, 0)
+    wide = gm.box(*sites.total_bounds, space=space)
+    assert wide.bounds == sites.total_bounds
+    assert gm.covers(wide, gm.Point(0, 0, space=space))
+    assert not gm.covers(wide, gm.Point(180, 0, space=space))
+
+    # The first piece alone spans 190 degrees in the seam-crossing row.
+    west = [-120, -180, -10, -90]
+    east = [120, 180, -170, 90]
+    rows = gm.boxes(west, 0, east, 0, space=space)
+    assert rows[0] == wide
+    for i, (start, end) in enumerate(zip(west, east, strict=True)):
+        box = gm.box(start, 0, end, 0, space=space)
+        assert rows[i] == box
+        assert box.geometry_type == ('MultiPolygon' if start > end else 'Polygon')
+        assert box.bounds == (start, 0, end, 0)
+        assert box.area == 0.0
+
+
+def test_spherical_zero_height_box_refines_the_parallel_without_filling_it() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    coarse, fine = gm.boxes(
+        [-180, -180], 30, 180, 30, space=space, tolerance=[100000, 1000]
+    )
+    assert fine == gm.box(-180, 30, 180, 30, space=space, tolerance=1000)
+    assert fine.bounds[:3] == (-180, 30, 180)
+    # A thousand metres is less than 0.01 degree of latitude on WGS84.
+    assert 30 <= fine.bounds[3] < 30.01
+    assert fine.bounds[3] < coarse.bounds[3]
+    # Invalid-ring area is an algebraic diagnostic, not occupied support.
+    # Compare against the outward trace alone to rule out any filled sliver.
+    coords = list(fine.exterior.coords)
+    assert gm.equals(fine, gm.LineString(coords[: len(coords) // 2], space=space))
+
+
+def test_spherical_zero_width_box_identifies_its_pole_to_pole_meridian() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    meridian = gm.box(7, -90, 7, 90, space=space)
+    assert meridian.bounds == (7, -90, 7, 90)
+    assert meridian.area == 0.0
 
 
 def test_spherical_box_keeps_selected_region_and_full_bounds() -> None:
@@ -626,3 +676,118 @@ def test_empty_multipart_sequences_construct_typed_empties() -> None:
     tagged = gm.MultiPoint([], space=gm.Space(crs=4326))
     assert tagged.to_wkt() == 'MULTIPOINT EMPTY'
     assert tagged.crs == gm.CRS('EPSG:4326')
+
+
+def test_polygon_streams_capture_vertices_before_advancing() -> None:
+    shell = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)]
+    hole = [(1.0, 1.0), (1.0, 2.0), (2.0, 2.0)]
+
+    def vertices() -> Iterator[list[float]]:
+        row: list[float] = []
+        for pair in shell:
+            row[:] = pair
+            yield row
+
+    expected = gm.Polygon(shell)
+    assert gm.polygons([vertices()])[0] == expected
+    assert gm.MultiPolygon([[vertices()]]).parts[0] == expected
+
+    # Each group shares the source iterator with the following group.
+    rows = enumerate(shell + hole)
+    rings = (
+        (xy for _, xy in group)
+        for _, group in groupby(rows, lambda row: row[0] < len(shell))
+    )
+    assert gm.multi_polygons([[rings]])[0] == gm.MultiPolygon([
+        gm.Polygon(shell, [hole])
+    ])
+
+
+@pytest.mark.parametrize(
+    'constructor', [gm.GeometryCollection, gm.CompoundCurve, gm.MultiLineString]
+)
+def test_member_space_conflict_stops_at_logical_member(constructor: Any) -> None:
+    space = gm.Space(crs=3857, model='planar')
+    failure = RuntimeError('member source failed')
+
+    def members(*, conflict: bool) -> Iterator[object]:
+        yield gm.LineString([(0, 0), (1, 1)], space=space)
+        if constructor is not gm.GeometryCollection:
+            yield [(1, 1), (2, 2)]
+        if conflict:
+            yield gm.LineString([(2, 2), (3, 3)])
+        raise failure
+
+    row = 1 if constructor is gm.GeometryCollection else 2
+    with pytest.raises(gm.CRSMismatchError) as caught:
+        constructor(members(conflict=True))
+    assert caught.value.row == row
+    assert caught.value.__notes__ == [f'while processing array element {row}']
+    with pytest.raises(RuntimeError) as provider:
+        constructor(members(conflict=False))
+    assert provider.value is failure
+    assert constructor(gm.MultiLineString(space=space).parts).space == space
+
+
+def test_collection_keeps_geographic_points_unresolved_until_line() -> None:
+    chart = gm.Space(crs=4326, model='chart')
+    spherical = gm.Space(crs=4326, model='spherical')
+    members = [
+        gm.Point(1, 1, space=chart),
+        gm.Point(2, 2, space=spherical),
+        gm.LineString([(0, 0), (1, 1)], space=spherical),
+    ]
+    assert gm.GeometryCollection(iter(members)).space == spherical
+
+
+def test_curve_polygon_admits_shell_before_streaming_holes() -> None:
+    space = gm.Space(crs=3857, model='planar')
+    shell = gm.LineString([(0, 0), (4, 0), (4, 4), (0, 0)], space=space)
+
+    def holes() -> Iterator[gm.LineString]:
+        yield gm.LineString([(1, 1), (3, 1), (3, 3), (1, 1)])
+        pytest.fail('read past conflicting hole')
+
+    with pytest.raises(gm.CRSMismatchError) as caught:
+        gm.CurvePolygon(shell, holes())
+    assert caught.value.row == 1
+    assert caught.value.__notes__ == ['while processing array element 1']
+    assert gm.CurvePolygon(holes=gm.MultiLineString(space=space).parts).space == space
+
+
+@pytest.mark.parametrize(
+    'constructor',
+    [gm.GeometryArray, gm.MultiPoint, gm.GeometryCollection, gm.points, gm.require],
+)
+def test_explicit_space_rejects_conflict_before_advancing(constructor: Any) -> None:
+    space = gm.Space(crs=3857)
+
+    def points() -> Iterator[gm.Point]:
+        yield gm.Point(3, 4, space=gm.Space(crs=4326))
+        pytest.fail('read past a conflict with explicit space')
+
+    with pytest.raises(gm.CRSMismatchError) as caught:
+        constructor(points(), space=space)
+    assert caught.value.row == 0
+    assert caught.value.__notes__ == ['while processing array element 0']
+
+
+def test_explicit_model_reaches_nested_iterators_before_advancing() -> None:
+    sphere = gm.Space(crs=4326, model='spherical')
+    chart = gm.Space(crs=4326, model='chart')
+
+    def lines() -> Iterator[gm.LineString]:
+        yield gm.LineString([(170, 0), (-170, 0)], space=chart)
+        pytest.fail('read past a conflicting curve')
+
+    with pytest.raises(gm.GeometryError, match='compatible geometry models') as caught:
+        gm.multi_line_strings([[], lines()], space=sphere)
+    assert caught.value.row == 1
+    assert caught.value.__notes__ == [
+        'while processing array element 0',
+        'while processing array element 1',
+    ]
+    mixed = [gm.Point(1, 0, space=chart), gm.Point(2, 0, space=sphere)]
+    assert gm.multi_points([iter(mixed)], space=sphere).space == sphere
+    with pytest.raises(gm.GeometryError, match='explicit common Space'):
+        gm.multi_points([iter(mixed)])

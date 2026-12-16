@@ -149,14 +149,18 @@ fn prepare_geojson(
     Ok((prepared, summary))
 }
 
-/// Emit an admitted and oriented geometry to a structured consumer.
-pub(crate) fn emit_geojson<S: GeometrySink<false>>(
+/// Emit stored Planar coordinates without the wire bounds or orientation pass.
+/// The caller checks the model once for the scalar or entire array. Check the
+/// expanded size before traversing shared collection members for each occurrence.
+pub(crate) fn emit_geo_interface<S: GeometrySink<false>>(
     out: &mut S,
     shape: &Shape,
-    domain: TopologyDomain,
 ) -> std::result::Result<(), S::Error> {
-    let (prepared, _) = prepare_geojson(shape, domain, isize::MAX.unsigned_abs())?;
-    write_geojson_to_impl(out, &prepared)
+    validate_geojson_value(shape)?;
+    geojson_text_summary(shape)
+        .geojson_lower_bound(isize::MAX.unsigned_abs())
+        .require_within()?;
+    write_geojson_to_impl(out, shape)
 }
 
 fn to_geojson_string_with_limit<const FEATURE: bool>(
@@ -563,10 +567,41 @@ pub(crate) fn parse_geojson_at(value: &Value, path: &str) -> Result<Shape> {
     parse_mapping_geometry::<false>(value, &path)
 }
 
-/// Decode literal planar coordinates from an already-projected Python
-/// geometry mapping, not a document claiming the GeoJSON wire convention.
-pub(crate) fn parse_geo_interface(value: &Value) -> Result<Shape> {
-    parse_mapping_geometry::<true>(value, &JsonPath::Root("$"))
+/// Import one geometry from a Python mapping. A Feature is a single
+/// geometry source, not a document to deserialize. Its named CRS still
+/// constrains the geometry, even though its attributes are not visited.
+pub(crate) fn parse_geo_interface(
+    value: &Value,
+    policy: LegacyGeoJsonCrsPolicy<'_>,
+) -> Result<(Option<Shape>, Option<String>)> {
+    let root = JsonPath::Root("$");
+    let mut declarations = GeoJsonCrs::new(policy);
+    declarations.reconcile_at(value, &root, ParseFormat::GeoInterface)?;
+    let (geometry, path) = match value.as_object() {
+        Some(object)
+            if object
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("Feature")) =>
+        {
+            reject_cross_type_value_members(object, "Feature", ParseFormat::GeoInterface)
+                .map_err(|error| error.with_parse_path("$"))?;
+            let geometry = object.get("geometry").ok_or_else(|| {
+                IoError::parse(
+                    ParseFormat::GeoInterface,
+                    "Feature requires a geometry member",
+                )
+                .with_parse_path("$.geometry")
+            })?;
+            if geometry.is_null() {
+                return Ok((None, declarations.adopted));
+            }
+            (geometry, root.key("geometry"))
+        },
+        _ => (value, root),
+    };
+    let shape = parse_mapping_geometry::<true>(geometry, &path)?;
+    Ok((Some(shape), declarations.adopted))
 }
 
 #[path = "geojson_object.rs"]
@@ -851,17 +886,12 @@ fn parse_geojson_multipolygon<const GEO_INTERFACE: bool>(
 /// Policy for reconciling nested legacy GeoJSON ``crs`` declarations against
 /// the caller's ``crs=``.
 ///
-/// * [`Adopt`](LegacyGeoJsonCrsPolicy::Adopt) — used by `GeometryArray` /
-///   `require`: when the target is omitted, the first embedded declaration is
-///   adopted and every other declaration must match it semantically; when a
-///   target is set, every declaration must match that target.
-/// * [`Fixed`](LegacyGeoJsonCrsPolicy::Fixed) — used by `from_geojson`:
-///   the target (default WGS84, or explicit ``None``) is the
-///   frame; every declaration must match it (or raise when target is
-///   ``None`` and any declaration is present). Omitted never adopts.
+/// A literal mapping can supply the frame when the caller supplied none.
+/// GeoJSON or an explicit Space fixes the target, including an explicit
+/// unreferenced frame. All declarations must agree with the resulting frame.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LegacyGeoJsonCrsPolicy<'a> {
-    Adopt(Option<&'a str>),
+    Adopt,
     Fixed(Option<&'a str>),
 }
 
@@ -879,45 +909,86 @@ impl<'a> GeoJsonCrs<'a> {
     }
 
     pub(crate) fn reconcile_declaration(&mut self, legacy: &Value) -> Result<()> {
-        match self.policy {
-            LegacyGeoJsonCrsPolicy::Fixed(target) => {
-                validate_legacy_geojson_crs(Some(legacy), target)
+        self.reconcile(legacy, ParseFormat::GeoJson)
+    }
+
+    fn reconcile(&mut self, legacy: &Value, format: ParseFormat) -> Result<()> {
+        let member = if format == ParseFormat::GeoInterface {
+            "crs member"
+        } else {
+            "legacy GeoJSON CRS member"
+        };
+        let target = match self.policy {
+            LegacyGeoJsonCrsPolicy::Fixed(None) => {
+                return Err(IoError::parse(
+                    format,
+                    format!("{member} conflicts with crs=None"),
+                ));
             },
-            LegacyGeoJsonCrsPolicy::Adopt(target) => {
-                if let Some(target) = target.or(self.adopted.as_deref()) {
-                    validate_legacy_geojson_crs(Some(legacy), Some(target))
-                } else {
-                    self.adopted = Some(parse_legacy_geojson_crs(legacy)?.ok_or_else(|| {
-                        IoError::geojson("legacy GeoJSON CRS member is not supported")
-                    })?);
-                    Ok(())
-                }
-            },
+            LegacyGeoJsonCrsPolicy::Fixed(target) => target,
+            LegacyGeoJsonCrsPolicy::Adopt => self.adopted.as_deref(),
+        };
+        let declared = parse_legacy_geojson_crs(legacy)?
+            .ok_or_else(|| IoError::parse(format, format!("{member} is not supported")))?;
+        if let Some(target) = target {
+            if !frame::crs_labels_operationally_equal(&declared, target)? {
+                return Err(IoError::parse(
+                    format,
+                    format!("{member} ({declared}) conflicts with crs={target}"),
+                ));
+            }
+        } else {
+            self.adopted = Some(declared);
         }
+        Ok(())
     }
 
     pub(crate) fn reconcile_tree(&mut self, value: &Value) -> Result<()> {
+        self.reconcile_at(value, &JsonPath::Root("$"), ParseFormat::GeoJson)
+    }
+
+    fn reconcile_at(
+        &mut self,
+        value: &Value,
+        path: &JsonPath<'_>,
+        format: ParseFormat,
+    ) -> Result<()> {
         let Some(object) = value.as_object() else {
             return Ok(());
         };
         if let Some(legacy) = object.get("crs") {
-            self.reconcile_declaration(legacy)?;
+            self.reconcile(legacy, format).map_err(|error| {
+                if format == ParseFormat::GeoInterface {
+                    error.with_parse_path(&path.key("crs").render())
+                } else {
+                    error
+                }
+            })?;
         }
-        match object.get("type").and_then(Value::as_str) {
-            Some("Feature") => {
+        let Some(kind) = object.get("type").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        let kind = if format == ParseFormat::GeoInterface {
+            interface_kind(kind)
+        } else {
+            kind
+        };
+        match kind {
+            "Feature" => {
                 if let Some(geometry) = object.get("geometry") {
-                    self.reconcile_tree(geometry)?;
+                    self.reconcile_at(geometry, &path.key("geometry"), format)?;
                 }
             },
-            Some(kind @ ("FeatureCollection" | "GeometryCollection")) => {
+            "FeatureCollection" | "GeometryCollection" => {
                 let key = if kind == "FeatureCollection" {
                     "features"
                 } else {
                     "geometries"
                 };
                 if let Some(children) = object.get(key).and_then(Value::as_array) {
-                    for child in children {
-                        self.reconcile_tree(child)?;
+                    let children_path = path.key(key);
+                    for (index, child) in children.iter().enumerate() {
+                        self.reconcile_at(child, &children_path.index(index), format)?;
                     }
                 }
             },
@@ -928,7 +999,7 @@ impl<'a> GeoJsonCrs<'a> {
 
     pub(crate) fn into_crs(self) -> Option<String> {
         match self.policy {
-            LegacyGeoJsonCrsPolicy::Adopt(target) => target.map(str::to_owned).or(self.adopted),
+            LegacyGeoJsonCrsPolicy::Adopt => self.adopted,
             LegacyGeoJsonCrsPolicy::Fixed(target) => target.map(str::to_owned),
         }
     }
@@ -955,38 +1026,6 @@ pub(crate) fn parse_legacy_geojson_crs(value: &Value) -> Result<Option<String>> 
         other => other,
     };
     Ok(Some(crs::definition(authority)?.to_string()))
-}
-
-/// Reconcile a legacy ``crs`` member with the caller's ``crs=`` frame.
-///
-/// RFC 7946 made top-level ``crs`` obsolete — coordinates are WGS84 — so a
-/// legacy CRS84/EPSG:4326 declaration is ignored when it matches the default
-/// frame. Anything else must agree with ``crs=`` or parsing fails loudly.
-/// Matching is semantic ([`CrsComparison::IgnoreAxisOrder`]), never string
-/// equality — the sole comparator for legacy GeoJSON CRS declarations.
-pub(crate) fn validate_legacy_geojson_crs(
-    legacy: Option<&Value>,
-    target: Option<&str>,
-) -> Result<()> {
-    let Some(legacy) = legacy else {
-        return Ok(());
-    };
-    let Some(target) = target else {
-        return Err(IoError::geojson(
-            "legacy GeoJSON CRS member conflicts with crs=None",
-        ));
-    };
-    let Some(legacy_definition) = parse_legacy_geojson_crs(legacy)? else {
-        return Err(IoError::geojson(
-            "legacy GeoJSON CRS member is not supported",
-        ));
-    };
-    if !frame::crs_labels_operationally_equal(&legacy_definition, target)? {
-        return Err(IoError::geojson(format!(
-            "legacy GeoJSON CRS member ({legacy_definition}) conflicts with crs={target}"
-        )));
-    }
-    Ok(())
 }
 
 /// Apply RFC 7946 §7.1 exclusions for a JSON object Value (dict/bytes path).
@@ -1126,6 +1165,25 @@ fn parse_mapping_geometry_at<const GEO_INTERFACE: bool>(
     }
 }
 
+fn interface_kind(geometry_type: &str) -> &str {
+    // Canonicalize only the type token, with no allocation or changes to
+    // keys or coordinate values. The wire reader still compares exactly.
+    [
+        "Point",
+        "MultiPoint",
+        "LineString",
+        "MultiLineString",
+        "Polygon",
+        "MultiPolygon",
+        "GeometryCollection",
+        "Feature",
+        "FeatureCollection",
+    ]
+    .into_iter()
+    .find(|kind| kind.eq_ignore_ascii_case(geometry_type))
+    .unwrap_or(geometry_type)
+}
+
 fn parse_mapping_geometry_impl<const GEO_INTERFACE: bool>(
     value: &Value,
     path: &JsonPath<'_>,
@@ -1145,15 +1203,7 @@ fn parse_mapping_geometry_impl<const GEO_INTERFACE: bool>(
             "GeoJSON geometry must be an object"
         })
     })?;
-    // §7.1 before kind dispatch so Point+properties / GC+coordinates reject.
-    if GEO_INTERFACE {
-        if object.contains_key("crs") {
-            return Err(mapping_error::<GEO_INTERFACE>(
-                "from_geo_interface does not accept a crs member; supply space= explicitly",
-            )
-            .with_parse_path(&path.key("crs").render()));
-        }
-    } else {
+    if !GEO_INTERFACE {
         reject_rfc7946_value_object(object)?;
         validate_geojson_bbox_member(object)?;
     }
@@ -1165,25 +1215,10 @@ fn parse_mapping_geometry_impl<const GEO_INTERFACE: bool>(
         })
     })?;
     let geometry_type = if GEO_INTERFACE {
-        // Canonicalize only the type token, with no allocation or changes to
-        // keys or coordinate values. The wire reader still compares exactly.
-        let canonical = [
-            "Point",
-            "MultiPoint",
-            "LineString",
-            "MultiLineString",
-            "Polygon",
-            "MultiPolygon",
-            "GeometryCollection",
-            "Feature",
-            "FeatureCollection",
-        ]
-        .into_iter()
-        .find(|kind| kind.eq_ignore_ascii_case(geometry_type))
-        .unwrap_or(geometry_type);
+        let canonical = interface_kind(geometry_type);
         if matches!(canonical, "Feature" | "FeatureCollection") {
             return Err(mapping_error::<GEO_INTERFACE>(
-                "from_geo_interface expects a geometry, not a Feature or FeatureCollection",
+                "expected one geometry, not a Feature or FeatureCollection in this position",
             ));
         }
         reject_cross_type_value_members(object, canonical, ParseFormat::GeoInterface)?;

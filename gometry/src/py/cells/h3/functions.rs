@@ -1,8 +1,7 @@
+use crate::grid::h3_coverer::h3_native_overlap_witness;
 use crate::grid::spherical_arc::H3BoundingWindow;
 use crate::grid::spherical_arc::h3_boundary::h3_cell_contains_windows;
-use crate::py::cells::coverage_ops::{
-    GridCoverError, SortedCells, collect_cover_ids, parse_max_cells,
-};
+use crate::py::cells::coverage_ops::{SortedCells, collect_cover_ids, parse_max_cells};
 use crate::py::cells::engine::grid_overlap_cover_dispatch;
 use crate::py::cells::h3::register::build_coverage;
 use crate::py::cells::h3::{
@@ -295,9 +294,11 @@ pub(in crate::py::cells) fn h3_cell_index(cell: &Bound<'_, PyAny>) -> PyResult<C
 
 /// Cover a geometry with H3 cells at ``resolution``.
 ///
-/// The result is a ``CellArray`` of cells satisfying ``cell_rule``. Keep the
-/// source geometry separately and use the free ``gm.*`` predicates for exact
-/// geometry questions.
+/// The result is a ``CellArray`` of cells satisfying ``cell_rule``.
+///
+/// Coverage tests the geometry after WGS 84 normalization. It is not a
+/// complete filter for independently assigned point IDs. Use `SpatialIndex`
+/// in the source Space to find matching rows.
 ///
 /// Parameters
 /// ----------
@@ -310,14 +311,9 @@ pub(in crate::py::cells) fn h3_cell_index(cell: &Bound<'_, PyAny>) -> PyResult<C
 ///     H3 resolution (``0``-``15``; finer at higher values).
 ///
 /// cell_rule : {'within', 'center', 'overlap', 'bbox'}, default 'overlap'
-///     Which cells to materialize, strictest to loosest. ``'within'``: only
-///     cells entirely inside — cells the area fully owns. ``'center'``:
-///     cells whose center is inside — unique assignment, balanced point
-///     binning. ``'overlap'``: every cell touching the geometry — a
-///     complete-coverage superset, the safe default for candidate keys.
-///     ``'bbox'``: every cell meeting the geometry's envelope, one window per
-///     part and split at the antimeridian — loosest and fastest.
-///     The rule never affects the exact predicates.
+///     Select cells wholly inside, cells whose center is covered, all cells
+///     touching the geometry (including the boundary), or cells meeting a
+///     part's envelope (split at the antimeridian), respectively.
 ///
 /// max_cells : int or None, default 1000000
 ///     Hard cap on returned cells and retained result allocation. Discarded
@@ -377,16 +373,7 @@ pub(super) fn h3_cover(
             geom,
             GridKind::H3Cell,
             max_cells,
-            |point| {
-                let (longitude, latitude) = crate::grid::canonical_lonlat(point.x, point.y);
-                LatLng::new(latitude, longitude)
-                    .map(|point| u64::from(point.to_cell(resolution)))
-                    .map_err(|error| {
-                        GridCoverError::Native(crate::geometry::GeometryErrorKind::message(
-                            error.to_string(),
-                        ))
-                    })
-            },
+            |point| h3_native_overlap_witness(point, resolution).map(u64::from),
             build,
         )
     } else {

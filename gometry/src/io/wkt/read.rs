@@ -118,17 +118,21 @@ impl<'a> WktParser<'a> {
 
     fn read_header(&mut self, parent_scope: ParentScope) -> Result<WktHeader> {
         let start = self.position();
-        let mut body_opened = false;
-        while let Some(byte) = self.cursor.peek() {
-            if byte == b'(' {
-                self.open_parenthesis()?;
-                body_opened = true;
-                break;
-            }
-            if matches!(parent_scope, ParentScope::Collection) && matches!(byte, b',' | b')') {
-                break;
-            }
-            self.advance_char()?;
+        // ASCII delimiters are always UTF-8 boundaries. Leave the enclosing
+        // collection's separator in place for an EMPTY member.
+        let remaining = self.cursor.remaining;
+        let len = remaining
+            .iter()
+            .position(|&byte| {
+                byte == b'('
+                    || (matches!(parent_scope, ParentScope::Collection)
+                        && matches!(byte, b',' | b')'))
+            })
+            .unwrap_or(remaining.len());
+        self.advance_cursor_by(len)?;
+        let body_opened = self.cursor.peek() == Some(b'(');
+        if body_opened {
+            self.open_parenthesis()?;
         }
 
         let text = self

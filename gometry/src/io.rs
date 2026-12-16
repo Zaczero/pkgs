@@ -876,24 +876,40 @@ pub(crate) fn crs_from_srid(code: NonZeroU32) -> Result<smol_str::SmolStr> {
 #[derive(Clone, Debug)]
 pub(crate) struct DestinationCrs(pub(crate) smol_str::SmolStr);
 
-/// Resolve an optional normalized EWKB/EWKT SRID (`None` = CRS-free).
-pub(crate) fn crs_from_optional_srid(
-    srid: Option<NonZeroU32>,
-) -> Result<Option<smol_str::SmolStr>> {
-    srid.map(crs_from_srid).transpose()
+/// Implicit geometry imports need a resolved frame for each individual row.
+/// Keep successful definitions for this one import, resolving a new identifier
+/// before moving past its row. Plain WKB and SRID zero allocate no entries.
+#[derive(Default)]
+pub(crate) struct EpsgSrids(std::collections::BTreeMap<NonZeroU32, crate::Crs>);
+
+impl EpsgSrids {
+    pub(crate) fn resolve(&mut self, srid: Option<NonZeroU32>) -> Result<Option<crate::Crs>> {
+        use std::collections::btree_map::Entry;
+        let Some(code) = srid else { return Ok(None) };
+        let crs = match self.0.entry(code) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(crs_from_srid(code)?),
+        };
+        Ok(Some(crs.clone()))
+    }
+
+    pub(crate) fn decode_wkb(&mut self, bytes: &[u8]) -> Result<(Shape, Option<crate::Crs>)> {
+        let value = parse_wkb(bytes)?;
+        Ok((value.shape, self.resolve(value.srid)?))
+    }
 }
 
 /// Distinct nonzero wire identifiers and the first nested member path for each.
 pub(crate) type WkbNamespaceSrids = Vec<(NonZeroU32, String)>;
 
-/// Decoded WKB/EWKB payload and its wire-level spatial reference declarations.
+/// Decoded WKB or WKT and its wire-level spatial reference declarations.
 ///
 /// `srid` is `None` for plain WKB and for PostGIS SRID 0 (unknown). Nonzero
 /// codes stay numeric until a consumer resolves them through [`crs_from_srid`];
-/// bulk admission defers resolution until a fallback check or final frame
-/// resolution needs the definition. `namespace_srids` is present only for
+/// bulk admission resolves each identifier on its first row.
+/// `namespace_srids` is present only for
 /// database-local admission and preserves first-seen identifier order.
-pub(crate) struct WkbGeometry {
+pub(crate) struct WireGeometry {
     pub shape: Shape,
     pub srid: Option<NonZeroU32>,
     /// Distinct nonzero identifiers and their first member paths, collected
@@ -921,7 +937,7 @@ mod wkt;
 pub(crate) use geojson::parse_geojson;
 pub(crate) use geojson::{
     DefiningMembers, GEOJSON_M_ERROR, GeoJsonCrs, GeoJsonMemberKind, GeometrySink, JsonPath,
-    LegacyGeoJsonCrsPolicy, emit_geojson, geojson_domain_for_shape, geojson_domain_for_space,
+    LegacyGeoJsonCrsPolicy, emit_geo_interface, geojson_domain_for_shape, geojson_domain_for_space,
     inexact_coordinate, parse_geo_interface, parse_geojson_at, reject_rfc7946_cross_type_members,
     reject_rfc7946_value_object, to_geojson_feature_geometry, to_geojson_string,
     to_geojson_string_for_space, validate_geojson_bbox, validate_geojson_bbox_member,

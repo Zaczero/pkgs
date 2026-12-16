@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 
 use super::{
     DemandPiece, DemandRole, MappedGeographicReference, PiecePreimage, RegionReference,
-    RegionSource, Result, SourceObligations, SourceView, SpaceCoordinateRequest, TargetAdmission,
-    TopologyDomain, empty_current_admission,
+    RegionSource, RegionalSite, Result, SourceObligations, SourceView, SpaceCoordinateRequest,
+    TargetAdmission, TopologyDomain, empty_current_admission,
 };
 use crate::crs::{
     CoordinateDomainRelation, CoordinateMapDomain, CoordinateMapUse, CoordinateObservation,
@@ -1100,7 +1100,7 @@ where
             };
             let orientation = frame.orientation();
             let anchor = MappedGeographicReference::Regional {
-                unselected_site: proof.excluded_target_site()?,
+                site: RegionalSite::Excluded(proof.excluded_target_site()?),
                 map_reversed: proof.reversed()?
                     ^ reference.reverse_native()
                     ^ source_reversed

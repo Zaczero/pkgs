@@ -58,6 +58,7 @@ pub(crate) fn lonlat_to_point(lon: f64, lat: f64) -> Point3 {
 /// Exact face centres and accepted normalized poles therefore need literal
 /// zero/one components; `sin(90°)`'s residual is enough to select one face
 /// and silently omit its closed-set neighbours.
+#[cfg(test)]
 pub(crate) fn lonlat_to_closed_owner_point(lon: f64, lat: f64) -> Point3 {
     if lat.to_bits() == 90.0_f64.to_bits() {
         return Point3::new(0.0, 0.0, 1.0);

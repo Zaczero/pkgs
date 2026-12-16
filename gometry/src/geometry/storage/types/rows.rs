@@ -561,15 +561,6 @@ enum LineRowSource<'a> {
 }
 
 impl GeometryArrayStorage {
-    /// First curve or surface in the stored rows, including typed empties and
-    /// collection members. Packed storage holds only simple features.
-    pub(crate) fn extended_kind(&self) -> Option<GeometryKind> {
-        match self {
-            Self::Mixed(shapes) => shapes.iter().find_map(Shape::extended_kind),
-            Self::Packed(_) => None,
-        }
-    }
-
     pub(crate) fn point_rows(&self) -> Option<PointRows<'_>> {
         match self {
             Self::Mixed(shapes) => shapes

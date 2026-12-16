@@ -3,17 +3,19 @@ use pyo3::prelude::*;
 
 use crate::error::{Error, ResourceError};
 use crate::geographic::{
-    GeographicDiagnostic, GeographicFrame, GeographicViewError, ScalarGeographicView,
-    lonlat as geographic,
+    GeographicDiagnostic, GeographicFrame, GeographicSupportEnvelope, GeographicViewError,
+    ScalarGeographicView, lonlat as geographic,
 };
+use crate::geometry::numerics::product::two_sum;
 use crate::geometry::space::GeometryModel;
 use crate::geometry::storage::{
     ArrayRows, GeometryArrayStorage, LogicalRow, StorageLayout, ValidityMask,
 };
-use crate::geometry::{Shape, SpaceShapeTransform, TopologyDomain};
+use crate::geometry::{Bounds, Shape, SpaceShapeTransform, SphericalBounds, TopologyDomain};
 use crate::grid::cell::{HierarchicalCell, RectGridCell};
 use crate::grid::coverer::{self, RectCoverRule};
 use crate::grid::source_query::GridSourceOwner;
+use crate::grid::tile::TILE_MAX_LATITUDE;
 use crate::grid::{CoverBudgetExceeded, CoverError, normalize_grid_source};
 use crate::py::cells::CellRule;
 use crate::py::errors;
@@ -55,7 +57,12 @@ impl<C: Ord> SortedCells<C> {
     }
 }
 
+/// Validate the latitude extrema and physical pole membership (north, south)
+/// of one component before either seam splitting or cell traversal.
+pub(super) type LatitudeCheck = fn(Bounds, [bool; 2]) -> Result<(), GridCoverError>;
+
 pub(crate) trait RectCoverSpec {
+    const LATITUDE_CHECK: Option<LatitudeCheck> = None;
     type Cell: RectGridCell + HierarchicalCell;
 
     fn roots() -> Vec<Self::Cell>;
@@ -131,7 +138,7 @@ fn grid_cover_error_py(error: GridCoverError) -> PyErr {
         },
         GridCoverError::Type => errors::geometry_type_err("expected Point geometry"),
         GridCoverError::TileLatitude(lat) => InvalidGeometryError::new_err(format!(
-            "latitude {lat} is outside the square Web Mercator tile grid ±85.05112878 degrees"
+            "latitude {lat} is outside the square Web Mercator tile grid ±{TILE_MAX_LATITUDE} degrees"
         )),
         GridCoverError::Geographic(diagnostic) => {
             let error = geographic::geographic_admission_error(&diagnostic);
@@ -293,15 +300,17 @@ impl GridSourceAdmission {
         &self,
         geometry: &PyGeometry,
         remaining: Option<usize>,
-        containing_cell: &impl Fn(crate::Point) -> Result<u64, GridCoverError>,
+        containing_cell: &impl Fn(crate::Point) -> Option<u64>,
     ) -> Result<PyGeometry, GridCoverError> {
         use std::ops::ControlFlow;
 
         let model = geometry.frame.model();
+        // A native fan cannot prove contact with a published Spherical loop.
         // This proof uses only written original endpoints. If even their
         // occurrence count fits, a witness pass cannot establish exhaustion.
         let witness_budget = remaining.filter(|&remaining| {
-            self.transformer.is_some()
+            model != GeometryModel::Spherical
+                && self.transformer.is_some()
                 && !crate::geometry::ShapeCountQuery::default()
                     .coordinates_at_most(geometry.shape.shape(), remaining)
         });
@@ -313,7 +322,7 @@ impl GridSourceAdmission {
                 move |point| {
                     let cell = Self::normalize_shape_for_model(&Shape::Point(point), model)
                         .and_then(|shape| match shape {
-                            Shape::Point(point) => containing_cell(point),
+                            Shape::Point(point) => Ok(containing_cell(point)),
                             Shape::MultiPoint(_)
                             | Shape::LineString(_)
                             | Shape::MultiLineString(_)
@@ -333,7 +342,8 @@ impl GridSourceAdmission {
                         });
                     match cell {
                         Err(error) => ControlFlow::Break(error),
-                        Ok(cell) => {
+                        Ok(None) => ControlFlow::Continue(()),
+                        Ok(Some(cell)) => {
                             cells.insert(cell);
                             if cells.len() > remaining {
                                 ControlFlow::Break(GridCoverError::Budget(
@@ -510,12 +520,10 @@ pub(crate) fn collect_cover_ids(values: impl IntoIterator<Item = u64>) -> Vec<u6
     values.into_iter().collect()
 }
 
-/// Build canonical cell ids from one admitted selected source. The working
-/// shape is consumed only by bbox-window construction; callers own source and
-/// tile-domain admission before this operation.
+/// Build canonical cell ids from one admitted source. Bbox and domain
+/// admission use the same per-part support before any seam split.
 pub(crate) fn build_rect_coverage_ids<S>(
     membership: &PyGeometry,
-    cover_shape: &Shape,
     depth: u8,
     cell_rule: CellRule,
     max_cells: Option<usize>,
@@ -525,16 +533,32 @@ where
 {
     let domain = crate::geometry::topology_domain(&membership.frame)?;
     if cell_rule == CellRule::Bbox {
-        let windows = if let TopologyDomain::Spherical(frame) = domain {
-            spherical_envelope_windows(membership.shape.as_ref(), frame)?
-        } else {
-            envelope_windows(cover_shape)
-        };
+        let mut windows = Vec::new();
+        visit_component_bounds(membership.shape.as_ref(), domain, |bounds, poles| {
+            if let Some(check) = S::LATITUDE_CHECK {
+                check(bounds, poles)?;
+            }
+            push_windows(&mut windows, bounds);
+            push_rect_boundary_aliases(&mut windows, bounds);
+            Ok(())
+        })?;
         let covered = coverer::cover_windows(&windows, S::roots(), depth, max_cells)?;
         return Ok(SortedCells::from_sorted(collect_cover_ids(
             covered.into_iter().map(|cell| S::id(&cell)),
         ))
         .into_vec());
+    }
+    if let Some(check) = S::LATITUDE_CHECK {
+        let source = membership.shape.as_ref();
+        // Straight edges cannot overshoot their endpoints. A selected polar
+        // interior may extend further, but the corresponding pole admits it.
+        if matches!(domain, TopologyDomain::Spherical(_))
+            || source
+                .bounds()
+                .is_some_and(|bounds| check(bounds, [false; 2]).is_err())
+        {
+            visit_component_bounds(source, domain, check)?;
+        }
     }
     let owner = GridSourceOwner::build(membership.shape.as_ref(), domain)?;
     let mut query = owner.query()?;
@@ -554,39 +578,96 @@ where
     .into_vec())
 }
 
-/// Bounds each spherical source component using its selected normal-arc support.
-///
-/// Seam-crossing longitude intervals become two ordered CRS84 windows; Full
-/// and pole-enclosing support retain their full-longitude bounds.
-pub(crate) fn spherical_envelope_windows(
+/// Latitude extrema and pole membership (north, south) from the same atomic
+/// source. A merged multipart could hide overflow behind another part's pole.
+fn visit_component_bounds(
     source: &Shape,
-    frame: GeographicFrame,
-) -> Result<Vec<crate::geometry::Bounds>, GridCoverError> {
-    let mut windows = Vec::new();
-    let half_period = frame.longitude().half_period();
+    domain: TopologyDomain,
+    mut visit: impl FnMut(Bounds, [bool; 2]) -> Result<(), GridCoverError>,
+) -> Result<(), GridCoverError> {
     source.try_for_each_first_component(&mut |component| {
-        if let Some(bounds) = crate::geometry::spherical_shape_bounds(&component.to_shape(), frame)?
-        {
-            if bounds.minx() > bounds.maxx() {
-                windows.push(crate::geometry::Bounds::new_raw(
-                    bounds.minx(),
-                    bounds.miny(),
-                    half_period,
-                    bounds.maxy(),
-                ));
-                windows.push(crate::geometry::Bounds::new_raw(
-                    -half_period,
-                    bounds.miny(),
-                    bounds.maxx(),
-                    bounds.maxy(),
-                ));
-            } else {
-                windows.push(bounds);
-            }
+        let part = component.to_shape();
+        let bounds = match domain {
+            TopologyDomain::Spherical(frame) => {
+                let mut extent = SphericalBounds::new(frame);
+                let poles = extent.include_with_poles(&part)?;
+                if let Some(bounds) = extent.finish() {
+                    visit(bounds, poles)?;
+                }
+                return Ok(());
+            },
+            TopologyDomain::Chart(frame) => GeographicSupportEnvelope::try_from_shape(frame, &part)
+                .map_err(Error::from)?
+                .bounds(frame),
+            TopologyDomain::Cartesian => part.bounds().map(planar_window),
+        };
+        if let Some(bounds) = bounds {
+            let poles = [bounds.maxy(), bounds.miny()]
+                .map(|lat| geographic::normalized_geographic_pole(lat).is_some());
+            visit(bounds, poles)?;
         }
-        Ok::<_, Error>(())
-    })?;
-    Ok(windows)
+        Ok(())
+    })
+}
+
+/// Project the literal longitude interval onto the periodic grid, never
+/// replacing a long chord by a shortest Chart edge. A complete turn has
+/// coincident endpoint aliases but visits every column.
+pub(super) fn planar_window(bounds: Bounds) -> Bounds {
+    let (west, east) = (bounds.minx(), bounds.maxx());
+    if west >= -180.0 && east <= 180.0 {
+        return bounds;
+    }
+    let (span, tail) = two_sum(east, -west);
+    let (left, right) = if span > 360.0 || (span.to_bits() == 360.0_f64.to_bits() && tail >= 0.0) {
+        (-180.0, 180.0)
+    } else {
+        let axis = GeographicFrame::crs84().longitude();
+        let wrap = |x| axis.canonicalize(x).expect("admitted longitude").get();
+        (wrap(west), wrap(east))
+    };
+    Bounds::new_raw(left, bounds.miny(), right, bounds.maxy())
+}
+
+/// Represent a wrapped CRS84 envelope by its two ordered banks.
+fn push_windows(windows: &mut Vec<Bounds>, bounds: Bounds) {
+    if bounds.minx() > bounds.maxx() {
+        windows.push(Bounds::new_raw(
+            bounds.minx(),
+            bounds.miny(),
+            180.0,
+            bounds.maxy(),
+        ));
+        windows.push(Bounds::new_raw(
+            -180.0,
+            bounds.miny(),
+            bounds.maxx(),
+            bounds.maxy(),
+        ));
+    } else {
+        windows.push(bounds);
+    }
+}
+
+/// Rectangular traversal compares linear closed intervals. Add only the
+/// missing equivalent boundary sites, not an entire longitude band.
+fn push_rect_boundary_aliases(windows: &mut Vec<Bounds>, bounds: Bounds) {
+    if bounds.minx() <= -180.0 && bounds.maxx() >= 180.0 {
+        return;
+    }
+    if bounds.minx() <= -180.0 || bounds.maxx() >= 180.0 {
+        let seam = if bounds.minx() <= -180.0 {
+            180.0
+        } else {
+            -180.0
+        };
+        windows.push(Bounds::new_raw(seam, bounds.miny(), seam, bounds.maxy()));
+    }
+    for pole in [-90.0, 90.0] {
+        if bounds.miny() <= pole && pole <= bounds.maxy() {
+            windows.push(Bounds::new_raw(-180.0, pole, 180.0, pole));
+        }
+    }
 }
 
 /// Shared error and source-normalization helpers for grid factories.
@@ -622,77 +703,30 @@ pub(crate) fn parse_max_cells(value: &Bound<'_, PyAny>) -> PyResult<Option<usize
     }
 }
 
-pub(crate) fn cover_working_shape(frame: &Space, lonlat: &Shape) -> Result<Shape, GridCoverError> {
-    let domain = crate::geometry::topology_domain(frame)?;
-    // Cell membership observes XY only; this temporary working image never
-    // publishes source ordinates.
-    let lonlat = lonlat.force_2d()?;
-    if let TopologyDomain::Chart(frame) = domain
-        && crate::geometry::crosses_antimeridian_in_frame(&lonlat, frame)
-    {
-        Ok(lonlat.split_antimeridian_in_frame(frame)?)
-    } else {
-        Ok(lonlat)
-    }
-}
-
-/// Derive the XY working image used for Chart bounds and tile-domain admission.
-///
-/// Non-bbox membership classification uses the admitted source's model-specific
-/// query instead of this temporary shape.
-pub(crate) fn coverage_factory_shapes(
-    geometry: &PyGeometry,
-    label: &'static str,
-) -> Result<Shape, GridCoverError> {
-    let shape = geometry.shape.as_ref();
-    if shape.is_empty() {
-        return Err(GridCoverError::Empty(label));
-    }
-    // `membership_geometry` is the admitted WGS84 source. Derive the working
-    // image from that frame, never from the caller's pre-reprojection frame:
-    // a projected source may become antimeridian-crossing only after this
-    // conversion.
-    cover_working_shape(&geometry.frame, shape)
-}
-
-/// The lon/lat windows `cell_rule='bbox'` covers: the envelope of every
-/// atomic component of the admitted working shape, split in two where it
-/// wraps the antimeridian. A Full member contributes the complete world
-/// window. One merged envelope would flood the ground between distant parts,
-/// and the band behind a seam split, with unrelated cells.
-pub(crate) fn envelope_windows(cover_shape: &Shape) -> Vec<crate::geometry::Bounds> {
-    if cover_shape.has_full_polygon() {
-        return vec![crate::geometry::Bounds::new_raw(-180.0, -90.0, 180.0, 90.0)];
-    }
+/// Ordered CRS84 windows of each original part. Split the envelope, never
+/// the source: a directed complement can occupy both poles without a seam edge.
+pub(crate) fn envelope_windows(
+    source: &Shape,
+    domain: TopologyDomain,
+) -> Result<Vec<Bounds>, GridCoverError> {
     let mut windows = Vec::new();
-    cover_shape
-        .try_for_each_first_component(&mut |component| {
-            let Some(bounds) = component.to_shape().bounds() else {
-                return Ok(());
-            };
-            let (west, south, east, north) =
-                (bounds.minx(), bounds.miny(), bounds.maxx(), bounds.maxy());
-            if west > east {
-                windows.push(crate::geometry::Bounds::new_raw(west, south, 180.0, north));
-                windows.push(crate::geometry::Bounds::new_raw(-180.0, south, east, north));
-            } else {
-                windows.push(bounds);
-            }
-            Ok::<_, std::convert::Infallible>(())
-        })
-        .expect("component windows cannot fail");
-    windows
+    visit_component_bounds(source, domain, |bounds, _| {
+        push_windows(&mut windows, bounds);
+        Ok(())
+    })?;
+    Ok(windows)
 }
 
-/// [`envelope_windows`] as query shapes, for grids whose cells are not lon/lat
-/// rectangles and so cover the windows under `'overlap'`.
-pub(crate) fn envelope_window_shapes(cover_shape: &Shape) -> Result<Vec<Shape>, GridCoverError> {
-    let windows = envelope_windows(cover_shape);
-    let mut shapes = Vec::with_capacity(windows.len());
-    for window in windows {
-        shapes.push(bounds_query_shape(window)?);
-    }
-    Ok(shapes)
+/// Query shapes for grids whose cells are not longitude/latitude rectangles.
+pub(crate) fn envelope_window_shapes(
+    source: &Shape,
+    domain: TopologyDomain,
+) -> Result<Vec<Shape>, GridCoverError> {
+    let windows = envelope_windows(source, domain)?;
+    windows
+        .into_iter()
+        .map(|bounds| bounds_query_shape(bounds).map_err(GridCoverError::from))
+        .collect()
 }
 
 fn bounds_query_shape(bounds: crate::geometry::Bounds) -> crate::error::Result<Shape> {
@@ -727,7 +761,10 @@ mod tests {
                 expanded.push(bounds);
             }
         });
-        assert_eq!(super::envelope_windows(&source), expanded);
+        assert_eq!(
+            super::envelope_windows(&source, crate::geometry::TopologyDomain::Cartesian).unwrap(),
+            expanded
+        );
 
         let mut shared = line(-5.0, -4.0);
         for _ in 0..9 {
@@ -745,7 +782,12 @@ mod tests {
             })
             .expect("component traversal cannot fail");
         assert_eq!(first_owner_components, 2);
-        assert_eq!(super::envelope_windows(&shared).len(), 2);
+        assert_eq!(
+            super::envelope_windows(&shared, crate::geometry::TopologyDomain::Cartesian)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -768,12 +810,16 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native PROJ FFI")]
-    fn scalar_empty_is_empty_coverage() {
+    fn empty_source_contributes_no_envelope_windows() {
         let geometry = crate::PyGeometry::wgs84(Shape::empty_polygon());
         let admission = GridSourceAdmission::new(&geometry.frame).unwrap();
         let admitted = admission.admit_geometry(&geometry).unwrap();
-        let error = super::coverage_factory_shapes(&admitted, "H3").expect_err("empty scalar");
-        assert!(matches!(error, GridCoverError::Empty("H3")), "{error:?}");
+        let windows = super::envelope_windows(
+            admitted.shape.as_ref(),
+            crate::geometry::TopologyDomain::Chart(GeographicFrame::crs84()),
+        )
+        .unwrap();
+        assert!(windows.is_empty());
     }
 
     #[test]

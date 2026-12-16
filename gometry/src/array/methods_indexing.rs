@@ -87,9 +87,8 @@ where
         return Ok(typed.clone());
     }
     let cast = array.cast_to_type(target)?;
-    cast.cast_into::<PyArrayDyn<T>>().map_err(|_| {
-        PyTypeError::new_err("NumPy cast did not produce the expected typed array")
-    })
+    cast.cast_into::<PyArrayDyn<T>>()
+        .map_err(|_| PyTypeError::new_err("NumPy cast did not produce the expected typed array"))
 }
 
 pub(crate) fn numpy_integer_fancy_index<T>(

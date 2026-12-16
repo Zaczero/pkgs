@@ -270,33 +270,42 @@ impl Fixed {
     pub(super) fn carrier_component_bounds(
         &self,
         endpoints: [Direction<'_>; 2],
+        work: &mut impl crate::work::Work,
     ) -> Result<Option<[[Interval; 3]; 2]>> {
-        let [first, last] = endpoints.map(|direction| self.direction(direction));
-        let bounds = [first?, last?];
-        let scale = bounds
+        let [first, last] = endpoints;
+        let bounds = [
+            self.direction_with_work(first, work)?,
+            self.direction_with_work(last, work)?,
+        ];
+        let mut largest = &bounds[0][0].lower;
+        for value in bounds
             .iter()
             .flatten()
             .flat_map(|bound| [&bound.lower, &bound.upper])
-            .max_by(|a, b| a.cmp_magnitude(b))
-            .expect("three components at each end")
-            .clone()
-            .abs();
-        if scale.sign() == ExactSign::Zero {
+        {
+            if value.cmp_magnitude_with_work(largest, work)?.is_gt() {
+                largest = value;
+            }
+        }
+        if largest.is_zero() {
             return Ok(None);
         }
-        let convert = |bound: Bounds| -> Result<Interval> {
-            let lower = ExactRational::new(bound.lower, scale.clone())?
-                .outward_bounds()?
-                .0;
-            let upper = ExactRational::new(bound.upper, scale.clone())?
-                .outward_bounds()?
-                .1;
+        let scale = largest.try_clone_with_work(work)?.abs();
+        let mut convert = |bound: Bounds| -> Result<Interval> {
+            let lower =
+                ExactRational::new_with_work(bound.lower, scale.try_clone_with_work(work)?, work)?
+                    .outward_bounds_with_work(work)?
+                    .0;
+            let upper =
+                ExactRational::new_with_work(bound.upper, scale.try_clone_with_work(work)?, work)?
+                    .outward_bounds_with_work(work)?
+                    .1;
             Ok(Interval::from_bounds(lower, upper))
         };
-        let endpoint =
+        let mut endpoint =
             |[x, y, z]: [Bounds; 3]| -> Result<_> { Ok([convert(x)?, convert(y)?, convert(z)?]) };
-        let [first, last] = bounds.map(endpoint);
-        Ok(Some([first?, last?]))
+        let [first, last] = bounds;
+        Ok(Some([endpoint(first)?, endpoint(last)?]))
     }
 
     /// Nominate both endpoints only when their difference in direction is
@@ -437,11 +446,11 @@ impl Fixed {
         Ok(self.sign(&sum))
     }
 
-    /// Strict mixed-direction filter before building a Fourier determinant.
+    /// Strict direction filter before building a Fourier determinant.
     ///
-    /// Original and actual codec rays can differ below a binary64 component's
-    /// interval width. Direct fixed-point evaluation resolves ordinary codec
-    /// residuals without expanding and sorting their symbolic products. An
+    /// Near-parallel crossings and original/codec residuals can be smaller
+    /// than a binary64 component's interval width. Evaluate the original
+    /// recipes without expanding and sorting their symbolic products. An
     /// unresolved sign, including exact zero, still needs the original resolver.
     #[cfg(test)]
     pub(super) fn orientation(
@@ -939,6 +948,45 @@ mod tests {
             })
             .unwrap();
         assert_eq!(arithmetic.sign(&value), Some(expected));
+    }
+
+    #[test]
+    fn near_parallel_crossings_keep_the_meridian_and_its_two_sides() {
+        use crate::geographic::GeographicFrame;
+        use crate::geometry::Point;
+
+        let predicates = super::super::Predicates::new().unwrap();
+        let site = |x, y| {
+            predicates
+                .original(GeographicFrame::crs84(), Point::new_raw_xy(x, y))
+                .unwrap()
+        };
+        let south = site(45.0, -60.0);
+        let north = site(45.0, 60.0);
+        let west = site(45.0_f64.next_down(), -15.0);
+        let east = site(45.0_f64.next_up(), 15.0);
+        let higher = site(45.0_f64.next_up(), 45.0);
+        // Both tilted arcs cross 45 E from west to east. The symmetric
+        // arc crosses on the equator and the other strictly north of it.
+        let crossing = |end| Direction::Crossing {
+            supports: [[&south, &north], [&west, end]],
+            negative: true,
+        };
+        let a = crossing(&east);
+        let b = crossing(&higher);
+        let arithmetic =
+            Fixed::new(super::super::CROSSING_ORIENTATION_BITS, &predicates.angles).unwrap();
+        for (c, sign) in [
+            (Direction::Original(&east), ExactSign::Negative),
+            (Direction::Original(&west), ExactSign::Positive),
+            (Direction::Original(&north), ExactSign::Zero),
+        ] {
+            assert_eq!(
+                arithmetic.orientation(a, b, c).unwrap(),
+                (sign != ExactSign::Zero).then_some(sign)
+            );
+            assert_eq!(predicates.orientation(a, b, c).unwrap(), sign);
+        }
     }
 
     #[rstest::rstest]

@@ -12,7 +12,7 @@ use crate::geometry::embedding_completion::admission::{
     KnownIncidenceProblem, known_incidence_problem,
 };
 use crate::geometry::embedding_completion::mapped::{
-    MappedAttempt, MappedEdge, MappedPort, MappedSampleRequest,
+    MappedAttempt, MappedEdge, MappedPort, MappedSampleRequest, RegionalSite,
 };
 use crate::geometry::embedding_completion::points::ExactPoints;
 use crate::geometry::numerics::product::ExactSign;
@@ -38,7 +38,7 @@ impl CubeAtlas {
         vertices: &[Option<u32>],
         edges: &[MappedEdge],
         excluded_poles: &[GeodeticPole],
-        proof_site: Option<Point>,
+        proof_site: Option<RegionalSite>,
         work: &mut impl Work,
     ) -> Result<MappedAttempt<Self>> {
         let mut directions = vec![None; vertices.len()];
@@ -70,11 +70,13 @@ impl CubeAtlas {
             .collect::<Result<Vec<_>>>()?;
         let proof_site_node = if let Some(site) = proof_site {
             let node = u32::try_from(directions.len()).map_err(|_| ResourceError::SizeOverflow)?;
-            directions.push(
-                publication::site(frame, site)?
-                    .ray
-                    .map(ExactDyadic::from_f64),
-            );
+            let ray = match site {
+                RegionalSite::Excluded(point) => publication::site(frame, point)?.ray,
+                // The exact dyadic ray itself is the correspondence. A
+                // geographic round trip could land in a different host.
+                RegionalSite::SourceFace { ray, .. } => ray,
+            };
+            directions.push(ray.map(ExactDyadic::from_f64));
             Some(node)
         } else {
             None

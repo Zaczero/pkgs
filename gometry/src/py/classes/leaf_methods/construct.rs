@@ -4,8 +4,7 @@
 //! [`crate::py::functions::constructors`], then attaches the typed leaf marker through
 //! [`PyClassInitializer`].
 
-use pyo3::exceptions::PyTypeError;
-use pyo3::prelude::{PyAnyMethods as _, PyClassInitializer, PyListMethods as _, PyResult, Python};
+use pyo3::prelude::{PyClassInitializer, PyResult, Python};
 use pyo3::types::{PyDict, PyType};
 use pyo3::{Bound, PyAny};
 
@@ -17,9 +16,9 @@ use crate::py::classes::leaf_methods::{
 };
 use crate::py::errors::InvalidGeometryError;
 use crate::py::functions::constructors::{
-    build_circular_string, build_composite, build_geometry_collection, build_line_string,
-    build_multi_line_string, build_multi_point, build_multi_polygon, build_point, build_polygon,
-    require_planar,
+    build_circular_string, build_composite, build_curve_polygon, build_geometry_collection,
+    build_line_string, build_multi_line_string, build_multi_point, build_multi_polygon,
+    build_point, build_polygon, require_planar,
 };
 use crate::py::replace::{
     ReplacePresence, reject_unknown_kwargs, replace_optional_f64, replace_presence, replace_space,
@@ -944,40 +943,14 @@ impl PyCurvePolygon {
     #[new]
     #[pyo3(signature = (shell = None, holes = None, *, space = None))]
     fn new(
-        py: Python<'_>,
         shell: Option<&Bound<'_, PyAny>>,
         holes: Option<&Bound<'_, PyAny>>,
         space: Option<&PySpace>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        let request = SpaceRequest::from(space);
-        let rings = match shell {
-            None => {
-                if let Some(holes) = holes {
-                    let mut holes = crate::py_iter_or_error(holes, || {
-                        PyTypeError::new_err("curve polygon holes must be an iterable")
-                    })?;
-                    if holes.next().transpose()?.is_some() {
-                        return Err(InvalidGeometryError::new_err(
-                            "an empty curve polygon cannot have holes",
-                        ));
-                    }
-                }
-                None
-            },
-            Some(shell) => {
-                let rings = pyo3::types::PyList::new(py, [shell])?;
-                if let Some(holes) = holes {
-                    for hole in holes.try_iter()? {
-                        rings.append(hole?)?;
-                    }
-                }
-                Some(rings.into_any())
-            },
-        };
-        Ok(leaf_initializer!(build_composite(
-            GeometryKind::CurvePolygon,
-            rings.as_ref(),
-            request,
+        Ok(leaf_initializer!(build_curve_polygon(
+            shell,
+            holes,
+            SpaceRequest::from(space),
             bare_ring
         )?))
     }

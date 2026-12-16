@@ -813,8 +813,8 @@ pub(crate) fn array_crs_dwithin<'a>(
                 })?;
             match &resolved {
                 crs::ResolvedMetric::Planar { to_metre } => {
-                    let limit = distance / to_metre.get();
-                    let limit_sq = limit * limit;
+                    let limit = crate::geometry::planar_native_limit(distance, to_metre.get());
+                    let limit_sq = crate::geometry::planar_squared_limit(limit);
                     let exact_limit = distance.is_finite() && !limit.is_normal();
                     // Underflow-safe dwithin (squared only when both sides honest).
                     let packed_planar = Some(move |a: Point, b: Point| {
@@ -1156,7 +1156,10 @@ fn array_crs_dwithin_per_element_values(
                                 .as_ref()
                                 .and_then(|bounds| bounds.get(row).copied().flatten())
                                 .or_else(|| rows.quick_bounds_at(row, left));
-                            let native = distance.get(row) / to_metre.get();
+                            let native = crate::geometry::planar_native_limit(
+                                distance.get(row),
+                                to_metre.get(),
+                            );
                             if (native.is_normal() || !distance.get(row).is_finite())
                                 && let Some(value) =
                                     scratch.dwithin(left, fixed, bounds, right_bounds, native)?
@@ -1336,7 +1339,10 @@ fn array_crs_dwithin_per_element_values(
                                     .as_ref()
                                     .and_then(|bounds| bounds.get(row).copied().flatten())
                                     .or_else(|| right_rows.quick_bounds_at(row, right_row));
-                                let native = distance.get(row) / to_metre.get();
+                                let native = crate::geometry::planar_native_limit(
+                                    distance.get(row),
+                                    to_metre.get(),
+                                );
                                 if (native.is_normal() || !distance.get(row).is_finite())
                                     && let Some(value) = scratch
                                         .dwithin(left, right_row, a_bounds, b_bounds, native)?
@@ -1429,7 +1435,7 @@ fn array_crs_dwithin_scalar(
                 let fixed = storage::ShapeRow::Shape(other_shape.shape());
                 let fixed_bounds = other_shape.bounds();
                 let element_bounds = array.existing_element_bounds();
-                let limit = distance / to_metre.get();
+                let limit = crate::geometry::planar_native_limit(distance, to_metre.get());
                 let exact_limit = distance.is_finite() && !limit.is_normal();
                 try_collect_dwithin_rows(
                     array.len(),
@@ -1483,7 +1489,7 @@ fn array_crs_dwithin_scalar(
         return bool_array(py, rows);
     }
     if let crs::MetricModel::Planar { to_metre } = &model {
-        let limit = distance / to_metre.get();
+        let limit = crate::geometry::planar_native_limit(distance, to_metre.get());
         let exact_limit = distance.is_finite() && !limit.is_normal();
         if !exact_limit
             && !array.is_compact_nullable()
@@ -1519,7 +1525,7 @@ fn array_crs_dwithin_scalar(
             let array = array.clone();
             let missing = array.missing().cloned();
             let row_count = array.len();
-            let limit = distance / to_metre.get();
+            let limit = crate::geometry::planar_native_limit(distance, to_metre.get());
             let exact_limit = distance.is_finite() && !limit.is_normal();
             let other_shape = other.prepared_plan();
             let other_bounds = other_shape.bounds();

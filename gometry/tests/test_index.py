@@ -6,6 +6,7 @@ import copy
 import math
 import operator
 import sys
+from collections.abc import Iterator
 from typing import Any, Literal, cast
 
 import gometry as gm
@@ -314,6 +315,29 @@ def test_index_query_space_check_preserves_crs_and_epoch_behavior() -> None:
     with pytest.raises(gm.CRSMismatchError, match='coordinate epoch') as excinfo:
         epoch_index.query(wrong_epoch)
     assert excinfo.value.field == 'epoch'
+
+
+@pytest.mark.parametrize('model', ['planar', 'chart', 'spherical'])
+def test_index_crossing_the_seam_in_both_query_directions(
+    model: Literal['planar', 'chart', 'spherical'],
+) -> None:
+    space = gm.Space(crs=4326, model=model)
+    lines = gm.line_strings([[(170, 0), (-170, 0)]], space=space)
+    points = gm.points([180, -180, 0], [0, 0, 0], space=space)
+    assert gm.SpatialIndex().candidates(lines).to_list() == [[]]
+    # Two distinct row handles for one geographic site, not two hits per row.
+    expected = [2] if model == 'planar' else [0, 1]
+    point_index = gm.SpatialIndex(points)
+    assert ids(point_index.candidates(lines[0].reverse())) == expected
+    assert point_index.query(lines, predicate='intersects').to_list() == [expected]
+    assert (
+        ids(point_index.query(lines[0], predicate='dwithin', distance=1, unit='meters'))
+        == expected
+    )
+    for index in (gm.SpatialIndex([lines[0]]), gm.SpatialIndex(lines)):
+        assert index.query(points, predicate='intersects').to_list() == (
+            [[], [], [0]] if model == 'planar' else [[0], [0], []]
+        )
 
 
 def test_packed_spherical_line_index_uses_arc_bounds_in_both_query_directions() -> None:
@@ -2202,6 +2226,65 @@ def test_insert_iterable_path_widens_antimeridian_crossing() -> None:
     assert pair_rows(idx.self_join(predicate='intersects')) == [(0, 1)]
 
 
+def test_insert_stream_stops_at_first_invalid_row_without_binding() -> None:
+    chart = gm.Space(crs=4326, model='chart')
+    point = gm.Point(1, 2, space=chart)
+    projected = gm.Point(3, 4, space=gm.Space(crs=3857))
+    spherical = gm.Point(1, 2, space=gm.Space(crs=4326, model='spherical'))
+    index = gm.SpatialIndex()
+    failure = RuntimeError('source failed')
+
+    def rows(last: gm.Point) -> Iterator[gm.Point]:
+        yield point
+        yield last
+        raise failure
+
+    for bad, error in (
+        (projected, gm.CRSMismatchError),
+        (spherical, gm.GeometryError),
+        (gm.Point(space=chart), gm.GeometryError),
+    ):
+        with pytest.raises(error) as caught:
+            index.insert(rows(bad))
+        assert caught.value.row == 1
+        assert caught.value.__notes__ == ['while processing array element 1']
+    with pytest.raises(RuntimeError) as source:
+        index.insert(rows(point))
+    assert source.value is failure
+    assert index.space is None
+    assert index.insert(projected) == 0
+    with pytest.raises(gm.CRSMismatchError) as conflict:
+        index.insert(rows(point))
+    assert conflict.value.row == 0
+    assert len(index) == 1
+
+
+def test_insert_stream_reserves_no_handles_for_reentrant_calls() -> None:
+    index = gm.SpatialIndex()
+
+    def rows() -> Iterator[gm.Point]:
+        yield gm.Point(1, 2)
+        with pytest.raises(RuntimeError):
+            index.insert(gm.Point(3, 4))
+        yield gm.Point(5, 6)
+
+    assert ids(index.insert(rows())) == [0, 1]
+    assert index.get(0) == gm.Point(1, 2)
+    assert index.get(1) == gm.Point(5, 6)
+
+
+def test_insert_empty_column_checks_but_does_not_bind_space() -> None:
+    space = gm.Space(crs=4326)
+    for empty in (gm.GeometryArray([], space=space), gm.MultiPoint(space=space).parts):
+        index = gm.SpatialIndex()
+        assert ids(index.insert(empty)) == []
+        assert index.space is None
+        assert index.insert(gm.Point(1, 2)) == 0
+        with pytest.raises(gm.CRSMismatchError):
+            index.insert(empty)
+        assert index.insert(gm.Point(3, 4)) == 1
+
+
 def test_insert_batch_is_atomic_on_a_bad_row() -> None:
     # A bad row (empty geometry) mid-batch must roll back wholly: no rows
     # inserted, no handles consumed, index unchanged.
@@ -2885,6 +2968,27 @@ def test_geographic_index_keeps_linework_at_seam_aliases(longitude: float) -> No
     assert ids(index.candidates(query)) == [0]
     assert ids(index.query(query, predicate='intersects')) == [0]
     assert ids(index.query(query, predicate='dwithin', distance=0.0)) == [0]
+
+
+@pytest.mark.parametrize('pole', [True, False], ids=['pole', 'seam'])
+def test_chart_parts_cannot_scatter_away_an_alias(pole: bool) -> None:
+    # Both raw boxes span [-180, 180], just like the index windows that
+    # include a pole. But the raw *parts* miss the only shared site.
+    space = gm.Space(crs=4326, model='chart')
+    left = gm.MultiPoint([(-180, 0), (180, 1), (3, 90)], space=space)
+    right = gm.GeometryCollection([
+        gm.Point(-180, 5 if pole else 1, space=space),
+        gm.Point(180, 6, space=space),
+        gm.Point(90, 90 if pole else -90, space=space),
+    ])
+    assert gm.intersects(left, right)
+    for query, target in ((left, right), (right, left)):
+        rows = gm.GeometryArray([None, target])[[1, 0, 1]]
+        index = gm.SpatialIndex(rows)
+        assert ids(index.candidates(query)) == [0, 2]
+        assert ids(index.query(query, predicate='intersects')) == [0, 2]
+        assert ids(index.nearest(query, ties=True)) == [0, 2]
+        assert pair_rows(gm.join([None, query], rows)) == [(1, 0), (1, 2)]
 
 
 def test_seam_alias_candidates_survive_dense_sparse_and_gathered_rows() -> None:

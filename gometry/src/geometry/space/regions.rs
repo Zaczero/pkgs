@@ -20,6 +20,30 @@ use crate::geometry::{
     constructive,
 };
 
+impl Space {
+    /// Extended curves require the coordinate plane even when empty or nested.
+    pub(crate) fn check_coordinate_kind(&self, shape: &Shape) -> crate::error::Result<()> {
+        if self.model() != GeometryModel::Planar
+            && let Some(kind) = shape.extended_kind()
+        {
+            return Err(GeometryErrorKind::planar_only(kind));
+        }
+        Ok(())
+    }
+
+    /// Assign directed-left sides to coordinate-only polygon rings. Native
+    /// members already carrying a geographic side keep it.
+    pub(crate) fn admit_coordinates(&self, shape: Shape) -> crate::error::Result<Shape> {
+        if self.model() == GeometryModel::Planar {
+            return Ok(shape);
+        }
+        self.check_coordinate_kind(&shape)?;
+        Ok(DirectedRegionAdmission::default()
+            .admit(&shape)
+            .unwrap_or(shape))
+    }
+}
+
 /// Operation-local admission of directed-Left polygon boundaries.
 ///
 /// Only changed payload headers are rebuilt; coordinate columns remain shared.

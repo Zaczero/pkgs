@@ -39,6 +39,11 @@ KNOWN_DIVERGENCES: dict[str, str] = {
         'The module writer delivers UTF-8 bytes for a document or paged source; '
         'instance methods return text and do not accept a stream option.'
     ),
+    'to_geopandas': (
+        'The module accepts both GeoSeries and GeoDataFrame output options. '
+        'Only arrays have a series name; only Features have geometry and ID roles. '
+        'test_geopandas_output_options checks each method against its module options.'
+    ),
 }
 
 UNINSPECTABLE_ALLOWLIST: dict[str, str] = {

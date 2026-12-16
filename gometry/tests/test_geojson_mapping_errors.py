@@ -29,8 +29,8 @@ def _deep_coordinates(depth: int) -> tuple[list[Any], str]:
     return coordinates, '[' * depth + '0' + ']' * depth
 
 
-def _malformed_documents() -> list[Any]:
-    cases: list[tuple[str, dict[Any, Any], str, bool]] = []
+def _malformed_documents(*, projection: bool = False) -> list[Any]:
+    cases: list[Any] = []
 
     def add(
         name: str,
@@ -38,13 +38,13 @@ def _malformed_documents() -> list[Any]:
         *,
         text: str | None = None,
         same_details: bool = True,
+        valid_geometry: bool = False,
     ) -> None:
-        cases.append((
-            name,
-            mapping,
-            json.dumps(mapping, allow_nan=True) if text is None else text,
-            same_details,
-        ))
+        if projection:
+            cases.append(pytest.param(mapping, valid_geometry, id=name))
+        else:
+            document = text if text is not None else json.dumps(mapping, allow_nan=True)
+            cases.append(pytest.param(mapping, document, same_details, id=name))
 
     add(
         'non-finite coordinate',
@@ -102,14 +102,17 @@ def _malformed_documents() -> list[Any]:
             bbox=[float('nan'), 0, 1, 1],
         ),
         same_details=True,
+        valid_geometry=True,
     )
     add(
         'wrong bbox type',
         _feature({'type': 'Point', 'coordinates': [0, 0]}, bbox='bad'),
+        valid_geometry=True,
     )
     add(
         'wrong bbox length',
         _feature({'type': 'Point', 'coordinates': [0, 0]}, bbox=[0, 0, 1]),
+        valid_geometry=True,
     )
     add(
         'wrong FeatureCollection bbox type',
@@ -126,6 +129,7 @@ def _malformed_documents() -> list[Any]:
     add(
         'wrong properties type',
         _feature({'type': 'Point', 'coordinates': [0, 0]}, properties=[]),
+        valid_geometry=True,
     )
     add(
         'unsupported nested property value',
@@ -136,15 +140,18 @@ def _malformed_documents() -> list[Any]:
         text='{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0]},'
         '"properties":{"value":undefined}}',
         same_details=False,
+        valid_geometry=True,
     )
     add(
         'wrong feature id type',
         _feature({'type': 'Point', 'coordinates': [0, 0]}, id=[]),
+        valid_geometry=True,
     )
     add(
         'non-finite feature id',
         _feature({'type': 'Point', 'coordinates': [0, 0]}, id=float('nan')),
         same_details=True,
+        valid_geometry=True,
     )
     add(
         'non-string object key',
@@ -173,10 +180,7 @@ def _malformed_documents() -> list[Any]:
         + '},"properties":{}}',
         same_details=True,
     )
-    return [
-        pytest.param(mapping, text, same_details, id=name)
-        for name, mapping, text, same_details in cases
-    ]
+    return cases
 
 
 def _read(reader: str, value: object) -> object:
@@ -208,7 +212,7 @@ def test_geojson_mapping_errors_match_text(
     same_details: bool,
 ) -> None:
     errors = []
-    for value in (text, mapping):
+    for value in (text, text.encode() if reader == 'require' else mapping):
         with pytest.raises(gm.ParseError) as exc_info:
             _read(reader, value)
         assert exc_info.value.format == 'geojson'
@@ -222,17 +226,22 @@ def test_geojson_mapping_errors_match_text(
 
 
 @pytest.mark.parametrize(
-    ('mapping', '_text', '_same_details'),
-    _malformed_documents(),
+    ('mapping', 'valid_geometry'), _malformed_documents(projection=True)
 )
-def test_geometry_array_mapping_errors_are_geojson_parse_errors(
-    mapping: dict[Any, Any],
-    _text: str,
-    _same_details: bool,
+def test_geometry_projection_uses_only_geometry_and_crs(
+    mapping: dict[Any, Any], valid_geometry: bool
 ) -> None:
-    with pytest.raises(gm.ParseError) as exc_info:
-        gm.GeometryArray([mapping])
-    assert exc_info.value.format == 'geojson'
+    for reader in (
+        gm.from_geo_interface,
+        gm.require,
+        lambda row: gm.GeometryArray([row])[0],
+    ):
+        if valid_geometry:
+            assert reader(mapping) == gm.Point(0, 0)
+        else:
+            with pytest.raises(gm.ParseError) as caught:
+                reader(mapping)
+            assert caught.value.format == 'geo_interface'
 
 
 def test_require_keeps_geometric_validity_error_for_both_carriers() -> None:

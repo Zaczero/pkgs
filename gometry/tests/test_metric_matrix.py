@@ -663,6 +663,12 @@ def test_spherical_stored_seam_angles_preserve_native_records(
     # its stored binary64 approximation, evaluated independently at 100 digits.
     expected = 7.0 * expected_angle
     actual = gm.length(line, metric=gm.Sphere(7.0))
+    left = gm.Point(-half_turn, 0, space=line.space)
+    right = gm.Point(half_turn, 0, space=line.space)
+    assert gm.distance(left, right, metric=gm.Sphere(7)) == pytest.approx(
+        expected, rel=32 * math.ulp(1.0), abs=0.0
+    )
+    assert gm.dwithin(left, right, 0, metric=gm.Sphere(7)) == (expected == 0)
     if expected_angle:
         assert actual > 0.0
         assert actual == pytest.approx(expected, rel=32 * math.ulp(1.0), abs=0.0)
@@ -2272,6 +2278,41 @@ def test_sphere_distance_accepts_antipodal_points_and_real_overflow():
     assert math.isinf(
         gm.distance(left, antipode, path='rhumb', metric=gm.Sphere(1e308))
     )
+
+
+@pytest.mark.parametrize(
+    ('crs', 'seam', 'latitude', 'probe'),
+    [
+        (4326, 180, 73, (-177.2204341781847, 74.24914843837985)),
+        (4807, 200, 81, (-197, 82)),
+    ],
+)
+def test_sphere_point_threshold_is_symmetric_across_seam_aliases(
+    crs, seam, latitude, probe
+):
+    space = gm.Space(crs=crs, model='spherical')
+    metric = gm.Sphere(6_371_000)
+    q = gm.Point(*probe, space=space)
+    sites = gm.GeometryArray([
+        gm.Point(x, latitude, space=space) for x in (-seam, seam, 3 * seam)
+    ])
+    distance = gm.distance(sites[0], q, metric=metric)
+    np.testing.assert_array_equal(gm.distance(q, sites, metric=metric), distance)
+    np.testing.assert_array_equal(
+        gm.distance(sites, gm.GeometryArray([q] * 3), metric=metric), distance
+    )
+    index = gm.SpatialIndex(sites)
+    for limit, hits in ((distance, [0, 1, 2]), (math.nextafter(distance, 0), [])):
+        assert (
+            sorted(index.query(q, predicate='dwithin', distance=limit, metric=metric))
+            == hits
+        )
+        assert (
+            sorted(
+                index.join([q], predicate='dwithin', distance=limit, metric=metric)[1]
+            )
+            == hits
+        )
 
 
 def test_sphere_zero_threshold_uses_geographic_point_identity():

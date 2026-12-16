@@ -232,13 +232,90 @@ def test_direct_frame_mismatch_paths_keep_structured_attributes() -> None:
         concat.value.right,
         concat.value.index,
     ) == ('crs', None, 'EPSG:4326', 1)
-    with pytest.raises(gm.CRSMismatchError) as required:
-        gm.require(gm.Point(0, 0, space=gm.Space(crs=3857)), crs=4326)
-    assert (required.value.field, required.value.left, required.value.right) == (
+
+
+def test_require_reports_required_then_actual_for_whole_space_and_fields() -> None:
+    point = gm.Point(0, 0, space=gm.Space(crs=3857, epoch=2010))
+    for value, row in (
+        (point, None),
+        (gm.GeometryArray([point]), None),
+        ([None, point], 1),
+    ):
+        for kwargs in ({'crs': 4326}, {'space': gm.Space(crs=4326)}):
+            with pytest.raises(gm.CRSMismatchError, match='expected CRS') as crs:
+                gm.require(value, **kwargs)
+            error = crs.value
+            assert (error.field, error.left, error.right) == (
+                'crs',
+                'EPSG:4326',
+                'EPSG:3857',
+            )
+            assert error.row == error.index == row
+
+        for kwargs in ({'epoch': 2020}, {'space': gm.Space(crs=3857, epoch=2020)}):
+            with pytest.raises(
+                gm.CRSMismatchError, match='expected coordinate epoch'
+            ) as epoch:
+                gm.require(value, **kwargs)
+            error = epoch.value
+            assert (error.field, error.left, error.right) == ('epoch', 2020, 2010)
+            assert error.row == error.index == row
+
+    # Omitting a field leaves it unconstrained; a complete Space asserts absence.
+    assert gm.require(point, crs=3857).space == point.space
+    with pytest.raises(gm.CRSMismatchError) as missing:
+        gm.require(point, space=gm.Space(crs=3857))
+    assert (missing.value.field, missing.value.left, missing.value.right) == (
+        'epoch',
+        None,
+        2010,
+    )
+    with pytest.raises(gm.CRSMismatchError) as bare:
+        gm.require(point, space=gm.Space())
+    assert (bare.value.field, bare.value.left, bare.value.right) == (
         'crs',
-        'EPSG:4326',
+        None,
         'EPSG:3857',
     )
+    geographic = gm.Point(1, 2, space=gm.Space(crs=4326))
+    assert (
+        gm.require(geographic, space=gm.Space(crs='OGC:CRS84')).space
+        == geographic.space
+    )
+
+
+def test_require_checks_model_even_on_a_declared_missing_row() -> None:
+    chart = gm.Space(crs=4326, model='chart')
+    feature = {
+        'type': 'Feature',
+        'geometry': None,
+        'properties': {},
+        'crs': {'type': 'name', 'properties': {'name': 'EPSG:4326'}},
+    }
+
+    def rows(value):
+        yield None
+        yield value
+        raise AssertionError('read past a conflicting model')
+
+    for value in (
+        gm.Point(1, 2, space=gm.Space(crs=4326)),
+        feature,
+        '{"type":"Feature","geometry":null,"properties":{}}',
+    ):
+        for kwargs in ({'model': 'chart'}, {'space': chart}):
+            with pytest.raises(
+                gm.GeometryError, match='expected model chart, got planar'
+            ) as caught:
+                gm.require(rows(value), **kwargs)
+            error = caught.value
+            assert (error.code, error.operation, error.row) == (
+                'model_mismatch',
+                'require',
+                1,
+            )
+
+    assert gm.require([None, gm.Feature(None)], space=chart).space == chart
 
 
 def test_crs_mismatch_error_on_frame_conflicts() -> None:
@@ -476,6 +553,20 @@ def test_web_mercator_projection_domain_error_has_transform_type() -> None:
     assert 'finite Web Mercator projection domain' in message
     assert '1000000000000000' not in message
     assert 'e30' in message.lower() or 'e+30' in message.lower()
+
+
+@pytest.mark.parametrize(
+    ('reader', 'bad'), [(gm.from_wkt, 'POINT (oops)'), (gm.from_wkb, b'invalid')]
+)
+def test_streamed_parse_errors_keep_the_same_address_as_batch_errors(
+    reader, bad
+) -> None:
+    rows = [None, bad]
+    for values in (rows, iter(rows)):
+        with pytest.raises(gm.ParseError) as caught:
+            reader(values)
+        assert caught.value.row == 1
+        assert caught.value.__notes__ == ['while processing array element 1']
 
 
 def test_array_operations_note_the_failing_row() -> None:

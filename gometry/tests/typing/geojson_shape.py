@@ -18,6 +18,7 @@ collection: GeoJsonFeatureCollection = {
 assert_type(gm.from_geojson(point), gm.Geometry)
 assert_type(gm.from_geo_interface(point), gm.Geometry)
 assert_type(gm.from_geojson(feature), gm.Feature)
+assert_type(gm.GeometryArray([feature]), gm.GeometryArray[gm.Geometry | None])
 assert_type(gm.from_geojson(collection), gm.Features)
 assert_type(gm.from_geojson([point, None]), gm.GeometryArray[gm.Geometry | None])
 assert_type(
@@ -53,6 +54,9 @@ def serialized_column(rows: pa.StringArray) -> None:
 
 
 def encoded_document(rows: gm.Features, stream: bool) -> None:
+    assert_type(rows.__geo_interface__, GeoJsonFeatureCollection)
+    assert_type(rows.geometries.__geo_interface__, GeoJsonFeatureCollection)
+    assert_type(rows[0].__geo_interface__, GeoJsonFeature)
     assert_type(gm.to_geojson(gm.Point(1, 2)), bytes)
     assert_type(gm.to_geojson(rows, stream=True), Iterator[bytes])
     assert_type(gm.to_geojson(iter([rows]), stream=stream), bytes | Iterator[bytes])

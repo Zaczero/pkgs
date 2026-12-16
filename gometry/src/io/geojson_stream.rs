@@ -1189,10 +1189,7 @@ impl<'de> Visitor<'de> for PositionSeed<'_, '_, '_, '_, '_> {
             IoError::geojson("coordinate must be an array").with_parse_path(&self.path.render()),
         ))
     }
-    fn visit_map<A: MapAccess<'de>>(
-        self,
-        map: A,
-    ) -> std::result::Result<Self::Value, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
         self.state.skip_rejected_map(map, self.json_depth)?;
         Err(self.state.fail(
             IoError::geojson("coordinate must be an array").with_parse_path(&self.path.render()),
@@ -1447,10 +1444,7 @@ impl<'de> Visitor<'de> for PolygonSeed<'_, '_, '_, '_, '_> {
                 .with_parse_path(&self.path.render()),
         ))
     }
-    fn visit_map<A: MapAccess<'de>>(
-        self,
-        map: A,
-    ) -> std::result::Result<Self::Value, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
         self.state.skip_rejected_map(map, self.json_depth)?;
         Err(self.state.fail(
             IoError::geojson("Polygon coordinates must be an array")

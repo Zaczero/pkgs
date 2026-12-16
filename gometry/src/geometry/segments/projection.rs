@@ -509,18 +509,6 @@ impl ExactSquaredDistance {
             &other.denominator,
         )
     }
-
-    pub(super) fn rounded_trustworthy(&self) -> Result<Option<f64>> {
-        match round_ratio(&self.numerator, &self.denominator) {
-            Ok(rounded) => Ok(if self.numerator.is_zero() {
-                Some(0.0)
-            } else {
-                rounded.is_normal().then_some(rounded)
-            }),
-            Err(error) if matches!(error.kind(), ErrorKind::Resource(_)) => Err(error),
-            Err(_) => Ok(None),
-        }
-    }
 }
 
 fn source_dd_terms(point: XY, segment: Segment) -> Option<(DdInterval, DdInterval, DdInterval)> {
@@ -576,6 +564,36 @@ fn source_interior_measurement(
     point: XY,
     segment: Segment,
 ) -> Option<(f64, SquaredDistanceFilter)> {
+    // Distances have no direction. Anchor both determinant filters at the
+    // same endpoint even when the caller traverses the edge in reverse. The
+    // projection ratio, source witness and ordinates stay in authored order.
+    let Segment { start, end } = segment;
+    let segment = if (start.x, start.y) > (end.x, end.y) {
+        Segment {
+            start: end,
+            end: start,
+        }
+    } else {
+        segment
+    };
+    let (squared, filter) = interior_squared(point, segment)?;
+    // These are also the bounds used by the facet and index walks. The
+    // continuum minimum lies between the enclosing box and either endpoint;
+    // independently rounded determinants need not. Respect both inequalities
+    // even at a rounded endpoint, without changing the exact ordering filter.
+    let gap = |p: f64, a: f64, b: f64| (a.min(b) - p).max(p - a.max(b)).max(0.0);
+    let dx = gap(point.x, start.x, end.x);
+    let dy = gap(point.y, start.y, end.y);
+    let mut bounded = squared.max(dx * dx + dy * dy);
+    for endpoint in [start, end] {
+        let ex = point.x - endpoint.x;
+        let ey = point.y - endpoint.y;
+        bounded = bounded.min(ex * ex + ey * ey);
+    }
+    squared_norm_is_trustworthy(bounded, squared == 0.0).then_some((bounded, filter))
+}
+
+fn interior_squared(point: XY, segment: Segment) -> Option<(f64, SquaredDistanceFilter)> {
     if let Some(measurement) = source_fast_interior_measurement(point, segment) {
         return Some(measurement);
     }
@@ -686,21 +704,21 @@ pub(super) fn point_segment_metric(point: XY, segment: Segment) -> Result<PointS
     }
     Ok(match classification {
         ClassifiedSegmentProjection::FilteredInterior(filtered) => {
-            let projection = projection_from_classification(
-                point,
-                segment,
-                ClassifiedSegmentProjection::FilteredInterior(filtered),
-            )?;
+            let classification = ClassifiedSegmentProjection::FilteredInterior(filtered);
             if let Some((measurement_squared, filter)) = source_interior_measurement(point, segment)
             {
                 PointSegmentMetric::Squared {
                     measurement_squared,
                     filter,
                     witness_kind: PointSegmentWitnessKind::Interior,
-                    projection: SelectionProjectionSource::Ready(projection),
+                    projection: SelectionProjectionSource::Classified(classification),
                 }
             } else {
-                PointSegmentMetric::Projection(projection)
+                PointSegmentMetric::Projection(projection_from_classification(
+                    point,
+                    segment,
+                    classification,
+                )?)
             }
         },
         ClassifiedSegmentProjection::Declined => return point_segment_metric_exact(point, segment),
@@ -757,8 +775,9 @@ fn point_segment_metric_exact(point: XY, segment: Segment) -> Result<PointSegmen
                 },
             ),
         ExactClassifiedSegmentProjection::Interior(terms) => {
-            let squared = ExactSquaredDistance::interior(&terms)?;
-            let rounded = squared.rounded_trustworthy()?;
+            // The directed fraction can need exact classification in just
+            // one direction. Do not let that switch the measurement formula.
+            let measurement = source_interior_measurement(point, segment);
             let fraction = round_ratio(&terms.ratio.numerator, &terms.ratio.denominator)?;
             let projection = SegmentProjection::ExactInterior(Box::new(ExactSegmentProjection {
                 ratio: terms.ratio,
@@ -766,13 +785,10 @@ fn point_segment_metric_exact(point: XY, segment: Segment) -> Result<PointSegmen
                 #[cfg(test)]
                 emitted_foot: None,
             }));
-            match rounded {
-                Some(measurement_squared) => PointSegmentMetric::Squared {
+            match measurement {
+                Some((measurement_squared, filter)) => PointSegmentMetric::Squared {
                     measurement_squared,
-                    filter: SquaredDistanceFilter::source_squared(
-                        measurement_squared,
-                        2.0 * (f64::EPSILON / 2.0),
-                    ),
+                    filter,
                     witness_kind: PointSegmentWitnessKind::Interior,
                     projection: SelectionProjectionSource::Ready(projection),
                 },

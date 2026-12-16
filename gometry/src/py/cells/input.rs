@@ -5,41 +5,19 @@ use pyo3::types::{PyList, PyTuple};
 
 use crate::boundary::input::reject_complex_array;
 use crate::geometry::GeometryKind;
-use crate::py::functions::bulk_rows::{StreamedRow, stream_bulk};
-use crate::{PyGeometryArray, Space, finite_coordinate_required};
+use crate::py::functions::bulk_rows::native_geometry_rows;
+use crate::{PyGeometryArray, finite_coordinate_required};
 
 pub(super) enum PointCellInput {
     GeometryArray(PyGeometryArray),
     Coordinates(Vec<f64>, Vec<f64>),
 }
 
-fn geometry_rows<'py>(
-    values: &Bound<'py, PyAny>,
-    iter: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
-    points: bool,
-) -> PyResult<PyGeometryArray> {
-    stream_bulk(values, iter, Space::default(), None, |item, row| {
-        let geometry = crate::exact_geometry(item).ok_or_else(|| {
-            PyTypeError::new_err("geometry collections may contain only Geometry values and None")
-        })?;
-        let shape = geometry.shape.shape();
-        if points && GeometryKind::of(shape) != GeometryKind::Point {
-            return Err(PyTypeError::new_err(format!(
-                "point cell input row {row} must be a Point geometry"
-            )));
-        }
-        Ok(StreamedRow {
-            shape: shape.clone(),
-            space: geometry.frame.clone(),
-        })
-    })
-}
-
 pub(super) fn geometry_iterable_array(
     values: &Bound<'_, PyAny>,
 ) -> PyResult<Option<PyGeometryArray>> {
     crate::py_iter_or_none(values)?
-        .map(|iter| geometry_rows(values, iter, false))
+        .map(|iter| native_geometry_rows(values, iter, |_, _| Ok(())))
         .transpose()
 }
 
@@ -54,9 +32,16 @@ pub(super) fn point_cell_input(values: &Bound<'_, PyAny>) -> PyResult<Option<Poi
         .is_none_or(|item| item.is_none() || crate::exact_geometry(item).is_some());
     let rows = first.into_iter().map(Ok).chain(iter);
     if geometries {
-        return geometry_rows(values, rows, true)
-            .map(PointCellInput::GeometryArray)
-            .map(Some);
+        return native_geometry_rows(values, rows, |shape, row| {
+            if GeometryKind::of(shape) != GeometryKind::Point {
+                return Err(PyTypeError::new_err(format!(
+                    "point cell input row {row} must be a Point geometry"
+                )));
+            }
+            Ok(())
+        })
+        .map(PointCellInput::GeometryArray)
+        .map(Some);
     }
     let mut xs = Vec::new();
     let mut ys = Vec::new();

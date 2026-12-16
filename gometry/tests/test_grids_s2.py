@@ -250,6 +250,291 @@ def test_s2_coverage_compact_uncompact_round_trip() -> None:
     assert gm.contains(polygon, gm.Point(30.0, 52.0, space=gm.Space(crs=4326))) is False
 
 
+@pytest.mark.parametrize('level', [5, 12, 30])
+def test_s2_cover_includes_closed_contacts_of_published_cell(level: int) -> None:
+    cell = gm.S2Cell(92.282639, 19.142046, level=level)
+    source = cell.polygon
+    # This cell is away from face corners: four shared edges and four
+    # additional corner contacts. Count actual shared sites, not a halo.
+    expected = {cell}
+    for neighbor in cell.neighbors:
+        assert neighbor is not None
+        expected.add(neighbor)
+        for diagonal in neighbor.neighbors:
+            assert diagonal is not None
+            if gm.intersects(source, diagonal.polygon):
+                expected.add(diagonal)
+    assert len(expected) == 9
+    assert set(gm.s2_cover(source, level=level)) == expected
+    assert list(gm.s2_cover(source, level=level, cell_rule='within')) == [cell]
+    with pytest.raises(gm.ResourceLimitError):
+        gm.s2_cover(source, level=level, max_cells=8)
+
+
+def test_s2_cover_shared_vertex_survives_parent_pruning() -> None:
+    space = gm.Space(crs='OGC:CRS84', model='spherical')
+    vertex = gm.Point(92.26303926275034, 19.126594890139785, space=space)
+    assert set(gm.s2_cover(vertex, level=12).token) == {
+        '30a5385',
+        '30a539b',
+        '30a538f',
+        '30a5391',
+    }
+    assert len(gm.s2_cover(vertex)) > 0
+    # A published corner is not necessarily on the parent's rounded arc.
+    corner = gm.Point(92.4604145385917, 16.5204259798091, space=space)
+    assert gm.S2Cell('30a4') in gm.s2_cover(corner, min_level=5, max_level=5)
+
+
+@pytest.mark.parametrize(
+    ('xy', 'level', 'inside', 'outside'),
+    [
+        ((92.14502451692306, 19.556039037481103), 5, '30ac', '30a4'),
+        ((92.14502451692306, 19.556039037481103), 6, '30af', '30a5'),
+        ((92.2826390054286, 19.14204591774267), 26, '30a5384762e9e3', '30a5384762e9e5'),
+        (
+            (92.28263893026633, 19.142045918670778),
+            29,
+            '30a5384762e9e474',
+            '30a5384762e9e38c',
+        ),
+    ],
+)
+def test_s2_rounded_rays_do_not_decide_the_side_of_a_curve(
+    xy, level, inside, outside
+) -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    point = gm.Point(*xy, space=space)
+    assert gm.covers(gm.S2Cell(inside).polygon, point)
+    assert not gm.intersects(gm.S2Cell(outside).polygon, point)
+    for source in (
+        point,
+        gm.GeometryCollection([point]),
+        gm.LineString([xy, xy], space=space),
+    ):
+        assert gm.s2_cover(source, level, max_cells=1).token == [inside]
+    assert gm.s2_cover(point, min_level=1, max_level=level, max_cells=1).token == [
+        inside
+    ]
+
+
+def test_s2_rounded_corner_reappears_beyond_disjoint_parent() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    corner = gm.Point(92.28263893026633, 19.142045918670778, space=space)
+    other = gm.Point(92.28273837007404, 19.141207643180653, space=space)
+    fine = gm.s2_cover(corner, 30)
+    assert len(fine) == 4 and all(gm.covers(fine.polygon, corner))
+    assert list(gm.s2_cover(corner, min_level=29, max_cells=4)) == list(fine)
+    assert gm.s2_cover(corner, min_level=1, level_mod=2).token == ['30a5384762e9e474']
+    for point in (corner, other):
+        coarse = gm.s2_cover(point, max_cells=1)
+        assert len(coarse) == 1 and gm.covers(coarse[0].polygon, point)
+    sites = gm.MultiPoint([corner, other, corner], space=space)
+    cells = gm.s2_cover(sites, target_cells=8, max_cells=8)
+    assert len(cells) == len(set(cells)) == 8
+    assert all(c.level == 30 for c in cells)
+    assert all(any(gm.covers(cells.polygon, point)) for point in (corner, other))
+    rows = gm.GeometryArray([corner, None, gm.Point(space=space)])
+    groups = gm.s2_cover(rows, max_cells=4)
+    assert list(groups[0]) == list(fine) and groups[1] is None and not groups[2]
+    with pytest.raises(gm.InvalidGeometryError, match='non-empty'):
+        gm.s2_cover(gm.Point(space=space))
+
+
+def test_s2_rounded_arc_endpoint_and_isolated_component() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    start = (92.14502451692306, 19.556039037481103)
+    line = gm.LineString([start, (92.14502451692306, 19.5560390375811)], space=space)
+    assert not gm.intersects(line, gm.S2Cell('30a4').polygon)
+    assert gm.s2_cover(line, 5, max_cells=1).token == ['30ac']
+    assert gm.s2_cover(line, max_level=5, target_cells=1).token == ['30ac']
+    other = gm.Point(92.28263893026633, 19.142045918670778, space=space)
+    mixed = gm.GeometryCollection([other, line])
+    cells = gm.s2_cover(mixed, min_level=28, max_cells=8)
+    # The line start and the isolated point each touch four level-30 cells.
+    assert len(cells) == len(set(cells)) == 8
+    assert all(cell.level == 30 for cell in cells)
+    assert any(gm.covers(cells.polygon, other))
+    assert all(gm.intersects(mixed, cell.polygon) for cell in cells)
+
+
+def test_s2_refinement_keeps_hidden_parents_but_never_charges_them() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    x = 92.14502451692306
+    line = gm.LineString([(x, 19.556039037481103), (x, 19.5560390375811)], space=space)
+    # One real contact until level 7. A second parent is close enough to
+    # contribute at level 8 but is itself disjoint. A cap of one must still
+    # get to level 7; running out of frontier scratch must not end the search.
+    assert not gm.intersects(gm.S2Cell('30a4').polygon, line)
+    coarse = gm.s2_cover(line, min_level=5, max_cells=1)
+    assert coarse.token == ['30afc']
+    assert gm.covers(coarse[0].polygon, line)
+    fine = ['30a55', '30a57', '30af9', '30aff']
+    assert all(gm.intersects(gm.S2Cell(token).polygon, line) for token in fine)
+    # The entire 3-level step fits or none of it does. An already over-target
+    # minimum is legal, and a huge target must not drive up-front allocation.
+    options = {'min_level': 5, 'max_level': 8, 'level_mod': 3}
+    assert gm.s2_cover(line, target_cells=3, **options).token == ['30ac']
+    assert gm.s2_cover(line, max_cells=4, **options).token == fine
+    assert (
+        gm.s2_cover(line, target_cells=1 << 100, max_cells=None, **options).token
+        == fine
+    )
+    assert gm.s2_cover(line, min_level=8, target_cells=1).token == fine
+
+
+def test_s2_refinement_replaces_published_interior_without_retaining_its_id() -> None:
+    # A polygon covers its own cell, but *not* its widened search loop.
+    # Retaining that interior ID along with its children would double-charge.
+    cell = gm.S2Cell('30a4')
+    source = cell.polygon
+    fixed = gm.s2_cover(source, level=6)
+    assert len(fixed) == 16
+    assert all(gm.intersects(source, key.polygon) for key in fixed)
+    refined = gm.s2_cover(
+        source, min_level=5, max_level=6, target_cells=16, max_cells=16
+    )
+    assert list(refined) == list(fixed) and cell not in refined
+    coarse = gm.s2_cover(source, min_level=5, max_level=6, target_cells=15)
+    assert list(coarse) == list(gm.s2_cover(source, level=5))
+
+
+def test_s2_rounded_corner_in_west_south_axes() -> None:
+    crs = (
+        'GEOGCRS["WGS 84 south-west",DATUM["World Geodetic System 1984",'
+        'ELLIPSOID["WGS 84",6378137,298.257223563]],'
+        'PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.017453292519943295]],'
+        'CS[ellipsoidal,2],AXIS["Longitude",west,ORDER[1]],'
+        'AXIS["Latitude",south,ORDER[2]],ANGLEUNIT["degree",0.017453292519943295]]'
+    )
+    space = gm.Space(crs=crs, model='spherical')
+    xy = (-92.14502451692306, -19.556039037481103)
+    point = gm.Point(*xy, space=space)
+    line = gm.LineString([xy, (xy[0], -19.5560390375811)], space=space)
+    area = gm.Polygon([xy, (-92.15, -19.6), (-92.12, -19.6), xy], space=space)
+    greenwich = gm.Polygon(
+        [(-x, -y) for x, y in area.exterior.coords],
+        space=gm.Space(crs=4326, model='spherical'),
+    )
+    assert not gm.intersects(greenwich, gm.S2Cell('30a4').polygon)
+    for source in (point, line, area, greenwich):
+        assert gm.s2_cover(source, level=5).token == ['30ac']
+        assert gm.s2_cover(source, min_level=2, max_level=5, level_mod=3).token == [
+            '30ac'
+        ]
+    center = gm.S2Cell('30a4').center
+    native = gm.Point(-center.x, -center.y, space=space)
+    meridian = gm.LineString([(-center.x, -16.9), (-center.x, -19)], space=space)
+    assert gm.covers(meridian, native)
+    assert gm.s2_cover(meridian, level=5, cell_rule='center').token == ['30a4']
+
+
+@pytest.mark.parametrize('model', ['planar', 'chart', 'spherical'])
+def test_s2_point_owners_at_and_beside_published_edge(model) -> None:
+    space = gm.Space(crs=4326, model=model)
+    west = gm.Point(math.nextafter(90, 0), 17, space=space)
+    edge = gm.Point(90, 17, space=space)
+    east = gm.Point(math.nextafter(90, 180), 17, space=space)
+    assert gm.s2_cover(west, level=5).token == ['3a0c']
+    assert gm.s2_cover(east, level=5).token == ['30a4']
+    assert gm.s2_cover(edge, level=5).token == ['30a4', '3a0c']
+    duplicate = gm.MultiPoint([edge, edge], space=space)
+    assert gm.s2_cover(duplicate, level=5, max_cells=2).token == ['30a4', '3a0c']
+    with pytest.raises(gm.ResourceLimitError):
+        gm.s2_cover(duplicate, level=5, max_cells=1)
+    center = gm.S2Cell('30a4').center
+    probes = gm.MultiPoint([(90, 17), (center.x, center.y)], space=space)
+    assert gm.s2_cover(probes, level=5, cell_rule='center', max_cells=1).token == [
+        '30a4'
+    ]
+
+
+def test_s2_adaptive_near_edge_keeps_a_conforming_cover_under_cap() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    x = math.nextafter(90.0, 0.0)
+    line = gm.LineString([(x, 16.6), (x, 19.0)], space=space)
+    cells = gm.s2_cover(line, min_level=1, max_level=30, level_mod=3, max_cells=1)
+    assert len(cells) == 1
+    cell = cells[0]
+    assert cell is not None and (cell.level - 1) % 3 == 0
+    assert gm.covers(cell.polygon, line)
+
+
+@pytest.mark.parametrize(
+    ('longitude', 'expected'),
+    [
+        (math.nextafter(90, 0), ['3a0c']),
+        (90, ['30a4', '3a0c']),
+        (math.nextafter(90, 180), ['30a4']),
+    ],
+)
+def test_s2_cover_includes_arc_interior_contact_across_carriers(
+    longitude: float, expected: list[str]
+) -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    point = gm.Point(longitude, 17, space=space)
+    line = gm.LineString([(longitude, 16.6), (longitude, 19)], space=space)
+    for source in (point, gm.GeometryCollection([point]), line):
+        assert [
+            key
+            for key in ('30a4', '3a0c')
+            if gm.intersects(source, gm.S2Cell(key).polygon)
+        ] == expected
+        assert gm.s2_cover(source, level=5).token == expected
+        assert (
+            gm.s2_cover(source, min_level=2, max_level=5, level_mod=3).token == expected
+        )
+        assert not gm.s2_cover(source, level=5, cell_rule='center')
+        assert not gm.s2_cover(source, level=5, cell_rule='within')
+        assert set(expected) <= set(
+            gm.s2_cover(source, level=5, cell_rule='bbox').token
+        )
+
+
+def test_s2_aligned_dateline_touches_short_span_but_not_one_ulp_away() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    adjacent = gm.S2Cell('574')
+    for x, expected in ((180, ['574', '59c']), (math.nextafter(180, 0), ['59c'])):
+        source = gm.Polygon(
+            [(179, 60), (x, 60), (x, 61), (179, 61), (179, 60)], space=space
+        )
+        assert gm.intersects(source, adjacent.polygon) is (x == 180)
+        assert not gm.covers(source, adjacent.center)
+        assert gm.s2_cover(source, level=3).token == expected
+        assert (
+            gm.s2_cover(source, max_level=3, max_cells=len(expected)).token == expected
+        )
+
+
+def test_s2_aligned_dateline_distinguishes_contact_coverage_and_fringe_holes() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    shell = [(179, 60), (180, 60), (180, 61), (179, 61), (179, 60)]
+    # The hole is between the external cell edge and the inner search probe.
+    # Testing the center and all four corners cannot prove full coverage.
+    hole = [
+        (179.9999999999, 60.51),
+        (179.9999999999, 60.55),
+        (179.99999999995, 60.55),
+        (179.99999999995, 60.51),
+        (179.9999999999, 60.51),
+    ]
+    inside = gm.S2Cell('59df7f')
+    adjacent = gm.S2Cell('5761d5')
+    for source, full in (
+        (gm.Polygon(shell, space=space), True),
+        (gm.Polygon(shell, holes=[hole], space=space), False),
+    ):
+        assert gm.covers(source, inside.polygon) is full
+        assert gm.intersects(source, adjacent.polygon)
+        assert not gm.covers(source, adjacent.center)
+        overlap = gm.s2_cover(source, 10)
+        within = gm.s2_cover(source, 10, cell_rule='within')
+        centered = gm.s2_cover(source, 10, cell_rule='center')
+        assert inside in overlap and adjacent in overlap
+        assert inside in centered and adjacent not in centered
+        assert (inside in within) is full and adjacent not in within
+
+
 def test_s2_spherical_cover_refines_the_normal_arc_not_its_chart_chord() -> None:
     coordinates = [(-45.0, 60.0), (45.0, 60.0)]
     spherical = gm.LineString(coordinates, space=gm.Space(crs=4326, model='spherical'))
@@ -269,6 +554,25 @@ def test_s2_spherical_center_rule_includes_curve_interior() -> None:
     )
     centered = gm.s2_cover(source, level=0, cell_rule='center')
     assert list(centered) == [gm.S2Cell(0.0, 0.0, level=0)]
+
+
+def test_s2_center_rule_uses_original_meridian_at_and_beside_center() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    cell = gm.S2Cell('30a4')
+    x = cell.center.x
+    for longitude in (math.nextafter(x, 0), x, math.nextafter(x, 180)):
+        line = gm.LineString([(longitude, 16.9), (longitude, 19)], space=space)
+        assert gm.covers(line, cell.center) is (longitude == x)
+        expected = [cell] if longitude == x else []
+        assert list(gm.s2_cover(line, level=5, cell_rule='center')) == expected
+        assert (
+            list(
+                gm.s2_cover(
+                    line, min_level=2, max_level=5, level_mod=3, cell_rule='center'
+                )
+            )
+            == expected
+        )
 
 
 def test_s2_planar_literal_seam_crossing_line_uses_actual_cell_center() -> None:
@@ -1018,6 +1322,66 @@ def test_s2_cover_normalizes_raw_crossing_polygon_like_s2sphere() -> None:
         assert gm.contains(split, planar_point) is expected
         assert gm.intersects(seam, point) is expected
         assert gm.intersects(split, planar_point) is expected
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_s2_bounding_cell_uses_selected_interior(model: str) -> None:
+    space = gm.Space(crs=4326, model=model)
+    point = gm.Point(10, 10, space=space)
+    full = gm.Polygon.full(space=space)
+    clockwise = gm.Polygon([(10, 10), (10, 11), (11, 11), (11, 10)])
+    complement = clockwise.with_space(space, interior='left')
+    assert gm.covers(complement, gm.Point(-170, -10, space=space))
+    for source in (
+        full,
+        gm.GeometryCollection([full, point]),
+        gm.GeometryArray([full, None, point]),
+        complement,
+        gm.GeometryArray([None, complement]),
+    ):
+        with pytest.raises(gm.GeometryError, match='no single S2'):
+            gm.s2_bounding_cell(source)
+
+    small = clockwise.with_space(space, interior='smaller')
+    assert gm.s2_bounding_cell(small).token == '11'
+    assert gm.s2_bounding_cell(gm.GeometryArray([None, small])) == gm.s2_bounding_cell(
+        small
+    )
+
+
+def test_s2_bounding_cell_keeps_the_literal_planar_span() -> None:
+    planar = gm.Space(crs=4326, model='planar')
+    turn = gm.LineString([(190, 10), (550, 10)], space=planar)
+    long = gm.LineString([(-179, 10), (179, 10)], space=planar)
+    for source in (turn, long, gm.GeometryArray([None, turn])):
+        with pytest.raises(gm.GeometryError, match='no single S2'):
+            gm.s2_bounding_cell(source)
+
+    # A complete turn can fit a polar face. A pair of isolated aliases
+    # occupies a single site, unlike the segment joining them.
+    polar = gm.LineString([(190, 84), (550, 84)], space=planar)
+    assert gm.s2_bounding_cell(polar).token == '5'
+    aliases = gm.MultiPoint([(190, 10), (550, 10)], space=planar)
+    assert gm.s2_bounding_cell(aliases) == gm.S2Cell(-170, 10, level=30)
+    tight = gm.LineString([(190, 10), (191, 10)], space=planar)
+    assert gm.s2_bounding_cell(tight) == gm.s2_bounding_cell((-170, 10, -169, 10))
+    wrapped = gm.LineString([(179, 10), (181, 10)], space=planar)
+    assert gm.s2_bounding_cell(wrapped).token == '7'
+
+
+def test_s2_bounding_cell_keeps_tight_selected_regions() -> None:
+    sphere = gm.Space(crs=4326, model='spherical')
+    # Full longitude need not mean Full area. A seam crossing need not span
+    # two faces, and a small shell near the cube corner need not fill a face.
+    cap = gm.Polygon([(-135, 84), (-45, 84), (45, 84), (135, 84)], space=sphere)
+    seam = gm.Polygon([(179, 10), (-179, 10), (-179, 11), (179, 11)], space=sphere)
+    near = gm.Polygon(
+        [(44.98, 35), (44.99, 35), (44.99, 35.01), (44.98, 35.01)], space=sphere
+    )
+    for source, token in ((cap, '5'), (seam, '7'), (near, '15555fc')):
+        cell = gm.s2_bounding_cell(source)
+        assert cell.token == token
+        assert gm.covers(cell.polygon, source)
 
 
 def test_s2_bounding_cell_point_aggregates_use_bbox_path() -> None:

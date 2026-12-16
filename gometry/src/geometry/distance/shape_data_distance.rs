@@ -82,7 +82,7 @@ impl PreparedPlan {
 
     /// Compare a planar distance to a cutoff in the requested output units.
     pub(crate) fn dwithin_scaled(&self, other: &Self, cutoff: f64, scale: f64) -> Result<bool> {
-        let native = cutoff / scale;
+        let native = crate::geometry::planar_native_limit(cutoff, scale);
         if cutoff.is_finite() && !native.is_normal() {
             return self
                 .exact_distance_key(other)?
@@ -151,10 +151,10 @@ impl PreparedPlan {
             return Ok(points_dwithin(*a, *b, distance));
         }
         let bounds = self.bounds().zip(other.bounds());
-        let limit = distance * distance;
+        let limit = crate::geometry::planar_squared_limit(distance);
         // The separation gate runs before any parts work — boxes farther
         // apart than the limit answer immediately.
-        if limit.is_finite()
+        if limit.is_normal()
             && let Some((left, right)) = bounds
             && bounds_distance_squared(left, right) > limit
         {
@@ -422,7 +422,7 @@ impl PreparedPlan {
         bvh: Option<&FacetBvh>,
         stack: &mut Vec<u32>,
     ) -> Result<bool> {
-        let limit_sq = distance * distance;
+        let limit_sq = crate::geometry::planar_squared_limit(distance);
         let use_sq = limit_sq.is_normal() && distance > 0.0;
         if !use_sq {
             return Ok(Self::distance_point_with_resolved(

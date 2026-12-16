@@ -12,9 +12,10 @@ use crate::py::classes::geometry_methods::{
     pymethods,
 };
 use crate::py::space::PySpace;
+use crate::py::support::export_index_windows;
 use crate::{
     Arc, Bounds, PyCoordinates, PyCrs, PyTypeError, Shape, coordinates, map_coordinates_callback,
-    parse_coordinate_replacement, render_shape_html, render_shape_svg, require_geojson_crs,
+    parse_coordinate_replacement, render_shape_html, render_shape_svg,
 };
 
 // The leading underscore is the Python convention for a module-private helper, and pickle stores
@@ -185,6 +186,53 @@ impl PyGeometry {
             }
         })?;
         Ok(bounds.map(Bounds::into_tuple))
+    }
+
+    /// Closed, non-wrapping XY windows for an external spatial index.
+    ///
+    /// Compare windows on **both** sides in the same Space. Keep a candidate
+    /// if any pair overlaps, including edges. Refine the original geometries
+    /// with an exact predicate. This is not a distance filter.
+    ///
+    /// Returns
+    /// -------
+    /// tuple of tuple
+    ///     At most two ``(minx, miny, maxx, maxy)`` windows in native units,
+    ///     or ``()`` for empty input. Planar coordinates stay literal. Chart
+    ///     and Spherical windows split or mirror the seam and span all
+    ///     longitudes at a pole. Use `GeometryArray.total_index_windows` to
+    ///     index a whole batch together.
+    ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If the geometry cannot be indexed in its declared Space.
+    ///
+    /// Examples
+    /// --------
+    /// >>> import gometry as gm
+    /// >>> chart = gm.Space(crs=4326, model='chart')
+    /// >>> gm.Point(25, 90, space=chart).index_windows
+    /// ((-180.0, 90.0, 180.0, 90.0),)
+    #[getter]
+    pub fn index_windows(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
+        use crate::geometry::TopologyDomain;
+        let domain = crate::geometry::topology_domain(&self.frame)?;
+        let bounds = py.detach(|| match domain {
+            TopologyDomain::Cartesian => Ok(self.shape.bounds()),
+            TopologyDomain::Chart(frame) => Ok(
+                crate::geographic::GeographicSupportEnvelope::try_from_shape_with_bounds(
+                    frame,
+                    self.shape.shape(),
+                    self.shape.bounds(),
+                )?
+                .bounds(frame),
+            ),
+            TopologyDomain::Spherical(frame) => {
+                crate::geometry::spherical_shape_bounds(self.shape.shape(), frame)
+            },
+        })?;
+        export_index_windows(py, bounds, domain)
     }
     /// Indexable, iterable view over this geometry's vertices.
     ///
@@ -426,12 +474,12 @@ impl PyGeometry {
         unary::crosses_antimeridian_scalar(py, self)
     }
 
-    /// GeoJSON-like mapping for the ``__geo_interface__`` protocol.
+    /// A detached mapping of the stored Planar XY or XYZ coordinates.
     ///
-    /// Planar paths are exported as stored, without inferring antimeridian
-    /// crossings. Convert Chart or Spherical geometry to Planar Space first.
-    /// Even CRS-free coordinates must be within the WGS84 longitude/latitude
-    /// domain. Z is preserved, M is rejected, and coordinate epoch is omitted.
+    /// Preserves ring order and coordinate values, including projected and
+    /// pixel coordinates. No CRS or epoch is included. Convert Chart or
+    /// Spherical geometry to Planar Space first. M is not representable.
+    /// Use ``to_geojson()`` for RFC 7946 bounds and ring orientation.
     ///
     /// Returns
     /// -------
@@ -440,16 +488,12 @@ impl PyGeometry {
     #[getter("__geo_interface__")]
     pub fn geo_interface<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.reject_curves("__geo_interface__")?;
-        require_geojson_crs(self.crs_str())?;
         if self.has_m(py) {
             return Err(PyTypeError::new_err(crate::io::GEOJSON_M_ERROR));
         }
         let shape = self.shape.shape();
-        crate::boundary::geojson_mapping(
-            py,
-            shape,
-            crate::io::geojson_domain_for_shape(shape, &self.frame)?,
-        )
+        crate::io::geojson_domain_for_shape(shape, &self.frame)?;
+        crate::boundary::geo_interface_mapping(py, shape)
     }
     /// Area in CRS-natural units for the geometry's CRS.
     ///

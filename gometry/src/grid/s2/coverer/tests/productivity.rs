@@ -158,7 +158,7 @@ fn complete_carried_fan_matches_fresh_certificates_without_repreparation() {
     let query = owner
         .query()
         .expect("test selected query borrows its owner");
-    let mut ctx = CoverContext::prepare(&source, query).expect("test cover context allocates");
+    let mut ctx = CoverContext { query };
     let coverer = Coverer {
         min_level: 0,
         max_level: 6,

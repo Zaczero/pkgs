@@ -1350,17 +1350,12 @@ def test_planar_conversion_uses_selected_native_period_for_seam_coordinates(
     )
     assert gm.contains(polygon, point)
     planar = gm.Space(crs=crs, model='planar')
-    # The polygon is drawn in principal banks. The standalone point retains
-    # its written longitude when changing only its edge model.
-    assert point.to_space(planar).x == point.x
-    assert gm.contains(
-        polygon.to_space(planar),
-        gm.Point(
-            175.0 * native_per_degree,
-            6.0 * native_per_degree,
-            space=planar,
-        ),
-    )
+    # A represented point must land on the same sheet as the polygon which
+    # contains it. Only a vertex transform keeps the written extra turn.
+    image = point.to_space(planar)
+    assert image.x == pytest.approx(175 * native_per_degree, abs=1e-12)
+    assert gm.contains(polygon.to_space(planar), image)
+    assert point.to_space_vertices(planar).x == point.x
 
 
 def test_planar_conversion_reexpresses_west_south_mixed_axes() -> None:

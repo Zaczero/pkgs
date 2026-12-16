@@ -46,7 +46,16 @@ labels do not map to either model and are rejected.
 
 These formats do not define gometry's periodic Chart model or a general
 per-ring global-interior flag. A chart value therefore needs an explicit
-conversion before export. Spherical polygon import uses directed-left
+conversion before export.
+
+A plain binary WKB column has no GeoArrow edge declaration. For these
+columns, `gm.from_arrow(data, space=space)` interprets the same coordinates
+as `gm.from_wkb(data, space=space)`. For example, in a WGS84 Chart space the
+edge from 170° to −170° crosses the date line. In a Planar space it crosses
+Greenwich. A `geoarrow.wkb` extension with omitted `edges` already declares
+Planar, so an incompatible `space=` is an error.
+
+Geographic polygon import uses directed-left
 boundaries by default; `gm.from_arrow(..., interior="smaller")` selects the
 smaller region explicitly, while `interior="left"` names that default. WKB/WKT
 readers use their separate `convention=` option. Coordinate interchange
@@ -93,23 +102,55 @@ and contiguous-window exports share compatible owned buffers; gathers may
 allocate. Use `features.materialize()` to detach a small selection from its
 larger backing storage.
 
-For a record-batch stream, `gm.from_arrow_batches(reader)` yields one feature
+Selecting rows preserves the order you asked for, including duplicates. An
+exported column can have multiple chunks. In particular, dictionary codes
+belong to their original batch: `0` can mean a different label in each one.
+Read the column's values rather than comparing codes across batches. You
+don't need `combine_chunks()` to read or export a selection.
+
+If you control the encoding, prefer plain strings for unique IDs. Alternating
+between two dictionaries can require one chunk per row to keep each code with
+its original labels. For a dataframe, use `features.to_pandas()` directly
+instead of asking pandas to combine those Arrow chunks.
+
+For a record-batch stream, `gm.from_arrow(reader)` returns one `Features`
+snapshot. It copies each batch before pulling the next and can infer a CRS
+from an EWKB record after leading empty or all-missing batches.
+
+Use `gm.from_arrow_batches(reader)` instead to get one feature
 snapshot at a time. Closing the iterator releases its stream; the caller owns
-the original reader. The complete Space is resolved from the schema, explicit
-`space=`/`crs=`/`epoch=`/`model=` hints, or the first batch's present geometry
-records before that batch is yielded. Each later batch must agree.
+the original reader. Each geometry column gets its own Space from the schema
+and the first batch's present records. `space=` or `crs=`/`epoch=`/`model=`
+apply to the primary geometry column. Each later batch must agree, including
+for secondary geometry columns. `srids=` maps source identifiers to CRSs for
+all geometry columns; different identifiers may resolve to the same CRS.
 Use `interior="left"` or `"smaller"` to select the geographic ring convention
 for every batch. By default, the interior is on the left of the directed ring.
 
-An empty or all-missing first batch with no declared CRS commits an unreferenced
-Space immediately. If a later batch contains EWKB SRIDs, it fails before being
-yielded; earlier snapshots remain valid. Declare the CRS with `crs=` or a
-complete `space=` before reading when later batches may be the first to carry
-EWKB CRS information. The stream is not buffered to revise an earlier result.
+Declare the CRS upfront when mixing plain WKB and EWKB. For example, an
+EWKB point tagged 4326 does not supply a CRS for a later plain WKB point,
+even across a batch boundary. An empty or all-missing first batch with no
+declared CRS commits an unreferenced Space immediately. Later empty or
+all-missing batches keep the established Space. A conflicting batch fails
+before it is yielded; earlier snapshots remain valid.
 
-Values with no faithful ordinary Python representation use `ArrowValue`.
-For example, a nanosecond timestamp keeps its exact unit and value rather than
-being truncated to Python's microsecond precision:
+Put geometry and ID declarations on the reader schema. A PyArrow reader may
+also expose metadata on individual batches. The first batch can fill gaps in
+the reader's declarations; later batches cannot change a column's role or
+Space. Unknown extension types, including those nested inside a dictionary,
+raise `TypeError` rather than silently exposing their storage. Pass a PyArrow
+table or reader directly to retain per-batch declarations. An Arrow C stream
+exposes only its stream schema.
+
+Declare an ID column only for strings, finite numbers or nulls. An invalid ID
+stops the reader at that batch. Use `id_column=None` to keep the column as
+ordinary data, for example when it includes `NaN` measurements.
+
+When you read a row, **Arrow dates, times, timestamps and durations** use
+[`ArrowValue`][gometry.ArrowValue]. Python's `datetime` cannot retain the
+source unit, and some values exceed its range. Keeping the type on every
+non-null value lets you rebuild rows without guessing from the first one.
+Nulls are `None`. The same rule applies inside lists and structs.
 
 ```python exec="on" source="block" result="text"
 import gometry as gm
@@ -124,16 +165,48 @@ print(observed.type, observed.value)
 print(pa.array(observed).type)
 ```
 
-An `ArrowValue` exports a one-element Arrow array and supports `as_py()` when
-conversion preserves its meaning and precision. The result does not depend on
-which optional Python Arrow provider is installed.
+Use `.value` for the integer count in the field's own units, or `.as_py()`
+for calendar arithmetic when Python can represent the value exactly.
+For `observed` above, `.as_py()` raises `GeometryError`: one nanosecond
+would round to zero. `pa.array(observed)` imports a one-element Arrow array.
+Other values with no faithful Python representation also use `ArrowValue`.
+The result does not depend on which optional provider is installed. Python
+and NumPy temporal inputs keep their own scalar types.
+
+An Arrow struct with unique field names reads as a mapping. If two fields
+have the same name, the **struct itself** is an `ArrowValue`: a Python dict
+would lose a field. Use `pa.array(value).field(0)` to read the first field
+by position. Calling `.as_py()` raises `TypeError` in this case. Arrow maps
+read as ordered key-value pairs, including repeated keys. The outer
+`Feature.properties` mapping always requires unique string keys.
+
+When you rebuild a column from individual `ArrowValue` objects, use the
+same Arrow type for all present values and `None` for missing ones. Gometry
+keeps the fields in order, even inside another struct. If you put several
+values in a new Python list, Arrow needs one dictionary per encoded field
+in that list, so codes can change. Select rows from the original table
+instead when the encoding matters.
+
+Use names without embedded NUL characters for Arrow C exchange. A nested
+PyArrow field with an embedded NUL raises `TypeError` on feature import
+rather than silently shortening the name. A C-only provider exposes just
+the name before the terminator. This restriction doesn't apply to binary
+metadata or to the top-level names of a directly supplied PyArrow table.
+
+For a whole column, prefer `times.to_arrow()["observed"]`. A list of rows
+without any present values cannot tell you the field type. See
+[typed dataframe export](dataframes.md#keep-arrow-properties-in-a-geodataframe)
+to work with the buffers directly.
 
 Feature IDs have an explicit role. Export records the ID column's name in the
 schema metadata key `gometry:feature_id`; import honors that declaration. A
 column merely named `id` remains an ordinary property unless declared as the
 ID column. Use `gm.from_arrow(table, id_column="fid")` to select the role, or
 `id_column=None` to import all non-geometry columns as properties. ID zero is
-preserved.
+preserved. When you rename a geometry or ID on Arrow or GeoParquet export,
+its field metadata follows the role. Reusing the old name for a property
+does not copy that metadata. Replacing IDs keeps an imported ID field;
+removing the IDs and adding them again creates a new field.
 
 When a table contains several recognized geometry columns, pass
 `geometry="column_name"` to select the active geometry. Other geometry columns
@@ -152,10 +225,36 @@ raise `TypeError` naming the property. Use a typed Arrow column if you need a
 different representation, such as a decimal column. Extended-precision NumPy
 floats cannot be exported to Arrow automatically.
 
+For Python properties, each field needs a compatible type, including list
+elements and fields inside structs. Mixing text with bytes, booleans with
+numbers, dates with datetimes, or naive and timezone-aware datetimes raises
+`TypeError` rather than converting one to the other. Aware datetimes with
+different offsets keep their instants but share a column timezone. Time-of-day
+fields cannot carry a timezone. Already typed Arrow columns retain their schema.
+
+To reuse a single column from an Arrow table, pass the column directly:
+`rows.with_columns({'count': table.column('count')})`. For IDs, use
+`rows.with_ids(table.column('station_id'))`. `Features.from_columns` accepts
+the same inputs. Arrow C arrays and streams work without PyArrow, including
+arro3 columns from a map layer. Rows match by position, not by ID. A struct
+column stays one property; use `gm.from_arrow(table)` for a whole feature table.
+For a GeoArrow extension from a generic exporter, decode it with `gm.from_arrow`
+before attaching it as a geometry-valued property.
+
+For `Features.from_columns`, pass `pa.array(series)` to keep nanoseconds and
+the timezone of a pandas Series, rather than individual `pd.Timestamp` values.
+Pandas `ArrowDtype` columns already use this typed path, including in
+`from_geopandas`. See [pandas property values](dataframes.md#exact-feature-property-values)
+for the native pandas datetime path. `to_geoparquet(attributes=...)` also
+accepts typed pandas columns directly; object columns and Python sequences
+use the same compatibility checks as inferred feature properties.
+
 NumPy temporal properties use Arrow Date32 for `datetime64[D]`, or timestamps
-and durations for `s`, `ms`, `us`, and `ns`. NumPy `NaT` exports as null. Inferred
-nonmissing NumPy temporal values at the same field must have the same kind and
-unit. Conversion rejects out-of-range dates and counts rather than wrapping.
+and durations for `s`, `ms`, `us`, and `ns`. Both masked entries and NumPy
+`NaT` read as `None` and export as null. Arrow uses its own validity bitmap,
+so all valid counts remain values. When inferring a field, nonmissing NumPy
+temporal values must have the same kind and unit. Conversion rejects
+out-of-range dates and counts rather than wrapping.
 NumPy byte order is normalized at Arrow export when needed; the stored feature
 snapshot is unchanged.
 
@@ -178,23 +277,74 @@ geoms = gm.GeometryArray([
     None,
     gm.Point(22.0, 52.5, space=gm.Space(crs=4326)),
 ])
-attributes = {"name": ["west", None, "east"]}
+attributes = {"name": ["west", None, "east"], "geometry": ["red", None, "blue"]}
 
 with tempfile.TemporaryDirectory() as tmp:
     path = f"{tmp}/places.parquet"
-    geoms.to_geoparquet(path, attributes=attributes)
+    geoms.to_geoparquet(path, attributes=attributes, geometry="shape")
     features = gm.from_geoparquet(path)
 
 print("GeoParquet:", features.geometries, features.geometries.crs.to_authority())
 print("file mask:", features.geometries.is_missing.tolist())
 print("names:", list(features.column("name")))
+print("colors:", list(features.column("geometry")))
 
 ```
+
+For a scalar or array, `geometry=` names the output geometry column.
+The default (`None`) uses `"geometry"`. Here `"shape"` leaves `"geometry"`
+free for an attribute, whether you supply a mapping or a `pyarrow.Table`.
+
+Use `features.to_geoparquet(path, geometry="shape", id_column="fid")` to
+choose output names without changing the properties. The primary geometry
+is identified by name, not position. When exporting an imported Arrow table,
+the geometry fields retain their source order and custom field metadata;
+the writer generates geometry declarations for the output encoding.
 
 An explicit feature ID is stored as a named column and its role is recorded
 in `gometry:feature_id` schema metadata. `columns=` selects properties while
 retaining the active geometry and ID role. Pass `id_column=None` when reading
 to treat that column as an ordinary property instead.
+
+Keep PyArrow's default `store_schema=True`. GeoParquet export rejects
+`store_schema=False` because it removes the metadata, and rejects
+`flavor="spark"` if it would rewrite column names behind those declarations.
+
+Each read opens one Parquet file, not a dataset directory. `filters=` accepts
+PyArrow Parquet predicates or a compute expression. You can filter on fields
+omitted from `columns=`. Named predicates let the reader project only the
+required columns; a compute expression may require reading all columns. If
+you supply a seekable binary stream, the reader leaves it open and does not
+prefetch by default.
+
+If you inspect an in-memory file directly with PyArrow, use
+`with pq.ParquetFile(stream) as file:` and `file.read(use_threads=False)`
+in short-lived scripts. A threaded read can finish before its workers
+release the Python stream. `gm.from_geoparquet` reads batches from the
+open file instead of launching a dataset scan.
+
+`to_geoparquet(attributes=...)` treats all supplied columns as properties.
+Names must be unique. A projected `pyarrow.Table` can retain an ID declaration
+after the ID column is gone, so the writer ignores that declaration. Write
+`Features` to preserve the ID role. Some Arrow columns can be written but not
+read back as `Features` properties, such as unknown extension values.
+
+The writer stores the typed values rather than the Arrow dictionary for
+durations, time-zone-aware timestamps and dictionaries with null labels.
+This preserves units, named zones and missing values even inside structs,
+lists and maps. String categories with missing indices but no null labels
+still pass through as dictionaries.
+
+Map keys cannot be null. If a dictionary key refers to a null label, the
+writer trims the column to the selected rows before checking again. It
+rejects any remaining null keys, even those hidden under a nested null
+struct, because PyArrow can abort when decoding them.
+
+PyArrow can abort when a list or map contains dictionary-backed extension
+values and a batch has no child values. Gometry raises `ArrowNotImplementedError`
+before reading such a column. Exclude it with `columns=` and use named
+predicates on other fields. Ordinary dictionary values inside lists and
+top-level dictionary-backed WKB remain supported.
 
 ### Read GeoParquet in pages
 
@@ -260,7 +410,6 @@ with TemporaryFile() as output:
             wkb = points.to_arrow(encoding="wkb").storage
             writer.write_batch(pa.RecordBatch.from_arrays(
                 [wkb, pa.array(mobile, type=pa.string())], schema=schema))
-    output.seek(0)
     restored = gm.from_geoparquet(output)
     print(list(restored.column("mobile")))
 ```

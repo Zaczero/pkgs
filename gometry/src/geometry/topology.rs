@@ -79,12 +79,12 @@ pub(crate) use spherical::SphericalWalkField;
 pub(crate) use spherical::{
     CollapsedSphericalSource, PreparedSphericalPoints, SelectedSphericalComplex,
     SelectedSphericalSupport, SphericalCoverage, SphericalDiagram, SphericalDiagramPiece,
-    SphericalLocationIndex, SphericalPointOperand, SphericalSourceLocation, SphericalSourceSpan,
-    SphericalSourceWalks, SphericalWalkPosition, SphericalWalkVisit, spherical_boundary,
-    spherical_is_ring, spherical_node, spherical_overlay, spherical_point_on_surface,
-    spherical_polygonize, spherical_relate, spherical_repair, spherical_self_intersections,
-    spherical_shape_area, spherical_simple, spherical_site, spherical_subdivide,
-    spherical_validity,
+    SphericalLocationIndex, SphericalPointOperand, SphericalRectangleQuery,
+    SphericalRectangleSource, SphericalSourceLocation, SphericalSourceSpan, SphericalSourceWalks,
+    SphericalWalkPosition, SphericalWalkVisit, spherical_boundary, spherical_is_ring,
+    spherical_node, spherical_overlay, spherical_point_on_surface, spherical_polygonize,
+    spherical_relate, spherical_repair, spherical_self_intersections, spherical_shape_area,
+    spherical_simple, spherical_site, spherical_subdivide, spherical_validity,
 };
 pub(in crate::geometry) use spherical::{
     DerivedSphericalDrawing, OriginalCells, OriginalMeshPatch, OriginalMeshSelection,

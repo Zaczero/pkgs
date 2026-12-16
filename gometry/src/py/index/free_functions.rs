@@ -73,8 +73,8 @@ use crate::py::support::native_geometry_column;
 /// --------
 /// >>> import gometry as gm
 /// >>> sites = [gm.Point(0, 0), gm.Point(5, 5)]
-/// >>> gm.nearest(gm.Point(4, 4), sites)
-/// array([1])
+/// >>> gm.nearest(gm.Point(4, 4), sites).tolist()
+/// [1]
 pub(crate) fn nearest(
     py: Python<'_>,
     geom: &Bound<'_, PyAny>,
@@ -152,8 +152,8 @@ pub(crate) fn nearest(
 /// >>> stops = gm.GeometryArray([gm.Point(0.5, 0.5), gm.Point(9, 9)])
 /// >>> zones = gm.GeometryArray([gm.box(0, 0, 1, 1)])
 /// >>> left, right = gm.join(stops, zones, predicate='within')
-/// >>> (left, right)
-/// (array([0]), array([0]))
+/// >>> left.tolist(), right.tolist()
+/// ([0], [0])
 #[pyfunction]
 #[pyo3(signature = (left, right, *, predicate = "intersects", distance = None, metric = None, unit = None))]
 pub(crate) fn join(

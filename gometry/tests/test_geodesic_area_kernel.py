@@ -11,6 +11,47 @@ import pytest
 from tests._support import chart_zone_area
 
 
+@pytest.mark.parametrize(('latitude', 'angle'), [(89.99999, 90), (89.99999999, 45)])
+def test_spherical_polar_triangles_retain_the_selected_area(
+    latitude: float, angle: int
+) -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    radius = 6_371_000
+    sphere = gm.Sphere(radius)
+    leg = math.radians(90 - latitude)
+    # Solid angle from the scalar triple product of the three unit normals.
+    sine, cosine = math.sin(leg), math.cos(leg)
+    opening = math.radians(angle)
+    solid = 2 * math.atan2(
+        sine**2 * math.sin(opening), (1 + cosine) ** 2 + sine**2 * math.cos(opening)
+    )
+    area = solid * radius**2
+    # Over these metre-scale triangles both principal radii are effectively
+    # the WGS84 polar curvature radius, not the sphere's radius.
+    polar_radius = 6378137 / (1 - 1 / 298.257223563)
+    for sign in (-1, 1):
+        y = sign * latitude
+        points = [(0, y), (sign * angle, y), (0, sign * 90)]
+        triangle = gm.Polygon(points, space=space)
+        assert gm.area(triangle, metric=sphere) == pytest.approx(area, rel=1e-12)
+        assert triangle.area == pytest.approx(solid * polar_radius**2, rel=1e-8)
+        complement = gm.Polygon(points[::-1], space=space)
+        assert gm.area(complement, metric=sphere) == pytest.approx(
+            4 * math.pi * radius**2 - area, abs=0.1
+        )
+        if angle == 90:
+            # A full turn must retain the small area even in the south,
+            # where the intermediate integral includes a whole surface.
+            cap = gm.Polygon(
+                [(0, y), (sign * 90, y), (180, y), (-sign * 90, y)], space=space
+            )
+            assert gm.area(cap, metric=sphere) == pytest.approx(4 * area, rel=1e-12)
+    if angle == 90:
+        delta = 90 - latitude
+        rotated = gm.Polygon([(0, 0), (delta, 0), (0, delta)], space=space)
+        assert gm.area(rotated, metric=sphere) == pytest.approx(area, rel=1e-12)
+
+
 def test_spherical_tiny_triangle_scales_before_unit_area_underflows() -> None:
     space = gm.Space(crs='OGC:CRS84', model='spherical')
     delta = 1e-160

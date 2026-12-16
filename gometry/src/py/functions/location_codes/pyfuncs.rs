@@ -270,6 +270,9 @@ fn code_lonlat_broadcast(
 /// raise ``InvalidGeometryError`` rather than silent clip/wrap (the OLC
 /// reference clips, but gometry rejects so huge finite inputs cannot mint
 /// a code for a different location).
+/// Grid boundaries use the same floating-point coordinates as `pluscode_polygon`.
+/// Shared edges belong to the cell to the east or north, with +180° wrapping
+/// to -180° and +90° assigned to the northernmost row.
 ///
 /// Examples
 /// --------
@@ -298,7 +301,7 @@ pub(crate) fn pluscode_encode(
 /// Returns
 /// -------
 /// Polygon or GeometryArray
-///     The code cell(s), CRS ``OGC:CRS84``.
+///     The planar code cell(s), CRS ``OGC:CRS84``.
 ///     Missing code rows produce missing polygons.
 ///
 /// Raises
@@ -310,23 +313,19 @@ pub(crate) fn pluscode_encode(
 /// --------
 /// >>> import gometry as gm
 /// >>> gm.pluscode_polygon('8FVC9G8F+6X').bounds
-/// (8.524875, 47.3655, 8.525, 47.36562499999999)
+/// (8.524875, 47.3655, 8.525, 47.365625)
 #[pyfunction]
 pub(crate) fn pluscode_polygon(py: Python<'_>, code: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
     fn polygon_shape(code: &str) -> PyResult<Shape> {
         olc_require_full(code)?;
         let area = olc_decode(&code.to_ascii_uppercase());
-        let shape = Shape::Polygon(crate::box_polygon(
+        // A planar cell ending at +180° must not wrap its east edge to −180°.
+        Ok(Shape::Polygon(crate::box_polygon(
             area.lng_lo,
             area.lat_lo,
             area.lng_hi,
             area.lat_hi,
-        )?);
-        Ok(crate::geometry::publish_stored_computed_shape(
-            &shape,
-            crate::geographic::GeographicFrame::crs84(),
-            "pluscode_polygon",
-        )?)
+        )?))
     }
     let frame = Space::new_planar(Some(WGS84_LONLAT.into()), None)?;
     match CodeInput::parse(code, "code")? {
@@ -422,7 +421,8 @@ pub(crate) fn pluscode_shorten(
 /// Raises
 /// ------
 /// ParseError
-///     If ``code`` is neither a short nor a full plus code.
+///     If ``code`` is neither a short nor a full plus code, including
+///     codes that would exceed 15 digits after recovery.
 /// InvalidGeometryError
 ///     If ``reference``/``lat`` are non-finite.
 ///

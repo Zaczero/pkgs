@@ -29,6 +29,52 @@ impl QRowLocations<'_> {
 }
 
 impl ExactGeographicTopology {
+    /// Append the longitude sectors selected immediately below native north.
+    /// The caller has located both poles on the boundary of this single row.
+    pub(crate) fn include_north_sectors(
+        &self,
+        intervals: &mut Vec<crate::geographic::CircularInterval>,
+    ) -> Result<()> {
+        use crate::geographic::{ChartPole, CircularInterval};
+        let frame = self.sources.frame;
+        let q = &self.q;
+        let row = row_locations(self, SourceRowId(0))?;
+        let node = q
+            .nodes
+            .iter()
+            .find(|node| node.pole == Some(ChartPole::North))
+            .ok_or_else(|| GeometryErrorKind::message("boundary pole has no quotient node"))?;
+        let fan = q.node_fan(node.id.0 as usize);
+        let longitude = |dart| {
+            let port = q.port(q.dart(dart).from_port);
+            let x = super::ring_roles::round_canonical_longitude_with_work(
+                frame,
+                &port.point.x,
+                &mut crate::work::Unmetered,
+            )?;
+            frame
+                .longitude()
+                .canonicalize(x)
+                .map_err(|error| GeometryErrorKind::message(error.to_string()))
+        };
+        // North departures are ordered by increasing native longitude, then
+        // tangent. The sector up to the next departure lies on this one's left.
+        for (&dart, &next) in fan.iter().zip(fan.iter().cycle().skip(1)) {
+            if row.face(q.sewn_left_face(dart)) == Loc::Interior {
+                let start = longitude(dart)?;
+                let end = longitude(next)?;
+                // With a single meridian, only the last-to-first sector
+                // traverses the circle. Other tangent gaps have zero width.
+                intervals.push(if start == end && fan.first() == Some(&next) {
+                    CircularInterval::Full
+                } else {
+                    CircularInterval::from_endpoints(start, end)
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Lend a row only when its original source regions were admitted.
     pub(super) fn known_row_locations(
         &self,

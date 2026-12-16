@@ -1,9 +1,8 @@
 //! Internal tile coverer adapter. Cell arrays are returned directly.
 
-use crate::grid::tile::{self as kernel, Tile, ensure_cover_shape_in_tile_domain};
+use crate::grid::tile::{self as kernel, Tile, ensure_cover_latitudes};
 use crate::py::cells::coverage_ops::{
-    GridCoverError, RectCoverSpec, build_rect_coverage_ids, coverage_factory_shapes,
-    parse_max_cells,
+    GridCoverError, LatitudeCheck, RectCoverSpec, build_rect_coverage_ids, parse_max_cells,
 };
 use crate::py::cells::tiles::cell::parse_tile_zoom;
 use crate::py::cells::{
@@ -12,6 +11,10 @@ use crate::py::cells::{
 
 struct TileCoverSpec;
 impl RectCoverSpec for TileCoverSpec {
+    const LATITUDE_CHECK: Option<LatitudeCheck> = Some(|bounds, poles| {
+        ensure_cover_latitudes(bounds.miny(), bounds.maxy(), poles)
+            .map_err(GridCoverError::TileLatitude)
+    });
     type Cell = Tile;
     fn roots() -> Vec<Tile> {
         vec![kernel::root()]
@@ -24,9 +27,16 @@ impl RectCoverSpec for TileCoverSpec {
 /// Cover a geometry with Web Mercator tiles at a fixed zoom.
 ///
 /// The result is a ``CellArray`` for scalar input or ``ListArray[CellArray]`` for
-/// array input, with tiles selected by ``cell_rule``. Keep the source geometry
-/// separately and use the free ``gm.*`` predicates for exact geometry
-/// questions.
+/// array input, with tiles selected by ``cell_rule``.
+///
+/// Coverage tests the geometry after WGS 84 normalization. It is not a
+/// complete filter for independently assigned point IDs. Use `SpatialIndex`
+/// in the source Space to find matching rows.
+///
+/// Each point, line or polygon (including its holes) must fit the square
+/// tile grid in latitude, counting spherical arc extrema between vertices.
+/// A part that covers a physical pole may extend past the corresponding
+/// edge. Only tiles in the grid can match; a pole alone returns no tiles.
 ///
 /// Parameters
 /// ----------
@@ -42,11 +52,9 @@ impl RectCoverSpec for TileCoverSpec {
 ///     Independently calculated Web Mercator bounds can round differently.
 ///
 /// cell_rule : {'within', 'center', 'overlap', 'bbox'}, default 'overlap'
-///     Which cells to materialize. ``'within'`` selects cells entirely inside;
-///     ``'center'`` selects cells whose center is inside; ``'overlap'``
-///     selects every cell touching the geometry; and ``'bbox'`` selects every
-///     cell meeting the geometry's envelope (one window per part, split at the
-///     antimeridian). The rule never affects exact predicates.
+///     Select cells wholly inside, cells whose center is covered, all cells
+///     touching the geometry (including the boundary), or cells meeting a
+///     part's envelope (split at the antimeridian), respectively.
 ///
 /// max_cells : int or None, default 1000000
 ///     Hard cap on returned cells and retained result allocation. Discarded
@@ -64,8 +72,8 @@ impl RectCoverSpec for TileCoverSpec {
 /// GeometryError
 ///     If the geometry, zoom, ``cell_rule``, or ``max_cells`` is invalid.
 /// InvalidGeometryError
-///     If the geometry is empty or any non-polar latitude is outside the square
-///     Web Mercator tile grid (±85.05112878 degrees).
+///     If a scalar geometry is empty or a part extends outside the square Web
+///     Mercator tile grid (±85.0511287798066°) without reaching that pole.
 /// ResourceLimitError
 ///     If the returned coverage would exceed ``max_cells``.
 ///
@@ -99,22 +107,7 @@ pub(super) fn tile_cover(
             if geometry.shape.is_empty() {
                 return Err(GridCoverError::Empty("Tile"));
             }
-            if let Err(lat) = ensure_cover_shape_in_tile_domain(&geometry.shape) {
-                return Err(GridCoverError::TileLatitude(lat));
-            }
-            let bbox_shape = (cell_rule == CellRule::Bbox)
-                .then(|| coverage_factory_shapes(geometry, "Tile"))
-                .transpose()?;
-            let cover_shape = bbox_shape
-                .as_ref()
-                .unwrap_or_else(|| geometry.shape.as_ref());
-            build_rect_coverage_ids::<TileCoverSpec>(
-                geometry,
-                cover_shape,
-                zoom,
-                cell_rule,
-                effective_max_cells,
-            )
+            build_rect_coverage_ids::<TileCoverSpec>(geometry, zoom, cell_rule, effective_max_cells)
         },
     )
 }

@@ -333,6 +333,8 @@ def test_rectangular_covers_preserve_planar_and_spherical_source_models() -> Non
     distant_alias = gm.Point(720.0, 0.0, space=planar)
     assert geohash_owner in gm.geohash_cover(distant_alias, 4, cell_rule='overlap')
     assert tile_owner in gm.tile_cover(distant_alias, 5, cell_rule='overlap')
+    assert geohash_owner in gm.geohash_cover(distant_alias, 4, cell_rule='bbox')
+    assert tile_owner in gm.tile_cover(distant_alias, 5, cell_rule='bbox')
 
     chart_full = gm.Polygon.full(space=chart)
     assert len(gm.geohash_cover(chart_full, 1, cell_rule='within')) == 32
@@ -461,6 +463,157 @@ def test_bounding_cells_use_family_seam_contracts() -> None:
     assert gm.tile_bounding_cell(line).zoom == 0
     with pytest.raises(gm.GeometryError, match='antimeridian'):
         gm.geohash_bounding_cell(line)
+
+
+def test_bounding_cells_keep_selected_chart_world_extent() -> None:
+    chart = gm.Space(crs=4326, model='chart')
+    point = gm.Point(10, 10, space=chart)
+    full = gm.Polygon.full(space=chart)
+    complement = gm.Polygon([(10, 10), (10, 11), (11, 11), (11, 10)], space=chart)
+    assert complement.bounds == (-180, -90, 180, 90)
+    for source in (
+        full,
+        complement,
+        gm.GeometryCollection([full, point]),
+        gm.GeometryArray([full, None, point]),
+    ):
+        with pytest.raises(gm.InvalidGeometryError, match='square Web Mercator'):
+            gm.tile_bounding_cell(source)
+        with pytest.raises(gm.GeometryError, match='no single geohash'):
+            gm.geohash_bounding_cell(source)
+        with pytest.raises(gm.GeometryError, match='no single H3'):
+            gm.h3_bounding_cell(source)
+
+
+@pytest.mark.parametrize('token', ['120333', '132200', '000', '111', '333', '222'])
+def test_tile_bounding_cell_preserves_exact_edges(token: str) -> None:
+    tile = gm.Tile(token)
+    west, south, east, north = tile.polygon.bounds
+    assert gm.tile_bounding_cell(tile.polygon) == tile
+    assert (
+        gm.tile_bounding_cell((west, south, 180 if east == -180 else east, north))
+        == tile
+    )
+
+
+def test_tile_bounding_cell_changes_at_the_first_outside_coordinate() -> None:
+    tile = gm.Tile('132200')
+    west, south, east, north = tile.polygon.bounds
+    for bounds in [
+        (west, np.nextafter(south, -np.inf), east, north),
+        (west, south, np.nextafter(east, np.inf), north),
+    ]:
+        assert gm.tile_bounding_cell(bounds) == tile.parent(5)
+
+
+def test_rectangular_bounding_cells_distinguish_seam_contact_from_crossing() -> None:
+    eastern = gm.GeohashCell('zz')
+    assert gm.geohash_bounding_cell(eastern.polygon) == eastern
+    for factory in (gm.geohash_bounding_cell, gm.tile_bounding_cell):
+        assert factory((180, 20, 180, 20)) == factory((-180, 20, -180, 20))
+
+
+def test_chart_cover_refines_seam_column_before_charging_budget() -> None:
+    space = gm.Space(crs=4326, model='chart')
+    diagonal = gm.LineString([(-177, 78), (-171, 82)], space=space)
+    crossing = gm.LineString([(179, 80), (-179, 82)], space=space)
+    # The segment envelope reaches farther along the seam than the line.
+    # Use the complete bbox candidate set, not just emitted overlap keys.
+    for line, cover, level, count in [
+        (diagonal, gm.tile_cover, 6, 7),
+        (crossing, gm.tile_cover, 6, 5),
+        (crossing, gm.geohash_cover, 3, 4),
+    ]:
+        windows = cover(line, level, cell_rule='bbox')
+        expected = {cell for cell in windows if gm.intersects(line, cell.polygon)}
+        assert len(expected) == count
+        assert set(cover(line, level, max_cells=count)) == expected
+    for longitude in (-180, 180):
+        seam = gm.Point(longitude, 81, space=space)
+        assert set(gm.tile_cover(seam, 6).token) == {'000220', '111331'}
+        assert set(gm.tile_cover(seam, 6, cell_rule='bbox').token) == {
+            '000220',
+            '111331',
+        }
+
+
+def test_chart_bbox_uses_each_selected_part_before_splitting() -> None:
+    chart = gm.Space(crs=4326, model='chart')
+    complement = gm.Polygon([(10, 10), (10, 11), (11, 11), (11, 10)], space=chart)
+    small = gm.Polygon([(10, 10), (11, 10), (11, 11), (10, 11)], space=chart)
+    assert _tile_tokens(gm.tile_cover(small, 3, cell_rule='bbox')) == {'122'}
+    mixed = gm.GeometryCollection([small, gm.Point(175, 10, space=chart)])
+    assert _tile_tokens(gm.tile_cover(mixed, 3, cell_rule='bbox')) == {'122', '133'}
+    for cover, depth, count in (
+        (gm.tile_cover, 1, 4),
+        (gm.geohash_cover, 1, 32),
+        (gm.h3_cover, 0, 122),
+        (gm.s2_cover, 0, 6),
+    ):
+        assert len(cover(complement, depth, cell_rule='bbox')) == count
+
+
+@pytest.mark.parametrize('model', ['planar', 'chart'])
+def test_rectangular_bounding_cells_use_the_canonical_longitude_sheet(
+    model: str,
+) -> None:
+    space = gm.Space(crs=4326, model=model)
+    shifted = gm.LineString([(370, 10), (371, 11)], space=space)
+    assert gm.tile_bounding_cell(shifted).token == '12222111'
+    assert gm.geohash_bounding_cell(shifted).token == 's1z'
+
+
+def test_planar_bbox_wraps_the_whole_literal_chord() -> None:
+    planar = gm.Space(crs=4326, model='planar')
+    for endpoints, columns in (
+        ([(170, 10), (190, 10)], {0, 7}),
+        ([(170, 10), (180, 10)], {0, 7}),
+        ([(190, 10), (550, 10)], set(range(8))),
+    ):
+        line = gm.LineString(endpoints, space=planar)
+        for rule in ('overlap', 'bbox'):
+            assert {
+                tile.x for tile in gm.tile_cover(line, 3, cell_rule=rule)
+            } == columns
+
+
+@pytest.mark.parametrize('model', ['planar', 'chart', 'spherical'])
+def test_geohash_bbox_includes_pole_contacts_only_at_the_pole(model: str) -> None:
+    line = gm.LineString([(10, 40), (10, 90)], space=gm.Space(crs=4326, model=model))
+    # All eight northernmost cells share the pole. Only one more cell
+    # meets the meridian at its southern endpoint, below 45°.
+    cells = gm.geohash_cover(line, 1, cell_rule='bbox')
+    assert len(cells) == 9
+    assert set(cells) == set(gm.geohash_cover(line, 1))
+
+
+@pytest.mark.parametrize('model', ['planar', 'chart', 'spherical'])
+def test_geohash_pole_budget_counts_hits_not_candidates(model: str) -> None:
+    space = gm.Space(crs=4326, model=model)
+    mixed = gm.GeometryCollection([
+        gm.Point(10, -90, space=space),
+        gm.Point(10, 10, space=space),
+    ])
+    nearby = gm.Point(10, -89.99999999999999, space=space)
+    for rule in ('overlap', 'bbox'):
+        with pytest.raises(gm.ResourceLimitError, match='max_cells'):
+            gm.geohash_cover(mixed, 2, cell_rule=rule, max_cells=31)
+        assert len(gm.geohash_cover(mixed, 2, cell_rule=rule, max_cells=33)) == 33
+        assert len(gm.geohash_cover(nearby, 2, cell_rule=rule, max_cells=1)) == 1
+    for rule in ('center', 'within'):
+        assert not gm.geohash_cover(mixed, 2, cell_rule=rule, max_cells=1)
+
+
+def test_chart_seam_hole_excludes_cells_on_both_banks() -> None:
+    area = gm.Polygon(
+        [(160, -20), (-160, -20), (-160, 20), (160, 20)],
+        holes=[[(170, -10), (170, 10), (-170, 10), (-170, -10)]],
+        space=gm.Space(crs=4326, model='chart'),
+    )
+    windows = gm.tile_cover(area, 6, cell_rule='bbox')
+    expected = {cell for cell in windows if gm.intersects(area, cell.polygon)}
+    assert 0 < len(expected) < len(windows)
+    assert set(gm.tile_cover(area, 6)) == expected
 
 
 def test_cell_identity_arguments_match_grid_families() -> None:
@@ -634,6 +787,61 @@ def test_tile_cover_still_rejects_nonpolar_mercator_overflow(
     source = gm.box(*bounds, space=gm.Space(crs=crs))
     with pytest.raises(gm.InvalidGeometryError, match='square Web Mercator tile grid'):
         gm.tile_cover(source, zoom=4)
+
+
+def test_tile_cover_checks_arc_extrema_even_without_a_vertex() -> None:
+    sphere = gm.Space(crs=4326, model='spherical')
+    ring = [(0, 80), (60, 80), (60, 85), (0, 85)]
+    polygon = gm.Polygon(ring, space=sphere)
+    for source in (polygon, polygon.segmentize(100_000)):
+        assert 85.66 < source.bounds[3] < 85.68
+        with pytest.raises(gm.InvalidGeometryError, match='square Web Mercator'):
+            gm.tile_bounding_cell(source)
+        for rule in ('bbox', 'overlap', 'center', 'within'):
+            with pytest.raises(gm.InvalidGeometryError, match='square Web Mercator'):
+                gm.tile_cover(source, 3, cell_rule=rule)
+
+    chart = gm.Polygon(ring, space=gm.Space(crs=4326, model='chart'))
+    assert _tile_tokens(gm.tile_cover(chart, 3)) == {'011', '100', '101'}
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_tile_cover_pole_exception_is_per_part_and_per_side(model: str) -> None:
+    space = gm.Space(crs=4326, model=model)
+    meridian = gm.LineString([(10, 80), (10, 90)], space=space)
+    for source in (meridian, meridian.segmentize(100_000)):
+        assert _tile_tokens(gm.tile_cover(source, 3)) == {'100'}
+        assert _tile_tokens(gm.tile_cover(source, 3, cell_rule='bbox')) == {'100'}
+        with pytest.raises(gm.InvalidGeometryError, match='square Web Mercator'):
+            gm.tile_bounding_cell(source)
+
+    for mixed in (
+        gm.GeometryCollection([meridian, gm.Point(5, 88, space=space)]),
+        gm.LineString([(10, -87), (10, 90)], space=space),
+    ):
+        for rule in ('overlap', 'bbox'):
+            with pytest.raises(gm.InvalidGeometryError, match='square Web Mercator'):
+                gm.tile_cover(mixed, 3, cell_rule=rule)
+
+
+def test_tile_cover_uses_selected_pole_membership_not_rounded_bounds() -> None:
+    sphere = gm.Space(crs=4326, model='spherical')
+    shell = [(-135, 80), (-45, 80), (45, 80), (135, 80)]
+    inner = [(-135, 84), (-45, 84), (45, 84), (135, 84)]
+    cap = gm.Polygon(inner, space=sphere)
+    assert _tile_tokens(gm.tile_cover(cap, 2)) == {'00', '01', '10', '11'}
+    # The arc misses the pole but its outward-rounded envelope reaches 90°.
+    near = gm.LineString([(0, 80), (179.99999999999997, 80)], space=sphere)
+    assert near.bounds[3] == 90
+    for source in (
+        near,
+        gm.Polygon(inner[::-1], space=sphere),
+        gm.Polygon(shell, holes=[inner[::-1]], space=sphere),
+    ):
+        assert not gm.covers(source, gm.Point(0, 90, space=sphere))
+        for rule in ('overlap', 'bbox'):
+            with pytest.raises(gm.InvalidGeometryError, match='square Web Mercator'):
+                gm.tile_cover(source, 2, cell_rule=rule)
 
 
 _COVERS = {

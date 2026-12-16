@@ -28,7 +28,7 @@ Conventions: `import gometry as gm`; `geom` is a gometry geometry; and
 | `MultiPolygon(...)` | [`gm.MultiPolygon(...)`][gometry.MultiPolygon] | |
 | `GeometryCollection(...)` | [`gm.GeometryCollection(...)`][gometry.GeometryCollection] | |
 | `box(minx, miny, maxx, maxy)` | [`gm.box(minx, miny, maxx, maxy, space=gm.Space(crs=...))`][gometry.box] | In Chart Space, `west > east` selects an interval crossing the CRS-native longitude seam; Planar bounds are literal. |
-| `shape(geojson)` | [`gm.from_geojson(obj)`][gometry.from_geojson] | GeoJSON / `__geo_interface__`. |
+| `shape(obj)` | [`gm.from_geo_interface(obj)`][gometry.from_geo_interface] | Literal planar coordinates; use `gm.from_geojson` for RFC 7946 documents. |
 | `shapely.points(...)` | [`gm.points(lons, lats, z=..., m=..., space=gm.Space(crs=...))`][gometry.points] | Packed array. |
 | mixed array | [`gm.GeometryArray([...])`][gometry.GeometryArray] | Rust-owned container for vectorized ops. |
 
@@ -54,7 +54,7 @@ Conventions: `import gometry as gm`; `geom` is a gometry geometry; and
 | Shapely | gometry |
 |---|---|
 | `a.contains(b)` / `shapely.contains(a, b)` | [`gm.contains(a, b)`][gometry.contains] |
-| `shapely.contains_properly(a, b)` | [`gm.contains_properly(a, b)`][gometry.contains_properly] (also `gm.contains_properly(prep, b)` for prepared geometries, and as an index/join predicate) |
+| `shapely.contains_properly(a, b)` | [`gm.contains_properly(a, b)`][gometry.contains_properly] or `predicate="contains_properly"` in an index query or join. No separate `prepare` step. |
 | `a.within(b)` / `shapely.within(a, b)` | [`gm.within(a, b)`][gometry.within] |
 | `a.intersects(b)` / `shapely.intersects(a, b)` | [`gm.intersects(a, b)`][gometry.intersects] |
 | `a.covers(b)` / `a.covered_by(b)` | [`gm.covers(a, b)`][gometry.covers] / [`gm.covered_by(a, b)`][gometry.covered_by] |
@@ -65,15 +65,19 @@ Conventions: `import gometry as gm`; `geom` is a gometry geometry; and
 | `a.relate(b)` / `a.relate_pattern(b, p)` | [`gm.relate(a, b)`][gometry.relate] / [`gm.relate_pattern(a, b, p)`][gometry.relate_pattern] |
 | `shapely.contains_xy(g, x, y)` | [`gm.contains(g, x=x, y=y)`][gometry.contains] |
 | `shapely.intersects_xy(g, x, y)` | [`gm.intersects(g, x=x, y=y)`][gometry.intersects] |
-| `a.dwithin(b, d)` | [`gm.dwithin(a, b, distance, unit=…)`][gometry.dwithin] / [`idx.query(..., predicate="dwithin", distance=..., unit=...)`][gometry.SpatialIndex.query] |
+| `a.dwithin(b, d)` | [`gm.dwithin(a, b, d, metric="cartesian")`][gometry.dwithin] / [`idx.query(a, predicate="dwithin", distance=d, metric="cartesian")`][gometry.SpatialIndex.query] |
 
 ### Measurement
 
+Shapely measures in the coordinate plane. Use `metric="cartesian"` on
+Planar values to keep that behavior. Otherwise gometry follows the CRS
+by default. `unit=` converts compatible units; it doesn't select a metric.
+
 | Shapely | gometry | Notes |
 |---|---|---|
-| `geom.area` | [`geom.area`][gometry.Geometry.area] / [`geoms.area`][gometry.GeometryArray.area] | A `GeometryCollection` counts overlapping members once (the area of their union); Shapely sums member areas. |
-| `geom.length` | [`geom.length`][gometry.Geometry.length] / [`geoms.length`][gometry.GeometryArray.length] | For a `GeometryCollection`, sums every member's length or perimeter, including overlaps; Shapely agrees. |
-| `a.distance(b)` / `shapely.distance(a, b)` | [`gm.distance(a, b)`][gometry.distance] |
+| `geom.area` | [`gm.area(geom, metric="cartesian")`][gometry.area] | [`geom.area`][gometry.Geometry.area] uses the CRS default. A `GeometryCollection` counts overlaps once; Shapely sums member areas. |
+| `geom.length` | [`gm.length(geom, metric="cartesian")`][gometry.length] | [`geom.length`][gometry.Geometry.length] uses the CRS default. Both libraries sum every member's length or perimeter, including overlaps. |
+| `a.distance(b)` / `shapely.distance(a, b)` | [`gm.distance(a, b, metric="cartesian")`][gometry.distance] | Use `gm.distance(a, b)` for the CRS default. |
 | transform the represented shape | [`geom.to_space(target_space)`][gometry.Geometry.to_space] |
 | select a measurement metric / output units | [`gm.area(geom, metric=…, unit=…)`][gometry.area] |
 | `minimum_clearance(g)` | [`g.minimum_clearance()`][gometry.Geometry.minimum_clearance] |
@@ -144,13 +148,20 @@ Conventions: `import gometry as gm`; `geom` is a gometry geometry; and
 
 ### IO
 
+**Check the units when moving between mappings and text.**
+`gm.require(mapping)` reads literal coordinates. `gm.require(geojson_text)`
+defaults to CRS84: the same equatorial line from longitude 0° to 1° has
+length about 111,319 meters instead of 1. For unreferenced coordinates in
+text, pass `space=gm.Space()` to `gm.require`; `crs=None` does not opt out.
+See [validation at the boundary](../guide/validation.md#enforcing-contracts-at-the-boundary).
+
 | Shapely | gometry |
 |---|---|
 | [WKB](https://www.ogc.org/standard/sfa/) `from_wkb(b)` / `to_wkb(g)` | [`gm.from_wkb(b)`][gometry.from_wkb] / `g.to_wkb(srid=...)` |
 | EWKB | `gm.from_wkb(b)` / `g.to_wkb(srid='auto')` |
 | [WKT](https://www.ogc.org/standard/sfa/) `from_wkt(s)` / `to_wkt(g)` | [`gm.from_wkt(s)`][gometry.from_wkt] / `g.to_wkt()` |
 | [GeoJSON](https://datatracker.ietf.org/doc/html/rfc7946) | `gm.from_geojson(obj)` / `g.to_geojson()` |
-| GeoJSON features w/ attributes | [`gm.from_geojson(fc)`][gometry.from_geojson] → validated [`Features`][gometry.Features] record; serialize it with [`Features.__geo_interface__`](../ecosystem/text-formats.md#features__geo_interface__), or construct [`gm.Features(geoms, properties=..., ids=...)`][gometry.Features] directly |
+| GeoJSON features w/ attributes | [`gm.from_geojson(fc)`][gometry.from_geojson] → validated [`Features`][gometry.Features] record; serialize it with [`features.to_geojson()`][gometry.Features.to_geojson], or construct [`gm.Features(geoms, properties=..., ids=...)`][gometry.Features] directly |
 | `geom.__geo_interface__` | [`geom.__geo_interface__`](../ecosystem/text-formats.md#__geo_interface__) |
 | [GeoArrow](https://geoarrow.org/) | [`gm.from_arrow(obj)`][gometry.from_arrow] / [`geom.to_arrow()`][gometry.Geometry.to_arrow] |
 | `shapely.to_wkb(Point(...))` / `shapely.to_wkb(box(...))` | [`gm.Point(x, y).to_wkb()`][gometry.Geometry.to_wkb] / `gm.box(...).to_wkb(srid=...)` |
@@ -168,8 +179,9 @@ for coordinate exports without changing the geometry.
 | `STRtree(geoms)` | [`gm.SpatialIndex(geoms)`][gometry.SpatialIndex] | |
 | `tree.query(g)` | [`idx.candidates(g)`][gometry.SpatialIndex.candidates] | |
 | `tree.query(g, predicate=...)` | [`idx.query(g, predicate=...)`][gometry.SpatialIndex.query] | |
-| `tree.nearest(g)` | [`idx.nearest(g, unit=...)`][gometry.SpatialIndex.nearest] | |
-| `tree.query_nearest(g, exclusive=True)` | `idx.nearest(g, exclusive=True)` | skip self-matches |
+| `tree.nearest(g)` | [`idx.nearest(g, metric="cartesian")`][gometry.SpatialIndex.nearest] | One winner. A scalar query still returns an array of handles. |
+| `tree.query_nearest(g)` | `idx.nearest(g, metric="cartesian", ties=True)` | [Include every exact tie](index.md#nearest). Add `return_distance=True` for distances. |
+| `tree.query_nearest(g, exclusive=True)` | `idx.nearest(g, metric="cartesian", ties=True, exclusive=True)` | gometry skips structurally equal shapes. A reversed street remains eligible. |
 | `prepare(g)` + predicate | `gm.<predicate>(g, geom)` or `idx.query(g, predicate=...)` | A geometry indexes itself once it is probed repeatedly. |
 
 ## pyproj
@@ -240,7 +252,7 @@ for coordinate exports without changing the geometry.
 | `rtree.index.Index()` + `insert(id, bbox)` | [`gm.SpatialIndex(geoms)`][gometry.SpatialIndex] | Geometry-aware, bulk-loaded. |
 | `list(idx.intersection(bbox))` | [`idx.candidates(geom)`][gometry.SpatialIndex.candidates] | |
 | candidates + manual refine | [`idx.query(geom, predicate=...)`][gometry.SpatialIndex.query] | |
-| `idx.nearest(bbox, n)` | [`idx.nearest(geom, k=n, unit=...)`][gometry.SpatialIndex.nearest] | |
+| `idx.nearest(bbox, n)` | [`idx.nearest(geom, k=n, ties=True)`][gometry.SpatialIndex.nearest] | Measures to geometries, not just bounding boxes. |
 | `STRtree(geoms)` | `gm.SpatialIndex(geoms)` | |
 | `geopandas.sjoin(a, b, predicate=...)` | [`gm.join(a, b, predicate=...)`][gometry.join] | |
 

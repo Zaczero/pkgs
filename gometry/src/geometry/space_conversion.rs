@@ -402,18 +402,31 @@ impl SpaceShapeTransform {
         mut witnesses: Option<impl FnMut() -> Visit>,
     ) -> Result<std::ops::ControlFlow<T, Shape>> {
         let mut budget = budget;
-        self.coordinates.with_request(|coordinates| {
-            let precision = self.precision()?;
-            let metric_access = || self.source_metric();
-            let domain = self.coordinates.source_domain();
-            let context = SourceArcContext::new(
-                domain,
-                (!matches!(domain, TopologyDomain::Cartesian)).then_some(&metric_access as &_),
-            );
-            let axes = members
-                .iter()
-                .fold(CoordinateAxes::XY, |axes, member| axes.union(member.axes()));
-            coordinates.with_stable_selection(|| {
+        let whole = (window.is_none()
+            && self.tile_grid().is_none()
+            && matches!(self.requested_image, RequestedImage::Whole))
+        .then_some(shape);
+        // Keep the retained source, grid precision, admission and preflight
+        // spend. An identity restriction needs neither a new window drawing
+        // nor another bounded search during target admission.
+        let (window, requested_image) =
+            if window.is_some_and(|bounds| self.contains_literal_tile_lines(shape, bounds)) {
+                (None, &RequestedImage::Whole)
+            } else {
+                (window, &self.requested_image)
+            };
+        self.coordinates
+            .with_shape_request(whole, |coordinates, cut| {
+                let precision = self.precision()?;
+                let metric_access = || self.source_metric();
+                let domain = self.coordinates.source_domain();
+                let context = SourceArcContext::new(
+                    domain,
+                    (!matches!(domain, TopologyDomain::Cartesian)).then_some(&metric_access as &_),
+                );
+                let axes = members
+                    .iter()
+                    .fold(CoordinateAxes::XY, |axes, member| axes.union(member.axes()));
                 // Discard target staging on policy changes, while retaining
                 // source construction and all work already spent on this row.
                 let plan = if let Some(bounds) = window {
@@ -424,11 +437,15 @@ impl SpaceShapeTransform {
                         coordinates,
                         &context,
                         precision,
-                        &self.requested_image,
+                        requested_image,
                         self.field_demand,
                         &mut budget,
                     )?
-                } else if let Some(make_visit) = &mut witnesses {
+                } else if let Some(make_visit) = &mut witnesses
+                    // A cut image is still in the working chart, not the
+                    // final opened (and possibly translated) coordinates.
+                    && cut.is_none()
+                {
                     let mut visit = make_visit();
                     match regions::prepare_region_with_witnesses(
                         axes,
@@ -436,7 +453,7 @@ impl SpaceShapeTransform {
                         coordinates,
                         &context,
                         precision,
-                        &self.requested_image,
+                        requested_image,
                         self.field_demand,
                         &mut budget,
                         &mut visit,
@@ -453,7 +470,7 @@ impl SpaceShapeTransform {
                         coordinates,
                         &context,
                         precision,
-                        &self.requested_image,
+                        requested_image,
                         self.field_demand,
                         &mut budget,
                     )?
@@ -466,13 +483,73 @@ impl SpaceShapeTransform {
                     precision,
                     &mut budget,
                 )?;
-                ConversionSession {
+                let image = ConversionSession {
                     collections: try_hash_map()?,
                     images: images.into(),
                 }
-                .convert(shape)
-                .map(std::ops::ControlFlow::Continue)
+                .convert(shape)?;
+                let image = if let Some(cut) = &cut {
+                    let opened = self.open_chart(cut, &image, precision, &mut budget)?;
+                    let center = coordinates
+                        .cut_center()
+                        .expect("a chart opening has a centre");
+                    if center == 0.0 {
+                        opened
+                    } else {
+                        opened.translate(center, 0.0)?
+                    }
+                } else {
+                    image
+                };
+                Ok(std::ops::ControlFlow::Continue(image))
             })
+    }
+
+    /// Open an already positioned chart using the ordinary same-CRS seam and
+    /// pole construction, including all members and their shared work account.
+    fn open_chart(
+        &self,
+        cut: &SpaceCoordinateTransform,
+        image: &Shape,
+        precision: &ConversionPrecision,
+        budget: &mut ExpansionBudget,
+    ) -> Result<Shape> {
+        let domain = cut.source_domain();
+        let members = source_members(image)?;
+        let shapes = members.iter().map(SourceMember::shape).collect::<Vec<_>>();
+        let axes = members
+            .iter()
+            .fold(CoordinateAxes::XY, |axes, member| axes.union(member.axes()));
+        let source = regions::CanonicalRegion::build_rows(domain, &shapes, budget)?;
+        let metric = OnceLock::new();
+        let resolve = || {
+            metric.get_or_try_init(|| {
+                let runtime = cut
+                    .runtime_state()
+                    .expect("a referenced chart retains its runtime");
+                GeodesicMetric::from_model(&crs::metric_model_at(cut.source_crs(), runtime)?)
+            })
+        };
+        let context = SourceArcContext::new(domain, Some(&resolve));
+        cut.with_request(|coordinates| {
+            let plan = regions::prepare_region(
+                axes,
+                source.clone(),
+                coordinates,
+                &context,
+                precision,
+                &RequestedImage::Whole,
+                self.field_demand,
+                budget,
+            )?;
+            let images = regions::finish_native_members(
+                plan, &source, &members, &context, precision, budget,
+            )?;
+            ConversionSession {
+                collections: try_hash_map()?,
+                images: images.into(),
+            }
+            .convert(image)
         })
     }
 
@@ -488,7 +565,7 @@ impl SpaceShapeTransform {
                 let Some(windows) = windows else {
                     return self.transform_vertices_at_output(coordinates, shape);
                 };
-                let sheet = coordinates.source_coordinate_sheet();
+                let sheet = crs::SourceCoordinateSheet::for_sites(coordinates.source_domain());
                 let mut images = VecDeque::with_capacity(members.len());
                 for member in members {
                     let selected = match member {
@@ -549,7 +626,13 @@ impl SpaceShapeTransform {
                 || matches!(source.packed_columns(), Some(PackedColumns::Points(_))))
         {
             return self.coordinates.with_request_rows(|coordinates| {
-                coordinates.with_stable_selection(|| coordinates.transform_vertices_rows(source))
+                let sheet = if self.exactly_representable_identity() {
+                    coordinates.source_coordinate_sheet()
+                } else {
+                    crs::SourceCoordinateSheet::for_sites(coordinates.source_domain())
+                };
+                coordinates
+                    .with_stable_selection(|| coordinates.transform_vertices_rows(source, sheet))
             });
         }
         // This fixed executor cannot change coordinate selection or accumulate
@@ -675,7 +758,10 @@ impl SpaceShapeTransform {
                 let sampling = prepared.tile(grid);
                 shape.map_points(&|point| sampling.publication_record(point))
             },
-            None => coordinates.transform_vertices(shape),
+            None => coordinates.transform_vertices_on_sheet(
+                shape,
+                crs::SourceCoordinateSheet::for_sites(coordinates.source_domain()),
+            ),
         }
     }
 

@@ -38,6 +38,21 @@ Chart or Spherical topology account for longitude periods and the prime meridian
 Planar topology uses literal coordinates. This rule does not change the explicit
 angle-unit switch on raw-coordinate [`CRS.factors`][gometry.CRS.factors].
 
+For example, `to_space` draws a Chart or Spherical point at 181° on the
+same side of a Web Mercator map as −179°, even with `force_over=True`.
+That flag controls the coordinate operation, not the source geometry.
+At the seam, an isolated point keeps its signed bank (+180° or −180°),
+while a path approaching the seam uses the bank it approaches. To project
+the number 181° literally, use `crs_transform` or `to_space_vertices` with
+`force_over=True`. A Planar source already treats 181° as distinct from −179°.
+
+The map edge depends on the projection. On a Mercator map centered at 180°,
+the short route from 179° to −179° crosses the middle of the map. A route
+from −1° to 1° crosses the map edge at Greenwich instead. `to_space` draws
+two pieces there unless `force_over=True` disables that projection wrap.
+In a collection, an explicit point on the edge keeps the same position it
+would have on its own, even if a line approaches it from the other side.
+
 ## Polar rings and full-turn edges
 
 In Chart Space, `(0, 20)` and `(360, 20)` in EPSG:4326 denote the same
@@ -94,6 +109,11 @@ and the same Space to [`gm.box`][gometry.box] or [`gm.boxes`][gometry.boxes] to
 build a seam-crossing Chart rectangle. A Planar box with that ordering is
 invalid even in EPSG:4326.
 
+Chart bounds enclose the selected region, not just its vertices. For example,
+an eastward parallel at 9° south with the interior on its left extends to the
+North Pole. If a hole removes the cap north of 9° north, the remaining band
+has bounds `(-180, -9, 180, 9)` in EPSG:4326.
+
 For an operation that needs coordinate-plane input, convert the represented
 line to Planar Space with [`to_space`][gometry.Geometry.to_space]. Declaring
 a new Space with `with_space` would keep the raw coordinates and change the
@@ -134,6 +154,39 @@ would turn a non-crossing edge into a seam-crossing edge. Geographic
 [`triangulate`][gometry.Geometry.triangulate] (`delaunay`, `constrained`) and
 [`voronoi`][gometry.Geometry.voronoi] handle seam crossings directly; see
 [Tessellation](constructive.md#tessellation-triangulate-voronoi-polygonize).
+
+When converting a geographic model to a Planar drawing in the same CRS,
+`to_space` puts isolated points on the same map as the region. For example,
+a longitude of 535° lands at 175°, inside the eastern half of the box above.
+`to_space_vertices` keeps 535°: it transforms the stored coordinates, not
+the represented point set.
+
+### Cutting projected edges at the date line
+
+For a projected source, convert **directly** to the Space you need. A straight
+UTM edge can cross the date line twice even when both endpoints are on the
+same side. `to_space` locates those crossings on the original edge before
+approximating the curves. The two copies of a crossing have the same latitude,
+Z and M. Converting to Chart first and then cutting that drawing would instead
+interpolate along the intermediate drawing.
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+diagonal = gm.LineString(
+    [(699960, 5690200, 0, 0), (809760, 5800000, 20, 100)],
+    space=gm.Space(crs=32760),
+)
+drawing = diagonal.to_space(gm.Space(crs=4326), tolerance=100)
+east, west = drawing.parts
+for point in (east.coords[-1], west.coords[0]):
+    print(tuple(round(value, 6) for value in point))
+```
+
+`force_over=True` can keep UTM or Mercator output longitudes beyond ±180°
+in a Planar target. It does not remove a polar projection's own cut: for
+example, EPSG:3413 opens around −45°, so the two map edges in WGS 84 are
+−225° and 135° instead of −180° and 180°.
 
 ### Standard spherical chart cuts
 

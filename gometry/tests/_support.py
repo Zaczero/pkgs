@@ -29,7 +29,12 @@ EAST_DEGREE_SOUTH_LATITUDE_CRS = """GEOGCRS["WGS 84 south latitude",
  AXIS["Latitude",south,ORDER[2],ANGLEUNIT["degree",0.017453292519943295]]]"""
 
 if TYPE_CHECKING:
+    from io import BytesIO
     from types import ModuleType
+
+    from pyarrow import Table
+
+
 GOMETRY_ROOT = Path(__file__).resolve().parents[1]
 TOOLS = GOMETRY_ROOT / 'tools'
 TOOL_IMPORT_DIRS = (
@@ -50,6 +55,16 @@ def arrow_geometries(data: object, **kwargs: Any) -> gm.GeometryArray:
     """Extract geometry rows from either Arrow array or table admission."""
     result = gm.from_arrow(data, **kwargs)
     return result.geometries if isinstance(result, gm.Features) else result
+
+
+def read_parquet_buffer(stream: BytesIO, *, columns: list[str] | None = None) -> Table:
+    """Inspect a writer's output independently of gometry's reader."""
+    import pyarrow.parquet as pq
+
+    # A worker can retain a Python stream past interpreter shutdown. Read
+    # this single file synchronously, without starting a dataset scan.
+    with pq.ParquetFile(stream) as source:
+        return source.read(columns=columns, use_threads=False)
 
 
 def box_in_frame(

@@ -39,7 +39,7 @@ fn owned_batch_decoder_runs_detached() {
     Python::attach(|py| {
         let (attached, decoded) = py.detach(move || {
             let attached = crate::test_support::python_is_attached();
-            let decoded = batch.decode(false);
+            let decoded = batch.decode::<NativeArrowImportError>(|_, _| unreachable!());
             (attached, decoded)
         });
         let decoded = decoded.expect("owned batch decoder");
@@ -134,8 +134,11 @@ fn native_c_struct_decode_publishes_packed_points_without_python_import() {
     assert!(array.release.is_none());
 
     Python::attach(|py| {
-        let (decoded, allocations) =
-            py.detach(move || crate::test_support::allocation_count(|| batch.decode(false)));
+        let (decoded, allocations) = py.detach(move || {
+            crate::test_support::allocation_count(|| {
+                batch.decode::<NativeArrowImportError>(|_, _| unreachable!())
+            })
+        });
         let decoded = decoded.expect("native C struct point decode");
         assert_eq!(
             allocations, 1,

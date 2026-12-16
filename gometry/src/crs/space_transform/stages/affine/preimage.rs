@@ -12,11 +12,13 @@ use crate::geometry::interval::Interval;
 /// Recording is optional at the existing linear-run owner. Unknown kernels,
 /// mixed horizontal axes and XY dependencies on ancillary lanes leave no
 /// capability. Independent Z/time changes do not affect a horizontal preimage.
+#[derive(PartialEq)]
 pub(in crate::crs::space_transform::stages) struct NativeAffinePreimage {
     steps: Vec<Step>,
 }
 
 /// Preserve the native multiplication/division and inverse-origin order.
+#[derive(PartialEq)]
 enum Step {
     Kernel(IndependentAxes),
     /// Native longitude normalization, with its complete pre-normalization bank.
@@ -30,6 +32,7 @@ enum Step {
 }
 
 /// Native unit conversion's canonical quantum and normalized-arithmetic branch.
+#[derive(PartialEq)]
 pub(in crate::crs::space_transform::stages) struct RatioUnit {
     pub(in crate::crs::space_transform::stages) input: f64,
     pub(in crate::crs::space_transform::stages) output: f64,

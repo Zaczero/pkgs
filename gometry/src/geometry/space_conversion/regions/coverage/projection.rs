@@ -19,7 +19,6 @@ use super::input::CoverageGroup;
 use super::position::{ProjectionImage, ProjectionPosition};
 use crate::crs::{GeodesicMetric, RuntimeState, SpaceCoordinateRequest, TransformOptions};
 use crate::error::Result;
-use crate::geometry::embedding_completion::mapped::MappedGeographicReference;
 use crate::geometry::generated_budget::ExpansionBudget;
 use crate::geometry::graph::{ArealLayout, CellTopology, FaceDual, SelectedLayout, forward_dart};
 use crate::geometry::ordinates::{RootCatalog as _, RootId, RootSourceData};
@@ -1945,20 +1944,12 @@ fn native_chords<C: RegionSource, Position: ProjectionPosition>(
         | TargetAdmission::RegionalPlane { reverse_native } => Some(*reverse_native),
         TargetAdmission::Chart { frame, anchor } => {
             let orientation = frame.orientation();
-            let physical_reversed = match anchor {
-                MappedGeographicReference::Regional { map_reversed, .. }
-                | MappedGeographicReference::Undivided { map_reversed } => *map_reversed,
-                MappedGeographicReference::ClosedWall(_)
-                | MappedGeographicReference::ExcludedPole(_) => false,
-            };
-            Some(physical_reversed ^ (orientation.longitude_east() != orientation.latitude_north()))
+            Some(
+                anchor.map_reversed()
+                    ^ (orientation.longitude_east() != orientation.latitude_north()),
+            )
         },
-        TargetAdmission::Spherical { anchor, .. } => Some(match anchor {
-            MappedGeographicReference::Regional { map_reversed, .. }
-            | MappedGeographicReference::Undivided { map_reversed } => *map_reversed,
-            MappedGeographicReference::ClosedWall(_)
-            | MappedGeographicReference::ExcludedPole(_) => false,
-        }),
+        TargetAdmission::Spherical { anchor, .. } => Some(anchor.map_reversed()),
     };
     let native_sides = reverse_target.map(|reverse_target| {
         let selected = selected_faces(&plan.assignment.complex, &plan.assignment.layout);

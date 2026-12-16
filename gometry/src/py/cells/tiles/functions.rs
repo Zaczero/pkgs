@@ -91,8 +91,8 @@ pub(super) fn tile_cells(
 
 /// Return the deepest single tile containing a geometry or lon/lat bounds.
 ///
-/// The mercantile ``bounding_tile``: descends the lower-corner tile and accepts
-/// a candidate only after its complete lon/lat rectangle contains the query.
+/// Ascends from the northwest corner until the tile's closed rectangle
+/// contains the complete query. Touching a tile edge does not force a parent.
 /// An antimeridian-spanning region is contained by the wrapped z0 world tile;
 /// narrower tiles cannot represent both sides of the seam.
 ///
@@ -110,7 +110,9 @@ pub(super) fn tile_cells(
 /// Raises
 /// ------
 /// InvalidGeometryError
-///     If the geometry is empty or coordinates leave the lon/lat domain.
+///     If the geometry is empty, coordinates leave the lon/lat domain or the
+///     bounds extend beyond the square Web Mercator grid (±85.0511287798066°).
+///     Unlike ``tile_cover``, a single containing tile cannot omit a pole.
 /// GeometryError
 ///     If bare bounds are not ordered min <= max.
 ///
@@ -123,7 +125,7 @@ pub(super) fn tile_cells(
 /// (5, 17, 10)
 #[pyfunction]
 pub(super) fn tile_bounding_cell(value: &Bound<'_, PyAny>) -> PyResult<PyTile> {
-    let query = bounding_query_region(value)?;
+    let query = bounding_query_region(value)?.rectangular();
     let bounds = query.bounds;
     if !(-TILE_MAX_LATITUDE..=TILE_MAX_LATITUDE).contains(&bounds.miny()) {
         return Err(InvalidGeometryError::new_err(format!(
@@ -141,11 +143,13 @@ pub(super) fn tile_bounding_cell(value: &Bound<'_, PyAny>) -> PyResult<PyTile> {
         return Ok(PyTile { cell: tile_root() });
     }
 
+    // Columns own their west edge; rows increase southward and own their
+    // north edge. Seeding at the south edge could start in the next row.
     let mut cell =
-        Tile::from_lonlat(bounds.minx(), bounds.miny(), TILE_MAX_ZOOM).ok_or_else(|| {
+        Tile::from_lonlat(bounds.minx(), bounds.maxy(), TILE_MAX_ZOOM).ok_or_else(|| {
             InvalidGeometryError::new_err(format!(
                 "latitude {} is outside the square Web Mercator tile grid ±{TILE_MAX_LATITUDE} degrees",
-                bounds.miny()
+                bounds.maxy()
             ))
         })?;
     loop {

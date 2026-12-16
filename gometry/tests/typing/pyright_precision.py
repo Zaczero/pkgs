@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, assert_type
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    import arro3.core as ac
     import gometry as gm
     import numpy as np
 
@@ -23,6 +24,8 @@ if TYPE_CHECKING:
         unknown_rank: np.ndarray[tuple[int, ...], np.dtype[np.int64]],
         numpy_ids: np.ndarray[tuple[int], np.dtype[np.int64]],
         arrow_value: gm.ArrowValue,
+        array: ac.Array,
+        chunks: ac.ChunkedArray,
     ) -> None:
         stations = gm.Features(points, properties={'name': 'Central'}, ids=[7])
         assert_type(stations, gm.Features[gm.Point, str, int])
@@ -35,6 +38,15 @@ if TYPE_CHECKING:
             gm.Features[gm.Point, str, str | int | float],
         )
         assert_type(stations[0], gm.Feature[gm.Point, str, int])
+        assert_type(gm.Features.from_rows(stations), gm.Features[gm.Point, str, int])
+        assert_type(
+            gm.Features.from_rows(row for row in stations if row.id),
+            gm.Features[gm.Point, str, int],
+        )
+        assert_type(
+            gm.Features.from_rows([gm.Feature(None, properties={'name': 'A'}, id=7)]),
+            gm.Features[None, str, int],
+        )
         assert_type(stations[scalar_index], gm.Feature[gm.Point, str, int])
         assert_type(stations[gather], gm.Features[gm.Point, str, int])
         assert_type(
@@ -61,6 +73,15 @@ if TYPE_CHECKING:
             gm.Features.from_columns(points, columns={'rank': [1]}, ids=[7]),
             gm.Features[gm.Point, int, int],
         )
+        assert_type(
+            stations.with_ids(chunks), gm.Features[gm.Point, str, str | int | float]
+        )
+        assert_type(
+            gm.Features.from_columns(points, columns={'rank': [1]}, ids=array),
+            gm.Features[gm.Point, int, str | int | float],
+        )
+        mixed = gm.Features.from_columns(points, columns={'rank': chunks}, ids=[7])
+        assert_type(mixed.with_columns({'n': array})[0].id, int | None)
         normalized_ids = gm.Features(points, properties={'name': 'a'}, ids=numpy_ids)
         assert_type(normalized_ids, gm.Features[gm.Point, str, str | int | float])
         inferred_ids = gm.Features(

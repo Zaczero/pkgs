@@ -55,7 +55,8 @@ pub(crate) use restriction::{
 };
 pub(crate) use selection::{ObservedCoordinateBranch, SourceNominationCell};
 pub(crate) use subdivision::GridSubdivision;
-pub(crate) use surface::CoordinateSurfaceRegularity;
+pub(super) use surface::InverseSurface;
+pub(crate) use surface::{CoordinateSurfaceRegularity, InverseDomain};
 use walk::{NativeTable, NativeWalk};
 
 /// An actual stage occurrence's address-only identity within the held operation.

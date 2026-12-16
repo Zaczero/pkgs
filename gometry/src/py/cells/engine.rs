@@ -2,12 +2,12 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::{IntoPyObjectExt as _, PyErr};
 
 use crate::boundary::FloatInput;
-use crate::geographic::lonlat as geographic;
+use crate::geographic::{GeographicFrame, GeographicSupportEnvelope, lonlat as geographic};
 use crate::geometry::space::GeometryModel;
 use crate::grid::CoverBudgetExceeded;
 use crate::grid::coverer::RectCell;
 use crate::py::cells::coverage_ops::{
-    GridCoverError, GridSourceAdmission, SortedCells, admit_grid_geometry,
+    GridCoverError, GridSourceAdmission, SortedCells, admit_grid_geometry, planar_window,
 };
 use crate::py::cells::input::geometry_iterable_array;
 use crate::py::cells::{Bound, GridKind, Point, Py, PyAny, PyCellArray, PyResult, Python, Shape};
@@ -34,7 +34,27 @@ pub(super) struct BoundingQueryRegion {
     pub(super) crosses_antimeridian: bool,
 }
 
-fn grid_source_bounds(
+impl BoundingQueryRegion {
+    /// Rectangular grid cells may touch the seam but cannot straddle it.
+    /// Spell an eastern endpoint as +180; a seam-only query uses the same
+    /// -180 owner as the point factories.
+    pub(super) fn rectangular(self) -> Self {
+        let b = self.bounds;
+        let (west, east) = if b.minx().to_bits() == 180.0_f64.to_bits() {
+            (-180.0, if b.maxx() >= 180.0 { -180.0 } else { b.maxx() })
+        } else if b.minx() > b.maxx() && b.maxx().to_bits() == (-180.0_f64).to_bits() {
+            (b.minx(), 180.0)
+        } else {
+            return self;
+        };
+        Self {
+            bounds: Bounds::new_raw(west, b.miny(), east, b.maxy()),
+            crosses_antimeridian: false,
+        }
+    }
+}
+
+pub(super) fn grid_source_bounds(
     shape: &crate::geometry::Shape,
     model: GeometryModel,
 ) -> PyResult<Option<crate::geometry::Bounds>> {
@@ -44,34 +64,20 @@ fn grid_source_bounds(
             crate::geographic::GeographicFrame::crs84(),
         )
         .map_err(PyErr::from),
-        GeometryModel::Chart => Ok(if shape.crosses_antimeridian() {
-            crate::geometry::geographic_crossing_bounds(shape)
-        } else {
-            shape.bounds()
-        }),
+        // A selected complement may include both poles with no seam edge.
+        // Full has no ring coordinates at all, even inside a collection.
+        GeometryModel::Chart => {
+            let frame = GeographicFrame::crs84();
+            Ok(GeographicSupportEnvelope::try_from_shape(frame, shape)
+                .map_err(crate::error::Error::from)?
+                .bounds(frame))
+        },
         GeometryModel::Planar
             if shape.topological_dimension() == crate::geometry::Dimension::Point =>
         {
             Ok(crate::geometry::geographic_crossing_bounds(shape))
         },
-        GeometryModel::Planar => Ok(shape.bounds()),
-    }
-}
-
-fn grid_bounds_cross_the_seam(
-    shape: &crate::geometry::Shape,
-    model: GeometryModel,
-    bounds: crate::geometry::Bounds,
-) -> bool {
-    match model {
-        GeometryModel::Spherical => bounds.minx() > bounds.maxx(),
-        GeometryModel::Chart => shape.crosses_antimeridian(),
-        GeometryModel::Planar
-            if shape.topological_dimension() == crate::geometry::Dimension::Point =>
-        {
-            bounds.minx() > bounds.maxx()
-        },
-        GeometryModel::Planar => false,
+        GeometryModel::Planar => Ok(shape.bounds().map(planar_window)),
     }
 }
 
@@ -81,8 +87,7 @@ pub(super) fn bounding_query_region(value: &Bound<'_, PyAny>) -> PyResult<Boundi
         let shape = admitted.shape.as_ref();
         let model = admitted.frame.model();
         let bounds = grid_source_bounds(shape, model)?;
-        let crosses_antimeridian =
-            bounds.is_some_and(|bounds| grid_bounds_cross_the_seam(shape, model, bounds));
+        let crosses_antimeridian = bounds.is_some_and(|bounds| bounds.minx() > bounds.maxx());
         return bounds.map_or_else(
             || {
                 Err(InvalidGeometryError::new_err(
@@ -109,8 +114,7 @@ pub(super) fn bounding_query_region(value: &Bound<'_, PyAny>) -> PyResult<Boundi
         });
         let shape = result?;
         let bounds = grid_source_bounds(&shape, model)?;
-        let crosses_antimeridian =
-            bounds.is_some_and(|bounds| grid_bounds_cross_the_seam(&shape, model, bounds));
+        let crosses_antimeridian = bounds.is_some_and(|bounds| bounds.minx() > bounds.maxx());
         return bounds.map_or_else(
             || {
                 Err(InvalidGeometryError::new_err(
@@ -180,12 +184,12 @@ pub(crate) fn grid_cover_dispatch<'py>(
         geom,
         kind,
         max_cells,
-        None::<fn(Point) -> Result<u64, GridCoverError>>,
+        None::<fn(Point) -> Option<u64>>,
         build,
     )
 }
 
-/// Overlap covers may fail from distinct containing cells of attained geometry.
+/// Overlap covers may fail from distinct proven Chart or Planar contacts.
 ///
 /// This is an error-only proof before whole-image admission, not a partial cover.
 /// Other rules enter the ordinary dispatcher without this capability.
@@ -194,7 +198,7 @@ pub(in crate::py::cells) fn grid_overlap_cover_dispatch<'py>(
     geom: &Bound<'py, PyAny>,
     kind: GridKind,
     max_cells: Option<usize>,
-    containing_cell: impl Fn(Point) -> Result<u64, GridCoverError> + Send + pyo3::marker::Ungil,
+    containing_cell: impl Fn(Point) -> Option<u64> + Send + pyo3::marker::Ungil,
     build: impl Fn(&PyGeometry, Option<usize>) -> Result<Vec<u64>, GridCoverError>
     + Send
     + pyo3::marker::Ungil,
@@ -207,9 +211,7 @@ fn grid_cover_dispatch_inner<'py>(
     geom: &Bound<'py, PyAny>,
     kind: GridKind,
     max_cells: Option<usize>,
-    containing_cell: Option<
-        impl Fn(Point) -> Result<u64, GridCoverError> + Send + pyo3::marker::Ungil,
-    >,
+    containing_cell: Option<impl Fn(Point) -> Option<u64> + Send + pyo3::marker::Ungil>,
     build: impl Fn(&PyGeometry, Option<usize>) -> Result<Vec<u64>, GridCoverError>
     + Send
     + pyo3::marker::Ungil,

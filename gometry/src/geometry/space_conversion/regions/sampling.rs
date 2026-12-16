@@ -282,6 +282,10 @@ impl<S: SourceSiteSampler + ?Sized> SourceSiteSampler for IdentifiedGeometryUse<
 /// bank overrides the evaluator while leaving logical `source_site` and
 /// `source_exact_site` unchanged for incidence and complete-source covers.
 pub(in crate::geometry::space_conversion) trait SourceSiteSampler {
+    /// Ordered source window that supplies this sample at a discontinuity.
+    fn bank_piece(&self) -> Result<Option<usize>> {
+        Ok(None)
+    }
     /// Working-native evaluation of this recipe's actual source position.
     fn sample_xy(&self) -> Result<Point>;
     /// Source position before Cartesian absolute-coordinate narrowing.
@@ -385,6 +389,9 @@ pub(super) fn visit_geometry_inputs(
 }
 
 impl<S: SourceSiteSampler + ?Sized> SourceSiteSampler for &S {
+    fn bank_piece(&self) -> Result<Option<usize>> {
+        (**self).bank_piece()
+    }
     fn sample_xy(&self) -> Result<Point> {
         (**self).sample_xy()
     }

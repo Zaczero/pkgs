@@ -4,13 +4,15 @@ import io
 import json
 import pickle
 import weakref
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import gometry as gm
 import numpy as np
 import pytest
+
+from tests._support import read_parquet_buffer
 
 
 def test_feature_snapshot_recursively_detaches_broadcast_values() -> None:
@@ -188,7 +190,6 @@ def test_native_arrow_value_preserves_type_and_exact_nanoseconds() -> None:
 
 def test_native_arrow_value_temporal_exact_conversion() -> None:
     pa = pytest.importorskip('pyarrow')
-    from datetime import time, timedelta
 
     from gometry._lib import _arrow_value, _snapshot_arrow_array
 
@@ -202,7 +203,6 @@ def test_native_arrow_value_temporal_exact_conversion() -> None:
 
 def test_native_arrow_column_exposes_values_across_chunks_and_nested_types() -> None:
     pa = pytest.importorskip('pyarrow')
-    from gometry._lib import _arrow_column, _snapshot_arrow_array
 
     values = pa.array(
         [
@@ -216,10 +216,10 @@ def test_native_arrow_column_exposes_values_across_chunks_and_nested_types() -> 
             ('at', pa.timestamp('ns', tz='UTC')),
         ]),
     )
-    column = _arrow_column((
-        _snapshot_arrow_array(values.slice(0, 1)),
-        _snapshot_arrow_array(values.slice(1, 2)),
-    ))
+    chunks = pa.chunked_array([values.slice(0, 1), values.slice(1, 2)])
+    column = gm.Features.from_columns([None] * 3, columns={'detail': chunks}).column(
+        'detail'
+    )
     assert len(column) == 3
     assert column[0]['name'] == 'west'
     assert column[0]['scores'] == (1, None)
@@ -230,6 +230,92 @@ def test_native_arrow_column_exposes_values_across_chunks_and_nested_types() -> 
     assert pa.array(column[2]['at'])[0].value == 2000
     assert column[-1]['name'] == 'east'
     assert column[::-1][0]['name'] == 'east'
+
+
+def test_named_arrow_columns_keep_types_order_and_nulls() -> None:
+    ac = pytest.importorskip('arro3.core')
+    pa = pytest.importorskip('pyarrow')
+    values = ac.ChunkedArray([
+        ac.Array([v], type=ac.DataType.int16()) for v in (9, None)
+    ])
+    rows = (
+        gm
+        .Features([None, None])
+        .with_columns({'n': values})
+        .with_ids(values.combine_chunks())
+    )
+    assert rows.column('n')[:] == (9, None)
+    assert rows.ids[:] == (9, None)
+    for selected, expected in ((rows[[1, 0, 1]], [None, 9, None]), (rows[1:], [None])):
+        table = selected.to_arrow()
+        for name in ('n', 'id'):
+            assert table[name].type == pa.int16()
+            assert table[name].to_pylist() == expected
+
+
+def test_named_arrow_stream_exports_once_and_preserves_struct() -> None:
+    pa = pytest.importorskip('pyarrow')
+
+    class Stream:
+        calls = 0
+
+        def __init__(self, data):
+            self.data = data
+
+        def __arrow_c_stream__(self, requested_schema=None):
+            self.calls += 1
+            return self.data.__arrow_c_stream__(requested_schema)
+
+        def __iter__(self):
+            raise AssertionError('must not fall back to iteration')
+
+    nested = pa.chunked_array(
+        [[], [{'x': 7}], [None]], type=pa.struct([('x', pa.int8())])
+    )
+    source = Stream(nested)
+    rows = gm.Features.from_columns([None, None], columns={'nested': source})
+    assert source.calls == 1
+    assert rows.column('nested')[:] == ({'x': 7}, None)
+    with pytest.raises(gm.GeometryError, match='length'):
+        gm.Features([None]).with_columns({'too_long': Stream(nested)})
+    with pytest.raises(TypeError, match='Arrow feature IDs'):
+        gm.Features([None, None], ids=Stream(nested))
+    with pytest.raises(gm.GeometryError, match='length'):
+        gm.Features([None] * 3, ids=Stream(pa.chunked_array([[7], [8]])))
+
+    empty = pa.chunked_array([], type=pa.int16())
+    table = gm.Features.from_columns([], columns={'x': empty}, ids=empty).to_arrow()
+    assert table['id'].type == table['x'].type == pa.int16()
+
+
+def test_named_arrow_column_errors_do_not_retry_or_discard_metadata() -> None:
+    pa = pytest.importorskip('pyarrow')
+
+    class Broken:
+        def __arrow_c_array__(self, requested_schema=None):
+            raise RuntimeError('array unavailable')
+
+        def __arrow_c_stream__(self, requested_schema=None):
+            raise AssertionError('must not retry')
+
+    class Extended:
+        def __arrow_c_array__(self, requested_schema=None):
+            field = pa.field(
+                'code', pa.int16(), metadata={b'ARROW:extension:name': b'custom.code'}
+            )
+            return field.__arrow_c_schema__(), pa.array(
+                [1], pa.int16()
+            ).__arrow_c_array__()[1]
+
+    rows = gm.Features([None])
+    with pytest.raises(RuntimeError, match='array unavailable'):
+        rows.with_ids(Broken())
+    with pytest.raises(TypeError, match='extension'):
+        rows.with_ids(Extended())
+    with pytest.raises(TypeError, match='extension'):
+        rows.with_columns({'code': Extended()})
+    with pytest.raises(TypeError, match='single column'):
+        rows.with_columns({'x': pa.table({'a': [1]})})
 
 
 def test_arrow_c_table_preserves_attributes_and_explicit_id_role() -> None:
@@ -289,7 +375,6 @@ def test_arrow_nested_scalar_does_not_expose_writable_snapshot_buffers() -> None
 
 def test_arrow_table_snapshot_detaches_nested_dictionary_and_preserves_schema() -> None:
     pa = pytest.importorskip('pyarrow')
-    from gometry._arrow_snapshot import snapshot_arrow_table
 
     source = bytearray(b'abc')
     dictionary = pa.Array.from_buffers(
@@ -299,13 +384,15 @@ def test_arrow_table_snapshot_detaches_nested_dictionary_and_preserves_schema() 
     )
     values = pa.DictionaryArray.from_arrays(pa.array([0, None]), dictionary)
     nested = pa.ListArray.from_arrays(pa.array([0, 2]), values)
-    schema = pa.schema([pa.field('items', nested.type)], metadata={b'role': b'value'})
-    table = pa.Table.from_arrays([nested], schema=schema)
-    result = snapshot_arrow_table(pa, table)
+    table = pa.table({'items': nested, 'geometry': gm.points([1], [2]).to_arrow()})
+    original = table.replace_schema_metadata({b'role': b'value'})
+    rows = gm.from_arrow(original)
     source[0] = ord('z')
-    assert result.schema == schema
-    assert result.column(0).to_pylist() == [['abc', None]]
-    copied_dictionary = result.column(0).chunk(0).values.dictionary
+    result = rows.to_arrow()
+    assert result.schema.metadata[b'role'] == b'value'
+    assert result.schema.field('items') == table.schema.field('items')
+    assert result['items'].to_pylist() == [['abc', None]]
+    copied_dictionary = result['items'].chunk(0).values.dictionary
     assert memoryview(copied_dictionary.buffers()[2]).readonly
 
 
@@ -379,22 +466,6 @@ def test_feature_snapshot_preserves_sliced_arrow_layouts(layout) -> None:
     result = features.to_arrow().column('value')
     assert result.type == source.type
     assert result.to_pylist() == expected
-
-
-def test_arrow_table_snapshot_preserves_zero_column_row_count() -> None:
-    pa = pytest.importorskip('pyarrow')
-    from gometry._arrow_snapshot import snapshot_arrow_table
-
-    table = (
-        pa
-        .table({'temporary': [1, 2]})
-        .replace_schema_metadata({b'role': b'value'})
-        .drop(['temporary'])
-    )
-    assert table.num_rows == 2
-    result = snapshot_arrow_table(pa, table)
-    assert result.num_rows == 2
-    assert result.schema == table.schema
 
 
 @pytest.mark.parametrize('encoding', ['wkb', 'geoarrow', 'geometry'])
@@ -636,6 +707,216 @@ def test_arrow_feature_table_round_trip_preserves_names_metadata_and_ids(
     renamed = restored.to_arrow(geometry='geometry', id_column='feature_id')
     assert renamed.schema.metadata[b'gometry:feature_id'] == b'feature_id'
     assert 'geometry' in renamed.column_names
+
+
+def test_arrow_pickle_shares_repeated_dictionary_labels() -> None:
+    pa = pytest.importorskip('pyarrow')
+    ids = pa.chunked_array([
+        pa.array(['alpha', 'beta']).dictionary_encode(),
+        pa.array(['gamma', 'delta']).dictionary_encode(),
+    ])
+    points = gm.points([1, 2, 3, 4], [5, 6, 7, 8], space=gm.Space(crs=4326))
+    rows = gm.Features.from_columns(points, columns={}, ids=ids)
+    restored = pickle.loads(pickle.dumps(rows[[0, 3, 1, 2]]))
+    column = restored.to_arrow()['id']
+    assert column.to_pylist() == ['alpha', 'delta', 'beta', 'gamma']
+    addresses = [chunk.dictionary.buffers()[2].address for chunk in column.chunks]
+    assert len(set(addresses)) == 2
+    assert addresses == addresses[:2] * 2
+
+
+def test_arrow_snapshot_shares_repeated_labels_without_unifying_codes() -> None:
+    pa = pytest.importorskip('pyarrow')
+    points = gm.points([1, 2, 3, 4], [5, 6, 7, 8])
+    # Each batch has its own allocation. Preserve even unused labels, and
+    # distinguish a missing code from one that names a missing label.
+    ids = pa.chunked_array([
+        pa.DictionaryArray.from_arrays(
+            pa.array([key], pa.int8()), pa.array([None, name, unused]), ordered=True
+        )
+        for key, name, unused in (
+            (1, 'a', 'x'),
+            (1, 'a', 'y'),
+            (None, 'a', 'x'),
+            (0, 'a', 'y'),
+        )
+    ])
+    nested = pa.chunked_array([
+        pa.ListArray.from_arrays([0, 1], chunk) for chunk in ids.chunks
+    ])
+    rows = gm.Features.from_columns(points, columns={'tags': nested}, ids=ids)
+    table = rows.to_arrow()
+
+    class Stream:
+        def __arrow_c_stream__(self, requested_schema=None):
+            return table.__arrow_c_stream__(requested_schema)
+
+    for data in (
+        rows,
+        gm.from_arrow(table),
+        gm.from_arrow(table.to_reader()),
+        gm.from_arrow(Stream()),
+    ):
+        for result in (data, pickle.loads(pickle.dumps(data))):
+            output = result.to_arrow()
+            assert output['id'].type == ids.type
+            for chunks in (
+                output['id'].chunks,
+                [chunk.values for chunk in output['tags'].chunks],
+            ):
+                for actual, expected in zip(chunks, ids.chunks, strict=True):
+                    assert actual.indices.equals(expected.indices)
+                    assert actual.dictionary.equals(expected.dictionary)
+                payloads = [x.dictionary.buffers()[2].address for x in chunks]
+                assert len(set(payloads)) == 2
+                assert payloads == payloads[:2] * 2
+
+
+def test_arrow_empty_arrays_keep_labels_and_schema_only_readers_keep_types() -> None:
+    pa = pytest.importorskip('pyarrow')
+    labels = pa.array([1, None, 2], type=pa.timestamp('ns'))
+    empty = pa.DictionaryArray.from_arrays(
+        pa.array([], pa.int8()), labels, ordered=True
+    )
+    union = pa.UnionArray.from_dense(
+        pa.array([], pa.int8()), pa.array([], pa.int32()), [pa.array([], pa.string())]
+    )
+    batch = pa.record_batch({
+        'geometry': gm.points([], []).to_arrow(),
+        'labels': empty,
+        'detail': union,
+    })
+    reader = pa.RecordBatchReader.from_batches(batch.schema, [])
+    result = gm.from_arrow(reader).to_arrow()
+    assert result['labels'].type == empty.type
+    assert result['detail'].type == union.type
+    assert result.num_rows == 0
+
+    reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
+    rows = gm.from_arrow(reader)
+    for selected in (rows, rows.materialize(), pickle.loads(pickle.dumps(rows))):
+        column = selected.to_arrow()['labels']
+        assert column.type == empty.type
+        assert column.chunk(0).dictionary.equals(labels)
+
+    nested = pa.ListArray.from_arrays([0, 0, 0], empty)
+    features = gm.Features.from_columns([None, None], columns={'tags': nested})
+    selected = features[::-1].materialize().to_arrow()['tags']
+    assert selected.to_pylist() == [[], []]
+    assert selected.chunk(0).values.dictionary.equals(labels)
+
+
+def test_arrow_nested_field_names_checked_before_c_export() -> None:
+    pa = pytest.importorskip('pyarrow')
+    attr = pa.array([{'label\0en': 'Bolzano'}])
+    codes = pa.DictionaryArray.from_arrays([0], attr)
+    items = pa.array([[1]], type=pa.list_(pa.field('item\0x', pa.int64())))
+    # PyArrow can treat differently named list children as equal types.
+    chunks = pa.chunked_array([pa.array([[1]]), items])
+    for column in (attr, codes, items, chunks, pa.chunked_array([], type=attr.type)):
+        with pytest.raises(TypeError, match=r'columns\.info.*NUL'):
+            gm.Features.from_columns([None] * len(column), columns={'info': column})
+    with pytest.raises(TypeError, match=r'info.*NUL'):
+        gm.Features([None], properties={'info': attr[0]})
+
+    class COnly:
+        @property
+        def type(self):
+            raise AssertionError('not a PyArrow array')
+
+        def __arrow_c_array__(self, requested_schema=None):
+            return attr.__arrow_c_array__(requested_schema)
+
+    # A C-only provider already declares the shorter name.
+    rows = gm.Features.from_columns([None], columns={'info': COnly()})
+    assert rows[0].properties['info'] == {'label': 'Bolzano'}
+
+
+def test_arrow_nested_field_names_in_pandas_storage() -> None:
+    pa = pytest.importorskip('pyarrow')
+    pd = pytest.importorskip('pandas')
+    attr = pa.array([{'label\0en': 'Bolzano'}])
+    series = pd.Series(attr, dtype=pd.ArrowDtype(attr.type))
+    with pytest.raises(TypeError, match=r'columns\.info.*NUL'):
+        gm.Features.from_columns([None], columns={'info': series})
+
+
+def test_arrow_nested_field_names_in_empty_table_column() -> None:
+    pa = pytest.importorskip('pyarrow')
+    geometry = gm.points([], []).to_arrow()
+    # The table field can be ordinary even when the column declaration is not.
+    values = pa.chunked_array([], type=pa.list_(pa.field('item\0x', pa.int64())))
+    schema = pa.schema([('geometry', geometry.type), ('info', pa.list_(pa.int64()))])
+    table = pa.Table.from_arrays([geometry, values], schema=schema)
+    with pytest.raises(TypeError, match=r'columns\.info.*NUL'):
+        gm.from_arrow(table)
+
+
+def test_arrow_nested_field_names_in_tables_and_projected_files() -> None:
+    pa = pytest.importorskip('pyarrow')
+    geometry = gm.points([1], [2])
+    attr = pa.array([{'label\0en': 'Bolzano', 'label': 'Bozen'}])
+    name = 'town\0it'
+    child = pa.field('名称', pa.string(), metadata={b'detail': b'\x00\xff'})
+    valid = pa.StructArray.from_arrays([pa.array(['Bolzano'])], fields=[child])
+    table = pa.table({'geometry': geometry.to_arrow(), 'info': attr, name: valid})
+    empty = pa.RecordBatchReader.from_batches(table.schema, [])
+    for source in (table, table.to_batches()[0], empty):
+        with pytest.raises(TypeError, match=r'columns\.info.*NUL'):
+            gm.from_arrow(source)
+    assert gm.from_arrow(table.drop(['info']))[0].properties[name] == {
+        '名称': 'Bolzano'
+    }
+
+    stream = io.BytesIO()
+    geometry.to_geoparquet(stream, attributes={'info': attr, name: valid})
+    with pytest.raises(TypeError, match=r'columns\.info.*NUL'):
+        gm.from_geoparquet(stream)
+    assert gm.from_geoparquet(stream, columns=[name])[0].properties[name] == {
+        '名称': 'Bolzano'
+    }
+
+
+def test_arrow_reader_rejects_extensions_at_the_declaring_batch() -> None:
+    pa = pytest.importorskip('pyarrow')
+    geometry = gm.points([1], [2]).to_arrow()
+    extension = {b'ARROW:extension:name': b'custom.code'}
+
+    def batch(metadata=None):
+        field = pa.field('code', pa.int64(), metadata=metadata)
+        labels = pa.StructArray.from_arrays([pa.array([3])], fields=[field])
+        codes = pa.DictionaryArray.from_arrays(pa.array([0], pa.int8()), labels)
+        return pa.record_batch({'geometry': geometry, 'tags': codes})
+
+    first, unknown = batch(), batch(extension)
+
+    # Even metadata-aware schema equality can miss declarations in a
+    # dictionary's value type. Do not lose a declaration or defer rejection.
+    def source():
+        yield first
+        yield unknown
+        raise AssertionError('read beyond unsupported extension')
+
+    reader = pa.RecordBatchReader.from_batches(first.schema, source())
+    with pytest.raises(TypeError, match=r'columns\.tags\.code'):
+        gm.from_arrow(reader)
+    table = pa.Table.from_batches([first, unknown])
+    with pytest.raises(TypeError, match=r'columns\.tags\.code'):
+        gm.from_arrow(table)
+    batches = gm.from_arrow_batches(table)
+    accepted = next(batches)
+    with pytest.raises(TypeError, match=r'columns\.tags\.code'):
+        next(batches)
+    assert accepted.column('tags')[:] == ({'code': 3},)
+    with pytest.raises(TypeError, match=r'columns\.tags\.code'):
+        gm.Features.from_columns([None] * 2, columns={'tags': table['tags']})
+    opaque = first.schema.field('tags').with_metadata(extension)
+    declared = first.schema.set(1, opaque)
+    with pytest.raises(TypeError, match=r'columns\.tags'):
+        gm.from_arrow(pa.RecordBatchReader.from_batches(declared, [first]))
+    ordinary = batch({b'detail': b'\x00\xff'})
+    plain = pa.RecordBatchReader.from_batches(first.schema, [first, ordinary])
+    assert gm.from_arrow(plain).column('tags')[:] == ({'code': 3}, {'code': 3})
 
 
 def test_arrow_feature_export_updates_geometry_metadata_after_edits() -> None:
@@ -931,12 +1212,314 @@ def test_dataframe_does_not_round_integers(destination: str) -> None:
     f = gm.Features.from_columns(gm.points([0, 1], [0, 2]), columns=cols)
     frame = getattr(f, f'to_{destination}')()
     for key, values in cols.items():
-        actual = frame[key].to_list()
+        series = frame[key]
+        actual = (
+            series.to_list()
+            if destination == 'polars'
+            else series.to_numpy(dtype=object, na_value=None).tolist()
+        )
         assert actual == values
         for got, want in zip(actual, values, strict=True):
             if type(want) is int:
                 assert isinstance(got, (int, np.integer))
                 assert int(got) == want
+
+
+def test_nullable_numeric_properties_keep_their_mask_and_values() -> None:
+    pytest.importorskip('geopandas')
+    pytest.importorskip('pyarrow')
+    points = gm.points([0, 1, 2], [1, 2, 3])
+    rows = gm.Features.from_columns(
+        points,
+        columns={
+            'rank': [1, None, 2],
+            'count': [2**63 + 1, None, 0],
+            'score': np.ma.array([np.nan, 99.0, 0.5], mask=[False, True, False]),
+            'mixed': [None, 1, 0.5],
+        },
+    )
+    for frame in (rows.to_pandas(), rows.to_geopandas()):
+        assert frame['rank'].dtype.kind == 'i'
+        assert frame['count'].dtype.kind == 'u'
+        assert frame['score'].dtype.kind == 'f'
+        assert frame['score'].isna().tolist() == [False, True, False]
+        assert (frame['score'] + 1).iloc[2] == 1.5
+
+    reordered = rows.to_geopandas().iloc[::-1]
+    table = gm.from_geopandas(reordered).to_arrow()
+    assert table['rank'].to_pylist() == [2, None, 1]
+    assert table['count'].to_pylist() == [0, None, 2**63 + 1]
+    assert table['mixed'].to_pylist() == [0.5, 1, None]
+    assert table['score'].null_count == 1
+    score = table['score'].to_pylist()
+    assert score[:2] == [0.5, None]
+    assert np.isnan(score[2])
+
+
+def test_sparse_properties_do_not_confuse_nan_with_missing_keys() -> None:
+    pytest.importorskip('geopandas')
+    rows = gm.Features(
+        gm.points([0, 1, 2], [1, 2, 3]),
+        [{'a': 1.5, 'b': 'water'}, {'a': np.nan, 'b': np.nan}, {}],
+    )
+    back = gm.from_geopandas(rows.to_geopandas())
+    for name in ('a', 'b'):
+        assert np.isnan(back.column(name)[1])
+        assert back.column(name)[2] is None
+
+
+def test_pandas_attribute_columns_keep_valid_nan_on_disk() -> None:
+    pd = pytest.importorskip('pandas')
+    pytest.importorskip('pyarrow.parquet')
+    points = gm.points([1, 2], [3, 4])
+    stream = io.BytesIO()
+    points.to_geoparquet(
+        stream,
+        attributes={
+            'score': pd.Series([np.nan, pd.NA], dtype=object),
+            'dense': pd.Series([0.5, np.nan]),
+            'date': pd.Series([np.datetime64('2026-02-01', 'D'), pd.NA], dtype=object),
+        },
+    )
+    stream.seek(0)
+    table = read_parquet_buffer(stream)
+    assert table['score'].null_count == 1
+    assert np.isnan(table['score'][0].as_py())
+    assert table['dense'].null_count == 0
+    assert np.isnan(table['dense'][1].as_py())
+    assert table['date'].to_pylist() == [date(2026, 2, 1), None]
+
+
+def test_polars_mixed_numbers_ignore_first_non_null_type() -> None:
+    pl = pytest.importorskip('polars')
+    f = gm.Features.from_columns(
+        [None, None, None],
+        columns={
+            'rank': [None, 1, 2.5],
+            'wide': [None, 2**80, 2.5],
+            'exact': [None, 2**80 + 1, 2.5],
+        },
+    )
+    for selected in (f, f[::-1]):
+        frame = selected.to_polars()
+        assert frame['rank'].dtype == frame['wide'].dtype == pl.Float64
+        assert frame['exact'].dtype == pl.Object
+        for key in ('rank', 'wide', 'exact'):
+            assert frame[key].to_list() == list(selected.column(key))
+
+
+@pytest.mark.parametrize(
+    'values',
+    [
+        ['a', b'a'],
+        [1, True],
+        [1.0, True],
+        [date(2026, 1, 1), datetime(2026, 1, 1, 14, tzinfo=UTC)],
+        [
+            datetime(2026, 1, 1, tzinfo=UTC).replace(tzinfo=None),
+            datetime(2026, 1, 1, tzinfo=UTC),
+        ],
+        [time(14, tzinfo=UTC), None],
+    ],
+)
+def test_incompatible_property_scalars_are_not_coerced(values: list[object]) -> None:
+    pytest.importorskip('pyarrow')
+    pl = pytest.importorskip('polars')
+    for column in (values, [{'items': [value]} for value in values]):
+        f = gm.Features.from_columns([None, None], columns={'detail': column})
+        for selected in (f, f[::-1]):
+            with pytest.raises(TypeError, match='detail'):
+                selected.to_arrow()
+            with pytest.raises(TypeError, match='detail'):
+                selected.to_geoparquet(io.BytesIO())
+            series = selected.to_polars()['detail']
+            assert series.dtype == pl.Object
+            assert series.to_list() == list(selected.column('detail'))
+
+
+def test_direct_geoparquet_object_attributes_use_scalar_inference() -> None:
+    pytest.importorskip('pyarrow')
+    pd = pytest.importorskip('pandas')
+    points = gm.points([1, 2], [3, 4])
+    for source in (
+        np.array(['a', b'a'], dtype=object),
+        pd.Series([1.0, True], dtype=object),
+    ):
+        with pytest.raises(TypeError, match='detail'):
+            points.to_geoparquet(io.BytesIO(), attributes={'detail': source})
+    stream = io.BytesIO()
+    points.to_geoparquet(
+        stream, attributes={'data': pd.Series([pd.NA, b'a'], dtype=object)}
+    )
+    assert list(gm.from_geoparquet(stream).column('data')) == [None, b'a']
+
+
+@pytest.mark.parametrize('storage', ['list', 'numpy', 'series', 'index', 'extension'])
+def test_direct_geoparquet_untyped_scalars_share_feature_admission(
+    storage: str,
+) -> None:
+    pytest.importorskip('pyarrow')
+    pd = pytest.importorskip('pandas')
+    points = gm.points([1, 2], [3, 4])
+    for pair in (
+        [np.bool_(True), 1],
+        [1.0, True],
+        [np.str_('abc'), b'abc'],
+        [date(2026, 1, 1), pd.Timestamp(1, tz='UTC')],
+        [pd.Timestamp(1), pd.Timestamp(2, tz='UTC')],
+    ):
+        values = (
+            pair
+            if storage == 'list'
+            else {
+                'numpy': np.array,
+                'series': pd.Series,
+                'index': pd.Index,
+                'extension': pd.array,
+            }[storage](pair, dtype=object)
+        )
+        with pytest.raises(TypeError, match='observation'):
+            points.to_geoparquet(io.BytesIO(), attributes={'observation': values})
+
+
+def test_direct_geoparquet_pandas_timestamp_column_keeps_nanoseconds() -> None:
+    pa = pytest.importorskip('pyarrow')
+    pd = pytest.importorskip('pandas')
+    points = gm.points([1, 2], [3, 4])
+    stream = io.BytesIO()
+    when = pd.Series([1, None], dtype='datetime64[ns, UTC]')
+    typed = pa.array([4, 5], type=pa.int16())
+    points.to_geoparquet(
+        stream,
+        attributes={
+            'when': when,
+            'index': when.array,
+            'objects': pd.Index(list(when), dtype=object),
+            'duration': [pd.Timedelta(1), pd.NaT],
+            'arrow': list(typed),
+        },
+    )
+    table = gm.from_geoparquet(stream).to_arrow()
+    for name in ('when', 'index', 'objects'):
+        assert table[name].combine_chunks().equals(pa.array(when))
+    assert (
+        table['duration']
+        .combine_chunks()
+        .equals(pa.array([1, None], type=pa.duration('ns')))
+    )
+    assert table['arrow'].combine_chunks().equals(typed)
+
+
+@pytest.mark.parametrize(
+    'values',
+    [
+        [Decimal('1E+37'), Decimal('0.1')],
+        [Decimal('Infinity'), Decimal(1)],
+        [Decimal('0E+40'), Decimal(1)],
+        [Decimal('1E-40'), None],
+        [[Decimal('1.0')], [Decimal('2.34')]],
+        [timedelta.max, timedelta.min],
+        [{'lag': timedelta(seconds=10**13)}, {'lag': timedelta(microseconds=1)}],
+    ],
+)
+def test_polars_unsafe_inference_keeps_exact_objects(values: list[object]) -> None:
+    pl = pytest.importorskip('polars')
+    f = gm.Features.from_columns([None, None], columns={'detail': values})
+    for selected in (f, f[::-1]):
+        series = selected.to_polars()['detail']
+        assert series.to_list() == list(selected.column('detail'))
+        assert series.dtype == pl.Object
+
+
+def test_polars_wide_arrow_decimals_keep_values_and_nulls() -> None:
+    pl = pytest.importorskip('polars')
+    pa = pytest.importorskip('pyarrow')
+    values = [Decimal('1E+40'), None, Decimal(1)]
+    amount = pa.array(values, type=pa.decimal256(41, 0))
+    f = gm.Features.from_columns([None, None, None], columns={'amount': amount})
+    series = f.to_polars()['amount']
+    assert series.dtype == pl.Object
+    assert series.to_list() == values
+
+
+def test_polars_native_decimal_and_duration_ranges() -> None:
+    pl = pytest.importorskip('polars')
+    limits = [timedelta(microseconds=-(2**63)), timedelta(microseconds=2**63 - 1)]
+    columns = {
+        'amount': [Decimal('1.0'), Decimal('2.34')],
+        'tiny': [Decimal(0), Decimal('1E-38')],
+        'items': [[Decimal('1.23')], [Decimal('2.34')]],
+        'lag': limits,
+    }
+    frame = gm.Features.from_columns([None, None], columns=columns).to_polars()
+    assert frame['amount'].sum() == Decimal('3.34')
+    assert frame['tiny'].sum() == Decimal('1E-38')
+    assert frame['items'].list.sum().to_list() == [Decimal('1.23'), Decimal('2.34')]
+    assert frame['lag'].dtype == pl.Duration('us')
+    assert frame['lag'].to_list() == limits
+
+
+def test_decimal_mixed_numbers_use_polars_objects() -> None:
+    pl = pytest.importorskip('polars')
+    amount = Decimal('1.1000000000000000001')
+    f = gm.Features.from_columns(
+        [None, None],
+        columns={
+            'rate': [2.5, amount],
+            'count': [amount, 1],
+            'nested': [[amount], [2.5]],
+        },
+    )
+    for selected in (f, f[::-1]):
+        frame = selected.to_polars()
+        for key in ('rate', 'count', 'nested'):
+            assert frame[key].dtype == pl.Object
+            assert frame[key].to_list() == list(selected.column(key))
+
+
+@pytest.mark.parametrize('destination', ['pandas', 'geopandas', 'polars'])
+def test_fractional_utc_offset_keeps_the_exact_instant(destination: str) -> None:
+    pytest.importorskip(destination)
+    zone = timezone(timedelta(seconds=3, microseconds=21))
+    observed = datetime(2026, 1, 1, tzinfo=zone)
+    rows = gm.Features.from_columns([None, None], columns={'date': [observed, None]})
+    actual = getattr(rows, f'to_{destination}')()['date'].to_list()
+    assert actual == [observed, None]
+    assert actual[0].astimezone(UTC) == observed.astimezone(UTC)
+
+
+def test_aware_feature_datetimes_keep_instants_across_offset_change() -> None:
+    pytest.importorskip('pyarrow')
+    pytest.importorskip('polars')
+    instants = [
+        datetime.fromisoformat('2025-03-29T11:00:00.123456+01:00'),
+        datetime.fromisoformat('2025-03-30T11:00:00.123456+02:00'),
+    ]
+    f = gm.Features.from_columns([gm.Point(1, 2), None], columns={'observed': instants})
+    stream = io.BytesIO()
+    f.to_geoparquet(stream)
+    for values in (
+        gm.from_geoparquet(stream).to_arrow()['observed'].to_pylist(),
+        f.to_polars()['observed'].to_list(),
+    ):
+        assert values == instants
+
+
+def test_compatible_feature_timezones_and_binary_columns_round_trip() -> None:
+    pa = pytest.importorskip('pyarrow')
+    observed = datetime(2026, 1, 1, 14, tzinfo=UTC)
+    typed = pa.array([1, None], type=pa.timestamp('ns', tz='UTC'))
+    f = gm.Features.from_columns(
+        [gm.Point(1, 2), None],
+        columns={'observed': [observed, None], 'ns': typed, 'data': [b'a', None]},
+    )
+    stream = io.BytesIO()
+    f.to_geoparquet(stream)
+    for restored in (gm.from_arrow(f.to_arrow()), gm.from_geoparquet(stream)):
+        table = restored.to_arrow()
+        assert table['ns'].combine_chunks().equals(typed)
+        assert table['observed'].to_pylist() == [observed, None]
+        assert table['data'].to_pylist() == [b'a', None]
 
 
 def test_feature_selection_uses_live_property_type_facts() -> None:
@@ -993,6 +1576,26 @@ def test_numpy_temporal_arrow_export_is_exact_in_nested_and_typed_columns() -> N
     oversized = f.with_columns({'day': np.array([2**31, 'NaT'], dtype='datetime64[D]')})
     with pytest.raises(TypeError, match=r"column 'day'.*signed 32-bit Date"):
         oversized.to_arrow()
+
+
+def test_masked_temporal_attributes_preserve_nat_and_the_mask() -> None:
+    pa = pytest.importorskip('pyarrow')
+    points = gm.points([0, 1, 2], [0, 2, 4])
+    elapsed = np.ma.array(
+        np.array([3, 5, 'NaT'], dtype='timedelta64[ms]'), mask=[True, False, False]
+    )
+    expected = pa.array([None, 5, None], type=pa.duration('ms'))
+    stream = io.BytesIO()
+    points.to_geoparquet(stream, attributes={'elapsed': elapsed})
+    restored = gm.from_geoparquet(stream)
+    assert restored.to_arrow()['elapsed'].combine_chunks().equals(expected)
+    rows = gm.Features.from_columns(points, columns={'elapsed': elapsed})
+    assert (
+        rows[[0, 2]]
+        .to_arrow()['elapsed']
+        .combine_chunks()
+        .equals(expected.take([0, 2]))
+    )
 
 
 def test_numpy_temporal_polars_export_uses_exact_units() -> None:

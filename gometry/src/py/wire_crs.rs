@@ -4,7 +4,7 @@
 //! readers resolve each encountered identifier through that namespace or the
 //! standalone EPSG registry before publishing a shared frame.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ use pyo3::prelude::*;
 use crate::crs::frame;
 use crate::crs::frame::FrameError;
 use crate::geometry::space::WireConvention;
-use crate::{Crs, GeometryError, crs_arc, io, parse_crs};
+use crate::{Crs, GeometryError, Space, io, parse_crs};
 
 /// Parse the declared ring-side convention at the Python boundary.
 pub(crate) fn parse_wire_convention(value: Option<&str>) -> PyResult<Option<WireConvention>> {
@@ -85,15 +85,6 @@ fn resolve_code(
     }
 }
 
-pub(crate) fn resolve_wire_srid_with_convention(
-    srid: Option<NonZeroU32>,
-    namespace: Option<&InputNamespace>,
-    convention: Option<WireConvention>,
-) -> PyResult<Option<Crs>> {
-    srid.map(|code| resolve_code(code, namespace, convention))
-        .transpose()
-}
-
 /// Prepare the one possible nonzero destination identity before handing the writer native data.
 pub(crate) fn output_namespace(
     value: Option<&Bound<'_, PyAny>>,
@@ -120,40 +111,6 @@ pub(crate) fn output_namespace(
     )?)))
 }
 
-/// Resolve each encountered EWKB/EWKT SRID once for one frame-admission pass.
-///
-/// A wire convention may derive an effective payload CRS from the resolved
-/// catalog definition before rows compare or publish their shared frame.
-struct SridCrsCache {
-    resolved: BTreeMap<NonZeroU32, smol_str::SmolStr>,
-    namespace: Option<InputNamespace>,
-    convention: Option<WireConvention>,
-}
-
-impl SridCrsCache {
-    pub(crate) const fn with_convention(
-        namespace: Option<InputNamespace>,
-        convention: Option<WireConvention>,
-    ) -> Self {
-        Self {
-            resolved: BTreeMap::new(),
-            namespace,
-            convention,
-        }
-    }
-
-    /// Resolve a nonzero `srid` through the supplied namespace or the standalone
-    /// EPSG registry, reusing the result for every repeated occurrence.
-    fn resolve(&mut self, code: NonZeroU32) -> PyResult<Crs> {
-        if let Some(crs) = self.resolved.get(&code) {
-            return Ok(crs.clone());
-        }
-        let crs = resolve_code(code, self.namespace.as_ref(), self.convention)?;
-        self.resolved.insert(code, crs.clone());
-        Ok(crs)
-    }
-}
-
 pub(crate) enum SharedRowCrs {
     Unseen,
     Shared(Option<Crs>),
@@ -162,7 +119,7 @@ pub(crate) enum SharedRowCrs {
 impl SharedRowCrs {
     /// One shared CRS across the bulk rows: with an explicit ``crs=`` every
     /// embedded SRID already matched it (the conflict guard runs per row),
-    /// and without one every row must agree with row 0. Conflicts use the
+    /// and otherwise every present row must agree with the first. Conflicts use the
     /// geometry frame-admission boundary's `SharedCrs` error.
     ///
     /// A CRS-free row against a shared frame established by an embedded SRID
@@ -199,7 +156,7 @@ impl SharedRowCrs {
     }
 
     /// The frame the rows agreed on: an explicit ``crs=`` wins (embedded
-    /// SRIDs already matched it), else whatever row 0 established.
+    /// SRIDs already matched it), else what the first present row established.
     pub(crate) fn into_crs(self, fallback: Option<Crs>) -> Option<Crs> {
         match (fallback, self) {
             (Some(fallback), _) => Some(fallback),
@@ -209,118 +166,124 @@ impl SharedRowCrs {
     }
 }
 
-/// Shared effective frame across present bulk rows.
-enum SharedSridFrame {
-    /// No present row admitted yet.
-    Unseen,
-    /// Rows with this source identifier agree on one effective CRS. The CRS
-    /// stays unresolved until a different identifier requires comparison or
-    /// the common frame is published.
-    Agreed {
-        srid: Option<NonZeroU32>,
-        crs: Option<Crs>,
-    },
+/// A complete unreferenced Space is an assertion, not an absent CRS hint.
+enum SridSource {
+    Unreferenced,
+    Declared { primary: Crs, storage: Option<Crs> },
+    Rows(SharedRowCrs),
 }
 
-/// Serialized-frame admission: resolve source identifiers, compare effective
-/// frames across rows, check explicit/storage CRS on each row, and yield one
-/// shared final [`Crs`]. Replaces per-row `SharedRowCrs` clone/compare on
-/// Arrow WKB, BinaryView, bulk `from_wkb`, EWKT, and pickle.
+/// One wire column has one effective frame. Resolve and check each identifier
+/// on its first row; only successful admissions can reach a later row.
 pub(crate) struct SridFrameAdmission {
-    /// Explicit caller `crs=` (wins the final frame when set).
-    explicit: Option<Crs>,
-    /// Arrow storage CRS (or other non-SRID payload frame), used as fallback
-    /// when `explicit` is absent.
-    storage: Option<Crs>,
-    /// First present row's effective CRS agreement.
-    shared_crs: SharedSridFrame,
-    cache: SridCrsCache,
+    source: SridSource,
+    namespace: Option<InputNamespace>,
+    convention: Option<WireConvention>,
+    admitted: BTreeSet<NonZeroU32>,
 }
 
 impl SridFrameAdmission {
-    pub(crate) const fn new(
+    pub(crate) fn new(
         explicit: Option<Crs>,
         storage: Option<Crs>,
         namespace: Option<InputNamespace>,
     ) -> Self {
-        Self::with_convention(explicit, storage, namespace, None)
-    }
-
-    /// Create a frame admission that interprets SRID definitions under a
-    /// coordinate-format convention. Explicit/storage frames are already
-    /// resolved for that convention by the caller.
-    pub(crate) const fn with_convention(
-        explicit: Option<Crs>,
-        storage: Option<Crs>,
-        namespace: Option<InputNamespace>,
-        convention: Option<WireConvention>,
-    ) -> Self {
+        let source = match (explicit, storage) {
+            (Some(primary), storage) => SridSource::Declared { primary, storage },
+            (None, Some(primary)) => SridSource::Declared {
+                primary,
+                storage: None,
+            },
+            (None, None) => SridSource::Rows(SharedRowCrs::Unseen),
+        };
         Self {
-            explicit,
-            storage,
-            shared_crs: SharedSridFrame::Unseen,
-            cache: SridCrsCache::with_convention(namespace, convention),
+            source,
+            namespace,
+            convention: None,
+            admitted: BTreeSet::new(),
         }
     }
 
-    /// Admit one present row's normalized embedded SRID (`None` = plain WKB).
-    /// Null/missing rows must not call this (they establish no CRS).
-    ///
-    /// `source` is the conflict label (`"EWKB SRID"` / `"EWKT SRID"`).
-    pub(crate) fn admit_srid(
+    /// The caller reconciles any column metadata with the complete Space
+    /// before admitting values, including for all-missing and empty columns.
+    pub(crate) fn with_complete_space(
+        space: &Space,
+        storage: Option<Crs>,
+        namespace: Option<InputNamespace>,
+    ) -> Self {
+        let mut frame = Self::new(space.crs_owned(), storage, namespace);
+        if space.is_unreferenced() {
+            frame.source = SridSource::Unreferenced;
+        }
+        frame
+    }
+
+    pub(crate) const fn with_convention(mut self, convention: Option<WireConvention>) -> Self {
+        self.convention = convention;
+        self
+    }
+
+    pub(crate) const fn current_crs(&self) -> Option<&Crs> {
+        match &self.source {
+            SridSource::Declared { primary, .. } => Some(primary),
+            SridSource::Unreferenced | SridSource::Rows(SharedRowCrs::Unseen) => None,
+            SridSource::Rows(SharedRowCrs::Shared(crs)) => crs.as_ref(),
+        }
+    }
+
+    /// Publishing an empty first batch commits its unreferenced frame. Later
+    /// batches cannot supply a CRS retroactively or stamp an earlier EWKB
+    /// label onto a plain WKB record.
+    pub(crate) fn commit(&mut self) {
+        if matches!(self.source, SridSource::Rows(SharedRowCrs::Unseen)) {
+            self.source = SridSource::Unreferenced;
+        }
+    }
+
+    pub(crate) fn namespace_owner(&self) -> Option<&Py<PyAny>> {
+        self.namespace.as_ref().map(|mapping| mapping.0.as_ref())
+    }
+
+    pub(crate) fn parse_wkb(&self, bytes: &[u8]) -> crate::error::Result<io::WireGeometry> {
+        if self.namespace.is_some() {
+            io::parse_wkb_with_namespace(bytes)
+        } else {
+            io::parse_wkb(bytes)
+        }
+    }
+
+    fn admit_srid(
         &mut self,
         srid: Option<NonZeroU32>,
         row: usize,
         context: &str,
         source: &str,
     ) -> PyResult<()> {
-        if let Some(code) = srid
-            && (self.explicit.is_some() || self.storage.is_some())
-        {
-            let embedded = self.cache.resolve(code)?;
-            if let Some(explicit) = self.explicit.as_deref() {
-                guard_embedded_crs_conflict(Some(&embedded), Some(explicit), source)?;
-            }
-            if let Some(storage) = self.storage.as_deref() {
-                guard_embedded_crs_conflict(Some(&embedded), Some(storage), source)?;
-            }
-        }
-        if self.explicit.is_none() && self.storage.is_none() {
-            match &mut self.shared_crs {
-                SharedSridFrame::Unseen => {
-                    self.shared_crs = SharedSridFrame::Agreed { srid, crs: None };
-                },
-                SharedSridFrame::Agreed {
-                    srid: first_srid,
-                    crs: first_crs,
-                } if *first_srid != srid => {
-                    let first = match first_crs {
-                        Some(crs) => Some(crs.clone()),
-                        None => first_srid
-                            .map(|code| self.cache.resolve(code).map(crs_arc))
-                            .transpose()?,
-                    };
-                    let other = srid
-                        .map(|code| self.cache.resolve(code).map(crs_arc))
-                        .transpose()?;
-                    let agrees = match (first.as_ref(), other.as_ref()) {
-                        (None, None) => true,
-                        (Some(first), Some(other)) => frame::crs_operationally_equal(first, other)?,
-                        _ => false,
-                    };
-                    if !agrees {
-                        return Err(crate::error::Error::from(FrameError::SharedCrs {
-                            context: context.into(),
-                            index: row,
-                            first,
-                            other,
-                        })
-                        .into());
-                    }
-                    *first_crs = first;
-                },
-                SharedSridFrame::Agreed { .. } => {},
-            }
+        let embedded = match srid {
+            Some(code) if !self.admitted.insert(code) => return Ok(()),
+            Some(code) => Some(resolve_code(
+                code,
+                self.namespace.as_ref(),
+                self.convention,
+            )?),
+            None => None,
+        };
+        match &mut self.source {
+            SridSource::Unreferenced => {
+                if embedded.is_some() {
+                    return Err(crate::error::Error::from(FrameError::CrsMismatch {
+                        operation: context.into(),
+                        left: None,
+                        right: embedded,
+                    })
+                    .into());
+                }
+            },
+            SridSource::Declared { primary, storage } => {
+                guard_embedded_crs_conflict(embedded.as_deref(), Some(primary.as_str()), source)?;
+                guard_embedded_crs_conflict(embedded.as_deref(), storage.as_deref(), source)?;
+            },
+            SridSource::Rows(shared) => shared.admit(embedded, None, row, context)?,
         }
         Ok(())
     }
@@ -344,34 +307,17 @@ impl SridFrameAdmission {
             return self.admit_srid(None, row, context, source);
         }
         for (code, path) in namespace_srids {
+            if self.admitted.contains(code) {
+                continue;
+            }
             let path_context = format!("{context} at {path}");
             let path_source = format!("{source} at {path}");
             self.admit_srid(Some(*code), row, &path_context, &path_source)?;
         }
         Ok(())
     }
-
-    /// Finish: one shared final CRS. Explicit wins; else storage; else the
-    /// resolved shared SRID.
-    pub(crate) fn finish(mut self) -> PyResult<Option<Crs>> {
-        if let Some(explicit) = self.explicit {
-            return Ok(Some(explicit));
-        }
-        if let Some(storage) = self.storage {
-            return Ok(Some(storage));
-        }
-        match self.shared_crs {
-            SharedSridFrame::Unseen => Ok(None),
-            SharedSridFrame::Agreed { srid, crs } => crs.map_or_else(
-                || {
-                    srid.map(|code| self.cache.resolve(code).map(crs_arc))
-                        .transpose()
-                },
-                |crs| Ok(Some(crs)),
-            ),
-        }
-    }
 }
+
 pub(crate) fn guard_embedded_crs_conflict(
     embedded: Option<&str>,
     explicit: Option<&str>,
@@ -392,61 +338,30 @@ pub(crate) fn guard_embedded_crs_conflict(
     Ok(())
 }
 
-/// After a successful conflict guard, prefer an explicit wire-alias CRS when
-/// the embedded SRID is exactly that alias's EPSG code (restores CRS84 after
-/// an EWKB round-trip). Otherwise keep the embedded CRS.
-pub(crate) fn prefer_wire_alias_crs(embedded: Option<Crs>, explicit: Option<&Crs>) -> Option<Crs> {
-    match (embedded, explicit) {
-        (Some(embedded), Some(explicit))
-            if io::is_wire_alias_restore(explicit.as_str(), embedded.as_str()) =>
-        {
-            Some(explicit.clone())
-        },
-        (embedded, _) => embedded,
-    }
-}
-
-/// Reconcile one embedded wire CRS with the caller's fallback CRS.
+/// Keep the caller's spelling (including CRS84) after agreement. Use the
+/// embedded label only when the caller supplied no CRS.
 pub(crate) fn resolve_wire_crs(
     embedded: Option<Crs>,
     fallback: Option<&Crs>,
     source: &str,
 ) -> PyResult<Option<Crs>> {
     guard_embedded_crs_conflict(embedded.as_deref(), fallback.map(Crs::as_str), source)?;
-    Ok(prefer_wire_alias_crs(embedded, fallback).or_else(|| fallback.cloned()))
+    Ok(fallback.cloned().or(embedded))
 }
 
-/// Split an optional EWKT ``SRID=<code>;`` prefix from a WKT string,
-/// returning the WKT body and the normalized embedded SRID.
-///
-/// `None` means no CRS (missing prefix or PostGIS SRID 0). Nonzero codes are
-/// unresolved — callers resolve them through [`io::crs_from_srid`].
-/// Does `text` carry the EWKT `SRID=` prefix?
-///
-/// The ONE rule [`split_ewkt_srid`] and `validation::is_wkt_string` genuinely
-/// share. They are otherwise different jobs — a parser and a classifier — so
-/// they are NOT merged; but this predicate was written out twice, and if the
-/// prefix rule ever changed the classifier would silently stop recognizing
-/// EWKT and `require` would misroute it to the GeoJSON decoder.
-///
-/// Case-insensitive and leading-whitespace tolerant, matching PostGIS.
-pub(crate) fn has_ewkt_srid_prefix(text: &str) -> bool {
-    text.trim_start()
-        .get(..5)
-        .is_some_and(|head| head.eq_ignore_ascii_case("SRID="))
+/// Shared by EWKT parsing and the WKT/GeoJSON classifier in `require`.
+pub(crate) fn strip_ewkt_prefix(trimmed: &str) -> Option<&str> {
+    let (head, rest) = trimmed.split_at_checked(5)?;
+    head.eq_ignore_ascii_case("SRID=").then_some(rest)
 }
 
-pub(crate) fn split_ewkt_srid(text: &str) -> crate::error::Result<(&str, Option<NonZeroU32>)> {
+fn split_ewkt_srid(text: &str) -> crate::error::Result<(&str, Option<NonZeroU32>)> {
     // The EWKT prefix is `SRID=<code>;` — recognized ASCII-case-insensitively
     // and after any leading whitespace, matching PostGIS's lenient acceptance.
     // A bare WKT body is returned verbatim (the WKT parser trims it itself).
-    let trimmed = text.trim_start();
-    if !has_ewkt_srid_prefix(text) {
+    let Some(rest) = strip_ewkt_prefix(text.trim_start()) else {
         return Ok((text, None));
-    }
-    let rest = trimmed
-        .get(5..)
-        .ok_or_else(|| io::IoError::wkt("expected EWKT 'SRID=<code>;<wkt>'"))?;
+    };
     let Some((code, body)) = rest.split_once(';') else {
         return Err(io::IoError::wkt("expected EWKT 'SRID=<code>;<wkt>'"));
     };
@@ -457,10 +372,20 @@ pub(crate) fn split_ewkt_srid(text: &str) -> crate::error::Result<(&str, Option<
     Ok((body, io::normalize_wire_srid(Some(code))))
 }
 
-pub(crate) fn rebase_ewkt_parse_error(
+fn rebase_ewkt_parse_error(
     error: crate::error::Error,
     text: &str,
     body: &str,
 ) -> crate::error::Error {
     error.with_parse_position_offset(text.len().saturating_sub(body.len()))
+}
+
+/// Parse the full record before consulting its CRS namespace, as for WKB.
+pub(crate) fn parse_wkt_row(source: &str) -> crate::error::Result<io::WireGeometry> {
+    let (body, srid) = split_ewkt_srid(source)?;
+    Ok(io::WireGeometry {
+        shape: io::parse_wkt(body).map_err(|error| rebase_ewkt_parse_error(error, source, body))?,
+        srid,
+        namespace_srids: None,
+    })
 }

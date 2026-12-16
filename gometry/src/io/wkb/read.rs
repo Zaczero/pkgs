@@ -15,25 +15,25 @@ use crate::geometry::{
 };
 use crate::io::wkb::{
     CoordSeq, GeometryErrorKind, GeometryKind, IoError, LineSeq, MAX_NESTING, ParseFormat, Point,
-    Polygon, Result, Ring, Shape, WKB_COUNT, WKB_HEADER_BASE, WkbGeometry, parse_content,
+    Polygon, Result, Ring, Shape, WKB_COUNT, WKB_HEADER_BASE, WireGeometry, parse_content,
     wkb_dimension,
 };
 
-pub(crate) fn parse_wkb(value: &[u8]) -> Result<WkbGeometry> {
+pub(crate) fn parse_wkb(value: &[u8]) -> Result<WireGeometry> {
     parse_wkb_mode(value, false)
 }
 
-pub(crate) fn parse_wkb_with_namespace(value: &[u8]) -> Result<WkbGeometry> {
+pub(crate) fn parse_wkb_with_namespace(value: &[u8]) -> Result<WireGeometry> {
     parse_wkb_mode(value, true)
 }
 
-fn parse_wkb_mode(value: &[u8], collect_namespace_ids: bool) -> Result<WkbGeometry> {
+fn parse_wkb_mode(value: &[u8], collect_namespace_ids: bool) -> Result<WireGeometry> {
     parse_wkb_inner(value, collect_namespace_ids)
         .map_err(|error| parse_content(ParseFormat::Wkb, error))
         .map_err(|error| error.with_parse_position(value.len()))
 }
 
-fn parse_wkb_inner(value: &[u8], collect_namespace_ids: bool) -> Result<WkbGeometry> {
+fn parse_wkb_inner(value: &[u8], collect_namespace_ids: bool) -> Result<WireGeometry> {
     let mut reader = WkbReader {
         value,
         offset: 0,
@@ -52,7 +52,7 @@ fn parse_wkb_inner(value: &[u8], collect_namespace_ids: bool) -> Result<WkbGeome
             ),
         ));
     }
-    Ok(WkbGeometry {
+    Ok(WireGeometry {
         shape,
         srid,
         namespace_srids: reader.namespace_srids,

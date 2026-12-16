@@ -168,6 +168,44 @@ def test_snap_coincident_multipoint_targets_keep_each_original_members_fields(
     np.testing.assert_array_equal(result.coords.m, [101, 307])
 
 
+@pytest.mark.parametrize('model', ['planar', 'chart', 'spherical'])
+def test_repeat_pruning_removes_extra_ring_closures(model: str) -> None:
+    space = gm.Space(crs=4326, model=model)
+    shell = [(0, 0), (4, 0), (4, 4), (0, 4), (0, 0)]
+    hole = [(1, 1), (1, 2), (2, 1), (1, 1)]
+    source = gm.Polygon(
+        [*shell, shell[0], shell[0]], [[*hole, hole[0], hole[0]]], space=space
+    )
+    expected = gm.Polygon(shell, [hole], space=space)
+    assert source.num_coordinates == 13
+    assert source.remove_repeated_points() == expected
+    rows = gm.GeometryArray([None, source])
+    assert list(rows.remove_repeated_points()) == [None, expected]
+
+
+def test_repeat_pruning_retains_the_original_closing_ordinates() -> None:
+    ring = gm.from_wkt('POLYGON ZM ((0 0 1 4, 3 0 2 5, 0 3 3 6, 0 0 7 8, 0 0 1 4))')
+    assert ring.remove_repeated_points().to_wkt() == (
+        'POLYGON ZM ((0 0 1 4, 3 0 2 5, 0 3 3 6, 0 0 1 4))'
+    )
+
+
+@pytest.mark.parametrize('tolerance', [0.0, 1.0])
+def test_repeat_pruning_keeps_branch_records_but_not_identical_neighbors(
+    tolerance: float,
+) -> None:
+    space = gm.Space(crs=4326, model='chart')
+    for path in (
+        [(170, 15), (-170, 15)],
+        [(0, 0), (360, 0), (180, 0)],
+        [(0, 90), (90, 90), (90, 80)],
+    ):
+        source = gm.LineString([path[0], *path], space=space)
+        assert source.remove_repeated_points(tolerance=tolerance) == gm.LineString(
+            path, space=space
+        )
+
+
 def test_repeat_pruning_keeps_literal_laps_and_chart_half_turn_provenance() -> None:
     planar = gm.LineString(
         [(0, 0), (360, 0), (1, 0)], space=gm.Space(crs=4326, model='planar')
@@ -182,6 +220,12 @@ def test_repeat_pruning_keeps_literal_laps_and_chart_half_turn_provenance() -> N
         np.testing.assert_array_equal(
             chart.remove_repeated_points(tolerance=tolerance).coords, chart.coords
         )
+    # This spelling retains the same eastward half-turn without the alias.
+    east = gm.LineString([(0, 0), (360, 0), (540, 0)], space=chart.space)
+    assert list(east.remove_repeated_points().coords) == [(0, 0), (540, 0)]
+    # An alias just before the closure can instead be needed to finish a lap.
+    lap = gm.Polygon([(0, 0), (90, 0), (180, 0), (360, 0), (0, 0)], space=chart.space)
+    assert lap.remove_repeated_points() == lap
 
 
 @pytest.mark.parametrize('model', ['chart', 'spherical'])

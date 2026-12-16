@@ -4,7 +4,6 @@
 //! entered. The decoder works only with `NativeNode` accessors; no producer
 //! pointers or Python values enter its native operation.
 
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use super::layout::ArrowFormat;
@@ -58,45 +57,67 @@ impl NativeDecodedStorage {
 pub(crate) struct NativeDecodedBatch {
     pub(crate) length: usize,
     pub(crate) storage: NativeDecodedStorage,
-    /// One entry per present shape, in logical row order.
-    pub(crate) srids: Vec<Option<NonZeroU32>>,
-    /// Per-present-row nested SRID identifiers when namespace collection was
-    /// requested. Empty for ordinary EPSG-only admission.
-    pub(crate) namespace_srids: Vec<Option<io::WkbNamespaceSrids>>,
     /// Local logical row indexes whose outer geometry value is null.
     pub(crate) missing: Vec<usize>,
 }
 
 type DecodeResult<T> = Result<T, NativeArrowImportError>;
 
-pub(crate) fn decode_batch(
-    batch: NativeArrowBatch,
-    collect_namespace_srids: bool,
-) -> DecodeResult<NativeDecodedBatch> {
-    let NativeArrowBatch { node, layout } = batch;
-    let decoded = match layout.encoding {
-        GeometryEncoding::Point => decode_points(&node)?,
-        GeometryEncoding::MultiPoint => decode_multipoints(&node)?,
-        GeometryEncoding::LineString => decode_linestrings(&node)?,
-        GeometryEncoding::MultiLineString => decode_multilinestrings(&node)?,
-        GeometryEncoding::Polygon => decode_polygons(&node)?,
-        GeometryEncoding::MultiPolygon => decode_multipolygons(&node)?,
-        GeometryEncoding::Wkb => match layout.wkb_offset_width {
-            WkbOffsetWidth::View => decode_binary_view_wkb(&node, collect_namespace_srids)?,
-            WkbOffsetWidth::Int32 | WkbOffsetWidth::Int64 => {
-                decode_offset_wkb(&node, collect_namespace_srids)?
+impl NativeArrowBatch {
+    /// Call the importer's WKB decoder in logical order on owned bytes only.
+    /// Native encodings never need a per-row callback.
+    pub(crate) fn decode<E: From<NativeArrowImportError>>(
+        self,
+        mut decode_wkb: impl FnMut(usize, &[u8]) -> Result<Shape, E>,
+    ) -> Result<NativeDecodedBatch, E> {
+        let Self { node, layout } = self;
+        let decoded = match layout.encoding {
+            GeometryEncoding::Point => decode_points(&node)?,
+            GeometryEncoding::MultiPoint => decode_multipoints(&node)?,
+            GeometryEncoding::LineString => decode_linestrings(&node)?,
+            GeometryEncoding::MultiLineString => decode_multilinestrings(&node)?,
+            GeometryEncoding::Polygon => decode_polygons(&node)?,
+            GeometryEncoding::MultiPolygon => decode_multipolygons(&node)?,
+            GeometryEncoding::Wkb => {
+                let view = layout.wkb_offset_width == WkbOffsetWidth::View;
+                let data = if view {
+                    node.bytes_at(1).ok_or_else(|| {
+                        NativeArrowImportError::geoarrow("Arrow binary-view buffer is missing")
+                    })?
+                } else {
+                    node.bytes_at(2).ok_or_else(|| {
+                        NativeArrowImportError::geoarrow("Arrow WKB data buffer is missing")
+                    })?
+                };
+                let mut shapes = Vec::with_capacity(node.present_count());
+                let mut missing = Vec::with_capacity(node.missing_count());
+                for row in 0..node.length {
+                    if node.missing_at(row) {
+                        missing.push(row);
+                        continue;
+                    }
+                    let bytes = if view {
+                        binary_view_wkb(&node, data, row)?
+                    } else {
+                        let start = offset(&node, row)?;
+                        let end = offset(&node, row.wrapping_add(1))?;
+                        data.get(start..end).ok_or_else(|| {
+                            NativeArrowImportError::geoarrow("Arrow WKB offsets are out of bounds")
+                        })?
+                    };
+                    shapes.push(decode_wkb(row, bytes)?);
+                }
+                mixed_batch(node.length, shapes, missing)
             },
-        },
-    };
-    Ok(decoded)
+        };
+        Ok(decoded)
+    }
 }
 
 const fn mixed_batch(length: usize, shapes: Vec<Shape>, missing: Vec<usize>) -> NativeDecodedBatch {
     NativeDecodedBatch {
         length,
         storage: NativeDecodedStorage::Mixed(shapes),
-        srids: Vec::new(),
-        namespace_srids: Vec::new(),
         missing,
     }
 }
@@ -145,8 +166,6 @@ fn decode_points(node: &NativeNode) -> DecodeResult<NativeDecodedBatch> {
                 row_map: RowSelection::Identity,
             },
         )),
-        srids: Vec::new(),
-        namespace_srids: Vec::new(),
         missing,
     })
 }
@@ -204,8 +223,6 @@ fn decode_linestrings(node: &NativeNode) -> DecodeResult<NativeDecodedBatch> {
     Ok(NativeDecodedBatch {
         length: node.length,
         storage: NativeDecodedStorage::Packed(storage),
-        srids: Vec::new(),
-        namespace_srids: Vec::new(),
         missing,
     })
 }
@@ -262,8 +279,6 @@ fn decode_coordseq_rows(
     Ok(NativeDecodedBatch {
         length: node.length,
         storage: NativeDecodedStorage::Mixed(shapes),
-        srids: Vec::new(),
-        namespace_srids: Vec::new(),
         missing,
     })
 }
@@ -314,8 +329,6 @@ fn decode_multilinestrings(node: &NativeNode) -> DecodeResult<NativeDecodedBatch
     Ok(NativeDecodedBatch {
         length: node.length,
         storage: NativeDecodedStorage::Mixed(shapes),
-        srids: Vec::new(),
-        namespace_srids: Vec::new(),
         missing,
     })
 }
@@ -375,8 +388,6 @@ fn decode_polygons(node: &NativeNode) -> DecodeResult<NativeDecodedBatch> {
     Ok(NativeDecodedBatch {
         length: node.length,
         storage: NativeDecodedStorage::Packed(storage),
-        srids: Vec::new(),
-        namespace_srids: Vec::new(),
         missing,
     })
 }
@@ -584,8 +595,6 @@ fn decode_multipolygons(node: &NativeNode) -> DecodeResult<NativeDecodedBatch> {
     Ok(NativeDecodedBatch {
         length: node.length,
         storage: NativeDecodedStorage::Mixed(shapes),
-        srids: Vec::new(),
-        namespace_srids: Vec::new(),
         missing,
     })
 }
@@ -623,132 +632,50 @@ fn polygon_shape(
     Ok(Shape::Polygon(Polygon::new(shell, holes)))
 }
 
-fn decode_offset_wkb(
-    node: &NativeNode,
-    collect_namespace_srids: bool,
-) -> DecodeResult<NativeDecodedBatch> {
-    let data = node
-        .bytes_at(2)
-        .ok_or_else(|| NativeArrowImportError::geoarrow("Arrow WKB data buffer is missing"))?;
-    let mut shapes = Vec::with_capacity(node.present_count());
-    let mut srids = Vec::with_capacity(node.present_count());
-    let mut namespace_srids = Vec::with_capacity(if collect_namespace_srids {
-        node.present_count()
-    } else {
-        0
-    });
-    let mut missing = Vec::with_capacity(node.missing_count());
-    for row in 0..node.length {
-        if node.missing_at(row) {
-            missing.push(row);
-            continue;
-        }
-        let start = offset(node, row)?;
-        let end = offset(node, row.wrapping_add(1))?;
-        let bytes = data.get(start..end).ok_or_else(|| {
-            NativeArrowImportError::geoarrow("Arrow WKB offsets are out of bounds")
+fn binary_view_wkb<'a>(
+    node: &'a NativeNode,
+    views: &'a [u8],
+    row: usize,
+) -> DecodeResult<&'a [u8]> {
+    let start = row.wrapping_mul(16);
+    // The Arrow binary-view descriptor is a fixed 16-byte record; taking it
+    // as an array lets every field below be a constant read of a known size.
+    let view = views
+        .get(start..)
+        .and_then(<[u8]>::first_chunk::<16>)
+        .ok_or_else(|| {
+            NativeArrowImportError::geoarrow("Arrow binary-view buffer is shorter than declared")
         })?;
-        let parsed = if collect_namespace_srids {
-            io::parse_wkb_with_namespace(bytes)
-        } else {
-            io::parse_wkb(bytes)
-        }
-        .map_err(NativeArrowImportError::from)?;
-        shapes.push(parsed.shape);
-        srids.push(parsed.srid);
-        if collect_namespace_srids {
-            namespace_srids.push(parsed.namespace_srids);
-        }
-    }
-    Ok(NativeDecodedBatch {
-        length: node.length,
-        storage: NativeDecodedStorage::Mixed(shapes),
-        srids,
-        namespace_srids,
-        missing,
-    })
-}
-
-fn decode_binary_view_wkb(
-    node: &NativeNode,
-    collect_namespace_srids: bool,
-) -> DecodeResult<NativeDecodedBatch> {
-    let views = node
-        .bytes_at(1)
-        .ok_or_else(|| NativeArrowImportError::geoarrow("Arrow binary-view buffer is missing"))?;
-    let mut shapes = Vec::with_capacity(node.present_count());
-    let mut srids = Vec::with_capacity(node.present_count());
-    let mut namespace_srids = Vec::with_capacity(if collect_namespace_srids {
-        node.present_count()
+    let length = i32::from_le_bytes([view[0], view[1], view[2], view[3]]);
+    let length = usize::try_from(length)
+        .map_err(|_| NativeArrowImportError::geoarrow("Arrow binary-view length is negative"))?;
+    let bytes = if length <= 12 {
+        view.get(4..4_usize.wrapping_add(length)).ok_or_else(|| {
+            NativeArrowImportError::geoarrow("Arrow binary-view inline value is truncated")
+        })?
     } else {
-        0
-    });
-    let mut missing = Vec::with_capacity(node.missing_count());
-    for row in 0..node.length {
-        if node.missing_at(row) {
-            missing.push(row);
-            continue;
-        }
-        let start = row.wrapping_mul(16);
-        // The Arrow binary-view descriptor is a fixed 16-byte record; taking it
-        // as an array lets every field below be a constant read of a known size.
-        let view = views
-            .get(start..)
-            .and_then(<[u8]>::first_chunk::<16>)
-            .ok_or_else(|| {
-                NativeArrowImportError::geoarrow(
-                    "Arrow binary-view buffer is shorter than declared",
-                )
-            })?;
-        let length = i32::from_le_bytes([view[0], view[1], view[2], view[3]]);
-        let length = usize::try_from(length).map_err(|_| {
-            NativeArrowImportError::geoarrow("Arrow binary-view length is negative")
+        let buffer_index = i32::from_le_bytes([view[8], view[9], view[10], view[11]]);
+        let buffer_index = usize::try_from(buffer_index).map_err(|_| {
+            NativeArrowImportError::geoarrow("Arrow binary-view buffer index is negative")
         })?;
-        let bytes = if length <= 12 {
-            view.get(4..4_usize.wrapping_add(length)).ok_or_else(|| {
-                NativeArrowImportError::geoarrow("Arrow binary-view inline value is truncated")
-            })?
-        } else {
-            let buffer_index = i32::from_le_bytes([view[8], view[9], view[10], view[11]]);
-            let buffer_index = usize::try_from(buffer_index).map_err(|_| {
-                NativeArrowImportError::geoarrow("Arrow binary-view buffer index is negative")
-            })?;
-            let byte_offset = i32::from_le_bytes([view[12], view[13], view[14], view[15]]);
-            let byte_offset = usize::try_from(byte_offset).map_err(|_| {
-                NativeArrowImportError::geoarrow("Arrow binary-view byte offset is negative")
-            })?;
-            let buffer_slot = buffer_index.checked_add(2).ok_or_else(|| {
-                NativeArrowImportError::geoarrow("Arrow binary-view buffer index overflows")
-            })?;
-            let data = node.bytes_at(buffer_slot).ok_or_else(|| {
-                NativeArrowImportError::geoarrow("Arrow binary-view data buffer is missing")
-            })?;
-            let end = byte_offset.checked_add(length).ok_or_else(|| {
-                NativeArrowImportError::geoarrow("Arrow binary-view byte range overflows")
-            })?;
-            data.get(byte_offset..end).ok_or_else(|| {
-                NativeArrowImportError::geoarrow("Arrow binary-view byte range is out of bounds")
-            })?
-        };
-        let parsed = if collect_namespace_srids {
-            io::parse_wkb_with_namespace(bytes)
-        } else {
-            io::parse_wkb(bytes)
-        }
-        .map_err(NativeArrowImportError::from)?;
-        shapes.push(parsed.shape);
-        srids.push(parsed.srid);
-        if collect_namespace_srids {
-            namespace_srids.push(parsed.namespace_srids);
-        }
-    }
-    Ok(NativeDecodedBatch {
-        length: node.length,
-        storage: NativeDecodedStorage::Mixed(shapes),
-        srids,
-        namespace_srids,
-        missing,
-    })
+        let byte_offset = i32::from_le_bytes([view[12], view[13], view[14], view[15]]);
+        let byte_offset = usize::try_from(byte_offset).map_err(|_| {
+            NativeArrowImportError::geoarrow("Arrow binary-view byte offset is negative")
+        })?;
+        let buffer_slot = buffer_index.checked_add(2).ok_or_else(|| {
+            NativeArrowImportError::geoarrow("Arrow binary-view buffer index overflows")
+        })?;
+        let data = node.bytes_at(buffer_slot).ok_or_else(|| {
+            NativeArrowImportError::geoarrow("Arrow binary-view data buffer is missing")
+        })?;
+        let end = byte_offset.checked_add(length).ok_or_else(|| {
+            NativeArrowImportError::geoarrow("Arrow binary-view byte range overflows")
+        })?;
+        data.get(byte_offset..end).ok_or_else(|| {
+            NativeArrowImportError::geoarrow("Arrow binary-view byte range is out of bounds")
+        })?
+    };
+    Ok(bytes)
 }
 
 fn offset(node: &NativeNode, index: usize) -> DecodeResult<usize> {
@@ -1125,7 +1052,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::super::buffers::{OwnedBuffer, OwnedBufferSlots};
-    use super::super::{NativeArrowBatch, NativeArrowLayout};
+    use super::super::{NativeArrowBatch, NativeArrowImportError, NativeArrowLayout};
     use super::{ArrowFormat, NativeDecodedStorage, NativeNode};
     use crate::geometry::storage;
     use crate::py::arrow::WkbOffsetWidth;
@@ -1214,7 +1141,7 @@ mod tests {
             node,
             layout: layout(GeometryEncoding::LineString),
         }
-        .decode(false)
+        .decode::<NativeArrowImportError>(|_, _| unreachable!())
         .expect("direct linestring decode");
         let NativeDecodedStorage::Packed(storage::GeometryArrayStorage::Packed(
             storage::PackedStorage::Lines {
@@ -1239,7 +1166,7 @@ mod tests {
             node,
             layout: layout(GeometryEncoding::Polygon),
         }
-        .decode(false)
+        .decode::<NativeArrowImportError>(|_, _| unreachable!())
         .expect("direct polygon decode");
         let NativeDecodedStorage::Packed(storage::GeometryArrayStorage::Packed(
             storage::PackedStorage::Polygons {

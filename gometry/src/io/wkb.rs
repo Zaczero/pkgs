@@ -3,7 +3,7 @@ use ::wkb::{Kind, PREFIX_LEN as WKB_HEADER_BASE};
 
 use crate::io::{
     CoordSeq, CoordinateAxes, Coordinates, GeometryErrorKind, GeometryKind, IoError, LineSeq,
-    MAX_NESTING, ParseFormat, Point, Polygon, Result, Ring, Shape, WkbGeometry, parse_content,
+    MAX_NESTING, ParseFormat, Point, Polygon, Result, Ring, Shape, WireGeometry, parse_content,
 };
 
 const WKB_COUNT: usize = 4; // 4-byte element/ring count
@@ -56,6 +56,6 @@ mod write;
 
 pub(crate) use read::{parse_wkb, parse_wkb_with_namespace};
 pub(crate) use write::{
-    preflight_wkb_with_srid_selection, to_wkb, wkb_len,
-    write_wkb_into_slice_prechecked, write_wkb_to_srid,
+    preflight_wkb_with_srid_selection, to_wkb, wkb_len, write_wkb_into_slice_prechecked,
+    write_wkb_to_srid,
 };

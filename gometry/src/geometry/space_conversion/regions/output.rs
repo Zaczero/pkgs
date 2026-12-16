@@ -355,16 +355,27 @@ pub(super) fn point_member<'source>(
     member: &super::super::SourceMember<'source>,
     points: &[usize],
     catalog: &SourceCatalog,
+    coordinates: &crate::crs::SpaceCoordinateRequest<'_>,
     mut image: impl FnMut(usize) -> Option<Point>,
     fields: &mut FieldRows,
 ) -> Result<Member<'source>> {
     let axes = member.axes();
     let mut ports = Vec::with_capacity(points.len());
     for &point in points {
-        let Some(point_image) = image(point) else {
+        let Some(mut point_image) = image(point) else {
             ports.push(None);
             continue;
         };
+        // A shared native site can have a path on just one side of a
+        // projection cut. The explicit point owns its own spelling, not
+        // that path's one-sided limit. Retain the same held operation.
+        if let Some(cut) = coordinates.shifted_mercator() {
+            let sheet = crate::crs::SourceCoordinateSheet::for_sites(coordinates.source_domain());
+            let site = sheet.point(catalog.admitted_point_record(point).point.to_xy())?;
+            if cut.at_cut(site) {
+                point_image = coordinates.map_sample_record(site)?;
+            }
+        }
         let samples = if axes == CoordinateAxes::XY {
             Vec::new()
         } else {

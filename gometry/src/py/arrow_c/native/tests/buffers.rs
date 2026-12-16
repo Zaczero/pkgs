@@ -26,7 +26,7 @@ fn sliced_list_snapshot_rebases_offsets_and_projects_child() {
     );
     let ((), transfers) = crate::test_support::import_transfer_stats(|| {
         with_stack_layout(&mut parent, ArrowFormat::List, 1, |layout| {
-            let slots = snapshot_native_buffers(layout).unwrap();
+            let (slots, _) = snapshot_native_buffers(layout).unwrap();
             let OwnedBuffer::Bytes(bitmap) = slots.get(0).unwrap() else {
                 panic!("expected copied validity byte");
             };
@@ -51,7 +51,7 @@ fn sliced_list_snapshot_rebases_offsets_and_projects_child() {
                 CaptureLayout::struct_child(layout.shell, child_ptr, ArrowFormat::Float64, 10, 6, 0)
             }
             .unwrap();
-            let child_slots = snapshot_native_buffers(&mut child_layout).unwrap();
+            let (child_slots, _) = snapshot_native_buffers(&mut child_layout).unwrap();
             let OwnedBuffer::F64(child_values) = child_slots.get(1).unwrap() else {
                 panic!("expected owned f64 child window");
             };
@@ -68,7 +68,7 @@ fn empty_float_snapshot_has_no_foreign_transfer() {
     let mut array = stack_array(0, 0, 0, 2, 0, buffers.as_ptr(), ptr::null_mut());
     let ((), transfers) = crate::test_support::import_transfer_stats(|| {
         with_stack_layout(&mut array, ArrowFormat::Float64, 0, |layout| {
-            let slots = snapshot_native_buffers(layout).unwrap();
+            let (slots, _) = snapshot_native_buffers(layout).unwrap();
             let OwnedBuffer::F64(values) = slots.get(1).unwrap() else {
                 panic!("float snapshot stays typed");
             };
@@ -87,7 +87,7 @@ fn binary_data_len_reads_terminal_offset_at_matching_width() {
     let buffers: [*const c_void; 3] = [ptr::null(), offsets.as_ptr().cast(), data.as_ptr().cast()];
     let mut array = stack_array(2, 0, 0, 3, 0, buffers.as_ptr(), ptr::null_mut());
     with_stack_layout(&mut array, ArrowFormat::Binary, 0, |validated| {
-        let slots = snapshot_native_buffers(validated).unwrap();
+        let (slots, _) = snapshot_native_buffers(validated).unwrap();
         let OwnedBuffer::Bytes(data_slot) = slots.get(2).unwrap() else {
             panic!("expected bytes data buffer");
         };
@@ -103,7 +103,7 @@ fn binary_data_len_reads_terminal_offset_at_matching_width() {
     ];
     let mut large = stack_array(2, 0, 0, 3, 0, large_buffers.as_ptr(), ptr::null_mut());
     with_stack_layout(&mut large, ArrowFormat::LargeBinary, 0, |validated| {
-        let slots = snapshot_native_buffers(validated).unwrap();
+        let (slots, _) = snapshot_native_buffers(validated).unwrap();
         let OwnedBuffer::Bytes(data_slot) = slots.get(2).unwrap() else {
             panic!("expected bytes data buffer");
         };

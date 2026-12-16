@@ -162,7 +162,10 @@ impl MetricModel {
     /// size and the caller must fall back to a per-pair geodesic test.
     pub(crate) fn coordinate_radius(&self, distance: f64) -> Option<f64> {
         match self {
-            Self::Planar { to_metre } => Some(distance / to_metre.get()),
+            Self::Planar { to_metre } => Some(crate::geometry::planar_native_limit(
+                distance,
+                to_metre.get(),
+            )),
             Self::Geodesic { .. } => None,
         }
     }

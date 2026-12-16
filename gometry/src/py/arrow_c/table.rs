@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
+use arrow_buffer::NullBuffer;
 use arrow_data::ArrayData;
 use arrow_data::transform::MutableArrayData;
 use arrow_schema::DataType;
@@ -10,15 +11,23 @@ use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyTypeError};
 use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt as _;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyString, PyTuple};
 
-use super::admitted::{AdmittedArrowSchema, ArrowReleaseGuard, MovedArrowShell};
-use super::column::OwnedArrowColumn;
+use super::admitted::{
+    AdmittedArrowSchema, AdmittedDictionary, ArrowReleaseGuard, MovedArrowShell,
+};
+use super::column::{
+    OwnedArrowColumn, validate_feature_schema, validate_id_type, validate_id_values,
+};
+use super::dictionary::Dictionaries;
 use super::import::{empty_schema, stream_callback_error};
 use super::schema::OwnedArrowSchema;
-use super::values::{arrow_error, export_schema, normalize_offset, snapshot};
-use super::{ArrowArray, ArrowArrayStream, ArrowSchema, empty_array};
-use crate::py::arrow::arrow_import_error;
+use super::values::{arrow_error, export_schema, snapshot_arrow_array_data_from_callable};
+use super::{ArrowArray, ArrowArrayStream, ArrowSchema, NativeArrowClassification, empty_array};
+use crate::py::arrow::{ArrowSourceContext, NativeArrowAccumulator};
+use crate::py::errors::GeometryError;
+use crate::py::space::PySpace;
+use crate::py::wire_crs::parse_srid_namespace;
 
 const _: () = {
     assert!(size_of::<ArrowArrayStream>() == size_of::<FFI_ArrowArrayStream>());
@@ -87,9 +96,26 @@ impl ArrowStream {
     }
 
     pub(crate) fn next(&mut self, py: Python<'_>) -> PyResult<Option<ArrayData>> {
+        self.with_next_batch(py, |stream, shell| {
+            // SAFETY: this stream's schema describes the live, quiescent array;
+            // the moved shell owns its release through the complete snapshot.
+            Ok(unsafe {
+                super::snapshot_admission::snapshot_array(shell.as_ptr(), &stream.data_type)
+            }?)
+        })
+    }
+
+    /// Snapshot one callback output with its own stream's schema. The shell
+    /// stays local so neither its ownership nor a borrow can reach decode or
+    /// a subsequent producer call. A live zero-length batch is not EOF.
+    pub(super) fn with_next_batch<T>(
+        &mut self,
+        py: Python<'_>,
+        capture: impl FnOnce(&Self, &MovedArrowShell<ArrowArray>) -> PyResult<T>,
+    ) -> PyResult<Option<T>> {
         let raw = std::ptr::from_mut(&mut self.stream).cast::<ArrowArrayStream>();
         // SAFETY: the stream is live and this exclusive borrow serializes calls.
-        unsafe {
+        let shell = unsafe {
             let get_next = (*raw)
                 .get_next
                 .expect("stream callback admitted at construction");
@@ -107,11 +133,16 @@ impl ArrowStream {
             if output.release.is_none() {
                 return Ok(None);
             }
-            capture_array(guard.as_ptr(), &self.data_type).map(Some)
-        }
+            // The producer initialized this output; transfer its release slot
+            // to the moved owner, leaving the stack guard inert.
+            MovedArrowShell::take(guard.as_ptr())?
+        };
+        capture(self, &shell).map(Some)
     }
 }
 
+/// A stream of record batches. Bare geometry columns are decoded directly
+/// by the native accumulator and never enter this iterator.
 #[pyclass(name = "_ArrowStreamReader", module = "gometry._lib", immutable_type)]
 struct OwnedArrowStreamReader {
     stream: Mutex<StreamState>,
@@ -124,13 +155,36 @@ enum StreamState {
     Closed,
 }
 
+impl OwnedArrowStreamReader {
+    fn from_table_stream(stream: ArrowStream, source: &Bound<'_, PyAny>) -> Self {
+        Self {
+            stream: Mutex::new(StreamState::Ready(stream)),
+            source: Some(source.clone().unbind()),
+        }
+    }
+}
+
 #[pymethods]
 impl OwnedArrowStreamReader {
+    #[getter]
+    fn schema(&self, py: Python<'_>) -> PyResult<OwnedArrowSchema> {
+        let guard = self
+            .stream
+            .lock_py_attached(py)
+            .map_err(|_| PyRuntimeError::new_err("Arrow stream lock is poisoned"))?;
+        let StreamState::Ready(stream) = &*guard else {
+            return Err(PyRuntimeError::new_err("Arrow stream is not ready"));
+        };
+        let schema = Arc::clone(&stream.schema);
+        drop(guard);
+        Ok(OwnedArrowSchema { schema })
+    }
+
     const fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
 
-    fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<OwnedArrowTable>>> {
         let mut guard = self
             .stream
             .lock_py_attached(py)
@@ -150,10 +204,7 @@ impl OwnedArrowStreamReader {
         };
         drop(guard);
         let result = stream.next(py).and_then(|data| match data {
-            Some(data) => finish(py, Arc::clone(&stream.schema), &stream.data_type, vec![
-                data,
-            ])
-            .map(Some),
+            Some(data) => owned_table(py, Arc::clone(&stream.schema), data).map(Some),
             None => Ok(None),
         });
         let mut guard = self
@@ -248,43 +299,14 @@ fn capture_schema(
     let schema = unsafe { AdmittedArrowSchema::capture_values(shell) }?;
     let data_type =
         DataType::try_from(&export_schema(&schema, false)?).map_err(|error| arrow_error(&error))?;
-    if matches!(&data_type, DataType::Struct(fields) if fields.is_empty())
-        && schema.extension_name()?.is_none()
-    {
-        return Err(PyTypeError::new_err(
-            "Arrow table has no geometry-like column",
-        ));
-    }
     Ok((Arc::new(schema), data_type))
 }
 
-/// # Safety
-///
-/// `source` is a live Arrow array whose data agrees with `data_type`. Its
-/// producer keeps all buffers quiescent until this function returns.
-unsafe fn capture_array(source: *mut ArrowArray, data_type: &DataType) -> PyResult<ArrayData> {
-    // SAFETY: the caller supplies a live writable output shell.
-    let _guard = unsafe { ArrowReleaseGuard::from_raw(source) }?;
-    // SAFETY: the guard owns the live producer shell until the move.
-    let shell = unsafe { MovedArrowShell::take(source) }?;
-    // SAFETY: the shell retains the producer's live, quiescent array tree.
-    let data = unsafe { super::snapshot_admission::snapshot_array(shell.as_ptr(), data_type) }
-        .map_err(arrow_import_error)?;
-    drop(shell);
-    Ok(data)
-}
-
-fn table_child(root: &ArrayData, child_index: usize) -> PyResult<ArrayData> {
-    let row_view = root.slice(0, root.len());
-    let child = row_view
-        .child_data()
-        .get(child_index)
-        .ok_or_else(|| PyIndexError::new_err("Arrow table child is missing"))?;
-    let Some(nulls) = row_view.nulls().filter(|nulls| nulls.null_count() != 0) else {
-        return Ok(child.clone());
+fn table_child(child: ArrayData, parent: Option<&NullBuffer>) -> PyResult<ArrayData> {
+    let Some(nulls) = parent.filter(|nulls| nulls.null_count() != 0) else {
+        return Ok(child);
     };
-    let child = normalize_offset(child).map_err(|error| arrow_error(&error))?;
-    let mut output = MutableArrayData::try_new(vec![&child], true, root.len())
+    let mut output = MutableArrayData::try_new(vec![&child], true, child.len())
         .map_err(|error| arrow_error(&error))?;
     let mut cursor = 0_usize;
     for (start, end) in nulls.valid_slices() {
@@ -298,72 +320,68 @@ fn table_child(root: &ArrayData, child_index: usize) -> PyResult<ArrayData> {
             .map_err(|error| arrow_error(&error))?;
         cursor = end;
     }
-    if cursor < root.len() {
+    if cursor < child.len() {
         output
-            .try_extend_nulls(root.len().wrapping_sub(cursor))
+            .try_extend_nulls(child.len().wrapping_sub(cursor))
             .map_err(|error| arrow_error(&error))?;
     }
-    snapshot(&output.freeze()).map_err(|error| arrow_error(&error))
+    output
+        .into_builder()
+        .build()
+        .map_err(|error| arrow_error(&error))
 }
 
-fn finish(
-    py: Python<'_>,
-    schema: Arc<AdmittedArrowSchema>,
-    data_type: &DataType,
-    batches: Vec<ArrayData>,
-) -> PyResult<Py<PyAny>> {
-    let is_table = schema.format() == "+s" && schema.extension_name()?.is_none();
-    if !is_table {
-        let chunks = if batches.is_empty() {
-            vec![ArrayData::new_empty(data_type)]
-        } else {
-            batches
-        };
-        return Ok(Py::new(py, OwnedArrowColumn::from_chunks(schema, chunks)?)?.into_any());
-    }
-    let DataType::Struct(fields) = data_type else {
-        return Err(PyTypeError::new_err("Arrow table schema must be a struct"));
-    };
-    if fields.len() != schema.children.len() {
+// GeoArrow points can also have struct storage, but are one geometry column.
+fn is_table(schema: &AdmittedArrowSchema) -> PyResult<bool> {
+    let table = schema.format() == "+s" && schema.extension_name()?.is_none();
+    if table && schema.children.is_empty() {
         return Err(PyTypeError::new_err(
-            "Arrow table fields do not match schema",
+            "Arrow table has no geometry-like column",
         ));
     }
-    let mut len = 0_usize;
-    for batch in &batches {
-        len = len
-            .checked_add(batch.len())
-            .ok_or_else(|| PyTypeError::new_err("Arrow table length overflow"))?;
-    }
-    let mut columns = Vec::with_capacity(fields.len());
-    for (index, field) in fields.iter().enumerate() {
-        let child_schema = schema.children.get(index).expect("admitted table field");
-        let chunks = if batches.is_empty() {
-            vec![ArrayData::new_empty(field.data_type())]
-        } else {
-            batches
-                .iter()
-                .map(|batch| table_child(batch, index))
-                .collect::<PyResult<Vec<_>>>()?
-        };
+    Ok(table)
+}
+
+/// Split one owned snapshot into columns without revisiting producer memory.
+fn owned_table(
+    py: Python<'_>,
+    schema: Arc<AdmittedArrowSchema>,
+    data: ArrayData,
+) -> PyResult<Py<OwnedArrowTable>> {
+    // snapshot_array has already selected and rebased the complete struct
+    // tree. Consume it once, not one full parent slice per column.
+    let (_, len, nulls, offset, _, children) = data.into_parts();
+    debug_assert_eq!(offset, 0);
+    debug_assert_eq!(schema.children.len(), children.len());
+    let mut columns = Vec::with_capacity(children.len());
+    for (field, child) in schema.children.iter().zip(children) {
+        debug_assert_eq!(child.len(), len);
         columns.push(OwnedArrowColumn::from_chunks(
-            Arc::new(child_schema.clone()),
-            chunks,
+            Arc::new(field.clone()),
+            vec![table_child(child, nulls.as_ref())?],
         )?);
     }
-    Ok(Py::new(py, OwnedArrowTable {
+    Py::new(py, OwnedArrowTable {
         schema,
         columns,
         len,
-    })?
-    .into_any())
+    })
 }
 
 #[pyfunction(name = "_snapshot_arrow_c")]
-fn snapshot_arrow_c(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-    if let Some(export_array) =
-        value.getattr_opt(pyo3::intern!(py, "__arrow_c_array__"))?
-    {
+#[pyo3(signature = (value, *, table_only = false, crs = None, srids = None, epoch = None, model = None, space = None, interior = None))]
+fn snapshot_arrow_c(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+    table_only: bool,
+    crs: Option<&Bound<'_, PyAny>>,
+    srids: Option<&Bound<'_, PyAny>>,
+    epoch: Option<&Bound<'_, PyAny>>,
+    model: Option<&str>,
+    space: Option<&PySpace>,
+    interior: Option<&str>,
+) -> PyResult<Py<PyAny>> {
+    if let Some(export_array) = value.getattr_opt(pyo3::intern!(py, "__arrow_c_array__"))? {
         let capsules = export_array.call1((py.None(),))?;
         let capsules = capsules.cast::<PyTuple>()?;
         if capsules.len() != 2 {
@@ -373,31 +391,256 @@ fn snapshot_arrow_c(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Py<PyA
         }
         let schema_capsule = capsules.get_item(0)?;
         let array_capsule = capsules.get_item(1)?;
-        let schema_shell =
-            super::admitted::take_arrow_capsule::<ArrowSchema>(&schema_capsule)?;
+        let schema_shell = super::admitted::take_arrow_capsule::<ArrowSchema>(&schema_capsule)?;
         let (schema, data_type) = capture_schema(&schema_shell)?;
         drop(schema_shell);
-        let array_shell =
-            super::admitted::take_arrow_capsule::<ArrowArray>(&array_capsule)?;
+        let table = is_table(&schema)?;
+        let array_shell = super::admitted::take_arrow_capsule::<ArrowArray>(&array_capsule)?;
         // SAFETY: the moved shell keeps producer buffers live through snapshot.
-        let data = unsafe { super::snapshot_admission::snapshot_array(array_shell.as_ptr(), &data_type) }
-            .map_err(arrow_import_error)?;
+        let data =
+            unsafe { super::snapshot_admission::snapshot_array(array_shell.as_ptr(), &data_type) }?;
         drop(array_shell);
-        return finish(py, schema, &data_type, vec![data]);
+        if table {
+            return Ok(owned_table(py, schema, data)?.into_any());
+        }
+        return Ok(Py::new(py, OwnedArrowColumn::from_chunks(schema, vec![data])?)?.into_any());
     }
     let Some(export_stream) = value.getattr_opt(pyo3::intern!(py, "__arrow_c_stream__"))? else {
         return Ok(py.None());
     };
     let mut stream = ArrowStream::open_from_callable(py, &export_stream)?;
-    let mut batches = Vec::new();
-    loop {
-        crate::check_python_signals(py, batches.len())?;
-        let Some(data) = stream.next(py)? else {
-            break;
-        };
-        batches.push(data);
+    if !is_table(&stream.schema)? {
+        if table_only {
+            return Err(PyTypeError::new_err(
+                "geometry and id_column require an Arrow feature table",
+            ));
+        }
+        let classified = super::admitted::classify_admitted_geometry_schema(&stream.schema)?;
+        let (classification, _) = NativeArrowClassification::from_schema(classified);
+        let layout = classification.layout();
+        let namespace = parse_srid_namespace(srids)?;
+        let context = ArrowSourceContext::from_python(crs, epoch, model, space, interior)?;
+        let mut accumulator = NativeArrowAccumulator::new(classification, context, namespace)?;
+        for index in 0_usize.. {
+            crate::check_python_signals(py, index)?;
+            let Some(batch) = stream.next_geometry(py, layout)? else {
+                break;
+            };
+            accumulator.push(py, batch)?;
+        }
+        return Ok(accumulator
+            .finish(py)?
+            .into_pyobject(py)?
+            .into_any()
+            .unbind());
     }
-    finish(py, Arc::clone(&stream.schema), &stream.data_type, batches)
+    // Table consumers must finish processing each batch before the producer
+    // is asked for another. Keep the already-open stream and its source alive.
+    Ok(Py::new(py, OwnedArrowStreamReader::from_table_stream(stream, value))?.into_any())
+}
+
+/// Accumulate one non-geometry field. Dictionary storage lives for exactly
+/// one published column, not for the lifetime of a streaming reader.
+#[pyclass(name = "_ArrowColumnBuilder", module = "gometry._lib", immutable_type)]
+pub(super) struct ArrowColumnBuilder {
+    schema: Arc<AdmittedArrowSchema>,
+    data_type: DataType,
+    path: String,
+    ids: bool,
+    chunks: Vec<ArrayData>,
+    dictionaries: Dictionaries,
+}
+
+fn field_schema(field: &Bound<'_, PyAny>) -> PyResult<(Arc<AdmittedArrowSchema>, DataType)> {
+    let capsule = field.call_method0(pyo3::intern!(field.py(), "__arrow_c_schema__"))?;
+    let shell = super::admitted::take_arrow_capsule::<ArrowSchema>(&capsule)?;
+    capture_schema(&shell)
+}
+
+impl ArrowColumnBuilder {
+    pub(super) fn from_schema(
+        schema: Arc<AdmittedArrowSchema>,
+        data_type: DataType,
+        name: Option<String>,
+    ) -> PyResult<Self> {
+        // An ID column has no property name. Check its declaration even
+        // when there are no batches; check referenced values as they arrive.
+        let ids = name.is_none();
+        let path = name.map_or_else(|| "ids".to_owned(), |name| format!("columns.{name}"));
+        validate_feature_schema(&schema, &path)?;
+        if ids {
+            validate_id_type(&data_type)?;
+        }
+        Ok(Self {
+            schema,
+            data_type,
+            path,
+            ids,
+            chunks: Vec::new(),
+            dictionaries: Dictionaries::default(),
+        })
+    }
+
+    fn check(&self, schema: &AdmittedArrowSchema, ty: &DataType) -> PyResult<()> {
+        // Equal Arrow storage does not imply equal extension declarations,
+        // especially inside dictionary values. Inspect every incoming schema.
+        validate_feature_schema(schema, &self.path)?;
+        if ty != &self.data_type {
+            return Err(GeometryError::new_err("Arrow chunk types do not match"));
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, data: ArrayData) -> PyResult<()> {
+        if self.ids {
+            validate_id_values(&self.data_type, (0..data.len()).map(|row| (&data, row)))?;
+        }
+        // Keep a single empty batch's declared categories, but don't collect
+        // empty batches indefinitely or mix their labels with actual rows.
+        if data.is_empty() && !self.chunks.is_empty() {
+            return Ok(());
+        }
+        // A single chunk has nothing to share. Start interning only when
+        // the second chunk arrives, before accepting another producer call.
+        if self.chunks.len() == 1 {
+            let first = self.chunks.pop().expect("one Arrow chunk");
+            if !first.is_empty() {
+                self.push_shared(first)?;
+            }
+        }
+        if self.chunks.is_empty() {
+            self.chunks.push(data);
+            Ok(())
+        } else {
+            self.push_shared(data)
+        }
+    }
+
+    fn push_shared(&mut self, data: ArrayData) -> PyResult<()> {
+        self.chunks.push(
+            self.dictionaries
+                .share(data)
+                .map_err(|error| arrow_error(&error))?,
+        );
+        Ok(())
+    }
+
+    // Arrow C cannot carry embedded NULs in child names. Inspect the original
+    // PyArrow declaration while available, skipping flat types (even encoded).
+    fn check_pyarrow(&self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let mut schema = self.schema.as_ref();
+        while let AdmittedDictionary::Captured(dictionary) = &schema.dictionary {
+            schema = dictionary;
+        }
+        if !schema.children.is_empty() {
+            value
+                .py()
+                .import("gometry._feature_values")?
+                .call_method1("check_arrow_type", (value, &self.path))?;
+        }
+        Ok(())
+    }
+
+    fn array(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.check_pyarrow(value)?;
+        let py = value.py();
+        let export = value.getattr(pyo3::intern!(py, "__arrow_c_array__"))?;
+        let (schema, data) = snapshot_arrow_array_data_from_callable(py, &export)?;
+        self.check(&schema, data.data_type())?;
+        self.append(data)
+    }
+}
+
+#[pymethods]
+impl ArrowColumnBuilder {
+    #[new]
+    fn new(field: &Bound<'_, PyAny>, name: Option<String>) -> PyResult<Self> {
+        let (schema, data_type) = field_schema(field)?;
+        let builder = Self::from_schema(schema, data_type, name)?;
+        builder.check_pyarrow(field)?;
+        Ok(builder)
+    }
+
+    #[pyo3(signature = (value, field = None))]
+    fn push(&mut self, value: &Bound<'_, PyAny>, field: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        let py = value.py();
+        if let Some(field) = field {
+            self.check_pyarrow(field)?;
+            let (schema, ty) = field_schema(field)?;
+            self.check(&schema, &ty)?;
+        }
+        if let Ok(owned) = value.cast::<OwnedArrowColumn>() {
+            let (schema, chunks) = owned.get().batch()?;
+            for chunk in chunks {
+                self.check(schema, chunk.data_type())?;
+                self.append(chunk.clone())?;
+            }
+        } else if let Some(iter) = value.getattr_opt(pyo3::intern!(py, "iterchunks"))? {
+            // A table's field can differ from even a zero-chunk column's type.
+            self.check_pyarrow(value)?;
+            // A PyArrow ChunkedArray's single C stream schema can hide a
+            // declaration in a later chunk. Read the actual constituent arrays.
+            for (index, chunk) in iter.call0()?.try_iter()?.enumerate() {
+                crate::check_python_signals(py, index)?;
+                self.array(&chunk?)?;
+            }
+        } else {
+            self.array(value)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> PyResult<OwnedArrowColumn> {
+        self.dictionaries = Dictionaries::default();
+        let mut chunks = std::mem::take(&mut self.chunks);
+        if chunks.is_empty() {
+            chunks.push(ArrayData::new_empty(&self.data_type));
+        }
+        OwnedArrowColumn::from_chunks(Arc::clone(&self.schema), chunks)
+    }
+}
+
+/// A named column is one value per row, even when its storage is a struct.
+#[pyfunction(name = "_snapshot_arrow_column")]
+fn snapshot_arrow_column(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+    rows: usize,
+    name: Option<&Bound<'_, PyString>>,
+) -> PyResult<Option<OwnedArrowColumn>> {
+    if let Some(export) = value.getattr_opt(pyo3::intern!(py, "__arrow_c_array__"))? {
+        let (schema, data) = snapshot_arrow_array_data_from_callable(py, &export)?;
+        let mut column = ArrowColumnBuilder::from_schema(
+            schema,
+            data.data_type().clone(),
+            name.map(|value| value.extract()).transpose()?,
+        )?;
+        column.check_pyarrow(value)?;
+        column.append(data)?;
+        return column.finish().map(Some);
+    }
+    let Some(export) = value.getattr_opt(pyo3::intern!(py, "__arrow_c_stream__"))? else {
+        return Ok(None);
+    };
+    let mut stream = ArrowStream::open_from_callable(py, &export)?;
+    let mut column = ArrowColumnBuilder::from_schema(
+        Arc::clone(&stream.schema),
+        stream.data_type.clone(),
+        name.map(|value| value.extract()).transpose()?,
+    )?;
+    let mut remaining = rows;
+    for index in 0_usize.. {
+        crate::check_python_signals(py, index)?;
+        let Some(chunk) = stream.next(py)? else { break };
+        remaining = remaining.checked_sub(chunk.len()).ok_or_else(|| {
+            GeometryError::new_err(format!(
+                "{} length exceeds geometries length {rows}",
+                column.path
+            ))
+        })?;
+        column.append(chunk)?;
+    }
+    column.finish().map(Some)
 }
 
 #[pyfunction(name = "_arrow_stream_reader")]
@@ -405,14 +648,17 @@ fn arrow_stream_reader(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
 ) -> PyResult<Py<OwnedArrowStreamReader>> {
-    Py::new(py, OwnedArrowStreamReader {
-        stream: Mutex::new(StreamState::Ready(ArrowStream::open(py, value)?)),
-        source: Some(value.clone().unbind()),
-    })
+    let stream = ArrowStream::open(py, value)?;
+    if !is_table(&stream.schema)? {
+        return Err(PyTypeError::new_err(
+            "feature batches require an Arrow table stream",
+        ));
+    }
+    Py::new(py, OwnedArrowStreamReader::from_table_stream(stream, value))
 }
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    pyo3_extra::add_classes!(module; OwnedArrowTable, OwnedArrowStreamReader);
-    pyo3_extra::add_functions!(module; snapshot_arrow_c, arrow_stream_reader);
+    pyo3_extra::add_classes!(module; OwnedArrowTable, OwnedArrowStreamReader, ArrowColumnBuilder);
+    pyo3_extra::add_functions!(module; snapshot_arrow_c, snapshot_arrow_column, arrow_stream_reader);
     Ok(())
 }

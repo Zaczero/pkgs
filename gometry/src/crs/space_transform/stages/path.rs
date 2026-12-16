@@ -66,6 +66,18 @@ pub(super) struct DirectionalRange<'program> {
     model: Option<Box<ExactAffine>>,
 }
 
+/// A geometric XY law, not interchangeable native executions. Regularity
+/// excludes longitude cuts, poles and noninvertible axes, so signed zeros
+/// denote the same real coordinate here. Compare the entire recorded axis
+/// order, translations, scales and angular units on both sides of the kernel.
+#[derive(PartialEq)]
+struct InverseEqualArea<'a> {
+    prefix: &'a NativeAffinePreimage,
+    profile: &'a Azimuthal,
+    suffix: &'a NativeAffinePreimage,
+    reversed: bool,
+}
+
 /// Preserve native arithmetic between successive nonlinear family boundaries.
 enum BackwardStep<'program> {
     /// None is unavailable inverse arithmetic, not absence of a forward range.
@@ -355,6 +367,56 @@ impl<'program> DirectionalPath<'program> {
         Ok(common)
     }
 
+    /// An adaptive dispatcher may change nominees across a raster even when
+    /// all of them implement one inverse equal-area map. Require every branch
+    /// to succeed independently; neither the observed nominee nor matching
+    /// orientation supplies a map across the nomination boundary.
+    fn inverse_equal_area(&self) -> Option<(InverseEqualArea<'_>, [Interval; 4])> {
+        if !self.ordinary_success() {
+            return None;
+        }
+        let branches = match self {
+            Self::Range(_) => std::slice::from_ref(self),
+            Self::Alternatives { branches, .. } => branches.as_slice(),
+            Self::Empty => return None,
+        };
+        let mut common = None;
+        for branch in branches {
+            let Self::Range(range) = branch else {
+                return None;
+            };
+            let [
+                BackwardStep::Affine(Some(prefix)),
+                BackwardStep::Projection { stage, input, .. },
+                BackwardStep::Affine(Some(suffix)),
+            ] = range.backward.as_slice()
+            else {
+                return None;
+            };
+            let Projection::Azimuthal(profile) = stage.kernel.projection()? else {
+                return None;
+            };
+            if stage.key.direction != -1 {
+                return None;
+            }
+            let law = InverseEqualArea {
+                prefix,
+                profile,
+                suffix,
+                reversed: range.reversed?,
+            };
+            let mut hull = *input;
+            if let Some((previous, bounds)) = common {
+                if previous != law {
+                    return None;
+                }
+                hull = interval_box_hull(bounds, hull);
+            }
+            common = Some((law, hull));
+        }
+        common.filter(|(law, bounds)| law.profile.common_bank(-1, *bounds))
+    }
+
     /// A cylinder lift requires exact agreement across every reachable law.
     pub(super) fn exact_periodic_model(&self) -> Result<Option<&ExactAffine>> {
         let Some(model) = self.common_geometric_model()? else {
@@ -399,7 +461,8 @@ impl<'program> DirectionalPath<'program> {
                     .common_geometric_model()?
                     .map(ExactAffine::xy_reversed)
                     .transpose()?
-                    .flatten();
+                    .flatten()
+                    .or_else(|| self.inverse_equal_area().map(|(law, _)| law.reversed));
                 Ok(image.map(|bounds| DirectionalImage {
                     bounds,
                     reversed,
@@ -588,6 +651,19 @@ impl StageProgram<'_, '_> {
                 }
             }
             return Ok(Some(reversed));
+        }
+        if let Some((law, mut hull)) = path.inverse_equal_area() {
+            for next in paths {
+                let Some(next) = next? else { return Ok(None) };
+                let Some((other, bounds)) = next.inverse_equal_area() else {
+                    return Ok(None);
+                };
+                if law != other {
+                    return Ok(None);
+                }
+                hull = interval_box_hull(hull, bounds);
+            }
+            return Ok(law.profile.common_bank(-1, hull).then_some(law.reversed));
         }
         let Some((reversed, mut banks)) = path.regular_banks() else {
             return Ok(None);

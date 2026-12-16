@@ -53,7 +53,7 @@ impl HorizontalAxis {
 }
 
 /// Input axes paired to the two native output rows.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum AxisOrder {
     Forward,
     Swapped,
@@ -69,7 +69,7 @@ impl AxisOrder {
 }
 
 /// Native translation and its evaluation order, in output-row order.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum AxisTranslation {
     Before([f64; 2]),
     After([f64; 2]),
@@ -77,7 +77,7 @@ enum AxisTranslation {
 
 /// Only the nonzero XY terms of an admitted independent-axis native kernel.
 /// Ancillary lanes and the full geometric affine map stay with `AffineKernel`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct IndependentAxes {
     order: AxisOrder,
     coefficients: [f64; 2],

@@ -629,13 +629,19 @@ impl Route for Rhumb<'_> {
             .frame
             .to_geodesic_point(point_from_xy(segment.start))
             .expect("rhumb subdivision received admitted coordinates");
+        let end = self
+            .metric
+            .frame
+            .to_geodesic_point(point_from_xy(segment.end))
+            .expect("rhumb subdivision received admitted coordinates");
+        let departure = crate::crs::rhumb_departure_longitude(start.x, start.y, end.x, end.y);
         let lifted_end = segment.start.x + solution.longitude_delta_native;
         let first = output.xs.len();
         for step in 1..pieces {
             let fraction = step as f64 / pieces as f64;
             let Some((longitude, latitude)) = crate::crs::rhumb_destination_metric(
                 self.metric,
-                start.x,
+                departure,
                 start.y,
                 solution.bearing,
                 solution.length * fraction,

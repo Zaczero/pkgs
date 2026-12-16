@@ -16,7 +16,7 @@ use crate::geometry::embedding_completion::mapped::feedback::{
 };
 use crate::geometry::embedding_completion::mapped::{
     GeographicAdmission, GeographicFaceRoot, MappedAttempt, MappedEdge, MappedPort,
-    coarsened_point_host, geographic_region_admitted, regional_face_feedback,
+    coarsened_point_host, regional_face_feedback,
 };
 use crate::geometry::graph::{CellTopology, forward_dart};
 use crate::work::Work;
@@ -209,7 +209,7 @@ impl FeedbackView for SphericalFeedback<'_> {
 ///
 /// Auxiliary cube contacts are representation only. They receive no original
 /// record weight or positional target and are never serialized as output.
-/// A regional negative-site ray is added to this same atlas as a proof-only node;
+/// A regional proof-site ray is added to this same atlas as a proof-only node;
 /// its transparent chart-sector hosts are coarsened before occupancy is checked.
 pub(in crate::geometry) fn admit_spherical(
     frame: GeographicFrame,
@@ -227,7 +227,7 @@ pub(in crate::geometry) fn admit_spherical(
         vertices,
         edges,
         admission.excluded_poles(),
-        regional.map(|regional| regional.unselected_site),
+        regional.map(|regional| regional.site),
         work,
     )? {
         MappedAttempt::Admitted(atlas) => atlas,
@@ -295,12 +295,7 @@ pub(in crate::geometry) fn admit_spherical(
     let regional_feedback_host =
         regional_host.filter(|_| reference.signature.matches(&candidate.signature));
     let mut mismatch = if let Some(regional) = regional {
-        !geographic_region_admitted(
-            reference,
-            &candidate,
-            regional.occupied_faces,
-            regional_host,
-        )
+        !regional.admits(&candidate, regional_host)
     } else {
         !reference.signature.matches(&candidate.signature)
     };
@@ -323,17 +318,12 @@ pub(in crate::geometry) fn admit_spherical(
         };
         let mut requests = source_feedback(&view, reference, &candidate, &stable, work)?;
         if let Some(regional) = regional
-            && !geographic_region_admitted(
-                reference,
-                &candidate,
-                regional.occupied_faces,
-                regional_host,
-            )
+            && !regional.admits(&candidate, regional_host)
         {
             requests.extend(regional_face_feedback(
                 edges,
                 regional_feedback_host,
-                regional.unselected_site,
+                regional.site.hint(),
             ));
         }
         Ok(MappedAttempt::Refine(requests))

@@ -11,10 +11,10 @@ use crate::crs::{
     area_of_use, authority_object_info, axes, axis_role, c_option_ptrs, compound_axis_metadata,
     coordinate_system_type, copy_proj_c_string, crs_type_name, cstring,
     datum_admits_geometry_epoch, datum_info, domain_infos, ellipsoid_info, exported_owned_crs,
-    geographic_frame, id_authority, live_crs_admits_geometry_epoch, optional_c_string,
-    owned_authority_object_info, owned_crs_coordinate_operation_info, preserve_resource_error,
-    prime_meridian_info, proj_context_error_message, proj_transform_error, ptr, spatial_axis_count,
-    split_authority, sub_crs_infos,
+    geographic_frame, id_authority, live_crs_admits_geometry_epoch, owned_authority_object_info,
+    owned_crs_coordinate_operation_info, preserve_resource_error, prime_meridian_info,
+    proj_context_error_message, proj_transform_error, ptr, spatial_axis_count, split_authority,
+    sub_crs_infos,
 };
 use crate::error::Result;
 
@@ -460,28 +460,32 @@ impl ProjObject {
     }
 
     pub(super) fn to_2d(&self, crs: &str, name: Option<&str>) -> Result<String> {
-        let name = optional_c_string(name)?;
-        let name_ptr = name.as_ref().map_or(ptr::null(), |value| value.as_ptr());
-        // SAFETY: DOC-H. Typed receiver; name_ptr null or live CString; returns
-        // uniquely owned demoted CRS or null.
+        // SAFETY: DOC-H. Typed receiver; null requests the default name;
+        // returns uniquely owned demoted CRS or null.
         let object = unsafe {
-            proj_sys::proj_crs_demote_to_2D(self.context.as_ptr(), name_ptr, self.object.as_ptr())
+            proj_sys::proj_crs_demote_to_2D(
+                self.context.as_ptr(),
+                ptr::null(),
+                self.object.as_ptr(),
+            )
         };
         // SAFETY: non-null is uniquely owned.
         let object = unsafe { OwnedPj::try_from_owned(object) };
-        exported_owned_crs(&self.context, object, crs, "2D CRS")
+        exported_owned_crs(&self.context, object, crs, "2D CRS", name)
     }
 
     pub(super) fn to_3d(&self, crs: &str, name: Option<&str>) -> Result<String> {
-        let name = optional_c_string(name)?;
-        let name_ptr = name.as_ref().map_or(ptr::null(), |value| value.as_ptr());
         // SAFETY: DOC-H. Same proof as demotion.
         let object = unsafe {
-            proj_sys::proj_crs_promote_to_3D(self.context.as_ptr(), name_ptr, self.object.as_ptr())
+            proj_sys::proj_crs_promote_to_3D(
+                self.context.as_ptr(),
+                ptr::null(),
+                self.object.as_ptr(),
+            )
         };
         // SAFETY: non-null is uniquely owned.
         let object = unsafe { OwnedPj::try_from_owned(object) };
-        exported_owned_crs(&self.context, object, crs, "3D CRS")
+        exported_owned_crs(&self.context, object, crs, "3D CRS", name)
     }
 
     pub(super) fn non_deprecated(&self) -> Result<Vec<AuthorityObjectInfo>> {

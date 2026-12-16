@@ -1043,6 +1043,62 @@ def test_proj_default_units_preserve_grad_poles_with_mixed_axis_factors(
     assert gm.crs_cache_info()['last_transform_engine'] == 'proj'
 
 
+def test_force_over_preserves_execution_not_lossy_pipeline_strings() -> None:
+    # At 181° a wrapped replay lands one entire world west of the input.
+    east = 6378137.0 * math.radians(181.0)
+    assert gm.crs_transform(4326, 3857, 181, 0, force_over=True) == pytest.approx((
+        east,
+        0,
+    ))
+    assert gm.crs_transform(3857, 4326, east, 0, force_over=True) == pytest.approx((
+        181,
+        0,
+    ))
+    forward = gm.CRS(4326).operation(3857, force_over=True)
+    (reverse,) = gm.CRS(3857).operations(4326, force_over=True)
+    for info in (forward, reverse):
+        assert info['definition'] is None
+        assert info['steps'] and all(
+            step['definition'] is None for step in info['steps']
+        )
+
+    # An authored literal with pipeline-wide +over still works both ways.
+    literal = (
+        '+proj=pipeline +over +step +proj=unitconvert +xy_in=deg +xy_out=rad '
+        '+step +proj=webmerc +ellps=WGS84'
+    )
+    assert gm.crs_apply(literal, 181, 0) == pytest.approx((east, 0))
+    assert gm.crs_apply(literal, east, 0, direction='inverse') == pytest.approx((
+        181,
+        0,
+    ))
+    definition = gm.CRS(3857).operation(3395)['definition']
+    assert definition is not None
+    assert gm.crs_apply(definition, 12345, 67890) == pytest.approx(
+        gm.crs_transform(3857, 3395, 12345, 67890)
+    )
+
+
+def test_operation_at_selects_under_execution_options() -> None:
+    nad27 = gm.CRS(4267)
+    # Multiple local candidates, but no point to select one: PROJ's
+    # diagnostic placeholder is not a pipeline definition.
+    assert nad27.operation(4326)['definition'] is None
+    for point in ((-75.0, 40.0), (-120.0, 35.0)):
+        ordinary = nad27.operation(4326, at=point, only_best=False)
+        forced = nad27.operation(4326, at=point, only_best=False, force_over=True)
+        assert forced['accuracy'] == ordinary['accuracy'] is not None
+        assert forced['description'] == ordinary['description']
+        assert forced['definition'] is None
+        assert forced['steps'] and all(
+            step['definition'] is None for step in forced['steps']
+        )
+
+    # The bundled offline database lacks the best US datum-shift grid.
+    with pytest.raises(gm.TransformError):
+        nad27.operation(4326, at=(-75.0, 40.0), only_best=True)
+
+
 def test_proj_noop_phase_uses_coalesced_original_prime_meridians() -> None:
     gm.crs_clear_cache()
     standard_grad = math.tau / 400.0
@@ -1072,6 +1128,7 @@ def test_proj_noop_phase_uses_coalesced_original_prime_meridians() -> None:
 
     operation = gm.CRS(source).operation(target, at=(0.0, 0.0), only_best=True)
     assert operation['definition'] is None
+    assert gm.CRS(source).operation(target, at=(0.0, 0.0))['definition'] is None
     assert operation['source'] == source
     assert operation['target'] == target
     eastward = gm.crs_transform(source, target, 0.0, 0.0, only_best=True)

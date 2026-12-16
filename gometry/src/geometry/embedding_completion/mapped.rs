@@ -12,16 +12,42 @@ use crate::geometry::{ExactRational, Point};
 pub(in crate::geometry) mod feedback;
 pub(in crate::geometry) mod plane;
 
+/// Independent target-site fact, separate from a directed boundary germ.
+#[derive(Clone, Copy)]
+pub(in crate::geometry) enum RegionalSite {
+    /// A complete image enclosure excludes this site; any empty host suffices.
+    Excluded(Point),
+    /// A surface bijection carries a known open source face to this site.
+    /// Match its canonical rank, not just its selected or unselected state.
+    SourceFace {
+        ray: [f64; 3],
+        hint: Point,
+        rank: u32,
+    },
+}
+
+impl RegionalSite {
+    /// For refinement feedback only. Never reconstruct a proof ray from its hint.
+    pub(in crate::geometry) const fn hint(self) -> Point {
+        match self {
+            Self::Excluded(hint) | Self::SourceFace { hint, .. } => hint,
+        }
+    }
+}
+
 /// Source-established reference for a complete geographic image.
 ///
 /// Both chart and spherical codecs still compare the complete source face,
 /// host and fan signature. An excluded point supplies the exterior reference;
-/// a regional site separately binds a caller-proven unselected target face.
+/// a regional site separately binds a caller-proven target host.
 /// Neither reference selects the inside of an independently interpreted ring.
 #[derive(Clone, Copy)]
 pub(in crate::geometry) enum MappedGeographicReference {
     /// A closed source retains its complete computational wall component.
-    ClosedWall(u32),
+    ClosedWall {
+        anchor_wall: u32,
+        map_reversed: bool,
+    },
     /// The actual selected inverse cannot reach this physical target pole.
     ExcludedPole(GeodeticPole),
     /// The source and target each have one wall-free coarsened face.
@@ -29,19 +55,31 @@ pub(in crate::geometry) enum MappedGeographicReference {
         /// Whether the actual physical map reverses left and right.
         map_reversed: bool,
     },
-    /// The caller knows a target site is outside the complete selected image.
+    /// The caller independently establishes the host of a target site.
     ///
     /// The source root remains in `RegionReference`; this site is an independent
     /// occupancy fact located in the target candidate before admission.
     Regional {
-        /// Target-native site known to be outside the complete selected image.
-        unselected_site: Point,
+        /// Site to locate in the actual target candidate.
+        site: RegionalSite,
         /// Whether the actual coordinate map reverses physical left and right.
         map_reversed: bool,
     },
 }
 
-/// Existing source root kept independent of the regional negative-site fact.
+impl MappedGeographicReference {
+    /// Physical orientation, before the target's native axis convention.
+    pub(in crate::geometry) const fn map_reversed(self) -> bool {
+        match self {
+            Self::Regional { map_reversed, .. }
+            | Self::ClosedWall { map_reversed, .. }
+            | Self::Undivided { map_reversed } => map_reversed,
+            Self::ExcludedPole(_) => false,
+        }
+    }
+}
+
+/// Existing source root kept independent of the regional site fact.
 #[derive(Clone, Copy)]
 pub(in crate::geometry) enum GeographicFaceRoot {
     /// Complete source computational-wall component.
@@ -54,17 +92,17 @@ pub(in crate::geometry) enum GeographicFaceRoot {
 ///
 /// Occupancy is owned by the source-composition layer and remains outside the
 /// geometric cell signature. `root` keeps the existing source topology
-/// root; `unselected_site` independently binds its complement.
+/// root; `site` independently checks the selected side.
 #[derive(Clone, Copy)]
 pub(in crate::geometry) struct GeographicRegionalAdmission<'a> {
     /// Source face and directed-wall signature.
     pub(in crate::geometry) source: &'a CellArealSignature,
     /// Source occupancy indexed by canonical coarsened face rank.
     pub(in crate::geometry) occupied_faces: &'a [bool],
-    /// Existing source root; it is not the negative-site fact.
+    /// Existing source root; it is not the site fact.
     pub(in crate::geometry) root: GeographicFaceRoot,
-    /// Target-native point established outside the selected image.
-    pub(in crate::geometry) unselected_site: Point,
+    /// Site whose host must agree with the source proof.
+    pub(in crate::geometry) site: RegionalSite,
     /// Reverses the source physical-left/right side correspondence.
     pub(in crate::geometry) map_reversed: bool,
 }
@@ -112,7 +150,7 @@ impl GeographicAdmission<'_> {
         }
     }
 
-    /// Existing topological root, independent of any regional negative site.
+    /// Existing topological root, independent of any regional site.
     pub(in crate::geometry) const fn face_root(&self) -> Option<GeographicFaceRoot> {
         match self {
             Self::ClosedWall { anchor_wall, .. } => {
@@ -207,18 +245,20 @@ pub(in crate::geometry) fn coarsened_point_host(
     canonical
 }
 
-/// Check the closed-wall correspondence and the independent unselected-site
-/// fact against canonical target face ranks.
-pub(in crate::geometry) fn geographic_region_admitted(
-    reference: &CellArealSignature,
-    candidate: &CellArealSignature,
-    occupied_faces: &[bool],
-    target_host: Option<u32>,
-) -> bool {
-    reference.signature.matches(&candidate.signature)
-        && target_host
-            .and_then(|face| occupied_faces.get(face as usize))
-            .is_some_and(|occupied| !occupied)
+impl GeographicRegionalAdmission<'_> {
+    /// A candidate must preserve the complete correspondence and bind the
+    /// independently certified site to one unambiguous coarsened host.
+    pub(in crate::geometry) fn admits(
+        &self,
+        candidate: &CellArealSignature,
+        target_host: Option<u32>,
+    ) -> bool {
+        self.source.signature.matches(&candidate.signature)
+            && target_host.is_some_and(|host| match self.site {
+                RegionalSite::Excluded(_) => self.occupied_faces.get(host as usize) == Some(&false),
+                RegionalSite::SourceFace { rank, .. } => host == rank,
+            })
+    }
 }
 
 /// Request source curves bounding a face whose target host contradicts source
@@ -402,7 +442,7 @@ pub(in crate::geometry) mod test_support {
                 source: &self.source,
                 occupied_faces: &self.occupied_faces,
                 root: self.root?,
-                unselected_site,
+                site: RegionalSite::Excluded(unselected_site),
                 map_reversed,
             }))
         }

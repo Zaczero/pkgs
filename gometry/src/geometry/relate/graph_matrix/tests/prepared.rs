@@ -32,6 +32,10 @@ fn prepared_exact_rectangle_queries_match_known_locations() {
     let line_q = prepared_q_topology(&line, frame);
     let seam_q = prepared_q_topology(&seam, frame);
     let polar_q = prepared_q_topology(&polar, frame);
+    let polar_and_site =
+        Shape::geometry_collection(vec![polar, Shape::Point(Point::new_raw_xy(180.0, 83.0))])
+            .unwrap();
+    let polar_and_site_q = prepared_q_topology(&polar_and_site, frame);
     for (name, topology, bounds, expected) in [
         (
             "interior",
@@ -93,6 +97,26 @@ fn prepared_exact_rectangle_queries_match_known_locations() {
             Bounds::new_raw(0.0, 81.0, 1.0, 82.0),
             ExactGeographicRectangleLocation::Interior,
         ),
+        // A seam edge below the pole is an ordinary closed edge. A pole
+        // gauge alone misses it, but a separate site on either bank counts.
+        (
+            "polar exterior at west seam",
+            &polar_q,
+            Bounds::new_raw(-180.0, 81.0, -179.0, 85.0),
+            ExactGeographicRectangleLocation::Outside,
+        ),
+        (
+            "opposite bank site at west seam",
+            &polar_and_site_q,
+            Bounds::new_raw(-180.0, 81.0, -179.0, 85.0),
+            ExactGeographicRectangleLocation::Boundary,
+        ),
+        (
+            "same bank site at east seam",
+            &polar_and_site_q,
+            Bounds::new_raw(179.0, 81.0, 180.0, 85.0),
+            ExactGeographicRectangleLocation::Boundary,
+        ),
     ] {
         assert_eq!(
             topology.classify_rectangle(bounds).unwrap(),
@@ -142,9 +166,9 @@ fn prepared_rectangle_refinement_declines_an_adjacent_float_midpoint() {
     );
 }
 #[rstest::rstest]
-#[case::bounds_new_raw_180_0_81_0_179_0_85_0(Bounds::new_raw(-180.0, 81.0, -179.0, 85.0))]
-#[case::bounds_new_raw_0_0_85_0_10_0_90_0(Bounds::new_raw(0.0, 85.0, 10.0, 90.0))]
-#[case::bounds_new_raw_180_0_1_0_180_0_1_0(Bounds::new_raw(-180.0, -1.0, 180.0, 1.0))]
+#[case::crosses_seam(Bounds::new_raw(-181.0, 81.0, -179.0, 85.0))]
+#[case::touches_pole(Bounds::new_raw(0.0, 85.0, 10.0, 90.0))]
+#[case::full_turn(Bounds::new_raw(-180.0, -1.0, 180.0, 1.0))]
 fn prepared_rectangle_refinement_declines_geographic_singularities(#[case] bounds: Bounds) {
     let source = Shape::Polygon(polygon(&[
         [-10.0, 80.0],

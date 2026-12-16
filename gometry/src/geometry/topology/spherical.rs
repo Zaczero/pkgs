@@ -34,6 +34,7 @@ pub(in crate::geometry) use retained_source::{
     OriginalWindowSite, RetainedSphericalSource, SphericalCarrierBounds, SphericalCarrierStation,
     SphericalWindowContact,
 };
+pub(crate) use retained_source::{SphericalRectangleQuery, SphericalRectangleSource};
 mod scores;
 mod selected_complex;
 mod subdivision;

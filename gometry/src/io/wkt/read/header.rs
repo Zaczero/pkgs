@@ -134,11 +134,12 @@ pub(super) fn parse_wkt_header(
             Ok(position) => IoError::parse_at(ParseFormat::Wkt, position, message),
             Err(error) => error,
         };
+    let text = source.trim_start();
     let leading_whitespace = source
         .len()
-        .checked_sub(source.trim_start().len())
+        .checked_sub(text.len())
         .ok_or_else(|| header_error(0, "WKT input position overflow".into()))?;
-    let text = source.trim();
+    let text = text.trim_end();
     let keyword_len = text
         .find(|ch: char| !ch.is_ascii_alphabetic())
         .unwrap_or(text.len());

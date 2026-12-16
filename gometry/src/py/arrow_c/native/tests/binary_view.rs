@@ -84,7 +84,7 @@ fn binary_view_selected_fragment_does_not_retain_unreferenced_size_entries() {
         ptr::null_mut(),
     );
     try_with_stack_layout(&mut array, ArrowFormat::BinaryView, 0, |layout| {
-        let owned = snapshot_native_buffers(layout)?;
+        let (owned, _) = snapshot_native_buffers(layout)?;
         assert!(matches!(
             owned.get(data_index + 2),
             Some(OwnedBuffer::Bytes(bytes)) if bytes.as_slice() == &data[..]
@@ -204,7 +204,7 @@ fn binary_view_present_descriptor_snapshots_selected_payload() {
     ];
     let mut array = stack_array(1, 0, 0, 4, 0, buffers.as_ptr(), ptr::null_mut());
     try_with_stack_layout(&mut array, ArrowFormat::BinaryView, 0, |layout| {
-        let owned = snapshot_native_buffers(layout)?;
+        let (owned, _) = snapshot_native_buffers(layout)?;
         let Some(OwnedBuffer::Bytes(payload)) = owned.get(2) else {
             panic!("selected payload slot was not retained");
         };
@@ -236,7 +236,7 @@ fn binary_view_rebases_nonzero_selected_payload_origin() {
     ];
     let mut array = stack_array(1, 0, 0, 4, 0, buffers.as_ptr(), ptr::null_mut());
     try_with_stack_layout(&mut array, ArrowFormat::BinaryView, 0, |layout| {
-        let owned = snapshot_native_buffers(layout)?;
+        let (owned, _) = snapshot_native_buffers(layout)?;
         let view = owned
             .get(1)
             .and_then(|buffer| match buffer {

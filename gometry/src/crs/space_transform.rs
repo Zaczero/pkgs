@@ -21,11 +21,23 @@ use crate::geometry::storage::{
 pub(crate) enum SourceCoordinateSheet {
     /// Cartesian coordinates, including literal geographic Planar travel.
     Literal,
-    /// Physical geographic points on a fixed executor's periodic source sheet.
+    /// Physical geographic points on a periodic source sheet.
     Geographic(crate::geographic::GeographicFrame),
 }
 
 impl SourceCoordinateSheet {
+    /// Isolated sites and spherical arc endpoints denote physical locations,
+    /// even when the selected operation itself does no longitude wrapping.
+    pub(crate) const fn for_sites(domain: crate::geometry::TopologyDomain) -> Self {
+        use crate::geometry::TopologyDomain;
+        match domain {
+            TopologyDomain::Cartesian => Self::Literal,
+            TopologyDomain::Chart(frame) | TopologyDomain::Spherical(frame) => {
+                Self::Geographic(frame)
+            },
+        }
+    }
+
     /// Preserve literal coordinates or choose a physical alias before execution.
     pub(crate) fn longitude(self, longitude: f64) -> Result<f64> {
         match self {
@@ -106,9 +118,9 @@ pub(crate) use stages::{
     CoordinateBoxDomain, CoordinateBoxImage, CoordinateChartAffine, CoordinateDomainRelation,
     CoordinateDomainRequirement, CoordinateGeographicBoxRegularity, CoordinateMapDomain,
     CoordinateMapUse, CoordinateNormalArc, CoordinateSurfaceRegularity, FixedCoordinateAffine,
-    ForwardGridCell, ForwardGridPartition, GridSubdivision, NativeInputAxis, NativeInputProduct,
-    ObservedCoordinateBranch, RawCoordinateSample, SourceNominationCell, WorkingGridCell,
-    binary64_cell,
+    ForwardGridCell, ForwardGridPartition, GridSubdivision, InverseDomain, NativeInputAxis,
+    NativeInputProduct, ObservedCoordinateBranch, RawCoordinateSample, SourceNominationCell,
+    WorkingGridCell, binary64_cell,
 };
 
 impl SpaceCoordinateTransform {
@@ -129,11 +141,8 @@ impl SpaceCoordinateTransform {
 
     /// Source model and selected executor jointly determine point sheet spelling.
     pub(crate) fn source_coordinate_sheet(&self) -> SourceCoordinateSheet {
-        if self.is_raw_web_mercator_forward()
-            && let crate::geometry::TopologyDomain::Chart(frame)
-            | crate::geometry::TopologyDomain::Spherical(frame) = self.source_domain()
-        {
-            SourceCoordinateSheet::Geographic(frame)
+        if self.is_raw_web_mercator_forward() {
+            SourceCoordinateSheet::for_sites(self.source_domain())
         } else {
             SourceCoordinateSheet::Literal
         }
@@ -518,13 +527,16 @@ impl SpaceCoordinateTransform {
         &self,
         source: &ArrayRows,
     ) -> crate::error::BatchResult<ArrayRows> {
-        self.with_request_rows(|request| self.transform_vertices_rows_in_request(source, request))
+        self.with_request_rows(|request| {
+            request.transform_vertices_rows(source, self.source_coordinate_sheet())
+        })
     }
 
     fn transform_vertices_rows_in_request(
         &self,
         source: &ArrayRows,
         request: &SpaceCoordinateRequest<'_>,
+        sheet: SourceCoordinateSheet,
     ) -> crate::error::BatchResult<ArrayRows> {
         use crate::error::BatchError;
         use crate::geometry::storage::packed_columns::{
@@ -537,16 +549,14 @@ impl SpaceCoordinateTransform {
                 if let LogicalRow::Present { logical, row } = row
                     && let Err(error) = self.admit_source_axes(row)
                 {
-                    Self::check_vertex_prefix(source, logical, request)?;
+                    Self::check_vertex_prefix(source, logical, request, sheet)?;
                     return Err(row_error(logical, error));
                 }
             }
         }
-        let coordinate_identity = self
-            .operation
-            .as_ref()
-            .is_none_or(TransformPlan::is_identity);
-        let mapped = if coordinate_identity {
+        let literal_identity =
+            self.is_coordinate_identity() && matches!(sheet, SourceCoordinateSheet::Literal);
+        let mapped = if literal_identity {
             let coordinate_failure = self
                 .operation
                 .as_ref()
@@ -577,7 +587,7 @@ impl SpaceCoordinateTransform {
             let output = match map_selected_vertices(
                 columns,
                 |x, y, zt| request.execute_vertex_columns(x, y, zt),
-                self.source_coordinate_sheet(),
+                sheet,
             ) {
                 Ok(output) => output,
                 Err(failure) => {
@@ -585,7 +595,7 @@ impl SpaceCoordinateTransform {
                         // Bulk coordinate execution can encounter a later bad
                         // coordinate before target admission visits an earlier
                         // row. Revisit only that successful prefix on failure.
-                        Self::check_vertex_prefix(source, *failed, request)?;
+                        Self::check_vertex_prefix(source, *failed, request, sheet)?;
                     }
                     return Err(failure);
                 },
@@ -624,7 +634,7 @@ impl SpaceCoordinateTransform {
                 shapes.push(match row {
                     LogicalRow::Missing { .. } => ArrayRows::missing_placeholder(),
                     LogicalRow::Present { logical, row } => row
-                        .with_shape(|shape| request.transform_vertices(shape))
+                        .with_shape(|shape| request.transform_vertices_on_sheet(shape, sheet))
                         .and_then(std::convert::identity)
                         .map_err(|error| row_error(logical, error))?,
                 });
@@ -652,10 +662,11 @@ impl SpaceCoordinateTransform {
         source: &ArrayRows,
         end: usize,
         request: &SpaceCoordinateRequest<'_>,
+        sheet: SourceCoordinateSheet,
     ) -> crate::error::BatchResult<()> {
         for row in source.logical_rows().take(end) {
             if let LogicalRow::Present { logical, row } = row {
-                row.with_shape(|shape| request.transform_vertices(shape))
+                row.with_shape(|shape| request.transform_vertices_on_sheet(shape, sheet))
                     .and_then(std::convert::identity)
                     .map_err(|error| crate::error::BatchError::Row {
                         row: logical,

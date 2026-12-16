@@ -23,6 +23,57 @@ fn stored_query_axis_order_preserves_topological_identity() {
 }
 
 #[test]
+fn exact_orientation_preserves_extreme_and_subnormal_sides() {
+    let tiny = f64::from_bits(1);
+    let point = [
+        ExactDyadic::zero(),
+        ExactDyadic::from_f64(tiny),
+        ExactDyadic::one(),
+    ];
+    let probe = ExactProbe::new(&point);
+    let query = probe.source_query().unwrap();
+    // Both coordinates are representable, but subtracting the endpoints overflows.
+    let left = XY::new(-f64::MAX, 0.0);
+    let right = XY::new(f64::MAX, 0.0);
+    assert_eq!(query.orientation(left, right).unwrap(), ExactSign::Positive);
+
+    // This point rounds onto the edge. Its lower bracket is not the answer.
+    let half = [
+        ExactDyadic::zero(),
+        ExactDyadic::from_f64(tiny),
+        ExactDyadic::from_f64(2.0),
+    ];
+    let probe = ExactProbe::new(&half);
+    let query = probe.source_query().unwrap();
+    assert_eq!(query.orientation(right, left).unwrap(), ExactSign::Negative);
+}
+
+#[test]
+fn exact_orientation_resolves_straddling_corners_before_offsets() {
+    // The box around (1/3, 1/3) straddles the diagonal. Only the exact base
+    // point is collinear; an infinitesimal offset then decides the side.
+    let point = [-1.0, -1.0, -3.0].map(ExactDyadic::from_f64);
+    let probe = ExactProbe::new(&point);
+    let query = probe.source_query().unwrap();
+    let a = XY::new(0.0, 0.0);
+    let b = XY::new(1.0, 1.0);
+    let up = [ExactDyadic::zero(), ExactDyadic::one()];
+    assert_eq!(query.orientation(a, b).unwrap(), ExactSign::Zero);
+    assert_eq!(
+        query.offset(&up).orientation(a, b).unwrap(),
+        ExactSign::Positive
+    );
+    assert_eq!(
+        query.offset(&up).orientation(b, a).unwrap(),
+        ExactSign::Negative
+    );
+
+    let c = XY::new(0.0, 1.0);
+    assert_eq!(query.orientation(c, a).unwrap(), ExactSign::Positive);
+    assert_eq!(query.orientation(a, c).unwrap(), ExactSign::Negative);
+}
+
+#[test]
 fn exact_query_index_keys_use_the_tight_bracket_and_offset_side() {
     let third = 1.0_f64 / 3.0;
     let subnormal = f64::from_bits(1);

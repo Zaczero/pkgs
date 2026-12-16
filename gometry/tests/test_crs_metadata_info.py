@@ -1374,3 +1374,36 @@ def test_crs_authorities_cached_and_isolated() -> None:
     assert gm.crs_authorities() == cold
     gm.crs_clear_cache()
     assert gm.crs_authorities() == cold
+
+
+def test_crs_dimension_conversion_name() -> None:
+    label = 'Łódź "survey", height'
+    for convert, code in (
+        (gm.CRS(4326).to_3d, 4979),
+        (gm.CRS(4979).to_2d, 4326),
+        (gm.CRS(7405).to_2d, 27700),
+        (gm.CRS(7912).to_3d, 7912),
+        (gm.CRS(3857).to_3d, None),
+        (
+            gm.CRS('+proj=longlat +ellps=clrk66 +towgs84=-8,160,176 +type=crs').to_2d,
+            None,
+        ),
+    ):
+        default = convert()
+        named = convert(name=label)
+        assert named.name == label
+        assert named.to_epsg() == code
+        assert named.same_as(default, mode='equivalent')
+        assert not named.same_as(default, mode='exact')
+        assert gm.CRS(named.to_wkt()).name == label
+        assert gm.CRS(named.to_projjson()).name == label
+        expected = json.loads(default.to_projjson())
+        if expected['type'] == 'BoundCRS':
+            expected['source_crs']['name'] = label
+        else:
+            expected['name'] = label
+        assert json.loads(named.to_projjson()) == expected
+        assert convert().same_as(default, mode='exact')
+
+    with pytest.raises(gm.CRSError, match='name'):
+        gm.CRS(4326).to_3d(name='Survey (deprecated)')

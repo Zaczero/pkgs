@@ -1,11 +1,9 @@
 """Flat point-code APIs: plus codes (Open Location Code) and OSM shortlinks.
 
 Oracle values are hardcoded from Google's canonical OLC test CSVs
-(``test_data/{encoding,decoding,shortCodeTests,validityTests}.csv``); the
-kernel was swept against all of them at port time (decoding/short/validity
-100%; encoding matches the reference implementation exactly — the CSV's
-float-edge rows are defined by its integer columns, which the reference
-itself fails from degrees).
+(``test_data/{encoding,decoding,shortCodeTests,validityTests}.csv``).
+At decimal cell edges use the CSV codes, not a floating-point implementation
+that can round into a neighboring cell when scaling degrees.
 """
 
 import math
@@ -69,11 +67,38 @@ def test_pluscode_encodes_canonical_vectors() -> None:
         gm.pluscode_encode(0, 0, length=16)
 
 
+def test_pluscode_planar_cell_keeps_eastern_edge() -> None:
+    east, west = gm.pluscode_polygon(['6VGX0000+', '62G20000+'])
+    assert east is not None and west is not None
+    assert east.bounds == (179.0, 0.0, 180.0, 1.0)
+    assert west.bounds == (-180.0, 0.0, -179.0, 1.0)
+    assert gm.pluscode_polygon('6VGX2X2X+2X').bounds == (179.999875, 0, 180, 0.000125)
+
+
+def test_pluscode_decimal_grid_owns_its_lower_boundary() -> None:
+    assert gm.pluscode_encode(-1e-14, 0) == '6CGX2X2X+2X'
+    assert gm.pluscode_encode(-70.061, -55.574, length=12) == '37PFCWGQ+CJ22'
+    assert gm.pluscode_encode(129.7, 40.6, length=8) == '8QGFJP22+'
+    west = gm.pluscode_encode(math.nextafter(129.7, -math.inf), 40.6, length=8)
+    assert gm.pluscode_polygon(west).bounds[2] == 129.7
+    full = gm.pluscode_encode(-82.5, 76.1, length=15)
+    assert full == 'C68V4G22+2222222'
+    short = gm.pluscode_shorten(full, -82.5, 76.1)
+    assert gm.pluscode_recover(short, -82.5, 76.1) == full
+    assert (
+        gm.pluscode_polygon(full).bounds[:2]
+        == gm.pluscode_polygon('C68V4G22+').bounds[:2]
+        == (-82.5, 76.1)
+    )
+
+
 def test_pluscode_validates_the_specified_full_code_length() -> None:
     """Open Location Code allows at most 15 digits: https://github.com/google/open-location-code/blob/main/Documentation/Specification/specification.md."""
     assert gm.pluscode_polygon('849VGJQF+VX7QR3J').geometry_type == 'Polygon'
     with pytest.raises(gm.ParseError, match='full plus code'):
         gm.pluscode_polygon('849VGJQF+VX7QR3J2')
+    with pytest.raises(gm.ParseError, match='short plus code'):
+        gm.pluscode_recover('22+22222223', -82.5, 76.1)
     # Padding fills the prefix through the separator but does not count as code digits.
     assert gm.pluscode_polygon('6GCR0000+').geometry_type == 'Polygon'
 

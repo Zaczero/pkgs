@@ -1254,8 +1254,68 @@ pub(crate) fn point_distance_scaled(left: XY, right: XY, scale: f64) -> Result<f
     Ok(distance * scale)
 }
 
-pub(crate) fn points_dwithin_scaled(left: XY, right: XY, cutoff: f64, scale: f64) -> Result<bool> {
+/// Last native magnitude whose *published* scaled distance is within the
+/// cutoff. A rounded division alone can miss an attained radius or include
+/// the next larger distance. Non-normal native limits remain on the exact
+/// source-ratio path; positive infinity keeps its all-present semantics.
+pub(crate) fn planar_native_limit(cutoff: f64, scale: f64) -> f64 {
+    debug_assert!(scale.is_finite() && scale > 0.0);
+    if cutoff <= 0.0 || scale.to_bits() == 1.0_f64.to_bits() {
+        return cutoff;
+    }
     let native = cutoff / scale;
+    if !native.is_normal() {
+        return native;
+    }
+    if native * scale > cutoff {
+        return native.next_down();
+    }
+    let next = native.next_up();
+    if next * scale > cutoff {
+        return native;
+    }
+    // Normal outputs have at most one more admitted neighbor. A subnormal
+    // output can cover many native values; bisect that plateau in bit order.
+    if next.next_up() * scale > cutoff {
+        return next;
+    }
+    // Only positive finite numbers enter this bracket, so unsigned bits
+    // increase with value. Each midpoint strictly shrinks a non-unit gap.
+    let mut lo = next.to_bits();
+    let mut hi = f64::INFINITY.to_bits();
+    while hi.abs_diff(lo) > 1 {
+        let mid = lo.midpoint(hi);
+        if f64::from_bits(mid) * scale <= cutoff {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    f64::from_bits(lo)
+}
+
+/// Last squared measurement whose rounded square root is at most `radius`.
+/// Squaring a returned radius can round down past the originating square.
+/// Test the actual inverse rather than accepting a tolerance around the cut.
+/// Non-normal squares signal the existing distance-space fallback.
+pub(crate) fn planar_squared_limit(radius: f64) -> f64 {
+    if radius <= 0.0 {
+        return 0.0; // No usable square; zero requires exact contact.
+    }
+    let squared = radius * radius;
+    // At most the next square can qualify. For radius = m * 2^e, 1 <= m < 2,
+    // squaring its upper rounding midpoint advances m ulps of the exact
+    // square (m/2 when m² >= 2), plus at most 2^-54 ulp. Even allowing half
+    // an ulp for rounding the product, this is strictly less than two steps.
+    if squared.is_normal() && squared.next_up().sqrt() <= radius {
+        squared.next_up()
+    } else {
+        squared
+    }
+}
+
+pub(crate) fn points_dwithin_scaled(left: XY, right: XY, cutoff: f64, scale: f64) -> Result<bool> {
+    let native = planar_native_limit(cutoff, scale);
     if cutoff.is_finite() && !native.is_normal() {
         return point_pair_distance_key(left, right).within_scaled_distance(cutoff, scale);
     }
@@ -1309,39 +1369,14 @@ pub(crate) fn point_distance_squared(left: impl Into<XY>, right: impl Into<XY>) 
     })
 }
 
-/// Planar dwithin in distance space when squared space collapses.
-/// Ordinary mid-range pairs keep the squared compare (bit-stable at the
-/// boundary for honest squares); tiny separations and tiny limits use
-/// [`point_distance`] so `dwithin(a,b,0)` is false for distinct points and
-/// `dwithin(a,b,5e-201)` is false when distance is 1e-200.
+/// Compare the same rounded distance returned by `distance`, except that
+/// a hard zero requires identical coordinates, not rounded underflow.
 pub(crate) fn points_dwithin(left: impl Into<XY>, right: impl Into<XY>, limit: f64) -> bool {
     let (left, right) = (left.into(), right.into());
-    if !limit.is_finite() {
-        // +inf admits everything finite; NaN / -inf never.
-        return limit == f64::INFINITY;
-    }
-    if limit < 0.0 {
-        return false;
-    }
-    let dx = left.x - right.x;
-    let dy = left.y - right.y;
-    if dx == 0.0 && dy == 0.0 {
-        return true;
-    }
     if limit == 0.0 {
-        // Distinct points are never within a hard zero radius.
-        return false;
+        return same_point(left, right);
     }
-    let d2 = dx * dx + dy * dy;
-    let lim2 = limit * limit;
-    // Both sides of the compare must be trustworthy normals — a false-zero
-    // or positive-subnormal d²/limit² would quantize the boundary (e.g.
-    // d=2.2e-162, limit=1.6e-162 wrongly returns true via subnormal squares).
-    if d2.is_normal() && lim2.is_normal() {
-        d2 <= lim2
-    } else {
-        point_distance(left, right) <= limit
-    }
+    point_distance(left, right) <= limit
 }
 
 #[cfg(test)]

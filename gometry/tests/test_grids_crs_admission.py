@@ -448,6 +448,31 @@ def _nad27_world_band(space: gm.Space) -> gm.Polygon:
     )
 
 
+def test_h3_spherical_overlap_budget_counts_contacts_not_endpoint_keys() -> None:
+    # A Class III arc midpoint and the center on its published polygon's side.
+    # The first endpoint's point key names the other side. NAD83 selects a
+    # nonidentity operation even though these coordinates remain unchanged.
+    source = gm.LineString(
+        [
+            (0.5172308918727361, 0.8269979500342317),
+            (0.8038377957977171, 1.239443328351379),
+        ],
+        space=gm.Space(crs=4269, model='spherical'),
+    )
+    image = source.to_space(gm.Space(crs='OGC:CRS84', model='spherical'))
+    expected = ['837541fffffffff']
+    assert not gm.intersects(image, gm.H3Cell('83754efffffffff').polygon)
+    assert gm.h3_cover(source, 3, max_cells=None).token == expected
+    assert gm.h3_cover(source, 3, max_cells=1).token == expected
+
+    rows = gm.GeometryArray([source, None, source])
+    groups = gm.h3_cover(rows, 3, max_cells=2)
+    assert groups[0].token == groups[2].token == expected
+    assert groups[1] is None
+    with pytest.raises(gm.ResourceLimitError, match='max_cells'):
+        gm.h3_cover(rows, 3, max_cells=1)
+
+
 def test_grid_cover_budget_precedes_later_source_error_after_prefix_publication() -> (
     None
 ):

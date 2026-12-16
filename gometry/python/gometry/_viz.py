@@ -5,16 +5,29 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeAlias, overload
 
-from gometry._lib import Geometry, GeometryArray, GeometryError, Space
+from gometry._lib import (
+    CellArray,
+    GeohashCell,
+    Geometry,
+    GeometryArray,
+    GeometryError,
+    H3Cell,
+    S2Cell,
+    Space,
+    Tile,
+    _FeaturePropertyColumn,
+)
 from gometry._optional import missing_optional_dependency
-from gometry._types import mapping_as_dict
+from gometry._types import Features, mapping_as_dict
 
 # Runtime annotation resolution supplies the installed optional namespaces.
 if TYPE_CHECKING:
     import pyarrow as pa
     from lonboard import Map
+
+_MapCell: TypeAlias = H3Cell | S2Cell | GeohashCell | Tile
 
 _LONBOARD_INSTALL = "install the 'gometry[viz]' extra"
 _lonboard_available: bool | None = None
@@ -101,9 +114,20 @@ def _attribute_table(
     if attributes is None:
         return None
     import numpy as np
-    from arro3.core import Array, ChunkedArray, Table
+    from arro3.core import Array, ChunkedArray, DataType, Table, dictionary_dictionary
 
+    from gometry._feature_columns import arro3_property_column, map_attribute
     from gometry._lib import _ArrowColumn
+
+    def hover_values(column: ChunkedArray) -> ChunkedArray:
+        # Lonboard rechunks before display. Combining distinct dictionaries
+        # can overflow their index type, and its Parquet transport cannot
+        # encode null labels. Decode to the actual Arrow label type first.
+        if DataType.is_dictionary(column.type) and column.num_chunks:
+            labels = dictionary_dictionary(column.chunk(0))
+            if column.num_chunks > 1 or labels.null_count:
+                return column.cast(labels.type)
+        return column
 
     if isinstance(attributes, Mapping) or callable(getattr(attributes, 'keys', None)):
         # Accept keys()-only mappings and reject repeated keys.
@@ -122,34 +146,33 @@ def _attribute_table(
             if not isinstance(name, str):
                 raise TypeError('attribute column names must be strings')
             array: Array | ChunkedArray
+            values = map_attribute(name, values)
             if isinstance(values, _ArrowColumn):
-                if values._indices() is not None:
-                    values = values._materialize()
                 array = ChunkedArray([
                     Array.from_arrow(chunk) for chunk in values._chunks()
                 ])
             elif hasattr(values, '__arrow_c_array__') or hasattr(
                 values, '__arrow_c_stream__'
             ):
-                array = Array.from_arrow(values)
+                array = ChunkedArray.from_arrow(values)
             else:
-                column = (
-                    np.asarray(values)
-                    if isinstance(values, np.ndarray)
-                    else np.asarray(list(itertools.islice(values, row_count + 1)))
-                )
-                if column.ndim != 1:
-                    raise TypeError('attribute columns must be one-dimensional')
-                array = (
-                    _object_attribute_array(column)
-                    if column.dtype.kind == 'O'
-                    else Array.from_numpy(column)
-                )
+                # Inferring with np.asarray first can turn True into 1 or round
+                # an integer before the Arrow exporter ever sees the value.
+                if not isinstance(values, np.ndarray):
+                    values = list(itertools.islice(values, row_count + 1))
+                array = arro3_property_column(name, values)
+            # Table.from_arrays requires identical batch boundaries.
+            if isinstance(array, ChunkedArray):
+                array = hover_values(array).combine_chunks()
             names.append(name)
             arrays.append(array)
         table = Table.from_arrays(arrays, names=names)
     elif hasattr(attributes, '__arrow_c_stream__'):
         table = Table.from_arrow(attributes)
+        for i, column in enumerate(table.columns):
+            decoded = hover_values(column)
+            if decoded is not column:
+                table = table.set_column(i, table.column_names[i], decoded)
     else:
         raise TypeError(
             'attributes must be an Arrow table, mapping of columns, or None'
@@ -165,58 +188,22 @@ def _attribute_table(
     return table
 
 
-def _object_attribute_array(values: Any) -> Any:
-    import numpy as np
-    from arro3.core import Array, DataType
-
-    kind = None
-    minimum = 0
-    maximum = 0
-    for value in values:
-        if value is None:
-            continue
-        if isinstance(value, np.generic):
-            value = value.item()
-        current = type(value)
-        if current not in (bool, int, float, str, bytes) or (
-            kind is not None and current is not kind
-        ):
-            raise TypeError('attribute values must have a compatible Arrow scalar type')
-        kind = current
-        if current is int:
-            minimum = min(minimum, value)
-            maximum = max(maximum, value)
-    if kind is None:
-        data_type = DataType.null()
-    elif kind is int:
-        if minimum < -(1 << 63) or maximum > (1 << 64) - 1:
-            raise OverflowError('integer attribute is outside the Arrow integer range')
-        if minimum < 0 and maximum > (1 << 63) - 1:
-            raise OverflowError('integer attributes do not fit one Arrow integer type')
-        data_type = DataType.uint64() if maximum > (1 << 63) - 1 else DataType.int64()
-    else:
-        data_type = {
-            bool: DataType.bool,
-            float: DataType.float64,
-            str: DataType.string,
-            bytes: DataType.binary,
-        }[kind]()
-    return Array(values, type=data_type)
-
-
 def _lonboard_data(
     arr: GeometryArray[Geometry | None],
     attributes: Any | None,
     geometry_name: str = 'geometry',
 ) -> Any:
-    if attributes is None:
+    if attributes is None and geometry_name == 'geometry':
         return arr
-    from arro3.core import Array
+    from arro3.core import Array, Table
 
     # Import the native GeoArrow capsule directly.  `GeometryArray.to_arrow()`
     # intentionally materializes a PyArrow object and therefore belongs to the
     # `arrow` extra; visualization needs only lonboard's own arro3 dependency.
-    return attributes.add_column(0, geometry_name, Array.from_arrow(arr))
+    column = Array.from_arrow(arr)
+    if attributes is None:
+        return Table.from_arrays([column], names=[geometry_name])
+    return attributes.add_column(0, geometry_name, column)
 
 
 def _viz_kwargs(kwargs: Mapping[str, Any]) -> dict[str, Any]:
@@ -241,10 +228,34 @@ def _lonboard_viz(
     return lonboard.viz(_lonboard_data(arr, attributes, geometry_name), **configured)
 
 
+@overload
 def explore(
-    values: Any,
+    values: Features,
+    *,
+    attributes: None = None,
+    geometry: str | None = None,
+    id_column: str | None = None,
+    **kwargs: Any,
+) -> Map: ...
+
+
+@overload
+def explore(
+    values: Geometry | GeometryArray[Geometry | None] | _MapCell | CellArray,
     *,
     attributes: pa.Table | Mapping[str, Any] | None = None,
+    geometry: str | None = None,
+    id_column: None = None,
+    **kwargs: Any,
+) -> Map: ...
+
+
+def explore(
+    values: Geometry | GeometryArray[Geometry | None] | _MapCell | CellArray | Features,
+    *,
+    attributes: pa.Table | Mapping[str, Any] | None = None,
+    geometry: str | None = None,
+    id_column: str | None = None,
     **kwargs: Any,
 ) -> Map:
     """Build an interactive lonboard map from geometries, cells, or aligned features.
@@ -260,6 +271,12 @@ def explore(
     attributes : Arrow table or mapping, optional
         Aligned feature columns carried into lonboard. Feature collections
         already own their attributes and do not accept this argument.
+    geometry : str or None, optional
+        Output geometry column name. Defaults to the imported name for
+        ``Features`` or ``'geometry'`` otherwise.
+    id_column : str or None, optional
+        Output name for the existing feature ID column. Use this when a
+        property would otherwise have the same name as the ID.
     kwargs : mapping, optional
         Keyword arguments forwarded to ``lonboard.viz``. The default map keeps
         points, lines, and polygons visually distinct and makes features
@@ -278,37 +295,30 @@ def explore(
     TypeError
         If ``values`` is not a ``Geometry``, ``GeometryArray``, ``Features``,
         grid cell, or ``CellArray``, or if ``attributes`` is supplied with
-        ``Features`` or has incompatible column values.
+        ``Features``, has incompatible column values or ``id_column`` is
+        supplied without ``Features``.
     GeometryError
         If the input is empty, CRS-free, lacks finite bounds, or has misaligned
-        or conflicting attribute columns.
+        or conflicting attribute columns, or has no ID column to rename.
     OverflowError
         If integer attribute values cannot fit a single Arrow integer type.
     """
-    from gometry._lib import (
-        CellArray,
-        GeohashCell,
-        GeometryError,
-        H3Cell,
-        S2Cell,
-        Tile,
-        _FeaturePropertyColumn,
-    )
-    from gometry._types import Features
-
-    geometry_name = 'geometry'
+    if geometry is not None and not isinstance(geometry, str):
+        raise TypeError('geometry must be a column name or None')
+    if id_column is not None and not isinstance(values, Features):
+        raise TypeError('id_column requires Features')
+    geometry_name = 'geometry' if geometry is None else geometry
     if isinstance(values, Features):
         if attributes is not None:
             raise TypeError('Features already contain attributes')
-        from gometry._feature_arrow import _property_columns
+        from gometry._feature_arrow import _export_columns
 
         arr = values.geometries
-        geometry_name = values._geometry_name
-        columns = _property_columns(values)
-        if values._id_column is not None:
-            if values._id_column in columns or values._id_column == geometry_name:
-                raise GeometryError('feature ID column conflicts with another column')
-            columns[values._id_column] = (
+        geometry_name, role_name, columns = _export_columns(
+            values, geometry=geometry, id_column=id_column, classify=False
+        )
+        if role_name is not None:
+            columns[role_name] = (
                 values.ids._snapshot(detach=False)
                 if isinstance(values.ids, _FeaturePropertyColumn)
                 else values.ids
@@ -320,7 +330,7 @@ def explore(
         arr = GeometryArray([values])
     elif isinstance(values, CellArray):
         arr = values.polygon
-    elif isinstance(values, (H3Cell, S2Cell, GeohashCell, Tile)):
+    elif isinstance(values, _MapCell):
         arr = GeometryArray([values.polygon])
     else:
         raise TypeError(

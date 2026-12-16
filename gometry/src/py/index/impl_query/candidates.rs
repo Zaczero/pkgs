@@ -132,7 +132,15 @@ impl PySpatialIndex {
             return;
         }
         if let Some(distance) = coordinate_distance {
-            let query_envelope = bounds_envelope(query_bounds.expand(distance));
+            // The measured gap is a rounded subtraction. Inverting it by
+            // addition can lose a boundary match when the operands cancel.
+            // Enclose the subtraction's rounding cell before refinement.
+            let expansion = if distance > 0.0 {
+                distance.next_up()
+            } else {
+                distance
+            };
+            let query_envelope = bounds_envelope(query_bounds.expand(expansion));
             self.collect_intersecting(&query_envelope, out);
             return;
         }
@@ -305,12 +313,11 @@ impl PySpatialIndex {
         // Pure envelope candidates (no distance, not geographic): the
         // element bounds are the whole answer, streamed straight off the
         // packed columns; mixed storage takes the row loop below.
-        let domain = self.domain()?;
-        let envelope_only = matches!(plan, PreparedIndexQuery::Candidates { .. })
-            && !domain.is_geographic()
-            && !plan.query_domain().needs_admission();
-        let geographic_envelopes =
-            matches!(plan, PreparedIndexQuery::Candidates { .. }) && domain.is_geographic();
+        // An unbound index has a Cartesian default, but an external query
+        // can still carry a wrapped geographic interval.
+        let geographic = self.domain()?.is_geographic() || plan.query_domain().needs_admission();
+        let candidates = matches!(plan, PreparedIndexQuery::Candidates { .. });
+        let envelope_only = candidates && !geographic;
         let row_count = array.len();
         let mut builder = CsrBuilder::<usize>::with_capacity(0, row_count);
         if envelope_only {
@@ -361,7 +368,7 @@ impl PySpatialIndex {
                     } {
                         self.envelope_candidates_append(bounds, ids);
                     }
-                } else if geographic_envelopes {
+                } else if candidates {
                     plan.query_domain().admit_row(row, None, Some(row_index))?;
                     let domain = plan.query_domain().topology(self)?;
                     row.try_with_shape(|shape| {

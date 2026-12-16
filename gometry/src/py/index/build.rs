@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use super::live_handles::LiveHandles;
 use crate::error::Result;
 use crate::geometry::{GeometryErrorKind, TopologyDomain, storage};
+use crate::py::functions::bulk_rows::consume_geometry_rows;
 use crate::py::index::{
     Bound, BoxedRows, GeometryArrayStorage, IndexEntry, IndexRows, PackedRowAddressing,
     PackedStore, PyAny, PyAnyMethods as _, PyGeometry, PyGeometryArray, PyResult, PySpatialIndex,
@@ -17,7 +18,7 @@ use crate::py::index::{
     geodesic_pruning_requires_full_scan, index_bounds, index_envelopes, index_geographic_frame,
 };
 use crate::py::space::declared_space;
-use crate::py::support::native_geometry_column;
+use crate::py::support::{FeaturePolicy, GeometryRow, geometry_source};
 
 pub(crate) fn spatial_index(
     items: Vec<PyGeometry>,
@@ -274,48 +275,43 @@ pub(crate) fn build_spatial_index(
         let declared = selected.cloned();
         return Ok(py.detach(|| spatial_index(vec![geometry.clone()], declared))?);
     }
-    if let Some(column) = native_geometry_column(values)? {
-        let array = column.array();
+    let source = geometry_source(values)?;
+    let values = source.as_ref().unwrap_or(values);
+    if let Some(array) = crate::exact_geometry_array(values) {
         bind_index_space(selected.cloned(), Some(array.frame.clone()))?;
         return Ok(py.detach(|| spatial_index_array(array))?);
     }
 
     let declared = bind_index_space(selected.cloned(), declared_space(values).cloned())?;
-    let raw_items = crate::collect_py_iter(values, Ok)?;
-    if raw_items.iter().all(|item| !item.is_none()) {
-        let items = crate::coerce_present_geometry_items(
-            raw_items.iter(),
-            true,
-            crate::io::LegacyGeoJsonCrsPolicy::Adopt(None),
-            declared.as_ref(),
-        )?;
-        return Ok(py.detach(move || spatial_index(items, declared))?);
-    }
-    let present = crate::coerce_present_geometry_items(
-        raw_items.iter().filter(|item| !item.is_none()),
-        true,
-        crate::io::LegacyGeoJsonCrsPolicy::Adopt(None),
+    let iter = values.try_iter()?;
+    let capacity = crate::optional_len(values)?.unwrap_or_default();
+    let (rows, metadata) = consume_geometry_rows(
+        py,
+        iter,
+        crate::is_concrete_batch(values)?.then_some(capacity),
+        FeaturePolicy::Project,
         declared.as_ref(),
+        (Vec::with_capacity(capacity), declared.clone()),
+        |(rows, metadata), _, geometry: GeometryRow| {
+            let frame = match &geometry {
+                GeometryRow::Present(item) => Some(&item.frame),
+                GeometryRow::Missing(frame) => frame.as_ref(),
+            };
+            if let Some(frame) = frame {
+                if let Some(space) = metadata {
+                    space.check_stored_identity(frame, "spatial index")?;
+                } else {
+                    *metadata = Some(frame.clone());
+                }
+            }
+            rows.push(match geometry {
+                GeometryRow::Present(item) => Some(item),
+                GeometryRow::Missing(_) => None,
+            });
+            Ok(())
+        },
     )?;
-    let missing: Vec<_> = raw_items
-        .iter()
-        .map(pyo3::types::PyAnyMethods::is_none)
-        .collect();
-    Ok(py.detach(move || {
-        let metadata = bind_index_space(declared, index_metadata(&present)?)?;
-        let mut present = present.into_iter();
-        let rows = missing
-            .into_iter()
-            .map(|missing| {
-                (!missing).then(|| {
-                    present
-                        .next()
-                        .expect("present rows match the admitted input mask")
-                })
-            })
-            .collect();
-        spatial_index_rows(rows, metadata)
-    })?)
+    Ok(py.detach(move || spatial_index_rows(rows, metadata))?)
 }
 
 fn spatial_index_array(array: &PyGeometryArray) -> Result<PySpatialIndex> {

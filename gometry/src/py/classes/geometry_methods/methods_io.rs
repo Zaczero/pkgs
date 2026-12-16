@@ -1,7 +1,5 @@
 use std::fmt::Write as _;
 
-use pyo3::types::{PyAnyMethods as _, PyDictMethods as _};
-
 use crate::boundary::coordinates::measure_shape;
 use crate::geometry::space::GeometryModel;
 use crate::py::classes::geometry_methods::{Bound, Py, PyAny, PyErr, PyGeometry, PyResult, Python};
@@ -121,12 +119,17 @@ impl PyGeometry {
     ///     streams are not supported; the writer leaves streams open.
     /// attributes : pyarrow.Table or mapping, optional
     ///     Single-row attribute columns written beside the geometry column.
+    /// geometry : str or None, optional
+    ///     Output column name (default ``'geometry'``). Choose a different
+    ///     name if an attribute already uses it.
     /// encoding : str, default "wkb"
     ///     ``'wkb'`` (portable default), ``'geoarrow'`` (separated coordinates),
     ///     or ``'geometry'`` (native Parquet GEOMETRY with GeoParquet 2.0
     ///     metadata, including M ordinates).
     /// kwargs : mapping, optional
     ///     Additional options forwarded to ``pyarrow.parquet.write_table``.
+    ///     The writer rejects ``store_schema=False`` because it drops metadata
+    ///     and ``flavor='spark'`` if it would rename fields referenced by metadata.
     ///
     /// Raises
     /// ------
@@ -144,25 +147,16 @@ impl PyGeometry {
     /// >>> gm.Point(1, 2, space=gm.Space(crs=4326)).to_geoparquet(path)
     /// >>> os.path.getsize(path) > 0
     /// True
-    #[pyo3(signature = (path, *, attributes = None, encoding = "wkb", **kwargs))]
+    #[pyo3(signature = (path, *, attributes = None, geometry = None, encoding = "wkb", **kwargs))]
     pub fn to_geoparquet(
         slf: &Bound<'_, Self>,
-        py: Python<'_>,
         path: &Bound<'_, PyAny>,
         attributes: Option<&Bound<'_, PyAny>>,
+        geometry: Option<&str>,
         encoding: &str,
         kwargs: Option<&Bound<'_, pyo3::types::PyDict>>,
     ) -> PyResult<()> {
-        let forwarded = match kwargs {
-            Some(existing) => existing.copy()?,
-            None => pyo3::types::PyDict::new(py),
-        };
-        forwarded.set_item("attributes", attributes)?;
-        forwarded.set_item("encoding", encoding)?;
-        py.import("gometry._geoparquet")?
-            .getattr("to_geoparquet")?
-            .call((slf, path), Some(&forwarded))?;
-        Ok(())
+        arrow::to_geoparquet(slf.as_any(), path, attributes, geometry, encoding, kwargs)
     }
 
     pub fn __arrow_c_schema__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {

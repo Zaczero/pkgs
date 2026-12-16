@@ -566,11 +566,14 @@ def test_libtiff_build_reports_uninitialized_source(tmp_path: Path) -> None:
     tracked = subprocess.check_output(['git', 'ls-files', '-z'], cwd=repo)
     for path in os.fsdecode(tracked).rstrip('\0').split('\0'):
         relative = Path(path)
-        if relative == LIBTIFF_GITLINK:
+        source = repo / relative
+        # The index still lists unstaged deletions. Mirror the working tree,
+        # including symlinks, without initializing the submodule.
+        if relative == LIBTIFF_GITLINK or not os.path.lexists(source):
             continue
         target = workspace / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(repo / relative, target, follow_symlinks=False)
+        shutil.copy2(source, target, follow_symlinks=False)
 
     result = subprocess.run(
         ['cargo', 'check', '--locked', '-p', 'gometry-libtiff-sys'],

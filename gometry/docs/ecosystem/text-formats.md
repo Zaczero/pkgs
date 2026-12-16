@@ -50,7 +50,8 @@ opt in.
 | --- | --- | --- | --- | --- |
 | [ISO WKB](#wkb-and-ewkb) / [WKT](#wkt-and-ewkt) | Not stored | Not stored; Planar unless declared on import | Not stored | Both preserved |
 | [EWKB](#wkb-and-ewkb) / [EWKT](#wkt-and-ewkt) | Integer SRID | Not stored; Planar unless declared on import | Not stored | Both preserved |
-| [GeoJSON](#geojson) / [`__geo_interface__`](#__geo_interface__) | WGS 84 lon/lat; no source CRS label | Planar | Not stored | Z preserved; M rejected |
+| [GeoJSON](#geojson) | WGS 84 lon/lat; no source CRS label | Planar | Not stored | Z preserved; M rejected |
+| [`__geo_interface__`](#__geo_interface__) | Not stored; literal coordinates | Planar | Not stored | Z preserved; M rejected |
 | [GeoArrow](arrow.md) | PROJJSON | Declared Planar or Spherical edges | gometry extension metadata | Both preserved |
 | [GeoParquet](arrow.md#geoparquet-durable-columnar-storage) | PROJJSON | Declared Planar or Spherical edges | Decimal year metadata | Z preserved; M requires `encoding='geometry'` |
 | [pandas](dataframes.md#pandas-geometry-storage) | Preserved | Preserved | Preserved | Both preserved |
@@ -173,10 +174,15 @@ packed GeoArrow layout.
 For database-local SRIDs, pass `srids={identifier: crs}` to
 [`from_wkb`][gometry.from_wkb] or [`from_wkt`][gometry.from_wkt] to resolve
 nonzero wire identifiers. A supplied mapping is the complete namespace; an
-unknown identifier fails instead of being interpreted as EPSG. `crs=` remains
-the fallback for payloads without an SRID. Readers resolve only identifiers in
-the payload; unrelated projected entries in the same catalog do not change a
-geography value.
+unknown identifier fails instead of being interpreted as EPSG. Readers resolve
+each identifier the first time it occurs in the column. Unrelated entries in
+the catalog do not change a geography value.
+
+If the same column mixes plain and tagged records, supply the common CRS
+with `crs=` or `space=`. A tag on one record never labels the others. Missing
+rows don't participate in this check. Omitting `space` lets the reader infer
+the CRS; `space=gm.Space()` asserts that there is **no** CRS and rejects a
+nonzero SRID.
 
 For a database interface that expects binary fields rather than a GeoArrow
 extension, [`to_wkb_column`][gometry.GeometryArray.to_wkb_column] returns an
@@ -249,10 +255,18 @@ Planar Space before export. Serialization does not reproject, densify, or cut
 the stored path. A CRS-free geometry is an explicit assumption that its
 coordinates already have OGC:CRS84 semantics. Output validates longitude in
 `[-180, 180]` and latitude in `[-90, 90]`, while preserving antimeridian-crossing
-segments as stored coordinate paths.
+segments as stored coordinate paths. Polygon output follows the right-hand
+rule: counterclockwise shells and clockwise holes.
+
+[`gm.from_geojson`][gometry.from_geojson] reads documents (text, bytes,
+mappings or batches of these), not native geometries or protocol providers.
+Pass `obj.__geo_interface__` explicitly only if you know the mapping represents
+RFC 7946 coordinates. For projected or pixel coordinates, use
+[`gm.from_geo_interface`](#__geo_interface__) instead. `gm.require` also
+applies GeoJSON validation to JSON text and bytes, but reads mappings literally.
 
 On read, the default `crs='OGC:CRS84'` and Planar model record these semantics;
-pass `crs=None` only when you intentionally want to discard CRS metadata.
+pass `crs=4326` for EPSG:4326, `crs=4979` for a 3D frame or `crs=None` only when you intentionally want to discard CRS metadata.
 
 An antimeridian-crossing Planar line remains one line with its original
 coordinates. No seam vertex is introduced. Z stays attached to the stored
@@ -299,60 +313,6 @@ except gm.InvalidGeometryError as e:
     epoch. For lossless M/epoch interchange, use gometry's
     GeoArrow extension metadata with gometry or an extension-aware consumer;
     standard GeoArrow metadata alone does not carry epoch.
-
-## `__geo_interface__`
-
-Use [`gm.from_geo_interface`][gometry.from_geo_interface] when an external
-object or a Python mapping contains **geometry coordinates in an existing
-coordinate plane**, rather than a GeoJSON document. The reader defaults to
-an unreferenced planar `Space()`. If you know the frame, supply a planar
-`space=`; this assigns the frame without reprojecting or changing the values.
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-site = {"type": "Point", "coordinates": (500_000, 5_800_000)}
-point = gm.from_geo_interface(site, space=gm.Space(crs=32632))
-print(point.to_wkt())
-```
-
-The reader takes one geometry, including a nested geometry collection, not
-text, bytes, feature records, or native gometry objects. Geometry type names
-are case-insensitive. Open polygon rings with at least three positions are
-closed by appending their first position; a ring already closed in XY must
-also close in Z, if present. Coordinates need not be WGS 84 longitude and
-latitude. A `bbox` does not affect the resulting geometry; a `crs` key, even
-on a collection member, is rejected rather than inferred or overwritten.
-Malformed geometry mappings raise `ParseError` with `format="geo_interface"`
-and a `path` locating the error within the mapping.
-
-Use [`gm.from_geojson`][gometry.from_geojson] instead to read the GeoJSON wire
-format or preserve feature properties and IDs. It also accepts Python
-mappings and `__geo_interface__` providers, but applies GeoJSON validation.
-Gometry's `__geo_interface__` **output** still follows the same restrictions
-as `to_geojson()`; importing projected coordinates does not make them
-writable as GeoJSON.
-
-```python exec="on" source="block" result="text"
-import gometry as gm
-
-p = gm.Point(21.0, 52.0, space=gm.Space(crs=4326))
-mapping = p.__geo_interface__
-print("mapping:", mapping)
-
-back = gm.from_geojson(mapping, crs=4326)
-feature = gm.from_geojson(
-    {"type": "Feature", "properties": {"name": "site"}, "geometry": mapping},
-    crs=4326,
-)
-print("round-trip:", back.to_wkt(), "| Feature:", feature.geometry.to_wkt())
-```
-
-GeoJSON is WGS 84 lon/lat by specification
-([RFC 7946](https://www.rfc-editor.org/info/rfc7946) / OGC:CRS84), so decoded
-geometry declares `OGC:CRS84` by default (matching GeoParquet); pass
-`crs=4326` for EPSG:4326, `crs=None` to opt out, or `crs=4979` for a
-WGS84-family 3D frame.
 
 A `FeatureCollection` decodes to [`Features`][gometry.Features] with aligned
 geometries, properties and IDs. A single Feature decodes to [`Feature`][gometry.Feature],
@@ -473,31 +433,84 @@ When constructing [`Features`][gometry.Features] directly, omitted or explicit
 empty mappings are wanted. Edits return replacement snapshots rather than
 changing an existing row.
 
+Use `gm.Features.from_rows(rows)` for native `Feature` rows. For separate
+columns, pass **geometries**, not feature records, to `gm.Features` or
+`gm.Features.from_columns`. One property mapping broadcasts across rows;
+IDs must be aligned. [`features.to_geojson()`][gometry.Features.to_geojson]
+writes a GeoJSON FeatureCollection. For projected data, transform the
+geometries to a WGS 84 Planar Space before writing.
+
+## `__geo_interface__`
+
+Use [`gm.from_geo_interface`][gometry.from_geo_interface] for one Python
+mapping or external provider whose coordinates should be read **as they are**.
+It returns a geometry, even for a Feature. Here the coordinates are metres
+in UTM zone 32N, not longitude and latitude:
+
+```python exec="on" source="block" result="text"
+import gometry as gm
+
+site = {
+    "type": "Feature",
+    "properties": {"name": "station"},
+    "geometry": {"type": "Point", "coordinates": (500_000, 5_800_000)},
+}
+point = gm.from_geo_interface(site, space=gm.Space(crs=32632))
+print(point.to_wkt())
+print(point.__geo_interface__["coordinates"])
+```
+
+`space=` assigns a planar frame without transforming coordinates. Omit it
+to adopt a named `crs` in the mapping, or get unreferenced coordinates if
+there is none. Labels must agree in meaning across the Feature, geometry,
+nested collection members and any supplied Space. An explicit `gm.Space()`
+means *unreferenced* and conflicts with a label.
+
+Type names are case-insensitive. Open polygon rings with at least three
+positions close by repeating the first position, including Z. A ring already
+closed in XY must also close in Z. A top-level Feature must have a non-null
+`geometry`; properties, ID, `bbox` and other annotations are ignored. This
+reader doesn't unpack FeatureCollections. Malformed geometry mappings raise
+`ParseError` with `format="geo_interface"` and a `path` locating the error.
+
+Pass **Shapely geometries directly** to `gm.from_geo_interface`, `gm.require`
+or `gm.GeometryArray` rows. Gometry reads EWKB to preserve axes (including
+M and empty Z geometries) and interprets nonzero SRIDs as EPSG codes.
+A raw mapping would interpret a third ordinate as Z. For database-local
+SRIDs use `gm.from_wkb(shapely.to_wkb(obj, include_srid=True), srids=catalog)`
+with your [SRID mapping](#the-database-boundary).
+
+### Rasterio masks
+
+With Rasterio installed and a georeferenced raster open as `src`, use the
+same transform when extracting and burning the mask. Rasterio can read
+gometry polygons directly:
+
+```python exec="off" title="partial: round-trip the mask of an open Rasterio dataset"
+import gometry as gm
+from rasterio.features import rasterize, shapes
+
+mask = src.dataset_mask()
+space = gm.Space(crs=src.crs.to_wkt())
+regions = shapes(mask, mask=mask != 0, transform=src.transform)
+rows = [(gm.from_geo_interface(g, space=space), int(v)) for g, v in regions]
+restored = rasterize(rows, out_shape=src.shape, transform=src.transform)
+```
+
+For pixel coordinates, omit both `transform` arguments and `space=`.
+
 ### `Features.__geo_interface__`
 
-`features.__geo_interface__` returns a fresh `FeatureCollection` with the
-record's geometries, properties, and IDs. Missing geometries and properties
-remain `null`, and rows without an ID omit `id`; encoding uses the same WGS 84,
-epoch, and M constraints as
-[`Features`][gometry.Features].
+`Geometry`, `GeometryArray`, `Feature` and `Features` expose literal Planar
+XY or XYZ coordinates with the original polygon winding. Both containers
+produce FeatureCollections. The mapping omits CRS and epoch; pass the frame
+separately. M, curves, Full, Chart or Spherical geometry and empties whose
+axes cannot be represented are rejected.
 
-[`Features.to_geojson()`][gometry.Features.to_geojson] assembles a
-`FeatureCollection` from separate geometry and metadata columns, with keyword-only
-`properties` (and optional `ids`). Its geometry members are JSON-ready. The mapping is
-suitable for `json.dumps` **only when every property value is JSON-serializable**
-(strings, numbers, bools, `None`, and nested lists/dicts of those) — arbitrary
-Python objects in `properties` raise `TypeError` at dump time.
-
-`to_geojson` writes WGS84 longitude/latitude and raises `CRSError` for
-geometry in another CRS. Transform it first with
-[`to_space(Space(crs=4326, model="planar"))`][gometry.Geometry.to_space].
-If the geometry has no CRS, the writer assumes its coordinates are already
-WGS84 longitude/latitude.
-
-Pass one mapping to broadcast shared metadata across every row (each feature gets
-an independent outer dictionary), or pass an aligned iterable of mappings/`None`.
-Omitting `properties` creates independent empty mappings. IDs are always aligned;
-scalar IDs never broadcast, avoiding accidental duplicate identifiers.
+`features.__geo_interface__` includes properties and IDs, which must be
+JSON-compatible. Missing geometries and properties remain `null`; rows
+without an ID omit `id`. Use `to_geojson()` instead for [GeoJSON](#geojson)
+output with WGS 84 bounds and standardized winding.
 
 ## Pickle, multiprocessing, and copies
 

@@ -142,6 +142,7 @@ const CLASSIC: i32 = 1;
 const PROJECTED: i32 = 2;
 const CARTESIAN: i32 = 3;
 pub(super) const RADIANS: i32 = 4;
+pub(super) const DEGREES: i32 = 5;
 pub(super) const WHATEVER: i32 = 0;
 
 /// Complete source XY with unprovided ancillary lanes, never fabricated Z/time.

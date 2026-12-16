@@ -47,10 +47,11 @@ impl PyCrs {
     /// Returns
     /// -------
     /// CrsOperationInfo
-    ///     The operation or a nested step's ``definition`` may be ``None`` when
-    ///     the selected default angular semantics cannot be represented
-    ///     faithfully by an executable PROJ string. Method, parameters, steps,
-    ///     grids, source, target, and epoch metadata remain available.
+    ///     ``definition`` is ``None`` for an unresolved operation or when a
+    ///     PROJ string would lose angular semantics. With ``force_over=True``
+    ///     this includes all nested steps. Use ``crs_transform`` with the
+    ///     same options to transform coordinates. If selection depends on
+    ///     location, supply ``at`` to inspect the operation used there.
     ///
     /// Raises
     /// ------
@@ -164,10 +165,11 @@ impl PyCrs {
     /// Returns
     /// -------
     /// list of CrsOperationInfo
-    ///     A candidate's or nested step's ``definition`` may be ``None`` when
-    ///     the selected default angular semantics cannot be represented
-    ///     faithfully by an executable PROJ string. Method, parameters, steps,
-    ///     grids, source, target, and epoch metadata remain available.
+    ///     ``definition`` is ``None`` for an unresolved operation or when a
+    ///     PROJ string would lose angular semantics. With ``force_over=True``
+    ///     this includes all nested steps. A single returned pipeline may
+    ///     still select among regional operations. Use ``operation`` with
+    ///     ``at`` to inspect the operation used at a particular point.
     ///
     /// Raises
     /// ------

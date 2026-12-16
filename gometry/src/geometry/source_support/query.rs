@@ -186,7 +186,35 @@ impl PointQuery for ExactQuery<'_> {
         compare_exact_axis(self.point, axis, value)
     }
 
+    #[expect(
+        clippy::float_cmp,
+        reason = "equal outward bounds certify an exactly representable coordinate"
+    )]
     fn orientation(self, start: XY, end: XY) -> Result<ExactSign> {
+        let (x0, x1) = self.x_bounds;
+        let (y0, y1) = self.y_bounds;
+        if [x0, x1, y0, y1, start.x, start.y, end.x, end.y]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            let sign = |x, y| stored_orientation_sign(start.x, start.y, end.x, end.y, x, y);
+            if x0 == x1 && y0 == y1 {
+                return Ok(sign(x0, y0));
+            }
+            // The determinant is affine in the query, with coefficients (-dy, dx).
+            // Choose its extrema by endpoint order, without rounding the differences.
+            // Only a strict sign for the whole box can bypass the homogeneous test.
+            let (xmin, xmax) = if end.y > start.y { (x1, x0) } else { (x0, x1) };
+            let (ymin, ymax) = if end.x < start.x { (y1, y0) } else { (y0, y1) };
+            match sign(xmin, ymin) {
+                ExactSign::Positive => return Ok(ExactSign::Positive),
+                ExactSign::Negative if sign(xmax, ymax) == ExactSign::Negative => {
+                    return Ok(ExactSign::Negative);
+                },
+                ExactSign::Negative | ExactSign::Zero => {},
+            }
+        }
+
         let [x, y, w] = self.point;
         let dx = ExactDyadic::from_f64(end.x).try_subtract(ExactDyadic::from_f64(start.x))?;
         let dy = ExactDyadic::from_f64(end.y).try_subtract(ExactDyadic::from_f64(start.y))?;

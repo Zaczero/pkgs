@@ -27,7 +27,7 @@ pub(in crate::crs) fn widen(value: Interval) -> Interval {
 }
 
 /// Actual positive meridional scale and directional latitude algorithms.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(in crate::crs) enum Latitude {
     /// Spherical specialization with no auxiliary conversion.
     Identity,

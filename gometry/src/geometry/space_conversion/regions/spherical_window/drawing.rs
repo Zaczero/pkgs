@@ -1368,10 +1368,29 @@ impl RegionSource for WindowDrawing {
     fn source_site(&self, node: u32) -> Result<Point> {
         self.site(node).map_or_else(
             || {
-                let point = chart_point(self.frame(), self.original.computational_site(node)?)?;
+                let mut point = chart_point(self.frame(), self.original.computational_site(node)?)?;
+                let half = self.frame().longitude().half_period();
+                if same_topological_coordinate(point.x.abs(), half)
+                    && self
+                        .guards
+                        .iter()
+                        .any(|guard| self.original.is_chart_window(guard.bounds))
+                    && !self
+                        .node_contacts(node)
+                        .any(|contact| contact.sides & 0b0101 != 0)
+                {
+                    // A stored binary64 π can round onto the chart cut from
+                    // either side. Only exact incidence owns a bank port. Keep
+                    // the original record clock and direct the chart nomination
+                    // into the strict hemisphere of the actual atlas direction.
+                    point.x = match self.original.chart_port_side(node)? {
+                        std::cmp::Ordering::Less => -half.next_down(),
+                        std::cmp::Ordering::Greater => half.next_down(),
+                        std::cmp::Ordering::Equal => point.x,
+                    };
+                }
                 if self.original.semantic_node(node).is_some() {
-                    // Genuine records retain their existing input; original field
-                    // authority is not a coordinate-nomination choice.
+                    // Genuine records retain their original latitude.
                     Ok(point)
                 } else {
                     self.nominate_latitude(point, |latitude| {
@@ -1396,6 +1415,34 @@ impl RegionSource for WindowDrawing {
                 })
             },
         )
+    }
+    fn source_interval_coordinate_cover(
+        &self,
+        dart: u32,
+        sampling: super::super::SpanSampling,
+        limits: [&super::super::source_location::SourceSampleParameter; 2],
+    ) -> Result<Option<Bounds>> {
+        if !matches!(sampling, super::super::SpanSampling::Native) {
+            return super::super::source_placement::coordinate_cover(self, dart, sampling, limits);
+        }
+        // Native subdivision retains either a semantic carrier or a structural
+        // cube arc. Cover its entire actual clock, including rounded parameters,
+        // then the endpoint recipes and their independent positioning bounds.
+        let Some(covers) = self.native_interval_cover(
+            (dart / 2) as usize,
+            [&ExactRational::zero(), &ExactRational::one()],
+            [0.0, 1.0],
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(cover) = covers.into_iter().reduce(|mut hull, next| {
+            hull.include_bounds(next);
+            hull
+        }) else {
+            return Ok(None);
+        };
+        super::super::source_placement::endpoint_cover(self, dart, sampling, limits, Some(cover))
     }
     fn sample_native(&self, dart: u32, parameter: f64) -> Result<Point> {
         let span = self.span_for_dart(dart);

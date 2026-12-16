@@ -85,7 +85,7 @@ impl Shape {
     ) -> Result<bool> {
         // Same disjointness guarantee as `distance_disjoint_with_parts`.
         // Boundary-inclusive. Underflow-safe via any_parts_within.
-        let limit_sq = distance * distance;
+        let limit_sq = crate::geometry::planar_squared_limit(distance);
         let simd = squared_space_safe(self_parts)
             && squared_space_safe(other_parts)
             && limit_sq.is_normal()

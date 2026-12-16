@@ -11,6 +11,12 @@ use crate::grid::cell::HierarchicalCell;
 use crate::grid::source_query::GridSourceQuery;
 use crate::grid::{CoverError, ensure_cover_budget};
 
+/// Target row sharing a physical pole. Both hemispheres are symmetric.
+pub(crate) struct PolarRow {
+    pub(crate) columns: usize,
+    pub(crate) center_latitude: f64,
+}
+
 /// A cell of a rectangular lon/lat grid (geohash or tile).
 ///
 /// Contract: `Ord`/`Eq` are cell *identity* — two values compare equal iff they
@@ -19,6 +25,10 @@ use crate::grid::{CoverError, ensure_cover_budget};
 /// way). `rect_dissolve` relies on both; an implementor that breaks either
 /// would silently dissolve the wrong region.
 pub(crate) trait RectCell: Copy + Eq + Ord {
+    /// Only grids extending to the physical poles have polar rows.
+    fn polar_row(_depth: u8) -> Option<PolarRow> {
+        None
+    }
     /// This cell's depth (geohash precision / tile zoom).
     fn depth(self) -> u8;
     /// The cell's exact lon/lat bounding rectangle.
@@ -88,8 +98,8 @@ enum CoverAnswer {
 ///
 /// Candidate branches descend until their terminal refinement; rectangle and
 /// center facts come from the same model-specific selected query.
-/// `roots` must be DISJOINT cells (every caller passes
-/// the system's base cells), so each target-depth cell is classified exactly
+/// `roots` must be all disjoint base cells of the system, so every target
+/// row is complete and each target-depth cell is classified exactly
 /// once and the outputs need ordering but never dedup.
 ///
 /// Returns a sorted cell vector. `Overlap` retains interior and refined
@@ -106,12 +116,44 @@ pub(crate) fn cover<C: RectCell + HierarchicalCell>(
     target_depth: u8,
     max_cells: Option<usize>,
 ) -> Result<Vec<C>, CoverError> {
+    let polar_row = C::polar_row(target_depth);
+    if rule == RectCoverRule::Overlap
+        && let (Some(row), Some(limit)) = (&polar_row, max_cells)
+        && row.columns > limit
+        && (query.covers_point(Point::new_raw_xy(0.0, 90.0))?
+            || query.covers_point(Point::new_raw_xy(0.0, -90.0))?)
+    {
+        // One selected pole touches every column. Use the actual source, not
+        // an outward bound of a near-pole arc, to certify this overlap.
+        return Err(super::CoverBudgetExceeded::new(limit).into());
+    }
     traverse(
         roots,
         target_depth,
         max_cells,
         |bounds, probe| match probe {
-            CoverProbe::Classify => Ok(CoverAnswer::Class(query.classify_bounds(bounds)?)),
+            CoverProbe::Classify => {
+                let mut class = query.classify_bounds(bounds)?;
+                if rule != RectCoverRule::Overlap
+                    && class == RectClass::Boundary
+                    && let Some(row) = &polar_row
+                    && (bounds.miny() < -row.center_latitude || bounds.maxy() > row.center_latitude)
+                {
+                    // A center or within hit must include a target-cell center.
+                    // Prune pole-only contacts without ever certifying interior
+                    // from the smaller rectangle.
+                    let centers = Bounds::new_raw(
+                        bounds.minx(),
+                        bounds.miny().max(-row.center_latitude),
+                        bounds.maxx(),
+                        bounds.maxy().min(row.center_latitude),
+                    );
+                    if !query.may_intersect_bounds(centers)? {
+                        class = RectClass::Outside;
+                    }
+                }
+                Ok(CoverAnswer::Class(class))
+            },
             CoverProbe::Boundary => Ok(CoverAnswer::KeepBoundary(match rule {
                 RectCoverRule::Overlap => true,
                 RectCoverRule::Center => query.covers_point(Point::new_raw_xy(
@@ -134,6 +176,14 @@ pub(crate) fn cover_windows<C: RectCell + HierarchicalCell>(
     target_depth: u8,
     max_cells: Option<usize>,
 ) -> Result<Vec<C>, CoverError> {
+    if let (Some(row), Some(limit)) = (C::polar_row(target_depth), max_cells)
+        && row.columns > limit
+        && windows.iter().any(|b| {
+            b.minx() <= -180.0 && b.maxx() >= 180.0 && (b.miny() <= -90.0 || b.maxy() >= 90.0)
+        })
+    {
+        return Err(super::CoverBudgetExceeded::new(limit).into());
+    }
     traverse(roots, target_depth, max_cells, |cell, probe| {
         if matches!(probe, CoverProbe::Boundary) {
             return Ok(CoverAnswer::KeepBoundary(true));
@@ -174,88 +224,55 @@ thread_local! {
 /// classification and a terminal boundary-cell decision. It counts guaranteed
 /// output before enumerating certified interior descendants.
 fn traverse<C: RectCell + HierarchicalCell>(
-    mut roots: Vec<C>,
+    roots: Vec<C>,
     target_depth: u8,
     max_cells: Option<usize>,
     mut query: impl FnMut(Bounds, CoverProbe) -> Result<CoverAnswer, CoverError>,
 ) -> Result<Vec<C>, CoverError> {
-    // Carry bounds through every traversal step so the terminal can be
-    // refined without recomputing a cell's rectangle.
-    roots.sort_unstable_by_key(|cell| cell.range_min());
-    let mut boundary = Vec::with_capacity(roots.len());
-    boundary.extend(roots.into_iter().map(|cell| (cell, cell.bounds())));
-    let mut next_boundary = Vec::new();
-    let mut covered: Vec<C> = Vec::new();
-    let mut level_covered: Vec<C> = Vec::new();
-    let mut merged_covered: Vec<C> = Vec::new();
+    // Finish each sibling group before descending a boundary branch. This
+    // charges coarse interior certificates promptly while keeping pending
+    // candidates bounded by fanout times depth, even for discarded leaves.
+    let mut siblings = Vec::with_capacity(roots.len());
+    siblings.extend(roots.into_iter().map(|cell| (cell, cell.bounds())));
+    let mut pending = Vec::new();
+    let mut covered = Vec::new();
     let mut output_count = 0_usize;
-    while !boundary.is_empty() {
-        for &(cell, bounds) in &boundary {
+    loop {
+        for &(cell, bounds) in &siblings {
             #[cfg(test)]
             COVER_CELL_VISITS.with(|count| count.set(count.get().wrapping_add(1)));
             let CoverAnswer::Class(class) = query(bounds, CoverProbe::Classify)? else {
                 unreachable!("classification probes return a rectangle class")
             };
-            match class {
-                RectClass::Outside => {},
-                RectClass::Interior => {
-                    let descendants = usize::try_from(cell.descendant_count(target_depth))
-                        .expect("rectangular descendant counts fit usize");
-                    output_count = output_count.saturating_add(descendants);
-                    ensure_cover_budget(output_count, max_cells)?;
-                    level_covered.push(cell);
+            let count = match class {
+                RectClass::Outside => continue,
+                RectClass::Interior => usize::try_from(cell.descendant_count(target_depth))
+                    .expect("rectangular descendant counts fit usize"),
+                RectClass::Boundary if RectCell::depth(cell) < target_depth => {
+                    pending.push((cell, bounds));
+                    continue;
                 },
                 RectClass::Boundary => {
-                    if RectCell::depth(cell) >= target_depth {
-                        let CoverAnswer::KeepBoundary(keep) = query(bounds, CoverProbe::Boundary)?
-                        else {
-                            unreachable!("boundary probes return a keep decision")
-                        };
-                        if keep {
-                            output_count = output_count.saturating_add(1);
-                            ensure_cover_budget(output_count, max_cells)?;
-                            level_covered.push(cell);
-                        }
-                    } else {
-                        // Coarse certificates can reject the cover before
-                        // any fine boundary or descendant enumeration.
-                        cell.push_children_bounds(bounds, &mut next_boundary);
+                    let CoverAnswer::KeepBoundary(keep) = query(bounds, CoverProbe::Boundary)?
+                    else {
+                        unreachable!("boundary probes return a keep decision")
+                    };
+                    if !keep {
+                        continue;
                     }
+                    1
                 },
-            }
+            };
+            output_count = output_count.saturating_add(count);
+            ensure_cover_budget(output_count, max_cells)?;
+            covered.push(cell);
         }
-        boundary.clear();
-        if covered.is_empty() {
-            std::mem::swap(&mut covered, &mut level_covered);
-        } else if !level_covered.is_empty() {
-            // Each frontier is range-ordered. Merge its certified seeds
-            // without a second general sort or interleaved final output.
-            merged_covered.reserve(covered.len().wrapping_add(level_covered.len()));
-            let mut old = covered.as_slice();
-            let mut new = level_covered.as_slice();
-            while let (Some((left, old_tail)), Some((right, new_tail))) =
-                (old.split_first(), new.split_first())
-            {
-                if left.range_min() < right.range_min() {
-                    merged_covered.push(*left);
-                    old = old_tail;
-                } else {
-                    merged_covered.push(*right);
-                    new = new_tail;
-                }
-            }
-            merged_covered.extend_from_slice(old);
-            merged_covered.extend_from_slice(new);
-            covered.clear();
-            level_covered.clear();
-            std::mem::swap(&mut covered, &mut merged_covered);
-        }
-        std::mem::swap(&mut boundary, &mut next_boundary);
+        let Some((cell, bounds)) = pending.pop() else {
+            break;
+        };
+        siblings.clear();
+        cell.push_children_bounds(bounds, &mut siblings);
     }
-    drop(boundary);
-    drop(next_boundary);
-    drop(level_covered);
-    drop(merged_covered);
     let mut cells = Vec::with_capacity(output_count);
     while let Some(cell) = covered.pop() {
         #[cfg(test)]
@@ -332,6 +349,44 @@ mod tests {
         let unlimited = cover_windows(&windows, geohash::roots(), 2, None).unwrap();
         assert_eq!(bounded.len(), 1_024);
         assert_eq!(bounded, unlimited);
+    }
+
+    #[test]
+    fn narrow_budget_stops_before_classifying_a_whole_boundary_level() {
+        // The equator contacts both adjacent rows but contains no subtree.
+        let windows = [Bounds::new_raw(-180.0, 0.0, 180.0, 0.0)];
+        COVER_CELL_VISITS.with(|count| count.set(0));
+        COVER_ENUMERATION_VISITS.with(|count| count.set(0));
+        let result = cover_windows(&windows, geohash::roots(), 4, Some(1));
+        assert!(matches!(result, Err(CoverError::Budget(_))));
+        assert!(COVER_CELL_VISITS.with(std::cell::Cell::get) <= 4 * 32);
+        assert_eq!(COVER_ENUMERATION_VISITS.with(std::cell::Cell::get), 0);
+    }
+
+    #[test]
+    fn a_selected_pole_proves_the_whole_row_before_descent() {
+        let pole = Shape::Point(Point::new_raw_xy(10.0, 90.0));
+        let windows = [Bounds::new_raw(-180.0, 90.0, 180.0, 90.0)];
+        COVER_CELL_VISITS.with(|count| count.set(0));
+        assert!(matches!(
+            chart_cover(
+                &pole,
+                RectCoverRule::Overlap,
+                geohash::roots(),
+                4,
+                Some(1023)
+            ),
+            Err(CoverError::Budget(_))
+        ));
+        assert!(matches!(
+            cover_windows(&windows, geohash::roots(), 4, Some(1023)),
+            Err(CoverError::Budget(_))
+        ));
+        assert_eq!(COVER_CELL_VISITS.with(std::cell::Cell::get), 0);
+        let center =
+            chart_cover(&pole, RectCoverRule::Center, geohash::roots(), 4, Some(1)).unwrap();
+        assert!(center.is_empty());
+        assert_eq!(COVER_CELL_VISITS.with(std::cell::Cell::get), 32);
     }
 
     #[test]

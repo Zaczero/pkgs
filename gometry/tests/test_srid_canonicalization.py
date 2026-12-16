@@ -186,6 +186,91 @@ def _ewkb_point(x: float, y: float, srid: int) -> bytes:
     return struct.pack('<BII2d', 1, 0x20000001, srid, x, y)
 
 
+def test_wire_srid_is_resolved_on_its_own_row() -> None:
+    unknown = _ewkb_point(1, 2, 999_999)
+    for read, value, bad in (
+        (gm.from_wkt, 'SRID=999999;POINT (1 2)', 'bad'),
+        (gm.from_wkb, unknown, b'bad'),
+    ):
+        for namespace in (None, {}):
+            data = [None, value, bad]
+            stream = iter(data)
+            for rows in (data, stream):
+                with pytest.raises(gm.CRSError, match='999999') as caught:
+                    read(rows, srids=namespace)
+                assert caught.value.row == 1
+            assert next(stream) == bad
+
+
+def test_wire_readers_distinguish_omitted_and_unreferenced_space() -> None:
+    for read, tagged, plain in (
+        (gm.from_wkt, 'SRID=4326;POINT (1 2)', 'POINT (1 2)'),
+        (gm.from_wkb, _ewkb_point(1, 2, 4326), _ewkb_point(1, 2, 0)),
+    ):
+        assert read(tagged).crs == gm.CRS(4326)
+        assert read([None, plain], space=gm.Space()).space == gm.Space()
+        for value in (tagged, [None, tagged], iter([None, tagged])):
+            with pytest.raises(gm.CRSMismatchError) as mismatch:
+                read(value, space=gm.Space())
+            assert (mismatch.value.left, mismatch.value.right) == (None, 'EPSG:4326')
+        for hints in ({'epoch': 2020}, {'model': 'chart'}):
+            rows = iter([None, plain, tagged])
+            with pytest.raises(gm.CRSError) as caught:
+                read(rows, **hints)
+            assert caught.value.row == 1
+            assert next(rows) == tagged
+
+
+def test_plain_arrow_wkb_checks_srid_in_logical_order_across_chunks() -> None:
+    pa = pytest.importorskip('pyarrow')
+    tagged = _ewkb_point(1, 2, 4326)
+    data = pa.chunked_array([[None, None], [tagged, b'bad']], type=pa.binary())
+    with pytest.raises(gm.CRSMismatchError) as mismatch:
+        gm.from_wkb(data.slice(1), space=gm.Space())
+    assert mismatch.value.row == 1
+    with pytest.raises(gm.CRSError, match='supplied srids namespace') as unknown:
+        gm.from_wkb(data, srids={})
+    assert unknown.value.row == 2
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_implicit_wkb_admits_directed_sides_in_geographic_space(model) -> None:
+    space = gm.Space(crs=4326, model=model)
+    probe = gm.Point(179, 15, space=space)
+    for ring, contains in (
+        ('170 10,-170 10,-170 20,170 20,170 10', True),
+        ('170 10,170 20,-170 20,-170 10,170 10', False),
+    ):
+        raw = gm.from_wkt(f'POLYGON (({ring}))').to_wkb()
+        for read in (gm.from_wkb, gm.GeometryArray, gm.SpatialIndex, gm.require):
+            polygon = read([None, raw], space=space)[1]
+            assert gm.contains(polygon, probe) == contains
+
+    collection = gm.from_wkt(
+        'GEOMETRYCOLLECTION (POLYGON ((0 0,4 0,4 4,0 4,0 0), (1 1,1 2,2 2,2 1,1 1)))'
+    ).to_wkb()
+    expected = gm.from_wkb(collection, space=space)
+    assert gm.GeometryArray([collection], space=space)[0] == expected
+    assert gm.SpatialIndex([collection], space=space)[0] == expected
+
+
+def test_planar_only_wire_kind_cannot_be_admitted_in_a_geographic_space() -> None:
+    space = gm.Space(crs=4326, model='chart')
+    for text in (
+        'CIRCULARSTRING (1 0,0 1,-1 0)',
+        'GEOMETRYCOLLECTION (CIRCULARSTRING EMPTY)',
+    ):
+        plain = gm.from_wkt(text)
+        payload = plain.to_wkb()
+        assert gm.GeometryArray([payload])[0] == plain
+        for reader in (gm.GeometryArray, gm.SpatialIndex, gm.require, gm.from_wkb):
+            with pytest.raises(gm.InvalidGeometryError, match='planar Space') as caught:
+                reader([None, payload], space=space)
+            assert caught.value.row == 1
+        with pytest.raises(gm.InvalidGeometryError, match='planar Space'):
+            gm.require(text, space=space)
+
+
 def _ewkb_multi_point(parent: int | None, children: tuple[int | None, ...]) -> bytes:
     """EWKB MultiPoint with independently tagged nested members."""
     kind = 4 | (0x20000000 if parent is not None else 0)

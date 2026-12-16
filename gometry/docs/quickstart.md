@@ -99,8 +99,8 @@ print(figure(
 
 ## 5. Cover the service area with H3 cells
 
-[`gm.h3_cover`][gometry.h3_cover] returns H3 candidate keys for joining or
-binning; exact membership still uses the source geometry with
+[`gm.h3_cover`][gometry.h3_cover] selects the H3 cells touching the service
+area. To check a station's membership, use the service area itself with
 [`gm.covers`][gometry.covers]:
 
 ```python exec="on" source="block" result="text" session="catchment"

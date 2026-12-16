@@ -13,7 +13,7 @@ use crate::crs::{
     TransformPlan, info_with_state, proj_error_message, runtime_state_snapshot,
     transform_in_core_xy_batch, transform_in_core_xy_batch_indexed, with_proj_operation_at,
 };
-use crate::error::Result;
+use crate::error::{ErrorKind, Result};
 use crate::geographic::{
     CircularInterval, GeodeticPole, GeographicError, GeographicFrame, Latitude, LongitudeWindows,
 };
@@ -79,7 +79,20 @@ pub(crate) fn transform_coordinates(
 ) -> Result<TransformExecution, TransformFailure> {
     let state = runtime_state_snapshot()?;
     let plan = TransformPlan::new_with_options_at(source, target, options, state)?;
-    plan.transform_coordinates_indexed_mode(x, y, zt, false, None, valid)?;
+    plan.transform_coordinates_indexed_mode(x, y, zt, false, None, valid)
+        .map_err(|mut failure| {
+            // Local kernels report projection failures without a CRS pair.
+            // Keep input validation errors and already labelled PROJ errors intact.
+            if matches!(
+                failure.error.kind(),
+                ErrorKind::Geometry(
+                    GeometryErrorKind::Projection(_) | GeometryErrorKind::ProjectionDomain(_)
+                )
+            ) {
+                failure.error = CrsError::wrap_transform(source, target, failure.error);
+            }
+            failure
+        })?;
     Ok(plan.execution())
 }
 

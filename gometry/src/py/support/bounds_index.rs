@@ -4,14 +4,16 @@
 //! not imply empty support: a coordinate-free Full region spans its geographic
 //! domain. Geographic covers are still resolved by the support-envelope owner.
 
+use std::collections::BTreeSet;
+
 use rstar::Envelope as _;
 
 use crate::geographic::{
     CircularInterval, GeographicFrame, GeographicSupportEnvelope, LongitudeWindows,
 };
-use crate::geometry::{Shape, TopologyDomain};
+use crate::geometry::{Shape, ShapeOwnerKey, TopologyDomain};
 use crate::predicates::engine::IndexEnvelope;
-use crate::py::support::{AABB, Bounds, Point};
+use crate::py::support::{AABB, Bounds, Point, Py, PyResult, PyTuple, Python};
 
 /// Keep each part in the index until extra windows stop paying for their tree
 /// entries; then merge the least costly pair.
@@ -100,35 +102,66 @@ pub(crate) fn index_envelopes(
     bounds: Bounds,
     domain: TopologyDomain,
 ) -> crate::error::Result<EnvelopeCover> {
-    let planar = bounds_envelope(bounds);
-    let whole = match domain {
-        TopologyDomain::Cartesian => vec![planar],
-        TopologyDomain::Chart(frame) => geographic_index_envelopes(shape, frame)?,
-        TopologyDomain::Spherical(frame) if shape.point_set_only() => {
-            geographic_index_envelopes(shape, frame)?
+    match domain {
+        TopologyDomain::Cartesian => {},
+        TopologyDomain::Chart(frame) => {
+            // A pole or both seam spellings can make the raw *whole* box
+            // agree with a geographic window even when raw part boxes miss
+            // a real contact. Only scatter inside one ordinary chart.
+            if !frame.bounds_certify_ordinary_support(bounds) || shape.has_surface_regions() {
+                return Ok(EnvelopeCover::Whole(geographic_index_envelopes(
+                    shape, frame,
+                )?));
+            }
         },
         TopologyDomain::Spherical(frame) => {
-            return Ok(EnvelopeCover::Whole(spherical_bounds_envelopes(
-                bounds, frame,
-            )?));
+            // Only point sets have a raw coordinate seed here. Selected
+            // spherical bounds can wrap and are not a planar AABB, even
+            // temporarily for the multipart optimization below.
+            return Ok(EnvelopeCover::Whole(if shape.point_set_only() {
+                geographic_index_envelopes(shape, frame)?
+            } else {
+                geographic_bounds_envelopes(bounds, frame)?
+            }));
         },
-    };
-    let [only] = whole.as_slice() else {
-        return Ok(EnvelopeCover::Whole(whole));
-    };
-    if *only != planar {
-        return Ok(EnvelopeCover::Whole(whole));
     }
-    if matches!(domain, TopologyDomain::Spherical(_)) {
-        return Ok(EnvelopeCover::Whole(whole));
-    }
-    Ok(match part_cover(shape, planar) {
+    let envelope = bounds_envelope(bounds);
+    let whole = vec![envelope];
+    Ok(match part_cover(shape, envelope) {
         Some(parts) => EnvelopeCover::Scattered { whole, parts },
         None => EnvelopeCover::Whole(whole),
     })
 }
 
-fn spherical_bounds_envelopes(
+/// Export the whole support of a geometry or page, not the STR-tree's
+/// optional subdivision of disconnected parts. Bounds must be admitted
+/// support, not raw coordinate extrema or a diagnostic getter fallback.
+pub(crate) fn export_index_windows(
+    py: Python<'_>,
+    bounds: Option<Bounds>,
+    domain: TopologyDomain,
+) -> PyResult<Py<PyTuple>> {
+    let Some(bounds) = bounds else {
+        return Ok(PyTuple::empty(py).unbind());
+    };
+    let windows = match domain {
+        TopologyDomain::Cartesian => return Ok(PyTuple::new(py, [bounds.into_tuple()])?.unbind()),
+        TopologyDomain::Chart(frame) | TopologyDomain::Spherical(frame) => {
+            geographic_bounds_envelopes(bounds, frame)?
+        },
+    };
+    Ok(PyTuple::new(
+        py,
+        windows.into_iter().map(|window| {
+            let [west, south] = window.lower();
+            let [east, north] = window.upper();
+            (west, south, east, north)
+        }),
+    )?
+    .unbind())
+}
+
+fn geographic_bounds_envelopes(
     bounds: Bounds,
     frame: GeographicFrame,
 ) -> crate::error::Result<Vec<AABB<[f64; 2]>>> {
@@ -174,87 +207,109 @@ fn part_cover(shape: &Shape, whole: AABB<[f64; 2]>) -> Option<Vec<AABB<[f64; 2]>
     ) {
         return None;
     }
-    let mut cover = Vec::new();
-    for_each_part(shape, &mut |part| admit(&mut cover, part))?;
-    let covered: f64 = cover.iter().map(margin).sum();
-    (cover.len() > 1 && covered < margin(&whole)).then_some(cover)
+    let mut cover = PartCover::default();
+    cover.visit(shape)?;
+    let covered: f64 = cover.windows.iter().map(margin).sum();
+    (cover.windows.len() > 1 && covered < margin(&whole)).then_some(cover.windows)
 }
 
-fn for_each_part(shape: &Shape, visit: &mut impl FnMut(AABB<[f64; 2]>)) -> Option<()> {
-    match shape {
-        Shape::MultiPoint(points) => {
-            for point in points {
-                visit(bounds_envelope(Bounds::from_point(point)));
-            }
-        },
-        Shape::MultiLineString(lines) => {
-            for line in lines.iter() {
-                if let Some(bounds) = Bounds::from_coords(line) {
-                    visit(bounds_envelope(bounds));
-                }
-            }
-        },
-        Shape::MultiPolygon(polygons) => {
-            for polygon in polygons.iter() {
-                if polygon.is_surface() {
-                    return None;
-                }
-                if let Some(bounds) = Bounds::from_coords(polygon.shell()?.coords()) {
-                    visit(bounds_envelope(bounds));
-                }
-            }
-        },
-        Shape::GeometryCollection(members) => {
-            for member in members {
-                for_each_part(member, visit)?;
-            }
-        },
-        Shape::Polygon(polygon) if polygon.is_surface() => return None,
-        Shape::Point(_)
-        | Shape::LineString(_)
-        | Shape::Polygon(_)
-        | Shape::Extended(_)
-        | Shape::Empty(..) => {
-            if let Some(bounds) = shape.bounds() {
-                visit(bounds_envelope(bounds));
-            }
-        },
-    }
-    Some(())
+#[derive(Default)]
+struct PartCover {
+    windows: Vec<AABB<[f64; 2]>>,
+    // Merge order matters: a repeated part can now grow a different window.
+    // Skip a shared subtree only if this exact cover already absorbed it
+    // unchanged. The keys borrow identities from the one live root shape.
+    unchanged: BTreeSet<ShapeOwnerKey>,
 }
 
-/// Merge overlaps for free, then spend the smallest margin increase at the cap.
-fn admit(cover: &mut Vec<AABB<[f64; 2]>>, part: AABB<[f64; 2]>) {
-    let part_margin = margin(&part);
-    let mut free = None;
-    let mut cheapest: Option<(usize, f64)> = None;
-    for (index, window) in cover.iter().enumerate() {
-        let merged = margin(&window.merged(&part));
-        if merged <= margin(window) + part_margin {
-            free = Some(index);
-            break;
+impl PartCover {
+    fn visit(&mut self, shape: &Shape) -> Option<()> {
+        match shape {
+            Shape::MultiPoint(points) => {
+                for point in points {
+                    self.admit(bounds_envelope(Bounds::from_point(point)));
+                }
+            },
+            Shape::MultiLineString(lines) => {
+                for line in lines.iter() {
+                    if let Some(bounds) = Bounds::from_coords(line) {
+                        self.admit(bounds_envelope(bounds));
+                    }
+                }
+            },
+            Shape::MultiPolygon(polygons) => {
+                for polygon in polygons.iter() {
+                    if polygon.is_surface() {
+                        return None;
+                    }
+                    if let Some(bounds) = Bounds::from_coords(polygon.shell()?.coords()) {
+                        self.admit(bounds_envelope(bounds));
+                    }
+                }
+            },
+            Shape::GeometryCollection(members) => {
+                if members.members_are_shared()
+                    && !self
+                        .unchanged
+                        .insert(ShapeOwnerKey::new(members.as_slice()))
+                {
+                    return Some(());
+                }
+                for member in members {
+                    self.visit(member)?;
+                }
+            },
+            Shape::Polygon(polygon) if polygon.is_surface() => return None,
+            Shape::Point(_)
+            | Shape::LineString(_)
+            | Shape::Polygon(_)
+            | Shape::Extended(_)
+            | Shape::Empty(..) => {
+                if let Some(bounds) = shape.bounds() {
+                    self.admit(bounds_envelope(bounds));
+                }
+            },
         }
-        let growth = merged - margin(window);
-        if cheapest.is_none_or(|(_, best)| growth < best) {
-            cheapest = Some((index, growth));
-        }
+        Some(())
     }
-    if let Some(index) = free {
+
+    /// Merge overlaps for free, then spend the smallest margin increase at the cap.
+    fn admit(&mut self, part: AABB<[f64; 2]>) {
+        let cover = &mut self.windows;
+        let part_margin = margin(&part);
+        let mut free = None;
+        let mut cheapest: Option<(usize, f64)> = None;
+        for (index, window) in cover.iter().enumerate() {
+            let merged = margin(&window.merged(&part));
+            if merged <= margin(window) + part_margin {
+                free = Some(index);
+                break;
+            }
+            let growth = merged - margin(window);
+            if cheapest.is_none_or(|(_, best)| growth < best) {
+                cheapest = Some((index, growth));
+            }
+        }
+        let index = if let Some(index) = free {
+            index
+        } else if cover.len() < MAX_COVER_WINDOWS {
+            cover.push(part);
+            self.unchanged.clear();
+            return;
+        } else {
+            cheapest
+                .expect("a full cover holds a window to merge into")
+                .0
+        };
         let window = cover
             .get_mut(index)
-            .expect("free merge index came from the cover");
-        *window = window.merged(&part);
-        return;
+            .expect("merge index came from the cover");
+        let merged = window.merged(&part);
+        if *window != merged {
+            *window = merged;
+            self.unchanged.clear();
+        }
     }
-    if cover.len() < MAX_COVER_WINDOWS {
-        cover.push(part);
-        return;
-    }
-    let (index, _) = cheapest.expect("a full cover holds a window to merge into");
-    let window = cover
-        .get_mut(index)
-        .expect("cheapest merge index came from the cover");
-    *window = window.merged(&part);
 }
 
 /// Half-perimeter margin keeps degenerate windows discriminating.
@@ -673,6 +728,19 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].lower(), [0.0, 0.0]);
         assert_eq!(parts[0].upper(), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn part_cover_reuses_unchanged_shared_subtrees() {
+        let mut shape = multipoint(&[(15.0, 3.0), (16.0, 4.0)]);
+        for _ in 0..64 {
+            shape = Shape::geometry_collection(vec![shape.clone(), shape]).unwrap();
+        }
+        let bounds = shape.bounds().unwrap();
+        for domain in [TopologyDomain::Cartesian, TopologyDomain::Chart(frame())] {
+            let cover = index_envelopes(&shape, bounds, domain).unwrap();
+            assert_eq!(cover.entries().len(), 2);
+        }
     }
 
     #[test]

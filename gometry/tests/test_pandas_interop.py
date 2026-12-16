@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
+from zoneinfo import ZoneInfo
 
 import gometry as gm
 import numpy as np
@@ -212,12 +214,78 @@ def test_from_pandas_imports_object_geometry_rows_and_missing_values() -> None:
     ]
 
 
-def test_from_pandas_keeps_geopandas_crs_on_the_metadata_aware_path() -> None:
+def test_geometry_storage_preserves_metadata_through_pandas_views() -> None:
     geopandas = pytest.importorskip('geopandas')
-    series = geopandas.GeoSeries([gm.Point(1, 2)], crs=4326)
+    shapely = pytest.importorskip('shapely')
+    point = shapely.Point(1, 2)
+    source = geopandas.GeoSeries([point, None], crs=3857)
+    space = gm.Space(crs=3857)
+    for series in (source, source[:0], source[1:]):
+        assert gm.from_geopandas(series).space == space
+        assert from_pandas(series).space == space
+        assert from_pandas(pd.Series(series.array)).space == space
+        for column in (
+            series,
+            pd.Series(series.array),
+            pd.Index(series.array),
+            series.array,
+        ):
+            assert gm.GeometryArray(column).space == space
+            assert gm.require(column).space == space
+            assert gm.Features(column).geometries.space == space
+            assert gm.SpatialIndex(column).space == space
+            with pytest.raises(TypeError, match='GeoPandas'):
+                gm.from_geojson(column)
+    assert list(gm.GeometryArray(source)) == [gm.Point(1, 2, space=space), None]
+    with pytest.raises(gm.CRSMismatchError):
+        gm.GeometryArray(source, space=gm.Space(crs=4326))
+    frame = geopandas.GeoDataFrame(geometry=source)
+    with pytest.raises(TypeError, match='from_geopandas'):
+        gm.from_geojson(frame)
+    with pytest.raises(TypeError, match='from_geopandas'):
+        gm.GeometryArray(frame)
 
-    with pytest.raises(TypeError, match='use from_geopandas'):
-        from_pandas(series)
+
+def test_categorical_geopandas_storage_keeps_crs_and_missing_codes() -> None:
+    geopandas = pytest.importorskip('geopandas')
+    shapely = pytest.importorskip('shapely')
+    source = geopandas.GeoSeries([shapely.Point(1, 2), shapely.Point(3, 4)], crs=3857)
+    values = pd.Categorical.from_codes([1, -1, 0], categories=pd.Index(source))
+    space = gm.Space(crs=3857)
+    for column in (values, pd.Series(values), pd.CategoricalIndex(values)):
+        assert list(gm.GeometryArray(column)) == [
+            gm.Point(3, 4, space=space),
+            None,
+            gm.Point(1, 2, space=space),
+        ]
+        with pytest.raises(gm.CRSMismatchError):
+            gm.GeometryArray(column, space=gm.Space(crs=4326))
+    assert from_pandas(pd.Series(values[1:2])).space == space
+    assert gm.GeometryArray(values[:0]).space == space
+
+
+def test_geo_series_checks_embedded_srid_in_each_geometry_column() -> None:
+    geopandas = pytest.importorskip('geopandas')
+    shapely = pytest.importorskip('shapely')
+    point = shapely.set_srid(shapely.Point(1, 2), 4326)
+    bad = geopandas.GeoSeries([point], crs=3857)
+    with pytest.raises(gm.CRSMismatchError):
+        gm.from_geopandas(bad)
+    with pytest.raises(gm.CRSMismatchError):
+        gm.from_geopandas(
+            geopandas.GeoDataFrame(
+                {'extra': bad}, geometry=bad.set_crs(4326, allow_override=True)
+            )
+        )
+    assert gm.from_geopandas(geopandas.GeoSeries([point])).space == gm.Space(crs=4326)
+
+
+def test_native_pandas_storage_keeps_space_even_without_present_rows() -> None:
+    space = gm.Space(crs=4326, epoch=2010.5, model='spherical')
+    values = gm.GeometryArray([None], space=space).to_pandas()
+    for column in (values, values.array, pd.Index(values), values[:0]):
+        assert gm.GeometryArray(column).space == space
+        assert gm.SpatialIndex(column).space == space
 
 
 def test_format_readers_normalize_nullable_pandas_columns() -> None:
@@ -234,6 +302,56 @@ def test_format_readers_normalize_nullable_pandas_columns() -> None:
     assert gm.from_wkb(wkbs).to_wkt() == ['POINT (1 2)', None]
     assert gm.from_geojson(geojson).to_wkt() == ['POINT (1 2)', None]
     assert gm.from_polyline(polylines).to_wkt() == ['POINT (1 2)', None]
+
+
+@pytest.mark.parametrize(
+    'key',
+    [
+        [0, 2**64 - 1],
+        [0, 2**90],
+        np.array([0, 2**64 - 2], dtype=np.uint64),
+        pd.array([0, 2**64 - 1], dtype='UInt64'),
+        pd.Index([0, 2**64 - 1], dtype='uint64'),
+        pd.Series([0, 2**64 - 1], dtype='UInt64'),
+        [0, True],
+        [0, 1.5],
+        np.array([1.0]),
+        True,
+        np.bool_(False),
+    ],
+)
+def test_extension_invalid_positions_do_not_select_or_write(
+    points: gm.GeometryArray, key: object
+) -> None:
+    data = GeometryExtensionArray(points)
+    view = data.view()
+    with pytest.raises(IndexError):
+        _ = data[key]
+    with pytest.raises(IndexError):
+        view[key] = None
+    assert data.geometry_array is points
+    with pytest.raises(IndexError):
+        data.take(key)
+    with pytest.raises(IndexError):
+        data.take(key, allow_fill=True)
+
+
+def test_extension_positions_and_masks(points: gm.GeometryArray) -> None:
+    data = GeometryExtensionArray(points)
+    assert list(data[pd.array([2, 0], dtype='UInt64')]) == [points[2], points[0]]
+    assert list(data.take([np.uint64(0), -1])) == [points[0], points[2]]
+    signed = pd.array([0, -1], dtype='Int64')
+    assert list(data.take(signed, allow_fill=True)) == [points[0], None]
+    with pytest.raises(ValueError, match='NA values'):
+        data.take(pd.array([0, pd.NA], dtype='UInt64'), allow_fill=True)
+    mask = pd.Series([True, pd.NA, False], dtype='boolean')
+    assert list(data[mask]) == [points[0]]
+    with pytest.raises(IndexError):
+        data.take(mask)
+    view = data.view()
+    view[mask] = None
+    view[[2, -1]] = [None, points[0]]
+    assert list(data) == [None, points[1], points[0]]
 
 
 def test_extension_array_getitem_slice_take(points: gm.GeometryArray) -> None:
@@ -574,6 +692,94 @@ def test_from_pandas_imports_geoarrow_backed_arrow_dtype() -> None:
     assert restored.has_m.tolist() == values.has_m.tolist()
 
 
+def test_categorical_geometry_storage_is_not_binary() -> None:
+    pytest.importorskip('pyarrow')
+    space = gm.Space(crs=4326, epoch=2010, model='spherical')
+    point = gm.Point(1, 2, space=space)
+    values = gm.GeometryArray([point])
+    arrow = values.to_arrow(encoding='wkb')
+    for series in (
+        values.to_pandas(),
+        pd.Series(arrow, dtype=pd.ArrowDtype(arrow.type)),
+    ):
+        column = pd.Categorical.from_codes([0, -1], categories=pd.Index(series))
+        assert list(gm.require(column)) == [point, None]
+        assert gm.GeometryArray(column[1:]).space == space
+        with pytest.raises(TypeError, match=r'already decoded|from_arrow'):
+            gm.from_wkb(column)
+    binary = pd.Categorical([point.to_wkb(), None])
+    assert list(gm.from_wkb(binary)) == [gm.Point(1, 2), None]
+    features = gm.Features.from_columns([None, None], columns={'raw': binary})
+    assert features.column('raw')[0] == point.to_wkb()
+
+
+def test_arrow_geometry_storage_is_never_anonymous_wkb() -> None:
+    pa = pytest.importorskip('pyarrow')
+    space = gm.Space(crs=4326, epoch=2010, model='spherical')
+    path = gm.LineString([(170, 10), (-170, 10)], space=space)
+    column = gm.GeometryArray([path, None]).to_arrow(encoding='wkb')
+    chunks = pa.chunked_array([column.slice(0, 1), column.slice(1)])
+    series = pd.Series(chunks, dtype=pd.ArrowDtype(chunks.type))
+    dictionary = pa.DictionaryArray.from_arrays([0, None], column.slice(0, 1))
+    with pytest.raises(TypeError, match='nested Arrow extension'):
+        gm.GeometryArray(pd.Series(dictionary, dtype=pd.ArrowDtype(dictionary.type)))
+    for storage in (column, chunks, series, series.array, pd.Index(series)):
+        assert gm.GeometryArray(storage).space == space
+        assert list(gm.require(storage)) == [path, None]
+        assert gm.SpatialIndex(storage).space == space
+        assert gm.Features(storage).geometries.space == space
+        with pytest.raises(gm.CRSMismatchError):
+            gm.GeometryArray(storage, space=gm.Space(crs=3857))
+        with pytest.raises(TypeError, match='from_arrow'):
+            gm.from_wkb(storage)
+    for subset in (series[:0], series[1:]):
+        assert gm.require(subset).space == space
+        assert gm.GeometryArray(subset.array).space == space
+    values = gm.Features.from_columns(
+        [None, None], columns={'track': series, 'bytes': column.storage}
+    )
+    assert values.column('track')[0] == path
+    assert values.column('bytes')[0] == path.to_wkb()
+
+
+@pytest.mark.usefixtures('geopandas_available')
+def test_geodataframe_extra_geometry_columns_keep_their_own_spaces() -> None:
+    import geopandas as gpd
+
+    pytest.importorskip('pyarrow')
+    space = gm.Space(crs=4326, epoch=2010, model='spherical')
+    station = gm.Point(1, 2, space=space)
+    points = gm.GeometryArray([station])
+    arrow = points.to_arrow()
+    extras = {
+        'arrow': pd.Series(arrow, dtype=pd.ArrowDtype(arrow.type)),
+        'native': points.to_pandas(),
+    }
+    frame = gpd.GeoDataFrame(extras, geometry=gpd.points_from_xy([0], [0]), crs=3857)
+    values = gm.from_geopandas(frame)
+    assert values.geometries.space == gm.Space(crs=3857)
+    assert values.column('arrow')[0] == station
+    assert values.column('native')[0] == station
+
+
+def test_plain_pandas_columns_supply_rows_not_geometry_metadata() -> None:
+    space = gm.Space(crs=3857)
+    point = gm.Point(1, 2, space=space)
+    rows = pd.Series([point, pd.NA], dtype=object)
+    assert list(gm.require(rows)) == [point, None]
+    assert list(gm.GeometryArray(rows)) == [point, None]
+    assert list(
+        gm.require(pd.Series(['POINT (1 2)', pd.NA], dtype='string'), space=space)
+    ) == [point, None]
+    assert list(gm.GeometryArray(pd.Series([point.to_wkb(), pd.NA]), space=space)) == [
+        point,
+        None,
+    ]
+    assert list(gm.from_wkb(pd.Series([pd.NA], dtype=object))) == [None]
+    with pytest.raises(TypeError, match=r'Features\.from_rows'):
+        gm.Features(pd.Series([gm.Feature(point)]))
+
+
 def test_from_pandas_keeps_unrelated_arrow_dtypes_out_of_geometry_import() -> None:
     pa = pytest.importorskip('pyarrow')
     series = pd.Series(
@@ -680,6 +886,92 @@ def test_from_geopandas_gdf_roundtrip(points: gm.GeometryArray) -> None:
     assert restored.ids == (None, None, None)
 
 
+@pytest.mark.parametrize('geo', [False, True])
+def test_export_exact_labels(points: gm.GeometryArray, geo: bool) -> None:
+    if geo:
+        pytest.importorskip('geopandas')
+    features = gm.Features(points, ids=[2**53, 2**53 + 1, 0.5])
+    series = points.to_geopandas if geo else points.to_pandas
+    table = features.to_geopandas if geo else features.to_pandas
+    for last in (0.5, None):
+        labels = [2**53, 2**53 + 1, last]
+        expected = pd.Index(labels, dtype=object)
+        exported = series(index=labels)
+        frame = table(index=labels)
+        assert exported.index.identical(expected)
+        assert frame.index.identical(expected)
+        assert exported.index.is_unique
+        target = pd.DataFrame(index=expected.take([1, 0, 2]))
+        target['result'] = exported
+        target['fid'] = frame[frame.attrs['gometry:feature_id']]
+        assert target['fid'].tolist() == [2**53 + 1, 2**53, 0.5]
+        assert target['result'].iloc[0] == exported.iloc[1]
+        assert target['result'].iloc[1] == exported.iloc[0]
+    pairs = [('site', 1), ('site', 2), ('site', 3)]
+    assert not isinstance(series(index=pairs).index, pd.MultiIndex)
+    for axis in (
+        pd.Index([1, 2, 3], dtype='UInt64', name='id'),
+        pd.MultiIndex.from_tuples(pairs, names=['kind', 'id']),
+    ):
+        assert series(index=axis).index.identical(axis)
+        assert table(index=axis).index.identical(axis)
+
+
+@pytest.mark.usefixtures('geopandas_available')
+def test_geoseries_export_index(points: gm.GeometryArray) -> None:
+    import geopandas as gpd
+
+    frame = gpd.GeoDataFrame(geometry=points.to_geopandas()).iloc[[2, 0, 1]]
+    values = gm.from_geopandas(frame.geometry)
+    assert isinstance(values.to_geopandas().index, pd.RangeIndex)
+    frame['copy'] = values.to_geopandas(index=frame.index, name='copy')
+    assert frame['copy'].equals(frame.geometry)
+    series = gm.to_geopandas(values, index=['c', 'a', 'b'], name=('site', 0))
+    assert series.name == ('site', 0)
+    assert series.loc['a'] == frame.geometry.loc[0]
+    duplicate = values.to_geopandas(index=(4, 4, 2))
+    assert duplicate.index.tolist() == [4, 4, 2]
+    assert duplicate.array.equals(frame.geometry.array)
+    with pytest.raises(ValueError, match='Length'):
+        values.to_geopandas(index=[1])
+
+
+@pytest.mark.usefixtures('geopandas_available')
+def test_features_export_index(points: gm.GeometryArray) -> None:
+    import geopandas as gpd
+
+    frame = gpd.GeoDataFrame(
+        {
+            'fid': [10, 11, 12],
+            'shape': gm.GeometryArray([points[0], None, points[2]]).to_geopandas(),
+            'outline': points.to_geopandas(),
+            'rank': np.array([3, 5, 7], dtype=np.int16),
+        },
+        geometry='shape',
+    )
+    frame.index = pd.MultiIndex.from_tuples([(8, 1), (6, 2), (6, 3)], names=['u', 'v'])
+    selected = gm.from_geopandas(frame, id_column='fid')[[2, 1]]
+    expected = frame.iloc[[2, 1]]
+    for result in (
+        selected.to_pandas(index=expected.index),
+        gm.to_geopandas(selected, index=expected.index),
+    ):
+        assert result.index.identical(expected.index)
+        assert result.attrs['gometry:feature_id'] == 'fid'
+        assert result['fid'].tolist() == [12, 11]
+        assert result['rank'].equals(expected['rank'])
+        for column in ('shape', 'outline'):
+            actual = gm.from_pandas(result[column])
+            assert actual.space == points.space
+            assert actual.to_wkt() == gm.from_geopandas(expected[column]).to_wkt()
+    with pytest.raises(ValueError, match='Length'):
+        selected.to_pandas(index=frame.index)
+    with pytest.raises(ValueError, match='Length'):
+        selected.to_geopandas(index=frame.index)
+    with pytest.raises(TypeError, match='name'):
+        gm.to_geopandas(selected, name='renamed')
+
+
 @pytest.mark.usefixtures('geopandas_available')
 def test_geodataframe_features_preserve_explicit_ids_and_attributes(
     points: gm.GeometryArray,
@@ -751,6 +1043,148 @@ def test_geodataframe_nullable_numeric_ids(points: gm.GeometryArray) -> None:
 
 
 @pytest.mark.usefixtures('geopandas_available')
+def test_geodataframe_nullable_categorical_ids(points: gm.GeometryArray) -> None:
+    import geopandas as gpd
+
+    # Casting to object after pandas fills missing codes can merge the two IDs.
+    labels = [2**53, 2**53 + 1]
+    keys = pd.Categorical.from_codes([0, -1, 1], categories=labels)
+    frame = gpd.GeoDataFrame({'fid': keys, 'key': keys}, geometry=points.to_geopandas())
+    rows = gm.from_geopandas(frame.iloc[::-1], id_column='fid')
+    assert tuple(rows.ids) == tuple(rows.column('key')) == (labels[1], None, labels[0])
+
+
+@pytest.mark.usefixtures('geopandas_available')
+def test_arrow_categorical_labels_keep_units_and_validity(
+    points: gm.GeometryArray,
+) -> None:
+    import geopandas as gpd
+
+    pa = pytest.importorskip('pyarrow')
+    # Python time truncates nanoseconds. NumPy interprets the first valid
+    # duration as NaT even though Arrow stores validity separately.
+    labels = {
+        'clock': pa.array(
+            [34_567_000_123_456, 34_568_000_234_567], type=pa.time64('ns')
+        ),
+        'elapsed': pa.array([-(2**63), 1], type=pa.duration('ns')),
+    }
+    columns = {
+        name: pd.Categorical.from_codes(
+            [0, -1, 1], categories=pd.Index(values, dtype=pd.ArrowDtype(values.type))
+        )
+        for name, values in labels.items()
+    }
+    frame = gpd.GeoDataFrame(columns, geometry=points.to_geopandas())
+    rows = gm.from_geopandas(frame)[[2, 1, 0]]
+    for data in (rows, gm.from_geopandas(rows.to_geopandas())):
+        table = data.to_arrow()
+        for name, values in labels.items():
+            assert table[name].combine_chunks().equals(values.take([1, None, 0]))
+
+
+@pytest.mark.parametrize('storage', ['category', 'str', 'python'])
+def test_nullable_pandas_labels_have_a_missing_code(storage: str) -> None:
+    labels = [2**64 - 2, 2**64 - 1] if storage == 'category' else ['A', 'B']
+    expected = [labels[0], None, labels[1]]
+    if storage == 'category':
+        values = pd.Series(pd.Categorical.from_codes([0, -1, 1], categories=labels))
+    elif storage == 'python':
+        values = pd.Series(
+            expected, dtype=pd.StringDtype(storage='python', na_value=np.nan)
+        )
+    else:
+        values = pd.Series(expected, dtype=storage)
+    for column in (values, values.array, pd.Index(values)):
+        rows = gm.Features.from_columns([None] * 3, columns={'k': column}, ids=column)
+        assert list(rows.column('k')) == list(rows.ids) == expected
+
+
+@pytest.mark.usefixtures('geopandas_available')
+def test_geodataframe_preserves_nested_arrow_columns(points: gm.GeometryArray) -> None:
+    import geopandas as gpd
+
+    pa = pytest.importorskip('pyarrow')
+    ids = [2**53, None, 2**53 + 1]
+    fields = {
+        'parcel': pa.array([{'id': i} for i in ids]),
+        'related': pa.array([ids, [], None]),
+    }
+    frame = gpd.GeoDataFrame(
+        {
+            key: pd.Series(value, dtype=pd.ArrowDtype(value.type))
+            for key, value in fields.items()
+        },
+        geometry=points.to_geopandas(),
+    )
+    table = gm.from_geopandas(frame).to_arrow()
+    for name, value in fields.items():
+        assert table[name].combine_chunks().equals(value)
+
+
+@pytest.mark.parametrize('kind', ['datetime64', 'timedelta64'])
+def test_native_pandas_timestamps_preserve_units_and_missing_values(kind: str) -> None:
+    pa = pytest.importorskip('pyarrow')
+    series = pd.Series([1, None], dtype=f'{kind}[ns]')
+    for column in (series, pd.Categorical(series)):
+        rows = gm.Features.from_columns([None, None], columns={'value': column})
+        assert rows.column('value')[0] == series.to_numpy()[0]
+        assert rows[1].properties['value'] is None
+        assert (
+            rows[[1]].to_arrow()['value'].combine_chunks().equals(pa.array(series[1:]))
+        )
+
+
+@pytest.mark.usefixtures('geopandas_available')
+def test_arrow_number_masks_reach_dataframe_operations(
+    points: gm.GeometryArray,
+) -> None:
+    pa = pytest.importorskip('pyarrow')
+    fields = {
+        'score': pa.chunked_array([[np.nan], [], [None, 0.5]], type=pa.float32()),
+        'rank': pa.array([2**64 - 1, None, 3], type=pa.uint64()),
+        'labels': pa.array([np.nan, None, 0.5]).dictionary_encode(),
+        'lag': pa.array([-(2**63), None, 1], type=pa.duration('us')),
+    }
+    rows = gm.Features.from_columns(points, columns=fields)
+    for frame in (rows.to_pandas(), rows.to_geopandas()):
+        for name in ('score', 'labels'):
+            assert frame[name].isna().tolist() == [False, True, False]
+            assert np.isnan(frame.dropna(subset=[name])[name].iloc[0])
+            assert frame[name].iloc[2] + 1 == 1.5
+        assert frame['rank'].dtype.kind == 'u'
+    selected = rows[[2, 1, 0, 2]].to_geopandas()
+    assert selected['score'].isna().tolist() == [False, True, False, False]
+    assert selected['score'].dtype == pd.Float32Dtype()
+    assert rows[:0].to_pandas()['score'].dtype == pd.Float32Dtype()
+    assert rows[:1].to_pandas()['score'].isna().tolist() == [False]
+    assert rows[1:2].to_pandas()['rank'].dtype == pd.UInt64Dtype()
+    table = gm.from_geopandas(selected).to_arrow()
+    assert table['lag'].combine_chunks().equals(fields['lag'].take([2, 1, 0, 2]))
+    assert table['rank'].to_pylist() == [3, None, 2**64 - 1, 3]
+    selected.loc[0, 'score'] = 7
+    assert rows[2].properties['score'] == 0.5
+
+
+def test_pandas_feature_column_uses_the_export_it_inspected() -> None:
+    pa = pytest.importorskip('pyarrow')
+
+    class Observed(pd.arrays.ArrowExtensionArray):
+        def __arrow_array__(self, type=None):
+            if self.exported:
+                raise AssertionError('exported twice')
+            self.exported = True
+            return super().__arrow_array__(type)
+
+    array = Observed(pa.array([1, None], type=pa.timestamp('ns', tz='UTC')))
+    array.exported = False
+    rows = gm.Features.from_columns([None, None], columns={'observed': array})
+    assert array.exported
+    assert rows.column('observed')[0].value == 1
+    assert rows.column('observed')[1] is None
+
+
+@pytest.mark.usefixtures('geopandas_available')
 def test_geodataframe_explicit_geometry_and_id_validation(
     points: gm.GeometryArray,
 ) -> None:
@@ -809,6 +1243,73 @@ def test_geodataframe_selects_only_geometry_without_active_column(
     with pytest.raises(ValueError, match='geometry column'):
         gm.from_geopandas(frame)
     assert canon(gm.from_geopandas(frame, geometry='other').geometries) == canon(points)
+
+
+@pytest.mark.usefixtures('geopandas_available')
+def test_geodataframe_snapshots_aware_datetimes(points: gm.GeometryArray) -> None:
+    zone = ZoneInfo('America/New_York')
+    early = datetime(2025, 11, 2, 1, 16, 24, 15433, tzinfo=zone)
+    late = early.replace(fold=1)
+    utc = early.astimezone(UTC)
+    fixed = timezone(timedelta(hours=5, minutes=30))
+    frame = gm.Features.from_columns(
+        points,
+        columns={
+            'local': [early, None, late],
+            'observed': [None, utc, None],
+            'fixed': [datetime.min.replace(tzinfo=fixed)] * 3,
+        },
+    ).to_geopandas()
+    assert isinstance(frame['observed'].dtype, pd.DatetimeTZDtype)
+    back = gm.from_geopandas(frame.iloc[::-1])
+    assert back.column('observed')[:] == (None, utc, None)
+    assert back.column('fixed')[0] == datetime.min.replace(tzinfo=fixed)
+    later, missing, earlier = back.column('local')[:]
+    assert missing is None
+    assert type(later) is datetime and type(earlier) is datetime
+    assert later.tzinfo == earlier.tzinfo == zone
+    assert (later.fold, earlier.fold) == (1, 0)
+    assert later.astimezone(UTC) - earlier.astimezone(UTC) == timedelta(hours=1)
+
+
+@pytest.mark.usefixtures('geopandas_available')
+def test_geodataframe_requires_exact_aware_datetimes(points: gm.GeometryArray) -> None:
+    frame = gm.Features(points).to_geopandas()
+    frame['at'] = pd.Series([-1000, None, 1000], dtype='datetime64[ns, UTC]')
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    tick = timedelta(microseconds=1)
+    expected = (epoch - tick, None, epoch + tick)
+    assert gm.from_geopandas(frame).column('at')[:] == expected
+    assert (
+        gm.Features.from_columns(points, columns={'at': frame['at']}).column('at')[:]
+        == expected
+    )
+    frame['at'] = pd.Series([1000, None, 1], dtype='datetime64[ns, UTC]')
+    with pytest.raises(TypeError, match=r'at.*exactly'):
+        gm.from_geopandas(frame)
+    with pytest.raises(TypeError, match=r'at.*exactly'):
+        gm.Features.from_columns(points, columns={'at': frame['at']})
+    with pytest.raises(TypeError, match='unsupported property value Timestamp'):
+        gm.Features.from_columns(points, columns={'at': list(frame['at'])})
+    frame['at'] = pd.Series([0, None, 253402300800], dtype='datetime64[s, UTC]')
+    with pytest.raises(TypeError, match=r'at.*exactly'):
+        gm.from_geopandas(frame)
+    fractional = pd.DatetimeTZDtype(unit='us', tz=timezone(timedelta(seconds=3) + tick))
+    frame['at'] = pd.Series([0, None, 1], dtype=fractional)
+    with pytest.raises(TypeError, match='fractional timezone offset'):
+        gm.from_geopandas(frame)
+
+    class CustomZone(tzinfo):
+        def utcoffset(self, dt: datetime | None) -> timedelta:
+            return timedelta(hours=1)
+
+        def dst(self, dt: datetime | None) -> timedelta:
+            return timedelta()
+
+    custom = pd.DatetimeTZDtype(unit='us', tz=CustomZone())
+    frame['at'] = pd.Series([0, None, 1], dtype=custom)
+    with pytest.raises(TypeError, match=r'at.*unsupported timezone'):
+        gm.from_geopandas(frame)
 
 
 @pytest.mark.usefixtures('geopandas_available')
@@ -959,3 +1460,45 @@ def test_pandas_series_slice_setitem_updates_selected_rows() -> None:
     assert series.array[2] == replacements[1]
     assert series.array[0] == gm.Point(0.0, 0.0)
     assert series.array[3] == gm.Point(3.0, 3.0)
+
+
+@pytest.mark.usefixtures('geopandas_available')
+@pytest.mark.parametrize(
+    'wkt',
+    [
+        'MULTIPOINT M EMPTY',
+        'MULTILINESTRING ZM EMPTY',
+        'MULTIPOLYGON Z EMPTY',
+        'GEOMETRYCOLLECTION M EMPTY',
+        'GEOMETRYCOLLECTION (POINT M (1 2 3), MULTIPOINT M EMPTY)',
+    ],
+)
+def test_geopandas_export_rejects_loss_of_empty_member_axes(wkt: str) -> None:
+    values = gm.GeometryArray([None, gm.from_wkt(wkt)])
+    with pytest.raises(gm.GeometryError, match=r'cannot preserve .* axes .*row 1'):
+        values.to_geopandas()
+    features = gm.Features.from_columns(
+        [gm.Point(1, 2), None], columns={'other': values}
+    )
+    with pytest.raises(gm.GeometryError, match=r'cannot preserve .* axes .*row 1'):
+        features.to_geopandas()
+
+
+@pytest.mark.usefixtures('geopandas_available')
+def test_geopandas_export_preserves_representable_axes() -> None:
+    import shapely
+
+    values = gm.GeometryArray([
+        gm.from_wkt('MULTIPOINT EMPTY'),
+        gm.from_wkt('POINT Z EMPTY'),
+        gm.from_wkt('POINT M EMPTY'),
+        gm.from_wkt('LINESTRING M EMPTY'),
+        gm.from_wkt('POLYGON ZM EMPTY'),
+        gm.from_wkt('MULTIPOINT M (EMPTY)'),
+        gm.from_wkt('GEOMETRYCOLLECTION (POINT M (1 2 3), POINT Z (1 2 4))'),
+    ])
+    if not hasattr(shapely, 'has_m') or shapely.geos_version < (3, 12, 0):
+        with pytest.raises(gm.GeometryError, match='preserving M requires'):
+            values.to_geopandas()
+        values = values[:2]
+    assert gm.from_geopandas(values.to_geopandas()).to_wkt() == values.to_wkt()

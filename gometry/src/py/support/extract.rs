@@ -1,18 +1,19 @@
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::{PyBytes, PyTypeMethods as _};
+use pyo3::types::{PyBytes, PyString, PyTypeMethods as _};
 
 use crate::boundary::FloatInput;
 use crate::crs::frame::Frame;
-use crate::geometry::storage::ValidityBuilder;
+use crate::geometry::space::GeometryModel;
 use crate::geometry::{MOrdinate, Point, Shape, ZOrdinate};
+use crate::io::LegacyGeoJsonCrsPolicy;
 use crate::py::errors;
 use crate::py::errors::GeometryError;
+use crate::py::functions::bulk_rows::{StreamedRow, native_geometry_rows};
 use crate::py::numpy::reject_masked_array;
 use crate::py::support::{
-    Bound, GeoJsonDecodeContext, GeometryInput, InvalidGeometryError, Py, PyAny, PyAnyMethods as _,
-    PyErr, PyGeometry, PyGeometryArray, PyResult, PyTypeError, Python, Space, Value,
-    classify_input, exact_geometry, float_values_at_most, float_values_exact, is_mapping_like,
-    note_array_row,
+    Bound, InvalidGeometryError, PyAny, PyAnyMethods as _, PyErr, PyGeometry, PyGeometryArray,
+    PyResult, PyTypeError, Python, Space, Value, classify_input, exact_geometry,
+    float_values_at_most, float_values_exact, mapping_as_dict,
 };
 
 pub(crate) fn point_xy(shape: &Shape) -> PyResult<(f64, f64)> {
@@ -47,9 +48,8 @@ pub(crate) fn exact_backed_bytes(value: &Bound<'_, PyAny>) -> Option<PyBackedByt
         .map(|bytes| bytes.clone().into())
 }
 
-/// Extract a native feature collection before interpreting individual rows as
-/// foreign geometry-like objects. Its column retains row positions and Space.
-fn feature_geometry_column<'py>(
+/// A whole table can project its existing geometry column even when empty.
+fn feature_geometries<'py>(
     value: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Bound<'py, PyGeometryArray>>> {
     let py = value.py();
@@ -63,18 +63,33 @@ fn feature_geometry_column<'py>(
     Ok(None)
 }
 
-/// Geometry rows already owned by a native array, directly or through Features.
+/// Resolve a column before its scalar/row decision. A replacement is either
+/// an already interpreted GeometryArray or unlabelled rows in input order.
+/// Exact native arrays need neither a replacement nor a Python refcount.
+pub(crate) fn geometry_source<'py>(
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if value.is_exact_instance_of::<PyGeometryArray>() {
+        return Ok(None);
+    }
+    if let Some(array) = feature_geometries(value)? {
+        return Ok(Some(array.into_any()));
+    }
+    super::normalize_column(value, super::ColumnReader::Geometry)
+}
+
+/// Geometry rows in a native array, directly or through an owning column.
 /// Do not clone the array or acquire a Python reference in the direct lane.
 pub(crate) enum NativeGeometryColumn<'a, 'py> {
     Array(&'a PyGeometryArray),
-    Features(Bound<'py, PyGeometryArray>),
+    Owned(Bound<'py, PyGeometryArray>),
 }
 
 impl NativeGeometryColumn<'_, '_> {
     pub(crate) fn array(&self) -> &PyGeometryArray {
         match self {
             Self::Array(array) => array,
-            Self::Features(column) => column.get(),
+            Self::Owned(column) => column.get(),
         }
     }
 }
@@ -85,51 +100,11 @@ pub(crate) fn native_geometry_column<'a, 'py>(
     if let Some(array) = crate::exact_geometry_array(value) {
         return Ok(Some(NativeGeometryColumn::Array(array)));
     }
-    Ok(feature_geometry_column(value)?.map(NativeGeometryColumn::Features))
-}
-
-/// One canonical boundary representation for APIs that reduce a geometry,
-/// ``GeometryArray``, or general iterable to present geometry items.
-///
-/// Borrow native scalar/array inputs until an owning collection is actually
-/// required; only the foreign/general iterable lane is coerced eagerly. This
-/// keeps aggregate and index-like operations from rediscovering the same
-/// three-way classification.
-enum GeometryValues<'a> {
-    One(&'a PyGeometry),
-    Array(&'a PyGeometryArray),
-    Collected(Vec<PyGeometry>),
-}
-
-impl<'a> GeometryValues<'a> {
-    fn parse(values: &'a Bound<'_, PyAny>) -> PyResult<Self> {
-        match classify_input(values) {
-            Some(GeometryInput::One(geometry)) => Ok(Self::One(geometry)),
-            Some(GeometryInput::Many(array)) => Ok(Self::Array(array)),
-            None => {
-                let iter = values.try_iter()?;
-                Ok(Self::Collected(coerce_geometry_iter(
-                    values.py(),
-                    iter,
-                    true,
-                    crate::io::LegacyGeoJsonCrsPolicy::Adopt(None),
-                )?))
-            },
-        }
-    }
-
-    fn into_items(self) -> PyResult<Vec<PyGeometry>> {
-        match self {
-            Self::One(geometry) => Ok(vec![geometry.clone()]),
-            Self::Array(array) if array.has_missing() => Err(missing_geometry_items_error()),
-            Self::Array(array) => array.items(),
-            Self::Collected(items) => Ok(items),
-        }
-    }
-}
-
-pub(crate) fn geometry_items(values: &Bound<'_, PyAny>) -> PyResult<Vec<PyGeometry>> {
-    GeometryValues::parse(values)?.into_items()
+    let array = match feature_geometries(value)? {
+        Some(array) => Some(array),
+        None => super::declared_geometry_column(value)?,
+    };
+    Ok(array.map(NativeGeometryColumn::Owned))
 }
 
 /// Normalize a scalar, native array, or iterable of native geometry rows to
@@ -142,62 +117,16 @@ pub(crate) fn normalize_geometry_batch<'py>(
     if classify_input(value).is_some() {
         return Ok(value.clone());
     }
-    if let Some(column) = feature_geometry_column(value)? {
-        return Ok(column.into_any());
+    let source = geometry_source(value)?;
+    let value = source.as_ref().unwrap_or(value);
+    if value.is_exact_instance_of::<PyGeometryArray>() {
+        return Ok(value.clone());
     }
     let iterator = crate::py_iter_or_error(value, || {
         crate::broadcast::expected_geometry_or_array_for(value)
     })?;
-    let capacity = crate::optional_len(value)?.unwrap_or_default();
-    let mut rows = Vec::with_capacity(capacity);
-    for (logical_row, item) in iterator.enumerate() {
-        let item = item?;
-        if item.is_none() {
-            rows.push(None);
-            continue;
-        }
-        let Some(geometry) = exact_geometry(&item) else {
-            return Err(note_array_row(
-                PyTypeError::new_err("iterable rows must be Geometry or None"),
-                logical_row,
-            ));
-        };
-        rows.push(Some(geometry.clone()));
-    }
-
-    let first = rows.iter().flatten().next();
-    let frame = first.map_or_else(Space::default, |geometry| geometry.frame.clone());
-    if let Some(first) = first {
-        for (logical_row, geometry) in rows
-            .iter()
-            .enumerate()
-            .filter_map(|(row, value)| value.as_ref().map(|geometry| (row, geometry)))
-        {
-            first
-                .frame
-                .compatible(&geometry.frame, "GeometryArray")
-                .map_err(PyErr::from)
-                .map_err(|error| note_array_row(error, logical_row))?;
-        }
-    }
-
-    let array = py.detach(|| {
-        let mut shapes = Vec::with_capacity(rows.iter().flatten().count());
-        let mut validity = ValidityBuilder::with_capacity(rows.len());
-        for geometry in rows {
-            validity.push(geometry.is_some());
-            if let Some(geometry) = geometry {
-                shapes.push(geometry.shape.shape().clone());
-            }
-        }
-        let present = PyGeometryArray::from_shapes(shapes, frame)?;
-        if let Some(mask) = validity.finish() {
-            PyGeometryArray::scatter_present_rows(&present, mask)
-        } else {
-            Ok(present)
-        }
-    })?;
-    Ok(Py::new(py, array)?.into_any().bind(py).clone())
+    let array = native_geometry_rows(value, iterator, |_, _| Ok(()))?;
+    Ok(Bound::new(py, array)?.into_any())
 }
 
 pub(crate) fn missing_geometry_items_error() -> PyErr {
@@ -208,164 +137,196 @@ pub(crate) fn missing_geometry_items_error() -> PyErr {
     )
 }
 
-pub(crate) enum OwnedGeometryItem {
-    Native(PyGeometry),
-    Wkb(OwnedBytes),
-    GeoJson(Value),
+/// Projecting features is intentional for a geometry query, but would
+/// silently discard an existing ID and attributes when building a new table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeaturePolicy {
+    Project,
+    Reject,
 }
 
-pub(crate) fn own_geometry_item(item: &Bound<'_, PyAny>) -> PyResult<OwnedGeometryItem> {
-    if let Some(geometry) = exact_geometry(item) {
-        return Ok(OwnedGeometryItem::Native(geometry.clone()));
+/// Even an unlocated Feature can declare a CRS. Preserve that constraint
+/// without inventing a geometry or letting a bare None establish a frame.
+pub(crate) enum GeometryRow<T = PyGeometry> {
+    Present(T),
+    Missing(Option<Space>),
+}
+
+pub(crate) enum OwnedGeometryItem {
+    Native(PyGeometry),
+    Bytes(OwnedBytes),
+    Shapely(OwnedBytes),
+    Mapping(Value),
+    Missing,
+}
+
+/// The transport is binary for Shapely, but its source model is still Planar.
+fn require_planar_import(selected: Option<&Space>) -> crate::error::Result<()> {
+    if let Some(space) = selected
+        && space.model() != GeometryModel::Planar
+    {
+        return Err(crate::GeometryErrorKind::ModelMismatch {
+            operation: "planar geometry import".into(),
+            left: GeometryModel::Planar.name(),
+            right: space.model().name(),
+        }
+        .into());
     }
-    if let Some(bytes) = crate::capture_bytes(item)?.bytes() {
-        return Ok(OwnedGeometryItem::Wkb(bytes));
+    Ok(())
+}
+
+pub(crate) fn own_geo_interface(item: &Bound<'_, PyAny>) -> PyResult<Option<OwnedGeometryItem>> {
+    if super::is_shapely_geometry(item)? {
+        let bytes = super::shapely::to_wkb(item)?;
+        return Ok(Some(OwnedGeometryItem::Shapely(wkb_payload(&bytes)?)));
     }
-    if is_mapping_like(item)? {
-        return Ok(OwnedGeometryItem::GeoJson(
-            super::geojson::parse_geojson_geometry_mapping(item)?,
-        ));
-    }
-    if let Some(interface) = item.getattr_opt(pyo3::intern!(item.py(), "__geo_interface__"))? {
-        return Ok(OwnedGeometryItem::GeoJson(
-            super::geojson::parse_geojson_geometry_mapping(&interface)?,
-        ));
-    }
-    if item.cast::<pyo3::types::PyString>().is_ok() {
-        return Err(PyTypeError::new_err(
-            "expected Geometry, got a str; strings parse via from_wkt/from_geojson",
-        ));
-    }
-    Err(PyTypeError::new_err(format!(
-        "expected Geometry, got {}",
-        item.get_type()
-            .name()
-            .map_or_else(|_| "<unknown>".to_owned(), |name| name.to_string())
+    let interface = item.getattr_opt(pyo3::intern!(item.py(), "__geo_interface__"))?;
+    let Some(mapping) = mapping_as_dict(interface.as_ref().unwrap_or(item))? else {
+        if interface.is_some() {
+            return Err(PyTypeError::new_err(
+                "__geo_interface__ must provide a geometry mapping",
+            ));
+        }
+        return Ok(None);
+    };
+    Ok(Some(OwnedGeometryItem::Mapping(
+        super::project_geo_interface(&mapping)?,
     )))
 }
 
-pub(crate) fn parse_owned_geometry_item(
-    item: &OwnedGeometryItem,
-    policy: crate::io::LegacyGeoJsonCrsPolicy<'_>,
-    selected: Option<&Space>,
-) -> crate::error::Result<PyGeometry> {
-    match item {
-        OwnedGeometryItem::Native(geometry) => Ok(geometry.clone()),
-        OwnedGeometryItem::Wkb(bytes) => {
-            let parsed = crate::io::parse_wkb(bytes.as_slice())?;
-            let crs = crate::io::crs_from_optional_srid(parsed.srid)?.map(crate::crs_arc);
-            Ok(PyGeometry::with_frame(
-                parsed.shape,
-                Space::for_import(Frame::new(crs, None)?, selected, "geometry import")?,
-            ))
-        },
-        OwnedGeometryItem::GeoJson(value) => {
-            let Some((shape, frame)) = crate::coerce_geojson_geometry_value(
-                value,
-                GeoJsonDecodeContext::GeometryLike,
-                policy,
-                None,
-            )?
-            else {
-                return Err(crate::io::IoError::geojson(
-                    "Feature has null geometry (an unlocated feature); use from_geojson to retain its properties and ID",
+/// Capture a scalar exactly once. `None` here means it isn't a geometry
+/// carrier: a caller accepting batches can still acquire the iterator.
+pub(crate) fn try_own_geometry_item(
+    item: &Bound<'_, PyAny>,
+    rows: FeaturePolicy,
+) -> PyResult<Option<OwnedGeometryItem>> {
+    if let Some(geometry) = exact_geometry(item) {
+        return Ok(Some(OwnedGeometryItem::Native(geometry.clone())));
+    }
+    if super::is_builtin_buffer(item) {
+        return Ok(crate::capture_bytes(item)?
+            .bytes()
+            .map(OwnedGeometryItem::Bytes));
+    }
+    let py = item.py();
+    if item.is_instance(super::feature_type(py)?)? {
+        if rows == FeaturePolicy::Reject {
+            return Err(PyTypeError::new_err(
+                "expected a geometry column, not Feature rows; use Features.from_rows(rows) or pass each feature.geometry",
+            ));
+        }
+        let geometry = item.getattr(pyo3::intern!(py, "geometry"))?;
+        if geometry.is_none() {
+            return Ok(Some(OwnedGeometryItem::Missing));
+        }
+        let value = exact_geometry(&geometry)
+            .ok_or_else(|| PyTypeError::new_err("Feature.geometry must be a Geometry or None"))?;
+        return Ok(Some(OwnedGeometryItem::Native(value.clone())));
+    }
+    if crate::exact_geometry_array(item).is_some() || item.is_instance(super::features_type(py)?)? {
+        return Err(PyTypeError::new_err(
+            "expected one geometry per row, not a geometry or feature column",
+        ));
+    }
+    if let Some(bytes) = crate::capture_bytes(item)?.bytes() {
+        return Ok(Some(OwnedGeometryItem::Bytes(bytes)));
+    }
+    let captured = own_geo_interface(item)?;
+    if rows == FeaturePolicy::Reject
+        && let Some(OwnedGeometryItem::Mapping(projected)) = &captured
+        && projected
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("Feature")
+                    || kind.eq_ignore_ascii_case("FeatureCollection")
+            })
+    {
+        return Err(PyTypeError::new_err(
+            "expected a geometry column, not feature mappings; use from_geojson for GeoJSON features or select their geometries explicitly",
+        ));
+    }
+    Ok(captured)
+}
+
+pub(crate) fn own_geometry_item(
+    item: &Bound<'_, PyAny>,
+    rows: FeaturePolicy,
+) -> PyResult<Option<OwnedGeometryItem>> {
+    if !item.is_none() {
+        match try_own_geometry_item(item, rows)? {
+            Some(OwnedGeometryItem::Missing) => {},
+            Some(owned) => return Ok(Some(owned)),
+            None if item.is_instance_of::<PyString>() => {
+                return Err(PyTypeError::new_err(
+                    "expected Geometry, got a str; strings parse via from_wkt/from_geojson",
                 ));
-            };
-            let space = Space::for_import(frame.frame().clone(), selected, "geometry import")?;
-            Ok(PyGeometry::with_frame(shape, space))
-        },
-    }
-}
-
-fn coerce_geometry_iter<'py>(
-    py: pyo3::Python<'py>,
-    iter: Bound<'py, pyo3::types::PyIterator>,
-    note_rows: bool,
-    policy: crate::io::LegacyGeoJsonCrsPolicy<'_>,
-) -> PyResult<Vec<PyGeometry>> {
-    let mut output = Vec::new();
-    for (row, item) in iter.enumerate() {
-        let item = item?;
-        crate::check_python_signals(py, row)?;
-        if item.is_none() {
-            return Err(missing_geometry_items_error());
+            },
+            None => {
+                return Err(PyTypeError::new_err(format!(
+                    "expected Geometry, got {}",
+                    item.get_type().name()?
+                )));
+            },
         }
-        let owned = match own_geometry_item(&item) {
-            Ok(owned) => owned,
-            Err(error) => {
-                return Err(if note_rows {
-                    crate::note_array_row(error, row)
-                } else {
-                    error
-                });
-            },
-        };
-        let parsed = py.detach(|| parse_owned_geometry_item(&owned, policy, None));
-        drop(owned);
-        let geometry = match parsed {
-            Ok(geometry) => geometry,
-            Err(error) => {
-                return Err(if note_rows {
-                    crate::note_array_row(error.into(), row)
-                } else {
-                    error.into()
-                });
-            },
-        };
-        output.push(geometry);
     }
-    Ok(output)
+    Ok(None)
 }
 
-pub(crate) fn coerce_present_geometry_items<'a, 'py>(
-    items: impl Iterator<Item = &'a Bound<'py, PyAny>> + Clone,
-    note_rows: bool,
-    policy: crate::io::LegacyGeoJsonCrsPolicy<'_>,
+fn import_geo_interface<T: From<StreamedRow>>(
+    value: &Value,
     selected: Option<&Space>,
-) -> PyResult<Vec<PyGeometry>>
-where
-    'py: 'a,
-{
-    let Some(first) = items.clone().next() else {
-        return Ok(Vec::new());
-    };
-    let py = first.py();
-    // Callers replay collected objects, not Python providers, when counting
-    // the present rows for this reservation.
-    let mut owned = Vec::with_capacity(items.clone().count());
-    for (row, item) in items.enumerate() {
-        match own_geometry_item(item) {
-            Ok(item) => owned.push(item),
-            Err(error) => {
-                return Err(if note_rows {
-                    crate::note_array_row(error, row)
-                } else {
-                    error
-                });
-            },
-        }
-    }
-    let parsed = py.detach(|| {
-        let mut output = Vec::with_capacity(owned.len());
-        for (row, item) in owned.iter().enumerate() {
-            let geometry =
-                parse_owned_geometry_item(item, policy, selected).map_err(|error| (row, error))?;
-            output.push(geometry);
-        }
-        Ok::<_, (usize, crate::error::Error)>(output)
+) -> crate::error::Result<GeometryRow<T>> {
+    require_planar_import(selected)?;
+    let policy = selected.map_or(LegacyGeoJsonCrsPolicy::Adopt, |space| {
+        LegacyGeoJsonCrsPolicy::Fixed(space.crs_str())
     });
-    drop(owned);
-    let parsed = match parsed {
-        Ok(parsed) => parsed,
-        Err((row, error)) => {
-            return Err(if note_rows {
-                crate::note_array_row(error.into(), row)
-            } else {
-                error.into()
-            });
-        },
+    let (shape, adopted) = crate::io::parse_geo_interface(value, policy)?;
+    let space = match selected {
+        Some(space) => Some(space.clone()),
+        None => adopted
+            .map(|crs| Space::new_planar(Some(crate::crs_arc(crs)), None))
+            .transpose()?,
     };
-    Ok(parsed)
+    Ok(match shape {
+        Some(shape) => GeometryRow::Present(T::from(StreamedRow {
+            shape,
+            space: space.unwrap_or_default(),
+        })),
+        None => GeometryRow::Missing(space),
+    })
+}
+
+impl OwnedGeometryItem {
+    /// Consume native owners directly; leave binary owners in the batch for
+    /// release when the thread is attached again.
+    pub(crate) fn parse_row<T: From<PyGeometry> + From<StreamedRow>>(
+        &mut self,
+        selected: Option<&Space>,
+        srids: &mut crate::io::EpsgSrids,
+    ) -> crate::error::Result<GeometryRow<T>> {
+        let bytes = match self {
+            Self::Native(_) => {
+                let Self::Native(geometry) = std::mem::replace(self, Self::Missing) else {
+                    unreachable!("matched a native geometry")
+                };
+                return Ok(GeometryRow::Present(geometry.into()));
+            },
+            Self::Mapping(value) => return import_geo_interface(value, selected),
+            Self::Missing => return Ok(GeometryRow::Missing(None)),
+            Self::Bytes(bytes) => bytes,
+            Self::Shapely(bytes) => {
+                require_planar_import(selected)?;
+                bytes
+            },
+        };
+        let (shape, crs) = srids.decode_wkb(bytes.as_slice())?;
+        let space = Space::for_import(Frame::new(crs, None)?, selected, "geometry import")?;
+        Ok(GeometryRow::Present(T::from(StreamedRow {
+            shape: space.admit_coordinates(shape)?,
+            space,
+        })))
+    }
 }
 
 pub(crate) fn extract_points(

@@ -126,14 +126,65 @@ def test_nullable_iterable_all_missing_keeps_logical_rows() -> None:
     ]
 
 
-def test_iterable_type_error_precedes_earlier_frame_mismatch() -> None:
-    values = [
-        gm.Point(0.0, 0.0, space=gm.Space(crs=4326)),
-        gm.Point(0.0, 0.0, space=gm.Space(crs=3857)),
-        object(),
-    ]
-    with pytest.raises(TypeError, match='iterable rows must be Geometry or None'):
-        gm.shortest_line(iter(values), gm.Point(3.0, 4.0))
+def test_operand_admission_stops_at_first_decisive_row() -> None:
+    a = gm.Point(0, 0, space=gm.Space(crs=4326))
+    b = gm.Point(0, 0, space=gm.Space(crs=3857))
+
+    def source() -> Iterator[gm.Point | None]:
+        yield a
+        yield None
+        yield b
+        raise AssertionError('read past a frame conflict')
+
+    for operation in (gm.shortest_line, gm.distance, gm.intersects):
+        with pytest.raises(gm.CRSMismatchError) as caught:
+            operation(source(), a)
+        assert caught.value.row == 2
+        assert caught.value.__notes__ == ['while processing array element 2']
+    with pytest.raises(gm.CRSMismatchError) as conflict:
+        gm.shortest_line(a, [a, b, object()])
+    assert conflict.value.row == 1
+    with pytest.raises(
+        TypeError, match='iterable rows must be Geometry or None'
+    ) as wrong:
+        gm.shortest_line(a, iter([a, object(), b]))
+    assert wrong.value.__notes__ == ['while processing array element 1']
+
+
+def test_operand_infers_the_curve_model_only_after_considering_all_rows() -> None:
+    chart = gm.Space(crs=4326, model='chart')
+    sphere = gm.Space(crs=4326, model='spherical')
+    a = gm.Point(175, 0, space=chart)
+    q = gm.Point(180, 0, space=sphere)
+    line = gm.LineString([(170, 0), (-170, 0)], space=sphere)
+    rows = [a, q, None, line]
+    np.testing.assert_array_equal(
+        gm.intersects(iter(rows), q), [False, True, False, True]
+    )
+    np.testing.assert_allclose(
+        gm.distance(q, rows[::-1]), gm.distance(q, gm.GeometryArray(rows[::-1]))
+    )
+    with pytest.raises(gm.GeometryError, match='explicit common Space'):
+        gm.intersects(iter([a, q]), q)
+
+    failure = RuntimeError('source stopped before the resolving line')
+
+    def interrupted() -> Iterator[gm.Point]:
+        yield a
+        yield q
+        raise failure
+
+    with pytest.raises(RuntimeError) as provider:
+        gm.intersects(interrupted(), q)
+    assert provider.value is failure
+
+
+def test_empty_parts_operand_still_owns_its_space() -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    empty = gm.MultiPoint(space=space).parts
+    assert len(gm.intersects(empty, gm.Point(0, 0, space=space))) == 0
+    with pytest.raises(gm.CRSMismatchError):
+        gm.distance(gm.Point(0, 0), empty)
 
 
 @pytest.mark.parametrize(

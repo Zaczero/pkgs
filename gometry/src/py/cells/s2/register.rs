@@ -6,9 +6,7 @@ use crate::geometry::Shape;
 use crate::grid::s2::cellid::CellId;
 use crate::grid::s2::coverer::{CoverRule, Coverer, Covering};
 use crate::grid::source_query::GridSourceOwner;
-use crate::py::cells::coverage_ops::{
-    GridCoverError, cover_working_shape, envelope_windows, spherical_envelope_windows,
-};
+use crate::py::cells::coverage_ops::{GridCoverError, envelope_windows};
 use crate::py::cells::s2::PyS2Cell;
 use crate::py::cells::s2::functions::{_unpickle_s2_cell_v1, s2_bounding_cell, s2_cells, s2_cover};
 use crate::py::cells::s2::parse::S2LevelBudget;
@@ -275,16 +273,7 @@ pub(crate) fn build_coverage(
         return Ok(membership_from_tagged(tagged, cell_rule, None));
     }
     let (tagged, bbox_visible) = if cell_rule == CellRule::Bbox {
-        let windows = match domain {
-            crate::geometry::TopologyDomain::Spherical(frame) => {
-                spherical_envelope_windows(geometry.shape.as_ref(), frame)?
-            },
-            crate::geometry::TopologyDomain::Cartesian
-            | crate::geometry::TopologyDomain::Chart(_) => {
-                let cover_shape = cover_working_shape(&geometry.frame, geometry.shape.as_ref())?;
-                envelope_windows(&cover_shape)
-            },
-        };
+        let windows = envelope_windows(geometry.shape.as_ref(), domain)?;
         let windows = windows
             .into_iter()
             .map(crate::geometry::bounds_to_shape)
@@ -357,7 +346,8 @@ mod bbox_window_dedup_tests {
 
     fn windows(lines: Vec<Shape>) -> Vec<Shape> {
         let source = Shape::geometry_collection(lines).expect("valid bbox components");
-        envelope_windows(&source)
+        envelope_windows(&source, crate::geometry::TopologyDomain::Cartesian)
+            .unwrap()
             .into_iter()
             .map(|bounds| crate::geometry::bounds_to_shape(bounds).unwrap())
             .collect()

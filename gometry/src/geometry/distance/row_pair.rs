@@ -328,8 +328,8 @@ impl<'a> RowMetricPair<'a> {
             return Ok(Some(points_dwithin(left, right, distance)));
         }
         let bounds = left_bounds.zip(right_bounds);
-        let limit = distance * distance;
-        if limit.is_finite()
+        let limit = crate::geometry::planar_squared_limit(distance);
+        if limit.is_normal()
             && bounds.is_some_and(|(left, right)| bounds_distance_squared(left, right) > limit)
         {
             return Ok(Some(false));

@@ -61,7 +61,7 @@ assert declared.coords.to_nested() == raw.coords.to_nested() == [21.0, 52.0]
 
 projected = declared.to_space(gm.Space(crs=3857, model="planar"))
 print('space after to_space:', projected.space)
-print('coords after to_space:', list(projected.coords))
+print('coords after to_space (m):', list(projected.quantize(3).coords))
 assert isclose(projected.x, 2_337_709.307, rel_tol=0.0, abs_tol=0.001)
 assert isclose(projected.y, 6_800_125.454, rel_tol=0.0, abs_tol=0.001)
 
@@ -428,10 +428,15 @@ Planar boxes.
 Planar boxes retain literal coordinate bounds, including values outside any
 geographic range. Chart and Spherical boxes use the geographic frame's native
 longitude and latitude domain; out-of-pole latitude is rejected rather than
-interpreted as a corner-only fallback. Valid degenerate bounds remain
-inspectable, but degeneracy does not guarantee a valid polygonal region. A
-Chart seam-crossing box uses endpoints in the frame's native periodic longitude
-range.
+interpreted as a corner-only fallback.
+
+`box` and `boxes` still return polygons for zero width or height. You can
+inspect their coordinates, but don't rely on them as valid regions. For
+example, in Chart or Spherical Space on EPSG:4326, a box from `(-120, 0)`
+to `(120, 0)` traces the equator through longitude 0 and back, not the
+shorter route through the antimeridian. Away from the equator, Spherical
+boxes approximate the parallel under `tolerance` even at zero height. Use
+`envelope` on the original geometry when you need a point or line instead.
 
 !!! note "Why geodesic and projected answers differ"
     [Web Mercator](https://epsg.org/crs_3857/WGS-84-Pseudo-Mercator.html) is a
@@ -449,7 +454,7 @@ geodesic; on a projected or CRS-free point they are planar.
 - [`gm.bearing(pt, other)`][gometry.bearing] — initial heading (degrees) from one point to another.
 - [`gm.distance(a, b, path='rhumb')`][gometry.distance] — constant-bearing distance
   in meters between points on a geographic CRS. This route option applies only
-  to point operands and does not accept a `unit` override.
+  to point operands and accepts `unit='meters'`.
 - [`pt.destination(bearing, distance)`][gometry.Point.destination] — walk `distance` in CRS-natural units
   (meters on a geographic CRS; native linear units when projected; coordinate
   units when CRS-free; override with `unit=`) along `bearing` degrees and return
@@ -457,12 +462,17 @@ geodesic; on a projected or CRS-free point they are planar.
 - [`gm.point_between(a, b, distance, *, normalized=False)`][gometry.point_between] — a point partway
   between two points.
 
+For `point_between` and `segmentize` with `path='rhumb'`, a route from a
+pole to a nonpolar point follows the destination meridian. For example,
+from `(0, 90)` to `(30, 70)` the midpoint is on longitude 30°. The original
+pole coordinate stays unchanged.
+
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
 start = gm.Point(2.3522, 48.8566, space=gm.Space(crs=4326, model="chart"))
 arrival = start.destination(45.0, 100_000.0)
-print(arrival.to_wkt())
+print(arrival.quantize(6).to_wkt())
 print(round(gm.distance(
     gm.Point(-73.8, 40.6, space=gm.Space(crs=4326, model="chart")),
     gm.Point(-0.5, 51.6, space=gm.Space(crs=4326, model="chart")),
@@ -1089,6 +1099,19 @@ edge must stay on the same side of the cut, keep the original coordinates
 when they are already in the target frame, or request `force_over=True`
 for the transformation. This disables wrapping, not floating-point rounding.
 
+To inspect a regional transformation, pass a source coordinate to
+[`CRS.operation`][gometry.CRS.operation], for example
+`gm.CRS(4267).operation(4326, at=(-75, 40), only_best=False)`. Selection runs
+at that point, so `only_best=True` can raise if the best local grid is missing.
+Without `at`, PROJ may not yet have selected an operation.
+
+An unresolved operation or one whose angular behavior cannot be expressed
+by a PROJ string has `definition=None`. In particular, `force_over=True`
+applies at runtime, so the operation and its steps omit their definitions.
+Use `gm.crs_transform(..., force_over=True)` to repeat the transformation.
+Appending `+over` to a pipeline string affects only its last step and can
+still wrap longitude in an earlier step.
+
 ### Keep the shape of a raster
 
 `crs_transform` uses **X, Y** order: longitude, latitude for a geographic CRS,
@@ -1130,6 +1153,9 @@ On failure, use the exception's `code` rather than matching message text:
 - `resource_unavailable`: check the operation's resource files and search paths.
 
 Handle unclassified errors (`other` or no code) without guessing a cause.
+For projection failures in `gm.crs_transform`, `TransformError.source` and
+`TransformError.target` identify the CRS pair (for example, `EPSG:4326` and
+`EPSG:3857`).
 `coordinate_index`, when available, counts from zero in logical C order,
 not the storage order of a sliced view. Use `np.unravel_index(index, x.shape)`
 to locate a failed pixel. A geometry array's `row` identifies a geometry,

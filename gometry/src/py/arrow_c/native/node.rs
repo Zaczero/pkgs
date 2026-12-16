@@ -1,5 +1,5 @@
 use super::buffers::{OwnedBuffer, OwnedBufferSlots, snapshot_native_buffers};
-use super::layout::{ArrowFormat, NullCount};
+use super::layout::ArrowFormat;
 use super::{
     AdmittedArrowSchema, Arc, CaptureLayout, ClassifiedGeometrySchema, GeometryEncoding,
     GeometryModel, NativeArrowClassification, NativeArrowLayout, NativeNode, PyResult, PyTypeError,
@@ -147,9 +147,19 @@ pub(super) fn build_owned_node_admitted(
     schema: &AdmittedArrowSchema,
     effective_missing: Option<storage::ValidityMask>,
 ) -> PyResult<NativeNode> {
-    let buffers = snapshot_native_buffers(validated)?;
-    // Own-row nulls from owned validity, OR'd with any ancestor mask.
-    let effective_missing = merge_owned_row_missing(validated, &buffers, effective_missing)?;
+    if effective_missing
+        .as_ref()
+        .is_some_and(|mask| mask.len() != validated.length)
+    {
+        return Err(PyTypeError::new_err(
+            "Arrow ancestor missing length does not match child length",
+        ));
+    }
+    let (buffers, own) = snapshot_native_buffers(validated)?;
+    let effective_missing = match (effective_missing, own) {
+        (None, mask) | (mask, None) => mask,
+        (Some(ancestor), Some(own)) => union_many([Some(&ancestor), Some(&own)]),
+    };
     let mut field_names = Vec::with_capacity(validated.n_children);
     let mut children = Vec::with_capacity(validated.n_children);
     for (index, child_schema) in schema.children.iter().enumerate() {
@@ -243,9 +253,9 @@ pub(super) fn build_owned_node_admitted(
 /// The relation is structural, not a Struct special case: Struct preserves a
 /// row index, variable lists expand it through their rebased owned offsets,
 /// and fixed-size lists expand it through their declared width.  Child-own
-/// nulls merge later via [`merge_owned_row_missing`] after the child has been
+/// nulls merge later via [`build_owned_node_admitted`] after the child has been
 /// snapshotted — never through producer memory.
-pub(super) fn project_ancestor_missing(
+fn project_ancestor_missing(
     parent: &CaptureLayout,
     parent_buffers: &OwnedBufferSlots,
     parent_effective: Option<&storage::ValidityMask>,
@@ -351,82 +361,5 @@ pub(super) fn project_ancestor_missing(
         | ArrowFormat::LargeBinary
         | ArrowFormat::BinaryView
         | ArrowFormat::Float64 => Ok(None),
-    }
-}
-
-/// OR this node's owned validity nulls into an ancestor missing mask.
-/// Runs only after [`snapshot_native_buffers`] so content is owned.
-pub(super) fn merge_owned_row_missing(
-    array: &CaptureLayout,
-    buffers: &OwnedBufferSlots,
-    ancestor: Option<storage::ValidityMask>,
-) -> PyResult<Option<storage::ValidityMask>> {
-    let len = array.length;
-    if ancestor.as_ref().is_some_and(|mask| mask.len() != len) {
-        return Err(PyTypeError::new_err(
-            "Arrow ancestor missing length does not match child length",
-        ));
-    }
-    if matches!(array.null_count, NullCount::Known(0)) {
-        return Ok(ancestor);
-    }
-    let Some(OwnedBuffer::Bytes(bitmap)) = buffers.get(0) else {
-        if matches!(array.null_count, NullCount::Known(n) if n > 0) {
-            return Err(PyTypeError::new_err(
-                "Arrow validity bitmap is required when null_count > 0",
-            ));
-        }
-        return Ok(ancestor);
-    };
-    if bitmap.is_empty() {
-        return Ok(ancestor);
-    }
-    let bit_offset = array.offset % 8;
-    let end = bit_offset
-        .checked_add(len)
-        .ok_or_else(|| PyTypeError::new_err("Arrow validity index overflows"))?;
-    if end.div_ceil(8) > bitmap.len() {
-        return Err(PyTypeError::new_err(
-            "Arrow validity bitmap is shorter than declared",
-        ));
-    }
-    let own = storage::ValidityMask::from_bitmap(
-        crate::geometry::SharedSlice::from_arc_vec(Arc::clone(bitmap)),
-        bit_offset,
-        len,
-    );
-    Ok(union_many([ancestor.as_ref(), own.as_ref()]))
-}
-
-pub(super) fn owned_or_raw_row_valid(
-    array: &CaptureLayout,
-    buffers: &OwnedBufferSlots,
-    row: usize,
-) -> PyResult<bool> {
-    match array.null_count {
-        NullCount::Known(0) => Ok(true),
-        NullCount::Known(_) | NullCount::Unknown => {
-            let Some(OwnedBuffer::Bytes(bitmap)) = buffers.get(0) else {
-                if matches!(array.null_count, NullCount::Known(n) if n > 0) {
-                    return Err(PyTypeError::new_err(
-                        "Arrow validity bitmap is required when null_count > 0",
-                    ));
-                }
-                return Ok(true);
-            };
-            if bitmap.is_empty() {
-                return Ok(true);
-            }
-            let bit = array
-                .offset
-                .rem_euclid(8)
-                .checked_add(row)
-                .ok_or_else(|| PyTypeError::new_err("Arrow validity index overflows"))?;
-            let byte_index = bit / 8;
-            let byte = bitmap.get(byte_index).copied().ok_or_else(|| {
-                PyTypeError::new_err("Arrow validity bitmap is shorter than declared")
-            })?;
-            Ok((byte & (1 << (bit % 8))) != 0)
-        },
     }
 }

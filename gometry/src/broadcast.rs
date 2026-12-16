@@ -6,7 +6,6 @@
 //! distance/dwithin broadcasts, and shared classifiers/helpers. Reaches the
 //! crate-root model and sibling modules via `use super::*`; re-exported at the
 //! crate root.
-use pyo3::prelude::*;
 use pyo3::types::PyAny;
 
 use crate::geometry::storage;
@@ -14,7 +13,7 @@ use crate::{
     Arc, Bound, Bounds, CoordinateInput, F64Param, GeometryArrayStorage, GeometryErrorKind, Point,
     PreparedPlan, Py, PyBool, PyErr, PyGeometry, PyGeometryArray, PyResult, PyTypeError, Python,
     Shape, ShapeData, Space, broadcast_coordinate_input, coordinate_input_with_expected,
-    coordinate_sequence_len_hint, crs, crs_arc, float64_array, point_distance, scalar_vs_shapes,
+    coordinate_sequence_len_hint, crs, float64_array, point_distance, scalar_vs_shapes,
 };
 mod element;
 pub(crate) use element::BulkElement;
@@ -26,8 +25,7 @@ use crate::py::numpy::bool_array;
 mod input;
 pub(crate) use input::{
     GeometryInput, classify_input, classify_required, exact_geometry, exact_geometry_array,
-    expected_geometry_or_array, expected_geometry_or_array_for, parse_wkb_geometry,
-    validate_paired_arrays,
+    expected_geometry_or_array, expected_geometry_or_array_for, validate_paired_arrays,
 };
 mod metrics;
 pub(crate) use metrics::{

@@ -473,6 +473,16 @@ fn spherical_rhumb_angular_distance(lon1: f64, lat1: f64, lon2: f64, lat2: f64) 
     distance_rhumb_on_ellipsoid(&RhumbEllipsoid::sphere(1.0), lon1, lat1, lon2, lat2)
 }
 
+/// A pole has no preferred longitude. A rhumb leaving one must follow the
+/// other endpoint's meridian. Keep the start convention for two poles.
+pub(crate) const fn rhumb_departure_longitude(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+    if GeodeticPole::at_degrees(lat1).is_some() && GeodeticPole::at_degrees(lat2).is_none() {
+        lon2
+    } else {
+        lon1
+    }
+}
+
 /// Interpolate a rhumb route on the selected surface.
 ///
 /// The returned fraction is clamped to the source endpoints. On a sphere the
@@ -523,6 +533,7 @@ pub(crate) fn rhumb_point_between_metric(
     if ratio.to_bits() == 1.0_f64.to_bits() {
         return Ok(Some((lon2, lat2, ratio)));
     }
+    let lon1 = rhumb_departure_longitude(lon1, lat1, lon2, lat2);
     let bearing = rhumb_bearing_metric(metric, lon1, lat1, lon2, lat2)?;
     let destination = if radius.is_some() {
         rhumb_destination_on_ellipsoid(

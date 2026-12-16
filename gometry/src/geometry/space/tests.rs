@@ -58,19 +58,14 @@ fn mixed_geographic_points_compare_but_need_explicit_construction_space() {
                 )
                 .unwrap_err(),
         );
-        let mut resolver = SpaceResolver::default();
+        let mut resolver = SpaceResolver::from(SpaceRequest::Complete(spherical.clone()));
         resolver
             .push(left, ModelConstraint::Points, 0, "MultiPoint")
             .unwrap();
         resolver
             .push(right, ModelConstraint::Points, 1, "MultiPoint")
             .unwrap();
-        assert_eq!(
-            resolver
-                .finish(SpaceRequest::Complete(spherical.clone()), "MultiPoint")
-                .unwrap(),
-            spherical,
-        );
+        assert_eq!(resolver.finish("MultiPoint").unwrap(), spherical);
     }
 }
 
@@ -138,52 +133,19 @@ fn a_declared_curve_resolves_point_ambiguity_in_either_input_order() {
                 .push(space, constraint, index, "GeometryCollection")
                 .unwrap();
         }
-        assert_eq!(
-            resolver
-                .finish(SpaceRequest::Infer, "GeometryCollection")
-                .unwrap(),
-            spherical,
-        );
+        assert_eq!(resolver.finish("GeometryCollection").unwrap(), spherical);
     }
 }
 
 #[test]
-fn nested_sources_keep_point_ambiguity_until_column_finalization() {
-    let chart = wgs84(GeometryModel::Chart);
-    let spherical = wgs84(GeometryModel::Spherical);
-    let mut child = SpaceResolver::default();
-    child
-        .push(&chart, ModelConstraint::Points, 0, "points")
-        .unwrap();
-    child
-        .push(&spherical, ModelConstraint::Points, 1, "points")
-        .unwrap();
-    let mut column = SpaceResolver::default();
-    column.absorb(child, "column").unwrap();
-    column
-        .push(&spherical, ModelConstraint::Declared, 1, "column")
-        .unwrap();
-    assert_eq!(
-        column.finish(SpaceRequest::Infer, "column").unwrap(),
-        spherical
-    );
-}
-
-#[test]
 fn complete_space_cannot_override_a_native_curve_model() {
-    let mut resolver = SpaceResolver::default();
-    resolver
-        .push(
-            &wgs84(GeometryModel::Chart),
-            ModelConstraint::Declared,
-            0,
-            "lines",
-        )
-        .unwrap();
+    let mut resolver = SpaceResolver::from(SpaceRequest::Complete(wgs84(GeometryModel::Spherical)));
     assert_model_mismatch(
         &resolver
-            .finish(
-                SpaceRequest::Complete(wgs84(GeometryModel::Spherical)),
+            .push(
+                &wgs84(GeometryModel::Chart),
+                ModelConstraint::Declared,
+                0,
                 "lines",
             )
             .unwrap_err(),
@@ -230,13 +192,10 @@ fn absent_import_metadata_can_be_filled_but_native_context_cannot() {
         Space::for_import(Frame::None, Some(&spherical), "WKB").unwrap(),
         spherical,
     );
-    let mut resolver = SpaceResolver::default();
-    resolver
-        .push(&Space::default(), ModelConstraint::Points, 0, "points")
-        .unwrap();
+    let mut resolver = SpaceResolver::from(SpaceRequest::Complete(spherical.clone()));
     assert!(matches!(
         resolver
-            .finish(SpaceRequest::Complete(spherical.clone()), "points")
+            .push(&Space::default(), ModelConstraint::Points, 0, "points")
             .unwrap_err()
             .kind(),
         ErrorKind::Frame(FrameError::CrsMismatch { .. }),

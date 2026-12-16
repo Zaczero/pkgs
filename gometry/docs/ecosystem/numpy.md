@@ -154,7 +154,7 @@ dimensions gives a scalar-or-container result; when NumPy erases the shape to
 
 ## Cell arrays
 
-[`CellArray`][gometry.CellArray] exposes H3, S2, and tile ids as `uint64`
+Without missing rows, [`CellArray`][gometry.CellArray] exposes H3, S2, and tile ids as `uint64`
 through [`.to_numpy()`][gometry.CellArray.to_numpy] and NumPy's array protocol.
 Contiguous id views are read-only; gathered ids and explicit copies are writable.
 For those numeric grids, `np.asarray(cells)` gives raw ids, while
@@ -187,7 +187,7 @@ clustering (k-means, DBSCAN, hierarchical) live in SciPy, scikit-gstat, and
 scikit-learn; gometry supplies their coordinate input.
 Pull a `float64` matrix with `np.asarray(geom.coords, dtype=np.float64)`
 (or use per-axis `.coords.x`/`.y`) and pass it straight in. Project to a metric CRS
-first when planar XY is wrong for geographic data:
+first so the distance threshold is in meters, not degrees.
 
 Install scikit-learn for the clustering example:
 
@@ -206,18 +206,20 @@ Install scikit-learn for the clustering example:
 ```python exec="on" source="block" result="text"
 import numpy as np
 import gometry as gm
-from sklearn.cluster import KMeans          # not a gometry dependency
+from sklearn.cluster import DBSCAN
 
 lons = [13.35, 13.36, 13.37, 13.50, 13.51, 13.52]
 lats = [52.48, 52.49, 52.50, 52.51, 52.52, 52.53]
 pts = gm.points(lons, lats, space=gm.Space(crs=4326))
-xy = np.asarray(
-    pts.to_space(gm.Space(crs=pts.estimate_local_crs(), model="planar")).coords,
-    dtype=np.float64,
-)  # planar meters
-labels = KMeans(n_clusters=2, n_init=10, random_state=0).fit_predict(xy)
+local = gm.Space(crs=pts.estimate_local_crs(), model="planar")
+xy = np.asarray(pts.to_space(local).coords, dtype=np.float64)
+labels = DBSCAN(eps=1500, min_samples=3, algorithm="kd_tree").fit_predict(xy)
 print("labels:", labels.tolist())
 ```
+
+DBSCAN finds two groups without a preset cluster count. In each group, the
+middle point has three samples within 1,500 meters, counting itself. The two
+endpoints belong to that group even though they're more than 1,500 meters apart.
 
 The same pattern feeds SciPy's `cKDTree`, `cdist`, and interpolators — the ndarray
 is the shared input format.

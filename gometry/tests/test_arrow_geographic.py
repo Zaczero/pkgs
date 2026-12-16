@@ -52,6 +52,45 @@ def _export(
     return values.to_arrow(encoding='wkb' if frontend == 'wkb' else 'auto')
 
 
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_plain_wkb_column_uses_the_requested_model_and_ring_interiors(
+    model: str,
+) -> None:
+    space = gm.Space(crs=4326, model=model)
+    ring = gm.from_wkt('POLYGON ((170 10,-170 10,-170 20,170 20,170 10))')
+    line = gm.from_wkt('LINESTRING ZM (170 0 1 4,-170 0 2 3)')
+    source = [ring.to_wkb(), ring.reverse().to_wkb(), line.to_wkb()]
+    data = pa.chunked_array([[None, source[0]], source[1:]])
+    for interior in (None, 'left', 'smaller'):
+        column = arrow_geometries(data, space=space, interior=interior)
+        assert column[0] is None
+        probe = gm.Point(179, 15, space=space)
+        assert gm.contains(column[1], probe)
+        assert gm.contains(column[2], probe) == (interior == 'smaller')
+        assert gm.equals_identical(column[3], gm.from_wkb(source[2], space=space))
+        assert gm.intersects(column[3], gm.Point(180, 0, space=space))
+        assert not gm.intersects(column[3], gm.Point(0, 0, space=space))
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_smaller_region_errors_precede_later_wire_errors(model: str) -> None:
+    space = gm.Space(crs=4326, model=model)
+    ring = 'POLYGON ((0 0,20 20,0 20,20 0,0 0))'
+    raw = gm.from_wkt(ring).to_wkb()
+    column = pa.chunked_array([[None, raw], [b'bad']])
+    for read in (
+        lambda: gm.from_wkt([None, ring, 'bad'], space=space, convention='smaller'),
+        lambda: gm.from_wkb(column, space=space, convention='smaller'),
+        lambda: gm.from_arrow(column, space=space, interior='smaller'),
+        lambda: gm.from_arrow(_StreamOnly(column), space=space, interior='smaller'),
+    ):
+        with pytest.raises(
+            gm.InvalidGeometryError, match='valid geographic ring'
+        ) as exc:
+            read()
+        assert exc.value.row == 1
+
+
 def test_spherical_wkb_extension_admits_directed_polygon_regions() -> None:
     source = gm.GeometryArray([
         gm.Polygon([(0.0, 0.0), (2.0, 0.0), (1.0, 2.0), (0.0, 0.0)])

@@ -426,7 +426,7 @@ impl GeographicFrame {
     /// Only recognized native quarter turns identify periodic longitudes; a
     /// rounded radian period is not an identity. Poles discard longitude, while
     /// latitude retains the frame's admitted endpoint correction.
-    pub(crate) fn original_spherical_site_key(self, point: Point) -> crate::geometry::PointKey {
+    pub(crate) fn original_spherical_site(self, point: Point) -> Point {
         let latitude = Latitude::from_admitted(self, point.y);
         let longitude = if latitude.identity(self) == SeamIdentity::Pole {
             0.0
@@ -435,7 +435,11 @@ impl GeographicFrame {
         } else {
             point.x
         };
-        crate::geometry::PointKey::new(Point::new_raw_xy(longitude, latitude.get()))
+        Point::new_raw_xy(longitude, latitude.get())
+    }
+
+    pub(crate) fn original_spherical_site_key(self, point: Point) -> crate::geometry::PointKey {
+        crate::geometry::PointKey::new(self.original_spherical_site(point))
     }
 
     /// Exact spherical source identity, independent of the ordinary chart quotient.

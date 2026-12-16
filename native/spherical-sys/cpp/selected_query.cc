@@ -289,6 +289,22 @@ bool covers_point(GometrySphericalSelectedQuery &selected,
 }
 
 // Refine conservative index candidates using exact physical zero distance.
+bool edge_meets_support(GometrySphericalSelectedQuery &selected,
+                        const S2Shape::Edge &probe) {
+  auto &edges = zero_edges(selected);
+  S2ClosestEdgeQuery::EdgeTarget target(probe.v0, probe.v1);
+  bool found = false;
+  edges.VisitClosestEdges(
+      &target, edges.options(), [&](const S2ClosestEdgeQuery::Result &result) {
+        const auto edge = edges.GetEdge(result);
+        found =
+            s2pred::CompareEdgePairDistance(probe.v0, probe.v1, edge.v0,
+                                            edge.v1, S1ChordAngle::Zero()) == 0;
+        return !found;
+      });
+  return found;
+}
+
 bool edge_supports_intersect(GometrySphericalSelectedQuery &left,
                              GometrySphericalSelectedQuery &right) {
   auto &left_edges = zero_edges(left);
@@ -298,18 +314,7 @@ bool edge_supports_intersect(GometrySphericalSelectedQuery &left,
   left_edges.VisitClosestEdges(
       &target, left_edges.options(),
       [&](const S2ClosestEdgeQuery::Result &left_result) {
-        const auto left_edge = left_edges.GetEdge(left_result);
-        auto &right_edges = zero_edges(right);
-        S2ClosestEdgeQuery::EdgeTarget edge_target(left_edge.v0, left_edge.v1);
-        right_edges.VisitClosestEdges(
-            &edge_target, right_edges.options(),
-            [&](const S2ClosestEdgeQuery::Result &right_result) {
-              const auto right_edge = right_edges.GetEdge(right_result);
-              found = s2pred::CompareEdgePairDistance(
-                          left_edge.v0, left_edge.v1, right_edge.v0,
-                          right_edge.v1, S1ChordAngle::Zero()) == 0;
-              return !found;
-            });
+        found = edge_meets_support(right, left_edges.GetEdge(left_result));
         return !found;
       });
   return found;
@@ -1066,8 +1071,17 @@ extern "C" int gometry_spherical_selected_query_polygon(
     if (S2BooleanOperation::Contains(selected->index, target, options)) {
       return 2;
     }
-    return S2BooleanOperation::Intersects(selected->index, target, options) ? 1
-                                                                            : 0;
+    if (S2BooleanOperation::Intersects(selected->index, target, options))
+      return 1;
+    // Closed vertex matching alone misses an isolated site or a shorter
+    // collinear span in the interior of a cell edge. As for two selected
+    // sources, test physical contact without snapping either endpoint.
+    const auto *loop = target.shape(0);
+    for (int i = 0; i < loop->num_edges(); ++i) {
+      if (edge_meets_support(*selected, loop->edge(i)))
+        return 1;
+    }
+    return 0;
   });
 }
 

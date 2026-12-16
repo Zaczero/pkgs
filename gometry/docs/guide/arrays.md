@@ -79,6 +79,12 @@ The sibling column factories [`gm.line_strings`][gometry.line_strings], [`gm.pol
 per-row Python object loop the same way; IO parsers ([`from_wkb`][gometry.from_wkb], [`from_wkt`][gometry.from_wkt],
 [`from_geojson`][gometry.from_geojson]) also return packed arrays directly.
 
+When building a `GeometryArray` or `SpatialIndex` from a generator, each
+geometry is read before the next value is requested. For example, a WKB
+reader can reuse a byte buffer between yields. Do not modify the bytes while
+they are being read. If a row cannot be decoded or has conflicting metadata,
+its diagnostic counts from zero and includes earlier `None` rows.
+
 ### Per-row axes and missing rows
 
 `coordinate_axes` is row-aligned and uses `None` for a missing row.
@@ -153,7 +159,15 @@ print(round(cell_area(gm.H3Cell("871fb4662ffffff"))))
 [`to_numpy`][gometry.GeometryArray.to_numpy] explicitly materializes an `object` ndarray
 of geometry handles; NumPy's array protocol also supports `np.asarray(arr, dtype=object)`.
 [`gm.GeometryArray`][gometry.GeometryArray] is the inverse for object ndarrays
-and `__geo_interface__` rows. Coordinate columns live on [`.coords`][gometry.GeometryArray.coords] ([`.x`][gometry.Coordinates.x]/[`.y`][gometry.Coordinates.y]/[`.z`][gometry.Coordinates.z]/[`.m`][gometry.Coordinates.m]
+and [literal planar mappings or providers](../ecosystem/text-formats.md#__geo_interface__).
+`GeometryArray`, `SpatialIndex`, `gm.require` and aggregates read geometry
+rows from Features without importing their attributes. Native `Feature` and
+`Features` keep the geometry's Space and axes without a protocol conversion.
+In nullable iterables an explicit null `geometry` gives a missing row; a
+missing `geometry` key is an error. To keep complete native rows, use
+`gm.Features.from_rows(rows)`.
+
+Coordinate columns live on [`.coords`][gometry.GeometryArray.coords] ([`.x`][gometry.Coordinates.x]/[`.y`][gometry.Coordinates.y]/[`.z`][gometry.Coordinates.z]/[`.m`][gometry.Coordinates.m]
 are writable `float64` ndarrays):
 
 ```python exec="on" source="block" result="text"
@@ -518,8 +532,8 @@ areas = gm.GeometryArray([
     gm.box(29.0, 51.0, 31.0, 53.0, space=gm.Space(crs=4326)),
 ])
 
-pairs = gm.join(points, areas, predicate="within")
-print("matched pairs:", pairs)
+left, right = gm.join(points, areas, predicate="within")
+print("matched pairs:", list(zip(left.tolist(), right.tolist(), strict=True)))
 
 ```
 
@@ -617,9 +631,8 @@ converters accept whole columns.
 - **Polars:** [`arr.to_polars()`][gometry.GeometryArray.to_polars] / [`gm.from_polars()`][gometry.from_polars] encode and decode a whole WKB/EWKB Binary
   Series in native batched calls. The boundary does not require PyArrow.
 - **GeoPandas:** [`gm.from_geopandas()`][gometry.from_geopandas] / [`arr.to_geopandas()`][gometry.GeometryArray.to_geopandas] convert a `GeoSeries` in one
-  vectorized WKB step. Avoid rebuilding a `GeoSeries` element by element (`[g.wkb for g in
-  series]`); that per-row hop into Shapely is the per-item path the vectorized helpers exist to
-  replace.
+  vectorized WKB step. `gm.GeometryArray(series)` and `gm.from_pandas(series)` also keep
+  the column CRS. Converting to `list(series)` first loses that metadata.
 - **Arrow:** [`array.to_arrow()`][gometry.GeometryArray.to_arrow] and
   [`gm.from_arrow`][gometry.from_arrow] exchange whole columns through GeoArrow.
   Homogeneous geometry uses native layouts; mixed types can use WKB fallback.

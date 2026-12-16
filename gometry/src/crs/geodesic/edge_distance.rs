@@ -2420,6 +2420,16 @@ pub(crate) fn spherical_point_distance_wide(
     left: Point,
     right: Point,
 ) -> Result<crate::geometry::ExactDyadic> {
+    // Choose the same evaluation lane for every spelling of a site. Do not
+    // fold a rounded, unrecognized angular period into a false identity.
+    let site = |point: Point| {
+        if point.x.abs() >= frame.longitude().half_period() || point.y.abs() >= frame.pole() {
+            frame.original_spherical_site(point)
+        } else {
+            point
+        }
+    };
+    let (left, right) = (site(left), site(right));
     if (left.y.abs().to_bits() == frame.pole().to_bits()
         || right.y.abs().to_bits() == frame.pole().to_bits())
         && frame.latitude_unit().recognized_period().is_some()
@@ -2440,7 +2450,14 @@ pub(crate) fn spherical_point_distance_wide(
         return crate::geometry::ExactDyadic::from_f64(angle)
             .try_product(&crate::geometry::ExactDyadic::from_f64(radius.get()));
     }
-    let arc = crate::geographic::NormalArc::from_admitted(frame, &[left, right]);
+    // Arc construction is directed. Point distance is not, including at a
+    // threshold exactly equal to the returned binary64 distance.
+    let endpoints = if (left.x, left.y) > (right.x, right.y) {
+        [right, left]
+    } else {
+        [left, right]
+    };
+    let arc = crate::geographic::NormalArc::from_admitted(frame, &endpoints);
     spherical_arc_distance_wide(radius, arc)
 }
 
@@ -2557,6 +2574,23 @@ impl SphericalPointAngles {
         self.lat_unit
     }
 
+    /// Packed point pairs must defer longitude aliases to the same site
+    /// reduction and wide arithmetic as scalar distance.
+    pub(super) fn ordinary_point_distance(
+        &self,
+        xs: [f64; 2],
+        ys: [f64; 2],
+        radius: f64,
+    ) -> Option<f64> {
+        let [a, b] = xs;
+        if a.abs() >= self.half_period || b.abs() >= self.half_period {
+            return None;
+        }
+        let (angle, scale) = self.measure(xs, ys)?;
+        let d = angle * radius;
+        (scale.to_bits() == 1.0_f64.to_bits() && (d.is_normal() || angle == 0.0)).then_some(d)
+    }
+
     /// Return the angle and its power-of-two scale; uncertain or nonordinary
     /// pairs stay with the original path or point-distance owner.
     pub(super) fn measure(&self, [x0, x1]: [f64; 2], [y0, y1]: [f64; 2]) -> Option<(f64, f64)> {
@@ -2572,7 +2606,8 @@ impl SphericalPointAngles {
         let Self {
             lon_unit, lat_unit, ..
         } = *self;
-        let latitude = y0 * lat_unit;
+        // A start latitude plus half the delta rounds differently in reverse.
+        let midpoint = || f64::midpoint(y0, y1) * lat_unit;
         let delta_lon = dx * lon_unit;
         let delta_lat = dy * lat_unit;
         if delta_lon.abs().max(delta_lat.abs()) < 1e-8 {
@@ -2589,7 +2624,7 @@ impl SphericalPointAngles {
             } else {
                 1.0
             };
-            let east = (dx * expand) * lon_unit * (latitude + delta_lat * 0.5).cos();
+            let east = (dx * expand) * lon_unit * midpoint().cos();
             let north = (dy * expand) * lat_unit;
             let angle = east.hypot(north);
             if (angle.is_normal() || (dx.abs().to_bits() == 0 && dy.abs().to_bits() == 0))
@@ -2613,7 +2648,7 @@ impl SphericalPointAngles {
             };
             let a = sin_half(delta_lat);
             let b = sin_half(delta_lon);
-            let c = local_midpoint_cosine(latitude + 0.5 * delta_lat) * b;
+            let c = local_midpoint_cosine(midpoint()) * b;
             let h = (a * a) * (1.0 - b * b) + c * c;
             let correction = 1.0
                 + h * (1.0 / 6.0
@@ -2624,8 +2659,8 @@ impl SphericalPointAngles {
         }
         let half_lat = (delta_lat * 0.5).sin();
         let half_lon = (delta_lon * 0.5).sin();
-        let haversine =
-            half_lat * half_lat + latitude.cos() * (y1 * lat_unit).cos() * half_lon * half_lon;
+        let haversine = half_lat * half_lat
+            + (y0 * lat_unit).cos() * (y1 * lat_unit).cos() * half_lon * half_lon;
         if !(0.0..0.99).contains(&haversine) {
             return None;
         }

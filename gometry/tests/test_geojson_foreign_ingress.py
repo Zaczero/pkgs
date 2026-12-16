@@ -256,6 +256,11 @@ def _assert_geojson_parse_error(exc: BaseException) -> None:
     assert 'legacy GeoJSON CRS member' in str(exc)
 
 
+def _assert_interface_crs_error(exc: gm.ParseError) -> None:
+    assert exc.format == 'geo_interface'
+    assert 'crs member' in str(exc)
+
+
 @pytest.mark.parametrize(
     'foreign',
     [
@@ -265,10 +270,10 @@ def _assert_geojson_parse_error(exc: BaseException) -> None:
     ids=['mapping', 'geo_interface'],
 )
 def test_geometry_array_crs_conflict_is_parse_error(foreign: object) -> None:
-    """Embedded 3857 vs explicit crs=4326 → ParseError(format=GeoJSON)."""
+    """Embedded 3857 vs explicit crs=4326 → ParseError(format=geo_interface)."""
     with pytest.raises(gm.ParseError) as exc_info:
         gm.GeometryArray([foreign], space=gm.Space(crs=4326))
-    _assert_geojson_parse_error(exc_info.value)
+    _assert_interface_crs_error(exc_info.value)
 
 
 @pytest.mark.parametrize(
@@ -283,7 +288,7 @@ def test_require_crs_conflict_is_parse_error(foreign: object) -> None:
     """Require conflict is ParseError, not silent mislabel / CRSMismatchError."""
     with pytest.raises(gm.ParseError) as exc_info:
         gm.require(foreign, crs=4326)
-    _assert_geojson_parse_error(exc_info.value)
+    _assert_interface_crs_error(exc_info.value)
 
 
 @pytest.mark.parametrize(
@@ -366,7 +371,9 @@ def test_geojson_malformed_geometry_has_one_path_across_text_mapping_interface()
             return payload
 
     errors = []
-    for value in (json.dumps(payload), payload, Interface()):
+    with pytest.raises(TypeError, match='from_geo_interface'):
+        gm.from_geojson(Interface(), crs=None)
+    for value in (json.dumps(payload), payload, Interface().__geo_interface__):
         with pytest.raises(gm.ParseError) as exc_info:
             gm.from_geojson(value, crs=None)
         errors.append(exc_info.value)
@@ -461,7 +468,7 @@ def test_geojson_multipolygon_invalid_ordinate_reports_nested_path() -> None:
     assert exc_info.value.path == '$.coordinates[0][0][1][1]'
 
 
-def test_require_feature_projection_rejects_non_json_property_values() -> None:
+def test_require_projects_geometry_without_serializing_properties() -> None:
     class Opaque:
         pass
 
@@ -470,10 +477,11 @@ def test_require_feature_projection_rejects_non_json_property_values() -> None:
         'properties': {'opaque': Opaque()},
         'geometry': {'type': 'Point', 'coordinates': [1, 2]},
     }
+    assert gm.require(feature) == gm.Point(1, 2)
     with pytest.raises(
         gm.ParseError, match='unsupported JSON value type Opaque'
     ) as exc_info:
-        gm.require(feature)
+        gm.from_geojson(feature)
     assert exc_info.value.format == 'geojson'
 
 
@@ -506,7 +514,10 @@ def test_require_frontend_parity_text_and_bytes() -> None:
     for data in (conflict, _Geo3857(), text_conflict, text_conflict.encode()):
         with pytest.raises(gm.ParseError) as exc_info:
             gm.require(data, crs=4326)
-        _assert_geojson_parse_error(exc_info.value)
+        if isinstance(data, (str, bytes)):
+            _assert_geojson_parse_error(exc_info.value)
+        else:
+            _assert_interface_crs_error(exc_info.value)
 
     for data in (match, _GeoCrs84(), text_match, text_match.encode()):
         g = gm.require(data, crs=4326)
@@ -571,7 +582,7 @@ def test_feature_valued_geo_interface_crs() -> None:
 
     with pytest.raises(gm.ParseError) as exc_info:
         gm.require(FeatureConflict(), crs=4326)
-    _assert_geojson_parse_error(exc_info.value)
+    _assert_interface_crs_error(exc_info.value)
 
 
 def test_from_geojson_nested_feature_geometry_slot_parity() -> None:
@@ -776,13 +787,15 @@ def _mixed_ring_polygon() -> dict[str, object]:
     }
 
 
-def _assert_mixed_ring_parse_error(call: Callable[[], object], path: str) -> None:
+def _assert_mixed_ring_parse_error(
+    call: Callable[[], object], path: str, expected_format: str = 'geojson'
+) -> None:
     with pytest.raises(
         gm.ParseError,
         match=r'Polygon rings must share one coordinate axes',
     ) as exc_info:
         call()
-    assert exc_info.value.format == 'geojson'
+    assert exc_info.value.format == expected_format
     assert exc_info.value.path == path
 
 
@@ -798,6 +811,7 @@ def test_mixed_polygon_ring_axes_reject_all_geojson_readers() -> None:
         _assert_mixed_ring_parse_error(
             lambda data=data: gm.require(data, crs=None),
             '$.coordinates[1]',
+            'geo_interface' if isinstance(data, dict) else 'geojson',
         )
 
     feature = {'type': 'Feature', 'geometry': geometry, 'properties': {}}
@@ -839,6 +853,7 @@ def test_mixed_multipolygon_ring_axes_reject_all_geojson_readers() -> None:
         _assert_mixed_ring_parse_error(
             lambda data=data: gm.require(data, crs=None),
             '$.coordinates[0][1]',
+            'geo_interface' if isinstance(data, dict) else 'geojson',
         )
 
     feature = {'type': 'Feature', 'geometry': geometry, 'properties': {}}
@@ -865,7 +880,10 @@ def test_geo_interface_property_is_read_once_across_entry_points() -> None:
             return {'type': 'Point', 'coordinates': [self.x, 2.0]}
 
     p1 = OneShotPoint(1.0)
-    assert gm.from_geojson(p1).to_wkt() == 'POINT (1 2)'
+    with pytest.raises(TypeError, match='from_geo_interface'):
+        gm.from_geojson(p1)
+    assert p1.reads == 0
+    assert gm.from_geo_interface(p1).to_wkt() == 'POINT (1 2)'
     assert p1.reads == 1
 
     p2 = OneShotPoint(2.0)
@@ -907,3 +925,42 @@ def test_feature_collection_uses_stream_length_only_for_capacity(reported: int) 
     assert events == ['iter', 'len']
     assert list(result.ids) == [0, 1]
     assert [row['n'] for row in result.properties] == [0, 1]
+
+
+def test_geojson_never_reads_provider_descriptors_or_iterates_providers() -> None:
+    class Provider:
+        @property
+        def __geo_interface__(self):
+            raise AssertionError('must not serialize')
+
+        def __iter__(self):
+            raise AssertionError('must not iterate')
+
+    obj = Provider()
+    for data in (
+        obj,
+        [obj],
+        iter([obj]),
+        {'type': 'Feature', 'geometry': obj},
+        {'type': 'FeatureCollection', 'features': obj},
+    ):
+        with pytest.raises(TypeError, match='from_geo_interface'):
+            gm.from_geojson(data)
+
+    class MappingWithInterface(Provider):
+        def keys(self):
+            return ('type', 'coordinates')
+
+        def __getitem__(self, key):
+            return {'type': 'Point', 'coordinates': [1, 2]}[key]
+
+    assert gm.from_geojson(MappingWithInterface()).to_wkt() == 'POINT (1 2)'
+
+
+def test_geojson_rejects_nested_geopandas_providers() -> None:
+    gpd = pytest.importorskip('geopandas')
+    series = gpd.GeoSeries([], crs=3857)
+    frame = gpd.GeoDataFrame(geometry=series)
+    for obj in ([series], [frame], {'type': 'Feature', 'geometry': frame}):
+        with pytest.raises(TypeError, match='GeoPandas'):
+            gm.from_geojson(obj)

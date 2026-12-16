@@ -215,11 +215,13 @@ def test_b1_to_feature_omits_epoch_without_a_permission_flag() -> None:
 def test_to_geojson_and_geo_interface_reject_unrepresentable_states(
     geometry, interface_error
 ) -> None:
-    """Both RFC 7946 geometry surfaces reject the same lossy states."""
+    """Wire and protocol exports both reject lossy representations."""
     with pytest.raises(gm.InvalidGeometryError):
         geometry.to_geojson()
-    with pytest.raises(interface_error):
-        _ = geometry.__geo_interface__
+    rows = gm.GeometryArray([None, geometry])
+    for value in (geometry, rows, gm.Feature(geometry), gm.Features(rows)):
+        with pytest.raises(interface_error):
+            _ = value.__geo_interface__
 
 
 @pytest.mark.parametrize(
@@ -252,11 +254,77 @@ def test_geojson_rejects_nonplanar_curve_models() -> None:
     with pytest.raises(gm.GeometryError, match='compatible geometry models'):
         _ = crossing.__geo_interface__
 
-    projected = gm.Point(1, 2, space=gm.Space(crs=3857))
-    with pytest.raises(gm.CRSError):
-        projected.to_geojson()
-    with pytest.raises(gm.CRSError):
-        _ = projected.__geo_interface__
+
+@pytest.mark.parametrize(
+    ('point', 'xyz', 'wire_error'),
+    [
+        (gm.Point(512, 300, z=2), [512, 300, 2], gm.InvalidGeometryError),
+        (
+            gm.Point(181, 2, z=3, space=gm.Space(crs=4326)),
+            [181, 2, 3],
+            gm.InvalidGeometryError,
+        ),
+        (
+            gm.Point(500_000, 5_800_000, z=1, space=gm.Space(crs=32632, epoch=2025)),
+            [500_000, 5_800_000, 1],
+            gm.CRSError,
+        ),
+    ],
+)
+def test_geo_interface_preserves_nested_planar_coordinates(
+    point, xyz, wire_error
+) -> None:
+    shape = gm.GeometryCollection([point])
+    rows = gm.GeometryArray([shape, None])[[1, 0, 0]]
+    feature = gm.Feature(shape, id='a', properties={'value': 2})
+    features = gm.Features(
+        rows, ids=[None, 'a', 'b'], properties=[None, {'value': 2}, {}]
+    )
+    expected = {
+        'type': 'GeometryCollection',
+        'geometries': [{'type': 'Point', 'coordinates': xyz}],
+    }
+    assert shape.__geo_interface__ == expected
+    assert feature.__geo_interface__ == {
+        'type': 'Feature',
+        'id': 'a',
+        'properties': {'value': 2},
+        'geometry': expected,
+    }
+    assert features.__geo_interface__['features'][1] == feature.__geo_interface__
+    for collection in (rows, features):
+        mapping = collection.__geo_interface__
+        assert set(mapping) == {'type', 'features'}
+        assert [f['geometry'] for f in mapping['features']] == [
+            None,
+            expected,
+            expected,
+        ]
+    for value in (shape, rows, feature, features):
+        with pytest.raises(wire_error, match='WGS84'):
+            value.to_geojson()
+
+
+def test_geo_interface_preserves_xyz_winding_without_changing_geojson() -> None:
+    shell = [[1, 1, 3], [1, 8, 4], [8, 1, 5], [1, 1, 3]]
+    hole = [[2, 2, 6], [3, 2, 7], [2, 3, 8], [2, 2, 6]]
+    polygon = gm.Polygon(shell, holes=[hole])
+    expected = {'type': 'Polygon', 'coordinates': [shell, hole]}
+    assert polygon.__geo_interface__ == expected
+    assert gm.Feature(polygon).__geo_interface__['geometry'] == expected
+    rows = gm.GeometryArray([polygon])
+    for collection in (rows, gm.Features(rows)):
+        assert collection.__geo_interface__['features'][0]['geometry'] == expected
+    assert json.loads(polygon.to_geojson())['coordinates'] == [shell[::-1], hole[::-1]]
+
+
+def test_geo_interface_reports_unrepresentable_row_before_properties() -> None:
+    rows = gm.GeometryArray([gm.from_wkt('POINT Z EMPTY'), None])[[1, 0]]
+    features = gm.Features(rows, properties=[{'bad': b'bytes'}, {}])
+    for collection in (rows, features):
+        with pytest.raises(gm.InvalidGeometryError, match='empty geometry') as error:
+            _ = collection.__geo_interface__
+        assert 'while processing array element 1' in error.value.__notes__
 
 
 def test_geojson_writers_preserve_planar_polar_annulus_axes() -> None:
@@ -552,11 +620,13 @@ def test_coordinate_serializers_reject_full_without_reclassifying_the_value(
     assert pickle.loads(pickle.dumps(full)) == full
 
 
-def test_geojson_feature_exports_reject_full_as_unencodable_not_invalid() -> None:
-    space = gm.Space(crs=4326, model='spherical')
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_geo_interface_rejects_full_as_unencodable_not_invalid(model: str) -> None:
+    space = gm.Space(crs=4326, model=model)
     full = gm.Polygon.full(space=space)
     values = gm.GeometryArray([None, full], space=space)
     for export in (
+        lambda: full.__geo_interface__,
         lambda: gm.Feature(full).__geo_interface__,
         lambda: gm.Features(values).__geo_interface__,
         lambda: values.__geo_interface__,
@@ -576,6 +646,9 @@ def test_geojson_array_full_admission_respects_selection_and_missing_rows() -> N
         with pytest.raises(gm.GeometryError, match='coordinate-free Full'):
             selected.to_geojson()
     hidden = values._with_missing([True, True, True])
+    for collection in (hidden, gm.Features(hidden)):
+        with pytest.raises(gm.GeometryError, match='compatible geometry models'):
+            _ = collection.__geo_interface__
     with pytest.raises(gm.GeometryError, match='compatible geometry models') as error:
         hidden.to_geojson()
     assert not isinstance(error.value, gm.InvalidGeometryError)

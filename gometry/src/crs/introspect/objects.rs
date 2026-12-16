@@ -6,8 +6,8 @@ use crate::crs::introspect::{
 };
 use crate::crs::{
     AuthorityObjectInfo, CrsCoordinateOperationInfo, CrsError, DatumInfo, EllipsoidInfo,
-    OperationInfo, OwnedPj, PrimeMeridianInfo, ProjContext, copy_proj_c_string,
-    proj_context_error_message,
+    OperationInfo, OwnedPj, PrimeMeridianInfo, ProjContext, TransformOptions, copy_proj_c_string,
+    cstring, optional_c_string, proj_context_error_message,
 };
 use crate::error::Result;
 
@@ -86,13 +86,20 @@ pub(crate) fn create_crs_transform_object(
     }
 }
 
+// FORCE_OVER is runtime state, not a token in proj_pj_info's string. The
+// same policy must reach steps reconstructed from the ISO operation: even
+// their own PJ flags need not reflect how the parent executes them.
+fn executable_definition(definition: Option<String>, force_over: bool) -> Option<String> {
+    definition
+        .filter(|s| !force_over && !s.is_empty() && s != "unavailable until proj_trans is called")
+}
+
 pub(crate) fn operation_info_from_pj(
     context: &ProjContext,
     operation: &OwnedPj,
     source: String,
     target: String,
-    source_epoch: Option<f64>,
-    target_epoch: Option<f64>,
+    options: &TransformOptions,
 ) -> OperationInfo {
     // SAFETY: DOC-H. Typed live context/operation on creating thread. Returned
     // info struct contains borrowed C strings copied immediately. No Python
@@ -101,7 +108,10 @@ pub(crate) fn operation_info_from_pj(
         let info = proj_sys::proj_pj_info(operation.as_ptr());
         OperationInfo {
             name: copy_proj_c_string(info.id),
-            definition: copy_proj_c_string(info.definition),
+            definition: executable_definition(
+                copy_proj_c_string(info.definition),
+                options.force_over,
+            ),
             description: copy_proj_c_string(info.description),
             accuracy: finite_nonnegative(info.accuracy),
             has_inverse: info.has_inverse != 0,
@@ -121,13 +131,43 @@ pub(crate) fn operation_info_from_pj(
             method: method_info(context, operation),
             parameters: operation_parameters(context, operation),
             grids: grids(context, operation),
-            steps: operation_steps(context, operation),
+            steps: operation_steps(context, operation, options.force_over),
             area_of_use: area_of_use(context, operation),
             source,
             target,
-            source_epoch,
-            target_epoch,
+            source_epoch: options.source_epoch,
+            target_epoch: options.target_epoch,
         }
+    }
+}
+
+// PROJ ignores conversion name hints when reusing an existing CRS. Rename
+// the result, preserving its identifiers, before serializing the definition.
+fn renamed_crs(context: &ProjContext, object: &OwnedPj, name: &std::ffi::CStr) -> Option<OwnedPj> {
+    let ctx = context.as_ptr();
+    let crs = object.as_ptr();
+    // SAFETY: DOC-H. Context, object and name are live on this thread. Each
+    // call borrows its inputs and returns a separately owned PJ or null. The
+    // reconstructed binding retains its own references to all three parts.
+    unsafe {
+        if proj_sys::proj_get_type(crs) != proj_sys::PJ_TYPE_PJ_TYPE_BOUND_CRS {
+            return OwnedPj::try_from_owned(proj_sys::proj_alter_name(ctx, crs, name.as_ptr()));
+        }
+        // BOUNDCRS has no name in WKT2; the source carries the public name.
+        let source = OwnedPj::try_from_owned(proj_sys::proj_get_source_crs(ctx, crs))?;
+        let renamed = OwnedPj::try_from_owned(proj_sys::proj_alter_name(
+            ctx,
+            source.as_ptr(),
+            name.as_ptr(),
+        ))?;
+        let hub = OwnedPj::try_from_owned(proj_sys::proj_get_target_crs(ctx, crs))?;
+        let operation = OwnedPj::try_from_owned(proj_sys::proj_crs_get_coordoperation(ctx, crs))?;
+        OwnedPj::try_from_owned(proj_sys::proj_crs_create_bound_crs(
+            ctx,
+            renamed.as_ptr(),
+            hub.as_ptr(),
+            operation.as_ptr(),
+        ))
     }
 }
 
@@ -136,14 +176,13 @@ pub(crate) fn exported_owned_crs(
     object: Option<OwnedPj>,
     crs: &str,
     format: &'static str,
+    name: Option<&str>,
 ) -> Result<String> {
-    let Some(object) = object else {
-        return Err(CrsError::export(
-            crs,
-            format,
-            proj_context_error_message(context),
-        ));
-    };
+    let failed = || CrsError::export(crs, format, proj_context_error_message(context));
+    let mut object = object.ok_or_else(failed)?;
+    if let Some(name) = optional_c_string(name)? {
+        object = renamed_crs(context, &object, &name).ok_or_else(failed)?;
+    }
     // SAFETY: DOC-H. Typed owners; PROJ returns object-lifetime WKT string.
     let wkt = unsafe {
         copy_proj_c_string(proj_sys::proj_as_wkt(
@@ -155,7 +194,22 @@ pub(crate) fn exported_owned_crs(
     };
     // `object` drops here after strings are copied (OwnedPj Drop).
     drop(object);
-    wkt.ok_or_else(|| CrsError::export(crs, format, proj_context_error_message(context)))
+    let wkt = wkt.ok_or_else(failed)?;
+    if let Some(name) = name {
+        // Some names carry metadata in PROJ, e.g. a deprecated suffix.
+        let definition = cstring(wkt.as_str())?;
+        // SAFETY: DOC-H. Live context and definition; uniquely owned PJ or null.
+        let parsed = unsafe {
+            OwnedPj::try_from_owned(proj_sys::proj_create(context.as_ptr(), definition.as_ptr()))
+        }
+        .ok_or_else(failed)?;
+        if proj_c_string!(proj_sys::proj_get_name(parsed.as_ptr())).as_deref() != Some(name) {
+            return Err(CrsError::invalid(
+                "cannot preserve the requested CRS name in WKT2",
+            ));
+        }
+    }
+    Ok(wkt)
 }
 
 /// Split an optional `(authority, code)` pair into the two optional columns
@@ -290,7 +344,7 @@ pub(crate) fn owned_crs_coordinate_operation_info(
     operation: Option<OwnedPj>,
 ) -> Option<CrsCoordinateOperationInfo> {
     let operation = operation?;
-    let info = crs_coordinate_operation_info_from_pj(context, &operation);
+    let info = crs_coordinate_operation_info_from_pj(context, &operation, false);
     drop(operation);
     Some(info)
 }
@@ -298,6 +352,7 @@ pub(crate) fn owned_crs_coordinate_operation_info(
 pub(crate) fn crs_coordinate_operation_info_from_pj(
     context: &ProjContext,
     operation: &OwnedPj,
+    force_over: bool,
 ) -> CrsCoordinateOperationInfo {
     // SAFETY: DOC-H. Typed live operation; returned C strings copied immediately.
     unsafe {
@@ -306,7 +361,7 @@ pub(crate) fn crs_coordinate_operation_info_from_pj(
         let description = copy_proj_c_string(pj.description);
         CrsCoordinateOperationInfo {
             name: description.clone().or(id),
-            definition: copy_proj_c_string(pj.definition),
+            definition: executable_definition(copy_proj_c_string(pj.definition), force_over),
             description,
             accuracy: finite_nonnegative(pj.accuracy),
             has_inverse: pj.has_inverse != 0,
@@ -326,7 +381,7 @@ pub(crate) fn crs_coordinate_operation_info_from_pj(
             method: method_info(context, operation),
             parameters: operation_parameters(context, operation),
             grids: grids(context, operation),
-            steps: operation_steps(context, operation),
+            steps: operation_steps(context, operation, force_over),
             area_of_use: area_of_use(context, operation),
         }
     }

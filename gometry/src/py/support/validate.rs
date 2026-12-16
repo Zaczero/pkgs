@@ -2,6 +2,7 @@ use pyo3::types::PyString;
 
 use crate::boundary::FloatInput;
 use crate::boundary::input::py_index_object;
+use crate::py::errors::GeometryTypeError;
 use crate::py::support::{
     Bound, DwithinDistance, GeometryError, GeometryErrorKind, NonNegative, Positive, PyAny,
     PyAnyMethods as _, PyErr, PyResult, Python,
@@ -58,11 +59,23 @@ pub(crate) fn validate_equals_exact_tolerance(tolerance: f64) -> PyResult<NonNeg
     Ok(NonNegative::try_new("tolerance", tolerance)?)
 }
 
+/// Keep the structured address and traceback in step on both Python
+/// acquisition errors and native batch failures. For a nested input the
+/// outer column owns `.row`; notes retain the individual member positions.
+pub(crate) fn note_array_row(err: PyErr, row: usize) -> PyErr {
+    Python::attach(|py| {
+        if err.is_instance_of::<GeometryError>(py) || err.is_instance_of::<GeometryTypeError>(py) {
+            drop(err.value(py).setattr("row", row));
+        }
+    });
+    add_array_row_note(err, row)
+}
+
 /// Attach the failing row to an array-operation error as a note (PEP 678):
 /// the class and message stay intact — `except ParseError` still catches —
 /// while the traceback gains "while processing array element {row}". Best
 /// effort: a note that cannot attach never masks the original error.
-pub(crate) fn note_array_row(err: PyErr, row: usize) -> PyErr {
+pub(crate) fn add_array_row_note(err: PyErr, row: usize) -> PyErr {
     Python::attach(|py| {
         const PREFIX: &[u8] = b"while processing array element ";
         // Three decimal digits per byte bound every supported usize width.

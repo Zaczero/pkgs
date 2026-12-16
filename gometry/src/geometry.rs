@@ -166,9 +166,7 @@ mod embedding_search;
 mod exact_point;
 mod grid_outline;
 mod interchange;
-pub(crate) use interchange::{
-    admit_literal_geographic_shape, geographic_interchange_drawing, geographic_interchange_ready,
-};
+pub(crate) use interchange::{geographic_interchange_drawing, geographic_interchange_ready};
 pub(crate) mod publication;
 pub(crate) use grid_outline::finish_grid_outline;
 mod facet_bvh;
@@ -197,7 +195,8 @@ pub(crate) use source_curve::{
 mod perimeter;
 pub(crate) use perimeter::{geographic_packed_polygonal_perimeter, geographic_polygonal_perimeter};
 pub(crate) use spherical_rectangle::{
-    spherical_parallel_point_set, spherical_rectangle, spherical_rectangle_tolerance,
+    spherical_parallel_line, spherical_parallel_point_set, spherical_rectangle,
+    spherical_rectangle_tolerance,
 };
 pub(crate) mod output;
 mod overlay;
@@ -240,12 +239,12 @@ pub(crate) use topology::{
     NativeChartCurve, NativeChartQuery, NativeChartSource, PlanarImageActivity,
     PlanarImageContactRange, PlanarImageCurve, PlanarImageQuery, PlanarImageSource,
     PreparedSphericalPoints, SelectedSphericalComplex, SelectedSphericalSupport, SphericalCoverage,
-    SphericalDiagram, SphericalDiagramPiece, TopologyDomain, VertexKey,
-    analyze_geographic_coverage, analyze_geographic_coverage_with_work, spherical_boundary,
-    spherical_is_ring, spherical_node, spherical_overlay, spherical_point_on_surface,
-    spherical_polygonize, spherical_relate, spherical_repair, spherical_self_intersections,
-    spherical_shape_area, spherical_simple, spherical_site, spherical_subdivide,
-    spherical_validity,
+    SphericalDiagram, SphericalDiagramPiece, SphericalRectangleQuery, SphericalRectangleSource,
+    TopologyDomain, VertexKey, analyze_geographic_coverage, analyze_geographic_coverage_with_work,
+    spherical_boundary, spherical_is_ring, spherical_node, spherical_overlay,
+    spherical_point_on_surface, spherical_polygonize, spherical_relate, spherical_repair,
+    spherical_self_intersections, spherical_shape_area, spherical_simple, spherical_site,
+    spherical_subdivide, spherical_validity,
 };
 
 mod util;
@@ -436,13 +435,12 @@ use segments::distance::{
     clearance_aabb_filter, point_pair_distance_key, point_segment_distance_squared,
     point_segment_exact_distance_key,
 };
-/// The guarded-sqrt distance is the one segment-kernel helper the broadcast
-/// lanes call directly (packed point columns).
+/// Shared planar measurements and thresholds for scalar and packed lanes.
 pub(crate) use segments::distance::{
-    clearance_strip_exceeds, finish_planar_squared_min, point_distance, point_distance_scaled,
-    point_distance_squared, point_interpolation_ratio, point_segment_distance,
-    point_segment_selection, points_dwithin, points_dwithin_scaled, source_dot_cmp,
-    squared_norm_is_trustworthy,
+    clearance_strip_exceeds, finish_planar_squared_min, planar_native_limit, planar_squared_limit,
+    point_distance, point_distance_scaled, point_distance_squared, point_interpolation_ratio,
+    point_segment_distance, point_segment_selection, points_dwithin, points_dwithin_scaled,
+    source_dot_cmp, squared_norm_is_trustworthy,
 };
 /// Convex lerp shared with the broadcast fallback lanes (see
 /// `broadcast::metrics::points`), so packed and fallback agree at the extremes.
@@ -992,16 +990,6 @@ impl Bounds {
         } else {
             Err(GeometryErrorKind::InvalidGeographicRectangle.into())
         }
-    }
-
-    /// The full longitude band between two frame-valid latitudes.
-    pub(crate) fn full_geographic_longitude(
-        frame: crate::geographic::GeographicFrame,
-        south: f64,
-        north: f64,
-    ) -> Result<Self> {
-        let half_period = frame.longitude().half_period();
-        Self::new_geographic(frame, -half_period, south, half_period, north)
     }
 
     /// Whether these bounds cross the antimeridian (west longitude > east).

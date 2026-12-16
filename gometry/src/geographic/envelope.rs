@@ -97,7 +97,45 @@ impl ConnectedSupportRun {
 }
 
 impl GeographicSupportAccumulator {
-    fn visit(&mut self, event: GeographicAdmissionEvent) {
+    fn admit<'a>(
+        &mut self,
+        frame: GeographicFrame,
+        shape: &'a Shape,
+        owners: &mut GeographicCollectionOwners<'a>,
+        extrema: &mut CoordinateExtrema,
+    ) -> Result<(), GeographicAdmissionError> {
+        #[cfg(test)]
+        let mut coordinate_visits = self.work.coordinate_visits;
+        let mut result = Ok(());
+        ScalarGeographicView::try_new_with_collection_owners_and_visit(
+            frame,
+            shape,
+            owners,
+            |coordinate| {
+                #[cfg(test)]
+                {
+                    coordinate_visits = coordinate_visits.wrapping_add(1);
+                }
+                extrema.include(coordinate);
+            },
+            |event| {
+                if result.is_ok() {
+                    result = self.visit(frame, event);
+                }
+            },
+        )?;
+        #[cfg(test)]
+        {
+            self.work.coordinate_visits = coordinate_visits;
+        }
+        result.map_err(GeographicAdmissionError::Resource)
+    }
+
+    fn visit(
+        &mut self,
+        frame: GeographicFrame,
+        event: GeographicAdmissionEvent<'_>,
+    ) -> crate::error::Result<()> {
         match event {
             GeographicAdmissionEvent::BeginSupportRun { kind, key } => {
                 let suppressed = self.effects.full_longitude
@@ -111,8 +149,10 @@ impl GeographicSupportAccumulator {
                     }
                 });
             },
-            GeographicAdmissionEvent::EndSupportRun => {
-                if let Some(SupportRun::Segments(Some(run))) = self.support_run.take() {
+            GeographicAdmissionEvent::EndSupportRun | GeographicAdmissionEvent::PoleGauge => {
+                if let Some(SupportRun::Segments(current)) = &mut self.support_run
+                    && let Some(run) = current.take()
+                {
                     #[cfg(test)]
                     {
                         self.work.segment_intervals = self.work.segment_intervals.wrapping_add(1);
@@ -121,6 +161,9 @@ impl GeographicSupportAccumulator {
                         self.intervals
                             .push(CircularInterval::from_endpoints(run.lower.1, run.upper.1));
                     }
+                }
+                if matches!(event, GeographicAdmissionEvent::EndSupportRun) {
+                    self.support_run = None;
                 }
             },
             GeographicAdmissionEvent::Point(longitude) => {
@@ -145,7 +188,7 @@ impl GeographicSupportAccumulator {
                     self.work.segment_connections = self.work.segment_connections.wrapping_add(1);
                 }
                 if self.effects.full_longitude {
-                    return;
+                    return Ok(());
                 }
                 match &mut self.support_run {
                     Some(SupportRun::Segments(run)) => {
@@ -178,12 +221,19 @@ impl GeographicSupportAccumulator {
                     south_pole: true,
                 };
             },
-            GeographicAdmissionEvent::EndPolygon => {
+            GeographicAdmissionEvent::EndPolygon(source) => {
                 if let Some(polygon) = self.polygon.take() {
-                    self.effects.replay(polygon.finish());
+                    let mut effects = polygon.finish();
+                    if source.is_surface() {
+                        [effects.south_pole, effects.north_pole] =
+                            source.chart_envelope_poles(frame, &mut self.intervals)?;
+                        effects.full_longitude |= effects.south_pole || effects.north_pole;
+                    }
+                    self.effects.replay(effects);
                 }
             },
         }
+        Ok(())
     }
 
     fn finish(
@@ -210,6 +260,16 @@ impl GeographicSupportAccumulator {
         let support = if self.effects.full_longitude {
             GeographicSupportEnvelope {
                 longitude: CircularInterval::Full,
+                latitude,
+            }
+        } else if self.intervals.is_empty()
+            && let Some(raw) = extrema.raw_extrema()
+        {
+            // A collapsed surface ring can consist entirely of pole gauges.
+            // It has sites but no longitude edges. Retain one native meridian:
+            // Empty would drop the poles, Full would fill the world for a pair.
+            GeographicSupportEnvelope {
+                longitude: CircularInterval::point(frame.longitude().wrap_admitted(raw.minx())),
                 latitude,
             }
         } else if let Some(linear) = extrema.linear_envelope(frame) {
@@ -280,25 +340,6 @@ impl GeographicSupportProducts {
         raw_bounds: Option<Bounds>,
     ) -> Option<Bounds> {
         Self::public_bounds_for_shapes(frame, std::slice::from_ref(shape), raw_bounds)
-    }
-
-    pub(crate) fn public_bounds_for_points(
-        frame: GeographicFrame,
-        points: impl Iterator<Item = Point>,
-        raw_bounds: Option<Bounds>,
-    ) -> Option<Bounds> {
-        if let Some(products) =
-            raw_bounds.and_then(|bounds| Self::from_ordinary_bounds(frame, bounds))
-        {
-            return products.public_bounds(frame);
-        }
-        match Self::try_from_points(frame, points) {
-            Ok(products) => products.public_bounds(frame),
-            // Points cannot select a seam-crossing edge, so preserve their
-            // infallible getter's raw-extrema fallback on admission failure.
-            Err(GeographicAdmissionError::Geographic(_)) => raw_bounds,
-            Err(_) => None,
-        }
     }
 
     pub(crate) fn public_bounds_for_shapes(
@@ -507,28 +548,13 @@ impl GeographicSupportProducts {
     ) -> Result<Self, GeographicAdmissionError> {
         let mut extrema = CoordinateExtrema::empty();
         let mut support = GeographicSupportAccumulator::default();
-        #[cfg(test)]
-        let mut coordinate_visits = 0_usize;
         for point in points {
-            let shape = Shape::Point(point);
-            let mut collection_owners = GeographicCollectionOwners::default();
-            ScalarGeographicView::try_new_with_collection_owners_and_visit(
+            support.admit(
                 frame,
-                &shape,
-                &mut collection_owners,
-                |coordinate| {
-                    #[cfg(test)]
-                    {
-                        coordinate_visits = coordinate_visits.wrapping_add(1);
-                    }
-                    extrema.include(coordinate);
-                },
-                |event| support.visit(event),
+                &Shape::Point(point),
+                &mut GeographicCollectionOwners::default(),
+                &mut extrema,
             )?;
-        }
-        #[cfg(test)]
-        {
-            support.work.coordinate_visits = coordinate_visits;
         }
         Ok(support.finish(frame, extrema))
     }
@@ -569,28 +595,9 @@ impl GeographicSupportProducts {
     ) -> Result<Self, GeographicAdmissionError> {
         let mut extrema = CoordinateExtrema::empty();
         let mut support = GeographicSupportAccumulator::default();
-        #[cfg(test)]
-        let mut coordinate_visits = 0_usize;
         let mut collection_owners = GeographicCollectionOwners::default();
         for shape in shapes {
-            ScalarGeographicView::try_new_with_collection_owners_and_visit(
-                frame,
-                shape.borrow(),
-                &mut collection_owners,
-                |coordinate| {
-                    #[cfg(test)]
-                    {
-                        coordinate_visits = coordinate_visits.wrapping_add(1);
-                    }
-                    extrema.include(coordinate);
-                },
-                |event| support.visit(event),
-            )?;
-        }
-
-        #[cfg(test)]
-        {
-            support.work.coordinate_visits = coordinate_visits;
+            support.admit(frame, shape.borrow(), &mut collection_owners, &mut extrema)?;
         }
         Ok(support.finish(frame, extrema))
     }
@@ -701,7 +708,11 @@ impl CoordinateExtrema {
         let axis = frame.longitude();
         let raw = self.raw_extrema?;
         let sweep = raw.maxx() - raw.minx();
-        if !self.canonical || sweep >= axis.half_period() {
+        // Selected pole-to-pole sectors can lie outside the vertex window.
+        if !self.canonical
+            || sweep >= axis.half_period()
+            || (raw.miny() <= -frame.pole() && raw.maxy() >= frame.pole())
+        {
             return None;
         }
         // In a canonical window narrower than half a period, the complementary

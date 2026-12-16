@@ -285,6 +285,21 @@ pub(crate) struct SpaceResolver {
     model: ModelResolution,
 }
 
+/// A complete request is the first declaration, not a check deferred until
+/// publication. It chooses the retained label and curve model. Later members
+/// add constraints exactly as they do when inferring a Space.
+impl From<SpaceRequest> for SpaceResolver {
+    fn from(request: SpaceRequest) -> Self {
+        match request {
+            SpaceRequest::Infer => Self::default(),
+            SpaceRequest::Complete(space) => Self {
+                reference: Some(space.frame),
+                model: ModelResolution::Declared(space.model),
+            },
+        }
+    }
+}
+
 impl SpaceResolver {
     /// Accumulate a present member, reporting its logical position on conflict.
     pub(crate) fn push(
@@ -309,61 +324,19 @@ impl SpaceResolver {
         Ok(())
     }
 
-    /// Move a nested construction's facts into its enclosing column before
-    /// resolving either context. This preserves point ambiguity across rows.
-    pub(crate) fn absorb(&mut self, other: Self, context: &str) -> Result<()> {
-        if let Some(frame) = other.reference {
-            if let Some(reference) = &self.reference {
-                reference.compatible(&frame, context)?;
-            } else {
-                self.reference = Some(frame);
-            }
-        }
-        self.model = self
-            .model
-            .combine(other.model)
-            .map_err(|(left, right)| model_mismatch(context, left, right))?;
-        Ok(())
-    }
-
     /// Infer native context, using the format's admitted default only when no
     /// value or declared column contributed any context.
     pub(crate) fn finish_or_default(self, default: Space, context: &str) -> Result<Space> {
         if self.reference.is_none() {
             Ok(default)
         } else {
-            self.finish(SpaceRequest::Infer, context)
+            self.finish(context)
         }
     }
 
-    const fn resolved_model(&self) -> Option<GeometryModel> {
-        match self.model {
-            ModelResolution::Empty | ModelResolution::MixedGeographicPoints => None,
-            ModelResolution::Points(model) | ModelResolution::Declared(model) => Some(model),
-        }
-    }
-
-    /// Resolve one explicit complete interpretation or infer it from members.
-    pub(crate) fn finish(self, request: SpaceRequest, context: &str) -> Result<Space> {
-        if let SpaceRequest::Complete(space) = request {
-            if let Some(reference) = &self.reference {
-                space.frame.compatible(reference, context)?;
-            }
-            let model = space.model;
-            if self
-                .model
-                .domain()
-                .is_some_and(|geographic| geographic != (model != GeometryModel::Planar))
-                || matches!(self.model, ModelResolution::Declared(existing) if existing != model)
-            {
-                return Err(model_mismatch(
-                    context,
-                    self.resolved_model().unwrap_or(GeometryModel::Chart),
-                    model,
-                ));
-            }
-            return Ok(space);
-        }
+    /// Infer only after the last input: a late curve can resolve mixed
+    /// geographic points, but a member conflict is already final at `push`.
+    pub(crate) fn finish(self, context: &str) -> Result<Space> {
         let model = match self.model {
             ModelResolution::Empty => GeometryModel::Planar,
             ModelResolution::Points(model) | ModelResolution::Declared(model) => model,
@@ -617,7 +590,7 @@ impl Space {
         let mut resolver = SpaceResolver::default();
         resolver.push(self, left_constraint, 0, operation)?;
         resolver.push(other, right_constraint, 1, operation)?;
-        resolver.finish(SpaceRequest::Infer, operation)
+        resolver.finish(operation)
     }
 }
 

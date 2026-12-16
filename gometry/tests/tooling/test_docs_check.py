@@ -1468,6 +1468,15 @@ def test_griffe_expands_private_aliases_from_their_source_identity(
     assert expanded.left.canonical_path == 'gometry._types.FloatScalar'
     assert expanded.right.canonical_path == 'gometry._types.ScalarFloatArray'
 
+    # Nested generic aliases must bind each use independently.
+    for argument in ('Geometry', 'Point'):
+        batch = griffe.ExprSubscript(
+            griffe.ExprName('_GeometryBatch', parent=lib), griffe.ExprName(argument)
+        )
+        assert str(expand.expand_annotation(batch, aliases)) == (
+            f'GeometryArray[{argument}] | Features[{argument}] | Iterable[{argument}]'
+        )
+
 
 def test_coordinate_protocols_render_the_same_position_type(
     griffe_model: griffe.Module,
@@ -2145,7 +2154,7 @@ def test_griffe_preserves_public_constructor_forms_in_authored_order(
         'LineString': 3,
         'Polygon': 3,
         'CellArray': 16,
-        'GeometryArray': 3,
+        'GeometryArray': 4,
         'CRS': 1,
     }
 
@@ -2173,7 +2182,7 @@ def test_constructor_parameter_tables_report_each_row_applicability(
     )
     lib = pkg.members['_lib']
     assert isinstance(lib, griffe.Module)
-    names = {'Point', 'LineString', 'Polygon', 'CellArray', 'CRS'}
+    names = {'Point', 'LineString', 'Polygon', 'CellArray', 'GeometryArray', 'CRS'}
     contracts = model._stub_constructor_contracts(
         lib,
         model.annotation_aliases(pkg),
@@ -2201,6 +2210,11 @@ def test_constructor_parameter_tables_report_each_row_applicability(
         rows = [row for row in parser.rows if row and row[0] in expected_values]
         assert len(rows) == len(expected_values), name
         assert {row[0]: row[-1] for row in rows} == expected_values, name
+        if name == 'GeometryArray':
+            descriptions = {row[0]: row[-2] for row in rows}
+            assert 'Features' in descriptions['values']
+            assert 'missing row' in descriptions['values']
+            assert 'declared column' in descriptions['space']
         assert len(parser.disclosures) == 1, name
         assert (
             ''.join(parser.disclosures[0]['summary']).strip() == 'Accepted call forms'
@@ -2315,6 +2329,12 @@ def test_constructor_class_template_renders_the_source_ast_form_sequence(
             _form_shape(form) for form in expected
         ), name
         assert len(actual) == len(binding.overloads or (binding,)), name
+        if name == 'GeometryArray':
+            # The AST contract and template share alias expansion. Check the
+            # applied row type independently, not only the call shapes.
+            assert actual[1].form.parameters[0][2] == (
+                'Iterable[GeometryT_co | Feature[GeometryT_co]] | Features[GeometryT_co]'
+            )
         assert '<autoref identifier=' in html, name
         assert f'{class_obj.path}.__new__' not in html, name
         assert f'{class_obj.path}.__init__' not in html, name

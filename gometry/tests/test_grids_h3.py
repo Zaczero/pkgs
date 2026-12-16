@@ -21,6 +21,33 @@ from gometry import _lib
 from tests._support import h3_oracle
 
 
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_h3_bounding_cell_uses_selected_interior(model: str) -> None:
+    space = gm.Space(crs=4326, model=model)
+    clockwise = gm.Polygon([(10, 10), (10, 11), (11, 11), (11, 10)])
+    complement = clockwise.with_space(space, interior='left')
+    small = clockwise.with_space(space, interior='smaller')
+    for source in (complement, gm.GeometryArray([None, complement, small])):
+        with pytest.raises(gm.GeometryError, match='no single H3'):
+            gm.h3_bounding_cell(source)
+    cell = gm.h3_bounding_cell(small)
+    assert cell.token == '8258e7fffffffff'
+    assert gm.h3_bounding_cell(gm.GeometryArray([None, small])) == cell
+    if model == 'spherical':
+        assert gm.covers(cell.polygon, small)
+
+
+def test_h3_bounding_cell_keeps_the_literal_planar_span() -> None:
+    planar = gm.Space(crs=4326, model='planar')
+    turn = gm.LineString([(190, 10), (550, 10)], space=planar)
+    with pytest.raises(gm.GeometryError, match='no single H3'):
+        gm.h3_bounding_cell(turn)
+    tight = gm.LineString([(190, 10), (191, 10)], space=planar)
+    assert gm.h3_bounding_cell(tight) == gm.h3_bounding_cell((-170, 10, -169, 10))
+    wrapped = gm.LineString([(179, 10), (181, 10)], space=planar)
+    assert gm.h3_bounding_cell(wrapped).token == '805bfffffffffff'
+
+
 def test_h3_point_cell_and_boundary() -> None:
     cell = gm.H3Cell(21.0, 52.0, resolution=7)
     geometry_cell = gm.H3Cell(

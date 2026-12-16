@@ -10,14 +10,14 @@ use std::sync::Arc;
 use super::positioning::PositioningQuality;
 use super::{ConversionPrecision, resolve_records};
 use crate::collections::try_binary_search_by;
-use crate::crs::{GeodesicMetric, SpaceCoordinateRequest};
+use crate::crs::{GeodesicMetric, InverseDomain, SpaceCoordinateRequest};
 use crate::error::Result;
 use crate::geographic::GeographicFrame;
 use crate::geometry::embedding_completion::areal::ProofSpan;
 use crate::geometry::embedding_completion::mapped::plane::PlanePublication;
 use crate::geometry::embedding_completion::mapped::{
-    GeographicAdmission, GeographicRegionalAdmission, MappedGeographicReference, plane,
-    regional_face_feedback,
+    GeographicAdmission, GeographicRegionalAdmission, MappedGeographicReference, RegionalSite,
+    plane, regional_face_feedback,
 };
 use crate::geometry::generated_budget::ExpansionBudget;
 use crate::geometry::graph::support::{PolygonFaces, PolygonMembership, RowSupport};
@@ -1098,7 +1098,22 @@ trait RegionMapping: Copy {
     type Position: RegionPosition;
 
     fn target_domain(self) -> TopologyDomain;
+    /// Original stations required before drawing a discontinuous output map.
+    fn cut_stations(
+        self,
+        _ends: [&Self::Position; 2],
+        _source: impl FnOnce() -> Result<[Point; 2]>,
+        _sample: impl FnMut(f64) -> Result<Self::Position, Self::Error>,
+    ) -> Result<Vec<(f64, Self::Position)>, Self::Error> {
+        Ok(Vec::new())
+    }
     fn map_sample_xy(self, point: Point) -> std::result::Result<Self::Position, Self::Error>;
+    fn map_source_site(
+        self,
+        sampler: &(impl SourceSiteSampler + ?Sized),
+    ) -> std::result::Result<Self::Position, Self::Error> {
+        self.map_sample_xy(sampler.sample_xy()?)
+    }
     /// Native stencil nominations on a straight source-coordinate segment.
     /// Availability concerns subdivision only, never selected-image absence.
     fn grid_subdivision(
@@ -1185,11 +1200,38 @@ impl RegionMapping for RegionGeometry<'_, '_> {
         }
     }
 
+    fn cut_stations(
+        self,
+        ends: [&Point; 2],
+        source: impl FnOnce() -> Result<[Point; 2]>,
+        sample: impl FnMut(f64) -> Result<Point>,
+    ) -> Result<Vec<(f64, Point)>> {
+        if let Self::Operation(RegionOperation::World(coordinates)) = self
+            && coordinates.cut_center().is_some()
+            && let TopologyDomain::Chart(frame) = self.target_domain()
+        {
+            let turns = coordinates.inverse_partitions(source)?;
+            return coordinates::seam_stations(frame, ends, turns, sample);
+        }
+        Ok(Vec::new())
+    }
+
     fn map_sample_xy(self, point: Point) -> Result<Point> {
         match self {
             Self::Operation(coordinates) => coordinates.map_sample_xy(point),
             Self::SourceChart(_) => Ok(point.to_xy()),
         }
+    }
+
+    fn map_source_site(self, sampler: &(impl SourceSiteSampler + ?Sized)) -> Result<Point> {
+        if let Self::Operation(RegionOperation::World(coordinates)) = self
+            && let Some(cut) = coordinates.shifted_mercator()
+            && cut.partition().is_some()
+            && let Some(piece) = sampler.bank_piece()?
+        {
+            return cut.project(coordinates, sampler.sample_xy()?, Some(piece));
+        }
+        self.map_sample_xy(sampler.sample_xy()?)
     }
 
     fn grid_subdivision(self, source: [Point; 2]) -> Result<crate::crs::GridSubdivision> {
@@ -1306,7 +1348,7 @@ fn map_geometry_use<G: RegionMapping>(
     let point = if geometry.preserves_exact_source() {
         geometry.map_exact_xy(&sampler.sample_exact_xy()?)
     } else {
-        geometry.map_sample_xy(sampler.sample_xy()?)
+        geometry.map_source_site(sampler)
     }?;
     if let Some(source) = sampler.positioning().enclosure() {
         let error = match source.source_bounds()? {
@@ -1519,22 +1561,20 @@ fn geographic_admission(
 ) -> std::result::Result<GeographicAdmission<'_>, Point> {
     let source = reference.cells();
     if reference.is_undivided() {
-        let map_reversed = match target {
-            MappedGeographicReference::Undivided { map_reversed }
-            | MappedGeographicReference::Regional { map_reversed, .. } => map_reversed,
-            MappedGeographicReference::ClosedWall(_)
-            | MappedGeographicReference::ExcludedPole(_) => false,
-        };
+        let map_reversed = target.map_reversed();
         return Ok(GeographicAdmission::Undivided {
             source,
             map_reversed,
         });
     }
     Ok(match target {
-        MappedGeographicReference::ClosedWall(anchor_wall) => GeographicAdmission::ClosedWall {
+        MappedGeographicReference::ClosedWall {
+            anchor_wall,
+            map_reversed,
+        } => GeographicAdmission::ClosedWall {
             source,
             anchor_wall,
-            map_reversed: false,
+            map_reversed,
         },
         MappedGeographicReference::ExcludedPole(pole) => {
             GeographicAdmission::ExcludedPole { source, pole }
@@ -1557,15 +1597,12 @@ fn geographic_admission(
                 }
             }
         },
-        MappedGeographicReference::Regional {
-            unselected_site,
-            map_reversed,
-        } => {
+        MappedGeographicReference::Regional { site, map_reversed } => {
             let Some(occupied_faces) = reference.occupied_faces() else {
-                return Err(unselected_site);
+                return Err(site.hint());
             };
             let Some(root) = reference.geographic_root() else {
-                return Err(unselected_site);
+                return Err(site.hint());
             };
             if occupied_faces.iter().all(|&occupied| occupied) {
                 return Ok(GeographicAdmission::AllFacesOccupied {
@@ -1578,7 +1615,7 @@ fn geographic_admission(
                 source,
                 occupied_faces,
                 root,
-                unselected_site,
+                site,
                 map_reversed,
             })
         },
@@ -1707,10 +1744,44 @@ fn select_region_source<'map, 'request>(
                     .map(SelectedRegionSource::SphericalAtlas)
             },
             TopologyDomain::Chart(_) | TopologyDomain::Spherical(_) => {
-                admission::select_spherical_source(complex, axes, coordinates, field_demand)
+                admission::select_geographic_sphere(complex, axes, coordinates, field_demand)
             },
             TopologyDomain::Cartesian => {
-                if let Some((pole, reversed)) = polar_forward {
+                if let Some(cut) = coordinates.shifted_mercator() {
+                    if complex
+                        .covered_poles()?
+                        .into_iter()
+                        .any(std::convert::identity)
+                    {
+                        return Err(crate::geometry::GeometryErrorKind::projection_domain(
+                            "to_space source support contains a pole outside the finite Mercator domain",
+                        ));
+                    }
+                    if let Some(longitude) = cut.partition() {
+                        let frame = complex.sources().spherical_frame();
+                        RegionSourceSeed::split_mercator(
+                            complex,
+                            frame,
+                            longitude,
+                            axes,
+                            coordinates,
+                            context,
+                            precision,
+                            field_demand,
+                            budget,
+                        )
+                    } else {
+                        select_spherical_source_punctured_to_plane(
+                            complex,
+                            crate::geographic::GeodeticPole::North,
+                            axes,
+                            coordinates,
+                            field_demand,
+                            false,
+                        )
+                    }
+                    .map(SelectedRegionSource::Spherical)
+                } else if let Some((pole, reversed)) = polar_forward {
                     select_spherical_source_punctured_to_plane(
                         complex,
                         pole,
@@ -1746,6 +1817,14 @@ fn select_region_source<'map, 'request>(
                     Ok(SelectedRegionSource::Spherical(seed))
                 } else if coordinates.is_literal_cartesian_identity()
                     || coordinates.is_raw_web_mercator_forward()
+                    // Like Chart, open both source banks before executing
+                    // Mercator. A finite projected chord cannot distinguish a
+                    // seam crossing from a trip around the rest of the world.
+                    // The captured profile selects the cut only: non-raw
+                    // operations still owe ordinary held-map admission below.
+                    || coordinates.fixed_mercator_ordinates()?.is_some_and(|profile| {
+                        profile.direction() == crate::crs::ProjDirection::Forward
+                    })
                 {
                     select_spherical_source_to_cut_plane(
                         complex,
@@ -1797,6 +1876,36 @@ fn select_region_source<'map, 'request>(
                     false,
                 )
                 .map(SelectedRegionSource::Chart)
+            } else if let Some(cut) = coordinates.shifted_mercator() {
+                let frame = complex.frame();
+                if let Some(longitude) = cut.partition() {
+                    RegionSourceSeed::split_mercator(
+                        SelectedChartCut::build(complex)?,
+                        frame,
+                        longitude,
+                        axes,
+                        coordinates,
+                        context,
+                        precision,
+                        field_demand,
+                        budget,
+                    )
+                    .map(SelectedRegionSource::ChartCut)
+                } else {
+                    let exterior = complex
+                        .conversion_excluded_pole_face(crate::geographic::GeodeticPole::North)?;
+                    complex
+                        .conversion_excluded_pole_face(crate::geographic::GeodeticPole::South)?;
+                    select_chart_source_open_to_plane(
+                        complex,
+                        exterior,
+                        axes,
+                        coordinates,
+                        field_demand,
+                        false,
+                    )
+                    .map(SelectedRegionSource::Chart)
+                }
             } else if coordinates.is_raw_web_mercator_forward()
                 && chart_paths_on_mercator_sheet(&complex, coordinates)?
             {
@@ -1827,7 +1936,8 @@ fn select_region_source<'map, 'request>(
             }
         },
         CanonicalRegion::Planar(complex) => {
-            if let Some(sheet) = planar_periodic_sheet(&complex, coordinates)? {
+            let inverse = coordinates.inverse_domain(|| cartesian_source_bounds(&complex))?;
+            if let Some(sheet) = planar_periodic_sheet(&complex, coordinates, inverse)? {
                 select_planar_periodic_source(complex, &sheet, axes, coordinates, field_demand)
                     .map(SelectedRegionSource::PlanarQuotient)
             } else if coordinates.is_raw_web_mercator_forward() {
@@ -1835,7 +1945,10 @@ fn select_region_source<'map, 'request>(
                     .map(SelectedRegionSource::Planar)
             } else if let TopologyDomain::Chart(frame) | TopologyDomain::Spherical(frame) =
                 coordinates.target_domain()
-                && let Some((pole, origin)) = coordinates.polar_inverse_reference()
+                && let Some(InverseDomain::Polar {
+                    excluded: pole,
+                    origin,
+                }) = inverse
             {
                 let anchor = MappedGeographicReference::ExcludedPole(pole);
                 let admission = match coordinates.target_domain() {
@@ -1898,6 +2011,44 @@ fn select_region_source<'map, 'request>(
                     field_demand,
                 )
                 .map(SelectedRegionSource::PlanarView)
+            } else if matches!(requested_image, super::RequestedImage::Whole)
+                && let TopologyDomain::Chart(frame) | TopologyDomain::Spherical(frame) =
+                    coordinates.target_domain()
+                && !complex.exterior_selected()
+                && let Some(InverseDomain::Regional {
+                    reversed: map_reversed,
+                }) = inverse
+            {
+                let [north, _] = domain::target_poles(frame)?;
+                let anchor = MappedGeographicReference::Regional {
+                    site: RegionalSite::Excluded(north),
+                    map_reversed,
+                };
+                let admission = match coordinates.target_domain() {
+                    TopologyDomain::Chart(_) => TargetAdmission::Chart { frame, anchor },
+                    TopologyDomain::Spherical(_) => TargetAdmission::Spherical { frame, anchor },
+                    TopologyDomain::Cartesian => unreachable!("a geographic target was admitted"),
+                };
+                let layout = complex.selected_layout();
+                let reference = RegionReference::regional(
+                    &complex,
+                    &layout,
+                    (0..complex.face_count())
+                        .map(|face| complex.row_support().any_face(face as u32)),
+                    false,
+                )?;
+                // This entire original planar hull includes the independent
+                // field paths. Original Z still executes on the held request.
+                RegionSourceSeed::new_view(
+                    SourceView::Native(complex),
+                    layout,
+                    reference,
+                    RequestedAdmission::Complete(admission),
+                    axes,
+                    coordinates,
+                    field_demand,
+                )
+                .map(SelectedRegionSource::Planar)
             } else if let Some(region) =
                 try_fixed_regular_plane(Arc::clone(&complex), axes, coordinates, field_demand)?
             {
@@ -1921,6 +2072,7 @@ struct PeriodicSheet {
 fn planar_periodic_sheet(
     source: &PlanarSource,
     coordinates: &SpaceCoordinateRequest<'_>,
+    inverse: Option<InverseDomain>,
 ) -> Result<Option<PeriodicSheet>> {
     let frame = match coordinates.target_domain() {
         TopologyDomain::Chart(frame) | TopologyDomain::Spherical(frame) => frame,
@@ -1929,8 +2081,8 @@ fn planar_periodic_sheet(
     let identity = coordinates.is_coordinate_identity();
     let quarter = if identity {
         frame.longitude().period() * 0.25
-    } else if let Some(step) = coordinates.mercator_inverse_longitude_step() {
-        step
+    } else if let Some(InverseDomain::Mercator { quarter }) = inverse {
+        quarter
     } else {
         return Ok(None);
     };
@@ -2037,11 +2189,12 @@ fn select_planar_periodic_source<'map, 'request>(
     let reference = RegionReference::closed(&source, &layout, sheet.reverse_native, |dart| {
         (source.is_guard(dart), source.is_boundary(dart))
     })?;
-    let anchor = MappedGeographicReference::ClosedWall(
-        reference
+    let anchor = MappedGeographicReference::ClosedWall {
+        anchor_wall: reference
             .anchor_wall()
             .expect("a source sheet retains its computational boundary"),
-    );
+        map_reversed: false,
+    };
     let admission = match coordinates.target_domain() {
         TopologyDomain::Chart(frame) => TargetAdmission::Chart { frame, anchor },
         TopologyDomain::Spherical(frame) => TargetAdmission::Spherical { frame, anchor },
@@ -4843,7 +4996,88 @@ impl<'complex, 'map, 'access, 'metric, C: RegionSource, G: RegionMapping, Accoun
             ]));
         }
         let (sampling, parameters) = source_span_sampling(self.complex, dart, primary)?;
-        Ok(SpanImage::new(sampling, [start, end], parameters))
+        let mut image = SpanImage::new(sampling, [start, end], parameters);
+        let [first, last] = image.samples.as_slice() else {
+            unreachable!("both endpoints retained")
+        };
+        let station = |fraction| first.parameter.between(&last.parameter, fraction);
+        let positioning = Cell::new(PositioningQuality::default());
+        let cuts = self.geometry.cut_stations(
+            [self.image.point(start), self.image.point(end)],
+            || {
+                let [a, b] = self.complex.span_nodes(span);
+                Ok([self.complex.source_site(a)?, self.complex.source_site(b)?])
+            },
+            |fraction| {
+                let parameter = station(fraction)?;
+                let sampler = self.complex.parameter_sampler(span, sampling, &parameter);
+                map_site_with_geometry(&sampler, self.geometry, self.precision, &positioning)
+            },
+        )?;
+        if !cuts.is_empty() {
+            self.image.positioning.include(positioning.into_inner())?;
+            let mut interior = Vec::with_capacity(cuts.len());
+            for (fraction, point) in cuts {
+                interior.push(self.bind_station(
+                    span,
+                    dart,
+                    sampling,
+                    station(fraction)?,
+                    point,
+                )?);
+            }
+            image.samples.splice(1..1, interior);
+        }
+        Ok(image)
+    }
+
+    /// Cut, topology and positional samples all use the same original station
+    /// and contributor requests. Only their publication budget differs.
+    fn bind_station(
+        &mut self,
+        span: usize,
+        dart: u32,
+        sampling: SpanSampling,
+        parameter: SourceSampleParameter,
+        point: G::Position,
+    ) -> Result<SpanSample, G::Error> {
+        let sampler = self.complex.parameter_sampler(span, sampling, &parameter);
+        let mut values = if matches!(sampling, SpanSampling::Guard) {
+            Vec::new()
+        } else {
+            self.complex
+                .request_span_point(dart, &sampler.sample_exact_xy()?, self.image.axes)?
+                .requests
+        };
+        drop(sampler);
+        if let SpanSampling::Original(primary) = sampling {
+            // This path constructed a station in the original sampler.
+            // Its center is known; the field owner still converts it
+            // to metric arclength. Original-address insertion instead
+            // retains the field owner's independent projected request.
+            for request in &mut values {
+                if request.root() == primary {
+                    *request = RootRequest::new_with_work(
+                        primary,
+                        parameter.parameter().clone(),
+                        &mut Unmetered,
+                    )?;
+                }
+            }
+        }
+        let port = self.image.append_sample(
+            point,
+            RequestRowInput {
+                axes: if matches!(sampling, SpanSampling::Guard) {
+                    CoordinateAxes::XY
+                } else {
+                    self.image.axes
+                },
+                requests: values,
+            },
+            None,
+        );
+        Ok(SpanSample { port, parameter })
     }
 
     /// Materialize the admitted source span once, without replacing a prior image.
@@ -5351,10 +5585,6 @@ impl<'complex, 'map, 'access, 'metric, C: RegionSource, G: RegionMapping, Accoun
             } else {
                 usize::MAX
             };
-            let primary = match image.sampling {
-                SpanSampling::Original(root) => Some(root),
-                SpanSampling::Native | SpanSampling::Guard => None,
-            };
             if !no_grids
                 && (matches!(
                     self.context.domain(),
@@ -5683,43 +5913,7 @@ impl<'complex, 'map, 'access, 'metric, C: RegionSource, G: RegionMapping, Accoun
                     }
                 }
                 let parameter = SourceSampleParameter::numerical(parameter);
-                let sampler = complex.parameter_sampler(span, sampling, &parameter);
-                let mut values = if matches!(sampling, SpanSampling::Guard) {
-                    Vec::new()
-                } else {
-                    complex
-                        .request_span_point(dart, &sampler.sample_exact_xy()?, self.image.axes)?
-                        .requests
-                };
-                drop(sampler);
-                if let Some(primary) = primary {
-                    // This path constructed a station in the original sampler.
-                    // Its center is known; the field owner still converts it
-                    // to metric arclength. Original-address insertion instead
-                    // retains the field owner's independent projected request.
-                    for request in &mut values {
-                        if request.root() == primary {
-                            *request = RootRequest::new_with_work(
-                                primary,
-                                parameter.parameter().clone(),
-                                &mut Unmetered,
-                            )?;
-                        }
-                    }
-                }
-                let port = self.image.append_sample(
-                    point,
-                    RequestRowInput {
-                        axes: if matches!(image.sampling, SpanSampling::Guard) {
-                            CoordinateAxes::XY
-                        } else {
-                            self.image.axes
-                        },
-                        requests: values,
-                    },
-                    None,
-                );
-                additions.push(SpanSample { port, parameter });
+                additions.push(self.bind_station(span, dart, sampling, parameter, point)?);
             }
             progress.geometry_changed |= !additions.is_empty();
             image.samples.extend(additions);
@@ -5908,7 +6102,10 @@ fn select_spherical_source_to_chart_identity<'map, 'request>(
         reference,
         TargetAdmission::Chart {
             frame,
-            anchor: MappedGeographicReference::ClosedWall(anchor),
+            anchor: MappedGeographicReference::ClosedWall {
+                anchor_wall: anchor,
+                map_reversed: false,
+            },
         },
         axes,
         coordinates,
@@ -6099,7 +6296,10 @@ fn select_chart_source_to_spherical_identity<'map, 'request>(
         reference,
         TargetAdmission::Spherical {
             frame,
-            anchor: MappedGeographicReference::ClosedWall(anchor),
+            anchor: MappedGeographicReference::ClosedWall {
+                anchor_wall: anchor,
+                map_reversed: false,
+            },
         },
         axes,
         coordinates,
@@ -6272,14 +6472,14 @@ fn select_spherical_source_to_cut_plane<'map, 'request>(
     precision: &ConversionPrecision,
     budget: &mut impl RegionAccounts,
 ) -> Result<RegionSourceSeed<'map, 'request, SphericalWindowSource>> {
-    if coordinates.is_raw_web_mercator_forward()
+    if !coordinates.is_literal_cartesian_identity()
         && complex
             .covered_poles()?
             .into_iter()
             .any(std::convert::identity)
     {
         return Err(crate::geometry::GeometryErrorKind::projection_domain(
-            "to_space source support contains a pole outside the finite Web Mercator domain",
+            "to_space source support contains a pole outside the finite Mercator domain",
         ));
     }
     // Retain the native carriers and face ancestry on both banks. Pole ports
@@ -6426,6 +6626,7 @@ fn finish_selected_members<C: RegionSource>(
                     member,
                     &point_roots,
                     catalog,
+                    coordinates,
                     |point| {
                         recipients
                             .point_image(point)

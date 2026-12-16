@@ -73,14 +73,29 @@ fn native_principal_interiors_do_not_erase_literal_endpoint_inputs() {
             let point = source.sample_native(dart, fraction).unwrap();
             assert!(cover.minx() <= point.x && point.x <= cover.maxx());
             assert!(cover.miny() <= point.y && point.y <= cover.maxy());
-            seen[0] |= matches!(point.x, 710.0);
-            seen[1] |= matches!(point.x, 730.0);
+            seen[0] |= matches!((point.x, point.y), (-10.0, -10.0));
+            seen[1] |= matches!((point.x, point.y), (10.0, 10.0));
         }
     }
-    assert_eq!(
-        seen, [true; 2],
-        "genuine literal endpoints remain actual native inputs"
-    );
+    assert_eq!(seen, [true; 2], "geometry uses the point executor's sheet");
+
+    // The geometry sampler does not issue original record inputs. Ask the
+    // same field visitor used to execute each retained endpoint, not just
+    // the catalog (which would miss a lost or reprojected request).
+    let root = RootId::try_from(0_usize).unwrap();
+    let nodes = source.original_images(root).unwrap();
+    let rows = source.request_nodes(&nodes, CoordinateAxes::XY).unwrap();
+    let mut inputs = Vec::new();
+    for (node, row) in nodes.into_iter().zip(rows) {
+        source
+            .visit_node_field_sources(node, &row.requests, |request, point| {
+                assert_eq!(request.root(), root);
+                inputs.push((point.x, point.y));
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(inputs, [(710.0, -10.0), (730.0, 10.0)]);
 }
 
 #[test]

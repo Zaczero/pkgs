@@ -33,7 +33,7 @@ use crate::py::support::index_bounds;
 use crate::{
     DistanceUnit, DwithinDistance, GeometryArrayStorage, HeapSize, IndexEnvelope, NonNegative,
     PointRows, Predicate, PyGeometry, PyGeometryArray, ShapeRow, Space, bounds_envelope, crs,
-    exact_geometry, exact_geometry_array, geometry_items, index_envelopes, pair_distance_planar,
+    exact_geometry, exact_geometry_array, index_envelopes, pair_distance_planar,
     pair_dwithin_planar, point_from_bounds, validate_dwithin_distance_arg,
 };
 
@@ -141,7 +141,7 @@ mod impl_query;
 mod nearest_helpers;
 mod pymethods;
 
-pub(crate) use build::{build_spatial_index, index_metadata, restore_spatial_index, spatial_index};
+pub(crate) use build::{build_spatial_index, restore_spatial_index, spatial_index};
 pub(crate) use free_functions::{join, join_indexed, nearest};
 pub(crate) use nearest_helpers::{
     Frontier, FrontierNode, NearestCandidate, RowMatches, aabb_distance_lower, csr_rows,

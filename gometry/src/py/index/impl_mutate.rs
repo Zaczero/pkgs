@@ -3,11 +3,110 @@
 
 use crate::error::Result;
 use crate::geometry::GeometryErrorKind;
+use crate::py::functions::bulk_rows::consume_geometry_rows;
 use crate::py::index::{
-    IndexEntry, PyGeometry, PyGeometryArray, PySpatialIndex, Space,
-    geodesic_pruning_requires_full_scan, index_bounds, index_envelopes, index_geographic_frame,
-    index_metadata,
+    Bound, IndexEntry, PyAny, PyAnyMethods as _, PyGeometry, PyGeometryArray, PyResult,
+    PySpatialIndex, Space, geodesic_pruning_requires_full_scan, index_bounds, index_envelopes,
+    index_geographic_frame,
 };
+use crate::py::space::declared_space;
+use crate::py::support::{FeaturePolicy, GeometryRow};
+
+/// Private until the last row succeeds. The exclusive index borrow spans
+/// acquisition (including Python callbacks), so staged handles stay valid.
+struct InsertBatch {
+    frame: Option<Space>,
+    domain: Option<(
+        crate::geometry::TopologyDomain,
+        Option<crate::geographic::GeographicFrame>,
+    )>,
+    end: usize,
+    items: Vec<PyGeometry>,
+    entries: Vec<IndexEntry>,
+    entry_counts: Vec<usize>,
+    non_prunable_live: usize,
+}
+
+impl InsertBatch {
+    fn new(index: &PySpatialIndex, declared: Option<&Space>, capacity: usize) -> Self {
+        Self {
+            frame: index.metadata.as_ref().or(declared).cloned(),
+            domain: None,
+            end: index.rows.next_handle,
+            items: Vec::with_capacity(capacity),
+            entries: Vec::with_capacity(capacity),
+            entry_counts: Vec::with_capacity(capacity),
+            non_prunable_live: 0,
+        }
+    }
+
+    fn admit(&mut self, geometry: PyGeometry) -> Result<()> {
+        if let Some(frame) = &self.frame {
+            frame.check_stored_identity(&geometry.frame, "spatial index insert")?;
+        } else {
+            self.frame = Some(geometry.frame.clone());
+        }
+        self.push(geometry)
+    }
+
+    /// Native columns already establish identity for the whole column.
+    fn push(&mut self, geometry: PyGeometry) -> Result<()> {
+        let idx = self.end;
+        self.end = super::checked_index_handle_end(idx, 1)?;
+        let (domain, geographic_frame) = if let Some(pair) = self.domain {
+            pair
+        } else {
+            let domain = crate::geometry::topology_domain(&geometry.frame)?;
+            let pair = (domain, index_geographic_frame(&geometry.frame, domain)?);
+            self.domain = Some(pair);
+            pair
+        };
+        let shape = geometry.shape.shape();
+        let bounds = index_bounds(shape, geometry.shape.bounds(), domain)?
+            .ok_or_else(|| GeometryErrorKind::message("cannot index empty geometry"))?;
+        let cover = index_envelopes(shape, bounds, domain)?;
+        self.entries.extend(
+            cover
+                .entries()
+                .iter()
+                .map(|&envelope| IndexEntry { idx, envelope }),
+        );
+        self.entry_counts.push(cover.entries().len());
+        self.non_prunable_live =
+            self.non_prunable_live
+                .wrapping_add(usize::from(geodesic_pruning_requires_full_scan(
+                    Some(shape),
+                    geometry.shape.bounds(),
+                    domain,
+                    geographic_frame,
+                )));
+        self.items.push(geometry);
+        Ok(())
+    }
+
+    fn commit(self, index: &mut PySpatialIndex) -> Result<Vec<usize>> {
+        if self.items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let start = index.rows.next_handle;
+        let adopt_frame = if index.metadata.is_none() {
+            self.frame
+        } else {
+            None
+        };
+        index.insert_prepared_rows(
+            self.items
+                .into_iter()
+                .map(PyGeometry::into_prepared_geometry),
+            &self.entries,
+            &self.entry_counts,
+            self.non_prunable_live,
+            adopt_frame,
+            self.end,
+        )?;
+        Ok((start..self.end).collect())
+    }
+}
 
 impl PySpatialIndex {
     pub(crate) fn scalar_insert_is_local(&self, geometry: &PyGeometry) -> bool {
@@ -142,62 +241,42 @@ impl PySpatialIndex {
         )
     }
 
-    pub(crate) fn insert_items(&mut self, items: Vec<PyGeometry>) -> Result<Vec<usize>> {
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
-        let frame = index_metadata(&items)?;
-        if let Some(frame) = &frame {
+    pub(super) fn insert_iterable(&mut self, values: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
+        let py = values.py();
+        let declared = declared_space(values);
+        if let Some(frame) = declared {
             self.check_insert_frame(frame)?;
         }
-        let adopt_frame = self.metadata.is_none().then(|| frame.clone()).flatten();
-        let start = self.rows.next_handle;
-        super::checked_index_handle_end(start, items.len())?;
-        let mut entries = Vec::with_capacity(items.len());
-        let mut entry_counts = Vec::with_capacity(items.len());
-        let domain = crate::geometry::topology_domain(
-            frame
-                .as_ref()
-                .or(self.metadata.as_ref())
-                .expect("non-empty batch has a frame"),
+        let iter = values.try_iter()?;
+        let capacity = crate::optional_len(values)?.unwrap_or_default();
+        let batch = consume_geometry_rows(
+            py,
+            iter,
+            crate::is_concrete_batch(values)?.then_some(capacity),
+            FeaturePolicy::Project,
+            declared,
+            InsertBatch::new(self, declared, capacity),
+            |batch, _, geometry| match geometry {
+                GeometryRow::Present(item) => batch.admit(item),
+                GeometryRow::Missing(_) => Err(GeometryErrorKind::message(
+                    "cannot insert missing geometries into a spatial index",
+                )),
+            },
         )?;
-        let geographic_frame = index_geographic_frame(
-            frame
-                .as_ref()
-                .or(self.metadata.as_ref())
-                .expect("non-empty batch has a frame"),
-            domain,
-        )?;
-        let mut non_prunable_live = 0_usize;
-        for (offset, geometry) in items.iter().enumerate() {
-            let bounds = index_bounds(geometry.shape.shape(), geometry.shape.bounds(), domain)?
-                .ok_or_else(|| GeometryErrorKind::message("cannot index empty geometry"))?;
-            let cover = index_envelopes(geometry.shape.shape(), bounds, domain)?;
-            for &envelope in cover.entries() {
-                entries.push(IndexEntry {
-                    idx: start.wrapping_add(offset),
-                    envelope,
-                });
-            }
-            entry_counts.push(cover.entries().len());
-            non_prunable_live =
-                non_prunable_live.wrapping_add(usize::from(geodesic_pruning_requires_full_scan(
-                    Some(geometry.shape.shape()),
-                    geometry.shape.bounds(),
-                    domain,
-                    geographic_frame,
-                )));
+        Ok(py.detach(|| batch.commit(self).map(super::index_ids))?)
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_items(&mut self, items: Vec<PyGeometry>) -> Result<Vec<usize>> {
+        let mut batch = InsertBatch::new(self, None, items.len());
+        for item in items {
+            batch.admit(item)?;
         }
-        self.insert_prepared_batch(
-            items.into_iter().map(PyGeometry::into_prepared_geometry),
-            &entries,
-            &entry_counts,
-            non_prunable_live,
-            adopt_frame,
-        )
+        batch.commit(self)
     }
 
     pub(crate) fn insert_array(&mut self, array: &PyGeometryArray) -> Result<Vec<usize>> {
+        self.check_insert_frame(&array.frame)?;
         let len = array.len();
         if len == 0 {
             return Ok(Vec::new());
@@ -211,11 +290,10 @@ impl PySpatialIndex {
                 "cannot insert a GeometryArray containing missing geometries into a spatial index",
             ));
         }
-        self.check_insert_frame(&array.frame)?;
-        let adopt_frame = self.metadata.is_none().then(|| array.frame.clone());
-        let start = self.rows.next_handle;
-        let end = super::checked_index_handle_end(start, len)?;
         if matches!(array.storage(), super::GeometryArrayStorage::Packed(_)) {
+            let adopt_frame = self.metadata.is_none().then(|| array.frame.clone());
+            let start = self.rows.next_handle;
+            let end = super::checked_index_handle_end(start, len)?;
             let (mut entries, live, non_prunable_live, addressing) =
                 super::build::packed_index_payload(array)?;
             if live.len() != len {
@@ -254,77 +332,23 @@ impl PySpatialIndex {
             self.mutation_gen = self.mutation_gen.wrapping_add(1);
             return Ok((start..end).collect());
         }
-        let mut entries = Vec::with_capacity(len);
-        let mut items = Vec::with_capacity(len);
-        let mut entry_counts = Vec::with_capacity(len);
-        let domain = crate::geometry::topology_domain(&array.frame)?;
-        let geographic_frame = index_geographic_frame(&array.frame, domain)?;
-        let mut non_prunable_live = 0_usize;
+        let mut batch = InsertBatch::new(self, Some(&array.frame), len);
         for (offset, row) in array.storage().iter_rows().enumerate() {
             let shape = row.with_shape(std::clone::Clone::clone)?;
-            let bounds = index_bounds(&shape, row.quick_bounds(), domain)?
-                .ok_or_else(|| GeometryErrorKind::message("cannot index empty geometry"))?;
-            let cover = index_envelopes(&shape, bounds, domain)?;
-            for &envelope in cover.entries() {
-                entries.push(IndexEntry {
-                    idx: start.wrapping_add(offset),
-                    envelope,
-                });
-            }
-            entry_counts.push(cover.entries().len());
-            non_prunable_live =
-                non_prunable_live.wrapping_add(usize::from(geodesic_pruning_requires_full_scan(
-                    Some(&shape),
-                    shape.bounds(),
-                    domain,
-                    geographic_frame,
-                )));
-            items.push(PyGeometry::with_row_products(
+            batch.push(PyGeometry::with_row_products(
                 std::sync::Arc::new(crate::ShapeData::new(shape)),
                 array.frame.clone(),
                 array.row_products.clone(),
                 offset,
-            ));
+            ))?;
         }
-        self.insert_prepared_batch(
-            items.into_iter().map(PyGeometry::into_prepared_geometry),
-            &entries,
-            &entry_counts,
-            non_prunable_live,
-            adopt_frame,
-        )
+        batch.commit(self)
     }
 
     pub(crate) fn check_insert_frame(&self, frame: &Space) -> Result<()> {
         self.metadata.as_ref().map_or(Ok(()), |stored| {
             stored.check_stored_identity(frame, "spatial index insert")
         })
-    }
-
-    fn insert_prepared_batch(
-        &mut self,
-        items: impl ExactSizeIterator<Item = PyGeometry>,
-        entries: &[IndexEntry],
-        entry_counts: &[usize],
-        non_prunable_live: usize,
-        adopt_frame: Option<Space>,
-    ) -> Result<Vec<usize>> {
-        let start = self.rows.next_handle;
-        let count = items.len();
-        debug_assert_eq!(entry_counts.len(), count);
-        debug_assert_eq!(entry_counts.iter().copied().sum::<usize>(), entries.len());
-        let total_rows = super::checked_index_handle_end(start, count)?;
-        let mut handles = Vec::with_capacity(count);
-        handles.extend((0..count).map(|offset| start.wrapping_add(offset)));
-        self.insert_prepared_rows(
-            items,
-            entries,
-            entry_counts,
-            non_prunable_live,
-            adopt_frame,
-            total_rows,
-        )?;
-        Ok(handles)
     }
 
     fn insert_prepared_rows(

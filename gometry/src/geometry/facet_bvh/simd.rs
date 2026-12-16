@@ -1,50 +1,70 @@
-use std::simd::Simd;
-use std::simd::num::SimdFloat as _;
+//! Certify endpoint projections in parallel. Interior and uncertain lanes
+//! use the same source determinant as a scalar segment or facet tail.
 
+use std::simd::cmp::SimdPartialOrd as _;
+use std::simd::num::SimdFloat as _;
+use std::simd::{Select as _, Simd};
+
+use crate::error::Result;
 use crate::geometry::facet_bvh::FACET_SEGMENTS;
+use crate::geometry::{Segment, XY, point_segment_distance_squared};
 
 type FacetSimd = Simd<f64, FACET_SEGMENTS>;
 
-/// The full-facet SIMD kernel: minimum clamped-projection squared distance
-/// from `(px, py)` to the 8 consecutive segments spanned by the 9 vertices
-/// in `xs`/`ys`, in portable SIMD lanes the compiler lowers for the build
-/// target (the x86-64-v2 baseline splits the 8-lane vectors across SSE
-/// registers).
-///
-/// Degenerate (zero-length) segments have `dot == 0` exactly, so flooring
-/// the divisor keeps their projection at the start point (0/floor = 0) with
-/// no mask. Subnormal-length segments divide by the floor instead of their
-/// true square — their endpoints are ~1e-154 apart, far below measurement
-/// resolution either way.
+/// Minimum squared distance over a full facet in squared-safe coordinates.
+/// Compute both endpoint residuals directly: `(p - a) - (b - a)` can lose
+/// the distance to `b` and changes rounding when traversed in reverse.
 #[expect(
     clippy::indexing_slicing,
-    reason = "PreparedLinework calls this for full facets and supplies nine in-bounds vertices in both XY columns"
+    reason = "Full facets supply nine vertices; lane bits select only their eight segments"
 )]
 #[expect(
     clippy::arithmetic_side_effects,
-    reason = "Squared-space-safe callers use IEEE f64 SIMD measurement arithmetic; the divisor floor preserves degenerate and subnormal behavior"
+    reason = "Squared-safe IEEE SIMD operations on a full fixed-size facet"
 )]
-pub(crate) fn simd_point_facet_distance_squared(xs: &[f64], ys: &[f64], px: f64, py: f64) -> f64 {
+pub(crate) fn simd_point_facet_distance_squared(
+    xs: &[f64],
+    ys: &[f64],
+    px: f64,
+    py: f64,
+) -> Result<f64> {
     let x0 = FacetSimd::from_slice(&xs[..FACET_SEGMENTS]);
     let y0 = FacetSimd::from_slice(&ys[..FACET_SEGMENTS]);
     let x1 = FacetSimd::from_slice(&xs[1..=FACET_SEGMENTS]);
     let y1 = FacetSimd::from_slice(&ys[1..=FACET_SEGMENTS]);
     let dx = x1 - x0;
     let dy = y1 - y0;
-    // Plain SIMD mul+add, NOT `StdFloat::mul_add`: without an FMA target
-    // feature (the x86-64-v2 baseline) LLVM legalizes vector fma to a libm
-    // `fma` CALL PER LANE — confirmed in the disassembly (7+ indirect
-    // calls per refine). Distances are measurements; both forms carry the
-    // same 1-ulp grade, and the scalar twin already uses plain ops.
-    let length2 = (dx * dx + dy * dy).simd_max(FacetSimd::splat(f64::MIN_POSITIVE));
-    let qx = FacetSimd::splat(px) - x0;
-    let qy = FacetSimd::splat(py) - y0;
-    let zero = FacetSimd::splat(0.0);
-    let fraction = ((qx * dx + qy * dy) / length2).simd_clamp(zero, FacetSimd::splat(1.0));
-    // Keep the residual in the segment-start frame. Reconstructing a world-
-    // coordinate foot before subtracting the probe loses a small distance at
-    // large (including ordinary UTM) coordinate bases.
-    let ex = qx - fraction * dx;
-    let ey = qy - fraction * dy;
-    (ex * ex + ey * ey).reduce_min()
+    let ax = FacetSimd::splat(px) - x0;
+    let ay = FacetSimd::splat(py) - y0;
+    let bx = FacetSimd::splat(px) - x1;
+    let by = FacetSimd::splat(py) - y1;
+    // As in the scalar source-pair filter, each dot term has two rounded
+    // differences and a product. Eight unit roundoffs on the sum of absolute
+    // terms also cover the addition and rounding the bound. A normal floor
+    // dominates absolute product/sum underflow (subnormal differences are exact).
+    let before = |x: FacetSimd, y: FacetSimd| {
+        let u = dx * x;
+        let v = dy * y;
+        let error = ((u.abs() + v.abs()) * FacetSimd::splat(4.0 * f64::EPSILON))
+            .simd_max(FacetSimd::splat(f64::MIN_POSITIVE));
+        (u + v).simd_lt(-error)
+    };
+    let start = before(ax, ay);
+    let end = before(-bx, -by);
+    let x = start.select(ax, bx);
+    let y = start.select(ay, by);
+    let mut best = (start | end)
+        .select(x * x + y * y, FacetSimd::splat(f64::INFINITY))
+        .reduce_min();
+    let mut pending = (!(start | end)).to_bitmask();
+    while pending != 0 {
+        let i = pending.trailing_zeros() as usize;
+        pending &= pending - 1;
+        let segment = Segment {
+            start: XY::new(xs[i], ys[i]),
+            end: XY::new(xs[i + 1], ys[i + 1]),
+        };
+        best = best.min(point_segment_distance_squared(XY::new(px, py), segment)?);
+    }
+    Ok(best)
 }

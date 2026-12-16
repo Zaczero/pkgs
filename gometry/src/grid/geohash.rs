@@ -7,7 +7,7 @@
 //! (from the top) refine longitude, odd refine latitude.
 use crate::geographic::lonlat::{MAX_LATITUDE, MAX_LONGITUDE, MIN_LATITUDE, MIN_LONGITUDE};
 use crate::geometry::Bounds;
-use crate::grid::coverer::RectCell;
+use crate::grid::coverer::{PolarRow, RectCell};
 
 /// The canonical geohash base-32 alphabet (no `a`, `i`, `l`, `o`).
 const ALPHABET: &[u8; 32] = b"0123456789bcdefghjkmnpqrstuvwxyz";
@@ -287,6 +287,14 @@ pub(crate) fn roots() -> Vec<Geohash> {
 }
 
 impl RectCell for Geohash {
+    fn polar_row(depth: u8) -> Option<PolarRow> {
+        let north = Self::from_lonlat(0.0, 90.0, depth).bounds();
+        Some(PolarRow {
+            columns: 1_usize << axis_counts(depth).0,
+            center_latitude: f64::midpoint(north.miny(), north.maxy()),
+        })
+    }
+
     fn depth(self) -> u8 {
         self.precision
     }

@@ -510,8 +510,7 @@ impl ProjPipeline {
         &self,
         source: String,
         target: String,
-        source_epoch: Option<f64>,
-        target_epoch: Option<f64>,
+        options: &TransformOptions,
         x: f64,
         y: f64,
         z: Option<f64>,
@@ -521,42 +520,51 @@ impl ProjPipeline {
         let mut x_lane = [x];
         let mut y_lane = [y];
         let mut z_lane = z.map(|z| [z]);
-        let mut t_lane = t.or(source_epoch).map(|t| [t]);
+        let mut t_lane = t.or(options.source_epoch).map(|t| [t]);
         if t_lane.is_none() {
             self.require_epoch_lane()?;
         }
-        self.transform_lanes(
+        let mut trace = ProjectionTrace::default();
+        self.transform_lanes_indexed(
             &mut x_lane,
             &mut y_lane,
             z_lane.as_mut().map(<[f64; 1]>::as_mut_slice),
             t_lane.as_mut().map(<[f64; 1]>::as_mut_slice),
             ProjDirection::Forward,
             execution,
-        )?;
-        let transform = self.transform.as_ptr();
-        // SAFETY: DOC-H. Live transform; returns uniquely owned PJ or null.
-        let operation = unsafe { proj_sys::proj_trans_get_last_used_operation(transform) };
-        // SAFETY: non-null is uniquely owned.
-        let Some(operation) = (unsafe { OwnedPj::try_from_owned(operation) }) else {
-            let info = self.operation_info(source, target, source_epoch, target_epoch);
-            execution.record_operation(info.clone());
-            return Ok(info);
+            Some(&mut trace),
+        )
+        .map_err(|failure| failure.error)?;
+        // A fixed operation is already normalized. Cloning and normalizing it
+        // again can lose the endpoint-specific phase of an angular no-op.
+        let selected = trace.selected_candidate().and_then(|_| {
+            // SAFETY: DOC-H. The live transform just selected an alternative.
+            // The returned PJ is uniquely owned or null.
+            unsafe {
+                OwnedPj::try_from_owned(proj_sys::proj_trans_get_last_used_operation(
+                    self.transform.as_ptr(),
+                ))
+            }
+        });
+        let info = if let Some(operation) = selected {
+            // SAFETY: DOC-H. Typed context + owned operation. The normalized
+            // result is uniquely owned or null.
+            let normalized = unsafe {
+                OwnedPj::try_from_owned(proj_sys::proj_normalize_for_visualization(
+                    self.context.as_ptr(),
+                    operation.as_ptr(),
+                ))
+            };
+            operation_info_from_pj(
+                &self.context,
+                normalized.as_ref().unwrap_or(&operation),
+                source,
+                target,
+                options,
+            )
+        } else {
+            self.operation_info(source, target, options)
         };
-        // SAFETY: DOC-H. Typed context + owned operation.
-        let normalized = unsafe {
-            proj_sys::proj_normalize_for_visualization(self.context.as_ptr(), operation.as_ptr())
-        };
-        // SAFETY: non-null normalized is uniquely owned.
-        let normalized = unsafe { OwnedPj::try_from_owned(normalized) };
-        let operation_for_info = normalized.as_ref().unwrap_or(&operation);
-        let info = operation_info_from_pj(
-            &self.context,
-            operation_for_info,
-            source,
-            target,
-            source_epoch,
-            target_epoch,
-        );
         execution.record_operation(info.clone());
         Ok(info)
     }
@@ -565,17 +573,9 @@ impl ProjPipeline {
         &self,
         source: String,
         target: String,
-        source_epoch: Option<f64>,
-        target_epoch: Option<f64>,
+        options: &TransformOptions,
     ) -> OperationInfo {
-        operation_info_from_pj(
-            &self.context,
-            &self.transform,
-            source,
-            target,
-            source_epoch,
-            target_epoch,
-        )
+        operation_info_from_pj(&self.context, &self.transform, source, target, options)
     }
 
     pub(crate) fn roundtrip_errors(
@@ -707,8 +707,7 @@ mod tests {
         let result = pipeline.operation_info_at(
             "source".to_owned(),
             "target".to_owned(),
-            None,
-            None,
+            &TransformOptions::default(),
             1.0,
             2.0,
             Some(10.0),

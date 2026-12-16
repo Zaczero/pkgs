@@ -462,6 +462,28 @@ struct PolygonPathInput {
     eligibility: Vec<(usize, usize, Vec<ExactPoint>)>,
 }
 
+/// A whole routing group inside the unbuffered tile needs no clipping or
+/// boundary anchors: segments and intersections stay in this convex box, and
+/// rounding to its integer grid cannot leave it. Check all paths together
+/// because each can nominate pixels for the others. A singleton has no edge
+/// and would be removed before nomination by the ordinary clipper.
+fn lines_inside_tile(paths: &[Vec<ExactPoint>], extent: &ExactRational) -> Result<bool> {
+    let zero = ExactRational::zero();
+    for path in paths {
+        if path.len() < 2 {
+            return Ok(false);
+        }
+        for point in path {
+            for value in &point.0 {
+                if value.try_cmp(&zero)?.is_lt() || value.try_cmp(extent)?.is_gt() {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Ordinary line arithmetic with optional exact source-fraction transport.
 fn grid_lines_with<const SOURCES: bool>(
     paths: &[Vec<ExactPoint>],
@@ -471,6 +493,18 @@ fn grid_lines_with<const SOURCES: bool>(
     track_collapse: bool,
     original_member: impl Fn(usize) -> usize,
 ) -> Result<RoutedLinePaths> {
+    if !SOURCES && !track_collapse && lines_inside_tile(paths, extent)? {
+        // The router already removes consecutive duplicates. Diagnostics and
+        // source eligibility still use the full original-member accounting.
+        let mut routed = route_paths(paths)?;
+        routed.retain(|part| part.len() >= 2);
+        return Ok(RoutedLinePaths {
+            paths: routed,
+            collapsed: false,
+            origins: Vec::new(),
+            visits: Vec::new(),
+        });
+    }
     let zero = integer(0)?;
     let minimum = zero.try_subtract(buffer)?;
     let maximum = extent.try_add(buffer)?;
@@ -895,7 +929,6 @@ fn segment_envelope(a: &ExactPoint, b: &ExactPoint) -> Result<AABB<[f64; 2]>> {
     ))
 }
 
-#[cfg(test)]
 fn route_paths(paths: &[Vec<ExactPoint>]) -> Result<Vec<Vec<GridPoint>>> {
     route_paths_with::<false>(paths, |_, _, _, _| Ok(()))
 }

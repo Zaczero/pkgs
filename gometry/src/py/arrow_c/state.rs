@@ -1,6 +1,6 @@
 //! Pickle state for provider-independent Arrow schema and owned buffers.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow_data::ArrayData;
@@ -11,7 +11,9 @@ use pyo3::types::{PyBytes, PyTuple};
 
 use super::admitted::{AdmittedArrowSchema, AdmittedDictionary};
 use super::column::OwnedArrowColumn;
+use super::dictionary::LabelKey;
 use super::values::{ArrowValue, arrow_error, export_schema};
+use crate::collections::HashMap;
 use crate::py::errors::GeometryError;
 
 pub(super) fn schema_to_python(
@@ -88,10 +90,31 @@ pub(super) fn schema_from_python(state: &Bound<'_, PyAny>) -> PyResult<AdmittedA
         flags: state.get_item(2)?.extract()?,
         dictionary,
         children: Arc::new(children),
+        repeated_child: OnceLock::new(),
     })
 }
 
 pub(super) fn data_to_python(py: Python<'_>, data: &ArrayData) -> PyResult<Py<PyAny>> {
+    encode_data(py, data, &mut HashMap::default())
+}
+
+// The pickle tuple carries no type metadata here. All owned chunks stay
+// alive for the lifetime of the memo, so address and byte length suffice.
+type LabelIdentity = LabelKey<*const [u8]>;
+
+pub(super) fn chunks_to_python(py: Python<'_>, chunks: &[ArrayData]) -> PyResult<Vec<Py<PyAny>>> {
+    let mut labels = HashMap::default();
+    chunks
+        .iter()
+        .map(|data| encode_data(py, data, &mut labels))
+        .collect()
+}
+
+fn encode_data(
+    py: Python<'_>,
+    data: &ArrayData,
+    labels: &mut HashMap<LabelIdentity, Py<PyAny>>,
+) -> PyResult<Py<PyAny>> {
     let nulls = match data.nulls() {
         Some(nulls) => {
             let bits = nulls.inner();
@@ -107,7 +130,18 @@ pub(super) fn data_to_python(py: Python<'_>, data: &ArrayData) -> PyResult<Py<Py
     let children = data
         .child_data()
         .iter()
-        .map(|child| data_to_python(py, child))
+        .map(|child| {
+            if !matches!(data.data_type(), DataType::Dictionary(..)) {
+                return encode_data(py, child, labels);
+            }
+            let key = LabelIdentity::new(child, |b| std::ptr::from_ref(b.as_slice()));
+            if let Some(state) = labels.get(&key) {
+                return Ok(state.clone_ref(py));
+            }
+            let state = encode_data(py, child, labels)?;
+            labels.insert(key, state.clone_ref(py));
+            Ok(state)
+        })
         .collect::<PyResult<Vec<_>>>()?;
     (
         data.len(),
@@ -119,7 +153,15 @@ pub(super) fn data_to_python(py: Python<'_>, data: &ArrayData) -> PyResult<Py<Py
         .into_py_any(py)
 }
 
-fn data_from_python(state: &Bound<'_, PyAny>, schema: &AdmittedArrowSchema) -> PyResult<ArrayData> {
+// The chunks tuple owns every child tuple throughout restore. The same tuple
+// may occur at different schema positions; validate once per position.
+type RestoredLabels = HashMap<(*mut pyo3::ffi::PyObject, *const AdmittedArrowSchema), ArrayData>;
+
+fn data_from_python(
+    state: &Bound<'_, PyAny>,
+    schema: &AdmittedArrowSchema,
+    labels: &mut RestoredLabels,
+) -> PyResult<ArrayData> {
     let state = state.cast::<PyTuple>()?;
     if state.len() != 5 {
         return Err(GeometryError::new_err("invalid Arrow array pickle"));
@@ -159,9 +201,9 @@ fn data_from_python(state: &Bound<'_, PyAny>, schema: &AdmittedArrowSchema) -> P
         .collect::<PyResult<Vec<_>>>()?;
     let child_states = state.get_item(4)?;
     let child_states = child_states.cast::<PyTuple>()?;
-    let schemas: Vec<&AdmittedArrowSchema> = match &schema.dictionary {
-        AdmittedDictionary::Absent => schema.children.iter().collect(),
-        AdmittedDictionary::Captured(child) => vec![child],
+    let schemas = match &schema.dictionary {
+        AdmittedDictionary::Absent => schema.children.as_slice(),
+        AdmittedDictionary::Captured(child) => std::slice::from_ref(child.as_ref()),
         AdmittedDictionary::Unselected => {
             return Err(GeometryError::new_err("incomplete Arrow dictionary schema"));
         },
@@ -174,7 +216,18 @@ fn data_from_python(state: &Bound<'_, PyAny>, schema: &AdmittedArrowSchema) -> P
     let children = child_states
         .iter()
         .zip(schemas)
-        .map(|(child, schema)| data_from_python(&child, schema))
+        .map(|(child, child_schema)| {
+            if matches!(schema.dictionary, AdmittedDictionary::Absent) {
+                return data_from_python(&child, child_schema, labels);
+            }
+            let key = (child.as_ptr(), std::ptr::from_ref(child_schema));
+            if let Some(data) = labels.get(&key) {
+                return Ok(data.clone());
+            }
+            let data = data_from_python(&child, child_schema, labels)?;
+            labels.insert(key, data.clone());
+            Ok(data)
+        })
         .collect::<PyResult<Vec<_>>>()?;
     let data_type =
         DataType::try_from(&export_schema(schema, false)?).map_err(|error| arrow_error(&error))?;
@@ -195,7 +248,7 @@ fn restore_arrow_value(
     data: &Bound<'_, PyAny>,
 ) -> PyResult<Py<ArrowValue>> {
     let schema = Arc::new(schema_from_python(schema)?);
-    let data = data_from_python(data, &schema)?;
+    let data = data_from_python(data, &schema, &mut HashMap::default())?;
     if data.len() != 1 || data.is_null(0) {
         return Err(GeometryError::new_err(
             "Arrow value pickle must contain one value",
@@ -211,9 +264,10 @@ fn restore_arrow_column(
     chunks: &Bound<'_, PyTuple>,
 ) -> PyResult<Py<OwnedArrowColumn>> {
     let schema = Arc::new(schema_from_python(schema)?);
+    let mut labels = HashMap::default();
     let chunks = chunks
         .iter()
-        .map(|data| data_from_python(&data, &schema))
+        .map(|data| data_from_python(&data, &schema, &mut labels))
         .collect::<PyResult<Vec<_>>>()?;
     if chunks.is_empty() {
         return Err(GeometryError::new_err(

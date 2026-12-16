@@ -1,38 +1,10 @@
+pub(super) use super::super::snapshot_admission::NullCount;
+use super::super::snapshot_admission::{
+    check_array_pointer, check_buffer_table, check_child_table, span,
+};
 use super::{
     ArrowArray, CaptureLayout, MovedArrowShell, PyResult, PyTypeError, c_void, errors, ptr,
 };
-
-/// Arrow C Data Interface `null_count`: `-1` means unknown; known counts must
-/// not exceed the logical length.
-///
-/// Spec note (Arrow C Data Interface): a **null validity bitmap** means there
-/// are no null values. When `null_count == -1` (unknown) and the bitmap pointer
-/// is also null, treating the array as all-valid is the correct interpretation
-/// — there is no bitmap to invent nulls from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NullCount {
-    Unknown,
-    Known(usize),
-}
-
-impl NullCount {
-    pub(super) fn parse(raw: i64, logical_length: usize) -> PyResult<Self> {
-        if raw == -1 {
-            return Ok(Self::Unknown);
-        }
-        if raw < -1 {
-            return Err(PyTypeError::new_err("Arrow array null_count is below -1"));
-        }
-        let known = usize::try_from(raw)
-            .map_err(|_| PyTypeError::new_err("Arrow array null_count is negative or too large"))?;
-        if known > logical_length {
-            return Err(PyTypeError::new_err(
-                "Arrow array null_count exceeds logical length",
-            ));
-        }
-        Ok(Self::Known(known))
-    }
-}
 
 /// Schema format once, so buffer layout is schema-driven not position-inferred.
 /// Only formats decoded end-to-end are admitted — no size-guessing `Other` arm.
@@ -210,9 +182,7 @@ impl<'shell> CaptureLayout<'shell> {
         parent_slice: Option<(usize, usize)>,
         schema_n_children: usize,
     ) -> PyResult<Self> {
-        if ptr.is_null() {
-            return Err(PyTypeError::new_err("Arrow array pointer is null"));
-        }
+        check_array_pointer(ptr)?;
         // SAFETY: caller guarantees live shell-backed array for this pointer.
         let raw = unsafe { &*ptr };
         let raw_length = usize::try_from(raw.length)
@@ -242,29 +212,20 @@ impl<'shell> CaptureLayout<'shell> {
         offset
             .checked_add(length)
             .ok_or_else(|| PyTypeError::new_err("Arrow array offset+length overflows"))?;
-        // Struct-child null_count is validated against the RAW child length;
-        // a projected view preserves Known(0), preserves the raw count when the
-        // view equals the full raw range, else exposes Unknown (inspect bitmap).
-        let null_count = if parent_slice.is_some() {
-            let raw_count = NullCount::parse(raw.null_count, raw_length)?;
-            match raw_count {
-                NullCount::Known(0) => NullCount::Known(0),
-                count if offset == raw_offset && length == raw_length => count,
-                NullCount::Known(_) | NullCount::Unknown => NullCount::Unknown,
-            }
-        } else {
-            NullCount::parse(raw.null_count, length)?
-        };
+        let null_count = NullCount::parse(raw.null_count, raw_length)?;
         let n_buffers = usize::try_from(raw.n_buffers)
             .map_err(|_| PyTypeError::new_err("Arrow array n_buffers is negative or too large"))?;
         let n_children = usize::try_from(raw.n_children)
             .map_err(|_| PyTypeError::new_err("Arrow array n_children is negative or too large"))?;
         format.validate_layout(n_buffers, n_children, schema_n_children)?;
-        if n_buffers > 0 && raw.buffers.is_null() {
-            return Err(PyTypeError::new_err("Arrow array buffers pointer is null"));
+        if !raw.dictionary.is_null() {
+            return Err(PyTypeError::new_err("unexpected Arrow dictionary array"));
         }
-        if n_children > 0 && raw.children.is_null() {
-            return Err(PyTypeError::new_err("Arrow array children pointer is null"));
+        check_child_table(raw, n_children)?;
+        check_buffer_table(raw, n_buffers)?;
+        if format == ArrowFormat::BinaryView {
+            // Layout admission established the three non-payload slots.
+            span(0, n_buffers.wrapping_sub(3), size_of::<i64>())?;
         }
         // Design-1: ONLY scalar/layout checks here. Content validation
         // (null_count vs bitmap, BinaryView descriptor scan) runs on OWNED
@@ -290,10 +251,10 @@ impl<'shell> CaptureLayout<'shell> {
     ///
     /// Capture shell must still be live (buffer table valid).
     pub(super) const unsafe fn buffer_ptr(&self, index: usize) -> *const c_void {
-        if index >= self.n_buffers || self.buffers.is_null() {
+        if index >= self.n_buffers {
             return ptr::null();
         }
-        // SAFETY: layout validated n_buffers and non-null table when n_buffers > 0.
+        // SAFETY: the aligned table spans n_buffers slots under this live shell.
         unsafe { *self.buffers.add(index) }
     }
 
@@ -312,20 +273,9 @@ impl<'shell> CaptureLayout<'shell> {
                 crate::error::ParseFormat::GeoArrow,
             ));
         }
-        if self.children.is_null() {
-            return Err(errors::parse_error(
-                "Arrow array children pointer is null",
-                crate::error::ParseFormat::GeoArrow,
-            ));
-        }
         // SAFETY: layout-validated children table under live shell.
         let child = unsafe { *self.children.add(index) };
-        if child.is_null() {
-            return Err(errors::parse_error(
-                "Arrow child array is null",
-                crate::error::ParseFormat::GeoArrow,
-            ));
-        }
+        check_array_pointer(child)?;
         Ok(child)
     }
 }

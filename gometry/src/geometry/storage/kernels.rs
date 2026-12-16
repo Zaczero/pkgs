@@ -856,6 +856,37 @@ fn raw_bounds_certify_ordinary_support(
     frame.bounds_certify_ordinary_support(Bounds::new_raw(minx, miny, maxx, maxy))
 }
 
+/// Given an ordinary coordinate window, a bounded shell excludes both
+/// poles regardless of holes. Check the original columns without staging a
+/// polygon. Full and complementary shells require selected support instead.
+fn ordinary_polygon_is_bounded(
+    columns: &PolygonColumns<'_>,
+    row: PackedRow<'_>,
+    frame: crate::geographic::GeographicFrame,
+) -> bool {
+    use super::areal::PolygonRegionRow;
+    match row.polygon_region().expect("polygon column row") {
+        PolygonRegionRow::Full => false,
+        PolygonRegionRow::Empty | PolygonRegionRow::Planar => true,
+        PolygonRegionRow::Surface(sides) => {
+            let shell = row
+                .polygon_ring_windows()
+                .and_then(|mut rings| rings.next())
+                .expect("surface shell");
+            let XyColumns { xs, ys } = columns.physical_xy();
+            let winding = crate::geometry::closed_columns_winding(
+                column_window(xs, &shell),
+                column_window(ys, &shell),
+                shell.len().saturating_sub(1),
+            );
+            !winding.is_degenerate()
+                && winding.is_ccw()
+                    == (sides.get(0).copied()
+                        == Some(crate::geometry::geographic_rectangle_side(frame)))
+        },
+    }
+}
+
 fn geographic_bounds_values_from_columns_impl<const MASKED: bool>(
     columns: &PackedColumns<'_>,
     frame: crate::geographic::GeographicFrame,
@@ -941,29 +972,24 @@ fn geographic_bounds_values_from_columns_impl<const MASKED: bool>(
             }
         },
         PackedColumns::Polygons(polygon_columns) => {
-            let XyColumns { xs, ys } = polygon_columns.physical_xy();
             for row in 0..polygon_columns.rows() {
                 if MASKED && missing.is_some_and(|mask| mask.is_missing(row)) {
                     values.push([f64::NAN; 4]);
                     continue;
                 }
-                let packed_row = polygon_columns.packed_row(row);
-                let bounds = if let Some(vertices) = packed_row.vertex_window() {
-                    let raw_bounds = row_bounds_values(xs, ys, vertices);
-                    if raw_bounds_certify_ordinary_support(raw_bounds, frame) {
-                        raw_bounds
-                    } else {
-                        let shape = packed_row.to_shape()?;
-                        let [minx, miny, maxx, maxy] = raw_bounds;
-                        crate::geographic::GeographicSupportProducts::public_bounds_for_shape(
-                            frame,
-                            &shape,
-                            Some(Bounds::new_raw(minx, miny, maxx, maxy)),
-                        )
-                        .map_or([f64::NAN; 4], Bounds::into_array)
-                    }
+                let packed = polygon_columns.packed_row(row);
+                let raw = packed.quick_bounds();
+                let bounds = if let Some(bounds) = raw
+                    && frame.bounds_certify_ordinary_support(bounds)
+                    && ordinary_polygon_is_bounded(polygon_columns, packed, frame)
+                {
+                    bounds.into_array()
                 } else {
-                    [f64::NAN; 4]
+                    let shape = packed.to_shape()?;
+                    crate::geographic::GeographicSupportProducts::public_bounds_for_shape(
+                        frame, &shape, raw,
+                    )
+                    .map_or([f64::NAN; 4], Bounds::into_array)
                 };
                 values.push(bounds);
             }
@@ -1017,7 +1043,15 @@ pub(crate) fn geographic_total_bounds_from_columns(
     frame: crate::geographic::GeographicFrame,
 ) -> Result<Option<Bounds>> {
     let raw = raw_total_bounds_from_columns(columns);
-    if raw.is_none_or(|bounds| frame.bounds_certify_ordinary_support(bounds)) {
+    if raw.is_none_or(|bounds| frame.bounds_certify_ordinary_support(bounds))
+        && match columns {
+            PackedColumns::Points(_) | PackedColumns::Lines(_) => true,
+            PackedColumns::Polygons(polygons) => (0..polygons.rows()).all(|row| {
+                polygons.is_missing(row)
+                    || ordinary_polygon_is_bounded(polygons, polygons.packed_row(row), frame)
+            }),
+        }
+    {
         return Ok(raw);
     }
     match columns {
@@ -1029,9 +1063,8 @@ pub(crate) fn geographic_total_bounds_from_columns(
                 })
             });
             Ok(
-                crate::geographic::GeographicSupportProducts::public_bounds_for_points(
-                    frame, source, raw,
-                ),
+                crate::geographic::GeographicSupportProducts::try_from_points(frame, source)?
+                    .public_bounds(frame),
             )
         },
         PackedColumns::Lines(_) | PackedColumns::Polygons(_) => {
@@ -1041,9 +1074,8 @@ pub(crate) fn geographic_total_bounds_from_columns(
                 Ok(())
             })?;
             Ok(
-                crate::geographic::GeographicSupportProducts::public_bounds_for_shapes(
-                    frame, &shapes, raw,
-                ),
+                crate::geographic::GeographicSupportProducts::try_from_shapes(frame, &shapes)?
+                    .public_bounds(frame),
             )
         },
     }

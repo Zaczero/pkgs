@@ -17,9 +17,9 @@ mod pyfuncs;
 
 use builders::{build_box_shape, build_geometry_array};
 pub(crate) use builders::{
-    build_circular_string, build_composite, build_geometry_collection, build_line_string,
-    build_multi_line_string, build_multi_point, build_multi_polygon, build_point, build_polygon,
-    require_planar,
+    build_circular_string, build_composite, build_curve_polygon, build_geometry_collection,
+    build_line_string, build_multi_line_string, build_multi_point, build_multi_polygon,
+    build_point, build_polygon, require_planar,
 };
 use pyfuncs::{
     box_, boxes, line_strings, multi_line_strings, multi_points, multi_polygons, points, polygons,

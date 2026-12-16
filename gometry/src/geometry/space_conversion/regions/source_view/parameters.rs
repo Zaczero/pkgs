@@ -740,6 +740,12 @@ impl<C: RegionSource> SourcePositioningEnclosure for AlignedInput<'_, C> {
 }
 
 impl<C: RegionSource> SourceSiteSampler for BankParameterSampler<'_, C> {
+    fn bank_piece(&self) -> Result<Option<usize>> {
+        Ok(Some(super::LocatedPiece::span_ordinal(
+            &self.source.pieces,
+            self.selected_input()?.span,
+        )))
+    }
     fn sample_xy(&self) -> Result<Point> {
         let [x, y] = self.sample_exact_xy()?;
         Ok(Point::new_raw_xy(x.round()?, y.round()?))

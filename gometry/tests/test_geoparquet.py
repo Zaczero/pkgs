@@ -8,11 +8,12 @@ import os
 import sys
 import tempfile
 from contextlib import closing
+from typing import Any, Self
 
 import gometry as gm
 import pytest
 
-from tests._support import canon
+from tests._support import canon, read_parquet_buffer
 
 shapely_geometry = pytest.importorskip(
     'shapely.geometry',
@@ -956,16 +957,167 @@ def test_geoparquet_read_projects_selected_columns(
         attributes={'id': [1], 'payload': ['unused']},
     )
     calls: list[list[str] | None] = []
-    real_read_table = pq.read_table
+    iter_batches = pq.ParquetFile.iter_batches
 
-    def recording_read_table(*args: object, **kwargs: object) -> object:
-        calls.append(kwargs.get('columns'))  # type: ignore[arg-type]
-        return real_read_table(*args, **kwargs)
+    def recording_iter_batches(*args: Any, **kwargs: Any) -> object:
+        calls.append(kwargs.get('columns'))
+        return iter_batches(*args, **kwargs)
 
-    monkeypatch.setattr(pq, 'read_table', recording_read_table)
+    monkeypatch.setattr(pq.ParquetFile, 'iter_batches', recording_iter_batches)
     features = gm.from_geoparquet(parquet_path, columns=['id'])
     assert calls == [['geometry', 'id']]
     assert list(features.column('id')) == [1]
+
+
+def test_geoparquet_filtered_file_keeps_source_order_and_projection() -> None:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    stream = io.BytesIO()
+    gm.points([0, 1, 2], [4, 5, 6]).to_geoparquet(
+        stream,
+        attributes={'id': [11, 12, 13], 'include': [True, False, True]},
+        row_group_size=1,
+    )
+    index = pq.read_schema(stream).get_field_index('include')
+    for filters in ([('include', '=', True)], pc.field(index)):
+        features = gm.from_geoparquet(
+            stream,
+            columns=['id'],
+            filters=filters,
+            row_groups=[2, 1, 0, 2],
+            use_threads=False,
+            pre_buffer=False,
+        )
+        assert not stream.closed
+        assert list(features.column('id')) == [13, 11, 13]
+        assert canon(features.geometries) == [
+            'POINT (2 6)',
+            'POINT (0 4)',
+            'POINT (2 6)',
+        ]
+    empty = gm.from_geoparquet(stream, columns=['id'], filters=[('id', '>', 13)])
+    assert len(empty) == 0
+    assert list(empty.column('id')) == []
+    with pytest.raises(pa.ArrowInvalid):
+        gm.from_geoparquet(stream, row_groups=[], filters=[('absent', '=', 1)])
+
+
+def test_geoparquet_nested_dictionaries_are_local_to_each_group() -> None:
+    import pyarrow as pa
+
+    tags = pa.chunked_array([
+        pa.ListArray.from_arrays([0, 1], pa.array([b'a']).dictionary_encode()),
+        pa.ListArray.from_arrays([0, 1], pa.array([b'b']).dictionary_encode()),
+    ])
+    stream = io.BytesIO()
+    gm.points([1, 2], [3, 4]).to_geoparquet(
+        stream,
+        attributes=pa.Table.from_arrays([tags], names=['tags']),
+        row_group_size=1,
+    )
+    features = gm.from_geoparquet(stream, row_groups=[1, 0, 1])
+    assert list(features.column('tags')) == [(b'b',), (b'a',), (b'b',)]
+
+
+def test_geoparquet_null_dictionary_labels_in_properties_and_ids() -> None:
+    import pyarrow as pa
+
+    points = gm.points([1, 2, 3, 4, 5], [6, 7, 8, 9, 10])
+    labels = pa.chunked_array([
+        pa.DictionaryArray.from_arrays([1, 0], ['A', 'B']),
+        pa.DictionaryArray.from_arrays([0, None, 1], [None, 'C']),
+    ])
+    rows = gm.Features.from_columns(points, columns={'name': labels}, ids=labels)
+    stream = io.BytesIO()
+    rows.to_geoparquet(stream, id_column='fid')
+
+    expected = ['B', 'A', None, None, 'C']
+    table = read_parquet_buffer(stream)
+    assert table['name'].to_pylist() == expected
+    assert table['fid'].to_pylist() == expected
+    restored = gm.from_geoparquet(stream)
+    assert list(restored.column('name')) == expected
+    assert list(restored.ids) == expected
+
+
+def test_geoparquet_nested_dictionary_views_keep_labels_and_nulls() -> None:
+    import pyarrow as pa
+
+    # A required index can still refer to a missing label. A missing index
+    # alone, on the other hand, doesn't require decoding the dictionary.
+    tags = pa.DictionaryArray.from_arrays(
+        [1, 0, 2], pa.array([None, b'a', b'b'], pa.binary_view())
+    )
+    tag_field = pa.field('tag', tags.type, nullable=False, metadata={b'kind': b'code'})
+    groups = pa.ListArray.from_arrays([0, 2, 2, 3], tags, type=pa.list_(tag_field))
+    label = pa.DictionaryArray.from_arrays(
+        [1, None, 0], pa.array(['a', 'b'], pa.string_view()), ordered=True
+    )
+    attributes = pa.table({'groups': groups, 'label': label})
+    stream = io.BytesIO()
+    gm.points([1, 2, 3], [4, 5, 6]).to_geoparquet(stream, attributes=attributes)
+
+    table = read_parquet_buffer(stream)
+    assert table['groups'].type.value_field.metadata == tag_field.metadata
+    for source in (table, gm.from_geoparquet(stream).to_arrow()):
+        assert source['groups'].to_pylist() == [[b'a', None], [], [b'b']]
+        assert pa.types.is_dictionary(source['label'].type)
+        assert source['label'].type.ordered
+        assert source['label'].to_pylist() == ['b', None, 'a']
+
+
+def test_geoparquet_rejects_referenced_null_map_keys() -> None:
+    import pyarrow as pa
+
+    keys = pa.DictionaryArray.from_arrays([1, 0], [None, 'a'])
+    values = pa.DictionaryArray.from_arrays([0, 1], [None, 'first'])
+    tags = pa.MapArray.from_arrays([0, 1, 2], keys, values)
+    with pytest.raises(gm.GeometryError, match='null keys'):
+        gm.points([1, 2], [3, 4]).to_geoparquet(io.BytesIO(), attributes={'tags': tags})
+
+    # The excluded key remains in the prefix's physical child array.
+    stream = io.BytesIO()
+    gm.Point(1, 2).to_geoparquet(stream, attributes={'tags': tags[:1]})
+    assert read_parquet_buffer(stream)['tags'].to_pylist() == [[('a', None)]]
+
+
+def test_geoparquet_repeated_extension_dictionary_requires_projection() -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    class Tag(pa.ExtensionType):
+        def __init__(self) -> None:
+            super().__init__(pa.dictionary(pa.int32(), pa.binary()), 'gometry.test.tag')
+
+        def __arrow_ext_serialize__(self) -> bytes:
+            return b''
+
+        @classmethod
+        def __arrow_ext_deserialize__(
+            cls, storage_type: object, serialized: bytes
+        ) -> Self:
+            return cls()
+
+    stream = io.BytesIO()
+    gm.points([1, 2], [3, 4]).to_geoparquet(stream)
+    table = read_parquet_buffer(stream)
+    tag = Tag()
+    # pyarrow-stubs still requires the removed PyExtensionType here.
+    pa.register_extension_type(tag)  # pyright: ignore[reportArgumentType]
+    try:
+        values = tag.wrap_array(pa.array([b'a']).dictionary_encode())
+        tags = pa.ListArray.from_arrays([0, 0, 1], values)
+        file = io.BytesIO()
+        pq.write_table(table.append_column('tags', tags), file, row_group_size=1)
+        with pytest.raises(pa.ArrowNotImplementedError, match='tags'):
+            gm.from_geoparquet(file)
+        with pytest.raises(pa.ArrowNotImplementedError, match='tags'):
+            gm.from_geoparquet(file, columns=[], filters=[('tags', '!=', None)])
+        assert len(gm.from_geoparquet(file, columns=[])) == 2
+    finally:
+        pa.unregister_extension_type(tag.extension_name)
 
 
 @pytest.mark.parametrize('version', [None, 1, '0.1.0', '999.0.0'])
@@ -1329,15 +1481,6 @@ def _from_geoparquet_subprocess(
     import subprocess
     import sys
 
-    # Restore registered-extension subprocess coverage after PyArrow ships the
-    # pool-drain fix tracked by apache/arrow#50482 (PR apache/arrow#54467).
-    # Fragment cleanup can attach to Python after interpreter finalization.
-    if register_extensions:
-        pytest.skip(
-            'PyArrow registered-extension shutdown deadlock: '
-            'https://github.com/apache/arrow/issues/50482'
-        )
-
     prelude = 'gm.Point(0, 0).to_arrow()\n' if register_extensions else ''
     options = "read_dictionary=['geometry']" if read_dictionary else ''
     code = f"""
@@ -1367,6 +1510,7 @@ else:
 """
     completed = subprocess.run(
         [sys.executable, '-c', code],
+        timeout=30,
         check=False,
         capture_output=True,
         text=True,
@@ -1914,7 +2058,7 @@ def test_geoparquet_sized_array_like_attributes_preserve_native_types(
     restored = gm.from_geoparquet(parquet_path)
     _assert_roundtrip(values, restored.geometries)
     assert pa.types.is_date32(restored.to_arrow().schema.field('when').type)
-    assert list(restored.column('when')) == [
+    assert [value.as_py() for value in restored.column('when')] == [
         dt.date(2020, 1, 1),
         dt.date(2020, 1, 2),
     ]
@@ -1935,6 +2079,55 @@ def test_geoparquet_sized_array_like_attributes_preserve_native_types(
     assert pa.types.is_int64(restored.to_arrow().schema.field('id').type)
     assert list(restored.column('id')) == [10, 20]
     assert list(restored.column('name')) == ['x', 'y']
+
+
+def test_geoparquet_categorical_duration_keeps_units(parquet_path: str) -> None:
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    points = gm.points([1.0, 3.0, 5.0], [2.0, 4.0, 6.0])
+    elapsed = pd.Categorical(pd.to_timedelta([3, None, -4], unit='ns'))
+    points.to_geoparquet(parquet_path, attributes={'elapsed': elapsed})
+
+    expected = pa.array([3, None, -4], type=pa.duration('ns'))
+    assert (
+        pq.ParquetFile(parquet_path).read()['elapsed'].combine_chunks().equals(expected)
+    )
+    restored = gm.from_geoparquet(parquet_path)
+    assert restored.to_arrow()['elapsed'].combine_chunks().equals(expected)
+
+
+def test_geoparquet_nested_dictionary_temporal_labels(parquet_path: str) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    points = gm.points([1.0, 3.0], [2.0, 4.0], space=gm.Space(crs=4326))
+    start = pa.array([1, 2], type=pa.timestamp('ns', tz='America/Denver'))
+    laps = pa.array([7, None], type=pa.duration('us'))
+    label = pa.array(['a', 'b']).dictionary_encode()
+    runs = pa.StructArray.from_arrays(
+        [
+            start.dictionary_encode(),
+            pa.ListArray.from_arrays([0, 2, 2], laps.dictionary_encode()),
+            label,
+        ],
+        names=['start', 'laps', 'label'],
+    )
+    field = pa.field('run', runs.type, metadata={b'kind': b'trial'})
+    points.to_geoparquet(
+        parquet_path, attributes=pa.table([runs], schema=pa.schema([field]))
+    )
+
+    table = pq.ParquetFile(parquet_path).read()
+    assert table.schema.field('run').metadata == field.metadata
+    restored = gm.from_geoparquet(parquet_path)
+    assert restored.geometries.crs.to_epsg() == 4326
+    for source in (table, restored.to_arrow()):
+        run = source['run'].combine_chunks()
+        assert run.field('start').equals(start)
+        assert run.field('laps').equals(pa.ListArray.from_arrays([0, 2, 2], laps))
+        assert run.field('label').equals(label)
 
 
 def test_geoparquet_unsized_attribute_generator_length_mismatch_rejects(

@@ -162,6 +162,27 @@ By default, `explore()` renders points, lines, and polygons distinctly with
 hover inspection. Pass lonboard's `scatterplot_kwargs`, `path_kwargs`,
 `polygon_kwargs`, or `map_kwargs` to customize styling.
 
+For hover attributes, pass a typed Arrow table or compatible scalar columns.
+`explore()` rejects mixed text and bytes, booleans mixed with numbers, and
+integer/float mixtures that would round an integer. This also applies to the
+properties and IDs of a `Features` selection. Arrow columns can have different
+chunk boundaries. Hover attributes use dictionary labels, not codes: for
+multi-chunk dictionaries or dictionaries containing null labels, `explore()`
+passes the typed label values to lonboard, preserving missing entries.
+
+Pass pandas columns directly to `attributes=`. For example, a nullable
+`Int64` Series keeps its missing rows without requiring PyArrow. NumPy
+dates, timestamps and durations keep [their units](arrow.md#exact-property-values);
+both `NaT` and masked entries are missing. For timezone-aware pandas
+timestamps, use a named `ZoneInfo` zone or a fixed offset in whole minutes.
+
+If the properties already include `geometry` or `id`, choose distinct names
+for the map's geometry and feature ID with
+`gm.explore(features, geometry="shape", id_column="fid")`. This leaves the
+properties unchanged. `geometry=` also works with `attributes=`. A map has
+one geometry column; use `features.select_columns(...)` to keep just the
+attributes you want to show.
+
 !!! note "WGS 84 display reprojection and automatic fallback"
     lonboard expects WGS 84 longitude/latitude display coordinates.
     `gm.explore()` and `GeometryArray._repr_html_` reproject projected and

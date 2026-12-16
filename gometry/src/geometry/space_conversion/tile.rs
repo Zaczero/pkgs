@@ -22,6 +22,37 @@ use crate::geometry::{Bounds, ExactRational, MOrdinate, Point, Shape, TileGrid, 
 mod coverage;
 pub(crate) use coverage::{CoverageBounds, CoverageRun, TileCoverageSource};
 
+impl super::SpaceShapeTransform {
+    /// A literal Cartesian line stays inside the convex hull of its vertices.
+    /// Only omit restriction when the whole original lies strictly inside both
+    /// the preimage and the requested target rectangle. A periodic preimage
+    /// alone can refer to a different world copy. Keep independent ordinate
+    /// work and boundary contacts on the ordinary restricted path.
+    pub(super) fn contains_literal_tile_lines(&self, shape: &Shape, windows: &[Bounds]) -> bool {
+        let super::RequestedImage::Bounded(targets) = &self.requested_image else {
+            return false;
+        };
+        let ([window], [target]) = (windows, targets.as_ref()) else {
+            return false;
+        };
+        if self.tile_grid().is_none()
+            || !self.has_literal_source_window()
+            || !matches!(shape, Shape::LineString(_) | Shape::MultiLineString(_))
+            || shape.axes() != crate::geometry::CoordinateAxes::XY
+        {
+            return false;
+        }
+        shape.bounds().is_some_and(|bounds| {
+            [window, target].into_iter().all(|outer| {
+                bounds.minx() > outer.minx()
+                    && bounds.miny() > outer.miny()
+                    && bounds.maxx() < outer.maxx()
+                    && bounds.maxy() < outer.maxy()
+            })
+        })
+    }
+}
+
 impl<'request> PreparedCoordinateSampling<'_, 'request> {
     /// Borrow the actual operation in its explicitly supplied tile frame.
     pub(super) fn tile<'scope>(
@@ -766,6 +797,36 @@ mod tests {
     use crate::crs::{SpaceCoordinateTransform, TransformOptions};
     use crate::geometry::GeometryErrorKind;
     use crate::geometry::space::{GeometryModel, Space};
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute native CRS operations")]
+    fn whole_tile_line_requires_both_literal_windows() {
+        let space = Space::planar(Frame::Crs(crs_arc_static("EPSG:3857")));
+        let operation = super::super::SpaceShapeTransform::new(
+            &space,
+            space.clone(),
+            TransformOptions::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        let grid = TileGrid::custom([0.0, 0.0, 8.0, 8.0], 64).unwrap();
+        let left = Bounds::new_raw(0.0, 0.0, 8.0, 8.0);
+        let right = Bounds::new_raw(8.0, 0.0, 16.0, 8.0);
+        let tile = operation.for_tile_grid(
+            &grid,
+            super::super::RequestedImage::Bounded(vec![left].into_boxed_slice()),
+        );
+        let fits = |wkt, window| {
+            let shape = crate::io::parse_wkt(wkt).unwrap();
+            tile.owner.contains_literal_tile_lines(&shape, &[window])
+        };
+        assert!(fits("LINESTRING(1 1,7 7,1 7,7 1)", left));
+        assert!(!fits("LINESTRING(1 1,8 7,7 1)", left));
+        assert!(!fits("LINESTRING(1 1,7 7)", right));
+        assert!(!fits("LINESTRING(9 1,15 7)", right));
+        assert!(!fits("LINESTRING M(1 1 4,7 7 9)", left));
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute native CRS operations")]

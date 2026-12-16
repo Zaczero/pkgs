@@ -20,8 +20,8 @@ use crate::py::{errors, support};
 use crate::{
     Crs, GeoJsonDecodeContext, PyGeometry, PyGeometryArray, Shape, Space, Typed, Wgs84DefaultCrs,
     coerce_geojson_geometry_value, coerce_geojson_geometry_value_at, coordinate_epoch_option,
-    exact_geometry, exact_geometry_array, guard_epoch_frame, io, is_concrete_batch,
-    mapping_as_dict, parse_geojson_geometry_value, py_bool, require_geojson_crs,
+    guard_epoch_frame, io, is_concrete_batch, parse_geojson_geometry_value, py_bool,
+    require_geojson_crs,
 };
 
 enum DecodedGeoJson {
@@ -102,10 +102,13 @@ fn geometry_document_into_py(
 ///
 /// Parameters
 /// ----------
-/// data : str, mapping, row iterable, or dataframe/Arrow column
-///     A GeoJSON string, mapping, row iterable, or pandas/Polars Series or
+/// data : str, bytes-like, mapping, row iterable, or dataframe/Arrow column
+///     GeoJSON text, UTF-8 bytes, mapping, row iterable, pandas/Polars Series or
 ///     PyArrow Array/ChunkedArray. Feature and FeatureCollection inputs are
 ///     accepted. Missing column values become missing rows.
+///     Objects are never unwrapped via ``__geo_interface__``: that protocol
+///     does not declare WGS 84. Pass the mapping explicitly only if you know
+///     it represents GeoJSON, or use ``from_geo_interface`` for one geometry.
 ///
 /// as_features : bool
 ///     When true, normalize any supported input to ``Features``, including
@@ -147,8 +150,8 @@ fn geometry_document_into_py(
 ///     If ``crs`` is not a recognized CRS or is outside the WGS84 family, or
 ///     ``epoch`` is set with ``crs=None``.
 /// TypeError
-///     If ``space`` is non-Planar or is combined with non-None ``crs`` or
-///     ``epoch`` values.
+///     If a decoded geometry or provider is passed instead of GeoJSON, or
+///     ``space`` is non-Planar or combined with non-None ``crs`` or ``epoch``.
 /// GeometryError
 ///     If ``epoch`` is not a finite decimal year.
 ///
@@ -163,6 +166,7 @@ fn geometry_document_into_py(
 ///
 /// See Also
 /// --------
+/// from_geo_interface : Import one external geometry without assuming WGS 84.
 /// Geometry.to_geojson : Serialize a geometry to GeoJSON.
 /// Features : Immutable, aligned geometry, property and ID columns.
 ///
@@ -186,7 +190,7 @@ pub(crate) fn from_geojson(
     epoch: Option<&Bound<'_, PyAny>>,
     space: Option<&PySpace>,
 ) -> PyResult<Py<PyAny>> {
-    let column = support::normalize_format_column(data)?;
+    let column = support::normalize_column(data, support::ColumnReader::Rows)?;
     let data = column.as_ref().map_or(data, |column| column.as_any());
     let (crs, parsed_epoch) = if let Some(space) = space {
         if matches!(&crs, Wgs84DefaultCrs::Resolved(Some(_))) || epoch.is_some() {
@@ -220,12 +224,16 @@ pub(crate) fn from_geojson(
 /// ----------
 /// value : mapping or SupportsGeoInterface
 ///     A geometry mapping of lists or tuples, or an external object whose
-///     ``__geo_interface__`` gives such a mapping. Features, serialized data,
-///     and native gometry values are not accepted. ``bbox`` and other foreign
-///     metadata do not affect the geometry; a ``crs`` member is rejected.
+///     ``__geo_interface__`` gives such a mapping. For one Feature, only its
+///     non-null geometry is imported. Properties, ID, ``bbox`` and other
+///     annotations are ignored. FeatureCollections, serialized data and native
+///     Gometry values are not accepted. Shapely geometries use EWKB instead
+///     of an untagged mapping to preserve M and interpret nonzero SRIDs as
+///     EPSG codes. For database-local codes, use ``from_wkb`` with ``srids=``.
 /// space : Space, optional
-///     Planar space to assign without changing any coordinates. The default
-///     is an unreferenced planar space.
+///     Planar space to assign without changing coordinates. Named ``crs``
+///     members must agree, including on nested geometries. Omit ``space``
+///     to use the declared CRS, or an unreferenced plane if none is present.
 ///
 /// Returns
 /// -------
@@ -264,8 +272,8 @@ pub(crate) fn from_geo_interface(
     value: &Bound<'_, PyAny>,
     space: Option<&PySpace>,
 ) -> PyResult<Py<PyAny>> {
-    let space = space.map_or_else(Space::default, |space| space.value.clone());
-    if space.model() != GeometryModel::Planar {
+    let selected = space.map(|space| &space.value);
+    if selected.is_some_and(|space| space.model() != GeometryModel::Planar) {
         return Err(PyTypeError::new_err(
             "from_geo_interface requires a Planar space",
         ));
@@ -275,8 +283,7 @@ pub(crate) fn from_geo_interface(
             "from_geo_interface expects a geometry mapping or external __geo_interface__ provider",
         )
     };
-    if exact_geometry(value).is_some()
-        || exact_geometry_array(value).is_some()
+    if support::geojson::is_native_geometry_source(value)?
         || value.is_instance_of::<PyString>()
         || value.is_instance_of::<PyBytes>()
         || value.is_instance_of::<PyByteArray>()
@@ -284,19 +291,19 @@ pub(crate) fn from_geo_interface(
     {
         return Err(carrier_error());
     }
-    if value.is_instance(support::feature_type(py)?)?
-        || value.is_instance(support::features_type(py)?)?
-    {
-        return Err(carrier_error());
-    }
-    let interface = value.getattr_opt(pyo3::intern!(py, "__geo_interface__"))?;
-    let mapping =
-        mapping_as_dict(interface.as_ref().unwrap_or(value))?.ok_or_else(carrier_error)?;
-    let projected = support::project_geo_interface(&mapping)?;
-    let shape = py.detach(|| io::parse_geo_interface(&projected))?;
-    Ok(Typed(PyGeometry::with_frame(shape, space))
-        .into_pyobject(py)?
-        .unbind())
+    support::reject_geometry_storage(value)?;
+    let mut owned = support::own_geo_interface(value)?.ok_or_else(carrier_error)?;
+    let support::GeometryRow::Present(geometry) =
+        py.detach(|| owned.parse_row(selected, &mut crate::io::EpsgSrids::default()))?
+    else {
+        return Err(io::IoError::parse(
+            crate::error::ParseFormat::GeoInterface,
+            "Feature requires a non-null geometry for scalar import",
+        )
+        .with_parse_path("$.geometry")
+        .into());
+    };
+    Ok(Typed(geometry).into_pyobject(py)?.unbind())
 }
 
 fn parse_features_input(
@@ -306,11 +313,6 @@ fn parse_features_input(
     epoch: Option<f64>,
     as_features: bool,
 ) -> PyResult<Py<PyAny>> {
-    if exact_geometry(data).is_some() || exact_geometry_array(data).is_some() {
-        return Err(PyTypeError::new_err(
-            "from_geojson expects foreign GeoJSON data; a Geometry or GeometryArray is already decoded",
-        ));
-    }
     if let Ok(text) = data.cast::<PyString>() {
         let text: PyBackedStr = text.extract()?;
         return parse_text_document(py, text.as_ref(), crs, epoch, as_features);
@@ -321,9 +323,6 @@ fn parse_features_input(
         return parse_text_document(py, text, crs, epoch, as_features);
     }
 
-    if let Some(interface) = data.getattr_opt(pyo3::intern!(py, "__geo_interface__"))? {
-        return build_python_features(py, &interface, crs, epoch, as_features);
-    }
     build_python_features(py, data, crs, epoch, as_features)
 }
 
@@ -696,7 +695,7 @@ fn build_python_features(
 ) -> PyResult<Py<PyAny>> {
     // Keystone first (not abc.Mapping): keys()-only ducks that dict() accepts
     // must enter the Feature/FeatureCollection branch without an ABC gate.
-    if let Some(data) = mapping_as_dict(data)? {
+    if let Some(data) = support::geojson::geojson_mapping(data)? {
         validate_python_geojson_mapping_keys(&data)?;
         match python_mapping_kind(&data)? {
             Some(PythonFeatureKind::Collection) => {
@@ -730,6 +729,7 @@ fn build_python_features(
                             .reconcile_declaration(&legacy)
                     })?;
                 }
+                support::geojson::check_geojson_feature_sequence(&features)?;
                 let iter = crate::py_iter_or_error(&features, || {
                     feature_parse_error("feature collection features must be iterable")
                 })?;
@@ -913,15 +913,7 @@ fn python_input_row(
             .map_err(PyErr::from);
     }
 
-    if exact_geometry(item).is_some() || exact_geometry_array(item).is_some() {
-        return Err(PyTypeError::new_err(
-            "from_geojson expects foreign GeoJSON data; a Geometry or GeometryArray is already decoded",
-        ));
-    }
-    let feature = item
-        .getattr_opt(pyo3::intern!(py, "__geo_interface__"))?
-        .unwrap_or_else(|| item.clone());
-    let mapping = mapping_as_dict(&feature)?
+    let mapping = support::geojson::geojson_mapping(item)?
         .ok_or_else(|| PyTypeError::new_err("each row must be a GeoJSON mapping"))?;
     let path = feature_geometry_path(FeaturePathKind::Sequence, row);
     match python_mapping_kind(&mapping)? {
@@ -994,7 +986,7 @@ fn python_feature_row(
     row: usize,
 ) -> PyResult<FeatureRow> {
     // keys()+seen copier (N4): accept keys()-only ducks, not only abc.Mapping.
-    let feature = mapping_as_dict(feature)?
+    let feature = support::geojson::geojson_mapping(feature)?
         .ok_or_else(|| feature_parse_error("each feature must be a mapping"))?;
     python_feature_row_mapping(py, &feature, geometry_path, row)
 }

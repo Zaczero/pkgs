@@ -262,17 +262,21 @@ def test_geometry_array_vectorizes_homogeneous_shapely_batches(
     ndarray = np.asarray([shapely.Point(1, 2), shapely.Point(3, 4)], dtype=object)
     array = gm.GeometryArray(ndarray)
     assert array.to_wkt() == ['POINT (1 2)', 'POINT (3 4)']
-    assert calls == [ndarray]
+    # One vector export of the captured rows; don't require re-reading the
+    # caller's mutable ndarray during export.
+    assert calls == [tuple(ndarray)]
 
-    values = [shapely.Point(5, 6), None]
+    values = [None, shapely.Point(5, 6), None]
     nullable = gm.GeometryArray(values)
-    assert nullable.to_wkt() == ['POINT (5 6)', None]
-    assert calls == [ndarray, values]
+    assert nullable.to_wkt() == [None, 'POINT (5 6)', None]
+    assert calls == [tuple(ndarray), tuple(values[1:])]
 
     calls.clear()
-    mixed = gm.GeometryArray([shapely.Point(7, 8), gm.Point(9, 10)])
+    single = shapely.Point(7, 8)
+    mixed = gm.GeometryArray([single, gm.Point(9, 10)])
     assert mixed.to_wkt() == ['POINT (7 8)', 'POINT (9 10)']
-    assert calls == []
+    # Export stops at the first other carrier, not the end of the sequence.
+    assert calls == [(single,)]
 
 
 def _normalize_boundary_cases(

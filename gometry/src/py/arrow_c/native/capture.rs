@@ -1,13 +1,15 @@
+use pyo3::Python;
+
 use super::buffers::snapshot_native_buffers;
-use super::decode::NativeDecodedBatch;
 use super::layout::ArrowFormat;
-use super::node::{build_owned_node_admitted, merge_owned_row_missing, project_ancestor_missing};
+use super::node::build_owned_node_admitted;
 use super::{
     AdmittedArrowSchema, ArrowArray, ArrowReleaseGuard, ArrowSchema, Bound, CaptureLayout,
     GeometryEncoding, MovedArrowShell, NativeArrowBatch, NativeArrowClassification,
-    NativeArrowImportError, NativeArrowLayout, NativeNode, PyAny, PyResult, PyTypeError,
-    WkbOffsetWidth, admitted, arrow, classify_admitted_geometry_schema, decode, errors, frame,
+    NativeArrowLayout, NativeNode, PyAny, PyResult, PyTypeError, WkbOffsetWidth, admitted, arrow,
+    classify_admitted_geometry_schema, errors, frame,
 };
+use crate::py::arrow_c::table::ArrowStream;
 
 /// Snapshot selected array subtree into owned `NativeNode` while shell is live.
 ///
@@ -42,12 +44,22 @@ unsafe fn capture_selected_node(
     build_owned_node_admitted(&mut layout, schema, None)
 }
 
-impl NativeArrowBatch {
-    pub(crate) fn decode(
-        self,
-        collect_namespace_srids: bool,
-    ) -> Result<NativeDecodedBatch, NativeArrowImportError> {
-        decode::decode_batch(self, collect_namespace_srids)
+impl ArrowStream {
+    /// Capture a single geometry column directly, without a temporary Arrow
+    /// values array and a second export. Only owned bytes escape this call.
+    pub(in crate::py::arrow_c) fn next_geometry(
+        &mut self,
+        py: Python<'_>,
+        layout: NativeArrowLayout,
+    ) -> PyResult<Option<NativeArrowBatch>> {
+        self.with_next_batch(py, |stream, shell| {
+            // SAFETY: the live shell and owned schema come from this same stream.
+            // Capture runs synchronously under its exclusive borrow, before any
+            // detach, namespace lookup or subsequent producer call. `layout`
+            // is used only after capture, by the safe decoder.
+            let node = unsafe { capture_selected_node(shell, stream.schema(), None) }?;
+            Ok(NativeArrowBatch { node, layout })
+        })
     }
 }
 
@@ -136,10 +148,14 @@ fn validate_direct_physical_schema(
         }
         let metadata = schema.extension_metadata_bytes();
         let (crs, epoch, model) = arrow::parse_geoarrow_extension_metadata(&metadata)?;
-        if !frame::optional_crs_labels_operationally_equal(
-            classification.crs.as_deref(),
-            crs.as_deref(),
-        )? || !frame::optional_epochs_equal(classification.epoch, epoch)
+        // The reader can supply omitted field metadata. A physical column
+        // must agree with every component it does declare, including edges.
+        if (crs.is_some()
+            && !frame::optional_crs_labels_operationally_equal(
+                classification.crs.as_deref(),
+                crs.as_deref(),
+            )?)
+            || (epoch.is_some() && !frame::optional_epochs_equal(classification.epoch, epoch))
             || classification.model != model
         {
             return Err(arrow::geoarrow_parse_error(
@@ -208,24 +224,6 @@ unsafe fn admit_selected_struct_geometry(
     })?;
     let child_format = ArrowFormat::parse(child_schema.format())?;
     let child_schema_n = child_schema.children.len();
-    if root.children.is_null() {
-        return Err(errors::parse_error(
-            "Arrow struct array children pointer is null",
-            crate::error::ParseFormat::GeoArrow,
-        ));
-    }
-    // SAFETY: children table non-null; index in range under live shell.
-    let child_ptr = unsafe { *root.children.add(child_index) };
-    if child_ptr.is_null() {
-        return Err(errors::parse_error(
-            "Arrow child array is null",
-            crate::error::ParseFormat::GeoArrow,
-        ));
-    }
-    let parent_offset = usize::try_from(root.offset)
-        .map_err(|_| PyTypeError::new_err("Arrow array offset is negative or too large"))?;
-    let parent_length = usize::try_from(root.length)
-        .map_err(|_| PyTypeError::new_err("Arrow array length is negative or too large"))?;
     // Optional parent validity for ancestor missing. Capture/snapshot errors
     // must propagate (C11): only a successfully admitted, genuinely absent
     // validity bitmap becomes `None`. Swallowing layout failures previously
@@ -240,22 +238,18 @@ unsafe fn admit_selected_struct_geometry(
             schema.children.len(),
         )
     }?;
-    let parent_buffers = snapshot_native_buffers(&mut parent_layout)?;
-    let parent_effective = merge_owned_row_missing(&parent_layout, &parent_buffers, None)?;
-    let parent_missing = project_ancestor_missing(
-        &parent_layout,
-        &parent_buffers,
-        parent_effective.as_ref(),
-        parent_length,
-    )?;
+    // SAFETY: the parent layout checked the table span, alignment and index
+    // bounds under this live shell. Child admission checks its own address.
+    let child_ptr = unsafe { parent_layout.child_ptr(child_index) }?;
+    let (_, parent_missing) = snapshot_native_buffers(&mut parent_layout)?;
     // SAFETY: child lives under the same capture shell as root.
     let mut child_layout = unsafe {
         CaptureLayout::struct_child(
             array_shell,
             child_ptr,
             child_format,
-            parent_offset,
-            parent_length,
+            parent_layout.offset,
+            parent_layout.length,
             child_schema_n,
         )?
     };

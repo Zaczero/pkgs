@@ -1,26 +1,9 @@
-//! The exact-geometry S2 coverer: classifies candidate cells directly
-//! against gometry's predicate engine, with certificates that are sound for
-//! the true spherical cells.
-//!
-//! Soundness model: a cell's exact [`LatLngRect`] bound provably contains
-//! the lon/lat of every point of the true cell, so `source.covers(rect)`
-//! certifies `Interior` and `!source.intersects(rect)` certifies `Outside`
-//! (`rect_bound` **may exclude** — it is a sound negative certificate).
-//! Vertex/center hits are exact cell points, so they certify intersection
-//! outright. The four-corner lon/lat proxy (`boundary_shape`) is a planar
-//! chord of the true spherical cell and may only supply a **positive**
-//! witness — a negative proxy result must not prune (it is not a sound
-//! Outside certificate; face footprints reach past their chord edges, e.g.
-//! face 0 to lat −45° while the chord south edge sits at ≈−35.26°). When the
-//! rect is Boundary/Interior without vertex/center hits the coverer therefore
-//! fails open to `Boundary`. Seam-crossing rects fail open to `Boundary` for
-//! outer-cover inclusion (planar Outside is unsound there). Polar full-lng
-//! rects (pole closure expands any pole-touching cell to all longitudes) fail
-//! open to `Boundary`: non-pole vertex longitudes cannot prove that a source
-//! misses the closed polar part of the cell.
-//! `Interior` still certifies when every non-wrapped lon window of the cell
-//! bound is interior to the source — so `within` keeps genuine full-longitude
-//! polar interior cells.
+//! S2 cover traversal. A forced descent can prune or emit a subtree only
+//! with a certificate for every descendant, not the rounded parent polygon.
+//! Spherical geometry and isolated sites test published cell loops directly
+//! at admissible levels. Chart and Planar curves use conservative latitude/
+//! longitude windows: disjoint windows prune; complete containment proves
+//! interior. All three classifiers share the same visible-result budget.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -46,6 +29,7 @@ fn cover_total(counts: &[usize]) -> usize {
 const S2_LEVEL_COUNT: usize = MAX_LEVEL as usize + 1;
 mod candidate;
 mod classify;
+mod points;
 mod rectangle;
 mod refine;
 mod stats;
@@ -151,7 +135,7 @@ impl Coverer {
     pub(crate) fn cover_selected(
         &self,
         source: &Shape,
-        query: GridSourceQuery<'_>,
+        mut query: GridSourceQuery<'_>,
         rule: CoverRule,
     ) -> Result<Covering, CoverError> {
         if rule == CoverRule::Within && !query.has_area() {
@@ -161,7 +145,14 @@ impl Coverer {
                 stats: CoverStats::default(),
             });
         }
-        let mut ctx = CoverContext::prepare(source, query)?;
+        if let Some(points) = classify::selected_points(source, &mut query)? {
+            return self.cover_spherical(
+                &points,
+                crate::geographic::GeographicFrame::crs84(),
+                rule,
+            );
+        }
+        let mut ctx = CoverContext { query };
         self.cover_prepared(&mut ctx, rule)
     }
 
@@ -175,7 +166,15 @@ impl Coverer {
         frame: crate::geographic::GeographicFrame,
         rule: CoverRule,
     ) -> Result<Covering, CoverError> {
+        if source.point_set_only() {
+            return self.cover_points(source, frame, rule);
+        }
         let complex = crate::geometry::SelectedSphericalComplex::build(source, frame)?;
+        if source.topological_dimension() == crate::geometry::Dimension::Curve
+            && !classify::has_segments(source)
+        {
+            return self.cover_points(source, frame, rule);
+        }
         if rule == CoverRule::Within
             && !(0..complex.face_count()).any(|face| complex.face_selected(face as u32))
         {
@@ -185,8 +184,79 @@ impl Coverer {
                 stats: CoverStats::default(),
             });
         }
-        let mut ctx = SphericalContext::new(&complex, frame)?;
-        self.cover_prepared(&mut ctx, rule)
+        let mut ctx = SphericalContext::new(source, &complex, frame, self.min_level, rule)?;
+        if rule != CoverRule::Overlap || self.min_level == self.max_level {
+            return self.cover_prepared(&mut ctx, rule);
+        }
+
+        // A hit can move across an ID boundary when a great circle is
+        // replaced by shorter arcs with newly rounded endpoints. Refine the
+        // whole boundary together; a partial split can lose a component even
+        // if every emitted cell is a real hit. Keep the last complete pass
+        // on overflow. In particular never chase an invisible near-miss to
+        // level 30 without first fitting each intervening visible frontier.
+        let mut pass = Self {
+            max_level: self.min_level,
+            target_cells: usize::MAX,
+            ..*self
+        };
+        let limit = self
+            .max_cells
+            .map_or(self.target_cells, |n| n.min(self.target_cells));
+        drop(ctx.begin_step(self.min_level, limit));
+        let mut result = pass.cover_prepared(&mut ctx, rule)?;
+        pass.max_cells = Some(limit);
+        while let Some(level) = self.refinement_target(pass.max_level) {
+            if result.cells.len() > limit || result.cells.iter().all(|(_, interior)| *interior) {
+                break;
+            }
+            pass.max_level = level;
+            let next = match ctx.begin_step(level, limit) {
+                Some(mut parents) => pass.refine_boundary(&mut ctx, &result, &mut parents),
+                None => pass.cover_prepared(&mut ctx, rule),
+            };
+            match next {
+                Err(CoverError::Budget(_)) => break,
+                next => result = next?,
+            }
+        }
+        Ok(result)
+    }
+
+    /// Only enclosure-Boundary cells can contribute new descendants. A
+    /// published Interior that was not certified by its enclosure is also
+    /// in `parents`: replace it, never emit it alongside a descendant.
+    fn refine_boundary(
+        self,
+        ctx: &mut SphericalContext<'_>,
+        previous: &Covering,
+        parents: &mut [CellId],
+    ) -> Result<Covering, CoverError> {
+        parents.sort_unstable();
+        let mut cells = Vec::new();
+        for &(id, interior) in &previous.cells {
+            if interior && parents.binary_search(&id).is_err() {
+                cells.push((id, true));
+            }
+        }
+        let mut stats = CoverStats::default();
+        let mut staged = Vec::new();
+        for &parent in parents.iter() {
+            stage_children_at(ctx, parent, self.max_level, None, &mut staged, &mut stats)?;
+            for candidate in &staged {
+                let CandidateCertificate { id, class, .. } = candidate.certificate;
+                if class != CellClass::Outside {
+                    ensure_cover_budget(cells.len().saturating_add(1), self.hard_budget())?;
+                    cells.push((id, class == CellClass::Interior));
+                }
+            }
+        }
+        cells.sort_unstable_by_key(|(id, _)| *id);
+        Ok(Covering {
+            cells,
+            #[cfg(test)]
+            stats,
+        })
     }
 
     fn cover_prepared(

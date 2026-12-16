@@ -6,9 +6,7 @@ use crate::grid::h3_coverer::{
     H3CoverError, H3CoverPlan, H3TraversalRule, SphericalH3Rule, h3_cover_planar_shape,
     h3_cover_shape, h3_cover_spherical,
 };
-use crate::py::cells::coverage_ops::{
-    GridCoverError, coverage_factory_shapes, envelope_window_shapes,
-};
+use crate::py::cells::coverage_ops::{GridCoverError, envelope_window_shapes};
 use crate::py::cells::h3::{
     _unpickle_h3_edge_array_v1, _unpickle_h3_edge_v1, _unpickle_h3_vertex_array_v1,
     _unpickle_h3_vertex_v1, PyH3Cell, PyH3Edge, PyH3EdgeArray, PyH3EdgeArrayIter, PyH3Vertex,
@@ -130,7 +128,7 @@ pub(super) fn build_coverage(
                 CellRule::Overlap => (None, H3TraversalRule::Overlap),
                 CellRule::Bbox => (
                     Some(crate::geometry::Shape::geometry_collection(
-                        envelope_window_shapes(&coverage_factory_shapes(geometry, "H3")?)?,
+                        envelope_window_shapes(geometry.shape.as_ref(), domain)?,
                     )?),
                     H3TraversalRule::Overlap,
                 ),

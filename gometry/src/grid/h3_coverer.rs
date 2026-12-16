@@ -4,11 +4,14 @@
 //! their selected construction; Spherical leaves use the native normal query.
 //! One disjoint root traversal owns output ordering and the cell budget.
 
-use h3o::{CellIndex, Resolution};
+use h3o::{CellIndex, LatLng, Resolution};
 
-use crate::geometry::Shape;
+use crate::geometry::{Point, Shape};
 use crate::grid::coverer::RectClass;
-use crate::grid::spherical_arc::{Bound, CertifiedH3DescendantCap, DegreeWindowResult};
+use crate::grid::spherical_arc::h3_fan::h3_cell_plan;
+use crate::grid::spherical_arc::{
+    Bound, CertifiedH3DescendantCap, DegreeWindowResult, H3FanPointClass,
+};
 use crate::grid::{CoverBudgetExceeded, ensure_cover_budget};
 
 mod chart;
@@ -67,6 +70,17 @@ impl H3CoverPlan {
             cap: CertifiedH3DescendantCap::for_target(target),
         }
     }
+}
+
+/// Prove one Chart or Planar overlap without constructing a cover. The point
+/// key only nominates a candidate; count it only in the certified open kernel
+/// of the native fan. Spherical leaves use a different, published boundary.
+pub(crate) fn h3_native_overlap_witness(point: Point, resolution: Resolution) -> Option<CellIndex> {
+    let (longitude, latitude) = crate::grid::canonical_lonlat(point.x, point.y);
+    let cell = LatLng::new(latitude, longitude).ok()?.to_cell(resolution);
+    let fan = h3_cell_plan(cell, resolution).fan();
+    let location = fan.kernel_point_class(Bound::exact(longitude)?, Bound::exact(latitude)?);
+    (location == H3FanPointClass::Open).then_some(cell)
 }
 
 /// Build a Chart H3 cover against one complete canonical source union.

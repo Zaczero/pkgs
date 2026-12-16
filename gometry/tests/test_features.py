@@ -24,8 +24,8 @@ def test_feature_to_geojson_and_geo_interface() -> None:
 
 
 def test_feature_writers_match_legacy_json_bytes() -> None:
-    # The former public path dumped this exact mapping. In particular geometry
-    # keys were sorted by its native materialization, unlike the scalar writer.
+    # The former public path dumped an oriented mapping with sorted geometry
+    # keys, unlike the scalar writer. Protocol mappings no longer orient rings.
     geometry = gm.GeometryCollection([
         gm.Point(-0.0, 1e-5, z=1e16),
         gm.from_wkt('POINT EMPTY'),
@@ -45,13 +45,16 @@ def test_feature_writers_match_legacy_json_bytes() -> None:
         properties=[properties, {}, None],
         ids=['a\ud800\x7f漢📍', 2**100, -0.0],
     )[[2, 0, 1, 0]]
+    oriented = gm.Features(
+        rows.geometries.orient_polygons(), properties=rows.properties, ids=rows.ids
+    )
     expected = json.dumps(
-        rows.__geo_interface__, allow_nan=False, separators=(',', ':')
+        oriented.__geo_interface__, allow_nan=False, separators=(',', ':')
     )
     assert rows.to_geojson() == expected
-    for feature in rows:
+    for feature, reference in zip(rows, oriented, strict=True):
         assert feature.to_geojson() == json.dumps(
-            feature.__geo_interface__, allow_nan=False, separators=(',', ':')
+            reference.__geo_interface__, allow_nan=False, separators=(',', ':')
         )
     assert b''.join(
         gm.to_geojson([rows[:1], rows[:0], rows[1:3], rows[3:]], stream=True)
@@ -321,7 +324,7 @@ def test_feature_null_geometry_mapping_matches_text_missing_rows() -> None:
         gm.from_geojson([{'type': 'Feature', 'properties': {}}], as_features=True)
 
 
-def test_from_geojson_features_accepts_geo_interface_feature_provider() -> None:
+def test_from_geojson_features_requires_explicit_feature_mapping() -> None:
     class FeatureProvider:
         @property
         def __geo_interface__(self) -> dict[str, object]:
@@ -333,10 +336,19 @@ def test_from_geojson_features_accepts_geo_interface_feature_provider() -> None:
             }
 
     provider = FeatureProvider()
-    scalar = gm.from_geojson(provider, as_features=True)
+    for data in (
+        provider,
+        [provider],
+        iter([provider]),
+        {'type': 'FeatureCollection', 'features': [provider]},
+    ):
+        with pytest.raises(TypeError, match='from_geo_interface'):
+            gm.from_geojson(data, as_features=True)
+    mapping = provider.__geo_interface__
+    scalar = gm.from_geojson(mapping, as_features=True)
     batched = (
-        gm.from_geojson([provider], as_features=True),
-        gm.from_geojson(iter([provider]), as_features=True),
+        gm.from_geojson([mapping], as_features=True),
+        gm.from_geojson(iter([mapping]), as_features=True),
     )
 
     assert scalar.geometries.to_wkt() == ['POINT (9 10)']
@@ -348,14 +360,16 @@ def test_from_geojson_features_accepts_geo_interface_feature_provider() -> None:
         assert result.ids == scalar.ids
 
 
-def test_from_geojson_features_accepts_geometry_interface_rows() -> None:
+def test_from_geojson_features_requires_explicit_geometry_mappings() -> None:
     class GeometryProvider:
         @property
         def __geo_interface__(self) -> dict[str, object]:
             return {'type': 'Point', 'coordinates': [9, 10]}
 
+    with pytest.raises(TypeError, match='from_geo_interface'):
+        gm.from_geojson([GeometryProvider()], as_features=True)
     assert gm.from_geojson(
-        [GeometryProvider()], as_features=True
+        [GeometryProvider().__geo_interface__], as_features=True
     ).geometries.to_wkt() == ['POINT (9 10)']
 
 
@@ -789,7 +803,9 @@ def test_features_geo_interface_preserves_rows_and_round_trips_metadata() -> Non
     )
     assert json_collection == expected
 
-    restored = gm.from_geojson(features, as_features=True)
+    with pytest.raises(TypeError, match='already decoded'):
+        gm.from_geojson(features, as_features=True)
+    restored = gm.from_geojson(features.__geo_interface__, as_features=True)
     assert restored.properties == tuple(source_properties)
     assert restored.ids == ('alpha', None, 23)
     assert restored.geometries.is_missing.tolist() == [False, True, False]

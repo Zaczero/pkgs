@@ -430,11 +430,14 @@ def test_from_wkb_epoch_after_ewkb_crs() -> None:
     assert [str(value) for value in from_wkb] == ['POINT (1 2)']
 
     static = gm.Point(1, 2, space=gm.Space(crs=2180)).to_wkb(srid='auto')
-    with pytest.raises(
-        ValueError,
-        match=r'^a coordinate epoch is not admitted for CRS EPSG:2180; remove epoch= or transform to a CRS that admits coordinate epochs first$',
-    ):
+    with pytest.raises(gm.CRSError) as exc:
         gm.from_wkb([static], epoch=2020.0)
+    assert str(exc.value) == (
+        'a coordinate epoch is not admitted for CRS EPSG:2180; remove epoch= '
+        'or transform to a CRS that admits coordinate epochs first'
+    )
+    assert exc.value.row == 0
+    assert exc.value.__notes__ == ['while processing array element 0']
 
     # Pickle round-trip still works with CRS+epoch on the array frame.
     epoch_space = gm.Space(crs=4326, epoch=2020.0)
@@ -448,8 +451,8 @@ def test_from_wkb_epoch_after_ewkb_crs() -> None:
 
     # Epoch without any CRS still errors.
     plain = gm.Point(1, 2).to_wkb()  # no SRID
-    with pytest.raises(
-        gm.CRSError,
-        match=r'^a coordinate epoch requires a CRS in the complete Space$',
-    ):
+    with pytest.raises(gm.CRSError) as exc:
         gm.from_wkb([plain], epoch=2020.0)
+    assert str(exc.value) == 'a coordinate epoch requires a CRS in the complete Space'
+    assert exc.value.row == 0
+    assert exc.value.__notes__ == ['while processing array element 0']

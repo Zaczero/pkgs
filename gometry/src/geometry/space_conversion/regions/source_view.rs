@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 mod members;
+mod mercator;
 
 use super::super::RequestedImage;
 use super::intervals::OutwardXYBounds;
@@ -1238,6 +1239,12 @@ struct BankNodeSampler<'source, C> {
 }
 
 impl<C: RegionSource> SourceSiteSampler for BankNodeSampler<'_, C> {
+    fn bank_piece(&self) -> Result<Option<usize>> {
+        Ok(Some(LocatedPiece::node_ordinal(
+            &self.source.pieces,
+            self.source.node_origin(self.node),
+        )))
+    }
     fn sample_xy(&self) -> Result<Point> {
         let (part, local) = self.source.node_piece(self.node);
         part.piece
@@ -1412,10 +1419,11 @@ impl<C: RegionSource> DerivedBankView<C> {
             let first = piece_at(a.piece).piece.view.source_exact_site(a.node)?;
             let last = piece_at(b.piece).piece.view.source_exact_site(b.node)?;
             // Named interfaces already carry their producer's C0 qualification.
-            // A spherical source's two prescribed seam ports are one physical
+            // A geographic source's two prescribed seam ports are one physical
             // endpoint; their original input spellings remain independent uses.
-            let same_spherical_site = match source.source_catalog().domain {
-                crate::geometry::TopologyDomain::Spherical(frame) => {
+            let same_geographic_site = match source.source_catalog().domain {
+                crate::geometry::TopologyDomain::Spherical(frame)
+                | crate::geometry::TopologyDomain::Chart(frame) => {
                     let half = ExactRational::from_f64(frame.longitude().half_period());
                     let west = ExactRational::from_f64(-frame.longitude().half_period());
                     let same_seam = first[1] == last[1]
@@ -1425,10 +1433,9 @@ impl<C: RegionSource> DerivedBankView<C> {
                     let south = ExactRational::from_f64(-frame.pole());
                     same_seam || first[1] == last[1] && (first[1] == pole || first[1] == south)
                 },
-                crate::geometry::TopologyDomain::Cartesian
-                | crate::geometry::TopologyDomain::Chart(_) => false,
+                crate::geometry::TopologyDomain::Cartesian => false,
             };
-            if first != last && !same_spherical_site {
+            if first != last && !same_geographic_site {
                 return Err(crate::geometry::GeometryErrorKind::message(
                     "a named source interface has different physical endpoint coordinates",
                 ));
@@ -1916,6 +1923,12 @@ impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for Either<A, B> {
 }
 
 impl<A: SourceSiteSampler, B: SourceSiteSampler> SourceSiteSampler for Either<A, B> {
+    fn bank_piece(&self) -> Result<Option<usize>> {
+        match self {
+            Self::Native(sampler) => sampler.bank_piece(),
+            Self::Banked(sampler) => sampler.bank_piece(),
+        }
+    }
     fn geometry_use_identity(&self) -> GeometryUseIdentity {
         match self {
             Self::Native(sampler) => sampler.geometry_use_identity(),

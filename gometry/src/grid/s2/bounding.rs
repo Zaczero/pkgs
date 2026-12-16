@@ -33,7 +33,8 @@ use crate::grid::s2::cell::Cell;
 use crate::grid::s2::cellid::{CellId, Face};
 use crate::grid::s2::projection::{Point3, lonlat_to_point};
 
-/// Deepest S2 cell whose region contains the shape (bbox contract).
+/// Bound point aggregates. For curves and areas use `bounding_cell_bbox`
+/// with the model's complete envelope; Full has no coordinates to count.
 ///
 /// `None` when the shape has no coordinates, or when no single cell contains
 /// the lon/lat bounding box (multi-face span). Near cell boundaries the result
@@ -61,15 +62,8 @@ pub(crate) fn bounding_cell(shape: &Shape) -> Option<CellId> {
         return Some(CellId::from_point(only.expect("one admitted coordinate")));
     }
 
-    let bounds = shape.bounds()?;
-    // Seam / wrap: preserve the narrow physical extent instead of taking the
-    // 358-degree planar envelope. The windows are proved as complete
-    // rectangles, including their interiors and shared seam endpoints.
-    if bounds.minx() > bounds.maxx() || shape.crosses_antimeridian() {
-        let bounds = crate::geometry::geographic_crossing_bounds(shape)?;
-        return bounding_cell_regions(bounds);
-    }
-    bounding_cell_bbox(bounds)
+    // Isolated sites do not trace the literal span between longitude aliases.
+    bounding_cell_bbox(crate::geometry::geographic_crossing_bounds(shape)?)
 }
 
 /// Fold only the admitted exterior latitude sliver onto the physical poles.
@@ -188,6 +182,9 @@ fn deepest_margin_child_regions(root: CellId, windows: &[LonLatBBox]) -> CellId 
 
 /// Deepest cell that **provably** contains the lon/lat rectangle `bounds`.
 pub(crate) fn bounding_cell_bbox(bounds: Bounds) -> Option<CellId> {
+    if bounds.minx() > bounds.maxx() {
+        return bounding_cell_regions(bounds);
+    }
     let bounds = normalize_admitted_bbox_latitudes(bounds);
     let minx = bounds.minx();
     let miny = bounds.miny();

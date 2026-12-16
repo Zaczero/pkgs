@@ -41,7 +41,7 @@ pub(crate) enum FrameError {
         right: Option<f64>,
     },
     #[error(
-        "{context} requires one shared CRS; item 0 has {}, item {index} has {}",
+        "{context} requires one shared CRS; expected {}, got {} at item {index}",
         crs_label(first.as_ref().map(Crs::as_str)),
         crs_label(other.as_ref().map(Crs::as_str)),
     )]
@@ -52,8 +52,8 @@ pub(crate) enum FrameError {
         other: Option<Crs>,
     },
     #[error(
-        "{context} requires one shared coordinate epoch; item 0 has {}, \
-         item {index} has {}",
+        "{context} requires one shared coordinate epoch; expected {}, \
+         got {} at item {index}",
         epoch_label(*first),
         epoch_label(*other),
     )]

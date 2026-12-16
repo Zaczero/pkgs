@@ -1,4 +1,5 @@
-use crate::geometry::CoordSeq;
+use crate::geometry::space::GeometryModel;
+use crate::geometry::{CoordSeq, Dimension, Shape};
 use crate::grid::cell::GridCell;
 use crate::grid::cell_set::compact_with_floor;
 use crate::grid::s2::bounding;
@@ -8,6 +9,7 @@ use crate::grid::s2::projection::MAX_LEVEL as S2_MAX_LEVEL;
 use crate::py::cells::coverage_ops::{
     GridCoverError, GridSourceAdmission, SortedCells, admit_grid_geometry,
 };
+use crate::py::cells::engine::grid_source_bounds;
 use crate::py::cells::grid_outline::{
     full_spherical_outline, polygonize_spherical_outline, union_spherical_shapes,
 };
@@ -117,7 +119,9 @@ pub(crate) fn _unpickle_s2_cell_v1(
 ///
 /// Sibling-consistent with ``geohash_bounding_cell`` / ``tile_bounding_cell`` /
 /// ``h3_bounding_cell``: non-point inputs collapse to their lon/lat envelope,
-/// then the deepest cell that can be proven to cover that rectangle is returned.
+/// including the selected interior and spherical arc extrema. A Planar segment
+/// uses its whole literal longitude span, not the shorter arc between its ends.
+/// The deepest cell that can be proven to cover that rectangle is returned.
 /// Near cell boundaries the result may be one level coarser than the theoretical
 /// deepest (always containing). A single point yields its exact level-30 leaf;
 /// a multipoint uses its bounding box (same path as any multi-vertex region —
@@ -165,10 +169,11 @@ pub(crate) fn s2_bounding_cell(value: &Bound<'_, PyAny>) -> PyResult<PyS2Cell> {
                 "bounding cell requires a non-empty geometry",
             ));
         }
-        return bounding_cell_result(bounding::bounding_cell(shape));
+        return bounding_source(shape, admitted.frame.model());
     }
     if let Some(column) = native_geometry_column(value)? {
         let array = column.array().clone();
+        let model = array.frame.model();
         let result = value.py().detach(move || {
             let admission = match GridSourceAdmission::new_for_array(&array) {
                 Ok(admission) => admission,
@@ -177,10 +182,20 @@ pub(crate) fn s2_bounding_cell(value: &Bound<'_, PyAny>) -> PyResult<PyS2Cell> {
             admission.admit_bounding_collection(&array)
         });
         let collection = result?;
-        return bounding_cell_result(bounding::bounding_cell(&collection));
+        return bounding_source(&collection, model);
     }
     let bounds = bounding_query_bounds(value)?;
     bounding_cell_result(bounding::bounding_cell_bbox(bounds))
+}
+
+fn bounding_source(shape: &Shape, model: GeometryModel) -> PyResult<PyS2Cell> {
+    // A Full member contributes no vertices. Resolve selected support before
+    // counting coordinates, or Full plus one point looks like a lone site.
+    if shape.topological_dimension() != Dimension::Point {
+        let bounds = grid_source_bounds(shape, model)?;
+        return bounding_cell_result(bounds.and_then(bounding::bounding_cell_bbox));
+    }
+    bounding_cell_result(bounding::bounding_cell(shape))
 }
 
 fn bounding_cell_result(cell: Option<CellId>) -> PyResult<PyS2Cell> {
@@ -247,9 +262,11 @@ pub(crate) fn s2_dissolve(cells: &[CellId]) -> Result<Typed, CellArrayError> {
 ///
 /// Omit ``level`` to adapt refinement to ``target_cells`` and the optional
 /// level range. Supplying ``level`` fixes the output depth; non-default
-/// adaptive controls cannot be combined with it. Keep the source geometry
-/// separately and use the free ``gm.*`` predicates for exact geometry
-/// questions.
+/// adaptive controls cannot be combined with it.
+///
+/// Coverage tests the geometry after WGS 84 normalization. It is not a
+/// complete filter for independently assigned point IDs. Use `SpatialIndex`
+/// in the source Space to find matching rows.
 ///
 /// Parameters
 /// ----------
@@ -276,14 +293,9 @@ pub(crate) fn s2_dissolve(cells: &[CellId]) -> Result<Typed, CellArrayError> {
 ///     Restrict adaptive output levels to increments from ``min_level``.
 ///
 /// cell_rule : {'within', 'center', 'overlap', 'bbox'}, default 'overlap'
-///     Which cells to materialize, strictest to loosest. ``'within'``: only
-///     cells entirely inside — cells the area fully owns. ``'center'``:
-///     cells whose center is inside — unique assignment, balanced point
-///     binning. ``'overlap'``: every cell touching the geometry — a
-///     complete-coverage superset, the safe default for candidate keys.
-///     ``'bbox'``: every cell meeting the geometry's envelope, one window per
-///     part and split at the antimeridian — loosest and fastest.
-///     The rule never affects the exact predicates.
+///     Select cells wholly inside, cells whose center is covered, all cells
+///     touching the geometry (including the boundary), or cells meeting a
+///     part's envelope (split at the antimeridian), respectively.
 ///
 /// max_cells : int or None, default 1000000
 ///     Hard cap on returned cells, applied cumulatively across array groups.

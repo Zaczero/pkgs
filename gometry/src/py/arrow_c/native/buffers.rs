@@ -1,13 +1,15 @@
+use super::super::snapshot_admission::span;
 use super::binary_view::{
     rebase_owned_binary_view_offsets, scan_binary_view_data_ranges_owned,
     validate_binary_view_prefixes,
 };
-use super::layout::{ArrowFormat, NullCount};
-use super::node::owned_or_raw_row_valid;
+use super::layout::ArrowFormat;
 use super::{
     Arc, CaptureLayout, ForeignArrowBuffer, HashMap, PyOverflowError, PyResult, PyTypeError,
     arc_from_vec, arc_new, arrow,
 };
+use crate::geometry::SharedSlice;
+use crate::geometry::storage::ValidityMask;
 
 /// Snapshot every schema-sized buffer once for this native node, then run
 /// content validation **only on the owned copies** (design-1: never
@@ -77,14 +79,19 @@ impl OwnedBufferSlots {
     clippy::iter_over_hash_type,
     reason = "range iteration only fills a keyed owned-buffer map; descriptor order remains the public order"
 )]
-pub(super) fn snapshot_native_buffers(array: &mut CaptureLayout) -> PyResult<OwnedBufferSlots> {
+pub(super) fn snapshot_native_buffers(
+    array: &mut CaptureLayout,
+) -> PyResult<(OwnedBufferSlots, Option<ValidityMask>)> {
+    // Validate the bitmap before any content scan, including BinaryView's
+    // selection of descriptors. A supplied count is an assertion, not a mask.
+    let (validity_start, validity_len) = visible_validity_range(array)?;
+    let validity = snapshot_one_buffer_range(array, 0, validity_start, validity_len)?;
+    let missing = owned_missing(array, &validity)?;
     if matches!(array.format, ArrowFormat::BinaryView) {
         // Snapshot only the descriptor control buffers. Unrelated variadic payload
         // slots never participate in validation or decoding for this visible
         // range, so neither a dense slot vector nor a full sizes-table walk is
         // justified here.
-        let (validity_start, validity_len) = visible_validity_range(array)?;
-        let validity = snapshot_one_buffer_range(array, 0, validity_start, validity_len)?;
         let views = snapshot_one_buffer_range(
             array,
             1,
@@ -97,8 +104,8 @@ pub(super) fn snapshot_native_buffers(array: &mut CaptureLayout) -> PyResult<Own
         )?;
         // Phase 2: content-scan owned descriptors and snapshot just the
         // referenced 8-byte variadic-size entries → sparse ranges.
-        let ranges = scan_binary_view_data_ranges_owned(array, &validity, &views)?;
-        let views = rebase_owned_binary_view_offsets(array, &validity, &views, &ranges)?;
+        let ranges = scan_binary_view_data_ranges_owned(array, missing.as_ref(), &views)?;
+        let views = rebase_owned_binary_view_offsets(missing.as_ref(), &views, &ranges)?;
         // Phase 3: each referenced payload retains only its selected envelope
         // (not the physical parent prefix), after the owned descriptors have
         // been rebased to that local origin.
@@ -114,24 +121,18 @@ pub(super) fn snapshot_native_buffers(array: &mut CaptureLayout) -> PyResult<Own
                 snapshot_one_buffer_range(array, data_index.wrapping_add(2), range.start, len)?,
             );
         }
-        validate_binary_view_prefixes(&validity, &views, &data, array)?;
+        validate_binary_view_prefixes(missing.as_ref(), &views, &data, array)?;
         let slots = OwnedBufferSlots::BinaryView {
             validity,
             views,
             data: arc_new(data),
             n_buffers: array.n_buffers,
         };
-        validate_owned_null_count(array, &slots)?;
-        return Ok(slots);
+        return Ok((slots, missing));
     }
 
     let mut snapshots = Vec::with_capacity(array.n_buffers);
-    snapshots.push(Some(snapshot_one_buffer_range(
-        array,
-        0,
-        visible_validity_range(array)?.0,
-        visible_validity_range(array)?.1,
-    )?));
+    snapshots.push(Some(validity));
     match array.format {
         ArrowFormat::Float64 => snapshots.push(Some(snapshot_one_buffer_range(
             array,
@@ -164,9 +165,7 @@ pub(super) fn snapshot_native_buffers(array: &mut CaptureLayout) -> PyResult<Own
     }
 
     let slots = OwnedBufferSlots::Dense(arc_from_vec(snapshots));
-    // Content validation on OWNED validity only (P02 null_count match).
-    validate_owned_null_count(array, &slots)?;
-    Ok(slots)
+    Ok((slots, missing))
 }
 
 pub(super) fn snapshot_one_buffer_range(
@@ -175,6 +174,9 @@ pub(super) fn snapshot_one_buffer_range(
     byte_start: usize,
     len: usize,
 ) -> PyResult<OwnedBuffer> {
+    // The combined byte end must fit a single Rust allocation, even if the
+    // start and length each fit separately.
+    span(byte_start, len, 1)?;
     if len == 0 {
         // Typed empty for float values so decode reuses Arc<Vec<f64>> without
         // a second LE→f64 materialization path.
@@ -221,6 +223,9 @@ pub(super) fn snapshot_one_buffer_range(
 }
 
 fn visible_validity_range(array: &CaptureLayout) -> PyResult<(usize, usize)> {
+    if array.length == 0 {
+        return Ok((0, 0));
+    }
     let start = array.offset / 8;
     let bits = array
         .length
@@ -329,26 +334,31 @@ fn owned_f64_from_le_bytes(bytes: &[u8]) -> PyResult<Arc<Vec<f64>>> {
     Ok(arc_from_vec(values))
 }
 
-/// P02: Known(n>0) null_count must match the owned validity bitmap.
-fn validate_owned_null_count(array: &CaptureLayout, buffers: &OwnedBufferSlots) -> PyResult<()> {
-    let NullCount::Known(expected) = array.null_count else {
-        return Ok(());
+/// Count only visible bits; prefix and padding bits belong to other rows.
+/// The snapshot contains exactly this window or no bytes for an absent map.
+fn owned_missing(array: &CaptureLayout, validity: &OwnedBuffer) -> PyResult<Option<ValidityMask>> {
+    let OwnedBuffer::Bytes(bitmap) = validity else {
+        unreachable!("validity is a byte buffer")
     };
-    if expected == 0 {
-        return Ok(());
-    }
-    let mut actual = 0_usize;
-    for row in 0..array.length {
-        if !owned_or_raw_row_valid(array, buffers, row)? {
-            actual = actual.wrapping_add(1);
-        }
-    }
-    if actual != expected {
-        return Err(arrow::geoarrow_parse_error(format!(
-            "Arrow null_count ({expected}) does not match validity bitmap ({actual} null rows)"
-        )));
-    }
-    Ok(())
+    let missing = if bitmap.is_empty() {
+        None
+    } else {
+        ValidityMask::from_bitmap(
+            SharedSlice::from_arc_vec(Arc::clone(bitmap)),
+            array.offset % 8,
+            array.length,
+        )
+    };
+    // Empty selections copy no bytes, so distinguish an omitted bitmap
+    // from a present bitmap without reading any unselected bits.
+    // SAFETY: layout admission checked the validity slot under the live shell.
+    let present =
+        !bitmap.is_empty() || (array.length == 0 && !unsafe { array.buffer_ptr(0) }.is_null());
+    let actual = missing.as_ref().map_or(0, ValidityMask::missing_count);
+    array
+        .null_count
+        .check(array.length, present.then_some(actual))?;
+    Ok(missing)
 }
 
 /// Checked byte span for every `from_raw_parts` length: reject `usize`

@@ -640,6 +640,8 @@ impl RingHeadings {
     }
 }
 
+const POLAR_LATITUDE_DEGREES: f64 = 89.0;
+
 /// Area in the equatorial gauge and forward tangents for an ordinary local arc.
 /// The endpoints are already admitted degrees, east and north positive. Poles,
 /// seam lifts and longer arcs keep the source-conditioned integration path.
@@ -650,7 +652,7 @@ fn ordinary_spherical_section(
     let lon_delta = lon1 - lon0;
     let lat_delta = lat1 - lat0;
     if lon0.abs().max(lon1.abs()) >= 180.0
-        || lat0.abs().max(lat1.abs()) >= 89.0
+        || lat0.abs().max(lat1.abs()) >= POLAR_LATITUDE_DEGREES
         || lon_delta.abs().max(lat_delta.abs()) >= 45.0
     {
         return None;
@@ -706,6 +708,43 @@ pub(crate) fn normal_ring_signed_area(
     )
 }
 
+/// Use a single fan origin for a whole polar ring. Outside the ordinary section range the
+/// half-angle tangent product is at most tan²(0.5°), so the solid-angle
+/// denominator stays well away from zero even across opposite meridians.
+fn polar_fan_sign(
+    ring: &impl Coordinates,
+    frame: GeographicFrame,
+    work: &mut impl Work,
+) -> Result<Option<f64>> {
+    let Some(first) = ring.first_coord() else {
+        return Ok(None);
+    };
+    let sign = first.y.signum();
+    let limit = frame.pole() * (POLAR_LATITUDE_DEGREES / 90.0);
+    for point in ring.iter_coords() {
+        if point.y * sign < limit {
+            return Ok(None);
+        }
+        work.charge_into_error(1)?;
+    }
+    Ok(Some(sign * frame.latitude_orientation_sign()))
+}
+
+/// Signed excess of (pole, start, end). Compute colatitudes before
+/// conversion to radians: subtracting the two meridian gauges from the
+/// equator-based edge area instead can erase a metre-scale triangle.
+fn polar_excess(sign: f64, lat0: f64, lat1: f64, delta: f64) -> f64 {
+    let half_tan = |lat: f64| ((90.0 - lat.abs()) * 0.5).to_radians().tan();
+    let product = half_tan(lat0) * half_tan(lat1);
+    let (sin, cos) = if delta.abs() > 90.0 {
+        let (sin, cos) = (180.0 - delta.abs()).to_radians().sin_cos();
+        (sin.copysign(delta), -cos)
+    } else {
+        delta.to_radians().sin_cos()
+    };
+    2.0 * sign * (product * sin).atan2(1.0 + product * cos)
+}
+
 /// Observe endpoint headings only for well-separated, unsplit physical edges.
 fn integrate_ring_with_density(
     density: &GeographicAreaDensity,
@@ -719,7 +758,8 @@ fn integrate_ring_with_density(
     let mut correction = ExactFloatSum::zero();
     let mut transits = 0_i64;
     let unit_sphere = !density.has_normal_authalic_correction();
-    let ordinary_degrees = unit_sphere && frame == GeographicFrame::crs84();
+    let fan = polar_fan_sign(ring, frame, work)?;
+    let ordinary_degrees = fan.is_none() && unit_sphere && frame == GeographicFrame::crs84();
     let longitude_unit = frame.longitude().radians_per_unit();
     let latitude_unit = frame.latitude_radians_per_unit();
     for source in ring.segment_pairs() {
@@ -740,6 +780,31 @@ fn integrate_ring_with_density(
         let (lon1, lat1) = frame
             .to_geodesic_xy(end.x, end.y)
             .map_err(|error| crate::geometry::GeometryErrorKind::message(error.to_string()))?;
+        if let Some(sign) = fan {
+            observe(None);
+            let axis = GeographicFrame::crs84().longitude();
+            let connection = axis
+                .chart_connection(lon0, lon1)
+                .map_err(|error| GeometryErrorKind::message(error.to_string()))?;
+            transits = transits
+                .checked_add(i64::from(connection.seam_transit()))
+                .ok_or(ResourceError::SizeOverflow)?;
+            let delta = connection.retained().delta_native(axis);
+            spherical.add_f64(polar_excess(sign, lat0, lat1, delta), work)?;
+            if !unit_sphere
+                && !frame.spherical_longitude_relation(start.x, end.x, true)?
+                && let Some(arc) = NormalArc::from_admitted(frame, &source)?
+            {
+                let value = normal_arc_authalic_correction(
+                    density,
+                    arc.endpoint_normal(false),
+                    arc.endpoint_normal(true),
+                    work,
+                )?;
+                correction.add_f64(value, work)?;
+            }
+            continue;
+        }
         let sphere = unit_sphere_geodesic();
         // A meridian followed by a parallel bounds the minor arc from above.
         // Two legs below 45 degrees cannot reach the 120-degree split, nor
@@ -851,8 +916,13 @@ fn integrate_ring_with_density(
         }
     }
 
+    // The usual north-based integral adds one hemisphere per transit. A
+    // polar fan already includes its pole's signed hemisphere: north needs
+    // no offset and south needs a whole surface. Retain the offset exactly
+    // so selected-side composition can remove it even for a tiny south cap.
+    let transit_scale = (1.0 - fan.unwrap_or(0.0)) * std::f64::consts::TAU;
     let transit_area = ExactDyadic::from_i64(transits)
-        .try_product_with_work(&ExactDyadic::from_f64(std::f64::consts::TAU), work)?;
+        .try_product_with_work(&ExactDyadic::from_f64(transit_scale), work)?;
     let spherical = spherical.into_exact_dyadic(work)?;
     let correction = correction.into_exact_dyadic(work)?;
     let mut unit_signed = spherical.try_add_with_work(transit_area, work)?;
@@ -921,7 +991,7 @@ fn add_spherical_section(
         (
             edge_area,
             transit,
-            (arc > 1e-5 && lat0.abs().max(lat1.abs()) < 89.0)
+            (arc > 1e-5 && lat0.abs().max(lat1.abs()) < POLAR_LATITUDE_DEGREES)
                 .then(|| [start, end].map(|azimuth| azimuth.to_radians().sin_cos().into())),
         )
     };

@@ -365,43 +365,44 @@ impl PyGeometryArray {
         let mut rows = self.row_operation().rows_with_missing(|| ()).enumerate();
         while rows.len() != 0 {
             let (buffer, ends) = py
-                .detach(
-                    || -> Result<WkbChunk, (usize, crate::error::Error)> {
-                        let mut buffer: Vec<u8> = Vec::new();
-                        let mut ends: Vec<Option<usize>> = Vec::new();
-                        for (row, logical_row) in rows.by_ref() {
-                            match logical_row {
-                                ArrayRow::Present(view) => {
-                                    write_wire_row(&mut buffer, view.row(), &space, convention, srid)
-                                        .map_err(|error| (row, error))?;
-                                    ends.push(Some(buffer.len()));
-                                },
-                                ArrayRow::Missing { .. } => {
-                                    ends.push(None);
-                                },
-                            }
-                            if buffer.len() >= FLUSH_BYTES {
-                                break;
-                            }
+                .detach(|| -> Result<WkbChunk, (usize, crate::error::Error)> {
+                    let mut buffer: Vec<u8> = Vec::new();
+                    let mut ends: Vec<Option<usize>> = Vec::new();
+                    for (row, logical_row) in rows.by_ref() {
+                        match logical_row {
+                            ArrayRow::Present(view) => {
+                                write_wire_row(&mut buffer, view.row(), &space, convention, srid)
+                                    .map_err(|error| (row, error))?;
+                                ends.push(Some(buffer.len()));
+                            },
+                            ArrayRow::Missing { .. } => {
+                                ends.push(None);
+                            },
                         }
-                        Ok((buffer, ends))
-                    },
-                )
+                        if buffer.len() >= FLUSH_BYTES {
+                            break;
+                        }
+                    }
+                    Ok((buffer, ends))
+                })
                 .map_err(rows_err)?;
             let mut start = 0;
             for end in ends {
-                let value = end.map_or_else(|| py.None(), |end| {
-                    let bytes = PyBytes::new(
-                        py,
-                        buffer
-                            .get(start..end)
-                            .expect("WKB chunk ends match the accumulated byte buffer"),
-                    )
-                    .into_any()
-                    .unbind();
-                    start = end;
-                    bytes
-                });
+                let value = end.map_or_else(
+                    || py.None(),
+                    |end| {
+                        let bytes = PyBytes::new(
+                            py,
+                            buffer
+                                .get(start..end)
+                                .expect("WKB chunk ends match the accumulated byte buffer"),
+                        )
+                        .into_any()
+                        .unbind();
+                        start = end;
+                        bytes
+                    },
+                );
                 output.push(value);
             }
         }

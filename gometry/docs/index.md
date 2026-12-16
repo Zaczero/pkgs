@@ -94,8 +94,8 @@ With EPSG:4326 attached, [`distance`][gometry.distance] is geodesic and in meter
 complete CRS, curve model and epoch;
 [`to_space`][gometry.Geometry.to_space] transforms the represented shape into
 another complete Space.
-[Index candidates](guide/indexing.md#candidates-vs-query) and grid cells narrow
-a search; exact predicates on the source geometry decide membership.
+[Index candidates](guide/indexing.md#candidates-vs-query) narrow a search;
+exact predicates decide membership. Grid IDs group results by location.
 
 ### Predictable, Pythonic API
 

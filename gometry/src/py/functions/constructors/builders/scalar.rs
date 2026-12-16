@@ -1,7 +1,8 @@
 use super::*;
-use crate::geometry::same_topological_coordinate;
+use crate::geographic::GeographicFrame;
 use crate::geometry::space::GeometryModel;
-use crate::geometry::types::ensure_coordseq_vertex_capacity;
+use crate::geometry::types::{SurfaceRing, ensure_coordseq_vertex_capacity};
+use crate::geometry::{ExpansionBudget, same_topological_coordinate};
 use crate::py::errors::GeometryError;
 
 /// The canonical `LINESTRING EMPTY`.
@@ -438,7 +439,7 @@ pub(crate) fn build_polygon(
             .collect::<crate::error::Result<Vec<_>>>()?;
         let shape = Shape::Polygon(Polygon::new(shell, holes));
         crate::io::require_serializable_axes(&shape)?;
-        Ok(data::admit_coordinate_polygons(shape, &frame))
+        frame.admit_coordinates(shape)
     };
     let shape = if attached {
         finish()?
@@ -448,43 +449,85 @@ pub(crate) fn build_polygon(
     Ok(PyGeometry::with_frame(shape, frame))
 }
 
+/// Build one non-wrapping chart piece or degenerate spherical piece.
+/// A collapsed side still needs the branch waypoints of the original interval.
 fn geographic_box_piece(
     bounds: Bounds,
-    frame: crate::geographic::GeographicFrame,
-) -> PyResult<Polygon> {
-    // A seam-split piece can still exceed half a turn; insert chart vertices so
-    // its long directed side is not reinterpreted as the opposite short side.
-    match crate::geometry::geographic_bounds_chart(bounds, frame).map_err(PyErr::from)? {
-        Shape::Polygon(polygon) => Ok(polygon),
-        Shape::Point(_) | Shape::LineString(_) | Shape::MultiPoint(_) | Shape::Empty(..) => {
-            surface_geographic_box_polygon(
-                bounds.minx(),
-                bounds.miny(),
-                bounds.maxx(),
-                bounds.maxy(),
-                frame,
-            )
+    frame: GeographicFrame,
+    spherical: Option<(f64, f64)>,
+    budget: &mut ExpansionBudget,
+) -> crate::error::Result<Polygon> {
+    let side = crate::geometry::geographic_rectangle_side(frame);
+    let mut line = match crate::geometry::geographic_bounds_chart(bounds, frame)? {
+        Shape::Polygon(polygon) => return Ok(polygon),
+        Shape::Point(point) => {
+            return box_polygon(point.x, point.y, point.x, point.y)?.with_surface_sides(vec![side]);
         },
-        Shape::MultiLineString(_) | Shape::MultiPolygon(_) | Shape::GeometryCollection(_) => {
-            unreachable!("geographic rectangle bounds produce at most one polygonal part")
+        Shape::LineString(line) => line,
+        Shape::Empty(..)
+        | Shape::MultiPoint(_)
+        | Shape::MultiLineString(_)
+        | Shape::MultiPolygon(_)
+        | Shape::GeometryCollection(_)
+        | Shape::Extended(_) => {
+            unreachable!("geographic rectangle bounds produce one point, line or polygon")
         },
-        crate::geometry::Shape::Extended(extended) => Err(
-            crate::geometry::GeometryErrorKind::curve_or_surface("this operation", extended.kind())
-                .into(),
-        ),
+    };
+    if let Some((tolerance, radius_bound)) = spherical {
+        if same_topological_coordinate(bounds.miny(), -frame.pole())
+            && same_topological_coordinate(bounds.maxy(), frame.pole())
+        {
+            // Opposite poles alone do not identify a meridian.
+            line = LineSeq::try_new(CoordSeq::try_from_points(&[
+                Point::new_raw_xy(bounds.minx(), bounds.miny()),
+                Point::new_raw_xy(bounds.minx(), 0.0),
+                Point::new_raw_xy(bounds.minx(), bounds.maxy()),
+            ])?)?;
+        } else if same_topological_coordinate(bounds.miny(), bounds.maxy())
+            && bounds.miny() != 0.0
+            && bounds.miny().abs() < frame.pole()
+        {
+            let mut anchors: Vec<_> = line.points().collect();
+            if frame.longitude_orientation_sign() < 0.0 {
+                anchors.reverse();
+            }
+            // The envelope refiner charges only inserted points. Reserve the
+            // anchors, ring closure and space to retrace every insertion.
+            budget.add(anchors.len().saturating_mul(2).saturating_add(1))?;
+            let refined = budget.with_reserved(budget.remaining().div_ceil(2), |budget| {
+                crate::geometry::spherical_parallel_line(
+                    frame,
+                    &anchors,
+                    tolerance,
+                    radius_bound,
+                    budget,
+                )
+            })?;
+            let Shape::LineString(refined) = refined else {
+                unreachable!("a parallel with two or more anchors yields a line")
+            };
+            budget.add(refined.len().saturating_sub(anchors.len()))?;
+            line = refined;
+        }
     }
-}
-
-fn surface_geographic_box_polygon(
-    minx: f64,
-    miny: f64,
-    maxx: f64,
-    maxy: f64,
-    frame: crate::geographic::GeographicFrame,
-) -> PyResult<Polygon> {
-    box_polygon(minx, miny, maxx, maxy)?
-        .with_surface_sides(vec![crate::geometry::geographic_rectangle_side(frame)])
-        .map_err(PyErr::from)
+    if line.len() == 2 {
+        return box_polygon(bounds.minx(), bounds.miny(), bounds.maxx(), bounds.maxy())?
+            .with_surface_sides(vec![side]);
+    }
+    // Reuse the identical sites on the return trip, not independently rounded
+    // approximations that could leave a sliver of selected area.
+    let mut ring = CoordSeqBuilder::with_capacity(
+        CoordinateAxes::XY,
+        line.len().saturating_mul(2).saturating_add(1),
+    );
+    for point in line.points().chain(line.points().rev()) {
+        ring.push(point);
+    }
+    ring.push(line.first().expect("a line has a first point"));
+    Ok(Polygon::surface(
+        SurfaceRing::new(Ring::try_from_closed(ring.finish()?)?, side),
+        Vec::new(),
+    ))
 }
 
 pub(in crate::py::functions::constructors) fn build_box_shape(
@@ -510,43 +553,7 @@ pub(in crate::py::functions::constructors) fn build_box_shape(
             }
             Shape::Polygon(box_polygon(minx, miny, maxx, maxy)?)
         },
-        GeometryModel::Chart => {
-            if ccw.is_some() {
-                return Err(GeometryError::new_err(
-                    "ccw is a Planar box control; geographic bounds select a region",
-                ));
-            }
-            let frame = geographic_frame(space)?;
-            if minx > maxx {
-                let bounds = Bounds::new_geographic(frame, minx, miny, maxx, maxy)?;
-                let [west, east] = bounds
-                    .split_geographic(frame)
-                    .expect("west greater than east crosses the geographic seam");
-                Shape::multi_polygon(crate::geometry::CoordinateAxes::XY, vec![
-                    geographic_box_piece(west, frame)?,
-                    geographic_box_piece(east, frame)?,
-                ])
-            } else if same_topological_coordinate(minx, -frame.longitude().half_period())
-                && same_topological_coordinate(maxx, frame.longitude().half_period())
-                && miny < maxy
-                && let Ok(bounds) = Bounds::full_geographic_longitude(frame, miny, maxy)
-            {
-                geographic_bounds_to_shape(bounds, frame).map_err(PyErr::from)?
-            } else if minx < maxx && miny < maxy {
-                let bounds = Bounds::new_geographic(frame, minx, miny, maxx, maxy)?;
-                geographic_bounds_to_shape(bounds, frame).map_err(PyErr::from)?
-            } else {
-                let bounds = Bounds::new_geographic(frame, minx, miny, maxx, maxy)?;
-                Shape::Polygon(surface_geographic_box_polygon(
-                    bounds.minx(),
-                    bounds.miny(),
-                    bounds.maxx(),
-                    bounds.maxy(),
-                    frame,
-                )?)
-            }
-        },
-        GeometryModel::Spherical => {
+        GeometryModel::Chart | GeometryModel::Spherical => {
             if ccw.is_some() {
                 return Err(GeometryError::new_err(
                     "ccw is a Planar box control; geographic bounds select a region",
@@ -554,38 +561,17 @@ pub(in crate::py::functions::constructors) fn build_box_shape(
             }
             let frame = geographic_frame(space)?;
             let bounds = Bounds::new_geographic(frame, minx, miny, maxx, maxy)?;
-            if crate::geometry::same_topological_coordinate(minx, maxx)
-                || crate::geometry::same_topological_coordinate(miny, maxy)
-            {
-                if minx > maxx {
-                    let [west, east] = bounds
-                        .split_geographic(frame)
-                        .expect("west greater than east crosses the geographic seam");
-                    Shape::multi_polygon(crate::geometry::CoordinateAxes::XY, vec![
-                        surface_geographic_box_polygon(
-                            west.minx(),
-                            west.miny(),
-                            west.maxx(),
-                            west.maxy(),
-                            frame,
-                        )?,
-                        surface_geographic_box_polygon(
-                            east.minx(),
-                            east.miny(),
-                            east.maxx(),
-                            east.maxy(),
-                            frame,
-                        )?,
-                    ])
-                } else {
-                    Shape::Polygon(surface_geographic_box_polygon(
-                        minx, miny, maxx, maxy, frame,
-                    )?)
-                }
-            } else {
-                let (tolerance, radius_bound) =
-                    spherical_rectangle_quality(space, frame, bounds, tolerance)?;
-                let mut budget = crate::geometry::ExpansionBudget::new("box", "tolerance");
+            let half = frame.longitude().half_period();
+            // East seam to west seam has zero width. The reverse is a full turn.
+            let meridian = same_topological_coordinate(minx, maxx)
+                || (same_topological_coordinate(minx, half)
+                    && same_topological_coordinate(maxx, -half));
+            let degenerate = meridian || same_topological_coordinate(miny, maxy);
+            let mut budget = ExpansionBudget::new("box", "tolerance");
+            let spherical = (space.model() == GeometryModel::Spherical)
+                .then(|| spherical_rectangle_quality(space, frame, bounds, tolerance))
+                .transpose()?;
+            if !degenerate && let Some((tolerance, radius_bound)) = spherical {
                 crate::geometry::spherical_rectangle(
                     bounds,
                     frame,
@@ -593,8 +579,17 @@ pub(in crate::py::functions::constructors) fn build_box_shape(
                     radius_bound,
                     &mut budget,
                     |point| crate::geometry::spherical_site(frame, point).map(|site| site.ray),
-                )
-                .map_err(PyErr::from)?
+                )?
+            } else if let Some([west, east]) = bounds.split_geographic(frame) {
+                let west = budget.with_reserved(budget.remaining() / 2, |budget| {
+                    geographic_box_piece(west, frame, spherical, budget)
+                })?;
+                let east = geographic_box_piece(east, frame, spherical, &mut budget)?;
+                Shape::multi_polygon(CoordinateAxes::XY, vec![west, east])
+            } else if degenerate {
+                Shape::Polygon(geographic_box_piece(bounds, frame, spherical, &mut budget)?)
+            } else {
+                geographic_bounds_to_shape(bounds, frame)?
             }
         },
     };

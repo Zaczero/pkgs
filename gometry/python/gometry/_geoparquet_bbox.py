@@ -14,7 +14,9 @@ _XY_FIELDS = ('xmin', 'ymin', 'xmax', 'ymax')
 _XYZ_FIELDS = ('xmin', 'ymin', 'zmin', 'xmax', 'ymax', 'zmax')
 
 
-def add_covering(pa: Any, table: Any, array: Any, column_meta: dict[str, Any]) -> Any:
+def add_covering(
+    pa: Any, table: Any, geometry: str, array: Any, column_meta: dict[str, Any]
+) -> Any:
     name = 'bbox'
     suffix = 0
     existing_names = set(table.column_names)
@@ -28,7 +30,10 @@ def add_covering(pa: Any, table: Any, array: Any, column_meta: dict[str, Any]) -
         mask=pa.array(array.is_missing),
     )
     column_meta['covering'] = {'bbox': {axis: [name, axis] for axis in _XY_FIELDS}}
-    return table.append_column(name, covering)
+    field = pa.field(
+        name, covering.type, nullable=table.schema.field(geometry).nullable
+    )
+    return table.append_column(field, covering)
 
 
 def covering_column(

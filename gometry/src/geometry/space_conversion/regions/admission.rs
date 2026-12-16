@@ -10,13 +10,13 @@ use std::sync::Arc;
 use super::super::RequestedImage;
 use super::{
     ConversionPrecision, FieldDemand, GeodesicMetric, MappedGeographicReference, PlanarSource,
-    RegionAccounts, RegionMapping, RegionReference, RegionSource, RegionSourceSeed,
+    RegionAccounts, RegionMapping, RegionReference, RegionSource, RegionSourceSeed, RegionalSite,
     RetainedSphericalSource, SelectedChartComplex, SelectedChartCut, SelectedRegionSource,
     SourceArcContext, SourceView, SpaceCoordinateRequest, TargetAdmission,
 };
 use crate::error::{Error, Result};
 use crate::geometry::graph::{
-    ArealLayout, CellSelection, CellTopology as _, SourceCell, try_forward_dart,
+    ArealLayout, CellSelection, CellTopology as _, SourceCell, selected_layout, try_forward_dart,
 };
 use crate::geometry::{Bounds, CoordinateAxes, OriginalSource, SourceEnvelope, TopologyDomain};
 
@@ -423,6 +423,94 @@ fn geographic_fields_defined<C: RegionSource>(
     )
 }
 
+/// Keep the native drawing whenever an exact independent site binds a
+/// source face. Even an occupied face is usable: require its precise host,
+/// not just an occupied candidate. In particular a complement can include
+/// both poles. A face germ alone never establishes this fact.
+pub(super) fn select_geographic_sphere<'map, 'request>(
+    source: Arc<RetainedSphericalSource>,
+    axes: CoordinateAxes,
+    coordinates: &'map SpaceCoordinateRequest<'request>,
+    field_demand: FieldDemand,
+) -> Result<SelectedRegionSource<'map, 'request>> {
+    let layout = source.selected_layout();
+    if matches!(layout.areal, ArealLayout::Boundaries(_))
+        && let Some(proof) = coordinates.coordinate_surface_regularity()?
+    {
+        if let TopologyDomain::Spherical(frame) = coordinates.target_domain()
+            && let Some(map_normal) = proof.normal_map()?
+            && let Some((face, source_ray)) = source.open_face_ray()?
+        {
+            let ray = map_normal(source_ray);
+            let mut seed = spherical_seed(source, layout, axes, coordinates, field_demand)?;
+            let site = RegionalSite::SourceFace {
+                ray,
+                hint: frame.point_from_spherical_direction(ray)?,
+                rank: seed.reference.cells().canonical_face(face),
+            };
+            qualify_surface(&mut seed, MappedGeographicReference::Regional {
+                site,
+                map_reversed: proof.reversed()?,
+            })?;
+            return Ok(SelectedRegionSource::Spherical(seed));
+        }
+        // A Chart needs its own angular drawing. For other surface walks
+        // without an exact ray image, retain the full computational walls.
+        let drawing = super::WindowDrawing::build_windows(Arc::clone(&source), &[])?;
+        let selection = drawing.geometry_selection()?;
+        let layout = selected_layout(&drawing, &selection);
+        let reference = RegionReference::spherical(&drawing, &layout)?;
+        let obligations =
+            SourceObligations::new(&OriginalSource::Spherical(Arc::clone(&source)), selection)?;
+        let mut seed = RegionSourceSeed::deferred(
+            drawing,
+            layout,
+            reference,
+            obligations,
+            axes,
+            coordinates,
+            field_demand,
+        )?;
+        let anchor = MappedGeographicReference::ClosedWall {
+            anchor_wall: seed
+                .reference
+                .anchor_wall()
+                .expect("closed source retains its computational anchor"),
+            map_reversed: proof.reversed()?,
+        };
+        if qualify_surface(&mut seed, anchor)? {
+            return Ok(SelectedRegionSource::SphericalAtlas(seed));
+        }
+    }
+    spherical_seed(source, layout, axes, coordinates, field_demand)
+        .map(SelectedRegionSource::Spherical)
+}
+
+/// The physical surface proof never grants numerical domain. Leave unproved
+/// use domains with the ordinary source-admission controller.
+fn qualify_surface<C: RegionSource>(
+    seed: &mut RegionSourceSeed<'_, '_, C>,
+    anchor: MappedGeographicReference,
+) -> Result<bool> {
+    let fields = &seed.recipients.fields;
+    if !full_surface_uses_defined(
+        &seed.complex,
+        &seed.reference,
+        seed.coordinates,
+        (!fields.is_empty()).then_some(fields),
+    )? {
+        return Ok(false);
+    }
+    seed.admission = RequestedAdmission::Complete(match seed.coordinates.target_domain() {
+        TopologyDomain::Chart(frame) => TargetAdmission::Chart { frame, anchor },
+        TopologyDomain::Spherical(frame) => TargetAdmission::Spherical { frame, anchor },
+        TopologyDomain::Cartesian => {
+            unreachable!("geographic surface proof requires geographic target")
+        },
+    });
+    Ok(true)
+}
+
 /// Qualify every retained source use independently of a whole-surface law.
 fn full_surface_uses_defined<C: RegionSource>(
     source: &SourceView<C>,
@@ -453,10 +541,10 @@ fn full_surface_uses_defined<C: RegionSource>(
             // geometry belongs to the separately established whole-surface law.
             continue;
         }
-        let Some(primary) = super::source_span_primary(source, dart)? else {
-            return Ok(false);
-        };
-        let (sampling, [first, last]) = super::source_span_sampling(source, dart, Some(primary))?;
+        // Pure computational walls have no original clock. Ask for the same
+        // native sampler as the mapper; a coincident original keeps its root.
+        let primary = super::source_span_primary(source, dart)?;
+        let (sampling, [first, last]) = super::source_span_sampling(source, dart, primary)?;
         let first = SourceSampleParameter::endpoint(false, first);
         let last = SourceSampleParameter::endpoint(true, last);
         let Some(bounds) =
@@ -481,13 +569,15 @@ fn full_surface_uses_defined<C: RegionSource>(
         boxes.push(bounds);
         observations.push(coordinates.observe_sample(source.site_sampler(node).sample_xy()?)?);
     }
-    if boxes.is_empty() {
-        return Ok(true);
-    }
-    let pieces = boxes.iter().copied().zip(&observations);
-    Ok(coordinates
-        .coordinate_geographic_boxes_regularity(pieces)?
-        .is_some())
+    // The global bijection supplies continuity, common injectivity and
+    // orientation on the physical surface. What remains for each retained
+    // sampler, as for independent field inputs, is ordinary execution over
+    // its complete literal cover. A single injective longitude chart would
+    // incorrectly reject two spellings of the same physical seam.
+    observed::field_boxes_defined(
+        coordinates,
+        boxes.into_iter().zip(observations.iter().map(Some)),
+    )
 }
 
 /// An empty regional source image has no occupied target pole or exterior.
@@ -1204,10 +1294,14 @@ impl SourceObligations {
             }
         }
         if matches!(requested_image, RequestedImage::Whole)
-            && matches!(&layout.areal, ArealLayout::Full)
-            && reference
-                .occupied_faces()
-                .is_some_and(|faces| faces.iter().all(|&face| face))
+            && ((matches!(&layout.areal, ArealLayout::Full)
+                && reference
+                    .occupied_faces()
+                    .is_some_and(|faces| faces.iter().all(|&face| face)))
+                || (matches!(&layout.areal, ArealLayout::Empty)
+                    && reference.is_undivided()
+                    && source.unchanged_spherical_source().is_some()
+                    && source.source_catalog().domain == coordinates.source_domain()))
             && let Some(proof) = coordinates.coordinate_surface_regularity()?
             && full_surface_uses_defined(source, reference, coordinates, fields)?
         {
@@ -3186,7 +3280,7 @@ impl SourceObligations {
         Ok(Some(TargetAdmission::Chart {
             frame,
             anchor: MappedGeographicReference::Regional {
-                unselected_site: north,
+                site: RegionalSite::Excluded(north),
                 map_reversed: law.reversed()?
                     ^ reference.reverse_native()
                     ^ (orientation.longitude_east() != orientation.latitude_north()),
@@ -3427,7 +3521,7 @@ impl SourceObligations {
         };
         let orientation = frame.orientation();
         let anchor = MappedGeographicReference::Regional {
-            unselected_site: proof.excluded_target_site()?,
+            site: RegionalSite::Excluded(proof.excluded_target_site()?),
             map_reversed: proof.reversed()?
                 ^ reference.reverse_native()
                 ^ source_reversed
@@ -5078,7 +5172,13 @@ pub(super) fn try_uncut_spherical_identity<'map, 'request>(
     field_demand: FieldDemand,
 ) -> Result<Option<RegionSourceSeed<'map, 'request, Arc<RetainedSphericalSource>>>> {
     debug_assert!(coordinates.is_literal_cartesian_identity());
-    let mut seed = spherical_seed(Arc::clone(source), axes, coordinates, field_demand)?;
+    let mut seed = spherical_seed(
+        Arc::clone(source),
+        source.selected_layout(),
+        axes,
+        coordinates,
+        field_demand,
+    )?;
     let RequestedAdmission::Deferred(obligations) = &seed.admission else {
         unreachable!("an uncut spherical seed retains its admission obligations");
     };
@@ -5107,11 +5207,14 @@ pub(super) fn select_spherical_source<'map, 'request>(
     coordinates: &'map SpaceCoordinateRequest<'request>,
     field_demand: FieldDemand,
 ) -> Result<SelectedRegionSource<'map, 'request>> {
-    spherical_seed(source, axes, coordinates, field_demand).map(SelectedRegionSource::Spherical)
+    let layout = source.selected_layout();
+    spherical_seed(source, layout, axes, coordinates, field_demand)
+        .map(SelectedRegionSource::Spherical)
 }
 
 fn spherical_seed<'map, 'request>(
     source: Arc<RetainedSphericalSource>,
+    layout: super::SelectedLayout,
     axes: CoordinateAxes,
     coordinates: &'map SpaceCoordinateRequest<'request>,
     field_demand: FieldDemand,
@@ -5119,7 +5222,6 @@ fn spherical_seed<'map, 'request>(
     let selection = source.row_support().scope(None).selection();
     let obligations =
         SourceObligations::new(&OriginalSource::Spherical(Arc::clone(&source)), selection)?;
-    let layout = source.selected_layout();
     let reference = RegionReference::regional(
         &source,
         &layout,

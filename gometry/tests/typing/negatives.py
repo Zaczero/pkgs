@@ -34,6 +34,9 @@ if TYPE_CHECKING:
     S2_CELLS = gm.s2_cells([1.0], [2.0], level=9)
 
     FEATURE_ROWS = gm.Features(POINTS, properties={'name': 'a'}, ids=[1])
+    gm.Features([FEATURE_ROWS[0]])  # type: ignore[list-item]
+    gm.Features.from_rows([POINT])  # type: ignore[list-item]
+    gm.SpatialIndex(POINTS).query([FEATURE_ROWS[0]])  # type: ignore[list-item]
     FEATURE_ROWS.geometries = POINTS  # type: ignore[misc]
     FEATURE_ROWS.ids = (2,)  # type: ignore[misc]
     FEATURE_ROWS[0] = gm.Feature(POINT)  # type: ignore[index]
@@ -61,6 +64,10 @@ if TYPE_CHECKING:
     POINT.buffer('1.0')  # type: ignore[arg-type]
     gm.Point(0.0, 0.0, crs=4326, epoch=date(2020, 1, 1))  # type: ignore[call-overload]
     POINT.with_space(POINT.space.__replace__(epoch=datetime(2020, 1, 1, tzinfo=UTC)))  # type: ignore[arg-type]
+
+    # A provider is not a GeoJSON document, even in a row batch.
+    gm.from_geojson(POINT)  # type: ignore[call-overload]
+    gm.from_geojson([POINT])  # type: ignore[list-item]
 
     # Unknown keyword arguments are rejected.
     POINT.buffer(1.0, wrong_kw=2)  # type: ignore[call-arg]
@@ -264,6 +271,8 @@ if TYPE_CHECKING:
     POINT.with_coordinates(matrix_3d)  # type: ignore[arg-type]
     gm.LineString([(0.0, 0.0), (1.0, 1.0)], x=[0.0], y=[1.0])  # type: ignore[call-overload]
     POINT.with_coordinates(x=None)  # type: ignore[call-overload]
+    POINT.to_geoparquet('points.parquet', geometry=0)  # type: ignore[arg-type]
+    POINTS.to_geoparquet('points.parquet', geometry=0)  # type: ignore[arg-type]
     POINTS.to_geoparquet('points.parquet', encoding='bogus')  # type: ignore[arg-type]
     POINTS.to_geoparquet('points.parquet', encoding='native')  # type: ignore[arg-type]
 
@@ -277,6 +286,13 @@ if TYPE_CHECKING:
     POINTS.to_polars(srids={'4326': 4326})  # type: ignore[dict-item]
     gm.from_polars(POINTS.to_polars(), srids={'4326': 4326})  # type: ignore[dict-item]
     gm.from_geopandas(POINTS)  # type: ignore[call-overload]
+    POINTS.to_geopandas(name=[])  # type: ignore[arg-type]
+    gm.to_geopandas(FEATURE_ROWS, name='shape')  # type: ignore[call-overload]
+    gm.to_geopandas(POINTS, geometry='shape')  # type: ignore[call-overload]
+    FEATURE_ROWS.to_geopandas(id_column=0)  # type: ignore[arg-type]
+    gm.explore(POINTS, id_column='fid')  # type: ignore[call-overload]
+    gm.explore(FEATURE_ROWS, attributes={'name': ['a']})  # type: ignore[call-overload]
+    FEATURE_ROWS.to_geoparquet('points.parquet', geometry=0)  # type: ignore[arg-type]
     POINTS.to_geopandas(drop_epoch=True)  # type: ignore[call-arg]
 
     # Geometry-like collection lanes accept native geometries, binary buffers,

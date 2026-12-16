@@ -6,7 +6,7 @@ use crate::crs::{
     CoordinateBoxDomain, CoordinateMapUse, SpaceCoordinateTransform, StageKernel, TransformOptions,
 };
 use crate::geometry::interval::Interval;
-use crate::geometry::space::Space;
+use crate::geometry::space::{GeometryModel, Space};
 use crate::geometry::{Bounds, Point};
 
 fn around(point: Point, half: f64) -> Bounds {
@@ -23,6 +23,106 @@ fn contains(bounds: Bounds, point: Point) -> bool {
         && point.x <= bounds.maxx()
         && bounds.miny() <= point.y
         && point.y <= bounds.maxy()
+}
+
+#[rstest::rstest]
+#[case::fixed("EPSG:3035", "EPSG:4258", 1.0)]
+#[case::adaptive("EPSG:3035", "EPSG:4326", 1.0)]
+#[case::native_south(
+    "+proj=laea +lat_0=-52 +lon_0=10 +x_0=4321000 +y_0=3210000 +datum=WGS84 +units=m +type=crs",
+    "EPSG:4326",
+    -1.0
+)]
+#[cfg_attr(miri, ignore = "Miri cannot execute the CRS factory")]
+fn inverse_equal_area_admits_continental_chart_extent(
+    #[case] source: &str,
+    #[case] target: &str,
+    #[case] sign: f64,
+) {
+    let source = Space::planar(Frame::Crs(source.into()));
+    let target = Space::new(Frame::Crs(target.into()), GeometryModel::Chart).unwrap();
+    let transform =
+        SpaceCoordinateTransform::new(&source, target, TransformOptions::default()).unwrap();
+    transform
+        .with_request(|held| {
+            // CORINE 100 m grid and its reflection about the equator. The
+            // poleward extremum is not a corner: it lies on the central meridian.
+            let edge = 3_210_000.0 + sign * 2_290_000.0;
+            let opposite = 3_210_000.0 - sign * 2_310_000.0;
+            let bounds = Bounds::new_raw(
+                900_000.0,
+                edge.min(opposite),
+                7_400_000.0,
+                edge.max(opposite),
+            );
+            let seed = Point::new_raw_xy(900_000.0, edge);
+            let observation = held.observe_sample(seed)?;
+            let image = held
+                .coordinate_box_image_observed(bounds, &observation)?
+                .unwrap();
+            assert_eq!(image.domain, CoordinateBoxDomain::AdmittedXY);
+            let extreme = held.map_sample_xy(Point::new_raw_xy(4_321_000.0, edge))?;
+            assert!(sign * extreme.y > 72.0);
+            assert!(image.image[1].lower() <= extreme.y && extreme.y <= image.image[1].upper());
+            let loan = held
+                .coordinate_geographic_boxes_regularity([(bounds, &observation)])?
+                .unwrap();
+            assert!(!loan.reversed()?);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute the CRS factory")]
+fn inverse_equal_area_branches_need_the_same_kernel_and_both_axis_maps() {
+    use crate::crs::space_transform::stages::linear::source_box_input;
+    use crate::crs::space_transform::stages::path::DirectionalPath;
+
+    let inverse = |parameters: &str| {
+        let definition = format!("+proj=laea +datum=WGS84 +type=crs {parameters}");
+        SpaceCoordinateTransform::new(
+            &Space::planar(Frame::Crs(definition.into())),
+            Space::planar(Frame::Crs("EPSG:4326".into())),
+            TransformOptions {
+                allow_ballpark: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let base = inverse("+lat_0=52 +lon_0=10");
+    for (other, common) in [
+        (inverse("+lat_0=52 +lon_0=10"), true),
+        (inverse("+lat_0=52 +lon_0=10 +x_0=1"), false),
+        (inverse("+lat_0=52 +lon_0=10 +units=km"), false),
+        (inverse("+lat_0=51 +lon_0=10"), false),
+        (inverse("+lat_0=52 +lon_0=11"), false),
+    ] {
+        SpaceCoordinateTransform::with_requests(&[&base, &other], |held| {
+            // Compare real walks as alternatives without depending on the
+            // catalog ever nominating these deliberately different frames.
+            let programs = held
+                .iter()
+                .map(StageProgram::capture)
+                .collect::<crate::error::Result<Vec<_>>>()?;
+            let input = source_box_input(Bounds::new_raw(1.0, 1.0, 2.0, 2.0));
+            let mut branches = Vec::new();
+            for program in &programs {
+                let path = program.directional_path(input, None)?.unwrap();
+                assert_eq!(path.image()?.unwrap().reversed, Some(false));
+                branches.push(path);
+            }
+            let combined = DirectionalPath::Alternatives {
+                branches,
+                invocation_admitted: true,
+                choice_covered: true,
+            };
+            assert_eq!(combined.image()?.unwrap().reversed, common.then_some(false));
+            Ok(())
+        })
+        .unwrap();
+    }
 }
 
 #[test]

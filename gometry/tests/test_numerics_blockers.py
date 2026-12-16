@@ -222,3 +222,103 @@ def test_mixed_axis_ring_orientation_is_nonzero() -> None:
     assert ring.area > 0.0
     # A zero-area classification would make both paths empty/invalid under overlay.
     assert not gm.intersection(ring, ring).is_empty
+
+
+@pytest.mark.parametrize(
+    ('probe', 'vertices'),
+    # Projected West Oakland and Monaco streets, © OpenStreetMap contributors.
+    # The nearest segment in the latter ends at the final vertex.
+    [
+        (
+            gm.Point(561438.3372648609, 4184872.224380101),
+            [
+                (561547.7258874377, 4184917.924055034),
+                (561494.2321309857, 4184832.8196322084),
+            ],
+        ),
+        (
+            gm.Point(372936.10589317576, 4843274.701359608),
+            [
+                (372725.60156501085, 4843353.941932401),
+                (372728.6633950765, 4843352.694713604),
+                (372739.4947846544, 4843348.2328272695),
+                (372751.9409225708, 4843343.529068691),
+                (372816.2333219446, 4843321.649023862),
+                (372876.4202308072, 4843307.958472962),
+                (372902.54569202836, 4843304.0610355865),
+                (372932.0722558293, 4843301.921057485),
+                (372960.06752140576, 4843301.443601777),
+            ],
+        ),
+    ],
+    ids=['single-segment', 'full-facet'],
+)
+def test_reciprocal_streets_remain_tied(
+    probe: gm.Point, vertices: list[tuple[float, float]]
+) -> None:
+    line = gm.LineString(vertices)
+    reverse = line.reverse()
+    probes = gm.GeometryArray([probe, probe])
+    roads = gm.GeometryArray([line, reverse])
+    distance = gm.distance(probe, gm.LineString(vertices[-2:]))
+    assert gm.distance(reverse, probe) == distance
+    assert gm.distance(probe, line) == distance
+    np.testing.assert_array_equal(gm.distance(probes, roads), [distance, distance])
+    np.testing.assert_array_equal(gm.distance(probes, line), [distance, distance])
+    np.testing.assert_array_equal(gm.dwithin(probes, line, distance), [True, True])
+    index = gm.SpatialIndex(roads)
+    assert index.nearest(probe, ties=True).tolist() == [0, 1]
+    assert index.nearest(probes, ties=True, max_distance=distance).to_list() == [
+        [0, 1],
+        [0, 1],
+    ]
+
+
+def test_planar_dwithin_includes_returned_distance_without_widening() -> None:
+    # Squaring sqrt(13) rounds below 13. The same issue affects the bounds
+    # check, the SIMD point comparison and the final segment comparison.
+    probe = gm.Point(0, 0)
+    site = gm.Point(2, 3)
+    line = gm.LineString([(2, 3), (4, 5)])
+    index = gm.SpatialIndex([site, line])
+    radius = gm.distance(probe, line)
+    assert radius == gm.distance(probe, site) == math.sqrt(13)
+    for limit, expected in [(radius, True), (math.nextafter(radius, 0), False)]:
+        assert gm.dwithin(probe, site, limit) is expected
+        assert gm.dwithin(probe, line, limit) is expected
+        np.testing.assert_array_equal(
+            gm.dwithin([probe] * 8, [site] * 8, limit), [expected] * 8
+        )
+        assert index.query(probe, predicate='dwithin', distance=limit).tolist() == (
+            [0, 1] if expected else []
+        )
+
+
+def test_planar_meter_threshold_uses_the_published_scale() -> None:
+    # The inverse conversion rounds down at the first distance and up at
+    # the predecessor of the second, both measured in international feet.
+    space = gm.Space(crs=2222)
+    origin = gm.Point(0, 0, space=space)
+    for feet in (27.146956889802745, 68.29270837803675):
+        site = gm.Point(feet, 0, space=space)
+        radius = gm.distance(origin, site, unit='meters')
+        previous = math.nextafter(radius, 0)
+        assert gm.dwithin(origin, site, radius, unit='meters')
+        assert not gm.dwithin(origin, site, previous, unit='meters')
+        np.testing.assert_array_equal(
+            gm.dwithin([origin, origin], site, [previous, radius], unit='meters'),
+            [False, True],
+        )
+        assert gm.SpatialIndex([site]).query(
+            origin, predicate='dwithin', distance=radius, unit='meters'
+        ).tolist() == [0]
+
+
+def test_index_keeps_rounded_gaps_across_cancellation() -> None:
+    line = gm.LineString([(-1, 0), (-1, 1)])
+    site = gm.Point(2.0**-54, 0)
+    radius = gm.distance(line, site)
+    assert gm.dwithin(line, site, radius)
+    assert gm.SpatialIndex([site]).query(
+        line, predicate='dwithin', distance=radius
+    ).tolist() == [0]

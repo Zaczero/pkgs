@@ -302,12 +302,7 @@ pub(crate) fn operation_info_with_state(
     let target_info = target.as_ref().to_owned();
     let execution = TransformExecution::default();
     with_proj_pipeline_at(&source, &target, options, state, &execution, |pipeline| {
-        let info = pipeline.operation_info(
-            source_info,
-            target_info,
-            options.source_epoch,
-            options.target_epoch,
-        );
+        let info = pipeline.operation_info(source_info, target_info, options);
         execution.record_operation(info.clone());
         Ok(info)
     })
@@ -351,10 +346,8 @@ pub(crate) fn operation_info_at_with_state(
         crate::Zt::T(t) => (None, Some(t)),
         crate::Zt::Zt { z, t } => (Some(z), Some(t)),
     };
-    options.validate()?;
-    if options.only_best == Some(true) || options.force_over {
-        return operation_info_with_state(source, target, options, state);
-    }
+    // A single PROJ pipeline can still dispatch by coordinate, even with
+    // only_best or force_over. Validate and select at the requested point.
     let (source, target) = normalize_pair(source, target)?;
     let source_info = source.as_ref().to_owned();
     let target_info = target.as_ref().to_owned();
@@ -363,8 +356,7 @@ pub(crate) fn operation_info_at_with_state(
         let info = pipeline.operation_info_at(
             source_info,
             target_info,
-            options.source_epoch,
-            options.target_epoch,
+            options,
             x,
             y,
             z,

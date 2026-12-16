@@ -13,13 +13,13 @@ use crate::py::support::{
     PyStringMethods as _, PyTuple, PyTupleMethods as _, PyTypeMethods as _, Python, Shape, Space,
     Value,
 };
-use crate::py::wire_crs::has_ewkt_srid_prefix;
+use crate::py::wire_crs::strip_ewkt_prefix;
 
 /// Select WKT before trying GeoJSON so malformed WKT-looking strings retain
 /// the WKT error format instead of being reported as JSON failures.
 pub(crate) fn is_wkt_string(text: &str) -> bool {
-    let trimmed = text.trim();
-    if has_ewkt_srid_prefix(text) {
+    let trimmed = text.trim_start();
+    if strip_ewkt_prefix(trimmed).is_some() {
         return true;
     }
     let keyword_len = trimmed
@@ -93,38 +93,13 @@ pub(crate) fn is_mapping_like(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(keys_attr.is_callable())
 }
 
-/// Scalar-vs-iterable classification that retains a successfully acquired
-/// iterator (no double-acquire) and propagates genuine protocol errors from
-/// ``__iter__`` / ``__getitem__``.
-pub(crate) enum ScalarOrIterator<'py> {
-    Scalar,
-    Bytes(crate::OwnedBytes),
-    GeoInterface(Bound<'py, PyAny>),
-    Iterator(Bound<'py, pyo3::types::PyIterator>),
-}
-
-/// Classify *value* as a GeoJSON scalar document (string / bytes / mapping /
-/// ``__geo_interface__``) or a retained row iterator for bulk ingestion.
-///
-/// Mapping classification uses [`is_mapping_like`] (no ``keys()`` call). When
-/// the value is not a known scalar shape, the iterator is acquired once;
-/// protocol exceptions propagate rather than being re-read as "scalar".
-pub(crate) fn classify_scalar_or_iterator<'py>(
-    value: &Bound<'py, PyAny>,
-) -> PyResult<ScalarOrIterator<'py>> {
-    if value.cast::<PyString>().is_ok() {
-        return Ok(ScalarOrIterator::Scalar);
-    }
-    if let Some(bytes) = crate::capture_bytes(value)?.bytes() {
-        return Ok(ScalarOrIterator::Bytes(bytes));
-    }
-    if is_mapping_like(value)? {
-        return Ok(ScalarOrIterator::Scalar);
-    }
-    if let Some(interface) = value.getattr_opt(pyo3::intern!(value.py(), "__geo_interface__"))? {
-        return Ok(ScalarOrIterator::GeoInterface(interface));
-    }
-    Ok(ScalarOrIterator::Iterator(value.try_iter()?))
+/// A native object must not travel back through a label-free mapping: even
+/// perfectly plausible longitude/latitude pairs may be projected coordinates.
+pub(crate) fn is_native_geometry_source(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(crate::exact_geometry(value).is_some()
+        || crate::exact_geometry_array(value).is_some()
+        || value.is_instance(super::feature_type(value.py())?)?
+        || value.is_instance(super::features_type(value.py())?)?)
 }
 
 /// Concrete containers can be snapshotted before one detached batch parse.
@@ -132,76 +107,10 @@ pub(crate) fn classify_scalar_or_iterator<'py>(
 /// consumption semantics.
 pub(crate) fn is_concrete_batch(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     use crate::py::numpy::is_numpy_ndarray;
-    if value.cast::<PyList>().is_ok() || value.cast::<PyTuple>().is_ok() {
+    if value.cast_exact::<PyList>().is_ok() || value.cast_exact::<PyTuple>().is_ok() {
         return Ok(true);
     }
     is_numpy_ndarray(value)
-}
-
-/// Materialize a recognized foreign column as native Python row values.
-///
-/// The format readers share this boundary so pandas missing markers and Arrow
-/// scalar wrappers are normalized before scalar, mapping, buffer, and iterable
-/// classification. Optional dataframe packages are never imported here.
-pub(crate) fn normalize_format_column<'py>(
-    value: &Bound<'py, PyAny>,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let py = value.py();
-    let mut kind = None;
-    let mro = value.get_type().getattr(pyo3::intern!(py, "__mro__"))?;
-    for base in mro.try_iter()? {
-        let base = base?;
-        let name_obj = base.getattr(pyo3::intern!(py, "__name__"))?;
-        let module_obj = base.getattr(pyo3::intern!(py, "__module__"))?;
-        let name = name_obj.cast::<PyString>()?.to_str()?;
-        let module = module_obj.cast::<PyString>()?.to_str()?;
-        if name == "Series" && (module == "pandas" || module == "pandas.core.series") {
-            kind = Some("pandas");
-            break;
-        }
-        if name == "Series" && module == "polars.series.series" {
-            kind = Some("polars");
-            break;
-        }
-        if module == "pyarrow.lib" && (name == "ChunkedArray" || name.ends_with("Array")) {
-            kind = Some("arrow");
-            break;
-        }
-    }
-    let Some(kind) = kind else {
-        return Ok(None);
-    };
-
-    let method = match kind {
-        "pandas" => pyo3::intern!(py, "tolist"),
-        "polars" => pyo3::intern!(py, "to_list"),
-        "arrow" => pyo3::intern!(py, "to_pylist"),
-        _ => unreachable!("the recognized column kind has one conversion method"),
-    };
-    let values = value.call_method0(method)?.cast::<PyList>()?.clone();
-    if kind != "pandas" {
-        return Ok(Some(values.into_any()));
-    }
-
-    let missing = value
-        .call_method0("isna")?
-        .call_method0("tolist")?
-        .cast::<PyList>()?
-        .clone();
-    if missing.len() != values.len() {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "pandas Series missing-value mask changed its row count",
-        ));
-    }
-    let mut rows = Vec::with_capacity(values.len());
-    for row in 0..values.len() {
-        if missing.get_item(row)?.extract::<bool>()? {
-            rows.push(py.None());
-        } else {
-            rows.push(values.get_item(row)?.unbind());
-        }
-    }
-    Ok(Some(PyList::new(py, rows)?.into_any()))
 }
 
 #[derive(Clone, Copy)]
@@ -211,8 +120,8 @@ enum JsonProjection<'a> {
     /// Geometry-shaped keys only (plus nested legacy ``crs``), so feature
     /// metadata is checked without being used to construct the geometry.
     Geometry,
-    /// In-memory geometry only: ignore foreign fields and retain defining
-    /// members (and forbidden legacy CRS declarations) for shape admission.
+    /// In-memory geometry only: retain defining members and source CRS,
+    /// without requiring Feature attributes to be representable as JSON.
     GeoInterface(&'a JsonPath<'a>),
     /// JSON data whose numeric values are not geometry coordinates. Large
     /// Python integers remain JSON numbers even when binary64 would round them.
@@ -407,10 +316,11 @@ fn py_to_json_value_mapping(
         let key_str = key.to_cow()?;
         if let JsonProjection::GeoInterface(path) = projection {
             match key_str.as_ref() {
-                "type" | "coordinates" | "geometries" => {
+                "type" | "coordinates" | "geometries" | "geometry" => {
                     let member = match key_str.as_ref() {
                         "type" => "type",
                         "coordinates" => "coordinates",
+                        "geometry" => "geometry",
                         _ => "geometries",
                     };
                     let child = path.key(member);
@@ -421,8 +331,19 @@ fn py_to_json_value_mapping(
                     )?;
                     map.insert(key_str.into_owned(), converted);
                 },
+                "crs" => {
+                    let converted = py_to_json_value_inner(
+                        &val,
+                        JsonProjection::GeoJsonFull,
+                        depth.wrapping_add(1),
+                    )
+                    .map_err(|error| {
+                        JsonValueError::Python(geo_interface_py_error(error, &path.key("crs")))
+                    })?;
+                    map.insert(key_str.into_owned(), converted);
+                },
                 // Presence is sufficient to reject these where forbidden.
-                "crs" | "geometry" | "features" | "properties" => {
+                "features" | "properties" => {
                     map.insert(key_str.into_owned(), Value::Null);
                 },
                 _ => {},
@@ -1273,24 +1194,72 @@ pub(crate) fn parse_geojson_bytes_like(value: &Bound<'_, PyAny>) -> PyResult<Opt
         .transpose()
 }
 
-fn parse_geojson_input(
-    value: &Bound<'_, PyAny>,
-    parse_mapping: impl Fn(&Bound<'_, PyAny>) -> PyResult<Value>,
-) -> PyResult<Value> {
+// A GeoDataFrame has keys(), and Features is iterable. Neither is wire data.
+fn reject_decoded_geojson_source(value: &Bound<'_, PyAny>) -> PyResult<()> {
+    if is_native_geometry_source(value)? {
+        return Err(PyTypeError::new_err(
+            "a native geometry or feature is already decoded; use it directly instead of from_geojson",
+        ));
+    }
+    super::reject_geometry_storage(value)?;
+    Ok(())
+}
+
+// A protocol object may itself be iterable. Inspect without evaluating the
+// descriptor: it can materialize a whole collection or discard CRS and M.
+pub(crate) fn has_geo_interface(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    static GETATTR_STATIC: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let py = value.py();
+    let interface = GETATTR_STATIC
+        .import(py, "inspect", "getattr_static")?
+        .call1((value, pyo3::intern!(py, "__geo_interface__"), py.None()))?;
+    Ok(!interface.is_none())
+}
+
+fn reject_geojson_provider(value: &Bound<'_, PyAny>) -> PyResult<()> {
+    if has_geo_interface(value)? {
+        return Err(PyTypeError::new_err(
+            "from_geojson expects GeoJSON text, bytes or a mapping; use gometry.from_geo_interface for one external geometry or gometry.require for Shapely geometries",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn geojson_mapping<'py>(
+    value: &Bound<'py, PyAny>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    if value.cast_exact::<PyDict>().is_ok() {
+        return mapping_as_dict(value);
+    }
+    if value.cast_exact::<PyList>().is_ok() || value.cast_exact::<PyTuple>().is_ok() {
+        return Ok(None);
+    }
+    reject_decoded_geojson_source(value)?;
+    // Real mappings (including keys-only ducks) take precedence over a
+    // coincidental protocol descriptor. Enumerate keys only once.
+    let mapping = mapping_as_dict(value)?;
+    if mapping.is_none() {
+        reject_geojson_provider(value)?;
+    }
+    Ok(mapping)
+}
+
+pub(crate) fn check_geojson_feature_sequence(value: &Bound<'_, PyAny>) -> PyResult<()> {
+    if value.cast_exact::<PyList>().is_ok() || value.cast_exact::<PyTuple>().is_ok() {
+        return Ok(());
+    }
+    reject_decoded_geojson_source(value)?;
+    reject_geojson_provider(value)
+}
+
+pub(crate) fn parse_geojson_geometry_value(value: &Bound<'_, PyAny>) -> PyResult<Value> {
     if let Ok(text) = value.cast::<PyString>() {
         return Ok(parse_json_text(text.to_cow()?.as_ref())?);
     }
     if let Some(parsed) = parse_geojson_bytes_like(value)? {
         return Ok(parsed);
     }
-    if let Some(interface) = value.getattr_opt(pyo3::intern!(value.py(), "__geo_interface__"))? {
-        return parse_mapping(&interface);
-    }
-    parse_mapping(value)
-}
-
-pub(crate) fn parse_geojson_geometry_mapping(value: &Bound<'_, PyAny>) -> PyResult<Value> {
-    if let Some(dict) = mapping_as_dict(value)? {
+    if let Some(dict) = geojson_mapping(value)? {
         return py_to_json_value_mapping(&dict, JsonProjection::Geometry, 0)
             .map_err(JsonValueError::into_geojson_py_err);
     }
@@ -1298,10 +1267,6 @@ pub(crate) fn parse_geojson_geometry_mapping(value: &Bound<'_, PyAny>) -> PyResu
         .call1((value,))?
         .extract::<String>()?;
     Ok(parse_json_text(&text)?)
-}
-
-pub(crate) fn parse_geojson_geometry_value(value: &Bound<'_, PyAny>) -> PyResult<Value> {
-    parse_geojson_input(value, parse_geojson_geometry_mapping)
 }
 
 pub(crate) fn json_dumps(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {

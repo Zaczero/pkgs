@@ -673,62 +673,179 @@ def test_schema_release_poison_after_owned_admission() -> None:
     assert decoded[0].to_wkt() == 'POINT (1 2)'
 
 
-def test_zero_row_array_release_poison_via_stream() -> None:
-    """Zero-row stream batches still release the array shell after owned admit.
-
-    An empty WKB batch is admitted through the normal owned path (no raw
-    bypass). The array release callback must fire before ``from_arrow`` returns.
-    """
-    import ctypes
-
+def test_zero_row_array_releases_the_live_shell() -> None:
     empty = pa.array([], type=pa.binary())
-    schema = pa.schema([pa.field('geometry', empty.type)])
-    batch = pa.RecordBatch.from_arrays([empty], schema=schema)
-    reader = pa.RecordBatchReader.from_batches(schema, [batch])
-    stream_capsule = reader.__arrow_c_stream__()
+    provider, observations = _poison_on_array_release(
+        *empty.__arrow_c_array__(), lambda: None
+    )
+    assert len(arrow_geometries(provider)) == 0
+    assert observations == [True, True]
 
-    # Stream path: release is on each batch array. Build a poisonable single
-    # empty binary capsule array path as well (same owned admit).
-    schema_c, array_c = empty.__arrow_c_array__()
-    flag = [False]
-    PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
-    PyCapsule_GetPointer.restype = ctypes.c_void_p
-    PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
-    arr_ptr = PyCapsule_GetPointer(array_c, b'arrow_array')
-    assert arr_ptr
 
-    class ArrowArray(ctypes.Structure):
-        _fields_ = [
-            ('length', ctypes.c_int64),
-            ('null_count', ctypes.c_int64),
-            ('offset', ctypes.c_int64),
-            ('n_buffers', ctypes.c_int64),
-            ('n_children', ctypes.c_int64),
-            ('buffers', ctypes.c_void_p),
-            ('children', ctypes.c_void_p),
-            ('dictionary', ctypes.c_void_p),
-            ('release', ctypes.c_void_p),
-            ('private_data', ctypes.c_void_p),
-        ]
+@pytest.mark.parametrize(
+    'case',
+    [
+        'success',
+        'unknown',
+        'cancel',
+        'bitmap',
+        'descriptor',
+        'dictionary',
+        'eio',
+        'enomem',
+    ],
+)
+def test_geometry_column_stream_ownership(case: str) -> None:
+    """A column callback transfers a live array even for empty/error returns."""
+    import errno
 
-    arr = ArrowArray.from_address(arr_ptr)
-    original_release = arr.release
-    assert original_release
-    RELEASE_T = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+    from tests.test_buffer_admission import _f5_arrow_c_structs
 
-    @RELEASE_T
-    def wrapped_release(ptr: int) -> None:
-        flag[0] = True
-        RELEASE_T(original_release)(ptr)
+    ctypes, Schema, Array, Stream = _f5_arrow_c_structs()
+    pointer = ctypes.c_void_p
+    release = ctypes.CFUNCTYPE(None, pointer)
+    get = ctypes.CFUNCTYPE(ctypes.c_int, pointer, pointer)
+    events: list[str] = []
+    point = struct.pack('<BIIdd', 1, 0x20000001, 42, 1.0, 2.0)
+    # Selected offset=1: zero prefix/padding bits are outside the visible row.
+    bitmap = ctypes.c_ubyte(0 if case in {'bitmap', 'descriptor', 'unknown'} else 2)
+    size = ctypes.c_int64(len(point))
+    length = -1 if case in {'descriptor', 'unknown'} else len(point)
+    views = ctypes.create_string_buffer(
+        bytes(16) + struct.pack('<i4sii', length, point[:4], 0, 0)
+    )
+    payload = ctypes.create_string_buffer(point)
+    buffers = (pointer * 4)(
+        ctypes.addressof(bitmap),
+        ctypes.addressof(views),
+        ctypes.addressof(payload),
+        ctypes.addressof(size),
+    )
+    diagnostic = ctypes.create_string_buffer(b'column producer failed')
+    status = {'eio': errno.EIO, 'enomem': errno.ENOMEM}.get(case, 0)
 
-    wrapped_release._keep = (wrapped_release, original_release)  # type: ignore[attr-defined]
-    arr.release = ctypes.cast(wrapped_release, ctypes.c_void_p)
+    @release
+    def release_schema(address: int) -> None:
+        events.append('schema')
+        Schema.from_address(address).release = None
+
+    @release
+    def release_array(address: int) -> None:
+        array = Array.from_address(address)
+        array.release = None
+        if array.length:
+            # The producer may reuse its storage immediately on release.
+            ctypes.memset(payload, 0, len(point))
+            events.append('array')
+        else:
+            events.append('empty')
+
+    @release
+    def release_stream(address: int) -> None:
+        events.append('stream')
+        Stream.from_address(address).release = None
+
+    @get
+    def get_schema(_stream: int, output: int) -> int:
+        schema = Schema.from_address(output)
+        schema.format = b'vz'
+        schema.flags = 2
+        schema.release = ctypes.cast(release_schema, pointer)
+        return 0
+
+    dictionary = Array(n_buffers=4, buffers=ctypes.addressof(buffers))
+    batches = iter((0, 1))
+
+    @get
+    def get_next(_stream: int, output: int) -> int:
+        events.append('next')
+        length = next(batches, None)
+        if length is None:
+            return 0
+        array = Array.from_address(output)
+        array.length = length
+        array.offset = length
+        array.null_count = -1 if case == 'unknown' else 0
+        array.n_buffers = 4
+        array.buffers = ctypes.addressof(buffers)
+        array.release = ctypes.cast(release_array, pointer)
+        if length and case == 'dictionary':
+            array.dictionary = ctypes.addressof(dictionary)
+        return status if length else 0
+
+    @ctypes.CFUNCTYPE(pointer, pointer)
+    def last_error(_stream: int) -> int:
+        events.append('diagnostic')
+        return ctypes.addressof(diagnostic)
+
+    stream = Stream(
+        *(
+            ctypes.cast(fn, pointer)
+            for fn in (get_schema, get_next, last_error, release_stream)
+        )
+    )
+    new = ctypes.PYFUNCTYPE(ctypes.py_object, pointer, ctypes.c_char_p, pointer)((
+        'PyCapsule_New',
+        ctypes.pythonapi,
+    ))
+    capsule = new(ctypes.addressof(stream), b'arrow_array_stream', None)
 
     class Provider:
-        def __arrow_c_array__(self, requested_schema=None):
-            return schema_c, array_c
+        # Hold all backing allocations and callbacks, including those whose
+        # addresses were assigned to the stream as integers, through release.
+        keep = (
+            stream,
+            get_schema,
+            get_next,
+            last_error,
+            release_stream,
+            bitmap,
+            size,
+            views,
+            payload,
+            buffers,
+            dictionary,
+        )
 
-    Provider._keep = (wrapped_release, schema_c, array_c, stream_capsule)  # type: ignore[attr-defined]
-    decoded = arrow_geometries(Provider())
-    assert flag[0] is True, 'zero-row array release must run before from_arrow returns'
-    assert len(decoded) == 0
+        def __arrow_c_stream__(self, requested_schema=None):
+            return capsule
+
+    class Catalog(dict[int, int]):
+        def __getitem__(self, key: int) -> int:
+            events.append('lookup')
+            with pytest.raises(TypeError, match='already released'):
+                gm.from_arrow(Provider())
+            if case == 'cancel':
+                raise KeyboardInterrupt
+            return super().__getitem__(key)
+
+    def read():
+        return arrow_geometries(Provider(), srids=Catalog({42: 4326}))
+
+    expected = ['schema', 'next', 'empty', 'next']
+    if status:
+        with pytest.raises(
+            MemoryError if case == 'enomem' else OSError, match='column producer failed'
+        ):
+            read()
+        expected.append('diagnostic')
+    elif case in {'bitmap', 'descriptor'}:
+        with pytest.raises(gm.ParseError, match=r'null_count.*validity bitmap'):
+            read()
+    elif case == 'dictionary':
+        with pytest.raises(TypeError, match='unexpected Arrow dictionary'):
+            read()
+    elif case == 'unknown':
+        assert read().to_wkt() == [None]
+    elif case == 'cancel':
+        with pytest.raises(KeyboardInterrupt):
+            read()
+    else:
+        assert read().to_wkt() == ['POINT (1 2)']
+    expected.append('array')
+    if case in {'success', 'cancel'}:
+        expected.append('lookup')
+    if case in {'success', 'unknown'}:
+        expected.append('next')
+    assert events == [*expected, 'stream']
+    assert not stream.release

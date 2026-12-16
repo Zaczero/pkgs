@@ -29,18 +29,28 @@ extension array. The Series and gometry array share immutable geometry storage,
 so `gm.from_pandas()` returns that native column without a WKB round trip.
 
 `from_pandas()` also imports ordinary object Series whose rows are Geometry
-objects, WKB buffers, GeoJSON mappings, or objects exposing
+objects, WKB buffers, [literal geometry mappings](text-formats.md#__geo_interface__), or objects exposing
 `__geo_interface__`. That path constructs geometry rows rather than sharing
 the Series' storage. `None`, `pd.NA`, and pandas-recognized missing values
-become missing geometry rows; empty geometries remain values. Use
-`from_geopandas()` for a GeoSeries so its CRS metadata is retained.
+become missing geometry rows; empty geometries remain values. Pass a
+GeoSeries directly to `gm.from_pandas` or `gm.GeometryArray` to keep its CRS.
+The same applies to a pandas Series or Index backed by a GeoPandas geometry
+array. `list(series)` and `frame.iterfeatures()` lose the column CRS before
+gometry sees the rows. To keep frame attributes, use `gm.from_geopandas(frame)`.
 
-A pandas Series backed by `pd.ArrowDtype` can also carry a GeoArrow extension
-column. `from_pandas()` passes that Arrow column directly to
-[`from_arrow`][gometry.from_arrow], preserving chunks, nulls, dimensions, CRS,
-and coordinate epoch without converting rows to Python dictionaries. This path
-requires `pyarrow` (`gometry[arrow]`); unrelated Arrow dtypes are rejected as
-non-geometry input.
+A GeoArrow column can arrive as a PyArrow array or as a pandas Series, Index
+or extension array backed by `pd.ArrowDtype`. `gm.GeometryArray`, `gm.require`
+and `gm.SpatialIndex` read its **declared** Space, even for an empty or
+all-missing column. `space=` checks that Space; it doesn't relabel a decoded
+column. `gm.from_pandas(series)` uses [`from_arrow`][gometry.from_arrow]
+for Arrow storage, preserving nulls, dimensions, CRS, edge model and
+coordinate epoch. This requires `pyarrow` (`gometry[arrow]`).
+
+Use `gm.from_wkb` for **plain** binary columns, not `geoarrow.wkb` storage.
+Even if two columns contain identical bytes, the extension can declare that
+the path from 170° to −170° is a short arc across the date line, not a
+straight line across the map. `Features.from_columns` keeps a declared
+geometry attribute as geometry and an ordinary binary attribute as bytes.
 
 ```python exec="on" source="block" result="text"
 import pandas as pd
@@ -132,7 +142,7 @@ areas = geometry.area
 
 print("storage:", series.dtype)
 print("rows:", series.len())
-print("areas:", areas.tolist())
+print("areas (m²):", areas.round(2).tolist())
 ```
 
 An automatic EWKB SRID preserves an explicit EPSG code or a recognized wire
@@ -159,6 +169,13 @@ GeoDataFrame to aligned `Features`. Geometry conversion uses vectorized WKB.
 features. Export requires Planar Space because GeoPandas uses Shapely's planar
 geometry model; convert non-Planar geometries explicitly before exporting.
 
+### Assign geometry to the right rows
+
+Gometry keeps row **order**, not pandas index labels. When you assign a Series,
+pandas matches **labels**. After a sort, the default `RangeIndex` can silently
+put one row's geometry on another row. Pass `index=frame.index` to label the
+result in the current order, or assign `.array` to use positions directly.
+
 ```python exec="on" source="block" result="text"
 import geopandas as gpd
 import gometry as gm
@@ -166,12 +183,34 @@ import gometry as gm
 frame = gpd.GeoDataFrame(
     {"fid": [0, 7], "name": ["A", "B"]},
     geometry=gpd.points_from_xy([21.0, 22.0], [52.0, 52.5], crs=4326),
-)
+).sort_values("name", ascending=False)
+values = gm.from_geopandas(frame.geometry)
+frame["site"] = values.to_geopandas(index=frame.index, name="site")
+assert frame["site"].equals(frame.geometry)
+
+# Equivalent positional assignment when the row order hasn't changed:
+frame["site"] = values.to_geopandas().array
+print(frame["name"].tolist(), frame["site"].x.tolist())
+
 features = gm.from_geopandas(frame, id_column="fid")
-back = gm.to_geopandas(features)
+rows = [1, 0]
+back = gm.to_geopandas(features[rows], index=frame.index.take(rows))
 print(type(back).__name__, len(back), back.crs)
 print(list(gm.from_geopandas(back).ids))
 ```
+
+If you select or reorder rows, select the same labels in the same order.
+`index=` supplies one label per result row; it never rearranges values. Both
+`to_pandas()` and `to_geopandas()` accept it on arrays and features. Only
+arrays take a Series `name=`. Feature tables retain their column names by
+default. Override `geometry=` or `id_column=` on export to avoid a collision
+with a property name.
+
+Pass a pandas `Index` (including `MultiIndex`) to preserve its dtype, levels
+and names. A `range` gives a `RangeIndex`. Other label sequences give an
+object index: each tuple is one label, and a fractional or missing label
+won't round large integer IDs to floats. If the source already rounded the
+IDs, exporting cannot recover them.
 
 The ID role is recorded in `GeoDataFrame.attrs["gometry:feature_id"]`; a
 dataframe operation that drops `attrs` also drops that hint. Supply `id_column`
@@ -181,11 +220,24 @@ the feature ID. Missing pandas IDs (including `NaN`) become `None`. Nonmissing
 IDs must be strings or finite numbers, not timestamps. Sparse properties become
 nullable dataframe columns.
 
+!!! warning "Moving a GeoPandas overlay? Choose the repair policy first"
+    GeoPandas `overlay` repairs invalid polygon inputs by default. Don't
+    assume that converting the inputs and running an intersection makes the
+    same choice. In the Chicago groceries example, an invalid Norwood Park
+    boundary changed the unserved area by about 0.51 km² even though the
+    intersection counts matched. To retain an existing policy, repair before
+    conversion and use those same boundaries for area totals. Otherwise
+    [choose a repair method](../guide/validation.md#fixing-repair) and check
+    the resulting footprint against the intended boundary.
+
 This boundary copies. Use the pandas extension path when native shared geometry
 storage is the goal. GeoPandas preserves CRS metadata, but not coordinate epoch.
 It does not represent Chart or Spherical curves or selected global regions, so
 `to_geopandas()` rejects non-Planar Space rather than silently changing their
-meaning.
+meaning. Preserving M requires Shapely 2.1 or later with GEOS 3.12 or later.
+GEOS infers the axes of multipart geometries and collections from their members,
+so export rejects values such as `MULTIPOINT Z EMPTY` with no members, even
+inside another collection. Use `to_wkb()` to keep their declared axes.
 
 For interactive maps, pass the aligned snapshot directly to `gm.explore(features)`.
 Its selected properties and IDs travel with the geometry into lonboard; no
@@ -202,11 +254,86 @@ the property column uses an object dtype. Polars uses an integer dtype when
 all values fit in a single supported integer type. Object columns can also
 retain NumPy temporal values or extended-precision floats without narrowing.
 
-When passing a pandas nullable column to `Features.from_columns`, `with_columns`,
-or `with_ids`, pandas `NA` and `NaT` become `None`. Float NaN remains a float
-for properties supplied through these constructors; nonfinite numeric feature
-IDs are not allowed. The Arrow and GeoParquet destinations have their own
+When a numeric property has missing rows, `to_pandas()` and `to_geopandas()`
+use nullable numbers where possible. For example, `[0.5, None, float("nan")]`
+retains one missing value and one floating-point NaN through a GeoDataFrame
+round trip. `dropna()` removes only the missing row. Arrow integer and
+floating-point columns use their own validity mask, including after selection.
+If a third-party column has already converted `None` to a float
+NaN, Gometry cannot recover that distinction. Use a nullable dtype or keep
+the original values. IDs have a separate [missing-value policy](#geopandas-interchange).
+
+For a Python property mixing integers and floats, Polars uses `Float64` if
+the integers are exactly representable and `Object` otherwise, regardless of
+row order. `Decimal` mixed with other numbers uses `Object`, as do text mixed
+with bytes, booleans mixed with numbers, dates mixed with datetimes, naive
+mixed with aware datetimes, and timezone-aware times of day. Aware datetimes
+with different offsets keep their instants but share a column timezone.
+`Object` also keeps nonfinite decimals, decimals that need more than 38 digits
+at a common scale, and Python `timedelta` values outside the signed 64-bit
+microsecond range. If a nested field needs the object fallback, including
+decimals with different scales, the whole property uses `Object`.
+
+`Features.from_columns`, `with_columns`, `with_ids`, and `from_geopandas`
+read pandas columns by position. Pass the column itself: iterating a string
+or categorical column first can turn missing labels into floating-point NaNs.
+Gometry reads missing labels, `NA`, and `NaT` as `None`. It looks up
+categories in their original dtype, so adjacent large integer IDs stay
+distinct and Arrow time values keep their nanoseconds. An ordinary float
+NaN remains a float in a property. Numeric feature IDs must be finite.
+Arrow and GeoParquet have
 [exact property type limits](arrow.md#exact-property-values).
+
+Gometry reads timezone-aware pandas datetime columns as Python
+datetimes when every instant is exact to the microsecond. Use `zoneinfo.ZoneInfo`
+or a fixed `datetime.timezone` offset in whole seconds. A fixed offset with
+fractional seconds stays in an object column on export to avoid rounding.
+For finer timestamp precision, use a typed Arrow column, not individual pandas
+timestamps. A pandas `ArrowDtype` column already carries its Arrow storage;
+Gometry uses it directly, including for nested fields.
+
+Pass a Polars `Series` directly, for example
+`features.with_columns({'observed': frame['observed']})`. Iterating it first
+can truncate nanoseconds to microseconds. Gometry keeps the time unit, time
+zone and nulls, including in structs and lists, without requiring PyArrow.
+Categorical values become labels. A nested `Null` field uses all-null text
+storage, keeping a missing list distinct from an empty list or a list of
+nulls. `Object` values follow the Python property rules.
+Pass 128-bit integers and temporal values in separate
+columns rather than fields of the same struct.
+
+### Keep Arrow properties in a GeoDataFrame
+
+`to_pandas()` and `to_geopandas()` keep [Arrow temporal values](arrow.md#feature-tables)
+as exact `ArrowValue` objects. For column operations or another Arrow writer,
+avoid Python objects entirely. With PyArrow installed, pass the **Planar**
+table to GeoPandas and select pandas' Arrow-backed dtypes:
+
+```python exec="on" source="block" result="text"
+import geopandas as gpd
+import gometry as gm
+import pandas as pd
+import pyarrow as pa
+
+samples = gm.Features.from_columns(
+    gm.points([13, 14, 15], [52, 53, 54], space=gm.Space(crs=4326)),
+    columns={"at": pa.array([1, None, 2], type=pa.timestamp("ns", tz="UTC"))},
+    ids=[100, 101, 102],
+)
+frame = gpd.GeoDataFrame.from_arrow(
+    samples.to_arrow(id_column="fid"),
+    to_pandas_kwargs={"types_mapper": pd.ArrowDtype},
+)
+print(frame["at"].astype("int64[pyarrow]").to_list())
+selected = gm.from_geopandas(frame.iloc[::-1], id_column="fid")
+print(list(selected.ids))
+```
+
+The column retains its unit and validity even when every selected row is
+null. Work on the column: extracting individual pandas scalars can truncate
+times of day or return `NaT` for a valid timestamp. Specify the ID role on
+reimport because third-party operations need not preserve it. For storage
+alone, use `samples.to_geoparquet(path)` directly.
 
 ## Import behavior
 

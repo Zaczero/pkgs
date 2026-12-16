@@ -20,6 +20,7 @@ use pyo3::{create_exception, ffi};
 
 use crate::error::{BatchError, Error, ErrorKind, ResourceError};
 use crate::geometry::GeometryErrorKind as G;
+use crate::py::support::add_array_row_note;
 use crate::{Crs, ValidationIssue};
 
 impl From<BatchError> for PyErr {
@@ -34,15 +35,11 @@ impl From<BatchError> for PyErr {
                     ErrorKind::Geometry(G::PrecisionIncompatible { .. })
                 );
                 let err = Self::from(error);
-                Python::attach(|py| {
-                    if !has_address
-                        && (err.is_instance_of::<GeometryError>(py)
-                            || err.is_instance_of::<GeometryTypeError>(py))
-                    {
-                        drop(err.value(py).setattr("row", row));
-                    }
-                });
-                crate::note_array_row(err, row)
+                if has_address {
+                    add_array_row_note(err, row)
+                } else {
+                    crate::note_array_row(err, row)
+                }
             },
         }
     }
@@ -232,6 +229,13 @@ pub(crate) fn float_parameter_error(message: impl Into<String>, param: &str, val
     with_attrs(GeometryError::new_err(message.into()), &[
         ("param", Attr::Str(param)),
         ("value", Attr::Float(value)),
+    ])
+}
+
+pub(crate) fn model_mismatch_error(message: String, operation: &str) -> PyErr {
+    with_attrs(GeometryError::new_err(message), &[
+        ("code", Attr::Str("model_mismatch")),
+        ("operation", Attr::Str(operation)),
     ])
 }
 
@@ -507,12 +511,7 @@ impl Error {
                         ("group", Attr::OptionalCount(group)),
                     ])
                 },
-                G::ModelMismatch { operation, .. } => {
-                    with_attrs(GeometryError::new_err(message), &[
-                        ("code", Attr::Str("model_mismatch")),
-                        ("operation", Attr::Str(operation)),
-                    ])
-                },
+                G::ModelMismatch { operation, .. } => model_mismatch_error(message, operation),
                 // Wrong geometry kind for the operation → GeometryTypeError
                 // (a TypeError subclass — you handed the operation a geometry
                 // of the wrong type).

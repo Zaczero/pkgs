@@ -943,6 +943,75 @@ def test_from_arrow_wkb_rejects_ewkb_srid_conflicting_with_extension_crs() -> No
         arrow_geometries(arrow)
 
 
+@pytest.mark.parametrize('storage', ['binary', 'large_binary', 'binary_view'])
+def test_from_arrow_admits_ewkb_frame_before_parsing_later_rows(storage: str) -> None:
+    if not hasattr(pa, storage):
+        pytest.skip(f'pyarrow {storage} unavailable')
+    unknown = struct.pack('<BIIdd', 1, 0x20000001, 999998, 1.0, 2.0)
+    column = pa.array([None, unknown, b'bad'], type=getattr(pa, storage)())
+    with pytest.raises(gm.CRSError, match='999998') as error:
+        gm.from_arrow(column)
+    assert error.value.row == 1
+    assert error.value.__notes__ == ['while processing array element 1']
+
+
+def _geoarrow_ewkb(rows: list[bytes | None], crs: int | None = None) -> Any:
+    ext = gm.Point(1, 2, space=gm.Space(crs=crs)).to_arrow(encoding='wkb').type
+    return pa.ExtensionArray.from_storage(ext, pa.array(rows, pa.binary()))
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_geoarrow_ewkb_namespace_is_shared_across_chunks(stream: bool) -> None:
+    calls: list[int] = []
+
+    class Namespace(dict[int, int]):
+        def __getitem__(self, key: int) -> int:
+            calls.append(key)
+            return super().__getitem__(key)
+
+    first = struct.pack('<BIIdd', 1, 0x20000001, 1, 1.0, 2.0)
+    second = struct.pack('<BIIdd', 1, 0x20000001, 2, 1.0, 2.0)
+    rows = _geoarrow_ewkb([None, first, first, None, second, b'bad'])
+    chunks = pa.chunked_array([rows.slice(0, 2), rows.slice(2, 3), rows.slice(5)])
+    source = _StreamOnly(chunks) if stream else chunks
+    with pytest.raises(gm.CRSMismatchError) as conflict:
+        gm.from_arrow(source, srids=Namespace({1: 4326, 2: 3857}))
+    assert conflict.value.row == 4
+    assert conflict.value.__notes__ == ['while processing array element 4']
+    assert calls == [1, 2]
+
+    calls.clear()
+    valid = chunks.slice(0, 5)
+    result = arrow_geometries(
+        _StreamOnly(valid) if stream else valid, srids=Namespace({1: 4326, 2: 4326})
+    )
+    assert result.crs == gm.CRS(4326)
+    assert calls == [1, 2]
+
+
+def test_geoarrow_ewkb_checks_complete_space_and_metadata_before_later_errors() -> None:
+    ewkb = gm.Point(1, 2, space=gm.Space(crs=4326)).to_wkb(srid='auto')
+    with pytest.raises(gm.CRSMismatchError) as conflict:
+        gm.from_arrow(_geoarrow_ewkb([None, ewkb, b'bad']), space=gm.Space())
+    assert conflict.value.row == 1
+    with pytest.raises(gm.CRSMismatchError, match='GeoArrow CRS') as metadata:
+        gm.from_arrow(_geoarrow_ewkb([ewkb, b'bad'], crs=3857), crs=4326, srids={})
+    assert metadata.value.row is None
+
+
+@pytest.mark.parametrize('model', ['chart', 'spherical'])
+def test_from_arrow_wkb_rejects_planar_only_kind_on_its_own_row(model: str) -> None:
+    for text in (
+        'CIRCULARSTRING EMPTY',
+        'GEOMETRYCOLLECTION (CIRCULARSTRING (1 0,0 1,-1 0))',
+    ):
+        data = pa.array([None, gm.from_wkt(text).to_wkb(), b'bad'])
+        with pytest.raises(gm.InvalidGeometryError, match='planar Space') as error:
+            arrow_geometries(data, crs=4326, model=model)
+        assert error.value.row == 1
+        assert error.value.__notes__ == ['while processing array element 1']
+
+
 def test_geoarrow_wkb_roundtrip_for_scalar_and_array() -> None:
     point = gm.Point(1, 2, space=gm.Space(crs=4326))
     values = gm.GeometryArray([point, gm.box(0, 0, 1, 1, space=gm.Space(crs=4326))])
@@ -1054,6 +1123,340 @@ def test_from_arrow_selects_geographic_ring_interior() -> None:
     streamed = gm.from_arrow(StreamOnly(), model='spherical', interior='smaller')
     assert streamed.geometries.space == space
     assert gm.equals(streamed.geometries[0], polygon)
+
+
+@pytest.mark.parametrize('c_stream', [False, True])
+@pytest.mark.parametrize('tagged_first', [False, True])
+def test_from_arrow_batches_needs_declared_crs_to_mix_plain_and_ewkb(
+    c_stream: bool,
+    tagged_first: bool,
+) -> None:
+    plain = gm.Point(1, 2).to_wkb()
+    tagged = gm.Point(3, 4, space=gm.Space(crs=4326)).to_wkb(srid='auto')
+    values = [tagged, plain] if tagged_first else [plain, tagged]
+    table = pa.table({'geometry': values})
+
+    def source():
+        reader = table.to_reader(max_chunksize=1)
+        return _StreamOnly(reader) if c_stream else reader
+
+    with pytest.raises(gm.CRSMismatchError):
+        gm.from_arrow(source())
+    batches = gm.from_arrow_batches(source())
+    first = next(batches)
+    with pytest.raises(gm.CRSMismatchError):
+        next(batches)
+    assert first.geometries.crs == (gm.CRS(4326) if tagged_first else None)
+    declared = list(gm.from_arrow_batches(source(), crs=4326))
+    assert [batch.geometries.crs for batch in declared] == [gm.CRS(4326)] * 2
+
+
+@pytest.mark.parametrize('c_stream', [False, True])
+def test_from_arrow_batches_reuses_namespace_and_space_across_missing_rows(
+    c_stream: bool,
+) -> None:
+    seen = []
+
+    class Namespace(dict[int, int]):
+        def __getitem__(self, key: int) -> int:
+            seen.append(key)
+            return super().__getitem__(key)
+
+    point = gm.Point(1, 2)
+    a = point.to_wkb(srid=41)
+    b = point.to_wkb(srid=42)
+    table = pa.table({'geometry': [a, None, a, b, point.to_wkb(srid=43)]})
+    reader = table.to_reader(max_chunksize=1)
+    batches = gm.from_arrow_batches(
+        _StreamOnly(reader) if c_stream else reader,
+        model='chart',
+        srids=Namespace({41: 4326, 42: 4326}),
+    )
+    space = gm.Space(crs=4326, model='chart')
+    for value in (a, None, a, b):
+        column = next(batches).geometries
+        assert column.space == space
+        assert (column[0] is None) == (value is None)
+    with pytest.raises(gm.CRSError):
+        next(batches)
+    assert seen == [41, 42, 43]
+
+
+@pytest.mark.parametrize('c_stream', [False, True])
+@pytest.mark.parametrize('leading_null', [False, True])
+def test_from_arrow_batches_retains_secondary_frame_independently(
+    c_stream: bool,
+    leading_null: bool,
+) -> None:
+    point = gm.Point(1, 2)
+    schema = pa.schema([
+        ('geometry', pa.binary()),
+        pa.field(
+            'other', pa.binary(), metadata={b'ARROW:extension:name': b'geoarrow.wkb'}
+        ),
+        ('opaque', pa.binary()),
+    ])
+    other = [None if leading_null else point.to_wkb(srid=4326), point.to_wkb(srid=3857)]
+    table = pa.Table.from_arrays(
+        [[point.to_wkb()] * 2, other, [b'opaque'] * 2], schema=schema
+    )
+    reader = table.to_reader(max_chunksize=1)
+    batches = gm.from_arrow_batches(
+        _StreamOnly(reader) if c_stream else reader,
+        geometry='geometry',
+        crs=3857,
+    )
+    first = next(batches)
+    with pytest.raises(gm.CRSMismatchError):
+        next(batches)
+    assert first.geometries.crs == gm.CRS(3857)
+    assert first.column('opaque')[0] == b'opaque'
+    secondary = first.column('other')[0]
+    if leading_null:
+        assert secondary is None
+    else:
+        assert secondary.crs == gm.CRS(4326)
+
+
+@pytest.mark.parametrize('c_stream', [False, True])
+def test_from_arrow_batches_struct_field_is_not_a_nested_table(c_stream: bool) -> None:
+    def source(column):
+        reader = pa.table({'geometry': column}).to_reader()
+        return _StreamOnly(reader) if c_stream else reader
+
+    nested = pa.StructArray.from_arrays(
+        [pa.array([gm.Point(1, 2).to_wkb()])], names=['geometry']
+    )
+    with pytest.raises(TypeError):
+        next(gm.from_arrow_batches(source(nested)))
+    with pytest.raises(TypeError):
+        gm.from_arrow(source(nested))
+    points = gm.points([1.0], [2.0], space=gm.Space(crs=3857)).to_arrow()
+    result = next(gm.from_arrow_batches(source(points)))
+    assert result.geometries.crs == gm.CRS(3857)
+    assert result.geometries.to_wkt() == ['POINT (1 2)']
+
+
+@pytest.mark.parametrize('reader_crs', [None, '', 'EPSG:4326'])
+def test_from_arrow_batches_reconciles_reader_and_batch_declarations(
+    reader_crs: str | None,
+) -> None:
+    def batch(crs):
+        metadata = None
+        if crs is not None:
+            metadata = {
+                b'ARROW:extension:name': b'geoarrow.wkb',
+                b'ARROW:extension:metadata': _json.dumps(
+                    {'crs': crs} if crs else {}
+                ).encode(),
+            }
+        field = pa.field('geometry', pa.binary(), metadata=metadata)
+        return pa.record_batch([[gm.Point(1, 2).to_wkb()]], schema=pa.schema([field]))
+
+    records = [
+        batch('EPSG:4326'),
+        batch(None),
+        batch(''),
+        batch('urn:ogc:def:crs:EPSG::4326'),
+        batch('EPSG:3857'),
+    ]
+
+    def source():
+        return pa.RecordBatchReader.from_batches(batch(reader_crs).schema, records)
+
+    with pytest.raises(gm.CRSMismatchError):
+        gm.from_arrow(source())
+    batches = gm.from_arrow_batches(source())
+    for _ in range(4):
+        assert next(batches).geometries.crs == gm.CRS(4326)
+    with pytest.raises(gm.CRSMismatchError):
+        next(batches)
+
+
+def test_from_arrow_batches_rejects_late_geometry_role_for_binary_property() -> None:
+    first = pa.record_batch({'geometry': [gm.Point(1, 2).to_wkb()], 'other': [b'raw']})
+    field = pa.field(
+        'other', pa.binary(), metadata={b'ARROW:extension:name': b'geoarrow.wkb'}
+    )
+    second = pa.record_batch(
+        [first.column(0), first.column(0)], schema=first.schema.set(1, field)
+    )
+    reader = pa.RecordBatchReader.from_batches(first.schema, [first, second])
+    batches = gm.from_arrow_batches(reader, geometry='geometry')
+    assert next(batches).column('other')[0] == b'raw'
+    with pytest.raises(gm.ParseError, match='other'):
+        next(batches)
+
+
+@pytest.mark.parametrize('c_stream', [False, True])
+@pytest.mark.parametrize('invalid_wkb', [False, True])
+def test_eager_arrow_reader_stops_on_decisive_geometry_error(
+    c_stream: bool,
+    invalid_wkb: bool,
+) -> None:
+    point = gm.Point(1, 2)
+    schema = pa.schema([('geometry', pa.binary())])
+    seen = []
+
+    def source():
+        yield pa.record_batch([[None, point.to_wkb(srid=4326)]], schema=schema)
+        seen.append('second')
+        value = b'bad' if invalid_wkb else point.to_wkb()
+        yield pa.record_batch([[value]], schema=schema)
+        seen.append('tail')
+        raise RuntimeError('unreachable')
+
+    reader = pa.RecordBatchReader.from_batches(schema, source())
+    with pytest.raises(gm.ParseError if invalid_wkb else gm.CRSMismatchError) as exc:
+        gm.from_arrow(_StreamOnly(reader) if c_stream else reader)
+    assert seen == ['second']
+    assert exc.value.row == 2
+
+
+@pytest.mark.parametrize('c_stream', [False, True])
+def test_eager_arrow_reader_snapshots_before_producer_reuses_storage(
+    c_stream: bool,
+) -> None:
+    ids = np.array([4], dtype=np.int64)
+    ranks = np.array([1], dtype=np.int16)
+    labels = np.array([7], dtype=np.int32)
+    categories = pa.DictionaryArray.from_arrays(pa.array([0]), pa.array(labels))
+    values = bytearray(gm.Point(1, 2).to_wkb())
+    points = pa.Array.from_buffers(
+        pa.binary(),
+        1,
+        [
+            None,
+            pa.py_buffer(np.array([0, len(values)], dtype=np.int32)),
+            pa.py_buffer(values),
+        ],
+    )
+    batch = pa.record_batch({
+        'geometry': points,
+        'id': ids,
+        'rank': ranks,
+        'label': categories,
+    })
+
+    def source():
+        yield batch
+        ids[0] = 5
+        ranks[0] = 2
+        labels[0] = 8
+        values[:] = gm.Point(3, 4).to_wkb()
+        yield batch
+
+    for records in ([], source()):
+        reader = pa.RecordBatchReader.from_batches(batch.schema, records)
+        result = gm.from_arrow(
+            _StreamOnly(reader) if c_stream else reader, id_column='id'
+        )
+        assert result.to_arrow().schema.field('rank').type == pa.int16()
+        assert result.to_arrow().schema.field('id').type == pa.int64()
+        if records:
+            assert list(result.ids) == [4, 5]
+            assert list(result.column('rank')) == [1, 2]
+            assert list(result.column('label')) == [7, 8]
+            assert result.geometries.to_wkt() == ['POINT (1 2)', 'POINT (3 4)']
+        else:
+            assert len(result) == 0
+
+
+@pytest.mark.parametrize('c_stream', [False, True])
+def test_arrow_reader_stops_on_invalid_dictionary_id(c_stream: bool) -> None:
+    geometry = gm.points([1], [2]).to_arrow()
+    labels = pa.array([4.5, None, float('nan')])
+
+    def batch(code):
+        ids = pa.DictionaryArray.from_arrays(pa.array([code]), labels)
+        return pa.record_batch({'geometry': geometry, 'key': ids})
+
+    seen = []
+
+    def source():
+        seen.append('valid')
+        yield batch(0)
+        seen.append('null')
+        yield batch(1)
+        seen.append('invalid')
+        yield batch(2)
+        raise AssertionError('read beyond invalid ID')
+
+    reader = pa.RecordBatchReader.from_batches(batch(0).schema, source())
+    with pytest.raises(gm.GeometryError, match='finite'):
+        gm.from_arrow(_StreamOnly(reader) if c_stream else reader, id_column='key')
+    assert seen == ['valid', 'null', 'invalid']
+    assert math.isnan(gm.from_arrow(batch(2), id_column=None).column('key')[0])
+
+
+def test_arrow_reader_does_not_trust_extension_type_equality_for_crs() -> None:
+    class Wkb(pa.ExtensionType):
+        def __init__(self, metadata):
+            self.metadata = metadata
+            super().__init__(pa.binary(), 'geoarrow.wkb')
+
+        def __arrow_ext_serialize__(self):
+            return self.metadata
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage, metadata):
+            return cls(metadata)
+
+    def batch(metadata):
+        column = pa.ExtensionArray.from_storage(
+            Wkb(metadata), pa.array([gm.Point(1, 2).to_wkb()])
+        )
+        return pa.record_batch([column], names=['geometry'])
+
+    first = batch(b'{"crs":"EPSG:4326"}')
+    second = batch(b'{"crs":"EPSG:3857"}')
+    # PyArrow can treat both custom extension types as equal by storage and
+    # name alone. The field-specific declaration is still part of the batch.
+    reader = pa.RecordBatchReader.from_batches(first.schema, [first, second])
+    batches = gm.from_arrow_batches(reader)
+    assert next(batches).geometries.crs == gm.CRS(4326)
+    with pytest.raises(gm.CRSMismatchError):
+        next(batches)
+
+    # A later physical declaration may confirm metadata supplied by the
+    # caller even when the stream schema omitted it.
+    omitted = batch(b'{}')
+    confirmed = batch(b'{"crs":"EPSG:4326","epoch":2020.5}')
+    space = gm.Space(crs=4326, epoch=2020.5)
+
+    def source():
+        return pa.RecordBatchReader.from_batches(
+            omitted.schema, [omitted, confirmed, omitted]
+        )
+
+    eager = gm.from_arrow(source(), crs=4326, epoch=2020.5)
+    assert eager.geometries.space == space
+    assert len(eager) == 3
+    split = gm.from_arrow_batches(source(), space=space)
+    assert [part.geometries.space for part in split] == [space] * 3
+
+
+def test_arrow_reader_honors_explicit_id_and_checks_property_types() -> None:
+    batch = pa.record_batch({
+        'geometry': [gm.Point(1, 2).to_wkb()],
+        'id': [1],
+        'key': [2],
+    })
+    first = batch.replace_schema_metadata({b'gometry:feature_id': b'id'})
+    second = batch.replace_schema_metadata({b'gometry:feature_id': b'key'})
+
+    def source():
+        return pa.RecordBatchReader.from_batches(batch.schema, [first, second])
+
+    assert list(gm.from_arrow(source(), id_column='key').ids) == [2, 2]
+    with pytest.raises(gm.ParseError, match='ID metadata'):
+        gm.from_arrow(source())
+    changed = pa.record_batch(
+        [batch.column(0), pa.array(['invalid']), batch.column(2)],
+        names=batch.schema.names,
+    )
+    with pytest.raises(gm.ParseError, match='type'):
+        gm.from_arrow(pa.RecordBatchReader.from_batches(batch.schema, [batch, changed]))
 
 
 @pytest.mark.parametrize('c_stream', [False, True])
@@ -1409,6 +1812,38 @@ class _StreamCapsuleOnly:
 
     def __arrow_c_stream__(self, requested_schema: Any | None = None) -> Any:
         return self._capsule
+
+
+def test_geoarrow_ewkb_stream_stops_before_requesting_another_batch() -> None:
+    # Observe a real PyArrow column stream, not a feature-table reader: an
+    # eager snapshot can report the right row but still exhaust the producer.
+    rows = _geoarrow_ewkb([None, struct.pack('<BIIdd', 1, 0x20000001, 1, 1.0, 2.0)])
+    chunks = pa.chunked_array([rows, rows])
+    capsule = chunks.__arrow_c_stream__()
+    get_pointer = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.py_object, ctypes.c_char_p)((
+        'PyCapsule_GetPointer',
+        ctypes.pythonapi,
+    ))
+
+    class StreamHeader(ctypes.Structure):
+        _fields_ = [('get_schema', ctypes.c_void_p), ('get_next', ctypes.c_void_p)]
+
+    stream = StreamHeader.from_address(get_pointer(capsule, b'arrow_array_stream'))
+    callback = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    original = callback(stream.get_next)
+    calls = 0
+
+    @callback
+    def get_next(source: int, output: int) -> int:
+        nonlocal calls
+        calls += 1
+        return original(source, output)
+
+    stream.get_next = ctypes.cast(get_next, ctypes.c_void_p).value
+    with pytest.raises(gm.CRSError, match='SRID 1') as error:
+        gm.from_arrow(_StreamCapsuleOnly(capsule), srids={})
+    assert calls == 1
+    assert error.value.row == 1
 
 
 @pytest.mark.parametrize(

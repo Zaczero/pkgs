@@ -203,10 +203,26 @@ impl SpaceShapeTransform {
         let mut construction = ExpansionBudget::new("to_space", "generated records");
         let source = if members.iter().any(super::SourceMember::is_continuum) {
             self.coordinates.admit_continuum()?;
+            // Only isolated Chart members need an explicit sheet here. Chart
+            // edges retain directed half-turns. The spherical atlas needs the
+            // authored records for both exact angular predicates and fields;
+            // it nominates geometry coordinates separately at source_site.
             let shapes = members
                 .iter()
-                .map(super::SourceMember::shape)
-                .collect::<Vec<_>>();
+                .map(|member| {
+                    let shape = member.shape();
+                    if let TopologyDomain::Chart(frame) = domain
+                        && !member.is_continuum()
+                        && let Some(bounds) = shape.bounds()
+                        && (bounds.minx() < -frame.longitude().half_period()
+                            || bounds.maxx() > frame.longitude().half_period())
+                    {
+                        let sheet = crate::crs::SourceCoordinateSheet::Geographic(frame);
+                        return shape.map_points(&|point| sheet.point(point));
+                    }
+                    Ok(shape)
+                })
+                .collect::<Result<Vec<_>>>()?;
             Some(CanonicalRegion::build_rows(
                 domain,
                 &shapes,

@@ -63,7 +63,7 @@ pub(super) fn temporal_parts(
     }
 }
 
-pub(super) fn temporal_as_py(
+fn temporal_as_py(
     py: Python<'_>,
     kind: &str,
     value: i64,
@@ -147,14 +147,14 @@ fn map_values(
         .children
         .get(1)
         .expect("admitted map value schema");
+    let [key_data, value_data] = entries.child_data() else {
+        unreachable!("validated Arrow map entries contain key and value children");
+    };
     let mut pairs = Vec::with_capacity(end.saturating_sub(start));
     for position in start..end {
-        let entry = entries.slice(position, 1);
-        let [key_data, value_data] = entry.child_data() else {
-            unreachable!("validated Arrow map entries contain key and value children");
-        };
-        let key = cell(py, key_data, key_schema, 0, allow_view)?;
-        let value = cell(py, value_data, value_schema, 0, allow_view)?;
+        let row = entries.offset().saturating_add(position);
+        let key = cell(py, key_data, key_schema, row, allow_view)?;
+        let value = cell(py, value_data, value_schema, row, allow_view)?;
         pairs.push(PyTuple::new(py, [key, value])?.unbind());
     }
     Ok(PyTuple::new(py, pairs)?.into_any().unbind())
@@ -329,10 +329,20 @@ pub(super) fn cell(
         },
         DataType::Map(..) => map_values(py, data, schema, index, allow_view),
         DataType::Struct(fields) => {
-            let row = data.slice(index, 1);
+            // Arrow fields are positional. A mapping would overwrite an earlier
+            // field with the same name, even if its value happened to be null.
+            if let Some(name) = schema.repeated_child_name()? {
+                if allow_view {
+                    return view(py, data, schema, index);
+                }
+                return Err(PyTypeError::new_err(format!(
+                    "Arrow struct with duplicate field name {name:?} has no exact Python mapping"
+                )));
+            }
+            let row = data.offset().saturating_add(index);
             let output = PyDict::new(py);
             for (child_index, field) in fields.iter().enumerate() {
-                let child = row
+                let child = data
                     .child_data()
                     .get(child_index)
                     .expect("validated struct child");
@@ -340,7 +350,10 @@ pub(super) fn cell(
                     .children
                     .get(child_index)
                     .expect("admitted struct field");
-                output.set_item(field.name(), cell(py, child, child_schema, 0, allow_view)?)?;
+                output.set_item(
+                    field.name(),
+                    cell(py, child, child_schema, row, allow_view)?,
+                )?;
             }
             Ok(output.into_any().unbind())
         },
@@ -400,22 +413,15 @@ pub(super) fn cell(
         | DataType::Time64(..)
         | DataType::Date32
         | DataType::Date64 => {
-            let (kind, value, zone, unit) =
-                temporal_parts(data, index).expect("validated temporal value");
-            if allow_view && (unit == "ns" || zone.is_some()) {
+            // A Python scalar cannot carry an Arrow unit or the full range of
+            // a timestamp. Converting only the rows that fit would give one
+            // field two incompatible types when reassembling selected rows.
+            if allow_view {
                 return view(py, data, schema, index);
             }
-            match temporal_as_py(py, kind, value, zone, unit) {
-                Ok(value) => Ok(value),
-                Err(error)
-                    if allow_view
-                        && (error.is_instance_of::<pyo3::exceptions::PyOverflowError>(py)
-                            || error.is_instance_of::<pyo3::exceptions::PyValueError>(py)) =>
-                {
-                    view(py, data, schema, index)
-                },
-                Err(error) => Err(error),
-            }
+            let (kind, value, zone, unit) =
+                temporal_parts(data, index).expect("validated temporal value");
+            temporal_as_py(py, kind, value, zone, unit)
         },
         _ if allow_view => view(py, data, schema, index),
         _ => Err(PyTypeError::new_err(format!(
@@ -433,7 +439,7 @@ fn view(
 ) -> PyResult<Py<PyAny>> {
     Ok(Py::new(py, ArrowValue {
         schema: Arc::new(schema.clone()),
-        data: data.slice(index, 1),
+        data: super::column::scalar_window(data, index, false)?,
     })?
     .into_any())
 }

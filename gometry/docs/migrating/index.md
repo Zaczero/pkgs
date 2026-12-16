@@ -15,8 +15,10 @@ workflow. See [CRS, units & measurement](../guide/crs.md),
 
 ## What gometry covers
 
-Data-modeling layers (GeoJSON object models and dataframe integrations such as
-GeoPandas) remain adjacent; gometry is the geometry engine they use.
+Keep your GeoPandas workflow. Convert its Shapely geometry column with
+[`gm.from_geopandas`][gometry.from_geopandas], compute in gometry, then
+return the result with [`gm.to_geopandas`][gometry.to_geopandas]. See
+[DataFrames](../ecosystem/dataframes.md) for storage and index handling.
 
 | Package | What it does | gometry surface for the same workflow |
 | --- | --- | --- |
@@ -146,7 +148,9 @@ predicate calls gets the prepared speed.
 Build through the geometry classes
 ([`gm.Point`][gometry.Point], [`gm.Polygon`][gometry.Polygon], …) with an explicit `space=`, pack arrays with the plural
 builders ([`gm.points`][gometry.points], [`gm.polygons`][gometry.polygons]) or [`gm.GeometryArray([...])`][gometry.GeometryArray], and ingest
-GeoJSON / `__geo_interface__` with [`gm.from_geojson`][gometry.from_geojson]. Readers are verb-prefixed
+GeoJSON documents with [`gm.from_geojson`][gometry.from_geojson]. For the equivalent of
+`shapely.geometry.shape`, use [`gm.from_geo_interface`][gometry.from_geo_interface]
+to read [literal coordinates](../ecosystem/text-formats.md#__geo_interface__). Readers are verb-prefixed
 free functions ([`gm.from_wkb`][gometry.from_wkb], [`gm.from_wkt`][gometry.from_wkt]), and encoders are methods on the
 geometry ([`geom.to_wkb(srid='auto')`][gometry.Geometry.to_wkb], [`geom.to_wkt()`][gometry.Geometry.to_wkt], [`geom.to_geojson()`][gometry.Geometry.to_geojson],
 [`geom.to_arrow()`][gometry.Geometry.to_arrow] for [GeoArrow](https://geoarrow.org/) columnar interchange).
@@ -237,8 +241,8 @@ ellipsoid.
 
     print("distance (m):", round(gm.distance(a, b)))  # geographic → geodesic
     print("bearing (deg):", round(gm.bearing(a, b), 1))
-    print("destination:", a.destination(90.0, 1000.0))
-    print("midpoint:", gm.point_between(a, b, 0.5, normalized=True))
+    print("destination:", a.destination(90.0, 1000.0).quantize(6))
+    print("midpoint:", gm.point_between(a, b, 0.5, normalized=True).quantize(6))
     print("area (m²):", round(area.area))
     print("perimeter (m):", round(area.length))
     ```
@@ -251,8 +255,8 @@ discovery, and coordinate operations.
 h3-py and s2sphere both turn geometry into compact cell IDs for aggregation,
 joins, partitioning, and coarse pre-filtering. gometry unifies
 [H3](https://h3geo.org/) and [S2](https://s2geometry.io/) under typed cells and
-CellArray, and makes the cell-selection rule explicit. The returned cells are
-candidate keys; keep the source geometry for exact predicates.
+CellArray, and makes the cell-selection rule explicit. Use the source
+geometry, not a join on cover IDs, for [point membership](../guide/grids.md#exact-membership-with-the-source-geometry).
 
 ### `polyfill` → `cover` with an explicit rule
 
@@ -276,13 +280,13 @@ gometry names the rule and returns a typed [`CellArray`][gometry.CellArray].
     cov = gm.h3_cover(area, resolution=5)
     print("cells:", len(cov))
 
-    # A cover is a candidate set; retain the source for exact predicates.
+    # Membership is a separate question about the original area.
     print("covers:", gm.covers(area, gm.Point(21.0, 52.0, space=gm.Space(crs=4326))))
     ```
 
-`cell_rule` is `"within"` (cells the area fully owns), `"center"` (h3-py's
-binning behavior), `"overlap"` (default — a complete-coverage superset, safe
-candidate keys), or `"bbox"` (loosest). Use the free predicates
+`cell_rule` is `"within"` (cells the area fully owns), `"center"` (covered
+centers), `"overlap"` (default — all touching cells), or `"bbox"` (cells
+meeting a part's envelope). Use the free predicates
 [`gm.covers(...)`][gometry.covers] / [`gm.contains(...)`][gometry.contains] / [`gm.intersects(...)`][gometry.intersects] against the source
 geometry when exact geometry answers are needed. [`gm.s2_cover(geom, level=...)`][gometry.s2_cover]
 selects a fixed-level cover. Omit `level` and pass `target_cells` or a level
@@ -335,29 +339,30 @@ gometry exposes both stages and adds frame and row-identity checks:
 - **Missing query rows** keep their input positions as missing result groups.
 - **Prepared caches** on every geometry, built once it is probed repeatedly;
   there is no separate `prepare` step.
-- **CRS-aware nearest / dwithin queries** when the index frame is geographic:
-  point pairs use ellipsoidal geodesics, while shape queries use straight
-  chart-edge support with ellipsoidal separation (`unit=` selects the CRS
-  metric or planar coordinates).
+- **CRS-aware distances** for nearest and `dwithin` queries. On a geographic
+  CRS the default measures on the ellipsoid, using the curves defined by
+  the Space. `metric=` selects the measuring surface; `unit=` converts
+  compatible distances without changing that surface.
 
 [`gm.SpatialIndex`][gometry.SpatialIndex] and [`gm.join`][gometry.join] are the
 entry points; see [Spatial indexing & joins](../guide/indexing.md) for examples.
 
 ### Nearest
 
-rtree (`Index.nearest`), Shapely (`STRtree.nearest` / `query_nearest`), and
-gometry all expose nearest-neighbor APIs.
+Do you need one nearest feature or every feature at the nearest distance?
+For example, a stop can be equally close to both directions of a street.
+Shapely's `STRtree.nearest` returns one match. `query_nearest` returns
+all ties by default. In gometry use `ties=True` for the latter.
 
-=== "rtree / Shapely"
+=== "Shapely"
 
     ```python title="partial: source ecosystem example"
-    # rtree — bbox-based nearest by envelope
-    nearest = list(idx.nearest(point.bounds, num_results=5))
+    from shapely import LineString, Point, STRtree
 
-    # Shapely 2.x — geometry nearest (+ distances via return_distance=)
-    from shapely import STRtree
-    tree = STRtree(geoms)
-    idxs = tree.query_nearest(query, return_distance=True)
+    street = [(0, 0), (40, 0)]
+    stop = Point(10, 3)
+    tree = STRtree([LineString(street), LineString(street[::-1])])
+    ids, distances = tree.query_nearest(stop, return_distance=True)
     ```
 
 === "gometry"
@@ -365,17 +370,28 @@ gometry all expose nearest-neighbor APIs.
     ```python exec="on" source="block" result="text"
     import gometry as gm
 
-    pts = gm.points([21.0, 30.0, 21.2], [52.0, 52.0, 52.1], space=gm.Space(crs=4326))
-    target = gm.Point(21.0, 52.0, space=gm.Space(crs=4326))
-    idx = gm.SpatialIndex(pts)
-    print("nearest 2 (planar):", idx.nearest(target, k=2, metric="cartesian").tolist())
+    street = [(0, 0), (40, 0)]
+    stop = gm.Point(10, 3)
+    idx = gm.SpatialIndex([gm.LineString(street), gm.LineString(street[::-1])])
+    ids, distances = idx.nearest(
+        stop, metric="cartesian", ties=True, return_distance=True,
+    )
+    print(ids.tolist(), distances.tolist())
     ```
 
-[`idx.nearest(query, k=..., unit=...)`][gometry.SpatialIndex.nearest] returns the `k` closest indices
-(`num_results` → `k`). `metric="cartesian"` selects coordinate-plane distance
-for Planar values; the default follows the CRS-aware metric.
-The index is mutable (`insert`/`remove`) while still sharing one frame; Shapely's
-`STRtree` is bulk-built and immutable after construction.
+`metric="cartesian"` measures in the coordinate plane and requires Planar
+values. For several stops, use [`matches.to_pairs()`](../guide/indexing.md#keep-both-directions-of-the-nearest-street)
+to recover the stop and street positions for each distance.
+
+`exclusive=True` skips structurally equal shapes, not all shapes at zero
+distance. If the query is the street itself, its reverse still qualifies.
+Shapely's `query_nearest(..., exclusive=True)` excludes both directions.
+
+For rtree's `idx.nearest(bbox, num_results=n)`, use
+[`idx.nearest(geom, k=n, ties=True)`][gometry.SpatialIndex.nearest] to include
+ties at the cutoff. The order can change: gometry measures to geometries,
+not just their envelopes. The index supports `insert` and `remove` in the
+same frame; Shapely's `STRtree` is immutable after construction.
 
 ### Candidate selectivity
 

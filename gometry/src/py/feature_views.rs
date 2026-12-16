@@ -992,6 +992,32 @@ impl FeaturePropertyRows {
     }
 
     #[staticmethod]
+    fn from_snapshots(rows: &Bound<'_, PyTuple>) -> PyResult<Self> {
+        // Only native read-only views carry admitted dictionaries. Keep them
+        // private to the row store; never return the unwrapped tuple to Python.
+        let py = rows.py();
+        let mut all_null = true;
+        for (index, row) in rows.iter_borrowed().enumerate() {
+            crate::check_python_signals(py, index)?;
+            if !row.is_none() {
+                if !row.is_exact_instance_of::<FeaturePropertyMapping>() {
+                    let owned = snapshot_feature_rows(py, rows.as_any(), rows.len())?;
+                    return Ok(Self::new(owned.bind(py)));
+                }
+                all_null = false;
+            }
+        }
+        if all_null {
+            return Ok(Self::broadcast(None, rows.len()));
+        }
+        let values = rows
+            .iter_borrowed()
+            .map(|row| property_snapshot(&row))
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(Self::new(&PyTuple::new(py, values)?))
+    }
+
+    #[staticmethod]
     #[pyo3(signature = (mapping, len))]
     fn from_broadcast(mapping: Option<Py<PyDict>>, len: usize) -> Self {
         Self::broadcast(mapping, len)

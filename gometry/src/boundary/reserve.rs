@@ -6,7 +6,7 @@
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyIterator, PySequence, PyString, PyTuple};
+use pyo3::types::{PyByteArray, PyIterator, PySequence, PyString, PyTuple};
 pub(crate) use pyo3_extra::iter::{
     has_iter_protocol, iter_or_none as py_iter_or_none, optional_len,
 };
@@ -108,6 +108,11 @@ impl ByteCapture {
 pub(crate) fn capture_bytes(value: &Bound<'_, PyAny>) -> PyResult<ByteCapture> {
     if let Some(bytes) = crate::exact_backed_bytes(value) {
         return Ok(ByteCapture::Bytes(crate::OwnedBytes::Backed(bytes)));
+    }
+    if let Ok(bytes) = value.cast_exact::<PyByteArray>() {
+        return Ok(ByteCapture::Bytes(crate::OwnedBytes::Copied(
+            bytes.to_vec(),
+        )));
     }
     let Some(buffer) = get_untyped_buffer(value)? else {
         return Ok(ByteCapture::Missing);
@@ -245,21 +250,6 @@ fn collect_py_iter_from_iter<'py, T>(
     let mut out = Vec::with_capacity(optional_len(values)?.unwrap_or_default());
     visit_py_iter_from_iter(values, iter, |item| {
         out.push(map(item)?);
-        Ok(())
-    })?;
-    Ok(out)
-}
-
-/// Materialize a classified stream without reacquiring it or staging its tail.
-pub(crate) fn collect_with_first<'py>(
-    values: &Bound<'py, PyAny>,
-    first: Bound<'py, PyAny>,
-    tail: Bound<'py, PyIterator>,
-) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    let mut out = Vec::with_capacity(optional_len(values)?.unwrap_or(1));
-    out.push(first);
-    visit_py_iter_from_iter(values, tail, |item| {
-        out.push(item);
         Ok(())
     })?;
     Ok(out)

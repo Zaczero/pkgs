@@ -133,6 +133,7 @@ pub(crate) fn grids(context: &ProjContext, operation: &OwnedPj) -> Vec<GridInfo>
 pub(crate) fn operation_steps(
     context: &ProjContext,
     operation: &OwnedPj,
+    force_over: bool,
 ) -> Vec<CrsCoordinateOperationInfo> {
     // SAFETY: DOC-H. Typed owners; non-concatenated ops report zero steps.
     let count = unsafe {
@@ -151,7 +152,9 @@ pub(crate) fn operation_steps(
         let Some(step) = (unsafe { OwnedPj::try_from_owned(step) }) else {
             continue;
         };
-        steps.push(crs_coordinate_operation_info_from_pj(context, &step));
+        steps.push(crs_coordinate_operation_info_from_pj(
+            context, &step, force_over,
+        ));
     }
     steps
 }

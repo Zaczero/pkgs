@@ -3,7 +3,8 @@ use crate::boundary::coordinate_input::{
 };
 use crate::boundary::coordinates::checked_vector_len;
 use crate::boundary::input::reject_complex_array;
-use crate::geometry::space::{ModelConstraint, SpaceRequest, SpaceResolver};
+use crate::boundary::metadata;
+use crate::geometry::space::SpaceRequest;
 use crate::geometry::{GeometryKind, MOrdinate, Point, Shape, ZOrdinate};
 use crate::py::errors::{GeometryError, geometry_type_err_with};
 use crate::py::functions::constructors::{
@@ -42,7 +43,10 @@ use crate::{F64Param, PyErr};
 /// Returns
 /// -------
 /// Polygon | MultiPolygon
-///     A rectangular polygon, or a MultiPolygon for a seam-crossing interval.
+///     A rectangular polygon, possibly split at the longitude seam. Zero
+///     width or height retains the polygon family, not a valid area. A
+///     zero-height geographic box traces the selected longitude interval
+///     both ways, approximating Spherical parallels under ``tolerance``.
 ///
 /// Raises
 /// ------
@@ -216,7 +220,7 @@ fn points_from_rows(
 ) -> PyResult<PyGeometryArray> {
     numpy::reject_masked_array(values)?;
     reject_complex_array(values, "x")?;
-    let mut resolver = SpaceResolver::default();
+    let mut resolver = metadata::member_resolver(request, declared_space(values), "points source")?;
     let mut shapes = if let Ok(native) = values.cast_exact::<crate::PyCoordinates>() {
         let coords = native.get();
         let len = coords.view.len_for_python(py)?;
@@ -236,16 +240,13 @@ fn points_from_rows(
         let iter = values.try_iter()?;
         let row_capacity = crate::optional_len(values)?.unwrap_or_default();
         let mut shapes = Vec::with_capacity(row_capacity);
-        if let Some(space) = declared_space(values) {
-            resolver.push(space, ModelConstraint::Declared, 0, "points source")?;
-        }
         for (row, item) in iter.enumerate() {
             let item = item?;
             crate::check_python_signals(py, row)?;
             let shape = if let Some(geometry) = crate::exact_geometry(&item) {
                 match geometry.shape.shape() {
                     Shape::Point(_) | Shape::Empty(GeometryKind::Point, _) => {
-                        resolver.push(&geometry.frame, ModelConstraint::Points, row, "points")?;
+                        metadata::admit_member(&mut resolver, geometry, row, "points")?;
                         geometry.shape.shape().clone()
                     },
                     shape @ (Shape::MultiPoint(_)
@@ -370,7 +371,7 @@ fn points_from_rows(
             },
         }
     }
-    let frame = resolver.finish(request, "points")?;
+    let frame = resolver.finish("points")?;
     Ok(PyGeometryArray::from_shapes(shapes, frame)?)
 }
 
@@ -457,7 +458,9 @@ fn try_points_from_arc_columns(
 /// Returns
 /// -------
 /// GeometryArray
-///     One `Polygon` or `MultiPolygon` per bound tuple.
+///     One `Polygon` or `MultiPolygon` per bound tuple. As with `box`, a
+///     zero-height geographic row retraces its selected longitude interval
+///     under the row's tolerance. Degenerate rows need not be valid areas.
 ///
 /// Raises
 /// ------

@@ -7,12 +7,10 @@
 //! `z0` world tile). Zoom caps at 29 — the deliberate pre-v1 limit the
 //! packed id affords.
 use std::f64::consts::PI;
-use std::ops::ControlFlow;
 
 use crate::curves::{morton_deinterleave, morton_interleave};
-use crate::geographic::lonlat::normalized_geographic_pole;
+use crate::geometry::Bounds;
 use crate::geometry::numerics::product::exact_power_of_two;
-use crate::geometry::{Bounds, Point, Shape};
 use crate::grid::coverer::RectCell;
 
 pub(crate) const TILE_MAX_ZOOM: u8 = 29;
@@ -28,28 +26,21 @@ pub(crate) fn latitude_in_tile_domain(lat: f64) -> bool {
     (-TILE_MAX_LATITUDE..=TILE_MAX_LATITUDE).contains(&lat)
 }
 
-/// Reject a tile-covering geometry whose any non-polar vertex latitude is
-/// outside ±[`TILE_MAX_LATITUDE`]. Tile coverings cannot represent latitudes
-/// past the square Web Mercator tile-grid edge; silently clipping (identical
-/// cell counts for ±84 vs ±89.9) is the defect this gate closes. A physical pole is the one
-/// admitted exception: the rectangular coverer's geographic authority can
-/// classify a pole-touching source without representing the pole as a tile
-/// point. Matches the point/tile_cells path for every non-polar coordinate.
-///
-/// Returns the first latitude outside the square tile grid, or `Ok(())` when
-/// every vertex is in the grid (or the shape has no vertices).
-pub(crate) fn ensure_cover_shape_in_tile_domain(shape: &Shape) -> Result<(), f64> {
-    let bad = match shape.try_for_each_first_xy_point_run(|point: Point| {
-        if !latitude_in_tile_domain(point.y) && normalized_geographic_pole(point.y).is_none() {
-            ControlFlow::Break(point.y)
-        } else {
-            ControlFlow::Continue(())
-        }
-    }) {
-        ControlFlow::Continue(()) => None,
-        ControlFlow::Break(latitude) => Some(latitude),
-    };
-    bad.map_or(Ok(()), Err)
+/// Check one atomic part against both limits independently. A part reaching
+/// a physical pole may extend beyond that edge, never the opposite edge.
+/// Use pole membership, not a rounded spherical latitude, for this exception.
+pub(crate) fn ensure_cover_latitudes(
+    south: f64,
+    north: f64,
+    [covers_north, covers_south]: [bool; 2],
+) -> Result<(), f64> {
+    if south < -TILE_MAX_LATITUDE && !covers_south {
+        return Err(south);
+    }
+    if north > TILE_MAX_LATITUDE && !covers_north {
+        return Err(north);
+    }
+    Ok(())
 }
 
 /// One XYZ tile address; `0 <= x, y < 2^z`.
@@ -394,21 +385,20 @@ mod tests {
     }
 
     #[test]
-    fn tile_cover_domain_keeps_first_bad_latitude_and_the_pole_exception() {
-        let shape = Shape::geometry_collection(vec![
-            Shape::Point(Point::new_raw_xy(0.0, 86.0)),
-            Shape::Point(Point::new_raw_xy(0.0, 89.0)),
-        ])
-        .unwrap();
-        let Err(latitude) = ensure_cover_shape_in_tile_domain(&shape) else {
-            panic!("the first latitude is outside the tile domain");
-        };
-        assert_eq!(latitude, 86.0);
-
-        for latitude in [90.0, 90.0 + 0.5e-12] {
-            let pole = Shape::Point(Point::new_raw_xy(0.0, latitude));
-            assert_eq!(ensure_cover_shape_in_tile_domain(&pole), Ok(()));
-        }
+    fn tile_cover_domain_requires_the_corresponding_physical_pole() {
+        assert_eq!(
+            ensure_cover_latitudes(-86.0, 90.0, [true, false]),
+            Err(-86.0)
+        );
+        assert_eq!(
+            ensure_cover_latitudes(-90.0, 86.0, [false, true]),
+            Err(86.0)
+        );
+        assert_eq!(
+            ensure_cover_latitudes(80.0, 90.0, [false, false]),
+            Err(90.0)
+        );
+        assert_eq!(ensure_cover_latitudes(80.0, 90.0, [true, false]), Ok(()));
     }
 
     #[test]

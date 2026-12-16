@@ -280,7 +280,10 @@ impl PyCrs {
     /// Parameters
     /// ----------
     /// name : str, optional
-    ///     Name for the derived CRS.
+    ///     Override the result name, even for an existing authority CRS.
+    ///     The name does not change the coordinate system or its identifiers.
+    ///     For a bound CRS this sets the source CRS name; WKT2 has no
+    ///     separate name for the binding.
     ///
     /// Returns
     /// -------
@@ -289,7 +292,8 @@ impl PyCrs {
     /// Raises
     /// ------
     /// CRSError
-    ///     If the CRS cannot be converted to a 2D form.
+    ///     If the CRS cannot be converted to a 2D form or PROJ cannot
+    ///     preserve the requested name in WKT2.
     ///
     /// Examples
     /// --------
@@ -318,7 +322,10 @@ impl PyCrs {
     /// Parameters
     /// ----------
     /// name : str, optional
-    ///     Name for the derived CRS.
+    ///     Override the result name, even for an existing authority CRS.
+    ///     The name does not change the coordinate system or its identifiers.
+    ///     For a bound CRS this sets the source CRS name; WKT2 has no
+    ///     separate name for the binding.
     ///
     /// Returns
     /// -------
@@ -327,7 +334,8 @@ impl PyCrs {
     /// Raises
     /// ------
     /// CRSError
-    ///     If the CRS cannot be converted to a 3D form.
+    ///     If the CRS cannot be converted to a 3D form or PROJ cannot
+    ///     preserve the requested name in WKT2.
     ///
     /// Examples
     /// --------

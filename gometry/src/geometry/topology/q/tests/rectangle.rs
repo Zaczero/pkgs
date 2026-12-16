@@ -56,7 +56,7 @@
             topology
                 .classify_rectangle(Bounds::new_raw(-180.0, 1.0, -179.0, 2.0))
                 .unwrap(),
-            None
+            Some(ExactGeographicRectangleLocation::Outside)
         );
 
         let donut = Shape::Polygon(Polygon::new(
@@ -115,6 +115,20 @@
             vec![],
         ));
         let seam_topology = exact_topology(&seam);
+        let seam_site = exact_topology(&Shape::Point(Point::new_raw_xy(-180.0, 1.5)));
+        for bounds in [
+            Bounds::new_raw(-180.0, 1.0, -179.0, 2.0),
+            Bounds::new_raw(179.0, 1.0, 180.0, 2.0),
+        ] {
+            assert_eq!(
+                seam_topology.classify_rectangle(bounds).unwrap(),
+                Some(ExactGeographicRectangleLocation::Interior)
+            );
+            assert_eq!(
+                seam_site.classify_rectangle(bounds).unwrap(),
+                Some(ExactGeographicRectangleLocation::Boundary)
+            );
+        }
         assert_eq!(
             seam_topology
                 .classify_rectangle(Bounds::new_raw(175.0, -5.0, 179.0, 5.0))
@@ -176,7 +190,7 @@
             None
         );
         for bounds in [
-            Bounds::new_raw(-180.0, 1.0, -179.0, 2.0),
+            Bounds::new_raw(-181.0, 1.0, -179.0, 2.0),
             Bounds::new_raw(0.0, 85.0, 10.0, 90.0),
             Bounds::new_raw(-180.0, -1.0, 180.0, 1.0),
         ] {

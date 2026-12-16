@@ -13,7 +13,7 @@ const PI: f64 = std::f64::consts::PI;
 const INVERSE_ALLOWANCE: f64 = 2e-10;
 
 /// Actual native azimuthal aspect, not inferred from a nearly equal input.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(in crate::crs) enum Aspect {
     /// Constructor-selected north-polar radial formula.
     North,
@@ -26,7 +26,7 @@ pub(in crate::crs) enum Aspect {
 }
 
 /// Excluded native collar or the fixed stable single-point guard.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(in crate::crs) enum Guard {
     /// Positive native lower bound on one plus the auxiliary-sphere dot product.
     Dot(f64),
@@ -37,7 +37,7 @@ pub(in crate::crs) enum Guard {
 }
 
 /// Constructor-backed spherical radial relation and its numerical profile.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(in crate::crs) struct Azimuthal {
     /// Actual directional geodetic/auxiliary-latitude algorithms, in radians.
     pub(in crate::crs) latitude: Latitude,
@@ -258,9 +258,29 @@ impl Azimuthal {
                 let sine_over_rho = Interval::exact(1.0)
                     .sub(squared.mul(Interval::exact(0.25)))
                     .sqrt();
-                let ab = cosine
-                    .mul(Interval::exact(self.sin_center))
-                    .add(y.mul(sine_over_rho).mul(Interval::exact(self.cos_center)));
+                let sine = Interval::exact(self.sin_center);
+                let slope = sine_over_rho.mul(Interval::exact(self.cos_center));
+                let mut ab = cosine.mul(sine).add(y.mul(slope));
+                if ab.abs_upper() >= 1.0 - ROUNDING && self.sin_center != 0.0 {
+                    // The independent terms above can pair y at its poleward
+                    // edge with rho at the origin. Complete the square at that
+                    // edge p: ab = tangent - sine * (x² + (y-p)²) / 2. Thus
+                    // the tangent bounds the upper endpoint in the north and
+                    // the lower in the south, without assuming monotonicity.
+                    let north = self.sin_center > 0.0;
+                    let p = Interval::exact(if north { y.upper() } else { y.lower() });
+                    let tangent = widen(
+                        Interval::exact(1.0)
+                            .add(p.mul(p).mul(Interval::exact(0.5)))
+                            .mul(sine)
+                            .add(y.mul(slope.sub(p.mul(sine)))),
+                    );
+                    ab = if north {
+                        Interval::from_bounds(ab.lower(), ab.upper().min(tangent.upper()))
+                    } else {
+                        Interval::from_bounds(ab.lower().max(tangent.lower()), ab.upper())
+                    };
+                }
                 let beta = asin(ab).unwrap_or(cap);
                 let mut longitude = angle(
                     x.mul(sine_over_rho),

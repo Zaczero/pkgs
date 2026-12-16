@@ -480,6 +480,21 @@ def test_rhumb_trio_error_gates() -> None:
     assert arrival.y == pytest.approx(90.0, abs=1e-09)
 
 
+@pytest.mark.parametrize('metric', [None, gm.Sphere(6371000)])
+def test_rhumb_from_pole_follows_destination_meridian(metric: gm.Sphere | None) -> None:
+    space = gm.Space(crs=4326, model='spherical')
+    pole = gm.Point(0, 90, space=space)
+    end = gm.Point(30, 70, space=space)
+    mid = gm.point_between(pole, end, 0.5, normalized=True, path='rhumb', metric=metric)
+    assert mid.x == pytest.approx(30)
+    assert gm.distance(mid, end, metric=metric) == pytest.approx(
+        gm.distance(pole, end, metric=metric) / 2, abs=1e-6
+    )
+    route = gm.LineString([(0, 90), (30, 70)], space=space)
+    sampled = route.segmentize(1_200_000, path='rhumb', metric=metric)
+    np.testing.assert_allclose(sampled.coords, [(0, 90), (30, mid.y), (30, 70)])
+
+
 def test_rhumb_pole_endpoints_and_slope_continuity() -> None:
     pole = gm.Point(0, 90, space=gm.Space(crs=4326))
     assert (

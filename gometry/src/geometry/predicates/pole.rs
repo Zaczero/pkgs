@@ -10,6 +10,7 @@ use crate::geographic::{
     ChartPole, GeographicFrame, GeographicRing, RingSummary, RingTurn, ScalarGeographicView,
     SeamIdentity,
 };
+use crate::geometry::area::lifted_ring_area_sign;
 use crate::geometry::{
     ExactGeographicTopology, Loc, Point, Ring, Shape, ShapeOwnerKey, VisibleXYKey,
 };
@@ -104,6 +105,59 @@ pub(crate) fn ring_bounded_pole(ring: &Ring, frame: GeographicFrame) -> Option<C
 
 fn ring_encloses_pole_in_frame(ring: &Ring, frame: GeographicFrame, pole: ChartPole) -> bool {
     PoleMemo::default().ring_encloses_pole(ring, frame, pole)
+}
+
+impl crate::geometry::Polygon {
+    /// Interior support at [native south, native north] for an admitted directed
+    /// Chart polygon. Include selected longitude sectors missing from its edges.
+    pub(crate) fn chart_envelope_poles(
+        &self,
+        frame: GeographicFrame,
+        intervals: &mut Vec<crate::geographic::CircularInterval>,
+    ) -> Result<[bool; 2]> {
+        let mut selected = [true, true];
+        let positive_side = crate::geometry::geographic_rectangle_side(frame);
+        for (index, ring) in self.rings().enumerate() {
+            let coords = ring.coords();
+            let lift = lifted_ring_area_sign(frame, coords.xs(), coords.ys(), true)?;
+            if lift.south.chart_pole(frame).is_some() || lift.north.chart_pole(frame).is_some() {
+                // Pole gauges collapse on the quotient. Their drawn longitude
+                // steps cannot determine membership of the opposite pole.
+                let shape = Shape::Polygon(self.clone());
+                let view = ScalarGeographicView::previously_admitted(frame, &shape);
+                let topology =
+                    ExactGeographicTopology::from_views_as_set(frame, std::iter::once(view))?;
+                let south = topology
+                    .locate_point(Point::new_raw_xy(0.0, -frame.pole()))?
+                    .area;
+                let north = topology
+                    .locate_point(Point::new_raw_xy(0.0, frame.pole()))?
+                    .area;
+                // A meridian missing every physical edge is wholly in or out
+                // between the poles. If neither pole is interior it can be in
+                // only when both are boundary; then either pole fan suffices.
+                if south == Loc::Boundary && north == Loc::Boundary {
+                    topology.include_north_sectors(intervals)?;
+                }
+                return Ok([south == Loc::Interior, north == Loc::Interior]);
+            }
+            // Every boundary retains the polygon side, including holes. A
+            // winding cycle separates the poles; a closed lift has both on
+            // its exterior. Intersect these choices within each polygon.
+            let left = self.ring_interior(index) == Some(positive_side);
+            if lift.chart_turn == 0 {
+                let sign = lift.orientation.expect("requested the lifted orientation");
+                if sign == 0 || (sign > 0) == left {
+                    return Ok([false, false]);
+                }
+            } else {
+                let north = (lift.chart_turn > 0) == left;
+                selected[0] &= !north;
+                selected[1] &= north;
+            }
+        }
+        Ok(selected)
+    }
 }
 
 /// Whether selected chart areal support contains the native pole in its interior.

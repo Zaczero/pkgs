@@ -1531,15 +1531,21 @@ impl ExactDyadic {
                 return Ok(result);
             }
             let drop_bits = net_exp.unsigned_abs();
-            let q = if drop_bits >= 128 {
-                0_u128
-            } else {
-                let shift = drop_bits as u32;
-                let floor = mag >> shift;
-                let half_bit = (mag >> (shift.wrapping_sub(1))) & 1;
-                let low_mask = (1_u128 << shift.wrapping_sub(1)).wrapping_sub(1);
-                let above_half = half_bit != 0 && ((mag & low_mask) != 0 || ties_away);
-                floor.wrapping_add(u128::from(above_half))
+            let q = match drop_bits.cmp(&128) {
+                Ordering::Greater => 0_u128,
+                Ordering::Equal => {
+                    // No integer bits survive, but the high bit is the half bit.
+                    let half = 1_u128 << 127;
+                    u128::from(mag > half || (ties_away && mag == half))
+                },
+                Ordering::Less => {
+                    let shift = drop_bits as u32;
+                    let floor = mag >> shift;
+                    let half_bit = (mag >> (shift.wrapping_sub(1))) & 1;
+                    let low_mask = (1_u128 << shift.wrapping_sub(1)).wrapping_sub(1);
+                    let above_half = half_bit != 0 && ((mag & low_mask) != 0 || ties_away);
+                    floor.wrapping_add(u128::from(above_half))
+                },
             };
             return Self::try_from_u128(self.negative != divisor.negative, q, 0);
         }

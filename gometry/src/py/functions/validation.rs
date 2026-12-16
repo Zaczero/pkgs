@@ -6,26 +6,25 @@
 
 use pyo3::prelude::*;
 
-use crate::crs::frame::optional_epochs_equal;
-use crate::error::Error;
-use crate::geometry::GeometryErrorKind;
+use crate::crs::frame::{
+    epoch_label, optional_crs_labels_operationally_equal, optional_epochs_equal,
+};
 use crate::geometry::space::{GeometryModel, Space};
 use crate::geometry::storage::GeometryArrayStorage;
 use crate::geometry::types::ShapeHeapMemo;
-use crate::py::errors::crs_mismatch_error;
 use crate::py::functions::bulk_rows::{StreamedRow, stream_bulk};
 use crate::py::sizeof::python_sizeof;
 use crate::py::space::{PySpace, declared_space, parse_model};
-use crate::py::support::geojson::parse_geojson_geometry_mapping;
-use crate::py::support::native_geometry_column;
-use crate::py::wire_crs::{rebase_ewkt_parse_error, resolve_wire_crs, split_ewkt_srid};
+use crate::py::support::{
+    FeaturePolicy, GeometryInputRow, GeometryRow, OwnedGeometryItem, geometry_inputs,
+    geometry_source, try_own_geometry_item,
+};
+use crate::py::wire_crs::{parse_wkt_row, resolve_wire_crs};
 use crate::py::{errors, support, vectors};
 use crate::{
-    CoordinateAxes, Crs, FrameError, GeoJsonDecodeContext, HeapSize, PyGeometry, PyGeometryArray,
-    ScalarOrIterator, Typed, ValidationIssue, classify_scalar_or_iterator,
-    coerce_geojson_geometry_value, crs_arc, crs_label, exact_geometry, expected_geometry_or_array,
-    geometry, guard_epoch_frame, io, is_wkt_string, parse_crs, parse_geojson_slice,
-    parse_wkb_geometry,
+    CoordinateAxes, Crs, GeoJsonDecodeContext, HeapSize, PyGeometry, PyGeometryArray, Typed,
+    ValidationIssue, coerce_geojson_geometry_value, crs_label, exact_geometry,
+    expected_geometry_or_array, geometry, io, is_wkt_string, parse_crs, parse_geojson_slice,
 };
 
 /// Parse and require a geometry contract at an input boundary.
@@ -34,9 +33,12 @@ use crate::{
 /// ----------
 /// value : geometry-like or iterable of geometry-like
 ///     One geometry, a `GeometryArray`, a geometry-valued `ListArray`, or an
-///     iterable. Foreign scalar inputs may be WKT, WKB, GeoJSON mappings/text,
-///     or ``__geo_interface__`` objects. Geometry-valued groups are flattened
-///     in group order and return a `GeometryArray`.
+///     iterable. A native ``Feature`` supplies its geometry, keeping its Space.
+///     In an iterable, a missing geometry contributes a missing row. Foreign
+///     mappings and providers follow ``from_geo_interface``; serialized inputs
+///     may be WKT, WKB or GeoJSON. Serialized GeoJSON defaults to CRS84;
+///     a raw mapping without a CRS is unreferenced. Geometry-valued groups
+///     are flattened in group order and return a `GeometryArray`.
 /// space : Space, optional
 ///     Require the complete interpretation, including frame, model and epoch.
 ///     Cannot be combined with ``crs``, ``model`` or ``epoch``.
@@ -70,8 +72,9 @@ use crate::{
 /// CRSError
 ///     If ``crs`` is not a recognized CRS.
 /// ParseError
-///     If foreign GeoJSON is malformed, or its legacy ``crs`` member is
-///     unsupported or conflicts with ``crs`` (``format`` is ``"geojson"``).
+///     If a foreign geometry is malformed, or a named CRS member conflicts
+///     with the requested Space. ``format`` distinguishes a geometry mapping
+///     (``"geo_interface"``) from GeoJSON text (``"geojson"``).
 /// CRSMismatchError
 ///     If an already-decoded / native / non-GeoJSON geometry's CRS conflicts
 ///     with ``crs`` or its epoch conflicts with the requirement. EWKT/EWKB
@@ -115,33 +118,22 @@ pub(crate) fn require(
             "space is mutually exclusive with crs, model and epoch",
         ));
     }
-    let required_space = space.map(|space| space.value.clone());
-    let required_model = model.map(parse_model).transpose()?;
-    let required_epoch = crate::coordinate_epoch_option("epoch", epoch)?;
-    // Parse the expected CRS once for every lane (scalar, array, foreign
-    // iterable) so row parsers never re-canonicalize the same text.
-    let expected = match &required_space {
-        Some(space) => space.crs_owned(),
-        None => parse_crs(crs)?,
-    };
-    let crs = if required_space.is_some() {
-        None
-    } else {
-        expected.clone()
-    };
-    let contract = SpaceContract {
-        space: required_space,
-        crs,
-        model: required_model,
-        epoch: required_epoch,
+    let contract = match space {
+        Some(space) => SpaceContract::Complete(space.value.clone()),
+        None => SpaceContract::Fields {
+            model: model.map(parse_model).transpose()?,
+            epoch: crate::coordinate_epoch_option("epoch", epoch)?,
+            crs: parse_crs(crs)?,
+        },
     };
     if let Some(geometry) = exact_geometry(value) {
         let geometry =
             require_geometry_contract(geometry.clone(), &contract, axes, None, Some(py))?;
         return Ok(Typed(geometry).into_pyobject(py)?.into_any().unbind());
     }
-    if let Some(column) = native_geometry_column(value)? {
-        let array = column.array();
+    let source = geometry_source(value)?;
+    let value = source.as_ref().unwrap_or(value);
+    if let Some(array) = crate::exact_geometry_array(value) {
         let array = require_array_contract(array.clone(), &contract, axes, Some(py))?;
         return Ok(array.into_pyobject(py)?.into_any().unbind());
     }
@@ -151,137 +143,146 @@ pub(crate) fn require(
         let array = require_array_contract(array, &contract, axes, Some(py))?;
         return Ok(array.into_pyobject(py)?.into_any().unbind());
     }
-    match classify_scalar_or_iterator(value)? {
-        ScalarOrIterator::Bytes(bytes) => {
-            let geometry =
-                parse_require_bytes_slice(bytes.as_slice(), expected.as_ref(), &contract)?;
-            let geometry = require_geometry_contract(geometry, &contract, axes, None, None)?;
-            Ok(Typed(geometry).into_pyobject(py)?.into_any().unbind())
-        },
-        ScalarOrIterator::Scalar => {
-            let geometry = require_geometry_contract(
-                parse_require_text_or_mapping(value, expected.as_ref(), &contract)?,
-                &contract,
-                axes,
-                None,
-                None,
-            )?;
-            Ok(Typed(geometry).into_pyobject(py)?.into_any().unbind())
-        },
-        ScalarOrIterator::GeoInterface(interface) => {
-            let parsed = parse_geojson_geometry_mapping(&interface)?;
-            let geometry = require_geometry_contract(
-                parse_require_geojson_value(&parsed, expected.as_ref(), &contract)?,
-                &contract,
-                axes,
-                None,
-                None,
-            )?;
-            Ok(Typed(geometry).into_pyobject(py)?.into_any().unbind())
-        },
-        ScalarOrIterator::Iterator(iter) => {
-            let expected_for_rows = expected.clone();
-            let empty_space = if expected.is_none() && contract.space.is_none() {
-                Space::new_planar(None, None)?
-            } else {
-                contract.input_space(expected)?
-            };
-            let row_contract = contract.clone();
-            let array = stream_bulk(
-                value,
-                iter,
-                empty_space,
-                declared_space(value),
-                move |item, row| {
-                    let geometry = if let Some(geometry) = exact_geometry(item) {
-                        geometry.clone()
-                    } else {
-                        parse_require_input(item, expected_for_rows.as_ref(), &row_contract)?
-                    };
-                    let geometry =
-                        require_geometry_contract(geometry, &row_contract, axes, Some(row), None)?;
-                    Ok(StreamedRow {
-                        shape: geometry.shape.shape().clone(),
-                        space: geometry.frame,
-                    })
-                },
-            )?;
-            contract.check(&array.frame, None)?;
-            Ok(array.into_pyobject(py)?.into_any().unbind())
-        },
+    let mut srids = io::EpsgSrids::default();
+    if source.is_none()
+        && let Some(input) = parse_require_input(value, &contract, &mut srids)?
+    {
+        let GeometryRow::Present(geometry) = input else {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "require expects a geometry, but Feature.geometry is None",
+            ));
+        };
+        let geometry = require_geometry_contract(geometry, &contract, axes, None, Some(py))?;
+        return Ok(Typed(geometry).into_pyobject(py)?.into_any().unbind());
     }
+    let iter = value.try_iter()?;
+    let empty_space = match contract.crs() {
+        Some(crs) => contract.input_space(Some(crs.clone()))?,
+        None => Space::default(),
+    };
+    let capacity = crate::optional_len(value)?.unwrap_or_default();
+    let array = stream_bulk(
+        capacity,
+        geometry_inputs(iter, crate::is_concrete_batch(value)?.then_some(capacity)),
+        empty_space,
+        declared_space(value),
+        |item, row| {
+            let parsed = match item {
+                GeometryInputRow::Original(value) => {
+                    parse_require_input(value, &contract, &mut srids)?
+                        .ok_or_else(expected_geometry_or_array)?
+                },
+                GeometryInputRow::Shapely(bytes) => parse_require_item(
+                    OwnedGeometryItem::Shapely(support::wkb_payload(bytes)?),
+                    &contract,
+                    &mut srids,
+                )?,
+            };
+            match parsed {
+                GeometryRow::Missing(space) => {
+                    if let Some(declared) = &space {
+                        contract.check(declared, Some(row))?;
+                    }
+                    Ok(GeometryRow::Missing(space))
+                },
+                GeometryRow::Present(geometry) => {
+                    let validated =
+                        require_geometry_contract(geometry, &contract, axes, Some(row), None)?;
+                    Ok(GeometryRow::Present(StreamedRow::from(validated)))
+                },
+            }
+        },
+    )?;
+    contract.check(&array.frame, None)?;
+    Ok(array.into_pyobject(py)?.into_any().unbind())
 }
 
-/// Requirements are checked against admitted values without changing their labels.
-#[derive(Clone)]
-struct SpaceContract {
-    space: Option<Space>,
-    crs: Option<Crs>,
-    model: Option<GeometryModel>,
-    epoch: Option<f64>,
+/// A complete Space asserts even the absence of a CRS or epoch. An omitted
+/// field in a partial requirement leaves that field unconstrained.
+enum SpaceContract {
+    Complete(Space),
+    Fields {
+        crs: Option<Crs>,
+        model: Option<GeometryModel>,
+        epoch: Option<f64>,
+    },
 }
 
 impl SpaceContract {
+    const fn crs(&self) -> Option<&Crs> {
+        match self {
+            Self::Complete(space) => space.crs_ref(),
+            Self::Fields { crs, .. } => crs.as_ref(),
+        }
+    }
+
+    const fn epoch(&self) -> Option<f64> {
+        match self {
+            Self::Complete(space) => space.epoch(),
+            Self::Fields { epoch, .. } => *epoch,
+        }
+    }
+
+    const fn model(&self) -> Option<GeometryModel> {
+        match self {
+            Self::Complete(space) => Some(space.model()),
+            Self::Fields { model, .. } => *model,
+        }
+    }
+
     fn check(&self, actual: &Space, row: Option<usize>) -> PyResult<()> {
-        if let Some(expected) = &self.space {
-            actual.compatible(expected, "require")?;
-        } else {
-            require_crs_match(actual.crs_ref(), self.crs.as_ref(), row)?;
-            if let Some(model) = self.model
-                && actual.model() != model
-            {
-                return Err(Error::from(GeometryErrorKind::ModelMismatch {
-                    operation: "require".into(),
-                    left: actual.model().name(),
-                    right: model.name(),
-                })
-                .into());
-            }
-            if let Some(epoch) = self.epoch
-                && !optional_epochs_equal(actual.epoch(), Some(epoch))
-            {
-                return Err(Error::from(FrameError::EpochMismatch {
-                    operation: "require".into(),
-                    left: actual.epoch(),
-                    right: Some(epoch),
-                })
-                .into());
-            }
+        let complete = matches!(self, Self::Complete(_));
+        let crs = self.crs().map(Crs::as_str);
+        if (complete || crs.is_some())
+            && !optional_crs_labels_operationally_equal(crs, actual.crs_str())?
+        {
+            return Err(errors::crs_mismatch_error(
+                format!(
+                    "expected CRS {}, got {}",
+                    crs_label(crs),
+                    crs_label(actual.crs_str())
+                ),
+                crs,
+                actual.crs_str(),
+                row,
+            ));
+        }
+        let epoch = self.epoch();
+        if (complete || epoch.is_some()) && !optional_epochs_equal(epoch, actual.epoch()) {
+            return Err(errors::epoch_mismatch_error(
+                format!(
+                    "expected coordinate epoch {}, got {}",
+                    epoch_label(epoch),
+                    epoch_label(actual.epoch())
+                ),
+                epoch,
+                actual.epoch(),
+                row,
+            ));
+        }
+        if let Some(model) = self.model()
+            && actual.model() != model
+        {
+            return Err(errors::model_mismatch_error(
+                format!(
+                    "expected model {}, got {}",
+                    model.name(),
+                    actual.model().name()
+                ),
+                "require",
+            ));
         }
         Ok(())
     }
 
     fn input_space(&self, crs: Option<Crs>) -> PyResult<Space> {
-        let epoch = self.space.as_ref().map_or(self.epoch, Space::epoch);
-        let model = self
-            .space
-            .as_ref()
-            .map_or_else(|| self.model.unwrap_or(GeometryModel::Planar), Space::model);
-        Ok(Space::new(crate::Frame::new(crs, epoch)?, model)?)
-    }
-}
-
-/// Check a native value's CRS without adopting metadata or replacing its label.
-fn require_crs_match(
-    actual: Option<&Crs>,
-    expected: Option<&Crs>,
-    row: Option<usize>,
-) -> PyResult<()> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    match actual {
-        Some(actual) if crate::crs_operationally_equal(actual, expected)? => Ok(()),
-        actual => Err(crs_mismatch_error(
-            format!(
-                "expected CRS {}, got {}",
-                crs_label(Some(expected.as_str())),
-                crs_label(actual.map(Crs::as_str)),
-            ),
-            Some(expected.as_str()),
-            actual.map(Crs::as_str),
-            row,
-        )),
+        if let Self::Complete(space) = self
+            && crs.as_ref() == space.crs_ref()
+        {
+            return Ok(space.clone());
+        }
+        let model = self.model().unwrap_or(GeometryModel::Planar);
+        Ok(Space::new(crate::Frame::new(crs, self.epoch())?, model)?)
     }
 }
 
@@ -415,95 +416,129 @@ fn require_array_contract(
 
 fn parse_require_wkt(
     text: &str,
-    fallback: Option<&Crs>,
     contract: &SpaceContract,
+    srids: &mut io::EpsgSrids,
 ) -> PyResult<PyGeometry> {
-    let (body, srid) = split_ewkt_srid(text)?;
-    let embedded = io::crs_from_optional_srid(srid)?;
-    let crs = resolve_wire_crs(embedded.map(crs_arc), fallback, "EWKT SRID")?;
-    guard_epoch_frame(None, crs.as_ref())?;
-    let shape = io::parse_wkt(body).map_err(|error| rebase_ewkt_parse_error(error, text, body))?;
-    let space = contract.input_space(crs.clone())?;
-    let geometry = PyGeometry::new_with_crs_epoch(shape, crs, space.epoch())?;
-    Ok(geometry.retag_frame(space))
+    let parsed = parse_wkt_row(text)?;
+    let embedded = srids.resolve(parsed.srid)?;
+    let crs = resolve_wire_crs(embedded, contract.crs(), "EWKT SRID")?;
+    let shape = parsed.shape;
+    let space = contract.input_space(crs)?;
+    Ok(PyGeometry::with_frame(
+        space.admit_coordinates(shape)?,
+        space,
+    ))
 }
 
+/// Serialized documents use the same CRS and Planar edge convention as
+/// `from_geojson`, even when the caller supplied no additional requirements.
 fn parse_require_geojson_value(
     value: &serde_json::Value,
-    target: Option<&Crs>,
     contract: &SpaceContract,
-) -> PyResult<PyGeometry> {
-    let Some((shape, frame)) = coerce_geojson_geometry_value(
+) -> PyResult<GeometryRow> {
+    let crs = match contract {
+        SpaceContract::Fields { crs: None, .. } => Some(crate::wgs84_crs()),
+        SpaceContract::Complete(_) | SpaceContract::Fields { crs: Some(_), .. } => {
+            contract.crs().cloned()
+        },
+    };
+    let epoch = contract.epoch();
+    support::require_geojson_crs(crs.as_deref())?;
+    let parsed = coerce_geojson_geometry_value(
         value,
-        GeoJsonDecodeContext::GeometryLike,
-        crate::io::LegacyGeoJsonCrsPolicy::Adopt(target.map(Crs::as_str)),
-        None,
-    )?
-    else {
-        return Err(crate::io::IoError::geojson(
-            "Feature has null geometry (an unlocated feature); use \
-             from_geojson to retain its properties and ID",
-        )
-        .into());
-    };
-    let epoch = contract.space.as_ref().map_or(contract.epoch, Space::epoch);
-    let frame = if let Some(epoch) = epoch {
-        Space::new(
-            crate::Frame::new(frame.crs_owned(), Some(epoch))?,
-            frame.model(),
-        )?
-    } else {
-        frame
-    };
-    Ok(PyGeometry::with_frame(shape, frame))
+        GeoJsonDecodeContext::NullableRow,
+        io::LegacyGeoJsonCrsPolicy::Fixed(crs.as_deref()),
+        epoch,
+    )?;
+    Ok(match parsed {
+        Some((shape, frame)) => GeometryRow::Present(PyGeometry::with_frame(shape, frame)),
+        None => GeometryRow::Missing(Some(Space::new_planar(crs, epoch)?)),
+    })
 }
 
-fn parse_require_bytes_slice(
-    data: &[u8],
-    fallback: Option<&Crs>,
-    contract: &SpaceContract,
-) -> PyResult<PyGeometry> {
-    if matches!(
-        data.iter()
-            .copied()
-            .find(|byte| !byte.is_ascii_whitespace()),
-        Some(b'{' | b'[')
-    ) {
-        let parsed = parse_geojson_slice(data)?;
-        return parse_require_geojson_value(&parsed, fallback, contract);
-    }
-    let geometry = parse_wkb_geometry(data)?;
-    let resolved = resolve_wire_crs(geometry.crs_ref().cloned(), fallback, "EWKB SRID")?;
-    Ok(geometry.retag_frame(contract.input_space(resolved)?))
-}
-
+/// Acquire once, both for the scalar/iterator decision and for every row.
+/// Only a non-scalar returns None; a missing feature is still a scalar row.
 fn parse_require_input(
-    geom: &Bound<'_, PyAny>,
-    fallback: Option<&Crs>,
+    value: &Bound<'_, PyAny>,
     contract: &SpaceContract,
-) -> PyResult<PyGeometry> {
-    if let Some(bytes) = crate::capture_bytes(geom)?.bytes() {
-        return parse_require_bytes_slice(bytes.as_slice(), fallback, contract);
-    }
-    parse_require_text_or_mapping(geom, fallback, contract)
-}
-fn parse_require_text_or_mapping(
-    geom: &Bound<'_, PyAny>,
-    fallback: Option<&Crs>,
-    contract: &SpaceContract,
-) -> PyResult<PyGeometry> {
-    if let Ok(text) = geom.cast::<pyo3::types::PyString>() {
+    srids: &mut io::EpsgSrids,
+) -> PyResult<Option<GeometryRow>> {
+    if let Ok(text) = value.cast::<pyo3::types::PyString>() {
         let text = text.to_cow()?;
-        if is_wkt_string(text.as_ref()) {
-            return parse_require_wkt(text.as_ref(), fallback, contract);
-        }
-        // GeoJSON text: same shared coercer as mapping / interface / bytes.
-        let parsed = support::parse_geojson_text(text.as_ref())?;
-        return parse_require_geojson_value(&parsed, fallback, contract);
+        let row = if is_wkt_string(&text) {
+            GeometryRow::Present(parse_require_wkt(&text, contract, srids)?)
+        } else {
+            parse_require_geojson_value(&support::parse_geojson_text(&text)?, contract)?
+        };
+        return Ok(Some(row));
     }
-    let interface = geom.getattr_opt(pyo3::intern!(geom.py(), "__geo_interface__"))?;
-    let parsed = parse_geojson_geometry_mapping(interface.as_ref().unwrap_or(geom))?;
-    parse_require_geojson_value(&parsed, fallback, contract)
+    let Some(item) = try_own_geometry_item(value, FeaturePolicy::Project)? else {
+        return Ok(None);
+    };
+    Ok(Some(parse_require_item(item, contract, srids)?))
+}
+
+fn parse_require_item(
+    mut item: OwnedGeometryItem,
+    contract: &SpaceContract,
+    srids: &mut io::EpsgSrids,
+) -> PyResult<GeometryRow> {
+    let row = match item {
+        OwnedGeometryItem::Missing => GeometryRow::Missing(None),
+        OwnedGeometryItem::Native(geometry) => GeometryRow::Present(geometry),
+        OwnedGeometryItem::Bytes(bytes) => {
+            let data = bytes.as_slice();
+            if matches!(
+                data.iter()
+                    .copied()
+                    .find(|byte| !byte.is_ascii_whitespace()),
+                Some(b'{' | b'[')
+            ) {
+                parse_require_geojson_value(&parse_geojson_slice(data)?, contract)?
+            } else {
+                let (shape, embedded) = srids.decode_wkb(data)?;
+                let resolved = resolve_wire_crs(embedded, contract.crs(), "EWKB SRID")?;
+                let space = contract.input_space(resolved)?;
+                GeometryRow::Present(PyGeometry::with_frame(
+                    space.admit_coordinates(shape)?,
+                    space,
+                ))
+            }
+        },
+        OwnedGeometryItem::Mapping(_) | OwnedGeometryItem::Shapely(_) => {
+            // The carrier supplies Planar edges. Import its frame first, then
+            // check the requested model just as for native and GeoJSON rows.
+            let selected = match contract {
+                SpaceContract::Complete(space) => Some(Space::planar(space.frame().clone())),
+                SpaceContract::Fields {
+                    crs: Some(crs),
+                    epoch,
+                    ..
+                } => Some(Space::new_planar(Some(crs.clone()), *epoch)?),
+                SpaceContract::Fields { crs: None, .. } => None,
+            };
+            let row: GeometryRow = item.parse_row(selected.as_ref(), srids)?;
+            // A partial requirement can supply an epoch while adopting an
+            // embedded CRS. An explicit Space already includes its own epoch.
+            if selected.is_none()
+                && let Some(epoch) = contract.epoch()
+            {
+                let stamped = |space: &Space| Space::new_planar(space.crs_owned(), Some(epoch));
+                match row {
+                    GeometryRow::Present(geometry) => {
+                        let space = stamped(&geometry.frame)?;
+                        GeometryRow::Present(geometry.retag_frame(space))
+                    },
+                    GeometryRow::Missing(space) => {
+                        GeometryRow::Missing(space.as_ref().map(stamped).transpose()?)
+                    },
+                }
+            } else {
+                row
+            }
+        },
+    };
+    Ok(row)
 }
 
 /// A structured geometry-validity verdict.

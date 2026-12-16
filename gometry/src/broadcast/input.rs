@@ -2,21 +2,13 @@
 //! scalar `Geometry` or a `GeometryArray`, plus the native-type extractors.
 
 use crate::broadcast::{
-    Bound, PyAny, PyAnyMethods as _, PyErr, PyGeometry, PyGeometryArray, PyResult, PyTypeError,
-    crs_arc, ensure_same_len,
+    Bound, PyAny, PyErr, PyGeometry, PyGeometryArray, PyResult, PyTypeError, ensure_same_len,
 };
 use crate::geometry::space::{ModelConstraint, Space};
+use crate::py::support::geojson::has_geo_interface;
+use crate::py::support::is_shapely_geometry;
 #[cfg(test)]
 use crate::test_support::binary_dispatch_counters;
-
-pub(crate) fn parse_wkb_geometry(value: &[u8]) -> crate::error::Result<PyGeometry> {
-    let geometry = crate::io::parse_wkb(value)?;
-    let crs = crate::io::crs_from_optional_srid(geometry.srid)?;
-    Ok(PyGeometry::with_frame(
-        geometry.shape,
-        Space::new_planar(crs.map(crs_arc), None)?,
-    ))
-}
 
 /// The canonical "wrong argument type" error for the dispatch helpers, owned in
 /// one place instead of repeating the literal at every operand check.
@@ -28,14 +20,16 @@ pub(crate) fn expected_geometry_or_array() -> PyErr {
 /// exposing ``__geo_interface__`` gets a conversion hint instead of a bare
 /// type error — the ecosystem's duck type is the #1 mixed-object mistake.
 pub(crate) fn expected_geometry_or_array_for(value: &Bound<'_, PyAny>) -> PyErr {
-    if value
-        .getattr_opt(pyo3::intern!(value.py(), "__geo_interface__"))
-        .unwrap_or(None)
-        .is_some()
-    {
+    if is_shapely_geometry(value).unwrap_or(false) {
         return PyTypeError::new_err(
             "expected Geometry or GeometryArray, got a foreign geometry object; \
-             convert it with gometry.from_geojson(obj) (reads __geo_interface__)",
+             convert Shapely geometry with gometry.require(obj)",
+        );
+    }
+    if has_geo_interface(value).unwrap_or(false) {
+        return PyTypeError::new_err(
+            "expected Geometry or GeometryArray, got a foreign geometry object; \
+             convert it with gometry.from_geo_interface(obj)",
         );
     }
     expected_geometry_or_array()

@@ -6,13 +6,14 @@
 
 use super::sampling::SourceSiteSampler as _;
 use super::{
-    ArealLayout, MappedGeographicReference, RegionSource, SpaceCoordinateRequest, TargetAdmission,
+    ArealLayout, MappedGeographicReference, RegionSource, RegionalSite, SpaceCoordinateRequest,
+    TargetAdmission,
 };
 use crate::error::Result;
 use crate::geometry::graph::SelectedLayout;
 use crate::geometry::{Bounds, Point, TopologyDomain};
 
-fn target_poles(frame: crate::geographic::GeographicFrame) -> Result<[Point; 2]> {
+pub(super) fn target_poles(frame: crate::geographic::GeographicFrame) -> Result<[Point; 2]> {
     let [north, south] = [90.0, -90.0].map(|latitude| {
         frame
             .point_from_geodesic(Point::new_raw_xy(0.0, latitude))
@@ -115,7 +116,7 @@ pub(super) fn regular_box_admission(
             // enclosure, not by source occupancy or a sampled candidate box.
             let orientation = frame.orientation();
             let anchor = MappedGeographicReference::Regional {
-                unselected_site: north,
+                site: RegionalSite::Excluded(north),
                 map_reversed: reversed
                     ^ (orientation.longitude_east() != orientation.latitude_north()),
             };

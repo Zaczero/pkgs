@@ -1,7 +1,7 @@
 use pyo3::exceptions::PyTypeError;
 
 use crate::boundary::FloatInput;
-use crate::boundary::reserve::collect_with_first;
+use crate::boundary::reserve::visit_py_iter_from_iter;
 use crate::check_i32_min;
 use crate::py::crs::{
     Bound, CrsCoordinateArgs, IntoPyObject as _, Py, PyAny, PyAnyMethods as _, PyErr, PyResult,
@@ -582,17 +582,42 @@ pub(crate) fn crs_transform_bounds(
         ));
     };
     let first = first?;
-    let first_scalar = crate::f64_scalar_named("bounds", &first)?;
-    let items = if first_scalar.is_some() {
+    // Capture each value before requesting the next: producers can reuse a
+    // row buffer. Preserve error precedence: outer iteration, CRS/options,
+    // then numeric and row-shape diagnostics.
+    let captured = if let Some(first) = crate::f64_scalar_named("bounds", &first)? {
+        let mut values = Vec::with_capacity(6);
+        values.push(first);
+        let mut valid = if first.is_finite() {
+            Ok(())
+        } else {
+            Err(GeometryError::new_err("bounds must be finite"))
+        };
         crate::collect_py_iter_at_most_from_iter(
             bounds,
-            std::iter::once(Ok(first)).chain(iter),
-            6,
-            Ok,
+            iter,
+            5,
+            |item| {
+                if valid.is_ok() {
+                    valid =
+                        crate::finite_f64_required("bounds", &item).map(|value| values.push(value));
+                }
+                Ok(())
+            },
             |_| GeometryError::new_err("bounds must be a 4-tuple or 6-tuple of finite floats"),
-        )?
+        )?;
+        valid.map(|()| BoundsShape::One(values))
     } else {
-        collect_with_first(bounds, first, iter)?
+        let capacity = crate::optional_len(bounds)?.unwrap_or(1);
+        let mut rows = None;
+        let mut valid = push_bounds_row(&mut rows, &first, capacity);
+        visit_py_iter_from_iter(bounds, iter, |item| {
+            if valid.is_ok() {
+                valid = push_bounds_row(&mut rows, &item, capacity);
+            }
+            Ok(())
+        })?;
+        valid.map(|()| BoundsShape::Many(rows.expect("a first valid row creates its output")))
     };
     let source = crs_normalize(source)?;
     let target = crs_normalize(target)?;
@@ -607,7 +632,7 @@ pub(crate) fn crs_transform_bounds(
         force_over,
     }
     .parse()?;
-    let (result, execution) = (match classify_bounds_shape(py, &items, first_scalar)? {
+    let (result, execution) = (match captured? {
         BoundsShape::One(values) => match values.as_slice() {
             [minx, miny, maxx, maxy] => {
                 let (result, execution) = crs::transform_bounds(
@@ -690,87 +715,42 @@ enum BoundsShape {
     Many(BoundsRows),
 }
 
-/// Structural One|Many classification over already-materialized bounds items.
-///
-/// A leading finite float means a scalar box (every element must be a finite
-/// float; length must be 4 or 6). Otherwise each item is a row box — a
-/// malformed scalar is never re-routed into the batch error lane.
-fn classify_bounds_shape(
-    py: Python<'_>,
-    items: &[Bound<'_, PyAny>],
-    first_scalar: Option<f64>,
-) -> PyResult<BoundsShape> {
-    // Empty input is not a batch of zero rows — it fails the scalar contract
-    // (same diagnostic as a wrong-length box).
-    if items.is_empty() {
+fn push_bounds_row(
+    rows: &mut Option<BoundsRows>,
+    item: &Bound<'_, PyAny>,
+    capacity: usize,
+) -> PyResult<()> {
+    let values =
+        crate::float_values_at_most(item.py(), item, "bounds", FloatInput::Parameter, 6, |got| {
+            GeometryError::new_err(format!(
+                "bounds rows must be 4-tuples or 6-tuples of finite floats; got {got} values"
+            ))
+        })?;
+    let row_width = values.len();
+    if !matches!(row_width, 4 | 6) {
         return Err(GeometryError::new_err(
-            "bounds must be a 4-tuple or 6-tuple of finite floats",
+            "bounds rows must be 4-tuples or 6-tuples of finite floats",
         ));
     }
-    if let Some(first) = first_scalar {
-        if !first.is_finite() {
-            return Err(GeometryError::new_err("bounds must be finite"));
-        }
-        let mut values = Vec::with_capacity(items.len());
-        values.push(first);
-        for item in items.iter().skip(1) {
-            // Match float_values' element contract: f64-extractable only.
-            let value = crate::finite_f64_required("bounds", item)?;
-            values.push(value);
-        }
-        if !matches!(values.len(), 4 | 6) {
+    let rows = rows.get_or_insert_with(|| match row_width {
+        4 => BoundsRows::TwoD(Vec::with_capacity(capacity)),
+        6 => BoundsRows::ThreeD(Vec::with_capacity(capacity)),
+        _ => unreachable!("checked row width above"),
+    });
+    match (rows, values.as_slice()) {
+        (BoundsRows::TwoD(output), [minx, miny, maxx, maxy]) => {
+            output.push((*minx, *miny, *maxx, *maxy));
+        },
+        (BoundsRows::ThreeD(output), [minx, miny, minz, maxx, maxy, maxz]) => {
+            output.push((*minx, *miny, *minz, *maxx, *maxy, *maxz));
+        },
+        _ => {
             return Err(GeometryError::new_err(
-                "bounds must be a 4-tuple or 6-tuple of finite floats",
+                "bounds rows must all have the same dimensionality",
             ));
-        }
-        return Ok(BoundsShape::One(values));
+        },
     }
-    let mut rows = None;
-    let mut width = None;
-    for item in items {
-        let values =
-            crate::float_values_at_most(py, item, "bounds", FloatInput::Parameter, 6, |got| {
-                GeometryError::new_err(format!(
-                    "bounds rows must be 4-tuples or 6-tuples of finite floats; got {got} values"
-                ))
-            })?;
-        let row_width = values.len();
-        if !matches!(row_width, 4 | 6) {
-            return Err(GeometryError::new_err(
-                "bounds rows must be 4-tuples or 6-tuples of finite floats",
-            ));
-        }
-        if let Some(width) = width {
-            if width != row_width {
-                return Err(GeometryError::new_err(
-                    "bounds rows must all have the same dimensionality",
-                ));
-            }
-        } else {
-            width = Some(row_width);
-            rows = Some(match row_width {
-                4 => BoundsRows::TwoD(Vec::with_capacity(items.len())),
-                6 => BoundsRows::ThreeD(Vec::with_capacity(items.len())),
-                _ => unreachable!("checked row width above"),
-            });
-        }
-        match (
-            rows.as_mut()
-                .expect("the first valid row creates its output"),
-            values.as_slice(),
-        ) {
-            (BoundsRows::TwoD(output), [minx, miny, maxx, maxy]) => {
-                output.push((*minx, *miny, *maxx, *maxy));
-            },
-            (BoundsRows::ThreeD(output), [minx, miny, minz, maxx, maxy, maxz]) => {
-                output.push((*minx, *miny, *minz, *maxx, *maxy, *maxz));
-            },
-            _ => unreachable!("checked homogeneous bounds width"),
-        }
-    }
-    Ok(BoundsShape::Many(
-        rows.expect("nonempty batch contains at least one valid row"),
-    ))
+    Ok(())
 }
 
 #[pyfunction(signature = (

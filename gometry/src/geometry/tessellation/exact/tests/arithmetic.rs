@@ -1641,3 +1641,30 @@ fn filtered_predicates_agree_with_exact_and_cover_subnormals() {
         incircle_dyadic(ordinary[0], ordinary[1], ordinary[2], ordinary[3]).unwrap()
     );
 }
+
+#[test]
+fn nearest_integer_quotient_at_full_width_half_bit() {
+    let half = 1_u128 << 127;
+    for negative in [false, true] {
+        let unit = ExactDyadic::from_i64(if negative { -1 } else { 1 });
+        let zero = ExactDyadic::zero();
+        let one = ExactDyadic::one();
+        for (magnitude, toward, away) in [
+            (half - 1, &zero, &zero),
+            (half, &zero, &unit),
+            (half + 1, &unit, &unit),
+        ] {
+            let value = ExactDyadic::try_from_u128(negative, magnitude, -128).unwrap();
+            assert_eq!(
+                &value.nearest_integer_quotient_ties_to_zero(&one).unwrap(),
+                toward
+            );
+            assert_eq!(
+                &value
+                    .nearest_integer_quotient_ties_away_with_work(&one, &mut Unmetered)
+                    .unwrap(),
+                away
+            );
+        }
+    }
+}

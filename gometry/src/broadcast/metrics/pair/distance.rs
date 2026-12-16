@@ -266,6 +266,9 @@ pub(crate) fn pair_dwithin_geodesic_in_domain(
     {
         ensure_geodesic_shape(metric.frame, a.shape())?;
         ensure_geodesic_shape(metric.frame, b.shape())?;
+        if metric.spherical_radius().is_some() {
+            return metric.frame.same_spherical_site(*left, *right);
+        }
         return Ok(metric.frame.quotient_vertex(left.x, left.y)
             == metric.frame.quotient_vertex(right.x, right.y));
     }
@@ -286,6 +289,12 @@ pub(crate) fn pair_dwithin_geodesic_in_domain(
         if let Some((point, points)) = point_set {
             ensure_geodesic_shape(metric.frame, a.shape())?;
             ensure_geodesic_shape(metric.frame, b.shape())?;
+            if metric.spherical_radius().is_some() {
+                let key = metric.frame.original_spherical_site_key(point);
+                return Ok(points
+                    .iter_coords()
+                    .any(|site| metric.frame.original_spherical_site_key(site) == key));
+            }
             let key = metric.frame.quotient_vertex(point.x, point.y);
             return Ok(points
                 .iter_coords()

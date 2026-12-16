@@ -1143,22 +1143,6 @@ impl PyGeometry {
         self.frame.crs_str()
     }
 
-    /// New geometry with an explicit CRS and coordinate epoch (and a fresh
-    /// bounds cache). Prefer [`with_shape`](Self::with_shape) when the CRS and
-    /// epoch are inherited from an existing geometry.
-    pub(crate) fn new_with_crs_epoch(
-        shape: impl crate::geometry::IntoSharedShape,
-        crs: Option<Crs>,
-        epoch: Option<f64>,
-    ) -> crate::Result<Self> {
-        Ok(Self {
-            shape: shape.into_shared(),
-            row_products: RowProducts::fresh(1),
-            product_row: 0,
-            frame: Space::new_planar(crs, epoch)?,
-        })
-    }
-
     /// New WGS84 lon/lat geometry with no coordinate epoch.
     #[cfg(test)]
     pub(crate) fn wgs84(shape: impl crate::geometry::IntoSharedShape) -> Self {

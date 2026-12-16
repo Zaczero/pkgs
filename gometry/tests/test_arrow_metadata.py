@@ -17,6 +17,26 @@ from tests._support import arrow_geometries
 pa = pytest.importorskip('pyarrow')
 
 
+def test_nested_extensions_are_not_anonymous_geometry_rows() -> None:
+    space = gm.Space(crs=4326, epoch=2010, model='spherical')
+    column = gm.GeometryArray([gm.Point(1, 2, space=space)]).to_arrow(encoding='wkb')
+    dictionary = pa.DictionaryArray.from_arrays([0, None], column)
+    union = pa.UnionArray.from_dense(
+        pa.array([0], type=pa.int8()), pa.array([0], type=pa.int32()), [column]
+    )
+    for storage in (
+        dictionary,
+        pa.chunked_array([dictionary]),
+        union,
+        pa.RunEndEncodedArray.from_arrays([2], column),
+    ):
+        for rows in (storage, storage[:0]):
+            with pytest.raises(TypeError, match='nested Arrow extension'):
+                gm.GeometryArray(rows)
+    raw = pa.DictionaryArray.from_arrays([0, None], column.storage)
+    assert list(gm.GeometryArray(raw)) == [gm.Point(1, 2), None]
+
+
 _RADIAN_CRS = (
     'GEOGCS["WGS 84 rad",'
     'DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],'

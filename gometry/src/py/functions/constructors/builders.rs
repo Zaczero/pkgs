@@ -29,7 +29,9 @@ mod array;
 mod tests;
 
 pub(super) use array::build_geometry_array;
-pub(crate) use array::{build_composite, build_geometry_collection, require_planar};
+pub(crate) use array::{
+    build_composite, build_curve_polygon, build_geometry_collection, require_planar,
+};
 use data::polygon_from_coordinates_item;
 use frame::geometry_from_source;
 pub(crate) use multipart::{build_multi_line_string, build_multi_point, build_multi_polygon};

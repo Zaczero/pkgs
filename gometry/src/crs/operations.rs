@@ -594,8 +594,7 @@ pub(super) fn operation_infos_from_list(
             operation_for_info,
             source.to_owned(),
             target.to_owned(),
-            options.source_epoch,
-            options.target_epoch,
+            options,
         ));
     }
     operations

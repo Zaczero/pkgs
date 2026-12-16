@@ -150,7 +150,7 @@ impl StageProgram<'_, '_> {
 /// The current domain consumer uses represented point constraints. An exact
 /// center not representable in that interface leaves this optional law unresolved
 /// instead of moving the omitted pole to a rounded source coordinate.
-fn source_origin(prefix: &ExactAffine) -> Result<Option<[f64; 2]>> {
+pub(super) fn source_origin(prefix: &ExactAffine) -> Result<Option<[f64; 2]>> {
     let Some(inverse) = prefix.inverse_xy()? else {
         return Ok(None);
     };

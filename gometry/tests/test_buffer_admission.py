@@ -784,6 +784,45 @@ def test_arrow_c_malformed_payload_rejected() -> None:
         arrow_geometries(pa.array([b'\x01'], type=pa.binary()))
 
 
+@pytest.mark.parametrize('read', [arrow_geometries, _lib._geometry_from_arrow])
+@pytest.mark.parametrize(
+    ('missing', 'count', 'expected'),
+    [
+        ((1,), 0, None),  # Visible null despite an all-valid declaration.
+        ((0,), 3, None),  # Visible value despite an all-null declaration.
+        ((), 1, None),  # No bitmap can account for a declared null.
+        ((0, 2), 2, ['POINT (1 2)']),  # Both nulls outside the slice.
+        ((1,), -1, [None]),
+        ((), -1, ['POINT (1 2)']),
+        ((), 0, ['POINT (1 2)']),
+    ],
+)
+def test_projected_child_null_count(read, missing, count, expected) -> None:
+    """The table and selected-geometry readers must agree on sliced children."""
+    point = gm.Point(1, 2).to_wkb()
+    values = pa.array(
+        [None if i in missing else point for i in range(3)], type=pa.binary()
+    )
+    batch = pa.record_batch([values], names=['geometry'])
+    schema, array = batch.__arrow_c_array__()
+    pointer = ctypes.pythonapi.PyCapsule_GetPointer
+    pointer.restype = ctypes.c_void_p
+    pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+    root = _ArrowArray.from_address(pointer(array, b'arrow_array'))
+    root.offset = 1
+    root.length = 1
+    child = ctypes.cast(root.children, ctypes.POINTER(ctypes.POINTER(_ArrowArray)))[
+        0
+    ].contents
+    child.null_count = count
+    provider = _capsule_provider(schema, array)
+    if expected is None:
+        with pytest.raises(gm.ParseError, match=r'null_count.*validity bitmap'):
+            read(provider)
+    else:
+        assert read(provider).to_wkt() == expected
+
+
 def test_arrow_c_sliced_struct_child_null_count_raw_length() -> None:
     """Struct-child null_count is validated against the raw child length, not
     the projected parent-visible length.
@@ -1164,6 +1203,18 @@ def test_zero_batch_binary_with_illegal_child_rejected() -> None:
     )) as exc2:
         arrow_geometries(_ArrayCapsuleOnly(schema_cap, array_cap))
     assert type(exc2.value).__name__ != 'PanicException'
+
+
+def test_sliced_wkb_validity_counts_only_visible_rows() -> None:
+    point = gm.Point(1, 2).to_wkb()
+    # A cleared prefix, suffix and padding surround an all-present window
+    # crossing a byte boundary. The adjacent slice includes one of the nulls.
+    column = pa.array([None] * 7 + [point, point, None], type=pa.binary())
+    for length, expected in ((2, [False, False]), (3, [False, False, True])):
+        selected = column.slice(7, length)
+        assert selected.null_count == expected.count(True)
+        for source in (selected, _StreamOnly(pa.chunked_array([selected]))):
+            assert arrow_geometries(source).is_missing.tolist() == expected
 
 
 def _f5_arrow_c_structs():

@@ -29,6 +29,17 @@ def test_source_latitude_and_projection_domain_are_distinct(
     assert exc.value.code == code
     assert exc.value.coordinate_index == 0
     assert exc.value.row is None
+    assert (exc.value.source, exc.value.target) == ('EPSG:4326', 'EPSG:3857')
+
+
+@pytest.mark.parametrize('target', [3857, 32660])
+@pytest.mark.parametrize('force_over', [False, True])
+def test_projection_failure_identifies_crs_pair(target: int, force_over: bool) -> None:
+    with pytest.raises(gm.TransformError) as exc:
+        gm.crs_transform(4326, target, [0.0, 0.0], [0.0, 91.0], force_over=force_over)
+    assert exc.value.code == 'invalid_coordinate'
+    assert exc.value.coordinate_index == 1
+    assert (exc.value.source, exc.value.target) == ('EPSG:4326', f'EPSG:{target}')
 
 
 @pytest.mark.parametrize(

@@ -2,8 +2,7 @@
 
 use crate::grid::geohash::{self as kernel, Geohash};
 use crate::py::cells::coverage_ops::{
-    GridCoverError, RectCoverSpec, build_rect_coverage_ids, coverage_factory_shapes,
-    parse_max_cells,
+    GridCoverError, RectCoverSpec, build_rect_coverage_ids, parse_max_cells,
 };
 use crate::py::cells::geohash::cell::parse_geohash_precision;
 use crate::py::cells::{
@@ -24,8 +23,10 @@ impl RectCoverSpec for GeohashCoverSpec {
 ///
 /// The result is a ``CellArray`` for scalar input or ``ListArray[CellArray]`` for
 /// array input, with geohash cells selected by ``cell_rule``.
-/// Keep the source geometry separately and use the free ``gm.*`` predicates
-/// for exact geometry questions.
+///
+/// Coverage tests the geometry after WGS 84 normalization. It is not a
+/// complete filter for independently assigned point IDs. Use `SpatialIndex`
+/// in the source Space to find matching rows.
 ///
 /// Parameters
 /// ----------
@@ -39,11 +40,9 @@ impl RectCoverSpec for GeohashCoverSpec {
 ///     Geohash precision (``1``-``12``; finer at higher values).
 ///
 /// cell_rule : {'within', 'center', 'overlap', 'bbox'}, default 'overlap'
-///     Which cells to materialize. ``'within'`` selects cells entirely inside;
-///     ``'center'`` selects cells whose center is inside; ``'overlap'``
-///     selects every cell touching the geometry; and ``'bbox'`` selects every
-///     cell meeting the geometry's envelope (one window per part, split at the
-///     antimeridian). The rule never affects exact predicates.
+///     Select cells wholly inside, cells whose center is covered, all cells
+///     touching the geometry (including the boundary), or cells meeting a
+///     part's envelope (split at the antimeridian), respectively.
 ///
 /// max_cells : int or None, default 1000000
 ///     Hard cap on returned cells and retained result allocation. Discarded
@@ -95,15 +94,8 @@ pub(super) fn geohash_cover(
             if geometry.shape.is_empty() {
                 return Err(GridCoverError::Empty("geohash"));
             }
-            let bbox_shape = (cell_rule == CellRule::Bbox)
-                .then(|| coverage_factory_shapes(geometry, "geohash"))
-                .transpose()?;
-            let cover_shape = bbox_shape
-                .as_ref()
-                .unwrap_or_else(|| geometry.shape.as_ref());
             build_rect_coverage_ids::<GeohashCoverSpec>(
                 geometry,
-                cover_shape,
                 precision,
                 cell_rule,
                 effective_max_cells,

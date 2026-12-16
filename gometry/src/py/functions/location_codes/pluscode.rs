@@ -57,11 +57,19 @@ fn olc_digit(value: i64) -> u8 {
         .expect("OLC digit is bounded by the alphabet")
 }
 
-/// Reference `locationToIntegers`: clip latitude, wrap longitude, floor to
-/// the finest integer grid.
+/// Choose the cell at or below the input, using the same binary64 boundaries
+/// as decoding. The scaled product can round across an integer (e.g. 129.7°).
+/// At these scales even a half-step tie leaves the nearest grid line within
+/// one cell, so comparing against that one boundary suffices.
+fn grid_floor(degrees: f64, scale: i64) -> i64 {
+    let nearest = (degrees * scale as f64).round();
+    (nearest as i64).wrapping_sub(i64::from(degrees < nearest / scale as f64))
+}
+
+/// Clip latitude and wrap longitude on the integer lattice, not in degrees:
+/// adding a turn to a point just west of Greenwich can round it to 360°.
 fn olc_integers(latitude: f64, longitude: f64) -> (i64, i64) {
-    let latitude = latitude.clamp(-90.0, 90.0);
-    let mut lat = (latitude * OLC_FINAL_LAT_PRECISION as f64).floor() as i64;
+    let mut lat = grid_floor(latitude, OLC_FINAL_LAT_PRECISION);
     lat = lat.wrapping_add(90_i64.wrapping_mul(OLC_FINAL_LAT_PRECISION));
     lat = lat.clamp(
         0,
@@ -69,8 +77,7 @@ fn olc_integers(latitude: f64, longitude: f64) -> (i64, i64) {
             .wrapping_mul(OLC_FINAL_LAT_PRECISION)
             .wrapping_sub(1),
     );
-    let longitude = longitude.rem_euclid(360.0);
-    let mut lng = (longitude * OLC_FINAL_LNG_PRECISION as f64).floor() as i64;
+    let mut lng = grid_floor(longitude, OLC_FINAL_LNG_PRECISION);
     lng = lng.wrapping_add(180_i64.wrapping_mul(OLC_FINAL_LNG_PRECISION));
     lng = lng.rem_euclid(360_i64.wrapping_mul(OLC_FINAL_LNG_PRECISION));
     (lat, lng)
@@ -183,13 +190,9 @@ pub(super) fn olc_is_valid(code: &str) -> bool {
             return false;
         }
     }
-    if suffix.len() == 1 {
-        return false;
-    }
-    // Without padding, the separator is the only non-digit byte. With padding,
-    // its validated start is the significant digit count.
-    let digit_count = padding.unwrap_or_else(|| bytes.len().wrapping_sub(1));
-    if digit_count > OLC_MAX_DIGITS {
+    // Shortening removes prefix pairs, never suffix digits. Count the restored
+    // prefix too, so recovery cannot silently truncate an overlong short code.
+    if suffix.len() == 1 || suffix.len() > OLC_MAX_DIGITS - OLC_SEPARATOR_POSITION {
         return false;
     }
     bytes
@@ -244,8 +247,6 @@ pub(super) fn olc_decode(code: &str) -> OlcArea {
         .expect("full code digit count fits the fixed OLC buffer");
     let mut normal_lat = -90 * OLC_PAIR_PRECISION;
     let mut normal_lng = -180 * OLC_PAIR_PRECISION;
-    let mut grid_lat = 0_i64;
-    let mut grid_lng = 0_i64;
     let pair_digits = digits.len().min(OLC_PAIR_CODE_LENGTH);
     let mut place = OLC_PAIR_FIRST_PLACE;
     let pair_values = digits
@@ -260,45 +261,23 @@ pub(super) fn olc_decode(code: &str) -> OlcArea {
             place /= 20;
         }
     }
-    let (lat_precision, lng_precision) = if digits.len() > OLC_PAIR_CODE_LENGTH {
-        let mut row_place = OLC_GRID_ROWS.pow(4);
-        let mut column_place = OLC_GRID_COLUMNS.pow(4);
-        let grid_digits = digits
-            .get(OLC_PAIR_CODE_LENGTH..)
-            .expect("grid digits follow the fixed pair prefix");
-        for (offset, &digit) in grid_digits.iter().enumerate() {
-            grid_lat = grid_lat.wrapping_add((digit / OLC_GRID_COLUMNS).wrapping_mul(row_place));
-            grid_lng = grid_lng.wrapping_add((digit % OLC_GRID_COLUMNS).wrapping_mul(column_place));
-            if offset < grid_digits.len().wrapping_sub(1) {
-                row_place /= OLC_GRID_ROWS;
-                column_place /= OLC_GRID_COLUMNS;
-            }
-        }
-        (
-            row_place as f64 / OLC_FINAL_LAT_PRECISION as f64,
-            column_place as f64 / OLC_FINAL_LNG_PRECISION as f64,
-        )
-    } else {
-        (
-            place as f64 / OLC_PAIR_PRECISION as f64,
-            place as f64 / OLC_PAIR_PRECISION as f64,
-        )
-    };
-    // The reference rounds to 14 decimals to shed float noise.
-    let round14 = |value: f64| (value * 1e14).round() / 1e14;
-    let lat_lo = round14(
-        normal_lat as f64 / OLC_PAIR_PRECISION as f64
-            + grid_lat as f64 / OLC_FINAL_LAT_PRECISION as f64,
-    );
-    let lng_lo = round14(
-        normal_lng as f64 / OLC_PAIR_PRECISION as f64
-            + grid_lng as f64 / OLC_FINAL_LNG_PRECISION as f64,
-    );
+    // Keep both corners on the finest integer grid until the final division.
+    // Adjacent cells then share an identical boundary even at 15 digits.
+    let mut lat = normal_lat.wrapping_mul(OLC_GRID_ROWS_FINE_FACTOR);
+    let mut lng = normal_lng.wrapping_mul(OLC_GRID_COLUMNS_FINE_FACTOR);
+    let mut height = place.wrapping_mul(OLC_GRID_ROWS_FINE_FACTOR);
+    let mut width = place.wrapping_mul(OLC_GRID_COLUMNS_FINE_FACTOR);
+    for &digit in digits.iter().skip(pair_digits) {
+        height /= OLC_GRID_ROWS;
+        width /= OLC_GRID_COLUMNS;
+        lat = lat.wrapping_add((digit / OLC_GRID_COLUMNS).wrapping_mul(height));
+        lng = lng.wrapping_add((digit % OLC_GRID_COLUMNS).wrapping_mul(width));
+    }
     OlcArea {
-        lat_lo,
-        lng_lo,
-        lat_hi: round14(lat_lo + lat_precision),
-        lng_hi: round14(lng_lo + lng_precision),
+        lat_lo: lat as f64 / OLC_FINAL_LAT_PRECISION as f64,
+        lng_lo: lng as f64 / OLC_FINAL_LNG_PRECISION as f64,
+        lat_hi: lat.wrapping_add(height) as f64 / OLC_FINAL_LAT_PRECISION as f64,
+        lng_hi: lng.wrapping_add(width) as f64 / OLC_FINAL_LNG_PRECISION as f64,
         length: digits.len(),
     }
 }

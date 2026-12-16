@@ -2,12 +2,11 @@
 //! and exact spherical area. Decoded once from a [`CellId`], all `Copy` —
 //! no heap, no wrapper types.
 
+use crate::geographic::spherical_angles::SphericalCenterFrame;
 use crate::geometry::types::{SurfaceRing, SurfaceSide};
 use crate::geometry::{CoordSeq, Point, Polygon, Ring, Shape};
 use crate::grid::s2::cellid::{CellId, Face};
-use crate::grid::s2::projection::{
-    Point3, face_uv_to_xyz, point_to_lonlat, siti_to_st, st_to_uv, valid_face_uv,
-};
+use crate::grid::s2::projection::{Point3, face_uv_to_xyz, point_to_lonlat, siti_to_st, st_to_uv};
 
 /// A cell's (u, v) bounds on its face.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -166,12 +165,38 @@ impl Cell {
 
     /// The four corners on the unit sphere, CCW from the (lo, lo) corner.
     pub(crate) fn vertices_point(self) -> [Point3; 4] {
+        self.uv_vertices(0.0)
+    }
+
+    /// Outer error bound in face coordinates, not a contact tolerance.
+    /// Descendant UV coordinates lie between these same monotone grid lines.
+    /// Re-admission through lon/lat can move a site: allow 256 epsilon per
+    /// platform atan2 (the same libm conversion used by the cell's degree
+    /// bounds), plus the site codec and normalization charge. The face
+    /// denominator is >= 1/sqrt(3), hence > 1/2 even after that displacement;
+    /// the quotient changes by at most 4 times the component error. A factor
+    /// of eight also covers rounding the four enclosing directions. The UV
+    /// rectangle is geodesically convex, so enclosing sites encloses arcs.
+    pub(super) const UV_MARGIN: f64 = 8.0 * SphericalCenterFrame::ANGULAR_ERROR;
+
+    /// Pruning loop for the entire subtree, not a membership test.
+    pub(super) fn descendant_enclosure(self) -> [Point3; 4] {
+        self.uv_vertices(Self::UV_MARGIN)
+    }
+
+    /// Counterpart to `descendant_enclosure`, strictly inside the published cell.
+    pub(super) fn inset(self) -> [Point3; 4] {
+        self.uv_vertices(-Self::UV_MARGIN)
+    }
+
+    fn uv_vertices(self, margin: f64) -> [Point3; 4] {
         let UvRect {
             u_lo,
             u_hi,
             v_lo,
             v_hi,
         } = self.uv;
+        let (u_lo, u_hi, v_lo, v_hi) = (u_lo - margin, u_hi + margin, v_lo - margin, v_hi + margin);
         [
             face_uv_to_xyz(self.face, u_lo, v_lo).normalized(),
             face_uv_to_xyz(self.face, u_hi, v_lo).normalized(),
@@ -264,8 +289,9 @@ impl Cell {
     /// the point projects onto this cell's face within its closed UV bounds.
     /// Closed-set semantics: points on shared edges belong to every touching
     /// cell.
+    #[cfg(test)]
     pub(crate) fn contains_point(self, point: Point3) -> bool {
-        let Some((u, v)) = valid_face_uv(self.face, point) else {
+        let Some((u, v)) = super::projection::valid_face_uv(self.face, point) else {
             return false;
         };
         u >= self.uv.u_lo && u <= self.uv.u_hi && v >= self.uv.v_lo && v <= self.uv.v_hi

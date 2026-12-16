@@ -124,7 +124,7 @@ for catch in (TypeError, gm.GeometryTypeError):
 |---|---|---|
 | `CRSMismatchError: ... CRS-free vs "EPSG:4326"` | operands have incompatible complete Spaces | use `with_space(...)` when the coordinates already match the target Space, or transform the represented shape with `to_space(...)` |
 | `CRSError: with_space would re-tag CRS ... without moving coordinates` | you asked to reinterpret a geometry that already has a different CRS | use `to_space(...)` to transform; `with_space(..., overwrite=True)` only if the original metadata was wrong |
-| `CRSError: ... epoch requires a CRS` | a coordinate epoch is meaningless without a frame | set the CRS first (or together: `Point(..., crs=..., epoch=...)`) |
+| `CRSError: ... epoch requires a CRS` | a coordinate epoch is meaningless without a frame | supply both in `space=gm.Space(crs=..., epoch=...)` |
 | `InvalidGeometryError: ... cannot carry Z/M` (`to_geojson` on M or `to_polyline` on Z/M) | the target format has no slot for those ordinates | use WKB/WKT/GeoArrow, or explicitly clear dimensions with `with_coordinates(m=None)` / `force_2d()` when loss is intended |
 | [`ParseError`][gometry.ParseError] with `.format` set | a serialized input (WKT/WKB/GeoJSON/GeoArrow/GeoParquet/pickle/cell id/quadkey) is malformed | check `e.format` for which codec rejected it; a batch fails as a unit and attaches the failing row as a note |
 | `GeometryError: values contains missing geometries` | a list/sequence was used where the operation requires dense geometry values | call [`drop_missing()`][gometry.GeometryArray.drop_missing] first or [`fill_missing(...)`][gometry.GeometryArray.fill_missing] with an explicit replacement |
@@ -193,6 +193,12 @@ except gm.ParseError as e:
     print(e.__notes__[0])
 
 ```
+
+When an operand comes from a generator, gometry stops at the first row
+that cannot belong to that column. For example, a conflicting CRS at
+row 2 is reported without requesting row 3. Some decisions require the
+whole column: Chart and Spherical points can appear together if a later
+line determines the common curve model.
 
 Raw transforms can identify a failing coordinate rather than a geometry.
 Read `.coordinate_index` on `TransformError` or `InvalidGeometryError`; an

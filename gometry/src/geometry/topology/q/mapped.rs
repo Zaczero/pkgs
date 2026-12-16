@@ -26,7 +26,7 @@ mod feedback;
 
 pub(in crate::geometry) use crate::geometry::embedding_completion::mapped::{
     GeographicAdmission, GeographicFaceRoot, MappedAttempt, MappedEdge, MappedPort,
-    MappedSampleRequest, coarsened_point_host, geographic_region_admitted, regional_face_feedback,
+    MappedSampleRequest, RegionalSite, coarsened_point_host, regional_face_feedback,
 };
 
 /// An incidence-admitted literal assignment in the existing Q namespaces.
@@ -56,7 +56,7 @@ impl MappedQCandidate {
     /// Unknown indices and inconsistent columns are producer errors. New
     /// geometric contacts, overlaps or collapse of distinct expected vertices
     /// reject the assignment without changing incidence or selecting new faces.
-    /// A regional reference appends its negative-site point after caller ports;
+    /// A regional reference appends its proof site after caller ports;
     /// the point has no source identity and is hosted by this same candidate.
     pub(in crate::geometry) fn admit(
         frame: GeographicFrame,
@@ -97,7 +97,10 @@ impl MappedQCandidate {
         let supplied_port = |port: usize| &ports[port];
         shapes.extend(ports.iter().map(|port| Shape::Point(port.point.to_xy())));
         if let Some(regional) = regional {
-            shapes.push(Shape::Point(regional.unselected_site.to_xy()));
+            let RegionalSite::Excluded(site) = regional.site else {
+                unreachable!("a native ray cannot certify a Chart assignment");
+            };
+            shapes.push(Shape::Point(site.to_xy()));
         }
         let source = Shape::geometry_collection(shapes)?;
         let view = ScalarGeographicView::try_new(frame, &source)
@@ -454,12 +457,7 @@ impl MappedQCandidate {
         let regional_feedback_host =
             regional_host.filter(|_| reference.signature.matches(&candidate.signature));
         let mut mismatch = if let Some(regional) = regional {
-            !geographic_region_admitted(
-                reference,
-                &candidate,
-                regional.occupied_faces,
-                regional_host,
-            )
+            !regional.admits(&candidate, regional_host)
         } else {
             !reference.signature.matches(&candidate.signature)
         };
@@ -476,17 +474,12 @@ impl MappedQCandidate {
             let mut requests =
                 self.embedding_feedback(reference, &candidate, frame, vertices, work)?;
             if let Some(regional) = regional
-                && !geographic_region_admitted(
-                    reference,
-                    &candidate,
-                    regional.occupied_faces,
-                    regional_host,
-                )
+                && !regional.admits(&candidate, regional_host)
             {
                 requests.extend(regional_face_feedback(
                     edges,
                     regional_feedback_host,
-                    regional.unselected_site,
+                    regional.site.hint(),
                 ));
             }
             Ok(MappedAttempt::Refine(requests))

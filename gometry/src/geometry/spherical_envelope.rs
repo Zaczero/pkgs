@@ -8,7 +8,8 @@ use std::cmp::Ordering;
 
 use crate::error::Result;
 use crate::geographic::{
-    CircularInterval, GeodeticPole, GeographicFrame, Latitude, union_circular_intervals,
+    CanonicalLongitude, CircularInterval, GeodeticPole, GeographicFrame, Latitude,
+    union_circular_intervals,
 };
 use crate::geometry::graph::ArealLayout;
 use crate::geometry::numerics::product::ExactSign;
@@ -54,14 +55,22 @@ impl SphericalBounds {
     /// Include one complete shape. Even a saturated result still admits the
     /// later shape, so an undefined arc cannot be hidden by earlier Full support.
     pub(crate) fn include(&mut self, shape: &Shape) -> Result<()> {
+        self.include_with_poles(shape).map(|_| ())
+    }
+
+    /// Include this shape and report its physical pole membership (north,
+    /// south). An arc's outward-rounded bound can equal a pole it misses.
+    pub(crate) fn include_with_poles(&mut self, shape: &Shape) -> Result<[bool; 2]> {
         if shape.is_empty() {
-            return Ok(());
+            return Ok([false; 2]);
         }
         ReinterpretationAdmission::Spherical(self.frame).row(shape.into())?;
         if let Shape::Point(point) = shape {
             let y = Latitude::from_admitted(self.frame, point.y).get();
             self.include_latitude(y, y);
-            return self.include_longitude(point.x);
+            self.include_longitude(point.x)?;
+            return Ok([GeodeticPole::North, GeodeticPole::South]
+                .map(|pole| y.to_bits() == self.frame.native_latitude_pole(pole).to_bits()));
         }
         let complex = SelectedSphericalComplex::build(shape, self.frame)?;
         self.include_selected(&complex)
@@ -74,14 +83,14 @@ impl SphericalBounds {
         );
     }
 
-    fn include_longitude(&mut self, x: f64) -> Result<()> {
+    fn include_longitude(&mut self, x: f64) -> Result<CanonicalLongitude> {
         let longitude = self
             .frame
             .longitude()
             .canonicalize(x)
             .map_err(|error| GeometryErrorKind::message(error.to_string()))?;
         self.include_interval(CircularInterval::point(longitude));
-        Ok(())
+        Ok(longitude)
     }
 
     fn include_interval(&mut self, interval: CircularInterval) {
@@ -95,11 +104,27 @@ impl SphericalBounds {
         self.intervals.clear();
     }
 
+    /// A meridian missing the boundary is either entirely selected between
+    /// the poles or entirely outside. Only when both poles are on the boundary
+    /// can such meridians be selected without a pole in the interior. In that
+    /// case one pole's incident sectors suffice to complete the projection.
+    fn include_north_sectors(&mut self, rays: &mut [(CanonicalLongitude, bool)]) {
+        // The selected face is on each dart's left: at physical north a
+        // departure opens a sector eastward. Pair in angular order, not by
+        // boundary walk (a touching component can have several cycles).
+        rays.sort_unstable_by(|a, b| a.0.get().total_cmp(&b.0.get()));
+        for (&(start, departing), &(end, _)) in rays.iter().zip(rays.iter().cycle().skip(1)) {
+            if departing == self.frame.orientation().longitude_east() {
+                self.include_interval(CircularInterval::from_endpoints(start, end));
+            }
+        }
+    }
+
     #[expect(
         clippy::float_cmp,
         reason = "admitted native pole coordinates have exact frame identity"
     )]
-    fn include_selected(&mut self, complex: &SelectedSphericalComplex) -> Result<()> {
+    fn include_selected(&mut self, complex: &SelectedSphericalComplex) -> Result<[bool; 2]> {
         let frame = self.frame;
         let layout = complex.selected_layout();
         let axis = frame.longitude();
@@ -109,13 +134,14 @@ impl SphericalBounds {
             ArealLayout::Full => {
                 self.include_latitude(south.min(north), south.max(north));
                 self.include_full_longitude();
-                return Ok(());
+                return Ok([true; 2]);
             },
             ArealLayout::Boundaries(walks) => &walks[..],
             ArealLayout::Empty => &[],
         };
 
         let [north_covered, south_covered] = complex.covered_poles()?;
+        let mut north_rays = Vec::new();
         let mut north_on_boundary = false;
         let mut south_on_boundary = false;
         let mut north_on_residual = false;
@@ -153,9 +179,14 @@ impl SphericalBounds {
                 }
                 // A pole has no longitude of its own. A pole-reaching great-circle
                 // arc occupies the meridian(s) of its non-pole endpoints.
-                for endpoint in [start, end] {
+                let at_north = arc.min_y == north || arc.max_y == north;
+                for (endpoint, departing) in [(start, false), (end, true)] {
                     if endpoint.y != north && endpoint.y != south {
-                        self.include_longitude(endpoint.x)?;
+                        let longitude = self.include_longitude(endpoint.x)?;
+                        // A span through the pole contributes both incidences.
+                        if areal_boundary && at_north && south_covered {
+                            north_rays.push((longitude, departing));
+                        }
                     }
                 }
             } else {
@@ -178,8 +209,10 @@ impl SphericalBounds {
                 || (south_covered && !south_on_boundary && !south_on_residual));
         if full_longitude {
             self.include_full_longitude();
+        } else if north_on_boundary && south_on_boundary {
+            self.include_north_sectors(&mut north_rays);
         }
-        Ok(())
+        Ok([north_covered, south_covered])
     }
 
     /// Reduce exactly once, after collecting the occupied intervals.

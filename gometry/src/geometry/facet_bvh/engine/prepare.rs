@@ -94,10 +94,7 @@ macro_rules! facet_point_distance_columns {
         'minimum: {
             if $squared && $simd && count == FACET_SEGMENTS {
                 let (xs, ys) = ($xs, $ys);
-                let squared = simd_point_facet_distance_squared(xs, ys, point.x, point.y);
-                if squared.is_finite() {
-                    break 'minimum Result::<f64>::Ok(squared);
-                }
+                break 'minimum simd_point_facet_distance_squared(xs, ys, point.x, point.y);
             }
             let (xs, ys) = ($xs, $ys);
             let mut best = $best;
@@ -542,8 +539,7 @@ impl PreparedLinework {
     }
 
     /// Rounded minimum squared distance from `(px, py)` to one facet's
-    /// segments — eight clamped-projection distances in one SIMD register
-    /// for full facets, a scalar fold for chain tails.
+    /// segments, certifying endpoint projections in parallel for full facets.
     pub(crate) fn facet_point_distance_squared(
         &self,
         facet: Facet,

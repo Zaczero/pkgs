@@ -166,6 +166,7 @@ pub(crate) struct GeographicCoordinate {
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct SharedCoordinateRunKey {
+    surface: bool,
     xs: usize,
     ys: usize,
     len: usize,
@@ -173,7 +174,7 @@ pub(crate) struct SharedCoordinateRunKey {
 }
 
 impl SharedCoordinateRunKey {
-    fn new(coordinates: &CoordSeq, kind: SupportRunKind) -> Option<Self> {
+    fn new(coordinates: &CoordSeq, kind: SupportRunKind, surface: bool) -> Option<Self> {
         let owner_count = coordinates.xy_shared_owner_count();
         if owner_count < 2 || (coordinates.len() <= 2 && owner_count <= 2) {
             return None;
@@ -181,6 +182,7 @@ impl SharedCoordinateRunKey {
         let xs = coordinates.xs();
         let ys = coordinates.ys();
         (!xs.is_empty()).then(|| Self {
+            surface,
             xs: xs.as_ptr().addr(),
             ys: ys.as_ptr().addr(),
             len: xs.len(),
@@ -190,12 +192,14 @@ impl SharedCoordinateRunKey {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum GeographicAdmissionEvent {
+pub(crate) enum GeographicAdmissionEvent<'a> {
     BeginSupportRun {
         kind: SupportRunKind,
         key: Option<SharedCoordinateRunKey>,
     },
     EndSupportRun,
+    /// Two spellings of a single pole, not a physical longitude interval.
+    PoleGauge,
     Point(CanonicalLongitude),
     Segment(ChartConnection),
     Ring {
@@ -204,7 +208,7 @@ pub(crate) enum GeographicAdmissionEvent {
     },
     /// Coordinate-free occupancy of the entire physical surface.
     Full,
-    EndPolygon,
+    EndPolygon(&'a crate::geometry::Polygon),
 }
 
 impl GeographicCoordinate {
@@ -260,7 +264,7 @@ fn visit_coordseq<const SUPPORT_EVENTS: bool>(
     ring: Option<usize>,
     run_owners: &mut Option<SharedShapeOwners>,
     visit: &mut impl FnMut(GeographicCoordinate),
-    support_visit: &mut impl FnMut(GeographicAdmissionEvent),
+    support_visit: &mut impl FnMut(GeographicAdmissionEvent<'_>),
 ) -> Result<(), GeographicViewError> {
     let kind = if coords.len() == 1 {
         SupportRunKind::PointSet
@@ -281,7 +285,7 @@ fn visit_coordseq<const SUPPORT_EVENTS: bool>(
     if SUPPORT_EVENTS {
         support_visit(GeographicAdmissionEvent::BeginSupportRun {
             kind,
-            key: SharedCoordinateRunKey::new(coords, kind),
+            key: SharedCoordinateRunKey::new(coords, kind, false),
         });
     }
     let mut previous_x = None;
@@ -372,7 +376,7 @@ fn visit_ring_coordseq<const SUPPORT_EVENTS: bool, const CHART_RINGS: bool>(
     run_owners: &mut Option<SharedShapeOwners>,
     pending_gate: &mut Option<GeographicViewError>,
     visit: &mut impl FnMut(GeographicCoordinate),
-    support_visit: &mut impl FnMut(GeographicAdmissionEvent),
+    support_visit: &mut impl FnMut(GeographicAdmissionEvent<'_>),
 ) -> Result<(), GeographicViewError> {
     if !CHART_RINGS {
         return visit_coordseq::<SUPPORT_EVENTS>(
@@ -397,7 +401,7 @@ fn visit_ring_coordseq<const SUPPORT_EVENTS: bool, const CHART_RINGS: bool>(
         let kind = SupportRunKind::SegmentChain;
         support_visit(GeographicAdmissionEvent::BeginSupportRun {
             kind,
-            key: SharedCoordinateRunKey::new(coords, kind),
+            key: SharedCoordinateRunKey::new(coords, kind, interior.is_some()),
         });
     }
     let mut chart_turn = 0_i64;
@@ -447,7 +451,14 @@ fn visit_ring_coordseq<const SUPPORT_EVENTS: bool, const CHART_RINGS: bool>(
                 seam_only_trace =
                     seam_only_trace && !has_nonseam_support(frame, connection, previous, native_xy);
                 exact_axis_band.include_edge(frame, connection, previous, native_xy);
-                support_visit(GeographicAdmissionEvent::Segment(connection));
+                if interior.is_some()
+                    && admitted.latitude().chart_pole(frame).is_some()
+                    && Latitude::from_admitted(frame, previous.y) == admitted.latitude()
+                {
+                    support_visit(GeographicAdmissionEvent::PoleGauge);
+                } else {
+                    support_visit(GeographicAdmissionEvent::Segment(connection));
+                }
                 connection.source_lift
             } else {
                 connection.seam_transit()
@@ -513,7 +524,7 @@ fn visit_shape<'owner, const SUPPORT_EVENTS: bool, const CHART_RINGS: bool>(
     run_owners: &mut Option<SharedShapeOwners>,
     pending_gate: &mut Option<GeographicViewError>,
     visit: &mut impl FnMut(GeographicCoordinate),
-    support_visit: &mut impl FnMut(GeographicAdmissionEvent),
+    support_visit: &mut impl FnMut(GeographicAdmissionEvent<'_>),
 ) -> Result<(), GeographicViewError> {
     match shape {
         Shape::Point(point) => {
@@ -543,7 +554,7 @@ fn visit_shape<'owner, const SUPPORT_EVENTS: bool, const CHART_RINGS: bool>(
                 let kind = SupportRunKind::PointSet;
                 support_visit(GeographicAdmissionEvent::BeginSupportRun {
                     kind,
-                    key: SharedCoordinateRunKey::new(points, kind),
+                    key: SharedCoordinateRunKey::new(points, kind, false),
                 });
             }
             for (logical, member) in points.members().enumerate() {
@@ -625,7 +636,7 @@ fn visit_shape<'owner, const SUPPORT_EVENTS: bool, const CHART_RINGS: bool>(
                 )?;
             }
             if SUPPORT_EVENTS {
-                support_visit(GeographicAdmissionEvent::EndPolygon);
+                support_visit(GeographicAdmissionEvent::EndPolygon(polygon));
             }
             Ok(())
         },
@@ -655,7 +666,7 @@ fn visit_shape<'owner, const SUPPORT_EVENTS: bool, const CHART_RINGS: bool>(
                         )?;
                     }
                     if SUPPORT_EVENTS {
-                        support_visit(GeographicAdmissionEvent::EndPolygon);
+                        support_visit(GeographicAdmissionEvent::EndPolygon(polygon));
                     }
                     members.pop();
                 }
@@ -758,7 +769,7 @@ impl<'a> ScalarGeographicView<'a> {
         shape: &'a Shape,
         owners: &mut GeographicCollectionOwners<'a>,
         mut coordinate_visit: impl FnMut(GeographicCoordinate),
-        mut support_visit: impl FnMut(GeographicAdmissionEvent),
+        mut support_visit: impl FnMut(GeographicAdmissionEvent<'_>),
     ) -> Result<Self, GeographicAdmissionError> {
         let mut run_owners = SharedShapeOwners::for_shape(shape);
         let mut pending_gate = None;

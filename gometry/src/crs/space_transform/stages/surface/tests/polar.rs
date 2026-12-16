@@ -257,3 +257,37 @@ fn represented_poles_have_bounded_images_restrictions_and_physical_gauges(
     })
     .unwrap();
 }
+
+#[rstest::rstest]
+#[case::hughes("EPSG:3411", false)]
+#[case::hughes_south("EPSG:3412", false)]
+#[case::over("EPSG:3413", true)]
+#[case::best("EPSG:3413", false)]
+#[cfg_attr(miri, ignore = "Miri cannot execute native projection operations")]
+fn native_polar_reference_on_plane(#[case] source: &str, #[case] force_over: bool) {
+    let source = Space::planar(Frame::Crs(source.into()));
+    let target = Space::planar(Frame::Crs("EPSG:4326".into()));
+    let transform = SpaceCoordinateTransform::new(&source, target, TransformOptions {
+        only_best: Some(true),
+        force_over,
+        ..TransformOptions::default()
+    })
+    .unwrap();
+    transform
+        .with_request(|held| {
+            let bounds = Bounds::new_raw(-500_000., -500_000., 500_000., 500_000.);
+            let crate::crs::InverseDomain::Polar { origin, .. } = held
+                .inverse_surface(bounds)?
+                .expect("admitted inverse on complete planar hull")
+                .domain
+            else {
+                panic!("expected a polar inverse")
+            };
+            assert!(crate::geometry::same_point(
+                origin,
+                Point::new_raw_xy(0., 0.)
+            ));
+            Ok(())
+        })
+        .unwrap();
+}

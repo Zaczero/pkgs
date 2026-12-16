@@ -3,8 +3,11 @@
 //! Semantic traversal borrows the original event graph. Computational
 //! face hosts borrow the same atlas but keep their own namespace.
 
+mod rectangle;
 use std::cmp::Ordering;
 use std::sync::Arc;
+
+pub(crate) use rectangle::{SphericalRectangleQuery, SphericalRectangleSource};
 
 use super::cells::OriginalCells;
 use super::decomposition::original::{OriginalCell, SpanNominations};
@@ -134,13 +137,13 @@ impl WindowBand {
         }
     }
 
-    /// Return all finite sides touched by an exact contact. In particular,
-    /// the two independently produced receipts of a corner have the same mask.
+    /// None outside, Some(0) strictly inside, otherwise all finite sides
+    /// touched. Independent receipts of a corner have the same mask.
     fn contact_sides(
         &self,
         compare_latitude: impl Fn(&OriginalSphericalAngle) -> Result<ExactSign>,
         longitude_sides: impl FnOnce([&OriginalDirection; 2], bool) -> Result<Option<[bool; 2]>>,
-    ) -> Result<u8> {
+    ) -> Result<Option<u8>> {
         let [first, last] = self.parallels.each_ref();
         let [south, north] = if self.reverses_latitude {
             [last, first]
@@ -150,7 +153,7 @@ impl WindowBand {
         let lower = compare_latitude(south.site().latitude())?;
         let upper = compare_latitude(north.site().latitude())?;
         if lower == ExactSign::Negative || upper == ExactSign::Positive {
-            return Ok(0);
+            return Ok(None);
         }
         let mut latitude = [lower == ExactSign::Zero, upper == ExactSign::Zero];
         if self.reverses_latitude {
@@ -159,19 +162,21 @@ impl WindowBand {
         let latitude_sides = (u8::from(latitude[0]) << 1) | (u8::from(latitude[1]) << 3);
         if latitude_sides & self.pole_sides != 0 {
             // Both meridian walls meet at the pole; neither owns its spelling.
-            return Ok(latitude_sides | 0b0101);
+            return Ok(Some(latitude_sides | 0b0101));
         }
         let mut meridians = self.meridians.each_ref();
         if self.reverses_longitude {
             meridians.reverse();
         }
         let Some(mut longitude) = longitude_sides(meridians, self.singleton)? else {
-            return Ok(0);
+            return Ok(None);
         };
         if self.reverses_longitude {
             longitude.reverse();
         }
-        Ok(latitude_sides | u8::from(longitude[0]) | (u8::from(longitude[1]) << 2))
+        Ok(Some(
+            latitude_sides | u8::from(longitude[0]) | (u8::from(longitude[1]) << 2),
+        ))
     }
 }
 
@@ -696,7 +701,14 @@ impl RetainedSphericalSource {
         &self,
         bounds: Bounds,
     ) -> impl Iterator<Item = (Bounds, u8)> + use<> {
-        let quarter = self.sources().spherical_frame().longitude().period() * 0.25;
+        Self::banks_in_frame(self.sources().spherical_frame(), bounds)
+    }
+
+    fn banks_in_frame(
+        frame: GeographicFrame,
+        bounds: Bounds,
+    ) -> impl Iterator<Item = (Bounds, u8)> {
+        let quarter = frame.longitude().period() * 0.25;
         let mut west = bounds.minx();
         [-quarter, 0.0, quarter, bounds.maxx()]
             .into_iter()
@@ -1060,6 +1072,37 @@ impl RetainedSphericalSource {
         })
     }
 
+    /// Only the generated whole-chart window has mathematical half-turn walls.
+    /// A finite viewport instead names literal source longitudes.
+    pub(in crate::geometry) fn is_chart_window(&self, bounds: Bounds) -> bool {
+        let frame = self.sources().spherical_frame();
+        let seam = frame.longitude().half_period();
+        same_topological_coordinate(bounds.minx(), -seam)
+            && same_topological_coordinate(bounds.maxx(), seam)
+            && same_topological_coordinate(bounds.miny(), -frame.pole())
+            && same_topological_coordinate(bounds.maxy(), frame.pole())
+    }
+
+    /// Native longitude sign for a computational port nominated at the chart
+    /// cut. Zero denotes incidence with the meridian plane (including poles).
+    pub(in crate::geometry) fn chart_port_side(&self, node: u32) -> Result<Ordering> {
+        let atlas = &self.cells.atlas;
+        let band = WindowBand::chart_cut(self)?;
+        let side = atlas.events().predicates().orientation(
+            Direction::Native([0.0, 0.0, 1.0]),
+            Direction::Original(&band.meridians[0]),
+            atlas.direction(node),
+        )?;
+        // Positive orientation is east of the cut, i.e. negative longitude
+        // in an east-positive frame.
+        let order = sign_order(side);
+        Ok(if band.reverses_longitude {
+            order
+        } else {
+            order.reverse()
+        })
+    }
+
     /// Visit the physical sides of a drawing window. The mask excludes
     /// conditioning meridians, never the two literal roles of a chart cut.
     pub(in crate::geometry) fn visit_drawing_window(
@@ -1068,16 +1111,10 @@ impl RetainedSphericalSource {
         mut visit_isolated: impl FnMut(u32, u8) -> Result<()>,
         mut visit_piece: impl FnMut(u32, &[(OriginalWindowSite, u8)], &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let frame = self.sources().spherical_frame();
-        let seam = frame.longitude().half_period();
         let mut visit = |band: WindowBand, mask| {
             self.visit_window_band(&band, mask, &mut visit_isolated, &mut visit_piece)
         };
-        if same_topological_coordinate(bounds.minx(), -seam)
-            && same_topological_coordinate(bounds.maxx(), seam)
-            && same_topological_coordinate(bounds.miny(), -frame.pole())
-            && same_topological_coordinate(bounds.maxy(), frame.pole())
-        {
+        if self.is_chart_window(bounds) {
             return visit(WindowBand::chart_cut(self)?, 0b1111);
         }
         for (bank, mask) in self.window_banks(bounds) {
@@ -1244,6 +1281,17 @@ impl RetainedSphericalSource {
         contact: &AtlasBound,
         issued_side: Option<usize>,
     ) -> Result<u8> {
+        Ok(self
+            .band_membership(band, contact, issued_side)?
+            .unwrap_or(0))
+    }
+
+    fn band_membership(
+        &self,
+        band: &WindowBand,
+        contact: &AtlasBound,
+        issued_side: Option<usize>,
+    ) -> Result<Option<u8>> {
         let atlas = &self.cells.atlas;
         let predicates = atlas.events().predicates();
         let issued_latitude = match issued_side.map(|side| band.wall(side)) {
@@ -1507,8 +1555,8 @@ impl RetainedSphericalSource {
         (shared, constraint)
     }
 
-    /// Working coordinates of a computational port. Only an actual
-    /// semantic node can borrow its original coordinate spelling.
+    /// Working coordinates of a computational port. A semantic node shares
+    /// its geometry nomination with the original carrier.
     pub(in crate::geometry) fn computational_site(&self, node: u32) -> Result<Point> {
         if let Some(node) = self.semantic_node(node) {
             return self.source_site(node);
@@ -1827,15 +1875,19 @@ impl RetainedSphericalSource {
             .membership(self.row_support(), self.sources())
     }
 
-    /// Nominate a semantic event for numerical execution; authored sites
-    /// keep their original spelling.
+    /// Nominate a semantic event for numerical geometry execution. Only this
+    /// working coordinate uses the point executor's longitude sheet. Applying
+    /// it before construction would overwrite literal field inputs and, for
+    /// radians, subtract a rounded turn from the exact authored ray.
     #[expect(
         clippy::same_name_method,
         reason = "RegionSource intentionally delegates to this original spherical site owner"
     )]
     pub(in crate::geometry) fn source_site(&self, node: u32) -> Result<Point> {
         if let Some(point) = self.cells.authored_node_point(node) {
-            return Ok(Point::new_raw_xy(point.x, point.y));
+            let sheet =
+                crate::crs::SourceCoordinateSheet::Geographic(self.sources().spherical_frame());
+            return Ok(Point::new_raw_xy(sheet.longitude(point.x)?, point.y));
         }
         let [x, y] = self.cells.node_xy(node)?;
         Ok(Point::new_raw_xy(x, y))
@@ -1928,6 +1980,59 @@ impl RetainedSphericalSource {
         dart: u32,
     ) -> impl Iterator<Item = (SphericalSourceBinding<'_>, bool)> {
         self.cells.span_bindings(dart)
+    }
+
+    /// Bind one independent dyadic ray to a semantic open face. Work in the
+    /// least populated cube chart, where clipped original arcs are straight.
+    /// A scanline between vertex heights avoids horizontal walls and isolated
+    /// sites; the widest interval between crossings nominates a well-separated
+    /// point. Only exact location of the resulting ray can certify the host.
+    pub(in crate::geometry) fn open_face_ray(&self) -> Result<Option<(u32, [f64; 3])>> {
+        fn widest_gap(mut cuts: Vec<f64>) -> f64 {
+            cuts.extend([-1.0, 1.0]);
+            cuts.sort_unstable_by(f64::total_cmp);
+            let [a, b] = *cuts
+                .array_windows::<2>()
+                .max_by(|[a, b], [c, d]| (b - a).total_cmp(&(d - c)))
+                .expect("both chart bounds");
+            a.midpoint(b)
+        }
+        let atlas = &self.cells.atlas;
+        let (id, (chart, _)) = atlas
+            .patches()
+            .enumerate()
+            .min_by_key(|(_, (chart, _))| chart.world_nodes.len())
+            .expect("six cube faces");
+        let axes = atlas.patch_axes(id);
+        let points = chart
+            .world_nodes
+            .iter()
+            .map(|&node| {
+                let [[x, y], [u, v]] = atlas.direction(node).cube_bounds(axes);
+                [x.midpoint(u), y.midpoint(v)]
+            })
+            .collect::<Vec<_>>();
+        let y = widest_gap(points.iter().map(|p| p[1]).collect());
+        let x = widest_gap(
+            chart
+                .edges
+                .iter()
+                .filter_map(|&[a, b]| {
+                    let &[ax, ay] = points.get(a as usize).expect("chart endpoint");
+                    let &[bx, by] = points.get(b as usize).expect("chart endpoint");
+                    if y <= ay.min(by) || y >= ay.max(by) {
+                        return None;
+                    }
+                    Some(ax + (y - ay) / (by - ay) * (bx - ax))
+                })
+                .collect(),
+        );
+        let ray = axes.to_world([x, y, 1.0]);
+        let host = atlas.locate(&[Direction::Native(ray)], &mut SpanNominations::default())?;
+        Ok(match host.as_slice() {
+            [OriginalCell::Face(face)] => Some((*face, ray)),
+            _ => None,
+        })
     }
 
     /// An exterior host is available only at a point absent from every

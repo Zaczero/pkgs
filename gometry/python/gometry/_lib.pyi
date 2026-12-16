@@ -116,6 +116,7 @@ from gometry._types import (
     NavigationPath,
     NestedCoordinates,
     Origin,
+    PandasIndex,
     PandasSeries,
     ParseFormat,
     PolarsSeries,
@@ -150,6 +151,7 @@ from gometry._types import (
 _GeometryT = TypeVar('_GeometryT', bound=Geometry)
 _GeometryOtherT = TypeVar('_GeometryOtherT', bound=Geometry)
 _GeometryRowT = TypeVar('_GeometryRowT', bound=Geometry | None)
+_NativeGeometryRows: TypeAlias = Iterable[_GeometryRowT | Feature[_GeometryRowT]]
 _NativeGeometryColumn: TypeAlias = (
     GeometryArray[_GeometryRowT] | Features[_GeometryRowT]
 )
@@ -409,11 +411,8 @@ _AffineMatrix: TypeAlias = (
 _Bounds2D: TypeAlias = tuple[float, float, float, float]
 _Bounds3D: TypeAlias = tuple[float, float, float, float, float, float]
 
-#: A scalar GeoJSON input: JSON text, any mapping, or a
-#: ``__geo_interface__``-bearing object.
-_GeoJsonScalar: TypeAlias = (
-    str | bytes | bytearray | memoryview | Mapping[str, Any] | SupportsGeoInterface
-)
+#: A serialized GeoJSON document or explicit mapping.
+_GeoJsonScalar: TypeAlias = str | bytes | bytearray | memoryview | Mapping[str, Any]
 
 _GeoJsonColumn: TypeAlias = (
     PandasSeries | PolarsSeries | PyArrowArray | PyArrowChunkedArray
@@ -1342,6 +1341,35 @@ class Geometry:
         tuple or None
         """
     @property
+    def index_windows(self) -> tuple[tuple[float, float, float, float], ...]:
+        """Closed, non-wrapping XY windows for an external spatial index.
+
+        Compare windows on **both** sides in the same Space. Keep a candidate
+        if any pair overlaps, including edges. Refine the original geometries
+        with an exact predicate. This is not a distance filter.
+
+        Returns
+        -------
+        tuple of tuple
+            At most two ``(minx, miny, maxx, maxy)`` windows in native units,
+            or ``()`` for empty input. Planar coordinates stay literal. Chart
+            and Spherical windows split or mirror the seam and span all
+            longitudes at a pole. Use `GeometryArray.total_index_windows` to
+            index a whole batch together.
+
+        Raises
+        ------
+        GeometryError
+            If the geometry cannot be indexed in its declared Space.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> chart = gm.Space(crs=4326, model='chart')
+        >>> gm.Point(25, 90, space=chart).index_windows
+        ((-180.0, 90.0, 180.0, 90.0),)
+        """
+    @property
     def is_empty(self) -> bool:
         """Whether the geometry is empty (no points, rings, or parts).
 
@@ -1465,12 +1493,12 @@ class Geometry:
         """
     @property
     def __geo_interface__(self) -> GeoJsonGeometry:
-        """GeoJSON-like mapping for the ``__geo_interface__`` protocol.
+        """A detached mapping of the stored Planar XY or XYZ coordinates.
 
-        Planar paths are exported as stored, without inferring antimeridian
-        crossings. Convert Chart or Spherical geometry to Planar Space first.
-        Even CRS-free coordinates must be within the WGS84 longitude/latitude
-        domain. Z is preserved, M is rejected, and coordinate epoch is omitted.
+        Preserves ring order and coordinate values, including projected and
+        pixel coordinates. No CRS or epoch is included. Convert Chart or
+        Spherical geometry to Planar Space first. M is not representable.
+        Use ``to_geojson()`` for RFC 7946 bounds and ring orientation.
 
         Returns
         -------
@@ -2025,6 +2053,7 @@ class Geometry:
         path: str | PathLike[str] | BinaryIO | PyArrowNativeFile,
         *,
         attributes: PyArrowTable | Mapping[str, Any] | None = None,
+        geometry: str | None = None,
         encoding: Literal['wkb', 'geoarrow', 'geometry'] = 'wkb',
         **kwargs: Any,
     ) -> None:
@@ -2037,12 +2066,17 @@ class Geometry:
             streams are not supported; the writer leaves streams open.
         attributes : pyarrow.Table or mapping, optional
             Single-row attribute columns written beside the geometry column.
+        geometry : str or None, optional
+            Output column name (default ``'geometry'``). Choose a different
+            name if an attribute already uses it.
         encoding : str, default "wkb"
             ``'wkb'`` (portable default), ``'geoarrow'`` (separated coordinates),
             or ``'geometry'`` (native Parquet GEOMETRY with GeoParquet 2.0
             metadata, including M ordinates).
         kwargs : mapping, optional
             Additional options forwarded to ``pyarrow.parquet.write_table``.
+            The writer rejects ``store_schema=False`` because it drops metadata
+            and ``flavor='spark'`` if it would rename fields referenced by metadata.
 
         Raises
         ------
@@ -4871,9 +4905,10 @@ class Geometry:
 
         Candidates are measured from the last retained vertex. Deletion also checks the
         complete original span against its retained shortcut, including removed detail.
-        Unresolved spans retain their vertices. Zero uses exact model positions; necessary
-        longitude laps, directed half-turn records and pole departures survive. Retained
-        vertices keep their own Z/M and selected polygon interiors are not reselected.
+        Unresolved spans retain their distinct vertices. Zero uses exact model positions;
+        necessary longitude laps, directed half-turn records and pole departures survive.
+        Rings lose extra copies of the closing position but keep the original closing
+        vertex. Survivors keep their own Z/M. Polygon interiors are not reselected.
 
         Parameters
         ----------
@@ -8700,6 +8735,14 @@ class GeometryArray(Sequence[_GeometryT_co]):
         str
             The SVG grid preview markup.
         """
+    @staticmethod
+    def _feature_column_storage(
+        value: object,
+    ) -> GeometryArray[Geometry | None] | PyArrowArray | PyArrowChunkedArray | None: ...
+    @staticmethod
+    def _from_geometry_column(
+        values: Iterable[Geometry | None],
+    ) -> GeometryArray[Geometry | None]: ...
     @overload
     def __new__(
         cls,
@@ -8710,34 +8753,44 @@ class GeometryArray(Sequence[_GeometryT_co]):
     @overload
     def __new__(
         cls,
-        values: Iterable[_GeometryT_co] | Features[_GeometryT_co],
+        values: _NativeGeometryRows[_GeometryT_co] | Features[_GeometryT_co],
         *,
         space: Space | None = None,
     ) -> Self: ...
     @overload
     def __new__(
         cls,
-        values: Iterable[
-            _GeometryT_co | Buffer | Mapping[str, Any] | SupportsGeoInterface
-        ],
+        values: Iterable[Geometry | Buffer],
         *,
         space: Space | None = None,
-    ) -> GeometryArray[Geometry | _GeometryT_co]:
+    ) -> GeometryArray[Geometry]: ...
+    @overload
+    def __new__(
+        cls,
+        values: Iterable[_GeometryLike | None],
+        *,
+        space: Space | None = None,
+    ) -> GeometryArray[Geometry | None]:
         """Construct an immutable array from geometry-like rows.
 
         Iterable values are consumed once in input order. ``None`` creates a
         missing row. A single ``Geometry`` is not a row iterable; wrap it in a
         one-item sequence. Rows may be native geometries, WKB byte buffers,
-        GeoJSON mappings, or objects exposing ``__geo_interface__``. ``space=``
-        assigns raw imports and validates native values without transforming them.
+        planar mappings, or objects exposing ``__geo_interface__``. A Feature
+        row supplies only its geometry; a null geometry keeps its position as
+        a missing row. Use ``Features.from_rows`` to retain IDs and properties.
+        ``space=`` supplies raw imports and checks native and declared geometry
+        columns, including GeoSeries and GeoArrow, without transforming them.
 
         Parameters
         ----------
         values : GeometryArray, Features, or iterable of Geometry, Buffer, Mapping, or None
             A ``Features`` collection supplies its native geometry column and Space.
-            One native geometry, WKB buffer, GeoJSON mapping, or object exposing
-            ``__geo_interface__`` per input position; ``None`` marks a missing
-            row.
+            One native geometry, feature, WKB buffer, mapping or object exposing
+            ``__geo_interface__`` per position. A native feature contributes its
+            geometry (possibly missing), preserving its Space. Use ``Features.from_rows``
+            to retain attributes. Foreign mappings follow ``from_geo_interface``.
+            ``None`` marks a missing row.
         space : Space, optional
             Complete shared interpretation. Omission infers from native values or
             a declared column; an anonymous empty input defaults to unreferenced
@@ -8758,7 +8811,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         GeometryError
             If models conflict or mixed geographic points lack a common Space.
         ParseError
-            If a WKB or GeoJSON row is malformed.
+            If a WKB or geometry mapping row is malformed.
         """
     @property
     def crs(self) -> CRS | None:
@@ -8796,10 +8849,11 @@ class GeometryArray(Sequence[_GeometryT_co]):
         """
     @property
     def __geo_interface__(self) -> GeoJsonFeatureCollection:
-        """``__geo_interface__`` for the whole array: a GeoJSON-style
-        WGS84 longitude/latitude ``FeatureCollection`` mapping, with one
-        ``Feature`` per row, positional ``id``, and empty ``properties`` — the
-        shape geopandas and mapping libraries expect from a geometry column.
+        """A detached ``FeatureCollection`` with one feature per row, positional
+        ``id`` and empty ``properties``. Missing rows have null geometry.
+
+        As on ``Geometry``, Planar XY or XYZ coordinates and ring order are
+        preserved without CRS or epoch. Use ``to_geojson()`` for RFC 7946.
         """
     @property
     def coordinate_axes(self) -> list[CoordinateAxes | None]:
@@ -8858,6 +8912,33 @@ class GeometryArray(Sequence[_GeometryT_co]):
         Returns
         -------
         tuple or None
+        """
+    @property
+    def total_index_windows(self) -> tuple[tuple[float, float, float, float], ...]:
+        """Closed XY windows for indexing this entire batch, for example one
+        Parquet row group. Missing and empty rows contribute no support.
+
+        Store the windows with the batch's Space and snapshot. Test every
+        window against the query's `Geometry.index_windows` in that same
+        Space. A single overlap keeps the batch for exact refinement.
+
+        Returns
+        -------
+        tuple of tuple
+            At most two non-wrapping ``(minx, miny, maxx, maxy)`` windows
+            in native units, or ``()`` for no support. Not one result per row.
+
+        Raises
+        ------
+        GeometryError
+            If the batch cannot be indexed in its declared Space.
+
+        Examples
+        --------
+        >>> import gometry as gm
+        >>> page = gm.GeometryArray([gm.Point(1, 2), None, gm.Point(3, 4)])
+        >>> page.total_index_windows
+        ((1.0, 2.0, 3.0, 4.0),)
         """
     @property
     def geometry_type(self) -> list[GeometryType | None]:
@@ -9289,14 +9370,19 @@ class GeometryArray(Sequence[_GeometryT_co]):
     ) -> PyArrowCapsule:
         """Export the array as a one-batch Arrow C stream capsule."""
     def to_pandas(
-        self, *, index: Any | None = None, name: Hashable | None = None
+        self,
+        *,
+        index: PandasIndex | Sequence[Hashable] | None = None,
+        name: Hashable | None = None,
     ) -> PandasSeries:
         """Build a pandas Series backed by gometry's concrete extension dtype.
 
         Parameters
         ----------
         index : sequence or pandas.Index, optional
-            Forwarded to ``pandas.Series``.
+            One label per row, assigned in order. A pandas Index retains its
+            dtype and names. Other sequences preserve labels without inferring
+            a common numeric type.
         name : hashable, optional
             Series name.
 
@@ -9362,8 +9448,21 @@ class GeometryArray(Sequence[_GeometryT_co]):
         """
     def _wire_srid(self) -> int | None:
         """Select the array's directly encodable wire identifier, if any."""
-    def to_geopandas(self) -> GeoPandasSeries:
+    def to_geopandas(
+        self,
+        *,
+        index: PandasIndex | Sequence[Hashable] | None = None,
+        name: Hashable | None = None,
+    ) -> GeoPandasSeries:
         """Convert this array to a GeoPandas GeoSeries through vectorized WKB.
+
+        Parameters
+        ----------
+        index : sequence or pandas.Index, optional
+            One label per row in array order. Defaults to a RangeIndex.
+            Use ``index=frame.index`` when assigning back to the same rows.
+        name : hashable, optional
+            Name of the GeoSeries.
 
         Returns
         -------
@@ -9375,6 +9474,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         GeometryError
             If this array does not have Planar Space; GeoPandas cannot retain
             gometry's spherical or chart curves and selected global regions.
+            Also raised if Shapely cannot retain the declared coordinate axes.
         ModuleNotFoundError
             If GeoPandas is not installed.
 
@@ -9389,6 +9489,7 @@ class GeometryArray(Sequence[_GeometryT_co]):
         path: str | PathLike[str] | BinaryIO | PyArrowNativeFile,
         *,
         attributes: PyArrowTable | Mapping[str, Any] | None = None,
+        geometry: str | None = None,
         encoding: Literal['wkb', 'geoarrow', 'geometry'] = 'wkb',
         **kwargs: Any,
     ) -> None:
@@ -9402,6 +9503,9 @@ class GeometryArray(Sequence[_GeometryT_co]):
         attributes : pyarrow.Table or mapping, optional
             Per-row attribute columns written beside the geometry column
             (lengths must match).
+        geometry : str or None, optional
+            Output column name (default ``'geometry'``). Choose a different
+            name if an attribute already uses it.
         encoding : str, default "wkb"
             ``'wkb'`` (portable default) and ``'geoarrow'`` (separated coordinates
             for homogeneous arrays) write GeoParquet 1.1 with a bbox covering.
@@ -9412,6 +9516,8 @@ class GeometryArray(Sequence[_GeometryT_co]):
             of identical source-point incidence.
         kwargs : mapping, optional
             Additional options forwarded to ``pyarrow.parquet.write_table``.
+            The writer rejects ``store_schema=False`` because it drops metadata
+            and ``flavor='spark'`` if it would rename fields referenced by metadata.
 
         Raises
         ------
@@ -13760,9 +13866,10 @@ class GeometryArray(Sequence[_GeometryT_co]):
 
         Candidates are measured from the last retained vertex. Deletion also checks the
         complete original span against its retained shortcut, including removed detail.
-        Unresolved spans retain their vertices. Zero uses exact model positions; necessary
-        longitude laps, directed half-turn records and pole departures survive. Retained
-        vertices keep their own Z/M and selected polygon interiors are not reselected.
+        Unresolved spans retain their distinct vertices. Zero uses exact model positions;
+        necessary longitude laps, directed half-turn records and pole departures survive.
+        Rings lose extra copies of the closing position but keep the original closing
+        vertex. Survivors keep their own Z/M. Polygon interiors are not reselected.
 
         Parameters
         ----------
@@ -14488,7 +14595,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         values : Geometry, GeometryArray, Features, iterable, or None, default None
             Geometries to index. A ``Features`` collection supplies its geometry
             column and Space, not its properties or IDs. Iterable rows may be native geometries, WKB
-            buffers, GeoJSON mappings, or objects exposing
+            buffers, planar mappings, or objects exposing
             ``__geo_interface__``. ``None`` builds an empty mutable index for
             later ``insert`` calls. Every indexed geometry must share the same
             complete Space, including the retained CRS label. Missing rows are skipped but retain their
@@ -14500,7 +14607,7 @@ class SpatialIndex(Mapping[int, Geometry]):
         space : Space, optional
             Bind the index to this complete interpretation, including when input
             is empty or all missing. Native values must already have this exact
-            Space. Raw WKB and GeoJSON rows can complete absent source metadata
+            Space. Raw WKB and mapping rows can complete absent source metadata
             from it. Without a selection, a native column declares the binding
             or the first admitted value supplies it; anonymous empty input leaves
             the index unbound.
@@ -15341,8 +15448,9 @@ class SpatialIndex(Mapping[int, Geometry]):
         generic iterable of geometries returns a writable `int64` ndarray of
         handles in input order. Batch inserts follow the same Space rules as
         scalar insert: the first inserted row fixes an empty index's Space,
-        and later inserts must match it. A GeometryArray containing a
-        missing row is rejected. All input-validation failures leave the index
+        and later inserts must match it. Even an empty column must match a
+        bound index, but cannot bind a fresh one. An iterator stops at the
+        first invalid row. All input-validation failures leave the index
         unchanged; this is not a transaction guarantee for allocation or
         publication failures.
 
@@ -15366,8 +15474,7 @@ class SpatialIndex(Mapping[int, Geometry]):
             If the geometry or geometries have a different retained CRS label
             or coordinate epoch from the index.
         GeometryError
-            If an inserted geometry has a different model, is empty, or a
-            GeometryArray contains a missing row.
+            If an inserted geometry has a different model, is empty, or is missing.
 
         Examples
         --------
@@ -15785,7 +15892,10 @@ class CRS:
         Parameters
         ----------
         name : str, optional
-            Name for the derived CRS.
+            Override the result name, even for an existing authority CRS.
+            The name does not change the coordinate system or its identifiers.
+            For a bound CRS this sets the source CRS name; WKT2 has no
+            separate name for the binding.
 
         Returns
         -------
@@ -15794,7 +15904,8 @@ class CRS:
         Raises
         ------
         CRSError
-            If the CRS cannot be converted to a 2D form.
+            If the CRS cannot be converted to a 2D form or PROJ cannot
+            preserve the requested name in WKT2.
 
         Examples
         --------
@@ -15812,7 +15923,10 @@ class CRS:
         Parameters
         ----------
         name : str, optional
-            Name for the derived CRS.
+            Override the result name, even for an existing authority CRS.
+            The name does not change the coordinate system or its identifiers.
+            For a bound CRS this sets the source CRS name; WKT2 has no
+            separate name for the binding.
 
         Returns
         -------
@@ -15821,7 +15935,8 @@ class CRS:
         Raises
         ------
         CRSError
-            If the CRS cannot be converted to a 3D form.
+            If the CRS cannot be converted to a 3D form or PROJ cannot
+            preserve the requested name in WKT2.
 
         Examples
         --------
@@ -16074,10 +16189,11 @@ class CRS:
         Returns
         -------
         CrsOperationInfo
-            The operation or a nested step's ``definition`` may be ``None`` when
-            the selected default angular semantics cannot be represented
-            faithfully by an executable PROJ string. Method, parameters, steps,
-            grids, source, target, and epoch metadata remain available.
+            ``definition`` is ``None`` for an unresolved operation or when a
+            PROJ string would lose angular semantics. With ``force_over=True``
+            this includes all nested steps. Use ``crs_transform`` with the
+            same options to transform coordinates. If selection depends on
+            location, supply ``at`` to inspect the operation used there.
 
         Raises
         ------
@@ -16146,10 +16262,11 @@ class CRS:
         Returns
         -------
         list of CrsOperationInfo
-            A candidate's or nested step's ``definition`` may be ``None`` when
-            the selected default angular semantics cannot be represented
-            faithfully by an executable PROJ string. Method, parameters, steps,
-            grids, source, target, and epoch metadata remain available.
+            ``definition`` is ``None`` for an unresolved operation or when a
+            PROJ string would lose angular semantics. With ``force_over=True``
+            this includes all nested steps. A single returned pipeline may
+            still select among regional operations. Use ``operation`` with
+            ``at`` to inspect the operation used at a particular point.
 
         Raises
         ------
@@ -16927,8 +17044,8 @@ class CellArray(Sequence[_CellT_co]):
     token: _CellTokenProjection
     """Canonical string token of every cell, in order.
 
-    For H3, S2, and tiles this is the text form of the numeric id exposed
-    by `to_numpy()`. For Geohash it is the public string identity itself;
+    For H3, S2, and tiles this is the text form of the numeric id.
+    For Geohash it is the public string identity itself;
     Geohash `to_numpy()` instead returns typed `GeohashCell` objects.
 
     Returns
@@ -17173,9 +17290,9 @@ class CellArray(Sequence[_CellT_co]):
     ) -> npt.NDArray[np.uint64] | npt.NDArray[np.object_]:
         """Return the cell identities as a NumPy array.
 
-        H3, S2, and tile arrays expose their validated ids as uint64
-        (zero-copy for contiguous selections). Geohash has no public numeric
-        id, so it returns an object array of typed GeohashCell values.
+        H3, S2, and tile selections without missing rows expose their ids as
+        uint64 (zero-copy for contiguous selections). Geohash and selections
+        with missing rows return an object array of typed cells and ``None``.
 
         Returns
         -------
@@ -17223,10 +17340,10 @@ class CellArray(Sequence[_CellT_co]):
     ) -> npt.NDArray[np.object_]:
         """NumPy array protocol.
 
-        With `dtype=None`, H3/S2/tile arrays export raw uint64 ids and
-        Geohash arrays export typed GeohashCell objects. `dtype=uint64` is
-        available only for the numeric grids; `dtype=object` exports typed
-        cell objects for every grid, matching iteration.
+        With `dtype=None`, H3/S2/tile selections without missing rows export
+        raw uint64 ids. Geohash and selections with missing rows export typed
+        cells and `None` in an object array. `dtype=uint64` requires a numeric
+        grid and no missing rows; `dtype=object` always matches iteration.
 
         Parameters
         ----------
@@ -19455,7 +19572,10 @@ def box(
     Returns
     -------
     Polygon | MultiPolygon
-        A rectangular polygon, or a MultiPolygon for a seam-crossing interval.
+        A rectangular polygon, possibly split at the longitude seam. Zero
+        width or height retains the polygon family, not a valid area. A
+        zero-height geographic box traces the selected longitude interval
+        both ways, approximating Spherical parallels under ``tolerance``.
 
     Raises
     ------
@@ -19613,7 +19733,9 @@ def boxes(
     Returns
     -------
     GeometryArray
-        One `Polygon` or `MultiPolygon` per bound tuple.
+        One `Polygon` or `MultiPolygon` per bound tuple. As with `box`, a
+        zero-height geographic row retraces its selected longitude interval
+        under the row's tolerance. Degenerate rows need not be valid areas.
 
     Raises
     ------
@@ -22845,8 +22967,8 @@ def nearest(
     --------
     >>> import gometry as gm
     >>> sites = [gm.Point(0, 0), gm.Point(5, 5)]
-    >>> gm.nearest(gm.Point(4, 4), sites)
-    array([1])
+    >>> gm.nearest(gm.Point(4, 4), sites).tolist()
+    [1]
     """
 
 @overload
@@ -22931,8 +23053,8 @@ def join(
     >>> stops = gm.GeometryArray([gm.Point(0.5, 0.5), gm.Point(9, 9)])
     >>> zones = gm.GeometryArray([gm.box(0, 0, 1, 1)])
     >>> left, right = gm.join(stops, zones, predicate='within')
-    >>> (left, right)
-    (array([0]), array([0]))
+    >>> left.tolist(), right.tolist()
+    ([0], [0])
     """
 
 @overload
@@ -24576,8 +24698,9 @@ def from_wkt(
         assigns directed-left polygon interiors.
 
     space : Space, optional
-        Complete interpretation for the imported coordinates. It cannot be
-        combined with separate non-None ``crs``, ``epoch``, or ``model`` values.
+        Assert a complete interpretation, including the absence of a CRS:
+        ``space=Space()`` rejects a nonzero SRID. Do not combine with separate
+        non-None ``crs``, ``epoch``, or ``model`` values.
 
     convention : {"left", "smaller", "postgis_geography"}, optional
         Interpret coordinate-only polygon rings using directed-left selection,
@@ -24812,8 +24935,9 @@ def from_wkb(
         assigns directed-left polygon interiors.
 
     space : Space, optional
-        Complete interpretation for the imported coordinates. It cannot be
-        combined with separate non-None ``crs``, ``epoch``, or ``model`` values.
+        Assert a complete interpretation, including the absence of a CRS:
+        ``space=Space()`` rejects a nonzero SRID. Do not combine with separate
+        non-None ``crs``, ``epoch``, or ``model`` values.
 
     convention : {"left", "smaller", "postgis_geography"}, optional
         Interpret coordinate-only polygon rings using directed-left selection,
@@ -25102,10 +25226,26 @@ class _ArrowColumn(Sequence[Any]):
     def __getitem__(self, index: int | slice, /) -> Any: ...
     def _take(self, indices: tuple[int, ...]) -> _ArrowColumn: ...
     def _materialize(self) -> _ArrowColumn: ...
-    def _chunks(self) -> list[_ArrowArray]: ...
-    def _indices(self) -> list[int] | None: ...
+    def _chunks(self) -> list[_ArrowArray]:
+        """Expose rows in logical order. Consumers never need a second index vector."""
+    def _pyarrow_chunks(
+        self,
+    ) -> tuple[list[_ArrowArray], list[tuple[int, int, int]]]:
+        """Empty slices mean the arrays are already in logical order."""
+    def _numeric_buffers(
+        self,
+    ) -> tuple[npt.NDArray[np.number], _BoolArray1D] | None: ...
     def _validate_feature_type(self, path: str) -> None: ...
     def _validate_ids(self) -> None: ...
+
+@final
+class _ArrowColumnBuilder:
+    """Accumulate one non-geometry field. Dictionary storage lives for exactly
+    one published column, not for the lifetime of a streaming reader.
+    """
+    def __new__(cls, field: object, name: str | None) -> Self: ...
+    def push(self, value: object, field: object | None = None) -> None: ...
+    def finish(self) -> _ArrowColumn: ...
 
 @final
 class _ArrowSchema:
@@ -25113,6 +25253,8 @@ class _ArrowSchema:
     def names(self) -> list[str]: ...
     @property
     def metadata(self) -> dict[bytes, bytes]: ...
+    def _column_builder(self, index: int, name: str | None) -> _ArrowColumnBuilder: ...
+    def _geometry_decoder(self, index: int) -> _ArrowGeometryDecoder: ...
     def _geometry_decoders(self) -> list[tuple[str, _ArrowGeometryDecoder]]:
         """Admit each geometry-like field directly from the owned table schema."""
 
@@ -25128,9 +25270,14 @@ class _ArrowTable:
     def column(self, index: int) -> _ArrowColumn: ...
 
 @final
-class _ArrowStreamReader(Iterator[_ArrowColumn | _ArrowTable]):
+class _ArrowStreamReader(Iterator[_ArrowTable]):
+    """A stream of record batches. Bare geometry columns are decoded directly
+    by the native accumulator and never enter this iterator.
+    """
+    @property
+    def schema(self) -> _ArrowSchema: ...
     def __iter__(self) -> _ArrowStreamReader: ...
-    def __next__(self) -> _ArrowColumn | _ArrowTable: ...
+    def __next__(self) -> _ArrowTable: ...
     def close(self) -> None: ...
 
 @final
@@ -25175,6 +25322,10 @@ class ArrowValue:
         ------
         GeometryError
             If a temporal value cannot be represented exactly in Python.
+        TypeError
+            If the type has no exact Python representation, such as a struct
+            with repeated field names. Use ``pa.array(value)`` to keep the fields
+            in order with PyArrow.
         """
     def materialize(self) -> ArrowValue:
         """Detach this value from its parent Arrow storage.
@@ -25390,7 +25541,6 @@ def _tile_locate_grid(
     extent: int,
 ) -> GeometryArray[Geometry]: ...
 def _snapshot_arrow_array(value: object) -> _ArrowArray: ...
-def _arrow_column(chunks: tuple[_ArrowArray, ...]) -> _ArrowColumn: ...
 def _from_arrow_chunks(
     chunks: tuple[_ArrowArray, ...],
     *,
@@ -25407,7 +25557,28 @@ def _from_arrow_chunks(
     """
 
 def _arrow_value(array: _ArrowArray, index: int) -> ArrowValue: ...
-def _snapshot_arrow_c(value: object) -> _ArrowColumn | _ArrowTable | None: ...
+def _snapshot_arrow_c(
+    value: object,
+    *,
+    table_only: bool = False,
+    crs: CrsInput | None = None,
+    srids: Mapping[int, CrsInput] | None = None,
+    epoch: _EpochInput | None = None,
+    model: Literal['planar', 'chart', 'spherical'] | None = None,
+    space: Space | None = None,
+    interior: Literal['left', 'smaller'] | None = None,
+) -> (
+    GeometryArray[Geometry | None]
+    | _ArrowColumn
+    | _ArrowTable
+    | _ArrowStreamReader
+    | None
+): ...
+def _snapshot_arrow_column(
+    value: object, rows: int, name: str | None
+) -> _ArrowColumn | None:
+    """A named column is one value per row, even when its storage is a struct."""
+
 def _arrow_stream_reader(value: object) -> _ArrowStreamReader: ...
 def _restore_arrow_schema(schema: object) -> _ArrowSchema: ...
 def _restore_arrow_column(
@@ -25415,7 +25586,7 @@ def _restore_arrow_column(
 ) -> _ArrowColumn: ...
 def _restore_arrow_value(schema: object, data: object) -> ArrowValue: ...
 
-_FEATURE_PROPERTY_FLAGS: tuple[int, int, int, int, int, int, int, int]
+_FEATURE_PROPERTY_FLAGS: tuple[int, int, int, int, int, int, int, int, int, int]
 
 def _feature_property_flags(values: Iterable[Any]) -> int: ...
 def _snapshot_feature_column(
@@ -25445,6 +25616,10 @@ class _FeaturePropertyColumn(Sequence[Any]):
 class _FeaturePropertyRows(Sequence[Mapping[str, Any] | None]):
     def __new__(
         cls, rows: tuple[dict[str, Any] | None, ...]
+    ) -> _FeaturePropertyRows: ...
+    @staticmethod
+    def from_snapshots(
+        rows: tuple[Mapping[str, Any] | None, ...],
     ) -> _FeaturePropertyRows: ...
     @staticmethod
     def from_broadcast(
@@ -25506,9 +25681,12 @@ def _materialize_feature_geometries(
 @final
 class _ArrowGeometryDecoder:
     """An admitted geometry field, reusable across chunks of that field."""
-    def decode(
+    def reconcile(self, field: object) -> _ArrowGeometryDecoder:
+        """A PyArrow reader may leave part of the declaration to the first batch.
+        Reconcile both sources before applying any caller hints or reading rows.
+        """
+    def stream(
         self,
-        data: object,
         *,
         crs: CrsInput | None = None,
         srids: Mapping[int, CrsInput] | None = None,
@@ -25516,7 +25694,15 @@ class _ArrowGeometryDecoder:
         model: Literal['planar', 'chart', 'spherical'] | None = None,
         space: Space | None = None,
         interior: Literal['left', 'smaller'] | None = None,
-    ) -> GeometryArray[Geometry | None]: ...
+    ) -> _ArrowGeometryStream: ...
+
+@final
+class _ArrowGeometryStream:
+    """One field of one reader. A failed operation closes this field; it cannot
+    publish an incomplete prefix or reuse a partially admitted identifier.
+    """
+    def push(self, data: object, field: object | None = None) -> None: ...
+    def finish(self) -> GeometryArray[Geometry | None]: ...
 
 @overload
 def _classify_arrow_field(
@@ -25539,11 +25725,9 @@ def _geometry_from_arrow(
     """Build geometries from an Arrow array, table, record batch, reader, or
     Arrow-C provider.
 
-    Geographic literal edges are subdivided as needed for the periodic native
-    chart, with rounded new coordinates and affine wire Z/M interpolation.
-    Longitude aliases may be canonicalized. Original ordinate occurrences are
-    retained; exact external point incidence is not a round-trip guarantee.
-    Raw WKT/WKB readers retain literal coordinates without this adaptation.
+    A plain binary WKB column uses the same coordinates and model as
+    ``from_wkb``. GeoArrow declarations, including planar edges by default,
+    must agree with the requested interpretation.
 
     Parameters
     ----------
@@ -25639,133 +25823,13 @@ def _geometry_from_arrow(
     ['POINT (1 2)']
     """
 
-@overload
-def _to_feature(
-    geom: Feature,
-    *,
-    properties: None = None,
-    id: None = None,
-) -> GeoJsonFeature: ...
-@overload
-def _to_feature(
-    geom: Geometry | None,
-    *,
-    properties: Mapping[str, Any] | None = None,
-    id: FeatureId = None,
-) -> GeoJsonFeature:
-    """Build a GeoJSON Feature mapping from a geometry and side data.
-    Unsupported Z/M axes raise an error rather than being silently discarded. Remove them explicitly with `force_2d()`, `with_coordinates(z=None)`, or `with_coordinates(m=None)`.
-
-    Parameters
-    ----------
-    geom : Geometry, optional
-        Geometry to encode. ``None`` emits a null GeoJSON geometry. A geometry
-        with a CRS must use WGS84 longitude/latitude coordinates. A CRS-free
-        geometry is explicitly assumed to already use those coordinates too.
-    properties : Mapping[str, Any], optional
-        Feature properties. The mapping is copied and all keys must be strings.
-    id : str or finite number, optional
-        Feature identifier.
-
-    Returns
-    -------
-    GeoJsonFeature
-        A new ``{"type": "Feature", ...}`` mapping.
-
-    Raises
-    ------
-    TypeError
-        If ``geom`` is not a Geometry or ``None``.
-    GeometryError
-        If properties are not a string-keyed mapping or the id is invalid.
-    InvalidGeometryError
-        If the geometry has an M ordinate or coordinates outside the WGS84
-        longitude/latitude domain. GeoJSON Feature mappings have no
-        representation for M; drop it with ``with_coordinates(m=None)`` (or ``force_2d()``).
-    CRSError
-        If a CRS-tagged geometry is not in the WGS84 lon/lat family.
-
-    Notes
-    -----
-    Coordinate epoch metadata is not represented in GeoJSON Feature mappings.
-    The geometry's coordinates and CRS are serialized according to the format;
-    the complete Space remains on the source value.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> feature = gm.Feature(gm.Point(1, 2), properties={"name": "A"}).__geo_interface__
-    >>> feature.get("properties")
-    {'name': 'A'}
-    """
-
+def _to_feature(value: Feature) -> GeoJsonFeature: ...
 def _geojson_document_bytes(value: Geometry | Feature | Features) -> bytes: ...
 def _feature_geojson(value: Feature) -> str: ...
 def _feature_collection_geojson(value: Features) -> str: ...
 def _feature_collection_geojson_frame() -> tuple[bytes, bytes]: ...
 def _feature_collection_geojson_page(value: Features, row_offset: int) -> bytes: ...
-@overload
-def _to_feature_collection(
-    values: Features,
-    *,
-    properties: None = None,
-    ids: None = None,
-) -> GeoJsonFeatureCollection: ...
-@overload
-def _to_feature_collection(
-    values: Geometry
-    | GeometryArray[Geometry | None]
-    | Iterable[Geometry | None]
-    | None,
-    *,
-    properties: Mapping[str, Any] | Iterable[Mapping[str, Any] | None] | None = None,
-    ids: Iterable[FeatureId] | None = None,
-) -> GeoJsonFeatureCollection:
-    """Build a GeoJSON FeatureCollection from geometries and aligned side data.
-    Unsupported Z/M axes raise an error rather than being silently discarded. Remove them explicitly with `force_2d()`, `with_coordinates(z=None)`, or `with_coordinates(m=None)`.
-
-    Parameters
-    ----------
-    values : Features, Geometry, None, GeometryArray, or iterable of Geometry or None
-        A `Features` record reuses its aligned geometries, properties, and ids.
-        Features already owns aligned properties and ids, so properties and ids
-        must be omitted; supplying them raises ``TypeError``.
-        Otherwise, one geometry or geometry rows to encode. CRS-tagged rows must
-        use WGS84 longitude/latitude coordinates; CRS-free rows are explicitly
-        assumed to already use those coordinates.
-    properties : Mapping or iterable of Mapping or None, optional
-        One mapping broadcasts to every geometry. An iterable supplies one
-        mapping or explicit ``None`` per row. Omit for independent empty mappings.
-    ids : iterable of str, finite number, or None, optional
-        One optional feature identifier per geometry.
-
-    Returns
-    -------
-    GeoJsonFeatureCollection
-        A new ``{"type": "FeatureCollection", "features": [...]}`` mapping.
-
-    Raises
-    ------
-    TypeError
-        If a geometry row is not a Geometry or ``None``, or if properties or ids
-        are supplied when values is a Features record.
-    GeometryError
-        If properties or ids are invalid or are not aligned with geometries.
-    InvalidGeometryError
-        If a geometry has an M ordinate or coordinates outside the WGS84
-        longitude/latitude domain. GeoJSON Feature mappings cannot represent M;
-        drop it with ``with_coordinates(m=None)`` (or ``force_2d()``).
-    CRSError
-        If a CRS-tagged geometry is not EPSG:4326 longitude/latitude.
-
-    Examples
-    --------
-    >>> import gometry as gm
-    >>> fc = gm.Features(gm.GeometryArray([gm.Point(1, 2)])).__geo_interface__
-    >>> fc["type"], len(fc["features"])
-    ('FeatureCollection', 1)
-    """
-
+def _to_feature_collection(value: Features) -> GeoJsonFeatureCollection: ...
 def from_geo_interface(
     value: Mapping[str, object] | SupportsGeoInterface[Mapping[str, object]],
     *,
@@ -25783,12 +25847,16 @@ def from_geo_interface(
     ----------
     value : mapping or SupportsGeoInterface
         A geometry mapping of lists or tuples, or an external object whose
-        ``__geo_interface__`` gives such a mapping. Features, serialized data,
-        and native gometry values are not accepted. ``bbox`` and other foreign
-        metadata do not affect the geometry; a ``crs`` member is rejected.
+        ``__geo_interface__`` gives such a mapping. For one Feature, only its
+        non-null geometry is imported. Properties, ID, ``bbox`` and other
+        annotations are ignored. FeatureCollections, serialized data and native
+        Gometry values are not accepted. Shapely geometries use EWKB instead
+        of an untagged mapping to preserve M and interpret nonzero SRIDs as
+        EPSG codes. For database-local codes, use ``from_wkb`` with ``srids=``.
     space : Space, optional
-        Planar space to assign without changing any coordinates. The default
-        is an unreferenced planar space.
+        Planar space to assign without changing coordinates. Named ``crs``
+        members must agree, including on nested geometries. Omit ``space``
+        to use the declared CRS, or an unreferenced plane if none is present.
 
     Returns
     -------
@@ -25833,7 +25901,7 @@ def from_geojson(
 ) -> Features: ...
 @overload
 def from_geojson(
-    data: GeoJsonGeometry | SupportsGeoInterface[GeoJsonGeometry],
+    data: GeoJsonGeometry,
     *,
     as_features: Literal[False] = False,
     crs: CrsInput | None = ...,
@@ -25842,10 +25910,7 @@ def from_geojson(
 ) -> Geometry: ...
 @overload
 def from_geojson(
-    data: GeoJsonFeature
-    | GeoJsonFeatureNonNull
-    | SupportsGeoInterface[GeoJsonFeature]
-    | SupportsGeoInterface[GeoJsonFeatureNonNull],
+    data: GeoJsonFeature | GeoJsonFeatureNonNull,
     *,
     as_features: Literal[False] = False,
     crs: CrsInput | None = ...,
@@ -25854,7 +25919,7 @@ def from_geojson(
 ) -> Feature: ...
 @overload
 def from_geojson(
-    data: GeoJsonFeatureCollection | SupportsGeoInterface[GeoJsonFeatureCollection],
+    data: GeoJsonFeatureCollection,
     *,
     as_features: Literal[False] = False,
     crs: CrsInput | None = ...,
@@ -25881,7 +25946,7 @@ def from_geojson(
 ) -> Features: ...
 @overload
 def from_geojson(
-    data: GeoJsonGeometry | SupportsGeoInterface[GeoJsonGeometry],
+    data: GeoJsonGeometry,
     *,
     as_features: Literal[False] = False,
     crs: None = ...,
@@ -25890,10 +25955,7 @@ def from_geojson(
 ) -> Geometry: ...
 @overload
 def from_geojson(
-    data: GeoJsonFeature
-    | GeoJsonFeatureNonNull
-    | SupportsGeoInterface[GeoJsonFeature]
-    | SupportsGeoInterface[GeoJsonFeatureNonNull],
+    data: GeoJsonFeature | GeoJsonFeatureNonNull,
     *,
     as_features: Literal[False] = False,
     crs: None = ...,
@@ -25902,7 +25964,7 @@ def from_geojson(
 ) -> Feature: ...
 @overload
 def from_geojson(
-    data: GeoJsonFeatureCollection | SupportsGeoInterface[GeoJsonFeatureCollection],
+    data: GeoJsonFeatureCollection,
     *,
     as_features: Literal[False] = False,
     crs: None = ...,
@@ -25929,7 +25991,7 @@ def from_geojson(
 ) -> GeometryArray[Geometry | None] | Features: ...
 @overload
 def from_geojson(
-    data: Iterable[GeoJsonGeometry | SupportsGeoInterface[GeoJsonGeometry] | None],
+    data: Iterable[GeoJsonGeometry | None],
     *,
     as_features: Literal[False] = False,
     crs: None = ...,
@@ -25940,7 +26002,7 @@ def from_geojson(
 def from_geojson(
     data: Sequence[_GeoJsonScalar | None]
     | Iterator[_GeoJsonScalar | None]
-    | Iterable[Mapping[str, Any] | SupportsGeoInterface | None],
+    | Iterable[Mapping[str, Any] | None],
     *,
     as_features: Literal[False] = False,
     crs: None = ...,
@@ -25976,7 +26038,7 @@ def from_geojson(
 ) -> GeometryArray[Geometry | None] | Features: ...
 @overload
 def from_geojson(
-    data: Iterable[GeoJsonGeometry | SupportsGeoInterface[GeoJsonGeometry] | None],
+    data: Iterable[GeoJsonGeometry | None],
     *,
     as_features: Literal[False] = False,
     crs: CrsInput | None = ...,
@@ -25987,7 +26049,7 @@ def from_geojson(
 def from_geojson(
     data: Sequence[_GeoJsonScalar | None]
     | Iterator[_GeoJsonScalar | None]
-    | Iterable[Mapping[str, Any] | SupportsGeoInterface | None],
+    | Iterable[Mapping[str, Any] | None],
     *,
     as_features: Literal[False] = False,
     crs: CrsInput | None = ...,
@@ -26028,10 +26090,13 @@ def from_geojson(
 
     Parameters
     ----------
-    data : str, mapping, row iterable, or dataframe/Arrow column
-        A GeoJSON string, mapping, row iterable, or pandas/Polars Series or
+    data : str, bytes-like, mapping, row iterable, or dataframe/Arrow column
+        GeoJSON text, UTF-8 bytes, mapping, row iterable, pandas/Polars Series or
         PyArrow Array/ChunkedArray. Feature and FeatureCollection inputs are
         accepted. Missing column values become missing rows.
+        Objects are never unwrapped via ``__geo_interface__``: that protocol
+        does not declare WGS 84. Pass the mapping explicitly only if you know
+        it represents GeoJSON, or use ``from_geo_interface`` for one geometry.
 
     as_features : bool
         When true, normalize any supported input to ``Features``, including
@@ -26073,8 +26138,8 @@ def from_geojson(
         If ``crs`` is not a recognized CRS or is outside the WGS84 family, or
         ``epoch`` is set with ``crs=None``.
     TypeError
-        If ``space`` is non-Planar or is combined with non-None ``crs`` or
-        ``epoch`` values.
+        If a decoded geometry or provider is passed instead of GeoJSON, or
+        ``space`` is non-Planar or combined with non-None ``crs`` or ``epoch``.
     GeometryError
         If ``epoch`` is not a finite decimal year.
 
@@ -26089,6 +26154,7 @@ def from_geojson(
 
     See Also
     --------
+    from_geo_interface : Import one external geometry without assuming WGS 84.
     Geometry.to_geojson : Serialize a geometry to GeoJSON.
     Features : Immutable, aligned geometry, property and ID columns.
 
@@ -26103,7 +26169,7 @@ def from_geojson(
 
 @overload
 def require(
-    value: _GeometryT,
+    value: _GeometryT | Feature[_GeometryT],
     *,
     space: Space | None = None,
     crs: CrsInput | None = None,
@@ -26153,7 +26219,7 @@ def require(
 ) -> Geometry: ...
 @overload
 def require(
-    value: Iterable[_GeometryRowT],
+    value: _NativeGeometryRows[_GeometryRowT],
     *,
     space: Space | None = None,
     crs: CrsInput | None = None,
@@ -26179,9 +26245,12 @@ def require(
     ----------
     value : geometry-like or iterable of geometry-like
         One geometry, a `GeometryArray`, a geometry-valued `ListArray`, or an
-        iterable. Foreign scalar inputs may be WKT, WKB, GeoJSON mappings/text,
-        or ``__geo_interface__`` objects. Geometry-valued groups are flattened
-        in group order and return a `GeometryArray`.
+        iterable. A native ``Feature`` supplies its geometry, keeping its Space.
+        In an iterable, a missing geometry contributes a missing row. Foreign
+        mappings and providers follow ``from_geo_interface``; serialized inputs
+        may be WKT, WKB or GeoJSON. Serialized GeoJSON defaults to CRS84;
+        a raw mapping without a CRS is unreferenced. Geometry-valued groups
+        are flattened in group order and return a `GeometryArray`.
     space : Space, optional
         Require the complete interpretation, including frame, model and epoch.
         Cannot be combined with ``crs``, ``model`` or ``epoch``.
@@ -26215,8 +26284,9 @@ def require(
     CRSError
         If ``crs`` is not a recognized CRS.
     ParseError
-        If foreign GeoJSON is malformed, or its legacy ``crs`` member is
-        unsupported or conflicts with ``crs`` (``format`` is ``"geojson"``).
+        If a foreign geometry is malformed, or a named CRS member conflicts
+        with the requested Space. ``format`` distinguishes a geometry mapping
+        (``"geo_interface"``) from GeoJSON text (``"geojson"``).
     CRSMismatchError
         If an already-decoded / native / non-GeoJSON geometry's CRS conflicts
         with ``crs`` or its epoch conflicts with the requirement. EWKT/EWKB
@@ -28082,8 +28152,10 @@ def geohash_cover(
 
     The result is a ``CellArray`` for scalar input or ``ListArray[CellArray]`` for
     array input, with geohash cells selected by ``cell_rule``.
-    Keep the source geometry separately and use the free ``gm.*`` predicates
-    for exact geometry questions.
+
+    Coverage tests the geometry after WGS 84 normalization. It is not a
+    complete filter for independently assigned point IDs. Use `SpatialIndex`
+    in the source Space to find matching rows.
 
     Parameters
     ----------
@@ -28097,11 +28169,9 @@ def geohash_cover(
         Geohash precision (``1``-``12``; finer at higher values).
 
     cell_rule : {'within', 'center', 'overlap', 'bbox'}, default 'overlap'
-        Which cells to materialize. ``'within'`` selects cells entirely inside;
-        ``'center'`` selects cells whose center is inside; ``'overlap'``
-        selects every cell touching the geometry; and ``'bbox'`` selects every
-        cell meeting the geometry's envelope (one window per part, split at the
-        antimeridian). The rule never affects exact predicates.
+        Select cells wholly inside, cells whose center is covered, all cells
+        touching the geometry (including the boundary), or cells meeting a
+        part's envelope (split at the antimeridian), respectively.
 
     max_cells : int or None, default 1000000
         Hard cap on returned cells and retained result allocation. Discarded
@@ -28253,9 +28323,16 @@ def tile_cover(
     """Cover a geometry with Web Mercator tiles at a fixed zoom.
 
     The result is a ``CellArray`` for scalar input or ``ListArray[CellArray]`` for
-    array input, with tiles selected by ``cell_rule``. Keep the source geometry
-    separately and use the free ``gm.*`` predicates for exact geometry
-    questions.
+    array input, with tiles selected by ``cell_rule``.
+
+    Coverage tests the geometry after WGS 84 normalization. It is not a
+    complete filter for independently assigned point IDs. Use `SpatialIndex`
+    in the source Space to find matching rows.
+
+    Each point, line or polygon (including its holes) must fit the square
+    tile grid in latitude, counting spherical arc extrema between vertices.
+    A part that covers a physical pole may extend past the corresponding
+    edge. Only tiles in the grid can match; a pole alone returns no tiles.
 
     Parameters
     ----------
@@ -28271,11 +28348,9 @@ def tile_cover(
         Independently calculated Web Mercator bounds can round differently.
 
     cell_rule : {'within', 'center', 'overlap', 'bbox'}, default 'overlap'
-        Which cells to materialize. ``'within'`` selects cells entirely inside;
-        ``'center'`` selects cells whose center is inside; ``'overlap'``
-        selects every cell touching the geometry; and ``'bbox'`` selects every
-        cell meeting the geometry's envelope (one window per part, split at the
-        antimeridian). The rule never affects exact predicates.
+        Select cells wholly inside, cells whose center is covered, all cells
+        touching the geometry (including the boundary), or cells meeting a
+        part's envelope (split at the antimeridian), respectively.
 
     max_cells : int or None, default 1000000
         Hard cap on returned cells and retained result allocation. Discarded
@@ -28293,8 +28368,8 @@ def tile_cover(
     GeometryError
         If the geometry, zoom, ``cell_rule``, or ``max_cells`` is invalid.
     InvalidGeometryError
-        If the geometry is empty or any non-polar latitude is outside the square
-        Web Mercator tile grid (±85.05112878 degrees).
+        If a scalar geometry is empty or a part extends outside the square Web
+        Mercator tile grid (±85.0511287798066°) without reaching that pole.
     ResourceLimitError
         If the returned coverage would exceed ``max_cells``.
 
@@ -28376,8 +28451,8 @@ def tile_bounding_cell(
 ) -> Tile:
     """Return the deepest single tile containing a geometry or lon/lat bounds.
 
-    The mercantile ``bounding_tile``: descends the lower-corner tile and accepts
-    a candidate only after its complete lon/lat rectangle contains the query.
+    Ascends from the northwest corner until the tile's closed rectangle
+    contains the complete query. Touching a tile edge does not force a parent.
     An antimeridian-spanning region is contained by the wrapped z0 world tile;
     narrower tiles cannot represent both sides of the seam.
 
@@ -28395,7 +28470,9 @@ def tile_bounding_cell(
     Raises
     ------
     InvalidGeometryError
-        If the geometry is empty or coordinates leave the lon/lat domain.
+        If the geometry is empty, coordinates leave the lon/lat domain or the
+        bounds extend beyond the square Web Mercator grid (±85.0511287798066°).
+        Unlike ``tile_cover``, a single containing tile cannot omit a pole.
     GeometryError
         If bare bounds are not ordered min <= max.
 
@@ -28496,6 +28573,9 @@ def pluscode_encode(
     raise ``InvalidGeometryError`` rather than silent clip/wrap (the OLC
     reference clips, but gometry rejects so huge finite inputs cannot mint
     a code for a different location).
+    Grid boundaries use the same floating-point coordinates as `pluscode_polygon`.
+    Shared edges belong to the cell to the east or north, with +180° wrapping
+    to -180° and +90° assigned to the northernmost row.
 
     Examples
     --------
@@ -28524,7 +28604,7 @@ def pluscode_polygon(
     Returns
     -------
     Polygon or GeometryArray
-        The code cell(s), CRS ``OGC:CRS84``.
+        The planar code cell(s), CRS ``OGC:CRS84``.
         Missing code rows produce missing polygons.
 
     Raises
@@ -28536,7 +28616,7 @@ def pluscode_polygon(
     --------
     >>> import gometry as gm
     >>> gm.pluscode_polygon('8FVC9G8F+6X').bounds
-    (8.524875, 47.3655, 8.525, 47.36562499999999)
+    (8.524875, 47.3655, 8.525, 47.365625)
     """
 
 @overload
@@ -28688,7 +28768,8 @@ def pluscode_recover(
     Raises
     ------
     ParseError
-        If ``code`` is neither a short nor a full plus code.
+        If ``code`` is neither a short nor a full plus code, including
+        codes that would exceed 15 digits after recovery.
     InvalidGeometryError
         If ``reference``/``lat`` are non-finite.
 
@@ -28867,9 +28948,11 @@ def h3_cover(
 ) -> CellArray[H3Cell]:
     """Cover a geometry with H3 cells at ``resolution``.
 
-    The result is a ``CellArray`` of cells satisfying ``cell_rule``. Keep the
-    source geometry separately and use the free ``gm.*`` predicates for exact
-    geometry questions.
+    The result is a ``CellArray`` of cells satisfying ``cell_rule``.
+
+    Coverage tests the geometry after WGS 84 normalization. It is not a
+    complete filter for independently assigned point IDs. Use `SpatialIndex`
+    in the source Space to find matching rows.
 
     Parameters
     ----------
@@ -28882,14 +28965,9 @@ def h3_cover(
         H3 resolution (``0``-``15``; finer at higher values).
 
     cell_rule : {'within', 'center', 'overlap', 'bbox'}, default 'overlap'
-        Which cells to materialize, strictest to loosest. ``'within'``: only
-        cells entirely inside — cells the area fully owns. ``'center'``:
-        cells whose center is inside — unique assignment, balanced point
-        binning. ``'overlap'``: every cell touching the geometry — a
-        complete-coverage superset, the safe default for candidate keys.
-        ``'bbox'``: every cell meeting the geometry's envelope, one window per
-        part and split at the antimeridian — loosest and fastest.
-        The rule never affects the exact predicates.
+        Select cells wholly inside, cells whose center is covered, all cells
+        touching the geometry (including the boundary), or cells meeting a
+        part's envelope (split at the antimeridian), respectively.
 
     max_cells : int or None, default 1000000
         Hard cap on returned cells and retained result allocation. Discarded
@@ -29096,9 +29174,11 @@ def s2_cover(
 
     Omit ``level`` to adapt refinement to ``target_cells`` and the optional
     level range. Supplying ``level`` fixes the output depth; non-default
-    adaptive controls cannot be combined with it. Keep the source geometry
-    separately and use the free ``gm.*`` predicates for exact geometry
-    questions.
+    adaptive controls cannot be combined with it.
+
+    Coverage tests the geometry after WGS 84 normalization. It is not a
+    complete filter for independently assigned point IDs. Use `SpatialIndex`
+    in the source Space to find matching rows.
 
     Parameters
     ----------
@@ -29125,14 +29205,9 @@ def s2_cover(
         Restrict adaptive output levels to increments from ``min_level``.
 
     cell_rule : {'within', 'center', 'overlap', 'bbox'}, default 'overlap'
-        Which cells to materialize, strictest to loosest. ``'within'``: only
-        cells entirely inside — cells the area fully owns. ``'center'``:
-        cells whose center is inside — unique assignment, balanced point
-        binning. ``'overlap'``: every cell touching the geometry — a
-        complete-coverage superset, the safe default for candidate keys.
-        ``'bbox'``: every cell meeting the geometry's envelope, one window per
-        part and split at the antimeridian — loosest and fastest.
-        The rule never affects the exact predicates.
+        Select cells wholly inside, cells whose center is covered, all cells
+        touching the geometry (including the boundary), or cells meeting a
+        part's envelope (split at the antimeridian), respectively.
 
     max_cells : int or None, default 1000000
         Hard cap on returned cells, applied cumulatively across array groups.
@@ -29234,7 +29309,9 @@ def s2_bounding_cell(
 
     Sibling-consistent with ``geohash_bounding_cell`` / ``tile_bounding_cell`` /
     ``h3_bounding_cell``: non-point inputs collapse to their lon/lat envelope,
-    then the deepest cell that can be proven to cover that rectangle is returned.
+    including the selected interior and spherical arc extrema. A Planar segment
+    uses its whole literal longitude span, not the shorter arc between its ends.
+    The deepest cell that can be proven to cover that rectangle is returned.
     Near cell boundaries the result may be one level coarser than the theoretical
     deepest (always containing). A single point yields its exact level-30 leaf;
     a multipoint uses its bounding box (same path as any multi-vertex region —

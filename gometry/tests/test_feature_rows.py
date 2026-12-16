@@ -178,6 +178,147 @@ def test_arrow_column_snapshot_preserves_precision_and_detaches_buffers() -> Non
     assert empty.to_arrow()['time'].type == times.type
 
 
+def test_arrow_temporal_views_keep_field_units_when_reassembling_rows() -> None:
+    pa = pytest.importorskip('pyarrow')
+    # One row may exceed Python's date range while another fits. Converting
+    # just the latter makes the same column impossible to reassemble.
+    fields = {
+        'day': pa.array([-(2**31), None, 1], type=pa.date32()),
+        'clock': pa.array([1, None, 2], type=pa.time32('s')),
+        'start': pa.array([-(2**63), None, 1], type=pa.timestamp('ms')),
+        'lag': pa.array([-(2**63), None, 1], type=pa.duration('us')),
+        'nested': pa.array(
+            [{'span': 1}, None, {'span': -(2**63)}],
+            type=pa.struct([('span', pa.duration('ms'))]),
+        ),
+    }
+    rows = gm.Features.from_columns(gm.points([0, 1, 2], [1, 2, 3]), columns=fields)
+    for row in (rows[0], rows[2]):
+        for name in ('day', 'clock', 'start', 'lag'):
+            assert isinstance(row.properties[name], gm.ArrowValue)
+        assert isinstance(row.properties['nested']['span'], gm.ArrowValue)
+    assert rows[1].properties['start'] is None
+    with pytest.raises(gm.GeometryError, match='exactly'):
+        rows[0].properties['start'].as_py()
+    rebuilt = gm.Features.from_rows(reversed(rows)).to_arrow()
+    for name, field in fields.items():
+        assert rebuilt[name].combine_chunks().equals(field[::-1])
+
+
+def test_arrow_struct_with_repeated_names_is_a_positional_value() -> None:
+    pa = pytest.importorskip('pyarrow')
+    places = pa.StructArray.from_arrays(
+        [
+            pa.array(['Bolzano', None, None]),
+            pa.array([7, 7, None]),
+            pa.array(['Bozen', 'Bozen', None]),
+        ],
+        names=['city', 'zone', 'city'],
+        mask=pa.array([False, False, True]),
+    )
+    rows = gm.Features.from_columns([None] * 3, columns={'place': places})
+    first, second, missing = rows.column('place')
+    assert missing is None
+    assert isinstance(first, gm.ArrowValue)
+    assert first != second
+    assert first == rows[0].properties['place']
+    with pytest.raises(TypeError, match=r'duplicate field name.*city'):
+        first.as_py()
+    for cell in (first, first.materialize(), pickle.loads(pickle.dumps(first))):
+        assert pa.array(cell).equals(places.slice(0, 1))
+    restored = gm.Features.from_rows(reversed(rows)).to_arrow()
+    assert restored['place'].combine_chunks().equals(places[::-1])
+
+
+def test_arrow_struct_cells_keep_their_own_codes_and_missing_parents() -> None:
+    pa = pytest.importorskip('pyarrow')
+    places = [
+        pa.StructArray.from_arrays(
+            [
+                pa.DictionaryArray.from_arrays(pa.array([code], pa.int8()), labels),
+                pa.RunEndEncodedArray.from_arrays(pa.array([1], pa.int16()), [name]),
+            ],
+            names=['city', 'city'],
+        )
+        for code, labels, name in (
+            (1, ['Merano', 'Bolzano', 'unused'], 'Bozen'),
+            (1, ['Bolzano', 'Merano', 'other'], 'Meran'),
+        )
+    ]
+    records = [
+        {'place': places[0][0], 'rank': 1},
+        None,
+        {'place': places[1][0], 'rank': 2},
+    ]
+    rows = gm.Features.from_columns([None] * 3, columns={'record': records})
+    table = gm.Features.from_rows(reversed(rows)).to_arrow()
+    table.validate(full=True)
+    column = table['record']
+    assert column.is_null().to_pylist() == [False, True, False]
+    for index, expected in ((0, places[1]), (2, places[0])):
+        record = column.slice(index, 1).chunk(0)
+        assert record.field('rank').to_pylist() == [2 if index == 0 else 1]
+        place = record.field('place')
+        assert place.type.equals(expected.type, check_metadata=True)
+        assert place.field(0).indices.equals(expected.field(0).indices)
+        assert place.field(0).dictionary.equals(expected.field(0).dictionary)
+        assert place.field(1).to_pylist() == expected.field(1).to_pylist()
+    assert gm.from_arrow(table) == rows[::-1]
+
+
+def test_arrow_struct_cells_in_new_lists_distinguish_empty_from_null() -> None:
+    pa = pytest.importorskip('pyarrow')
+    values = pa.StructArray.from_arrays(
+        [pa.array(['Bolzano', 'Merano']), pa.array(['Bozen', 'Meran'])],
+        names=['city', 'city'],
+    )
+    a, b = gm.Features.from_columns([None] * 2, columns={'x': values}).column('x')
+    rows = gm.Features.from_columns([None] * 4, columns={'x': [[], [b, a], None, [a]]})
+    table = rows.to_arrow()
+    table.validate(full=True)
+    assert table['x'].type == pa.list_(values.type)
+    assert gm.from_arrow(table) == rows
+    other = pa.StructArray.from_arrays(
+        [pa.array(['Bozen']), pa.array([7])], names=['city', 'city']
+    )
+    mixed = gm.Features.from_columns([None] * 2, columns={'x': [a, other[0]]})
+    with pytest.raises(TypeError, match='incompatible Arrow value types'):
+        mixed.to_arrow()
+
+
+def test_arrow_mapping_scalars_distinguish_outer_keys_from_nested_cells() -> None:
+    pa = pytest.importorskip('pyarrow')
+    place = pa.StructArray.from_arrays(
+        [pa.array(['Bolzano']), pa.array(['Bozen'])], names=['city', 'city']
+    )
+    pairs = pa.scalar(
+        [('city', 'Bolzano'), ('city', 'Bozen')], type=pa.map_(pa.string(), pa.string())
+    )
+    props = {
+        'place': place[0],
+        'names': pairs,
+        'missing': pa.scalar(None, type=place.type),
+    }
+    row = gm.Feature(None, properties=props)
+    assert pa.array(row.properties['place']).equals(place)
+    assert row.properties['names'] == (('city', 'Bolzano'), ('city', 'Bozen'))
+    assert row.properties['missing'] is None
+    assert gm.Feature(None, properties=props['missing']).properties is None
+    for duplicate in (place[0], pairs):
+        with pytest.raises(gm.GeometryError, match='duplicate property key'):
+            gm.Feature(None, properties=duplicate)
+    record = pa.scalar({'name\0it': 'Bolzano'})
+    assert gm.Feature(None, properties=record).properties == {'name\0it': 'Bolzano'}
+    parent = pa.MapArray.from_arrays([0, 1], ['place'], place)
+    rows = gm.Features([None], properties=[parent[0]])
+    column = gm.Features.from_columns([None], columns={'place': [place[0]]})
+    assert (
+        rows[0].properties['place']
+        == column.column('place')[0]
+        == row.properties['place']
+    )
+
+
 def test_arrow_chunked_dictionary_selection_materializes_and_pickles() -> None:
     pa = pytest.importorskip('pyarrow')
     first = pa.DictionaryArray.from_arrays(
@@ -195,6 +336,29 @@ def test_arrow_chunked_dictionary_selection_materializes_and_pickles() -> None:
         assert result.to_arrow()['name'].type == values.type
 
 
+def test_arrow_export_interleaves_dictionary_slices_and_packed_groups() -> None:
+    pa = pytest.importorskip('pyarrow')
+    labels = pa.chunked_array([
+        pa.DictionaryArray.from_arrays(
+            pa.array([1, 0, None], pa.int8()), pa.array(pair), ordered=True
+        )
+        for pair in (['a', 'b'], ['unused', 'other'], ['c', 'd'])
+    ])
+    rows = gm.Features.from_columns([None] * 9, columns={}, ids=labels)
+    original = rows.to_arrow()['id']
+    # Revisit both sources around a reversed group that needs its own codes.
+    ids = rows[[7, 8, 1, 6, 2, 0, 7, 0, 1]].to_arrow()['id']
+    ids.validate(full=True)
+    assert ids.type == labels.type
+    assert ids.to_pylist() == ['c', None, 'a', 'd', None, 'b', 'c', 'b', 'a']
+    assert [len(chunk) for chunk in ids.chunks] == [2, 1, 1, 2, 1, 2]
+    for i, source in ((0, 2), (1, 0), (2, 2), (4, 2), (5, 0)):
+        chunk = ids.chunk(i)
+        base = original.chunk(source)
+        assert chunk.dictionary.equals(base.dictionary)
+        assert chunk.indices.buffers()[1].address == base.indices.buffers()[1].address
+
+
 def test_dictionary_gather_materializes_one_chunk_per_source_run() -> None:
     pa = pytest.importorskip('pyarrow')
     values = pa.DictionaryArray.from_arrays(
@@ -205,6 +369,153 @@ def test_dictionary_gather_materializes_one_chunk_per_source_run() -> None:
     exported = features[[4, 2, 0]].materialize().to_arrow()['name']
     assert exported.to_pylist() == ['north', 'south', 'north']
     assert exported.num_chunks == 1
+
+
+def test_arrow_selection_keeps_dictionary_keys_and_null_labels_distinct() -> None:
+    pa = pytest.importorskip('pyarrow')
+    # Neither a null label nor a dictionary larger than the key type's
+    # addressable prefix makes these local codes invalid.
+    first = pa.DictionaryArray.from_arrays(
+        pa.array([1, 0, None], pa.int8()), pa.array([None, 'A'] + ['B'] * 127)
+    )
+    second = pa.DictionaryArray.from_arrays(
+        pa.array([0, 1], pa.int8()), pa.array(['C', 'D'])
+    )
+    labels = pa.chunked_array([first, second])
+    nested = pa.chunked_array([
+        pa.StructArray.from_arrays([chunk], names=['label']) for chunk in labels.chunks
+    ])
+    rows = gm.Features.from_columns([None] * 5, columns={'tag': nested}, ids=labels)
+    selected = rows[[4, 1, 0, 2, 4, 3, 0]]
+    expected = ['D', None, 'A', None, 'D', 'C', 'A']
+    for result in (
+        selected,
+        selected.materialize(),
+        pickle.loads(pickle.dumps(selected)),
+    ):
+        table = result.to_arrow(id_column='fid')
+        assert table['tag'].type == nested.type
+        assert table['tag'].to_pylist() == [{'label': label} for label in expected]
+        ids = table['fid']
+        assert ids.type == labels.type
+        assert ids.to_pylist() == expected
+        assert ids.null_count == 1
+        assert [code for batch in ids.chunks for code in batch.indices.to_pylist()] == [
+            1,
+            0,
+            1,
+            None,
+            1,
+            0,
+            1,
+        ]
+        assert ids.chunk(1).dictionary.equals(first.dictionary)
+    assert rows[:0].materialize().to_arrow()['tag'].type == nested.type
+
+
+def test_arrow_selection_keeps_view_payloads_and_run_boundaries() -> None:
+    pa = pytest.importorskip('pyarrow')
+    labels = pa.array(['a long external label', None, 'b'], pa.string_view())
+    codes = pa.RunEndEncodedArray.from_arrays(pa.array([1, 3], pa.int16()), ['X', 'Y'])
+    values = pa.StructArray.from_arrays([labels, codes], names=['name', 'code'])
+    rows = gm.Features.from_columns([None] * 3, columns={'props': values})
+    selected = rows[[2, 1, 0, 2]]
+    for result in (selected, selected.materialize()):
+        exported = result.to_arrow()['props']
+        assert exported.type == values.type
+        assert exported.to_pylist() == [
+            {'name': 'b', 'code': 'Y'},
+            {'name': None, 'code': 'Y'},
+            {'name': 'a long external label', 'code': 'X'},
+            {'name': 'b', 'code': 'Y'},
+        ]
+    # Two runs of 16,384 rows fit separately, but not in a single int16 end.
+    block = pa.RunEndEncodedArray.from_arrays(pa.array([16384], pa.int16()), ['ok'])
+    both = pa.chunked_array([block, block])
+    joined = gm.Features.from_columns([None] * len(both), columns={'x': both})
+    detached = joined.materialize().to_arrow()['x']
+    assert detached.type == block.type
+    assert detached.to_pylist() == ['ok'] * len(both)
+
+
+def test_arrow_window_exposes_sparse_union_children_once() -> None:
+    pa = pytest.importorskip('pyarrow')
+    union = pa.UnionArray.from_sparse(
+        pa.array([0, 1, 1, 0], pa.int8()),
+        [pa.array([3, None, None, 9]), pa.array([None, 'hi', 'a', None])],
+    )
+    nested = pa.StructArray.from_arrays([union], names=['choice'])
+    rows = gm.Features.from_columns([None] * 4, columns={'a': union, 'b': nested})
+    for result in (rows[2:], rows[2:].materialize()):
+        table = result.to_arrow()
+        assert table['a'].to_pylist() == ['a', 9]
+        assert table['b'].to_pylist() == [{'choice': 'a'}, {'choice': 9}]
+    pair = pa.StructArray.from_arrays([union, union], names=['choice', 'choice'])
+    parent = pa.StructArray.from_arrays([pair], names=['pair'])
+    view = rows.with_columns({'parent': parent})[2].properties['parent']['pair']
+    assert pa.array(view).field(0).to_pylist() == ['a']
+
+
+def test_arrow_detachment_compacts_overlapping_views_inside_one_list() -> None:
+    pa = pytest.importorskip('pyarrow')
+    # Expanding both references would require 40,000 run positions in a
+    # signed 16-bit field. The unreachable middle run must not be copied.
+    values = pa.RunEndEncodedArray.from_arrays(
+        pa.array([4, 8000, 28000], pa.int16()), ['west', 'unused', 'east']
+    )
+    views = pa.ListViewArray.from_arrays([8000, 8000, 1], [20000, 20000, 3], values)
+    nested = pa.ListArray.from_arrays([0, 3], views)
+    rows = gm.Features.from_columns([None], columns={'places': nested})
+    for selected in (rows, rows[[0, 0]]):
+        result = pickle.loads(pickle.dumps(selected)).to_arrow()['places']
+        assert result.type == nested.type
+        result.validate(full=True)
+        for batch in result.chunks:
+            lists = batch.values
+            assert lists.offsets.to_pylist() == [3, 3, 0] * len(batch)
+            assert lists.sizes.to_pylist() == [20000, 20000, 3] * len(batch)
+            assert lists.values.run_ends.to_pylist() == [3, 20003]
+            assert lists.values.values.to_pylist() == ['west', 'east']
+    pair = pa.StructArray.from_arrays([nested, pa.array([1])], names=['x', 'x'])
+    scalar = rows.with_columns({'pair': pair})[0].properties['pair']
+    compact = pa.array(pickle.loads(pickle.dumps(scalar))).field(0).values
+    assert compact.values.run_ends.to_pylist() == [3, 20003]
+    assert compact.offsets.to_pylist() == [3, 3, 0]
+
+
+def test_arrow_dense_union_gather_reindexes_encoded_children() -> None:
+    pa = pytest.importorskip('pyarrow')
+    names = pa.DictionaryArray.from_arrays([1, 0], [None, 'north'])
+    mixed = pa.UnionArray.from_dense(
+        pa.array([2, 5, 2], pa.int8()),
+        pa.array([0, 0, 1], pa.int32()),
+        [names, pa.array([7])],
+        type_codes=[2, 5],
+    )
+    rows = gm.Features.from_columns([None] * 3, columns={'mixed': mixed})
+    result = rows[[2, 1, 2, 0]].to_arrow()['mixed']
+    result.validate(full=True)
+    assert result.type == mixed.type
+    assert result.to_pylist() == [None, 7, None, 'north']
+    assert result.chunk(0).offsets.to_pylist() == [0, 0, 1, 2]
+
+
+def test_arrow_gather_splits_before_a_nested_list_offset_overflows() -> None:
+    pa = pytest.importorskip('pyarrow')
+    # Null has no payload: exercise the 32-bit offset boundary without a
+    # large allocation. An encoded sibling must not change the result.
+    length = 1 << 30
+    large = pa.ListArray.from_arrays([0, length], pa.nulls(length))
+    label = pa.array(['a']).dictionary_encode()
+    pair = pa.StructArray.from_arrays([label, large], names=['label', 'items'])
+    rows = gm.Features.from_columns([None], columns={'pair': pair})[[0, 0]]
+    for selected in (rows, rows.materialize()):
+        result = selected.to_arrow()['pair']
+        assert result.type == pair.type
+        assert [len(chunk.field(1).values) for chunk in result.chunks] == [
+            length,
+            length,
+        ]
 
 
 def test_arrow_nested_sliced_children_keep_values_after_materialization() -> None:
@@ -242,6 +553,7 @@ def test_numpy_column_is_a_detached_typed_snapshot() -> None:
     assert rows.column('value')[:] == (2, 3)
     assert type(rows[0].properties['value']) is int
     assert rows[0].properties['time'] == times[0]
+    assert rows[1].properties['time'] is None
     copied = rows._properties._column_snapshot()['value']
     assert isinstance(copied, np.ndarray)
     assert copied.dtype == values.dtype

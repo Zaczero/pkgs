@@ -89,6 +89,24 @@ pub(crate) struct ProjectiveOrder {
 }
 
 impl ProjectiveOrder {
+    fn from_bounds(components: [Interval; 3]) -> Option<Self> {
+        for (axis, &component) in components.iter().enumerate() {
+            if component == Interval::exact(0.0) {
+                continue;
+            }
+            let negative = filter_sign(component)? == ExactSign::Negative;
+            let divisor = if negative { component.neg() } else { component };
+            let next = components
+                .get(axis.wrapping_add(1))
+                .map_or(Interval::exact(0.0), |&numerator| numerator.div(divisor));
+            return Some(Self {
+                pivot: (axis, negative),
+                next,
+            });
+        }
+        None
+    }
+
     fn separated_order(&self, other: &Self) -> Option<std::cmp::Ordering> {
         use std::cmp::Ordering;
         let order = self.pivot.cmp(&other.pivot);
@@ -126,22 +144,7 @@ impl<'original> Direction<'original> {
 
     /// Prepare enclosures only after certifying the exact comparator's pivot.
     pub(crate) fn projective_order(self) -> Option<ProjectiveOrder> {
-        let components = self.filter();
-        for (axis, &component) in components.iter().enumerate() {
-            if component == Interval::exact(0.0) {
-                continue;
-            }
-            let negative = filter_sign(component)? == ExactSign::Negative;
-            let divisor = if negative { component.neg() } else { component };
-            let next = components
-                .get(axis.wrapping_add(1))
-                .map_or(Interval::exact(0.0), |&numerator| numerator.div(divisor));
-            return Some(ProjectiveOrder {
-                pivot: (axis, negative),
-                next,
-            });
-        }
-        None
+        ProjectiveOrder::from_bounds(self.filter())
     }
 
     /// Enclose a direction already admitted to a closed cube chart.
@@ -259,13 +262,35 @@ pub(crate) struct Predicates {
     angles: SourceAngles,
 }
 
+// Even two ordinary crossings on almost coincident carriers can produce a
+// determinant below 2^-264: each ray contributes its tiny homogeneous scale,
+// then the three directions can be nearly collinear. Keep another limb for
+// cancellation. This trial precision never determines equality.
+const CROSSING_ORIENTATION_BITS: i64 = 320;
+
 impl Predicates {
     /// Common-scale outward endpoint bounds for an original carrier.
     pub(crate) fn carrier_component_bounds(
         &self,
         endpoints: [Direction<'_>; 2],
     ) -> Result<Option<[[Interval; 3]; 2]>> {
-        Fixed::new(80, &self.angles)?.carrier_component_bounds(endpoints)
+        Fixed::new(80, &self.angles)?.carrier_component_bounds(endpoints, &mut Unmetered)
+    }
+
+    /// Near-parallel carriers can lose even the pivot sign in a binary64
+    /// cross product. Allow a limb for cancellation and another to resolve
+    /// binary64 bounds before expanding symbolic products. Common positive
+    /// scaling preserves dot signs, chart coordinates and projective order.
+    fn crossing_pair_bounds(
+        &self,
+        pair: [Direction<'_>; 2],
+        work: &mut impl Work,
+    ) -> Result<Option<[[Interval; 3]; 2]>> {
+        if pair.iter().any(|d| matches!(d, Direction::Crossing { .. })) {
+            Fixed::new_with_work(128, &self.angles, work)?.carrier_component_bounds(pair, work)
+        } else {
+            Ok(None)
+        }
     }
 
     /// Prepare metric endpoints of an already settled nonconstant minor span.
@@ -513,11 +538,21 @@ impl Predicates {
         if original_circle([first, middle, last]).is_some() {
             return Ok(ExactSign::Zero);
         }
-        let native =
-            [first, middle, last].map(|direction| matches!(direction, Direction::Native(_)));
-        if native.contains(&true)
-            && native.contains(&false)
-            && let Some(sign) = Fixed::new_with_work(128, &self.angles, work)?
+        // Nearly parallel carriers produce tiny homogeneous crossing rays.
+        // Evaluate their factored determinant directly before expanding the
+        // Fourier products. Inconclusive bounds still need the exact resolver.
+        let directions = [first, middle, last];
+        let bits = if directions
+            .iter()
+            .any(|d| matches!(d, Direction::Crossing { .. }))
+        {
+            Some(CROSSING_ORIENTATION_BITS)
+        } else {
+            let native = directions.map(|d| matches!(d, Direction::Native(_)));
+            (native.contains(&true) && native.contains(&false)).then_some(128)
+        };
+        if let Some(bits) = bits
+            && let Some(sign) = Fixed::new_with_work(bits, &self.angles, work)?
                 .orientation_with_work(first, middle, last, work)?
         {
             return Ok(sign);
@@ -540,6 +575,11 @@ impl Predicates {
         work: &mut impl Work,
     ) -> Result<ExactSign> {
         if let Some(sign) = filter_sign(dot_filter(first.filter(), last.filter())) {
+            return Ok(sign);
+        }
+        if let Some([a, b]) = self.crossing_pair_bounds([first, last], work)?
+            && let Some(sign) = filter_sign(dot_filter(a, b))
+        {
             return Ok(sign);
         }
         work.charge_into_error(1)?;
@@ -747,12 +787,20 @@ impl Predicates {
                 value
             }
         };
-        let [a, b] = [first.filter(), last.filter()];
-        if let Some(sign) = filter_sign(
-            filter_component(a, numerator)
-                .mul(filter_component(b, depth))
-                .sub(filter_component(b, numerator).mul(filter_component(a, depth))),
-        ) {
+        let filtered_sign = |[a, b]: [[Interval; 3]; 2]| {
+            filter_sign(
+                filter_component(a, numerator)
+                    .mul(filter_component(b, depth))
+                    .sub(filter_component(b, numerator).mul(filter_component(a, depth))),
+            )
+        };
+        if let Some(sign) = filtered_sign([first.filter(), last.filter()]) {
+            return Ok(sign_order(sign));
+        }
+        if let Some(sign) = self
+            .crossing_pair_bounds([first, last], work)?
+            .and_then(filtered_sign)
+        {
             return Ok(sign_order(sign));
         }
         if let (Direction::Original(first), Direction::Original(last)) = (first, last)
@@ -1021,6 +1069,12 @@ impl Predicates {
     ) -> Result<std::cmp::Ordering> {
         use std::cmp::Ordering;
         work.charge_into_error(1)?;
+        if let Some(bounds) = self.crossing_pair_bounds([first, last], work)?
+            && let [Some(a), Some(b)] = bounds.map(ProjectiveOrder::from_bounds)
+            && let Some(order) = a.separated_order(&b)
+        {
+            return Ok(order);
+        }
         let [a, b] = [first.components()?, last.components()?];
         let (pa, a_pivot) = self.projective_pivot(&a, work)?;
         let (pb, b_pivot) = self.projective_pivot(&b, work)?;
@@ -1714,6 +1768,71 @@ mod tests {
             next: Interval::exact(0.0),
         };
         assert_eq!(last.separated_order(&last), None);
+    }
+
+    #[test]
+    fn adjacent_polar_arcs_keep_two_close_crossings_in_order() {
+        use std::cmp::Ordering;
+
+        // The middle vertices of two independent segmentizations of the
+        // 85 N arc have identical latitudes but distinct longitudes. Their
+        // crossing rays have scale ~4e-18 and differ in Y/X by ~1.55e-14.
+        let predicates = Predicates::new().unwrap();
+        let site = |x, y| {
+            predicates
+                .original(GeographicFrame::crs84(), Point::new_raw_xy(x, y))
+                .unwrap()
+        };
+        let left = site(0.0, 85.0);
+        let a = site(30.000_000_000_007_518, 85.667_126_047_928_46);
+        let west = site(13.905_214_658_897_8, 85.491_082_952_825_48);
+        let b = site(29.999_999_999_992_482, 85.667_126_047_928_46);
+        let east = site(46.094_785_341_102_19, 85.491_082_952_825_48);
+        let first = Direction::Crossing {
+            supports: [[&left, &a], [&west, &b]],
+            negative: true,
+        };
+        let last = Direction::Crossing {
+            supports: [[&left, &a], [&b, &east]],
+            negative: false,
+        };
+        let [Some(u), Some(v)] = predicates
+            .crossing_pair_bounds([first, last], &mut Unmetered)
+            .unwrap()
+            .unwrap()
+            .map(ProjectiveOrder::from_bounds)
+        else {
+            panic!("both pivots are positive X")
+        };
+        assert_eq!(u.separated_order(&v), Some(Ordering::Less));
+        assert_eq!(
+            predicates.compare_directions(first, last).unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            predicates.compare_directions(first, first).unwrap(),
+            Ordering::Equal
+        );
+        let axes = CubeBasis::new(SignedAxis::X, SignedAxis::Y, SignedAxis::Z);
+        assert_eq!(
+            predicates
+                .compare_projected_axis(axes, 0, first, last)
+                .unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            predicates
+                .dot(first, Direction::Native([1.0, 0.0, -1.0]))
+                .unwrap(),
+            ExactSign::Negative
+        );
+        let fixed = Fixed::new(CROSSING_ORIENTATION_BITS, &predicates.angles).unwrap();
+        assert_eq!(
+            fixed
+                .orientation(first, last, Direction::Original(&b))
+                .unwrap(),
+            Some(ExactSign::Negative)
+        );
     }
 
     #[test]

@@ -38,8 +38,8 @@ fn finish_coordinate_rows(
             GeometryArrayStorage::Mixed(shapes) => {
                 let shapes = shapes
                     .into_iter()
-                    .map(|shape| data::admit_coordinate_polygons(shape, &frame))
-                    .collect();
+                    .map(|shape| frame.admit_coordinates(shape))
+                    .collect::<crate::error::Result<Vec<_>>>()?;
                 PyGeometryArray::storage_from_shapes(shapes)?
             },
             GeometryArrayStorage::Packed(
@@ -126,10 +126,8 @@ pub(in crate::py::functions::constructors) fn build_geometry_array(
             })??);
     }
 
-    let mut resolver = SpaceResolver::default();
-    if let Some(space) = declared_space(values) {
-        resolver.push(space, ModelConstraint::Declared, 0, "GeometryArray source")?;
-    }
+    let mut resolver =
+        metadata::member_resolver(request, declared_space(values), "GeometryArray source")?;
     for (row, item_value) in iter.enumerate() {
         let item_value = item_value?;
         if row != 0 || !first_signal_checked {
@@ -154,7 +152,7 @@ pub(in crate::py::functions::constructors) fn build_geometry_array(
         rows.try_push(shape)?;
     }
     Ok(values.py().detach(|| -> crate::error::Result<_> {
-        let frame = resolver.finish(request, "GeometryArray")?;
+        let frame = resolver.finish("GeometryArray")?;
         finish_coordinate_rows(rows, frame)
     })?)
 }
@@ -176,45 +174,107 @@ pub(crate) fn build_composite(
     request: SpaceRequest,
     mut bare: impl FnMut(&Bound<'_, PyAny>) -> PyResult<Shape>,
 ) -> PyResult<PyGeometry> {
-    let Some(members) = members else {
-        let frame = request.into_raw();
-        require_planar(kind, &frame)?;
+    let context = kind.geometry_type();
+    let mut resolver =
+        metadata::member_resolver(request, members.and_then(declared_space), context)?;
+    let mut row = 0_usize;
+    let items = if let Some(members) = members {
+        crate::collect_py_iter(members, |item| {
+            let member = composite_member(&item, row, context, &mut resolver, &mut bare)?;
+            row = row.wrapping_add(1);
+            Ok(member)
+        })?
+    } else {
+        Vec::new()
+    };
+    finish_composite(kind, items, resolver)
+}
+
+/// The shell occupies row zero, before any holes supplied by the caller.
+pub(crate) fn build_curve_polygon(
+    shell: Option<&Bound<'_, PyAny>>,
+    holes: Option<&Bound<'_, PyAny>>,
+    request: SpaceRequest,
+    mut bare: impl FnMut(&Bound<'_, PyAny>) -> PyResult<Shape>,
+) -> PyResult<PyGeometry> {
+    let kind = GeometryKind::CurvePolygon;
+    let context = kind.geometry_type();
+    let mut resolver = SpaceResolver::from(request);
+    let mut items = Vec::new();
+    if let Some(shell) = shell {
+        items.push(composite_member(
+            shell,
+            0,
+            context,
+            &mut resolver,
+            &mut bare,
+        )?);
+    }
+    if let Some(holes) = holes {
+        let iter = crate::py_iter_or_error(holes, || {
+            PyTypeError::new_err("curve polygon holes must be an iterable")
+        })?;
+        // Admit each hole first so a conflict names the actual member. An
+        // empty column still supplies a declared Space, but has no row.
+        let first_hole = items.len();
+        crate::visit_py_iter_from_iter(holes, iter, |hole| {
+            if items.is_empty() {
+                return Err(InvalidGeometryError::new_err(
+                    "an empty curve polygon cannot have holes",
+                ));
+            }
+            items.push(composite_member(
+                &hole,
+                items.len(),
+                context,
+                &mut resolver,
+                &mut bare,
+            )?);
+            Ok(())
+        })?;
+        if items.len() == first_hole
+            && let Some(space) = declared_space(holes)
+        {
+            resolver.push(space, ModelConstraint::Declared, first_hole, context)?;
+        }
+    }
+    finish_composite(kind, items, resolver)
+}
+
+fn composite_member(
+    item: &Bound<'_, PyAny>,
+    row: usize,
+    context: &str,
+    resolver: &mut SpaceResolver,
+    bare: &mut impl FnMut(&Bound<'_, PyAny>) -> PyResult<Shape>,
+) -> PyResult<CompositeMember> {
+    if item.is_none() {
+        return Err(crate::missing_geometry_items_error());
+    }
+    if let Some(geometry) = exact_geometry(item) {
+        metadata::admit_member(resolver, geometry, row, context)?;
+        Ok(CompositeMember::Existing(geometry.clone()))
+    } else {
+        bare(item)
+            .map(CompositeMember::Bare)
+            .map_err(|error| crate::note_array_row(error, row))
+    }
+}
+
+fn finish_composite(
+    kind: GeometryKind,
+    items: Vec<CompositeMember>,
+    resolver: SpaceResolver,
+) -> PyResult<PyGeometry> {
+    let context = kind.geometry_type();
+    let frame = resolver.finish(context)?;
+    require_planar(kind, &frame)?;
+    if items.is_empty() {
         return Ok(PyGeometry::with_frame(
             Shape::typed_empty(kind, CoordinateAxes::XY),
             frame,
         ));
-    };
-    let mut row = 0_usize;
-    let items = crate::collect_py_iter(members, |item| {
-        let this_row = row;
-        row = row.wrapping_add(1);
-        if item.is_none() {
-            return Err(crate::missing_geometry_items_error());
-        }
-        exact_geometry(&item).map_or_else(
-            || {
-                bare(&item)
-                    .map(CompositeMember::Bare)
-                    .map_err(|error| crate::note_array_row(error, this_row))
-            },
-            |geometry| Ok(CompositeMember::Existing(geometry.clone())),
-        )
-    })?;
-    let existing: Vec<PyGeometry> = items
-        .iter()
-        .filter_map(|item| match item {
-            CompositeMember::Existing(geometry) => Some(geometry.clone()),
-            CompositeMember::Bare(_) => None,
-        })
-        .collect();
-    let frame = metadata::resolve_geometry_spaces(
-        &existing,
-        declared_space(members),
-        request,
-        kind.geometry_type(),
-    )?;
-    require_planar(kind, &frame)?;
-    drop(existing);
+    }
     let shapes: Vec<Shape> = items
         .into_iter()
         .map(|item| match item {
@@ -276,6 +336,8 @@ pub(crate) fn build_geometry_collection(
             request.into_raw(),
         ));
     };
+    let context = "GeometryCollection";
+    let mut resolver = metadata::member_resolver(request, declared_space(geometries), context)?;
     // Fail-fast on the first missing member: GeometryCollection cannot carry
     // None (unlike GeometryArray rows).
     // The collector retains each member, bounding this logical row counter.
@@ -291,12 +353,11 @@ pub(crate) fn build_geometry_collection(
                 "expected Geometry at element {this_row}; strings parse via from_wkt/from_wkb/from_geojson"
             )));
         };
+        metadata::admit_member(&mut resolver, geometry, this_row, context)?;
         Ok(geometry.clone())
     })?;
-    let declared = declared_space(geometries);
     Ok(geometries.py().detach(|| -> crate::error::Result<_> {
-        let frame =
-            metadata::resolve_geometry_spaces(&members, declared, request, "GeometryCollection")?;
+        let frame = resolver.finish(context)?;
         let items = members
             .into_iter()
             .map(

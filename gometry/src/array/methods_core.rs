@@ -1,35 +1,35 @@
 //! Core `GeometryArray` methods: construction, metadata, properties, iteration.
 
 use pyo3::PyErr;
-use pyo3::types::{PyInt, PyList, PyString, PyStringMethods as _};
+use pyo3::types::{PyInt, PyList};
 
 use crate::array::{
     ArrayRow, Bound, Bounds, CRSError, GeometryKind, Py, PyAny, PyAnyMethods as _, PyCoordinates,
-    PyCrs, PyDict, PyDictMethods as _, PyGeometryArray, PyListMethods as _, PyRef, PyResult,
-    PyTuple, PyTypeError, Python, Result, SVG_ARRAY_PREVIEW, Shape, bool_array,
-    coerce_present_geometry_items, crs, crs_arc, exact_geometry, geometry,
-    geometry_array_svg_grid_html_masked, line_is_ccw, line_is_simple, line_is_valid,
-    map_coordinates_callback, parse_coordinate_replacement, polygon_is_valid, pymethods,
-    require_geojson_crs,
+    PyCrs, PyDict, PyDictMethods as _, PyGeometryArray, PyListMethods as _, PyResult, PyTuple,
+    PyTypeError, Python, Result, SVG_ARRAY_PREVIEW, Shape, bool_array, crs, crs_arc,
+    exact_geometry, geometry, geometry_array_svg_grid_html_masked, line_is_ccw, line_is_simple,
+    line_is_valid, map_coordinates_callback, parse_coordinate_replacement, polygon_is_valid,
+    pymethods,
 };
 use crate::boundary::coordinates::checked_vector_len;
-use crate::boundary::metadata;
+use crate::error::{BatchError, ErrorKind};
 #[cfg(test)]
 use crate::geometry::CoordSeq;
-use crate::geometry::space::{Space, SpaceRequest};
+use crate::geometry::space::Space;
 use crate::geometry::storage::kernels::{
     geographic_total_bounds_from_columns, raw_total_bounds_from_columns,
 };
 use crate::geometry::storage::{GeometryArrayStorage, PackedStorage, physical_row};
 use crate::geometry::{
-    TopologyDomain, line_is_closed_in_domain, shape_is_closed_in_domain, storage,
+    GeometryErrorKind, TopologyDomain, line_is_closed_in_domain, shape_is_closed_in_domain, storage,
 };
 use crate::predicates::unary;
 use crate::py::functions::bulk_rows::stream_geometry_values;
-use crate::py::functions::geometry_io;
-use crate::py::numpy::{int64_array, is_numpy_ndarray, object_array};
+use crate::py::numpy::{int64_array, object_array};
 use crate::py::space::{PySpace, declared_space};
-use crate::py::support::native_geometry_column;
+use crate::py::support::{
+    ColumnReader, FeaturePolicy, export_index_windows, geometry_source, normalize_column,
+};
 use crate::py::vectors::Groups;
 use crate::py::viz;
 
@@ -37,44 +37,30 @@ fn polygon_row_is_valid(polygon: Option<&crate::geometry::Polygon>) -> Result<bo
     polygon.map_or(Ok(true), polygon_is_valid)
 }
 
-fn is_shapely_geometry(value: &Bound<'_, PyAny>) -> PyResult<bool> {
-    let module = value
-        .get_type()
-        .getattr(pyo3::intern!(value.py(), "__module__"))?;
-    Ok(module
-        .cast::<PyString>()
-        .ok()
-        .and_then(|name| name.to_str().ok())
-        .is_some_and(|name| name.starts_with("shapely.geometry.")))
-}
-
-/// Vectorize homogeneous Shapely list/object-ndarray ingestion through one
-/// lazy ``shapely.to_wkb`` call. The first item is the cheap discriminator;
-/// the full scan prevents a mixed Shapely/gometry batch from changing its
-/// established per-object coercion semantics.
-fn shapely_wkb_batch<'py>(
-    values: &Bound<'py, PyAny>,
-    items: &[Bound<'py, PyAny>],
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let is_list = values.cast::<PyList>().is_ok();
-    let is_ndarray = !is_list && is_numpy_ndarray(values)?;
-    let Some(first) = items.first() else {
-        return Ok(None);
-    };
-    if !(is_list || is_ndarray) || !is_shapely_geometry(first)? {
-        return Ok(None);
-    }
-    for item in items {
-        if !item.is_none() && !is_shapely_geometry(item)? {
-            return Ok(None);
+impl PyGeometryArray {
+    fn from_geometry_rows(
+        values: &Bound<'_, PyAny>,
+        selected: Option<&Space>,
+        rows: FeaturePolicy,
+    ) -> PyResult<Self> {
+        if exact_geometry(values).is_some() {
+            return Err(PyTypeError::new_err(
+                "GeometryArray requires an iterable; use GeometryArray([geom]) for one row or GeometryArray(geom.parts) to explode parts explicitly",
+            ));
         }
+        let source = geometry_source(values)?;
+        let values = source.as_ref().unwrap_or(values);
+        if let Some(array) = crate::exact_geometry_array(values) {
+            return match selected {
+                Some(space) => {
+                    Ok(array.retag_frame(space.compatible(&array.frame, "GeometryArray")?))
+                },
+                None => Ok(array.clone()),
+            };
+        }
+        let declared = declared_space(values);
+        stream_geometry_values(values, values.try_iter()?, selected, declared, rows)
     }
-    let py = values.py();
-    Ok(Some(
-        py.import("shapely")?
-            .getattr(pyo3::intern!(py, "to_wkb"))?
-            .call1((values,))?,
-    ))
 }
 
 // The leading underscore is the Python convention for a module-private helper, and pickle stores
@@ -147,16 +133,21 @@ impl PyGeometryArray {
     /// Iterable values are consumed once in input order. ``None`` creates a
     /// missing row. A single ``Geometry`` is not a row iterable; wrap it in a
     /// one-item sequence. Rows may be native geometries, WKB byte buffers,
-    /// GeoJSON mappings, or objects exposing ``__geo_interface__``. ``space=``
-    /// assigns raw imports and validates native values without transforming them.
+    /// planar mappings, or objects exposing ``__geo_interface__``. A Feature
+    /// row supplies only its geometry; a null geometry keeps its position as
+    /// a missing row. Use ``Features.from_rows`` to retain IDs and properties.
+    /// ``space=`` supplies raw imports and checks native and declared geometry
+    /// columns, including GeoSeries and GeoArrow, without transforming them.
     ///
     /// Parameters
     /// ----------
     /// values : GeometryArray, Features, or iterable of Geometry, Buffer, Mapping, or None
     ///     A ``Features`` collection supplies its native geometry column and Space.
-    ///     One native geometry, WKB buffer, GeoJSON mapping, or object exposing
-    ///     ``__geo_interface__`` per input position; ``None`` marks a missing
-    ///     row.
+    ///     One native geometry, feature, WKB buffer, mapping or object exposing
+    ///     ``__geo_interface__`` per position. A native feature contributes its
+    ///     geometry (possibly missing), preserving its Space. Use ``Features.from_rows``
+    ///     to retain attributes. Foreign mappings follow ``from_geo_interface``.
+    ///     ``None`` marks a missing row.
     /// space : Space, optional
     ///     Complete shared interpretation. Omission infers from native values or
     ///     a declared column; an anonymous empty input defaults to unreferenced
@@ -177,96 +168,29 @@ impl PyGeometryArray {
     /// GeometryError
     ///     If models conflict or mixed geographic points lack a common Space.
     /// ParseError
-    ///     If a WKB or GeoJSON row is malformed.
+    ///     If a WKB or geometry mapping row is malformed.
     #[new]
     #[pyo3(signature = (values, *, space = None))]
     pub fn new(values: &Bound<'_, PyAny>, space: Option<&PySpace>) -> PyResult<Self> {
-        if exact_geometry(values).is_some() {
-            return Err(PyTypeError::new_err(
-                "GeometryArray requires an iterable; use GeometryArray([geom]) for one row or GeometryArray(geom.parts) to explode parts explicitly",
-            ));
-        }
-        let selected = space.map(|space| &space.value);
-        if let Some(column) = native_geometry_column(values)? {
-            let array = column.array();
-            return match selected {
-                Some(space) => {
-                    Ok(array.retag_frame(space.compatible(&array.frame, "GeometryArray")?))
-                },
-                None => Ok(array.clone()),
-            };
-        }
-        let declared = declared_space(values);
-        let is_ndarray = is_numpy_ndarray(values)?;
-        if values.cast::<PyList>().is_err() && !is_ndarray {
-            let iter = values.try_iter()?;
-            return stream_geometry_values(values, iter, selected, declared);
-        }
-        // Concrete list/ndarray batches retain their existing Shapely fast path
-        // and batch coercion; arbitrary iterators take the row-at-a-time lane.
-        let raw_items = crate::collect_py_iter(values, Ok)?;
-        if let Some(wkb) = shapely_wkb_batch(values, &raw_items)? {
-            let parsed =
-                geometry_io::from_wkb(values.py(), &wkb, None, None, None, None, None, None)?;
-            let array = parsed
-                .bind(values.py())
-                .extract::<PyRef<'_, Self>>()?
-                .clone();
-            let space = Space::for_import(
-                array.frame.frame().clone(),
-                selected,
-                "GeometryArray import",
-            )?;
-            return Ok(array.retag_frame(space));
-        }
-        // First-class missing rows: `None` items mark the validity lane; only
-        // present items participate in coercion and frame resolution. The
-        // native row builder restores their logical positions on publication.
-        let mut mask = Vec::with_capacity(raw_items.len());
-        mask.extend(raw_items.iter().map(pyo3::types::PyAnyMethods::is_none));
-        let coerced = coerce_present_geometry_items(
-            raw_items.iter().filter(|item| !item.is_none()),
-            false,
-            crate::io::LegacyGeoJsonCrsPolicy::Adopt(selected.and_then(Space::crs_str)),
-            selected,
-        )?;
-        drop(raw_items);
-        let py = values.py();
-        let result = py.detach(move || -> Result<Self> {
-            let items = coerced;
-            let frame = metadata::resolve_geometry_spaces(
-                &items,
-                declared,
-                SpaceRequest::from(selected),
-                "GeometryArray",
-            )?;
-            let mut rows = crate::array::StreamingShapes::with_capacity(0, mask.len());
-            let mut present = items.into_iter();
-            for is_missing in mask {
-                if is_missing {
-                    rows.try_push_missing()?;
-                } else {
-                    let geometry = present
-                        .next()
-                        .expect("mask and present geometry counts agree");
-                    let shape = match std::sync::Arc::try_unwrap(geometry.shape) {
-                        Ok(data) => data.into_shape(),
-                        Err(data) => data.shape().clone(),
-                    };
-                    rows.try_push(shape)?;
-                }
-            }
-            let extra = present.next();
-            debug_assert!(extra.is_none());
-            rows.finish(frame)
-        });
-        let array = match result {
-            Ok(array) => array,
-            Err(error) => {
-                return Err(PyErr::from(error));
-            },
-        };
-        Ok(array)
+        Self::from_geometry_rows(
+            values,
+            space.map(|space| &space.value),
+            FeaturePolicy::Project,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(name = "_feature_column_storage")]
+    fn feature_column_storage<'py>(
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        normalize_column(value, ColumnReader::Feature)
+    }
+
+    #[staticmethod]
+    #[pyo3(name = "_from_geometry_column")]
+    fn from_geometry_column(values: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Self::from_geometry_rows(values, None, FeaturePolicy::Reject)
     }
 
     pub fn _repr_html_(&self, py: Python<'_>) -> PyResult<String> {
@@ -317,33 +241,20 @@ impl PyGeometryArray {
     pub const fn epoch(&self) -> Option<f64> {
         self.frame.epoch()
     }
-    /// ``__geo_interface__`` for the whole array: a GeoJSON-style
-    /// WGS84 longitude/latitude ``FeatureCollection`` mapping, with one
-    /// ``Feature`` per row, positional ``id``, and empty ``properties`` — the
-    /// shape geopandas and mapping libraries expect from a geometry column.
+    /// A detached ``FeatureCollection`` with one feature per row, positional
+    /// ``id`` and empty ``properties``. Missing rows have null geometry.
+    ///
+    /// As on ``Geometry``, Planar XY or XYZ coordinates and ring order are
+    /// preserved without CRS or epoch. Use ``to_geojson()`` for RFC 7946.
     #[getter("__geo_interface__")]
-    pub fn geo_interface<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-        use pyo3::types::{PyDict, PyList};
-        self.reject_curves("__geo_interface__")?;
-        require_geojson_crs(self.crs_str())?;
-        if self.has_m() {
-            return Err(crate::PyTypeError::new_err(crate::io::GEOJSON_M_ERROR));
-        }
-        let domain = self.geojson_output_domain()?;
+    pub fn geo_interface<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let features = PyList::empty(py);
-        for (row, value) in self.row_operation().rows_with_missing(|| ()).enumerate() {
+        for (row, geometry) in self.geo_interface_rows(py)?.enumerate() {
             let feature = PyDict::new(py);
             feature.set_item("type", "Feature")?;
             feature.set_item("id", row)?;
             feature.set_item("properties", PyDict::new(py))?;
-            let geometry = match value {
-                ArrayRow::Missing { .. } => py.None().into_bound(py),
-                ArrayRow::Present(row) => row
-                    .row()
-                    .try_with_shape(|shape| crate::boundary::geojson_mapping(py, shape, domain))?
-                    .into_any(),
-            };
-            feature.set_item("geometry", geometry)?;
+            feature.set_item("geometry", geometry?)?;
             features.append(feature)?;
         }
         let collection = PyDict::new(py);
@@ -446,6 +357,37 @@ impl PyGeometryArray {
             self.total_bounds_cache.get_or_init(|| bounds);
             Ok::<_, crate::error::BatchError>(bounds)
         })?)
+    }
+
+    /// Closed XY windows for indexing this entire batch, for example one
+    /// Parquet row group. Missing and empty rows contribute no support.
+    ///
+    /// Store the windows with the batch's Space and snapshot. Test every
+    /// window against the query's `Geometry.index_windows` in that same
+    /// Space. A single overlap keeps the batch for exact refinement.
+    ///
+    /// Returns
+    /// -------
+    /// tuple of tuple
+    ///     At most two non-wrapping ``(minx, miny, maxx, maxy)`` windows
+    ///     in native units, or ``()`` for no support. Not one result per row.
+    ///
+    /// Raises
+    /// ------
+    /// GeometryError
+    ///     If the batch cannot be indexed in its declared Space.
+    ///
+    /// Examples
+    /// --------
+    /// >>> import gometry as gm
+    /// >>> page = gm.GeometryArray([gm.Point(1, 2), None, gm.Point(3, 4)])
+    /// >>> page.total_index_windows
+    /// ((1.0, 2.0, 3.0, 4.0),)
+    #[getter]
+    pub fn total_index_windows(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
+        let domain = crate::geometry::topology_domain(&self.frame)?;
+        let bounds = py.detach(|| self.admitted_total_bounds(domain))?;
+        export_index_windows(py, bounds, domain)
     }
     /// Per-geometry OGC type name (see `Geometry.geometry_type`), with
     /// ``None`` at missing rows.
@@ -839,6 +781,34 @@ impl PyGeometryArray {
 }
 
 impl PyGeometryArray {
+    /// Materialize literal geometries once in logical row order. The caller
+    /// supplies the side data for either a geometry column or a feature table.
+    pub(crate) fn geo_interface_rows<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<impl Iterator<Item = PyResult<Option<Bound<'py, PyDict>>>>> {
+        self.reject_curves("__geo_interface__")?;
+        if self.has_m() {
+            return Err(PyTypeError::new_err(crate::io::GEOJSON_M_ERROR));
+        }
+        self.geojson_output_domain()?;
+        Ok(self
+            .row_operation()
+            .rows_with_missing(|| ())
+            .enumerate()
+            .map(move |(row, value)| {
+                crate::check_python_signals(py, row)?;
+                match value {
+                    ArrayRow::Missing { .. } => Ok(None),
+                    ArrayRow::Present(item) => item
+                        .row()
+                        .try_with_shape(|shape| crate::boundary::geo_interface_mapping(py, shape))
+                        .map(Some)
+                        .map_err(|error| crate::note_array_row(error, row)),
+                }
+            }))
+    }
+
     fn present_shapes_for_bounds(&self) -> crate::error::Result<Vec<std::borrow::Cow<'_, Shape>>> {
         self.row_operation()
             .present_rows()
@@ -858,8 +828,32 @@ impl PyGeometryArray {
     pub(crate) fn compute_total_bounds(
         &self,
     ) -> crate::error::BatchResult<Option<(f64, f64, f64, f64)>> {
-        let domain = crate::geometry::topology_domain(&self.frame).ok();
-        if let Some(TopologyDomain::Spherical(frame)) = domain {
+        let domain =
+            crate::geometry::topology_domain(&self.frame).unwrap_or(TopologyDomain::Cartesian);
+        let bounds = match (self.admitted_total_bounds(domain), domain) {
+            // The inspection getter historically exposes raw extrema for some
+            // invalid Chart input. That fallback must never drive an index.
+            (Err(BatchError::Batch(error)), TopologyDomain::Chart(frame))
+                if matches!(
+                    error.kind(),
+                    ErrorKind::Geometry(GeometryErrorKind::Invalid(_))
+                ) =>
+            {
+                let shapes = self.present_shapes_for_bounds()?;
+                crate::geographic::GeographicSupportProducts::public_bounds_for_shapes(
+                    frame, &shapes, None,
+                )
+            },
+            (bounds, _) => bounds?,
+        };
+        Ok(bounds.map(Bounds::into_tuple))
+    }
+
+    fn admitted_total_bounds(
+        &self,
+        domain: TopologyDomain,
+    ) -> crate::error::BatchResult<Option<Bounds>> {
+        if let TopologyDomain::Spherical(frame) = domain {
             let mut support = crate::geometry::SphericalBounds::new(frame);
             for row in self.row_operation().present_rows() {
                 row.row()
@@ -869,20 +863,28 @@ impl PyGeometryArray {
                         error,
                     })?;
             }
-            return Ok(support.finish().map(Bounds::into_tuple));
+            return Ok(support.finish());
         }
         let element_bounds = self.existing_element_bounds();
-        if let Some(crate::geometry::TopologyDomain::Chart(frame)) = domain {
-            if element_bounds.is_none()
-                && let Some(columns) = self.packed_columns()
-                && let Ok(bounds) = geographic_total_bounds_from_columns(&columns, frame)
-            {
-                return Ok(bounds.map(Bounds::into_tuple));
+        if let TopologyDomain::Chart(frame) = domain {
+            if let Some(columns) = self.packed_columns() {
+                return Ok(geographic_total_bounds_from_columns(&columns, frame)?);
             }
             let row_operation = self.row_operation();
             let mut raw: Option<Bounds> = None;
             let mut ordinary = true;
             for row in row_operation.present_rows() {
+                // Cached element bounds are coordinate extrema, not selected
+                // surface support. This includes coordinate-free Full rows.
+                if matches!(
+                    row.row().kind(),
+                    GeometryKind::Polygon
+                        | GeometryKind::MultiPolygon
+                        | GeometryKind::GeometryCollection
+                ) {
+                    ordinary = false;
+                    break;
+                }
                 let bounds = element_bounds.as_ref().map_or_else(
                     || row.row().quick_bounds(),
                     |bounds| bounds.get(row.logical()).copied().flatten(),
@@ -900,15 +902,13 @@ impl PyGeometryArray {
                 }
             }
             if ordinary {
-                return Ok(raw.map(Bounds::into_tuple));
+                return Ok(raw);
             }
             let shapes = self.present_shapes_for_bounds()?;
-            return Ok(
-                crate::geographic::GeographicSupportProducts::public_bounds_for_shapes(
-                    frame, &shapes, None,
-                )
-                .map(Bounds::into_tuple),
-            );
+            let products =
+                crate::geographic::GeographicSupportProducts::try_from_shapes(frame, &shapes)
+                    .map_err(crate::error::Error::from)?;
+            return Ok(products.public_bounds(frame));
         }
         if let Some(bounds) = element_bounds {
             return Ok(bounds
@@ -918,13 +918,12 @@ impl PyGeometryArray {
                 .reduce(|mut total, bounds| {
                     total.include_bounds(bounds);
                     total
-                })
-                .map(Bounds::into_tuple));
+                }));
         }
         if let Some(columns) = self.packed_columns()
             && let Some(bounds) = raw_total_bounds_from_columns(&columns)
         {
-            return Ok(Some(bounds.into_tuple()));
+            return Ok(Some(bounds));
         }
         // Mixed storage can retain shapes beneath missing rows. The packed
         // column reducer above already skips those rows when it applies.
@@ -939,7 +938,7 @@ impl PyGeometryArray {
         } else {
             self.storage().raw_total_bounds()
         };
-        Ok(bounds.map(Bounds::into_tuple))
+        Ok(bounds)
     }
 
     pub(crate) fn is_empty_unary_packed(&self) -> crate::error::Result<Vec<bool>> {

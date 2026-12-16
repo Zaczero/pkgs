@@ -767,6 +767,15 @@ pub(in crate::geometry::tessellation::voronoi_dcel) fn rounded_segment_covered_b
                     atom: None,
                 }));
             }
+            // The sweep compares closed boxes of the assigned chords. If no
+            // clip edge even meets this box, the whole segment lies in the
+            // same face as its first endpoint. Do not spend the embedding
+            // budget on a second lookup and an exact midpoint ray per
+            // interior separator. An endpoint contact alone is *not* enough
+            // to take this shortcut: the segment may leave a concave clip.
+            if candidates.is_empty() {
+                return Ok(None);
+            }
         }
     }
     let start = exact::ExactPoint::from_xy(segment.start);

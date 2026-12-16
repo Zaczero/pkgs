@@ -11,26 +11,24 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 
-use crate::geometry::GeometryKind;
+use crate::array::StreamingShapes;
+use crate::geometry::Shape;
 use crate::geometry::space::{
-    GeometryModel, RegionInput, WireConvention, admit_postgis_geography_shape,
+    DirectedRegionAdmission, GeometryModel, WireConvention, admit_postgis_geography_shape,
 };
 use crate::py::arrow_c::AdmittedArrowSchema;
 use crate::py::arrow_c::table::ArrowStream;
 use crate::py::arrow_c::values::{OwnedArrowArray, snapshot_arrow_array_data_from_callable};
-use crate::py::functions::bulk_rows::{
-    SridBulkImport, StreamedSridRow, batch_bulk_srid, stream_bulk_srid,
-};
+use crate::py::functions::bulk_rows::consume_owned_rows;
 use crate::py::numpy::reject_fixed_width_binary_array;
 use crate::py::space::{PySpace, parse_model};
 use crate::py::support;
 use crate::py::wire_crs::{
-    InputNamespace, SridFrameAdmission, parse_srid_namespace, parse_wire_convention,
-    rebase_ewkt_parse_error, resolve_wire_crs, resolve_wire_srid_with_convention, split_ewkt_srid,
+    InputNamespace, SridFrameAdmission, parse_srid_namespace, parse_wire_convention, parse_wkt_row,
 };
 use crate::{
-    GeometryError, PyGeometry, PyGeometryArray, Space, Typed, coordinate_epoch_option,
-    guard_epoch_frame, io, parse_crs, wkb_payload,
+    GeometryError, PyGeometry, PyGeometryArray, Space, Typed, coordinate_epoch_option, io,
+    parse_crs, wkb_payload,
 };
 
 /// Validated framing hints from the Python import boundary, before per-row SRIDs.
@@ -126,25 +124,12 @@ pub(crate) fn import_context(
     } else {
         crs
     };
-    if model != GeometryModel::Planar
-        && let Some(crs) = &crs
-    {
-        Space::new(crate::Frame::new(Some(crs.clone()), epoch)?, model)?;
-    }
     Ok(WireImportContext {
         crs,
         epoch,
         model,
         convention,
     })
-}
-
-fn apply_model_to_array(array: PyGeometryArray, model: GeometryModel) -> PyResult<PyGeometryArray> {
-    if array.frame.model() == model {
-        return Ok(array);
-    }
-    let target = Space::new(array.frame.frame().clone(), model)?;
-    Ok(array.retag_frame(target))
 }
 
 fn postgis_geography_frame(
@@ -158,73 +143,221 @@ fn postgis_geography_frame(
         .expect("PostGIS geography import was admitted with a geographic CRS"))
 }
 
-/// Assign coordinate-source interpretation without admitting computational use.
-///
-/// Directed input can retain inspectable invalid coordinates, as raw constructors
-/// do. Explicit smaller/PostGIS conventions establish their own region semantics.
-fn apply_wire_convention_to_scalar(
-    geometry: PyGeometry,
-    model: GeometryModel,
-    convention: Option<WireConvention>,
-) -> PyResult<PyGeometry> {
-    if model == GeometryModel::Planar {
-        return Ok(geometry);
-    }
-    if let Some(kind) = geometry.shape.extended_kind() {
-        return Err(crate::geometry::GeometryErrorKind::planar_only(kind).into());
-    }
-    let target = Space::new(geometry.frame.frame().clone(), model)?;
-    match convention {
-        Some(WireConvention::Smaller) => {
-            Ok(geometry.with_smaller_regions(target, RegionInput::Wire)?)
-        },
-        Some(WireConvention::PostgisGeography) => {
-            let shape = admit_postgis_geography_shape(
-                geometry.shape.shape(),
-                postgis_geography_frame(&target)?,
-            )?;
-            Ok(PyGeometry::with_frame(shape, target))
-        },
-        Some(WireConvention::Left) | None => Ok(geometry.retag_frame(target)),
+/// WKT and WKB declare a frame but no polygon sides. The selection is fixed
+/// for the entire input; individual records own their coordinates.
+enum WireRegions {
+    Directed,
+    Smaller(Box<crate::dispatch::MetricScratch>),
+    Postgis(Option<crate::geographic::GeographicFrame>),
+}
+
+impl WireRegions {
+    fn admit(&mut self, space: &Space, shape: &mut Shape) -> crate::error::Result<()> {
+        space.check_coordinate_kind(shape)?;
+        if !matches!(
+            shape,
+            Shape::Polygon(_) | Shape::MultiPolygon(_) | Shape::GeometryCollection(_)
+        ) {
+            return Ok(());
+        }
+        match self {
+            Self::Directed => {
+                if let Some(directed) = DirectedRegionAdmission::default().admit(shape) {
+                    *shape = directed;
+                }
+            },
+            Self::Smaller(scratch) => {
+                *shape = scratch.smaller_regions(space)?.admit(shape)?;
+            },
+            Self::Postgis(frame) => {
+                let selected = match frame {
+                    Some(frame) => *frame,
+                    None => *frame.insert(postgis_geography_frame(space)?),
+                };
+                *shape = admit_postgis_geography_shape(shape, selected)?;
+            },
+        }
+        Ok(())
     }
 }
 
-pub(crate) fn apply_wire_convention_to_array(
-    py: Python<'_>,
-    array: PyGeometryArray,
+/// Resolve the Space on the first present row (or on exhaustion). A later
+/// record cannot supply a missing frame or change an earlier decision.
+pub(crate) struct WireReader {
+    srids: SridFrameAdmission,
+    space: Option<Space>,
     model: GeometryModel,
-    convention: Option<WireConvention>,
-) -> PyResult<PyGeometryArray> {
-    if model != GeometryModel::Planar
-        && let Some(kind) = array.extended_kind()
-    {
-        return Err(crate::geometry::GeometryErrorKind::planar_only(kind).into());
-    }
-    if !matches!(
-        convention,
-        Some(WireConvention::Smaller | WireConvention::PostgisGeography)
-    ) {
-        return apply_model_to_array(array, model);
-    }
-    let target = Space::new(array.frame.frame().clone(), model)?;
-    // PostGIS selects the side of polygon rings. Packed point and line columns have
-    // no such rings: retain their coordinates and null mask under the admitted Space.
-    if convention == Some(WireConvention::PostgisGeography)
-        && matches!(
-            array.storage().uniform_kind(),
-            Some(GeometryKind::Point | GeometryKind::LineString)
+    epoch: Option<f64>,
+    regions: WireRegions,
+    context: &'static str,
+    source: &'static str,
+}
+
+impl WireReader {
+    fn new(
+        hints: WireImportContext,
+        space: Option<&PySpace>,
+        namespace: Option<InputNamespace>,
+        context: &'static str,
+        source: &'static str,
+    ) -> PyResult<Self> {
+        let srids = match space {
+            Some(complete) => {
+                SridFrameAdmission::with_complete_space(&complete.value, None, namespace)
+            },
+            None => SridFrameAdmission::new(hints.crs, None, namespace),
+        }
+        .with_convention(hints.convention);
+        Self::from_frame(
+            srids,
+            space.map(|s| s.value.clone()),
+            hints.model,
+            hints.epoch,
+            hints.convention,
+            context,
+            source,
         )
-    {
-        return Ok(array.retag_frame(target));
     }
-    if convention == Some(WireConvention::Smaller) {
-        return Ok(py.detach(|| array.with_smaller_regions(target, RegionInput::Wire))?);
+
+    pub(crate) fn from_frame(
+        srids: SridFrameAdmission,
+        space: Option<Space>,
+        model: GeometryModel,
+        epoch: Option<f64>,
+        convention: Option<WireConvention>,
+        context: &'static str,
+        source: &'static str,
+    ) -> PyResult<Self> {
+        let regions = match convention {
+            None | Some(WireConvention::Left) => WireRegions::Directed,
+            Some(WireConvention::Smaller) => WireRegions::Smaller(Box::default()),
+            Some(WireConvention::PostgisGeography) => WireRegions::Postgis(None),
+        };
+        let mut reader = Self {
+            srids,
+            space,
+            model,
+            epoch,
+            regions,
+            context,
+            source,
+        };
+        if reader.srids.current_crs().is_some() {
+            reader.resolve()?;
+        }
+        Ok(reader)
     }
-    let mapped = py.detach(|| {
-        let frame = postgis_geography_frame(&target)?;
-        array.map_shapes_native_indexed(|shape, _| admit_postgis_geography_shape(shape, frame))
-    })?;
-    Ok(mapped.retag_frame(target))
+
+    pub(crate) const fn model(&self) -> GeometryModel {
+        self.model
+    }
+
+    pub(crate) const fn resolved_space(&self) -> Option<&Space> {
+        self.space.as_ref()
+    }
+
+    fn resolve(&mut self) -> crate::error::Result<(&Space, &mut WireRegions)> {
+        let space = match &mut self.space {
+            Some(space) => space,
+            slot @ None => slot.insert(Space::new(
+                crate::Frame::new(self.srids.current_crs().cloned(), self.epoch)?,
+                self.model,
+            )?),
+        };
+        Ok((space, &mut self.regions))
+    }
+
+    /// Commit only when publishing a batch. Acquisition of an empty chunk of
+    /// an eager column must not rule out an SRID in a later chunk.
+    pub(crate) fn commit(&mut self) -> crate::error::Result<Space> {
+        self.srids.commit();
+        Ok(self.resolve()?.0.clone())
+    }
+
+    pub(crate) fn namespace_owner(&self) -> Option<&Py<PyAny>> {
+        self.srids.namespace_owner()
+    }
+
+    pub(crate) fn decode_wkb(&mut self, bytes: &[u8], row: usize) -> PyResult<Shape> {
+        let mut parsed = self.srids.parse_wkb(bytes)?;
+        self.admit(&mut parsed, row)?;
+        Ok(parsed.shape)
+    }
+
+    /// Check every present record in source order. The decoded shape stays
+    /// in its slot unless geographic rings need a new side assignment.
+    fn admit(&mut self, parsed: &mut io::WireGeometry, row: usize) -> PyResult<()> {
+        // A resolved unreferenced Space is Planar and already admits plain
+        // coordinates. The first inferred row and nested IDs still go through
+        // frame admission, as does a plain row after an inferred EWKB label.
+        if parsed.srid.is_none()
+            && parsed.namespace_srids.is_none()
+            && self.space.as_ref().is_some_and(Space::is_unreferenced)
+        {
+            return Ok(());
+        }
+        self.srids.admit_parsed_srids(
+            parsed.srid,
+            parsed.namespace_srids.as_deref(),
+            row,
+            self.context,
+            self.source,
+        )?;
+        let (space, regions) = self.resolve()?;
+        if space.model() != GeometryModel::Planar {
+            regions.admit(space, &mut parsed.shape)?;
+        }
+        Ok(())
+    }
+
+    fn scalar(mut self, mut parsed: io::WireGeometry) -> PyResult<PyGeometry> {
+        self.admit(&mut parsed, 0)?;
+        Ok(PyGeometry::with_frame(
+            parsed.shape,
+            self.space.expect("present wire record"),
+        ))
+    }
+
+    fn finish(mut self, rows: StreamingShapes) -> PyResult<PyGeometryArray> {
+        Ok(rows.finish(self.commit()?)?)
+    }
+
+    fn read_rows<'py, T: pyo3::marker::Ungil>(
+        self,
+        data: &Bound<'py, PyAny>,
+        expected: &'static str,
+        own: impl Fn(&Bound<'py, PyAny>) -> PyResult<T>,
+        parse: impl Fn(&SridFrameAdmission, &T) -> crate::error::Result<io::WireGeometry>
+        + pyo3::marker::Ungil,
+    ) -> PyResult<PyGeometryArray> {
+        let iter = crate::py_iter_or_error(data, || PyTypeError::new_err(expected))?;
+        let capacity = crate::optional_len(data)?.unwrap_or_default();
+        let (reader, rows) = consume_owned_rows(
+            data.py(),
+            iter,
+            crate::is_concrete_batch(data)?.then_some(capacity),
+            |item| {
+                if item.is_none() {
+                    Ok(None)
+                } else {
+                    own(item).map(Some)
+                }
+            },
+            (self, StreamingShapes::with_capacity(0, capacity)),
+            move |(reader, rows), row, owned| {
+                match owned {
+                    Some(owned) => {
+                        let mut parsed = parse(&reader.srids, owned)?;
+                        reader.admit(&mut parsed, row)?;
+                        rows.try_push(parsed.shape)?;
+                    },
+                    None => rows.try_push_missing()?,
+                }
+                Ok(())
+            },
+        )?;
+        data.py().detach(move || reader.finish(rows))
+    }
 }
 
 /// Parse a geometry (or array) from Well-Known Text.
@@ -261,8 +394,9 @@ pub(crate) fn apply_wire_convention_to_array(
 ///     assigns directed-left polygon interiors.
 ///
 /// space : Space, optional
-///     Complete interpretation for the imported coordinates. It cannot be
-///     combined with separate non-None ``crs``, ``epoch``, or ``model`` values.
+///     Assert a complete interpretation, including the absence of a CRS:
+///     ``space=Space()`` rejects a nonzero SRID. Do not combine with separate
+///     non-None ``crs``, ``epoch``, or ``model`` values.
 ///
 /// convention : {"left", "smaller", "postgis_geography"}, optional
 ///     Interpret coordinate-only polygon rings using directed-left selection,
@@ -319,75 +453,31 @@ pub(crate) fn from_wkt(
     space: Option<&PySpace>,
     convention: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
-    let WireImportContext {
-        crs: fallback,
-        epoch: parsed_epoch,
-        model,
-        convention,
-    } = import_context(crs, epoch, model, space, convention)?;
-    let namespace = parse_srid_namespace(srids)?;
-    let column = support::normalize_format_column(data)?;
+    let reader = WireReader::new(
+        import_context(crs, epoch, model, space, convention)?,
+        space,
+        parse_srid_namespace(srids)?,
+        "WKT import",
+        "EWKT SRID",
+    )?;
+    let column = support::normalize_column(data, support::ColumnReader::Rows)?;
     let data = column.as_ref().map_or(data, |column| column.as_any());
-    let parse = |text: &str| -> PyResult<PyGeometry> {
-        let (body, srid) = split_ewkt_srid(text)?;
-        let embedded = resolve_wire_srid_with_convention(srid, namespace.as_ref(), convention)?;
-        let crs = resolve_wire_crs(embedded, fallback.as_ref(), "EWKT SRID")?;
-        guard_epoch_frame(parsed_epoch, crs.as_ref())?;
-        let geometry = PyGeometry::new_with_crs_epoch(
-            io::parse_wkt(body).map_err(|error| rebase_ewkt_parse_error(error, text, body))?,
-            crs,
-            parsed_epoch,
-        )?;
-        apply_wire_convention_to_scalar(geometry, model, convention)
-    };
     if let Ok(text) = data.cast::<pyo3::types::PyString>() {
         let text: PyBackedStr = text.extract()?;
-        let geometry = py.detach(move || parse(&text))?;
+        let geometry = py.detach(|| reader.scalar(parse_wkt_row(&text)?))?;
         return Ok(Typed(geometry).into_pyobject(py)?.unbind());
     }
-    let error = || PyTypeError::new_err("expected WKT string or iterable of WKT strings");
-    let iter = crate::py_iter_or_error(data, error)?;
-    let import = SridBulkImport {
-        fallback,
-        namespace,
-        convention,
-        epoch: parsed_epoch,
-        context: "WKT import",
-        source: "EWKT SRID",
-    };
-    if crate::is_concrete_batch(data)? {
-        let array = batch_bulk_srid(
-            py,
-            data,
-            iter,
-            move |item, _row| {
-                if item.is_none() {
-                    return Ok(None);
-                }
-                item.cast::<pyo3::types::PyString>()
-                    .map_err(|_| error())?
-                    .extract::<PyBackedStr>()
-                    .map(Some)
-            },
-            import,
-            |text| text.map(|text| parse_wkt_stream_row(&text)).transpose(),
-        )?;
-        let array = apply_wire_convention_to_array(py, array, model, convention)?;
-        return Ok(array.into_pyobject(py)?.unbind().into());
-    }
-    let array = stream_bulk_srid(
-        py,
+    let expected = "expected WKT string or iterable of WKT strings";
+    let array = reader.read_rows(
         data,
-        iter,
-        import,
-        move |item, _row| {
+        expected,
+        |item| {
             item.cast::<pyo3::types::PyString>()
-                .map_err(|_| error())?
+                .map_err(|_| PyTypeError::new_err(expected))?
                 .extract::<PyBackedStr>()
         },
-        |text| parse_wkt_stream_row(&text),
+        |_, text| parse_wkt_row(text),
     )?;
-    let array = apply_wire_convention_to_array(py, array, model, convention)?;
     Ok(array.into_pyobject(py)?.unbind().into())
 }
 
@@ -426,8 +516,9 @@ pub(crate) fn from_wkt(
 ///     assigns directed-left polygon interiors.
 ///
 /// space : Space, optional
-///     Complete interpretation for the imported coordinates. It cannot be
-///     combined with separate non-None ``crs``, ``epoch``, or ``model`` values.
+///     Assert a complete interpretation, including the absence of a CRS:
+///     ``space=Space()`` rejects a nonzero SRID. Do not combine with separate
+///     non-None ``crs``, ``epoch``, or ``model`` values.
 ///
 /// convention : {"left", "smaller", "postgis_geography"}, optional
 ///     Interpret coordinate-only polygon rings using directed-left selection,
@@ -493,138 +584,40 @@ pub(crate) fn from_wkb(
 ) -> PyResult<Py<PyAny>> {
     let context = import_context(crs, epoch, model, space, convention)?;
     let namespace = parse_srid_namespace(srids)?;
-    let collect_namespace_srids = namespace.is_some();
+    let reader = WireReader::new(context, space, namespace, "WKB import", "EWKB SRID")?;
     reject_fixed_width_binary_array(data, "use dtype=object or a list of the original WKB bytes")?;
     if let Ok(owned) = data.cast::<OwnedArrowArray>() {
         let column = owned.clone().unbind();
-        let array = py
-            .detach(|| decode_binary_wkb(column.get().plain_wkb_storage()?, &context, namespace))?;
-        let array = apply_wire_convention_to_array(py, array, context.model, context.convention)?;
+        let array =
+            py.detach(move || decode_binary_wkb(column.get().plain_wkb_storage()?, reader))?;
         return Ok(array.into_pyobject(py)?.unbind().into());
     }
-    let payload = crate::capture_bytes(data)?.bytes();
-    if payload.is_none() {
-        if let Some(export_array) = data.getattr_opt(pyo3::intern!(py, "__arrow_c_array__"))? {
-            let (schema, storage) = snapshot_arrow_array_data_from_callable(py, &export_array)?;
-            validate_plain_wkb_schema(&schema, storage.data_type())?;
-            let storage = DetachedArrayData(storage);
-            let model = context.model;
-            let convention = context.convention;
-            let array = py.detach(move || {
-                let storage = storage;
-                decode_binary_wkb(storage.as_data(), &context, namespace)
-            })?;
-            let array = apply_wire_convention_to_array(py, array, model, convention)?;
-            return Ok(array.into_pyobject(py)?.unbind().into());
-        }
-        if let Some(export_stream) = data.getattr_opt(pyo3::intern!(py, "__arrow_c_stream__"))? {
-            let array = decode_binary_wkb_stream(py, &export_stream, &context, namespace)?;
-            let array =
-                apply_wire_convention_to_array(py, array, context.model, context.convention)?;
-            return Ok(array.into_pyobject(py)?.unbind().into());
-        }
-    }
-    let WireImportContext {
-        crs: fallback,
-        epoch: parsed_epoch,
-        model,
-        convention,
-    } = context;
-    let attach = |parsed: io::WkbGeometry| -> PyResult<PyGeometry> {
-        let mut admission = SridFrameAdmission::with_convention(
-            fallback.clone(),
-            None,
-            namespace.clone(),
-            convention,
-        );
-        admission.admit_parsed_srids(
-            parsed.srid,
-            parsed.namespace_srids.as_deref(),
-            0,
-            "WKB import",
-            "EWKB SRID",
-        )?;
-        let resolved = admission.finish()?;
-        guard_epoch_frame(parsed_epoch, resolved.as_ref())?;
-        let geometry = PyGeometry::new_with_crs_epoch(parsed.shape, resolved, parsed_epoch)?;
-        apply_wire_convention_to_scalar(geometry, model, convention)
-    };
-    if let Some(bytes) = payload {
-        let geometry = py.detach(move || {
-            let parsed = if collect_namespace_srids {
-                io::parse_wkb_with_namespace(bytes.as_slice())?
-            } else {
-                io::parse_wkb(bytes.as_slice())?
-            };
-            attach(parsed)
+    let column = support::normalize_column(data, support::ColumnReader::Wkb)?;
+    let data = column.as_ref().unwrap_or(data);
+    if let Some(bytes) = crate::capture_bytes(data)?.bytes() {
+        let geometry = py.detach(|| {
+            let parsed = reader.srids.parse_wkb(bytes.as_slice())?;
+            reader.scalar(parsed)
         })?;
         return Ok(Typed(geometry).into_pyobject(py)?.unbind());
     }
-    let column = support::normalize_format_column(data)?;
-    let data = column.as_ref().map_or(data, |column| column.as_any());
-    let values = crate::py_iter_or_error(data, || {
-        PyTypeError::new_err("expected WKB bytes or iterable of WKB bytes")
-    })?;
-    let iter = values.clone();
-    let import = SridBulkImport {
-        fallback,
-        namespace,
-        convention,
-        epoch: parsed_epoch,
-        context: "WKB import",
-        source: "EWKB SRID",
-    };
-    if crate::is_concrete_batch(data)? {
-        let array = batch_bulk_srid(
-            py,
+    let array = if let Some(export_array) =
+        data.getattr_opt(pyo3::intern!(py, "__arrow_c_array__"))?
+    {
+        let (schema, storage) = snapshot_arrow_array_data_from_callable(py, &export_array)?;
+        validate_plain_wkb_schema(&schema, storage.data_type())?;
+        let storage = DetachedArrayData(storage);
+        py.detach(move || decode_binary_wkb(storage.as_data(), reader))?
+    } else if let Some(export_stream) = data.getattr_opt(pyo3::intern!(py, "__arrow_c_stream__"))? {
+        decode_binary_wkb_stream(py, &export_stream, reader)?
+    } else {
+        reader.read_rows(
             data,
-            iter,
-            move |item, _row| {
-                if item.is_none() {
-                    return Ok(None);
-                }
-                wkb_payload(item).map(Some)
-            },
-            import,
-            |data| {
-                data.map(|data| {
-                    (if collect_namespace_srids {
-                        io::parse_wkb_with_namespace(data.as_slice())
-                    } else {
-                        io::parse_wkb(data.as_slice())
-                    })
-                    .map(|parsed| StreamedSridRow {
-                        shape: parsed.shape,
-                        srid: parsed.srid,
-                        namespace_srids: parsed.namespace_srids,
-                    })
-                })
-                .transpose()
-            },
-        )?;
-        let array = apply_wire_convention_to_array(py, array, model, convention)?;
-        return Ok(array.into_pyobject(py)?.unbind().into());
-    }
-    let array = stream_bulk_srid(
-        py,
-        data,
-        values,
-        import,
-        move |data, _row| wkb_payload(data),
-        move |data| {
-            let parsed = if collect_namespace_srids {
-                io::parse_wkb_with_namespace(data.as_slice())?
-            } else {
-                io::parse_wkb(data.as_slice())?
-            };
-            Ok(StreamedSridRow {
-                shape: parsed.shape,
-                srid: parsed.srid,
-                namespace_srids: parsed.namespace_srids,
-            })
-        },
-    )?;
-    let array = apply_wire_convention_to_array(py, array, model, convention)?;
+            "expected WKB bytes or iterable of WKB bytes",
+            wkb_payload,
+            |srids, data| srids.parse_wkb(data.as_slice()),
+        )?
+    };
     Ok(array.into_pyobject(py)?.unbind().into())
 }
 
@@ -665,29 +658,16 @@ fn validate_plain_wkb_schema(schema: &AdmittedArrowSchema, data_type: &DataType)
 }
 
 struct WkbArrowDecoder {
-    local: bool,
-    frame: SridFrameAdmission,
-    storage: crate::array::StreamingShapes,
+    reader: WireReader,
+    storage: StreamingShapes,
     row_offset: usize,
 }
 
 impl WkbArrowDecoder {
-    fn new(
-        context: &WireImportContext,
-        namespace: Option<InputNamespace>,
-        capacity: usize,
-    ) -> Self {
-        let local = namespace.is_some();
-        let frame = SridFrameAdmission::with_convention(
-            context.crs.clone(),
-            None,
-            namespace,
-            context.convention,
-        );
+    fn new(reader: WireReader, capacity: usize) -> Self {
         Self {
-            local,
-            frame,
-            storage: crate::array::StreamingShapes::with_capacity(0, capacity),
+            reader,
+            storage: StreamingShapes::with_capacity(0, capacity),
             row_offset: 0,
         }
     }
@@ -704,19 +684,9 @@ impl WkbArrowDecoder {
                 continue;
             };
             let mut admit = || -> PyResult<()> {
-                let parsed = if self.local {
-                    io::parse_wkb_with_namespace(bytes)?
-                } else {
-                    io::parse_wkb(bytes)?
-                };
-                self.frame.admit_parsed_srids(
-                    parsed.srid,
-                    parsed.namespace_srids.as_deref(),
-                    row_index,
-                    "WKB import",
-                    "EWKB SRID",
-                )?;
-                Ok(self.storage.try_push(parsed.shape)?)
+                Ok(self
+                    .storage
+                    .try_push(self.reader.decode_wkb(bytes, row_index)?)?)
             };
             admit().map_err(|err| crate::note_array_row(err, row_index))?;
         }
@@ -739,24 +709,19 @@ impl WkbArrowDecoder {
         }
     }
 
-    fn finish(self, context: &WireImportContext) -> PyResult<PyGeometryArray> {
-        let crs = self.frame.finish()?;
-        guard_epoch_frame(context.epoch, crs.as_ref())?;
-        Ok(self
-            .storage
-            .finish(Space::new_planar(crs, context.epoch)?)?)
+    fn finish(self) -> PyResult<PyGeometryArray> {
+        self.reader.finish(self.storage)
     }
 }
 
 fn decode_binary_wkb_stream(
     py: Python<'_>,
     export_stream: &Bound<'_, PyAny>,
-    context: &WireImportContext,
-    namespace: Option<InputNamespace>,
+    reader: WireReader,
 ) -> PyResult<PyGeometryArray> {
     let mut stream = ArrowStream::open_from_callable(py, export_stream)?;
     validate_plain_wkb_schema(stream.schema(), stream.data_type())?;
-    let mut decoder = WkbArrowDecoder::new(context, namespace, 0);
+    let mut decoder = WkbArrowDecoder::new(reader, 0);
     let mut batch_index = 0_usize;
     loop {
         crate::check_python_signals(py, batch_index)?;
@@ -770,26 +735,12 @@ fn decode_binary_wkb_stream(
         })?;
         batch_index = batch_index.wrapping_add(1);
     }
-    decoder.finish(context)
+    decoder.finish()
 }
 
 /// Decode a plain Arrow binary column of WKB values, in any of Arrow's four binary layouts.
-fn decode_binary_wkb(
-    native: &ArrayData,
-    context: &WireImportContext,
-    namespace: Option<InputNamespace>,
-) -> PyResult<PyGeometryArray> {
-    let mut decoder = WkbArrowDecoder::new(context, namespace, native.len());
+fn decode_binary_wkb(native: &ArrayData, reader: WireReader) -> PyResult<PyGeometryArray> {
+    let mut decoder = WkbArrowDecoder::new(reader, native.len());
     decoder.push_batch(native)?;
-    decoder.finish(context)
-}
-
-fn parse_wkt_stream_row(text: &PyBackedStr) -> crate::error::Result<StreamedSridRow> {
-    let source = text.as_ref();
-    let (body, srid) = split_ewkt_srid(source)?;
-    Ok(StreamedSridRow {
-        shape: io::parse_wkt(body).map_err(|error| rebase_ewkt_parse_error(error, source, body))?,
-        srid,
-        namespace_srids: None,
-    })
+    decoder.finish()
 }

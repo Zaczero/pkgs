@@ -49,6 +49,7 @@ _PRIVATE_TYPEVAR_RENAMES = {
     '_GroupRowT_co': 'GroupRowT_co',
     '_NewFeatureG': 'NewFeatureG',
     '_NewFeatureId': 'NewFeatureId',
+    '_NewFeatureV': 'NewFeatureV',
 }
 _SEE_ALSO_ENTRY = re.compile(
     r'(?:^|(?<=\. ))(?P<ticks>`?)'
@@ -376,18 +377,18 @@ def _class_call_result(
     return result
 
 
-def _replace_self(expression: Any, result: Any) -> Any:
-    if isinstance(expression, griffe.ExprName) and expression.name == 'Self':
+def _replace_type_name(expression: Any, name: str, result: Any) -> Any:
+    if isinstance(expression, griffe.ExprName) and expression.name == name:
         return _copy_expression(result)
     if isinstance(expression, griffe.ExprBinOp):
-        expression.left = _replace_self(expression.left, result)
-        expression.right = _replace_self(expression.right, result)
+        expression.left = _replace_type_name(expression.left, name, result)
+        expression.right = _replace_type_name(expression.right, name, result)
     elif isinstance(expression, griffe.ExprSubscript):
-        expression.left = _replace_self(expression.left, result)
-        expression.slice = _replace_self(expression.slice, result)
+        expression.left = _replace_type_name(expression.left, name, result)
+        expression.slice = _replace_type_name(expression.slice, name, result)
     elif isinstance(expression, griffe.ExprTuple):
         expression.elements = [
-            _replace_self(element, result) for element in expression.elements
+            _replace_type_name(element, name, result) for element in expression.elements
         ]
     return expression
 
@@ -437,7 +438,9 @@ def _class_call_form(
     returns = (
         class_result
         if constructor_name == '__init__'
-        else _replace_self(_copy_expression(function.returns), class_result)
+        else _replace_type_name(
+            _copy_expression(function.returns), 'Self', class_result
+        )
     )
     # The class handler suppresses returns for __init__; this private callable
     # keeps the class-call result visible while the template supplies its name.
@@ -1092,6 +1095,11 @@ class PromoteStubOverloads(griffe.Extension):
         _bind_public_class_constructors(pkg)
 
 
+def _alias_key(expr: griffe.ExprName, aliases: dict[str, Any]) -> str:
+    path = expr.canonical_path
+    return path if path in aliases else expr.name
+
+
 def expand_annotation(
     expr: Any,
     aliases: dict[str, Any],
@@ -1160,15 +1168,8 @@ def expand_annotation(
             return griffe.ExprName('Iterator')
         if expr.name in {'_NumericCell', '_Cell'}:
             return griffe.ExprName('object')
-        alias_path = getattr(expr, 'canonical_path', None)
-        alias_name = (
-            alias_path
-            if alias_path in aliases
-            else expr.name
-            if expr.name in aliases
-            else None
-        )
-        if alias_name is not None and alias_name not in expanding:
+        alias_name = _alias_key(expr, aliases)
+        if alias_name in aliases and alias_name not in expanding:
             return expand_annotation(
                 _copy_expression(aliases[alias_name]),
                 aliases,
@@ -1188,6 +1189,20 @@ def expand_annotation(
                 griffe.ExprName('GeometryArray'),
                 griffe.ExprBinOp(element, '|', griffe.ExprName('None')),
             )
+        # Apply the argument to a generic alias before expanding its body.
+        # Otherwise Rows[T] becomes Iterable[RowT | Feature[RowT]][T].
+        if isinstance(expr.left, griffe.ExprName):
+            key = _alias_key(expr.left, aliases)
+            if key in aliases and key not in expanding:
+                body = aliases[key]
+                parameters = set(_expression_names(body)).intersection(
+                    _PRIVATE_TYPEVAR_RENAMES
+                )
+                if len(parameters) == 1:
+                    applied = _replace_type_name(
+                        _copy_expression(body), parameters.pop(), expr.slice
+                    )
+                    return expand_annotation(applied, aliases, expanding | {key})
         expr.left = expand_annotation(expr.left, aliases, expanding)
         expr.slice = expand_annotation(expr.slice, aliases, expanding)
     elif isinstance(expr, griffe.ExprTuple):

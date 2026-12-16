@@ -7,7 +7,7 @@ impl ExactSourceInventory {
     /// Measure the occupied Cartesian support without serializing rounded
     /// boundary coordinates. Face selection follows the same stored-ring
     /// winding fold as ordinary overlay; the selected homogeneous face
-    /// integrals are accumulated as one exact rational before final rounding.
+    /// integrals are rounded as one exact sum before ordinary unit scaling.
     #[expect(
         clippy::indexing_slicing,
         reason = "face, dart, twin, and node IDs address vectors built by this partition's checked topology"
@@ -47,25 +47,26 @@ impl ExactSourceInventory {
                 Ok(())
             },
         )?;
-        let mut area = crate::geometry::ExactRationalArea::new();
-        for (walk, &[start, end]) in topology.face_starts.array_windows::<2>().enumerate() {
-            if !selected[global.walk_faces[walk] as usize] {
-                continue;
-            }
-            let range = start as usize..end as usize;
-            for &slot in &topology.face_slots[range] {
-                let slot = slot as usize;
-                let twin_face = global.walk_faces[topology.opposite_face(slot) as usize];
-                if selected[twin_face as usize] {
+        crate::geometry::ExactRationalArea::measure(scale, |area| {
+            for (walk, &[start, end]) in topology.face_starts.array_windows::<2>().enumerate() {
+                if !selected[global.walk_faces[walk] as usize] {
                     continue;
                 }
-                area.add_homogeneous_cross(
-                    &*partition.exact(NodeId(topology.owners[slot]))?,
-                    &*partition.exact(NodeId(topology.targets[slot]))?,
-                )?;
+                let range = start as usize..end as usize;
+                for &slot in &topology.face_slots[range] {
+                    let slot = slot as usize;
+                    let twin_face = global.walk_faces[topology.opposite_face(slot) as usize];
+                    if selected[twin_face as usize] {
+                        continue;
+                    }
+                    area.add_homogeneous_cross(
+                        &*partition.exact(NodeId(topology.owners[slot]))?,
+                        &*partition.exact(NodeId(topology.targets[slot]))?,
+                    )?;
+                }
             }
-        }
-        area.round_abs_half_scaled(scale)
+            Ok(())
+        })
     }
 
     /// Serialize the occupied Cartesian support from the same selected faces

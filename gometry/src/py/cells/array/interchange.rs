@@ -185,10 +185,10 @@ enum CellArrayPicklePayload {
 impl PyCellArray {
     /// NumPy array protocol.
     ///
-    /// With `dtype=None`, H3/S2/tile arrays export raw uint64 ids and
-    /// Geohash arrays export typed GeohashCell objects. `dtype=uint64` is
-    /// available only for the numeric grids; `dtype=object` exports typed
-    /// cell objects for every grid, matching iteration.
+    /// With `dtype=None`, H3/S2/tile selections without missing rows export
+    /// raw uint64 ids. Geohash and selections with missing rows export typed
+    /// cells and `None` in an object array. `dtype=uint64` requires a numeric
+    /// grid and no missing rows; `dtype=object` always matches iteration.
     ///
     /// Parameters
     /// ----------
@@ -378,9 +378,9 @@ impl PyCellArray {
 
     /// Return the cell identities as a NumPy array.
     ///
-    /// H3, S2, and tile arrays expose their validated ids as uint64
-    /// (zero-copy for contiguous selections). Geohash has no public numeric
-    /// id, so it returns an object array of typed GeohashCell values.
+    /// H3, S2, and tile selections without missing rows expose their ids as
+    /// uint64 (zero-copy for contiguous selections). Geohash and selections
+    /// with missing rows return an object array of typed cells and ``None``.
     ///
     /// Returns
     /// -------
@@ -410,8 +410,8 @@ impl PyCellArray {
 
     /// Canonical string token of every cell, in order.
     ///
-    /// For H3, S2, and tiles this is the text form of the numeric id exposed
-    /// by `to_numpy()`. For Geohash it is the public string identity itself;
+    /// For H3, S2, and tiles this is the text form of the numeric id.
+    /// For Geohash it is the public string identity itself;
     /// Geohash `to_numpy()` instead returns typed `GeohashCell` objects.
     ///
     /// Returns

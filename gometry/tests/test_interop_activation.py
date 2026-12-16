@@ -181,7 +181,9 @@ def test_pandas_and_polars_converters_are_inert_and_pyarrow_independent() -> Non
             gm.Point(1, 1, space=gm.Space(crs=4326)),
         ])
         features = gm.Features(values[:2], [{'n': 2**64 - 1}, {'n': None}])
-        assert features.to_pandas()['n'].to_list() == [2**64 - 1, None]
+        numbers = features.to_pandas()['n']
+        assert numbers.dtype == pd.UInt64Dtype()
+        assert int(numbers.iloc[0]) == 2**64 - 1 and numbers.iloc[1] is pd.NA
         assert features.to_polars()['n'].to_list() == [2**64 - 1, None]
 
         pandas_series = values.to_pandas(name='geometry')
@@ -421,6 +423,23 @@ def test_arrow_c_array_import_does_not_import_pyarrow() -> None:
         restored = gm.from_arrow(CapsuleArrayOnly(*values.__arrow_c_array__()))
         assert restored.space == values.space
         assert restored.to_wkt() == ['POINT (0 2)', 'POINT (1 3)']
+        """
+    )
+
+
+def test_blocked_adapters_do_not_change_arrow_provider_diagnostics() -> None:
+    _run_isolated(
+        """
+        import sys
+        sys.modules['pyarrow'] = None
+        import gometry as gm
+
+        try:
+            gm.from_arrow(object())
+        except TypeError as error:
+            assert 'Arrow C provider' in str(error)
+        else:
+            raise AssertionError('not an Arrow provider')
         """
     )
 

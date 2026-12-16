@@ -4,22 +4,67 @@ use super::*;
 ///
 /// A constructed partition node is a rational point, not a binary64 point:
 /// its homogeneous coordinates are dyadic numerators and denominators. The
-/// selected-face cross products therefore form a rational sum. Keep that sum
-/// reduced after every term, then round its final absolute half-area once with
-/// the exact ratio owner. This is deliberately separate from [`ExactSum`],
+/// selected-face cross products therefore form a rational sum. Certify rounding
+/// from a dyadic enclosure or replay the boundary with reduced rationals.
+/// This is deliberately separate from [`ExactSum`],
 /// whose degree-two dyadic contract serves ring winding signs and source-ring
 /// magnitudes rather than rational face coordinates.
 pub(crate) struct ExactRationalArea {
     numerator: ExactDyadic,
     denominator: ExactDyadic,
+    // Some while filtering, None on the exact pass.
+    rounded_terms: Option<u128>,
 }
 
 impl ExactRationalArea {
     pub(in crate::geometry) fn new() -> Self {
         Self {
             numerator: ExactDyadic::from_f64(0.0),
-            denominator: ExactDyadic::from_f64(1.0),
+            denominator: ExactDyadic::one(),
+            rounded_terms: None,
         }
+    }
+
+    // A fixed grid only chooses how often we replay, never the answer.
+    // 128 fractional bits leave ample guard bits even with billions of
+    // edges at ordinary coordinate scales. Near zero, replay may be needed.
+    const GRID_EXPONENT: i64 = -128;
+
+    /// Visit the same oriented edges on each pass. Replay only the reduction,
+    /// not partition construction or face selection.
+    pub(in crate::geometry) fn measure(
+        scale: f64,
+        visit: impl Fn(&mut Self) -> Result<()>,
+    ) -> Result<f64> {
+        let mut area = Self {
+            rounded_terms: Some(0),
+            ..Self::new()
+        };
+        visit(&mut area)?;
+        let terms = area.rounded_terms.expect("filter pass");
+        if terms == 0 {
+            return area.round_abs_half_scaled(scale);
+        }
+        // Absolute value is 1-Lipschitz. Enclose its result with one
+        // half-step per rounded term, independent of cancellation.
+        let error = ExactDyadic::try_from_u128(false, terms, Self::GRID_EXPONENT - 1)?;
+        let center = area.numerator.clone().abs();
+        let lower = center.clone().try_subtract(error.clone())?;
+        if lower.sign() == ExactSign::Positive {
+            let lo = area.round_numerator_abs_half(&lower)?;
+            if lo.is_normal()
+                && lo.to_bits()
+                    == area
+                        .round_numerator_abs_half(&center.try_add(error)?)?
+                        .to_bits()
+            {
+                // Only normal native values always scale after rounding.
+                return Ok(lo * scale * scale);
+            }
+        }
+        let mut exact = Self::new();
+        visit(&mut exact)?;
+        exact.round_abs_half_scaled(scale)
     }
 
     pub(in crate::geometry) fn add_fraction(
@@ -36,6 +81,21 @@ impl ExactRationalArea {
         if denominator.sign() == ExactSign::Negative {
             numerator = numerator.neg();
             denominator = denominator.neg();
+        }
+
+        if let Some(terms) = &mut self.rounded_terms {
+            if !denominator.is_one() {
+                let step = ExactDyadic::try_from_u128(false, 1, Self::GRID_EXPONENT)?;
+                numerator = numerator
+                    .nearest_integer_quotient_ties_to_zero(&denominator.try_product(&step)?)?
+                    .try_product(&step)?;
+                *terms = terms
+                    .checked_add(1)
+                    .ok_or(crate::error::ResourceError::SizeOverflow)?;
+            }
+            self.numerator =
+                std::mem::replace(&mut self.numerator, ExactDyadic::zero()).try_add(numerator)?;
+            return Ok(());
         }
 
         let common = self.denominator.gcd(&denominator);

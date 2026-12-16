@@ -124,11 +124,6 @@ pub(crate) struct ArrayRows {
 }
 
 impl ArrayRows {
-    /// Transfer the canonical storage owner without materializing its rows.
-    pub(crate) fn into_storage(self) -> Arc<GeometryArrayStorage> {
-        self.storage
-    }
-
     /// Give planar polygons directed-Left geographic selection without
     /// materializing packed rows or expanding shared collection owners.
     pub(crate) fn with_directed_regions(&self) -> Self {

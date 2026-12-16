@@ -14,7 +14,7 @@ pub(crate) use feature::{
     feature_collection_geojson_frame, feature_collection_geojson_page, feature_geojson,
     geojson_document_bytes,
 };
-pub(crate) use from::{apply_wire_convention_to_array, from_wkb, from_wkt, import_context};
+pub(crate) use from::{WireReader, from_wkb, from_wkt, import_context};
 pub(crate) use geojson::{from_geo_interface, from_geojson};
 pub(crate) use pickle::{
     _unpickle_geometry_array_v2, _unpickle_geometry_v2, _unpickle_packed_array_v2, reduce_geometry,
