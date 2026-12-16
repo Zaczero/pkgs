@@ -456,7 +456,9 @@ def _publish_geometry(
             from gometry._arrow import _serialized_extension_type
 
             extension_metadata = json.loads(
-                arrow.type.__arrow_ext_serialize__() or b'{}'
+                # pyarrow-stubs declares serialization on ExtensionType only;
+                # natively registered GeoArrow types provide it at runtime.
+                cast('pa.ExtensionType', arrow.type).__arrow_ext_serialize__() or b'{}'
             )
             if arr.crs is None:
                 # Missing GeoArrow CRS would become Parquet's default CRS84.
@@ -1081,20 +1083,11 @@ def _matching_row_groups(
     try:
         file.metadata.write_metadata_file(output)
         with pa.BufferReader(output.getvalue()) as metadata:
-            # make_fragment is typed on FileFormat; this concrete factory
-            # returns a ParquetFileFragment, which exposes row-group statistics.
-            fragment = cast(
-                'ds.ParquetFileFragment', ds.ParquetFileFormat().make_fragment(metadata)
-            )
+            fragment = ds.ParquetFileFormat().make_fragment(metadata)
             schema = file.schema_arrow
             if not schema.equals(fragment.physical_schema, check_metadata=True):
                 return groups
-            # pyarrow-stubs annotates subset() as a file format; the Arrow
-            # API returns a ParquetFileFragment viewing the selected groups.
-            subset = cast(
-                'ds.ParquetFileFragment',
-                fragment.subset(filter=expression, schema=schema),
-            )
+            subset = fragment.subset(filter=expression, schema=schema)
             matching = {group.id for group in subset.row_groups}
     except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
         # The live RecordBatch filter still validates the expression. A fragment

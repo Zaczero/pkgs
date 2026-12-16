@@ -99,7 +99,7 @@ freethreaded = [
   "pandas-stubs",
   "properdocs>=1.6",
   "pyarrow>=26.0.0",
-  "pyarrow-stubs",
+  "pyarrow-stubs>=26.0.1.20261216",
   "pyproj>=3.7.2; python_version<'3.12'",
   "pyproj>=3.8.0; python_version>='3.12'",
   "pytest-cov",

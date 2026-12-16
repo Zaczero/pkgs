@@ -56,6 +56,11 @@ if sys.version_info >= (3, 12):
 else:  # Python 3.11: Buffer predates collections.abc
     from typing_extensions import Buffer
 
+if sys.version_info >= (3, 13):
+    from types import CapsuleType
+else:  # Python 3.11 and 3.12 predate types.CapsuleType
+    from typing_extensions import CapsuleType
+
 # NumPy is core: precise array aliases are real at runtime and for checkers.
 BoolArray: TypeAlias = npt.NDArray[np.bool_]
 Float64Array: TypeAlias = npt.NDArray[np.float64]
@@ -232,10 +237,14 @@ else:
 
 
 class SupportsArrowArray(Protocol):
-    """An object exporting Arrow C Data ``(schema, array)`` capsules."""
+    """An object exporting Arrow C Data ``(schema, array)`` capsules.
+
+    Gometry passes only a schema capsule or ``None``, so exporters that
+    accept nothing wider (pyarrow's typed stubs) still conform.
+    """
 
     def __arrow_c_array__(
-        self, requested_schema: PyArrowSchemaCapsule | None = None, /
+        self, requested_schema: CapsuleType | None = None, /
     ) -> tuple[PyArrowCapsule, PyArrowCapsule]: ...
 
 
@@ -243,7 +252,7 @@ class SupportsArrowStream(Protocol):
     """An object exporting an Arrow C stream capsule."""
 
     def __arrow_c_stream__(
-        self, requested_schema: PyArrowSchemaCapsule | None = None, /
+        self, requested_schema: CapsuleType | None = None, /
     ) -> PyArrowCapsule: ...
 
 
