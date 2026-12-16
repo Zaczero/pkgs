@@ -82,6 +82,18 @@
 
 ## gometry
 
+### gometry 4.0.0
+
+- **Breaking: recheck measurement units.** `require()` now reads GeoJSON text and bytes as CRS84 by default. A line from (0, 0) to (1, 0) measures about 111,319 meters instead of 1. For unreferenced XY, use `require(data, space=gm.Space())` or `from_geojson(data, crs=None)`. `require(data, crs=None)` does not opt out.
+- **Breaking:** `from_geojson()` accepts documents and mappings, not `__geo_interface__` providers or native geometries. Use `from_geo_interface()` for literal coordinates, including projected data and pixels. Pass Shapely objects directly to preserve SRIDs and distinguish M from Z.
+- **Check Arrow row access.** Non-null dates, times, timestamps and durations now return `ArrowValue`. Use `.value` for the count in the original unit or `.as_py()` for an exact Python conversion. [Arrow readers](gometry/docs/ecosystem/arrow.md) reject conflicting geometry declarations across batches and unsupported extension types.
+- Build feature tables with `Features.from_rows()` or pass aligned Arrow columns to `Features.from_columns()`. Choose `geometry=` and `id_column=` on GeoParquet export to avoid property name collisions. [DataFrame exports](gometry/docs/ecosystem/dataframes.md) accept an explicit pandas index and distinguish numeric NaN from missing values.
+- `SpatialIndex.nearest(..., ties=True)` now finds ties it could miss, including reversed road segments. `exclusive=True` excludes structurally equal geometries, not their reversals. Choose a direction explicitly when routing.
+- When comparing area reports, use the same [repair policy](gometry/docs/guide/validation.md) before overlay. `make_valid()` applies odd winding (`linework`, the default) or nonzero winding (`structure`) to each ring separately. Both methods union repaired polygon members.
+- Use `Geometry.index_windows` and `GeometryArray.total_index_windows` to [skip unrelated pages](gometry/docs/guide/indexing.md) without losing matches at ±180°. Test the actual predicate on the remaining rows.
+- Fixed projected paths crossing the antimeridian, geographic bounds near the poles and missed grid contacts at cell boundaries. Rhumb routes from a pole now follow the destination meridian.
+- Large Voronoi diagrams can now complete under the default work limit where redundant checks previously exhausted it.
+
 ### gometry 3.0.0
 
 - **Check code that unpacks `coords.to_nested()`.** Empty multipart members now keep their positions: `()` for a point and `[]` for a line or polygon. Iterate `coords` for vertices only, or call `remove_empty_parts()` to prune empty members recursively before export. Missing array rows stay `None`.
