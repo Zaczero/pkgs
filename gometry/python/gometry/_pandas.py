@@ -546,7 +546,7 @@ class GeometryExtensionArray(_ExtensionArray):  # type: ignore[valid-type, misc]
         del boxed
         return lambda value: str(value) if isinstance(value, Geometry) else repr(value)
 
-    def __arrow_array__(self, type: object | None = None) -> object:
+    def __arrow_array__(self, type: pa.DataType | None = None) -> pa.Array:
         try:
             import pyarrow as pa
         except ModuleNotFoundError as error:
@@ -558,9 +558,7 @@ class GeometryExtensionArray(_ExtensionArray):  # type: ignore[valid-type, misc]
         if type is None:
             return array
         try:
-            # pandas permits an opaque Arrow cast target; pyarrow stubs require
-            # its concrete DataType, so neither checker can express the bridge.
-            return array.cast(type)  # type: ignore[type-var]  # pyright: ignore[reportArgumentType]
+            return array.cast(type)
         except (TypeError, ValueError, pa.ArrowException) as error:
             raise TypeError(
                 f'cannot cast gometry geometry Arrow array to {type!r}'
