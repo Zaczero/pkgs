@@ -20,7 +20,6 @@ import subprocess
 import tomllib
 import urllib.request
 from dataclasses import dataclass
-from fnmatch import fnmatchcase
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -502,12 +501,12 @@ def resolve_matrix(
     for runner in NATIVE_BUILD_RUNNERS if has_rust else PURE_BUILD_RUNNERS:
         platform_name = NATIVE_BUILD_RUNNERS[runner]
         for abi, interpreters in wheel_abis.items():
-            selector = '*' if abi == 'optimized' else f'{interpreters[0]}-*'
             build: dict[str, Any] = {
                 'name': f'{platform_name}, {abi}',
                 'runner': runner,
                 'abi': abi,
-                'cibw-build': selector,
+                'wheel-abis': interpreters if has_rust else ['py3'],
+                'cibw-build': ' '.join(f'{tag}-*' for tag in interpreters),
                 'maturin-features': (
                     f'--features pyo3/abi3t-py{ABI3T_FLOOR.major}{ABI3T_FLOOR.minor}'
                     if abi == 'abi3t'
@@ -521,14 +520,12 @@ def resolve_matrix(
             }
             if apple_rust and platform_name in APPLE_TARGETS:
                 build['apple-target'] = APPLE_TARGETS[platform_name]
-                build['apple-abis'] = interpreters
-                build['cibw-build'] = ' '.join(f'{tag}-*' for tag in interpreters)
             builds.append(build)
 
     if pgo := info.get('pgo'):
         pgo_builds = pgo['builds'] if 'builds' in pgo else [pgo['build']]
         for pgo_build in pgo_builds:
-            platform = pgo_build.split('-', maxsplit=1)[1]
+            interpreter, platform = pgo_build.split('-', maxsplit=1)
             pgo_runner = {
                 'manylinux_x86_64': LINUX_TEST_RUNNER,
                 'manylinux_aarch64': 'ubuntu-26.04-arm',
@@ -540,7 +537,7 @@ def resolve_matrix(
                 for cell in builds
                 if cell['runner'] == pgo_runner
                 and cell['abi'] != 'abi3t'
-                and fnmatchcase(pgo_build, cell['cibw-build'])
+                and interpreter in cell['wheel-abis']
             )
             if owner['pgo-build']:
                 fail(f'{package}: two PGO wheels assigned to the same build')
@@ -649,8 +646,9 @@ def validation_builds(
             continue
         updated = {**cell, 'tests': filtered_batches}
         if has_rust:
+            updated['wheel-abis'] = [cpython_abi(v) for v in kept_runtimes]
             updated['cibw-build'] = ' '.join(
-                f'{cpython_abi(v)}-*' for v in kept_runtimes
+                f'{abi}-*' for abi in updated['wheel-abis']
             )
         builds.append(updated)
     return builds
@@ -668,11 +666,11 @@ def provider_builds(
         # These are test dependencies, not release artifacts. Ubuntu consumers
         # install manylinux; a second musllinux build cannot be selected there.
         platform = 'manylinux_*' if cell['runner'].startswith('ubuntu-') else '*'
+        abis = [cpython_abi(v) for v in req_runtimes]
         builds.append({
             **cell,
-            'cibw-build': ' '.join(
-                f'{cpython_abi(v)}-{platform}' for v in req_runtimes
-            ),
+            'wheel-abis': abis,
+            'cibw-build': ' '.join(f'{abi}-{platform}' for abi in abis),
             'sdist': False,
             'tests': [],
         })

@@ -31,6 +31,7 @@ defaults:
 jobs:
   detect:
     name: Packages
+    if: github.event.deleted != true
     runs-on: ubuntu-26.04
 
     permissions:
@@ -142,6 +143,7 @@ jobs:
         run: >-
           uv run --no-project --with pytest --with pyyaml pytest -c /dev/null
           .github/scripts/test_ci_scripts.py .github/scripts/test_apple_*.py
+          .github/scripts/test_release_*.py
 
       - name: Validate docs frontmatter and navigation
         run: |
@@ -253,6 +255,8 @@ jobs:
     if: >-
       !cancelled()
       && startsWith(github.ref, 'refs/tags/')
+      && github.event.deleted != true
+      && needs.detect.outputs.release-package != ''
       && needs.detect.result == 'success'
       && (needs.test.result == 'success' || (needs.detect.outputs.packages == '[]' && needs.test.result == 'skipped'))
       && (needs.test-providers.result == 'success' || (needs.detect.outputs.providers == '[]' && needs.test-providers.result == 'skipped'))
@@ -280,27 +284,56 @@ jobs:
       id-token: write
 
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - &release-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .github/actions/github-release
+
+      - &release-download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-${{ needs.detect.outputs.release-package }}-*
-          path: dist
-          merge-multiple: true
+          path: producers
 
-      - name: Require wheels and one source archive
+      - name: Check tagged distributions and stage only missing PyPI files
+        id: stage
         env:
-          PACKAGE: ${{ needs.detect.outputs.release-package }}
-        run: |
-          set -u
-          shopt -s nullglob
-          wheels=(dist/*.whl)
-          sources=(dist/*.tar.gz)
-          if (( ${#wheels[@]} == 0 || ${#sources[@]} != 1 )); then
-            echo "$PACKAGE: expected wheels and one source archive; found ${#wheels[@]} wheels and ${#sources[@]} sources" >&2
-            exit 1
-          fi
-          ls -la dist/
+          PACKAGE: &release-package ${{ needs.detect.outputs.release-package }}
+          BUILDS: &release-builds ${{ toJson(fromJson(needs.detect.outputs.plans)[needs.detect.outputs.release-package].builds) }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/release_pypi.py prepare
 
       - name: Publish distributions
+        if: steps.stage.outputs.upload == 'true'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          skip-existing: true
+          attestations: true
+
+  github-release:
+    name: GitHub Release
+    needs: [detect, release]
+    if: >-
+      !cancelled() && startsWith(github.ref, 'refs/tags/')
+      && needs.release.result == 'success'
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - *release-checkout
+      - *release-download
+      - name: Match every tested distribution to the public PyPI release
+        env:
+          PACKAGE: *release-package
+          BUILDS: *release-builds
+        run: python3 .github/scripts/release_pypi.py verify
+
+      - uses: ./.github/actions/github-release # zizmor: ignore[self-repository] -- same revision
+        with:
+          pypi: 'true'

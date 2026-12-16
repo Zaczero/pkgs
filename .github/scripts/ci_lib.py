@@ -134,8 +134,11 @@ def list_packages(
     if kind == 'release':
         packages = []
         for pyproject in sorted(Path('.').glob('*/pyproject.toml')):
-            data = load_toml(pyproject)
-            if 'version' in data.get('project', {}).get('dynamic', []):
+            project = load_toml(pyproject).get('project', {})
+            if 'version' in project.get('dynamic', []) and not any(
+                classifier.startswith('Private ::')
+                for classifier in project.get('classifiers', [])
+            ):
                 packages.append(pyproject.parent.name)
         return packages
 
@@ -354,7 +357,7 @@ def package_info(package: str) -> dict[str, Any]:
             result['pgo'] = ci['pgo']
         return result
 
-    if not publishable:
+    if 'version' not in project.get('dynamic', []):
         packages = (
             pyproject
             .get('tool', {})

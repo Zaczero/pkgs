@@ -75,17 +75,55 @@ def test_release_changelog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     path.write_text(
         '# Changelog\n\n[githead](#githead) ·\n[retired-package](#retired-package)\n\n'
         '## retired-package\n\n### retired-package 1.0.0\n\n* Added `--version`.\n'
-        '## githead\n\n### githead 2.0.10\n\n- Fixed a pip error when\n'
-        '  unpacking an archive. Wheel installs were unaffected.\n\n'
+        '## githead\n\n### githead 2.0.10\n \n  - Fixed a pip error when\n'
+        '    unpacking an archive. Wheel installs were unaffected.  \n\t\n'
         '### githead 2.0.9\n\nDraft-07 schemas are accepted.\n\n'
-        '```md\n### githead 1.0.0\n- [TODO]\n```\n',
+        '```md\n### githead 1.0.0\n- [TODO]\n```\n\n    ## example\n',
         encoding='utf-8',
     )
     assert package_version.changelog_releases() == {
-        'githead 2.0.10',
-        'githead 2.0.9',
-        'retired-package 1.0.0',
+        'githead 2.0.10': '  - Fixed a pip error when\n'
+        '    unpacking an archive. Wheel installs were unaffected.  ',
+        'githead 2.0.9': 'Draft-07 schemas are accepted.\n\n'
+        '```md\n### githead 1.0.0\n- [TODO]\n```\n\n    ## example',
+        'retired-package 1.0.0': '* Added `--version`.',
     }
+    with pytest.raises(SystemExit, match=r'add ### githead 1\.0\.0'):
+        package_version.require_changelog_entry('githead', '1.0.0')
+
+
+def test_release_body_from_repository_changelog() -> None:
+    assert package_version.require_changelog_entry('githead', '2.0.3') == (
+        '- Fixed a `pip` error when unpacking source distributions. '
+        'Wheel installs were unaffected.'
+    )
+    body = package_version.release_notes('gometry', '2.3.1', 'owner/pkgs', 'abc123')
+    assert (
+        '[MLT cache upgrade guide](https://github.com/owner/pkgs/blob/abc123/'
+        'gometry/docs/ecosystem/vector-tiles.md#upgrading-an-mlt-cache)' in body
+    )
+
+
+def test_release_notes_pin_only_repository_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    unchanged = (
+        '[site](https://example.org) [email](mailto:a@example.org) [cdn](//example.org)\n'
+        '`[code](example.md)` and ``[code `x`](example.md)`` and \\[escaped](example.md)\n'
+        '\n    [indented](example.md)\n\n~~~md\n[fenced](example.md)\n~~~'
+    )
+    Path('CHANGELOG.md').write_text(
+        '# Changelog\n\n[pkg](#pkg)\n\n## pkg\n\n### pkg 1.0.0\n\n'
+        '- [Guide](./docs/start.md#install) and [history](#pkg).  \n'
+        f'{unchanged}\n',
+        encoding='utf-8',
+    )
+    base = 'https://github.com/owner/repo/blob/abc123'
+    assert package_version.release_notes('pkg', '1.0.0', 'owner/repo', 'abc123') == (
+        f'- [Guide]({base}/docs/start.md#install) and [history]({base}/CHANGELOG.md#pkg).  \n'
+        f'{unchanged}'
+    )
 
 
 @pytest.mark.parametrize(
@@ -413,6 +451,24 @@ def test_plan_nightly_change_gating_and_daily_audit() -> None:
     assert asan_by_pkg['pyo3-extra']['needs-python'] is True
 
 
+def test_private_projects_are_testable_but_not_releasable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path('example').mkdir()
+    Path('example/pyproject.toml').write_text(
+        '[project]\nname="example"\ndynamic=["version"]\n'
+        'classifiers=["Private :: Do Not Upload"]\n'
+        '[tool.hatch.version]\npath="example/__init__.py"\n'
+    )
+    Path('example/example').mkdir()
+    Path('example/example/__init__.py').write_text('__version__ = "1.0.0"\n')
+    assert ci_lib.list_packages('python') == ['example']
+    assert not ci_lib.package_info('example')['publishable']
+    with pytest.raises(SystemExit, match='not a release package'):
+        package_version.require_release_package('example')
+
+
 def test_release_workflow_choices_match_release_packages() -> None:
     release_yaml = yaml.safe_load(
         (REPO_ROOT / '.github/workflows/release.yaml').read_text(encoding='utf-8')
@@ -494,7 +550,7 @@ def test_apple_rust_matches_release_wheel_cells(package: str) -> None:
     native = builds('refs/heads/main')
     for package_plan in native.values():
         for cell in package_plan['builds']:
-            assert 'apple-target' not in cell and 'apple-abis' not in cell
+            assert 'apple-target' not in cell
 
     interpreters = ['cp311', 'cp312', 'cp313', 'cp314', 'cp315', 'cp314t', 'cp315t']
     groups = (
@@ -511,15 +567,12 @@ def test_apple_rust_matches_release_wheel_cells(package: str) -> None:
     expected = {(runner, abi) for runner in targets for abi in groups}
     for cell in offloaded[package]['builds']:
         runner, abi = cell['runner'], cell['abi']
+        assert cell['wheel-abis'] == groups[abi]
+        assert cell['cibw-build'].split() == [f'{tag}-*' for tag in groups[abi]]
         if runner in targets:
             expected.remove((runner, abi))
             assert cell.pop('apple-target') == targets[runner]
-            assert cell.pop('apple-abis') == groups[abi]
-            assert cell['cibw-build'].split() == [f'{tag}-*' for tag in groups[abi]]
-            if abi == 'optimized':
-                cell['cibw-build'] = '*'
     assert not expected
-    # Only the grouped Apple wildcard becomes an explicit interpreter list.
     assert offloaded == native
 
 
@@ -555,7 +608,7 @@ def test_provider_only_builds_target_consumer_hosts_not_every_linux_libc() -> No
         assert build['cibw-build'] == f'{build["abi"]}-{platform}'
     # The package under test still qualifies both glibc and musl distributions.
     assert all(
-        b['cibw-build'] in {'*', 'cp315t-*'}
+        b['cibw-build'].split() == [f'{abi}-*' for abi in b['wheel-abis']]
         for b in plans['gres']['builds']
         if b['runner'].startswith('ubuntu-')
     )

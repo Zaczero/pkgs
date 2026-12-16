@@ -5,7 +5,9 @@ import subprocess
 import tarfile
 import tempfile
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
+from urllib.parse import urljoin
 
 from ci_lib import (
     ci_package_sort_key,
@@ -28,6 +30,7 @@ __all__ = [
     'package_info',
     'package_path',
     'read_python_version',
+    'release_notes',
     'require_changelog_entry',
     'require_release_package',
     'validate_version',
@@ -51,26 +54,11 @@ def require_release_package(package: str) -> None:
         fail(f'{package!r} is not a release package')
 
 
-def changelog_releases() -> set[str]:
-    """Validate the package index and notes, returning the listed 'package X.Y.Z' pairs.
-
-    Only the checked-out changelog is read; retired packages can keep their notes.
-    """
-    path = Path('CHANGELOG.md')
-    if not path.is_file():
-        fail(f'{path} is missing; add release notes before tagging')
-    lines = path.read_text(encoding='utf-8').splitlines()
-    if not lines or lines[0].rstrip() != '# Changelog':
-        fail(f'{path}:1: expected # Changelog')
-
-    releases: set[str] = set()
-    packages: set[str] = set()
-    links: list[tuple[str, str]] = []
-    package = None
-    previous_version = None
-    pending_note = None
+def _prose_lines(lines: list[str], start: int = 0) -> Iterator[int]:
+    """Yield source indices outside fenced and indented examples."""
     fence = ''
-    for number, raw in enumerate(lines[1:], 2):
+    for index in range(start, len(lines)):
+        raw = lines[index]
         # An example must not supply a release heading or stand in for its notes.
         line = raw.strip()
         if not line:
@@ -83,11 +71,56 @@ def changelog_releases() -> set[str]:
             fence = match[0]
             continue
         if '<!--' in line:
-            fail(f'{path}:{number}: replace comments with a user-facing change')
+            fail(
+                f'CHANGELOG.md:{index + 1}: replace comments with a user-facing change'
+            )
         if raw.startswith(('    ', '\t')):
             continue
-        if line.startswith('#') and pending_note:
-            fail(f'{path}:{number}: missing release notes for {pending_note}')
+        yield index
+    if fence:
+        fail(f'CHANGELOG.md:{len(lines)}: unclosed code fence')
+
+
+def changelog_releases() -> dict[str, str]:
+    """Validate the package index and notes, returning Markdown by 'package X.Y.Z'.
+
+    Only the checked-out changelog is read; retired packages can keep their notes.
+    """
+    path = Path('CHANGELOG.md')
+    if not path.is_file():
+        fail(f'{path} is missing; add release notes before tagging')
+    lines = path.read_text(encoding='utf-8').splitlines()
+    if not lines or lines[0].rstrip() != '# Changelog':
+        fail(f'{path}:1: expected # Changelog')
+
+    releases: dict[str, str] = {}
+    packages: set[str] = set()
+    links: list[tuple[str, str]] = []
+    package = None
+    previous_version = None
+    pending_note = None
+    entry = None
+    start = 0
+
+    def finish_entry(stop: int) -> None:
+        if entry is None:
+            return
+        # Keep indentation and Markdown hard breaks on the outermost lines.
+        first = start
+        while first < stop and not lines[first].strip():
+            first += 1
+        while stop > first and not lines[stop - 1].strip():
+            stop -= 1
+        releases[entry] = '\n'.join(lines[first:stop])
+
+    for index in _prose_lines(lines, start=1):
+        number = index + 1
+        line = lines[index].strip()
+        if line.startswith('#'):
+            if pending_note:
+                fail(f'{path}:{number}: missing release notes for {pending_note}')
+            finish_entry(index)
+            entry = None
         if line.startswith('## '):
             if package and previous_version is None:
                 fail(f'{path}:{number}: missing releases for {package}')
@@ -115,7 +148,7 @@ def changelog_releases() -> set[str]:
             parsed_version = tuple(map(int, version.split('.')))
             if previous_version is not None and parsed_version >= previous_version:
                 fail(f'{path}:{number}: list {package} versions newest first')
-            releases.add(entry)
+            start = number
             previous_version = parsed_version
             pending_note = entry
         elif line.startswith('#'):
@@ -134,8 +167,6 @@ def changelog_releases() -> set[str]:
                 fail(f'{path}:{number}: expected a user-facing change')
             else:
                 pending_note = None
-    if fence:
-        fail(f'{path}:{len(lines)}: unclosed code fence')
     if pending_note:
         fail(f'{path}:{len(lines)}: missing release notes for {pending_note}')
     if previous_version is None:
@@ -144,15 +175,44 @@ def changelog_releases() -> set[str]:
         )
     if sorted(links) != [(p, p) for p in sorted(packages)]:
         fail(f'{path}:2: package index must link once to each package heading')
+    finish_entry(len(lines))
     return releases
 
 
-def require_changelog_entry(package: str, version: str) -> None:
-    if f'{package} {version}' not in changelog_releases():
+def require_changelog_entry(package: str, version: str) -> str:
+    """Return the validated release body without its heading or outer blank lines."""
+    notes = changelog_releases().get(f'{package} {version}')
+    if notes is None:
         fail(
             f'CHANGELOG.md: add ### {package} {version} under ## {package} '
             'with its user-facing changes before release'
         )
+    return notes
+
+
+# The changelog uses single-line links with bare destinations. Match inline
+# code first so Markdown examples inside backticks pass through untouched.
+_INLINE_MARKDOWN = re.compile(
+    r'(?P<ticks>`+).*?(?P=ticks)(?!`)|'
+    r'(?<!\\)(?P<label>\[[^\]]+\])\((?P<target>[^\s()<>]+)\)'
+)
+
+
+def release_notes(package: str, version: str, repository: str, sha: str) -> str:
+    """Pin repository links to the tagged commit for display outside CHANGELOG.md."""
+    base = f'https://github.com/{repository}/blob/{sha}'
+
+    def pin(match: re.Match[str]) -> str:
+        target = match['target']
+        if not target or re.match(r'[A-Za-z][A-Za-z0-9+.-]*:|//', target):
+            return match[0]
+        path = urljoin('/CHANGELOG.md', target)
+        return f'{match["label"]}({base}{path})'
+
+    lines = require_changelog_entry(package, version).split('\n')
+    for index in _prose_lines(lines):
+        lines[index] = _INLINE_MARKDOWN.sub(pin, lines[index])
+    return '\n'.join(lines)
 
 
 def command_check_changelog(args: argparse.Namespace) -> None:

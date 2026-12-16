@@ -19,7 +19,7 @@ permissions:
 env:
   PACKAGE: ${{ inputs.package }}
   APPLE_TARGET: ${{ fromJson(inputs.build).apple-target }}
-  APPLE_ABIS: ${{ toJson(fromJson(inputs.build).apple-abis) }}
+  APPLE_ABIS: ${{ toJson(fromJson(inputs.build).wheel-abis) }}
   PACKAGE_TYPE: ${{ fromJson(inputs.meta).type }}
   IMPORT_NAME: ${{ fromJson(inputs.meta).import-name }}
   RUSTUP_TOOLCHAIN: ${{ fromJson(inputs.meta).rust-toolchain }}
@@ -293,7 +293,8 @@ jobs:
           name: dist-${{ inputs.package }}-${{ fromJson(inputs.build).runner }}-${{ fromJson(inputs.build).abi }}
           path: dist
           if-no-files-found: error
-          retention-days: 1
+          # Keep the original bytes available for failed-job reruns, not rebuilds.
+          retention-days: ${{ startsWith(github.ref, format('refs/tags/{0}/', inputs.package)) && 30 || 1 }}
           compression-level: 0
 
   python:

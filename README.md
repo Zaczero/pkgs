@@ -2,6 +2,8 @@
 
 Python libraries and native tools. Each project has its own installation and usage guide.
 Browse the [changelog](CHANGELOG.md) by package for release highlights and upgrade notes, including versions no longer on PyPI.
+For archived wheels and source distributions, find the `package/version` tag in
+[GitHub Releases](https://github.com/Zaczero/pkgs/releases) and [verify the download](.github/CONTRIBUTING.md#verify-downloads).
 
 | Project | What it does |
 | --- | --- |

@@ -30,6 +30,67 @@ checks the tagged copy before scheduling builds. Ordinary development needs no
 release entry. Review the content yourself: the check cannot tell whether an
 upgrade step is missing.
 
+## Publish a package
+
+Push the approved `package/X.Y.Z` tag, or use **Release** to prepare the tag
+and dispatch **CI**. Both paths use the tagged workflow and changelog. Use
+inline links such as `[Guide](package/docs/guide.md)` in release notes; CI
+pins those paths to the released commit. Projects marked `Private ::` are
+not release candidates.
+
+1. **Publish** checks the full build matrix and sends only missing files to
+   PyPI using Trusted Publishing. Existing files must match by size and SHA-256.
+2. **GitHub Release** independently checks every distribution against PyPI,
+   attests the tested files and `SHA256SUMS`, then fills a draft. It checks
+   the complete asset list and digests before making the release public. No
+   rebuild, site deployment or repository-wide “Latest” selection is involved.
+
+**Retry the original tag CI run**, not the Release workflow or all jobs:
+`gh run rerun RUN_ID --failed`. Tag distributions are retained for 30 days.
+A PyPI failure blocks GitHub publication. A GitHub-only retry does not upload
+to PyPI. Matching draft uploads are reused and an identical public release
+is a no-op. A fresh build can have different bytes even at the same commit.
+
+If the tag moved, an artifact expired, or names, notes or digests conflict,
+stop and reconcile the original run with both destinations. An interrupted
+upload can leave a zero-byte `starter` asset: inspect the reported ID in the
+stopped bot draft and obtain approval before removing only that placeholder.
+Do not edit tags or drafts during publication. Never recycle a version that
+shipped, even if its files have since been removed from PyPI. Before any PyPI
+cleanup, check the corresponding GitHub downloads; older tags aren't backfilled.
+
+## Verify downloads
+
+Use the named wheel or `.tar.gz` distribution, **not** GitHub's automatic
+“Source code” archives of the entire repository. For a Python release, set
+`TAG` to `package/X.Y.Z`, `FILE` to the downloaded filename and `COMMIT` to
+the full commit ID from a trusted copy of the release tag. With the GitHub CLI:
+
+```sh
+gh attestation verify "$FILE" --repo Zaczero/pkgs \
+  --signer-workflow Zaczero/pkgs/.github/workflows/ci.yaml \
+  --source-ref "refs/tags/$TAG" --source-digest "$COMMIT"
+```
+
+To check a batch, verify `SHA256SUMS` with the same command, then run
+`sha256sum --check SHA256SUMS` alongside all the named files. A checksum
+from an editable release alone does not authenticate the publisher.
+
+## Other release producers
+
+After qualification, a tag job can reuse [the GitHub publisher](actions/github-release/action.yaml)
+without a PyPI environment. Check out the tag's scripts, action and changelog,
+validate the complete set of downloads in a flat `dist/` directory, then call
+`./.github/actions/github-release` with `contents: write`, `id-token: write`
+and `attestations: write`. Use `package-X.Y.Z` for standalone archive tags.
+The caller owns its build, platform checks, tag trigger and per-tag serialization.
+Use its signing workflow when verifying downloads.
+
+For download selectors, paginate the public releases API, filter published
+non-prereleases by the project's exact tag format and compare numeric versions.
+Use `assets[].browser_download_url`, `size` and `digest` from the same release.
+Don't parse the notes, construct URLs or use the monorepo's `/releases/latest`.
+
 # Python dependencies
 
 Consumers inherit version constraints through dependencies and extras. If a

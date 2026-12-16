@@ -1,0 +1,32 @@
+name: Publish a GitHub Release
+description: Attest the caller's qualified dist/ files and publish them with the tagged changelog entry.
+
+inputs:
+  pypi:
+    description: Include a link to the verified PyPI release.
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Check the release tag and prepare SHA256SUMS
+      id: archive
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PYPI: ${{ inputs.pypi }}
+      run: python3 .github/scripts/github_release.py prepare
+
+    - name: Attest every download, including SHA256SUMS
+      if: steps.archive.outputs.pending == 'true'
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-path: dist/*
+
+    - name: Complete and publish the verified draft
+      if: steps.archive.outputs.pending == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PYPI: ${{ inputs.pypi }}
+      run: python3 .github/scripts/github_release.py publish
