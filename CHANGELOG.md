@@ -82,7 +82,7 @@
 
 ## gometry
 
-### gometry 4.0.1
+### gometry 4.0.0
 
 - **Breaking: recheck measurement units.** `require()` now reads GeoJSON text and bytes as CRS84 by default. A line from (0, 0) to (1, 0) measures about 111,319 meters instead of 1. For unreferenced XY, use `require(data, space=gm.Space())` or `from_geojson(data, crs=None)`. `require(data, crs=None)` does not opt out.
 - **Breaking:** `from_geojson()` accepts documents and mappings, not `__geo_interface__` providers or native geometries. Use `from_geo_interface()` for literal coordinates, including projected data and pixels. Pass Shapely objects directly to preserve SRIDs and distinguish M from Z.
