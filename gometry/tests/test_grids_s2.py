@@ -273,7 +273,9 @@ def test_s2_cover_includes_closed_contacts_of_published_cell(level: int) -> None
 
 def test_s2_cover_shared_vertex_survives_parent_pruning() -> None:
     space = gm.Space(crs='OGC:CRS84', model='spherical')
-    vertex = gm.Point(92.26303926275034, 19.126594890139785, space=space)
+    # Platform atan2 can round a published corner one ULP differently.
+    # Test the shared vertex itself, not a nearby coordinate from another build.
+    vertex = gm.Point(*gm.S2Cell('30a5385').polygon.exterior.coords[0], space=space)
     assert set(gm.s2_cover(vertex, level=12).token) == {
         '30a5385',
         '30a539b',
@@ -282,7 +284,7 @@ def test_s2_cover_shared_vertex_survives_parent_pruning() -> None:
     }
     assert len(gm.s2_cover(vertex)) > 0
     # A published corner is not necessarily on the parent's rounded arc.
-    corner = gm.Point(92.4604145385917, 16.5204259798091, space=space)
+    corner = gm.Point(*gm.S2Cell('30a4').polygon.exterior.coords[1], space=space)
     assert gm.S2Cell('30a4') in gm.s2_cover(corner, min_level=5, max_level=5)
 
 
