@@ -11,7 +11,7 @@ type Configuration = {
         wheels: string[];
         packages: string[];
         optionalPackages?: string[];
-        importHints?: Record<string, string>;
+        importHints?: Record<string, string[]>;
     };
 };
 type Package = {
@@ -184,6 +184,9 @@ if (config.python) {
             PYTHON_RUNTIME_URL: JSON.stringify(python.runtime),
             PYTHON_PACKAGE_URLS: JSON.stringify(python.packages),
             PYTHON_IMPORT_HINTS: JSON.stringify(config.python.importHints ?? {}),
+            PYTHON_RUNNER: JSON.stringify(
+                await Bun.file(join(import.meta.dir, "examples.py")).text(),
+            ),
         },
         plugins: [
             {

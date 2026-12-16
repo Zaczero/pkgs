@@ -4,19 +4,21 @@ import type { PythonRequest, PythonResponse } from "./python-messages";
 
 declare const PYTHON_RUNTIME_URL: string;
 declare const PYTHON_PACKAGE_URLS: string[];
-declare const PYTHON_IMPORT_HINTS: Record<string, string>;
+declare const PYTHON_IMPORT_HINTS: Record<string, string[]>;
+declare const PYTHON_RUNNER: string;
 
-const IMPORT_HINTS: Array<[string, RegExp]> = Object.entries(PYTHON_IMPORT_HINTS).map(
-    ([name, pattern]) => [name, new RegExp(pattern)],
-);
 const CORE_PACKAGES = PYTHON_PACKAGE_URLS.map((path) =>
     path.startsWith(".") ? new URL(path, import.meta.url).href : path,
 );
 
 type ReadyRuntime = {
     pyodide: PyodideInterface;
-    runExample: PyProxy;
-    runPrelude: PyProxy;
+    prepare: (source: string) => string[] | "restart";
+    runExample: (
+        source: string,
+        namespace: PyProxy,
+        mode: PythonRequest["mode"] | "prelude",
+    ) => Promise<unknown>;
 };
 
 let runtimePromise: Promise<ReadyRuntime> | undefined;
@@ -25,6 +27,15 @@ let runtimePromise: Promise<ReadyRuntime> | undefined;
 function respond(message: PythonResponse) {
     self.postMessage(message);
 }
+
+// A Wasm trap in a Pyodide callback can reject a separate promise, leaving
+// the awaited Python call pending. Let the page retire this worker either way.
+self.addEventListener("unhandledrejection", (event) => {
+    if (event.reason instanceof WebAssembly.RuntimeError) {
+        event.preventDefault();
+        reportError(event.reason);
+    }
+});
 
 class PackageLoadError extends Error {}
 
@@ -69,62 +80,16 @@ function ensureRuntime(): Promise<ReadyRuntime> {
             }
             pyodide.setStdout({ batched: () => {} });
             pyodide.setStderr({ batched: () => {} });
-            const runExample = pyodide.runPython(`
-import ast
-import inspect
-import sys
-
-async def _run_example(source, namespace):
-    svg = None
-
-    def display(value):
-        nonlocal svg
-        if value is None:
-            return
-        render = getattr(value, "_repr_svg_", None)
-        if callable(render):
-            svg = render()
-        else:
-            print(repr(value))
-
-    previous_display = sys.displayhook
-    try:
-        sys.displayhook = display
-        statements = ast.Interactive(body=ast.parse(source).body)
-        executable = compile(
-            statements,
-            "<example>",
-            "single",
-            flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT,
-        )
-        pending = eval(executable, namespace)
-        if inspect.isawaitable(pending):
-            await pending
-    finally:
-        sys.displayhook = previous_display
-    return svg
-
-_run_example
-`) as PyProxy;
-            const runPrelude = pyodide.runPython(`
-import ast
-import inspect
-
-async def _run_prelude(source, namespace):
-    executable = compile(
-        source,
-        "<prelude>",
-        "exec",
-        flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT,
-    )
-    pending = eval(executable, namespace)
-    if inspect.isawaitable(pending):
-        await pending
-
-_run_prelude
-`) as PyProxy;
+            pyodide.runPython(PYTHON_RUNNER, { filename: "<runner>" });
+            const hints = pyodide.toPy(PYTHON_IMPORT_HINTS);
+            const prepare = pyodide.globals.get("prepare_example");
             respond({ type: "ready" });
-            return { pyodide, runExample, runPrelude };
+            return {
+                pyodide,
+                prepare: (source: string) =>
+                    prepare(source, hints, Object.hasOwn(pyodide.loadedPackages, "pyarrow")),
+                runExample: pyodide.globals.get("run_example"),
+            };
         })().catch((error) => {
             runtimePromise = undefined;
             throw error;
@@ -141,14 +106,17 @@ self.onmessage = async ({ data }: MessageEvent<PythonRequest>) => {
     let globals: PyProxy | undefined;
     let result: unknown;
     try {
-        const { pyodide: ready, runExample, runPrelude } = await ensureRuntime();
+        const { pyodide: ready, runExample, prepare } = await ensureRuntime();
         pyodide = ready;
         pyodide.setStdout({ batched: () => {} });
         pyodide.setStderr({ batched: () => {} });
-        const { loadedPackages } = pyodide;
-        const pendingHints = IMPORT_HINTS.filter(
-            ([name, pattern]) => !Object.hasOwn(loadedPackages, name) && pattern.test(fullSource),
-        ).map(([name]) => name);
+        // A fresh worker may take over only before installation and execution.
+        const packages = prepare(fullSource);
+        if (packages === "restart") {
+            respond({ type: "restart" });
+            return;
+        }
+        const pendingHints = packages.filter((name) => !Object.hasOwn(ready.loadedPackages, name));
         if (pendingHints.length) {
             respond({ type: "status", text: "Loading optional packages…" });
             loadFailure = `Could not load the optional Python ${pendingHints.length === 1 ? "package" : "packages"}: ${pendingHints.join(", ")}.`;
@@ -160,26 +128,26 @@ self.onmessage = async ({ data }: MessageEvent<PythonRequest>) => {
         const namespace = pyodide.toPy({ __name__: "__main__" });
         globals = namespace;
         respond({ type: "status", text: "Running…" });
-        if (prelude) {
-            await (
-                runPrelude as unknown as (s: string, g: PyProxy) => Promise<void>
-            )(prelude, namespace);
-        }
+        if (prelude) await runExample(prelude, namespace, "prelude");
         pyodide.setStdout({
             batched: (text) => respond({ type: "output", text }),
         });
         pyodide.setStderr({
             batched: (text) => respond({ type: "output", text }),
         });
-        result = await (runExample as unknown as (s: string, g: PyProxy) => Promise<unknown>)(
-            code,
-            namespace,
-        );
+        result = await runExample(code, namespace, data.mode);
         if (result != null) {
             respond({ type: "svg", text: String(result) });
         }
         respond({ type: "done" });
     } catch (error) {
+        if (error instanceof WebAssembly.RuntimeError) {
+            // A stopped runtime cannot service proxy cleanup calls either.
+            pyodide = undefined;
+            globals = undefined;
+            reportError(error);
+            return;
+        }
         // The import scan itself parses Python source (e.g. it can raise SyntaxError).
         if (loadFailure && !(pyodide && error instanceof pyodide.ffi.PythonError)) {
             if (!(error instanceof PackageLoadError)) console.error(error);

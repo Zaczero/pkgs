@@ -157,6 +157,9 @@ def on_post_page(output: str, *, page, config, **_kwargs) -> str:
             form['aria-label'] = 'Python example'
         if prelude := block.get('data-python-prelude'):
             form['data-python-prelude'] = prelude
+        if not block.has_attr('data-python-example'):
+            # Stripping >>> prompts must not turn a transcript into a script.
+            form['data-python-console'] = ''
         block.replace_with(form)
     return before + str(soup) + after
 

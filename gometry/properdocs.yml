@@ -82,10 +82,11 @@ extra:
     packages: [numpy]
     optional_packages: [pandas, pyarrow, polars, geopandas, scikit-learn]
     import_hints:
-      pandas: '\b(?:to|from)_pandas\b'
-      pyarrow: '\b(?:to|from)_arrow\b'
-      polars: '\b(?:to|from)_polars\b'
-      geopandas: '\b(?:to|from)_geopandas\b'
+      pandas: [to_pandas, from_pandas]
+      # from_arrow can consume C Data and C Stream providers directly.
+      pyarrow: [to_arrow, to_geoparquet, from_geoparquet]
+      polars: [to_polars, from_polars]
+      geopandas: [to_geopandas, from_geopandas]
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/Zaczero/pkgs/tree/main/gometry

@@ -12,6 +12,17 @@ Verify Stop, retry and Reset. Leaving the page stops an unfinished run. A new
 page starts its own worker on demand; Back may restore a cached page with its
 edits and results.
 
+Run the GeoParquet reader first on a fresh page. On the DataFrames page run
+the pandas example before the Arrow-backed examples, then try the opposite
+order. A plain pandas run should not fetch PyArrow. Adding PyArrow can start
+a fresh interpreter because pandas detects it at import time. The submitted
+code, including any setup, must run only once.
+
+Compare Run with the visible output. An unchanged script prints only its
+explicit output; a console transcript also shows each expression. After
+editing a script, try a final expression such as `gm.box(0, 0, 3, 4)` to
+see its value or drawing. Intermediate expressions should stay silent.
+
 ## Gometry reference and figures
 
 The generated reference reads NumPy-style docstrings and the shipped stubs.

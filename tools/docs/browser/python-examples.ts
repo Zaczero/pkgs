@@ -18,10 +18,13 @@ declare const PYTHON_EDITOR_URL: string;
               receive: (data: PythonResponse) => void;
           }
         | undefined;
-    const stopExecution = (message = "Stopped.") => {
+    const discardWorker = () => {
         worker?.terminate();
         worker = undefined;
         workerReady = false;
+    };
+    const stopExecution = (message = "Stopped.") => {
+        discardWorker();
         running?.finish(message);
     };
     const ensureWorker = () => {
@@ -39,7 +42,11 @@ declare const PYTHON_EDITOR_URL: string;
             };
             created.onerror = () => {
                 if (worker === created)
-                    stopExecution("Python could not start. Run to retry.");
+                    stopExecution(
+                        workerReady
+                            ? "Python stopped unexpectedly. Run to retry."
+                            : "Python could not start. Run to retry.",
+                    );
             };
         }
         return worker;
@@ -117,7 +124,28 @@ declare const PYTHON_EDITOR_URL: string;
                 return;
             }
             if (running) stopExecution("Stopped to run another example.");
-            const code = editor?.state.doc.toString() ?? source.textContent;
+            const original = source.textContent;
+            const code = editor?.state.doc.toString() ?? original;
+            const request: PythonRequest = {
+                code,
+                prelude,
+                mode: form.hasAttribute("data-python-console")
+                    ? "console"
+                    : code === original
+                      ? "script"
+                      : "cell",
+            };
+            let restarted = false;
+            function submit() {
+                status.textContent = workerReady ? "Running…" : "Loading Python…";
+                try {
+                    ensureWorker().postMessage(request);
+                } catch (error) {
+                    stopExecution(
+                        `${error instanceof Error ? error.message : String(error)}. Run to retry.`,
+                    );
+                }
+            }
             let hasOutput = false;
             let rendering: Promise<HTMLImageElement | null> | undefined;
             // Until this run actually produces something, Stop and failed
@@ -137,6 +165,15 @@ declare const PYTHON_EDITOR_URL: string;
                 receive: (data: PythonResponse) => {
                     switch (data.type) {
                         case "ready":
+                            break;
+                        case "restart":
+                            if (restarted) {
+                                stopExecution("Python could not start. Run to retry.");
+                                break;
+                            }
+                            restarted = true;
+                            discardWorker();
+                            submit();
                             break;
                         case "status":
                             status.textContent = data.text;
@@ -195,17 +232,7 @@ declare const PYTHON_EDITOR_URL: string;
             results.style.minHeight = `${results.getBoundingClientRect().height}px`;
             results.setAttribute("aria-busy", "true");
             results.classList.add("python-example-stale");
-            status.textContent = workerReady ? "Running…" : "Loading Python…";
-            try {
-                ensureWorker().postMessage({
-                    code,
-                    ...(prelude ? { prelude } : {}),
-                } satisfies PythonRequest);
-            } catch (error) {
-                stopExecution(
-                    `${error instanceof Error ? error.message : String(error)}. Run to retry.`,
-                );
-            }
+            submit();
         };
         run.disabled = edit.disabled = false;
     }

@@ -11,6 +11,33 @@ const cargoTarget = resolve(
 const { version } = await Bun.file(
     join(repository, "node_modules/pyodide/package.json"),
 ).json();
+
+/** SQLite callbacks can be imported as globals, not just as functions. */
+async function checkPrivateSQLite(wheel: string) {
+    const image = Bun.spawn(
+        [
+            "python",
+            "-Ic",
+            [
+                "import sys, zipfile",
+                "with zipfile.ZipFile(sys.argv[1]) as wheel:",
+                "    lib, = (n for n in wheel.namelist() if n.startswith('gometry/_lib.') and n.endswith('.so'))",
+                "    sys.stdout.buffer.write(wheel.read(lib))",
+            ].join("\n"),
+            wheel,
+        ],
+        { stdout: "pipe", stderr: "inherit" },
+    );
+    const bytes = await new Response(image.stdout).arrayBuffer();
+    if (await image.exited) throw new Error("Cannot inspect WebAssembly wheel");
+    const module = new WebAssembly.Module(bytes);
+    const shared = [
+        ...WebAssembly.Module.imports(module),
+        ...WebAssembly.Module.exports(module),
+    ].find(({ name }) => name.startsWith("sqlite3_"));
+    if (shared) throw new Error(`Bundled SQLite symbol is not private: ${shared.name}`);
+}
+
 const identity = Bun.spawn(
     [
         "python",
@@ -101,6 +128,9 @@ try {
                     ? resolve(root, process.env.CARGO_BUILD_BUILD_DIR)
                     : undefined,
                 EM_FROZEN_CACHE: "1",
+                // Pyodide also embeds SQLite. PROJ's callbacks must resolve to
+                // the same SQLite instance that created its database handles.
+                LIBSQLITE3_FLAGS: 'SQLITE_API=__attribute__((visibility("hidden")))',
             },
             stdout: Bun.stderr,
             stderr: "inherit",
@@ -112,6 +142,7 @@ try {
     if (wheels.length !== 1)
         throw new Error("The WebAssembly build must produce one wheel");
     const wheel = wheels[0];
+    await checkPrivateSQLite(join(staging, wheel));
     const sha256 = new Bun.CryptoHasher("sha256")
         .update(await Bun.file(join(staging, wheel)).arrayBuffer())
         .digest("hex");

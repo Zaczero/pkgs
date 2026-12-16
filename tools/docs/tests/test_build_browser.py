@@ -7,10 +7,22 @@ import pytest
 from bs4 import BeautifulSoup
 
 from tools.docs import build_browser
+from tools.docs.browser.examples import optional_packages
 
 _INSTALL = ['bun', 'install', '--frozen-lockfile']
 _TYPECHECK = ['bun', 'run', 'typecheck']
 _BUNDLE = ['bun', 'run', 'docs:browser']
+
+
+def test_optional_packages_follow_adapter_references_not_column_names():
+    hints = {'pyarrow': ['to_arrow', 'from_geoparquet'], 'pandas': ['to_pandas']}
+    assert optional_packages(
+        'frame = rows.to_pandas()\nprint(frame["to_arrow"])  # from_geoparquet', hints
+    ) == ['pandas']
+    assert optional_packages('export = rows.to_arrow\nexport()', hints) == ['pyarrow']
+    assert optional_packages(
+        'from gometry import from_geoparquet as read\nread(source)', hints
+    ) == ['pyarrow']
 
 
 def test_examples_have_final_source_controls_and_results_before_scripts(config):
@@ -42,16 +54,25 @@ def test_examples_have_final_source_controls_and_results_before_scripts(config):
         assert not form.select('pre > code, [data-python-code], a')
         assert [b.text for b in form.select('button[disabled]')] == ['Run', 'Edit']
     assert first['data-python-prelude'] == 'a = 1\nb = 2'
-    assert first.select_one('.python-example-source').text == 'print(a < b)'
-    assert first.select_one('[role=status]').text == 'Runs locally in your browser.'
-    assert not console.select_one('[role=status]').text
-    assert first.select_one('.python-example-results pre').text == 'True'
-    assert console.select_one('.python-example-source').text == (
-        "for name in ['<a>']:\n    print(name)"
+    assert not first.has_attr('data-python-console')
+    assert console.has_attr('data-python-console')
+    assert empty.has_attr('data-python-console')
+
+    def text(root, selector):
+        (element,) = root.select(selector)
+        return element.text
+
+    assert text(first, '.python-example-source') == 'print(a < b)'
+    assert text(first, '[role=status]') == 'Runs locally in your browser.'
+    assert not text(console, '[role=status]')
+    assert text(first, '.python-example-results pre') == 'True'
+    assert (
+        text(console, '.python-example-source')
+        == "for name in ['<a>']:\n    print(name)"
     )
-    assert console.select_one('.python-example-results pre').text == '<a>'
+    assert text(console, '.python-example-results pre') == '<a>'
     assert empty.select_one('.python-example-results pre[hidden]')
-    assert soup.select_one('pre code').text == 'pass'
+    assert text(soup, 'pre code') == 'pass'
 
 
 @pytest.fixture()
