@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  Built in Rust. Ready for HTTP/2, HTTP/1.1, WebSockets, direct TLS, and gRPC.
+  HTTP/2, HTTP/1.1, WebSockets, direct TLS, and gRPC. Built in Rust.
 </p>
 
 <p align="center">
@@ -46,9 +46,13 @@
 
 Requires CPython 3.11+ (or 3.14t+ free-threaded). See [Installation](https://h2corn.monicz.dev/installation/) and [Compatibility](https://h2corn.monicz.dev/about/compatibility/) for extras (`h2corn[uvloop]`) and wheel coverage.
 
+In a uv project:
+
 ```bash
 uv add h2corn
 ```
+
+Or in an active virtual environment:
 
 ```bash
 pip install h2corn
@@ -56,7 +60,7 @@ pip install h2corn
 
 ## Quickstart
 
-Run any ASGI 3 callable with `h2corn module:app`, or save this [FastAPI](https://fastapi.tiangolo.com/) app (`pip install fastapi`):
+Run your ASGI 3 app with `uv run h2corn module:app` (or `h2corn module:app` with pip). To try [FastAPI](https://fastapi.tiangolo.com/), save this as `hello.py`:
 
 ```python
 # hello.py
@@ -70,13 +74,22 @@ async def index():
     return {'message': 'hello from h2corn'}
 ```
 
+With uv:
+
 ```bash
+uv run --with fastapi h2corn hello:app
+```
+
+Or with pip:
+
+```bash
+pip install fastapi
 h2corn hello:app
 ```
 
-Listens on `127.0.0.1:8000` by default; add `--reload` for local development.
+Visit <http://127.0.0.1:8000/> to see `{"message":"hello from h2corn"}`. Add `--reload` for local development.
 
-For production, place h2corn behind a TLS-terminating reverse proxy over a private `h2c` upstream ([proxy recipes](https://h2corn.monicz.dev/guide/proxy/)) or [terminate TLS directly](https://h2corn.monicz.dev/guide/tls/). Moving from Uvicorn, Hypercorn, or Gunicorn? See [Migrating](https://h2corn.monicz.dev/migrating/).
+Terminate TLS at a [reverse proxy](https://h2corn.monicz.dev/guide/proxy/) with a private `h2c` upstream or [directly in h2corn](https://h2corn.monicz.dev/guide/tls/). The [migration guide](https://h2corn.monicz.dev/migrating/) maps Uvicorn, Hypercorn, and Gunicorn options to h2corn.
 
 ## Benchmarks
 
@@ -95,7 +108,7 @@ See [Benchmarks](https://h2corn.monicz.dev/benchmarks/) for the full environment
 
 ## Support
 
-Report bugs and feature requests in the [GitHub issue tracker](https://github.com/Zaczero/pkgs/issues); report security issues through [GitHub private vulnerability reporting](https://github.com/Zaczero/pkgs/security/advisories/new). See [Support](https://h2corn.monicz.dev/about/support/) for what to include and commercial support options.
+File bugs and feature requests in the [GitHub issue tracker](https://github.com/Zaczero/pkgs/issues). [Report security issues privately](https://github.com/Zaczero/pkgs/security/advisories/new). See [Support](https://h2corn.monicz.dev/about/support/) for what to include and commercial support options.
 
 ## License
 

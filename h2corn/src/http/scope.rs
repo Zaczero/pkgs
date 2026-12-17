@@ -22,14 +22,22 @@ use crate::http::types::{
 };
 use crate::runtime::RequestContext;
 
-fn decode_path(raw_path: &str) -> Cow<'_, str> {
+/// A stripped mount is already decoded. Copy it once, never scan it for escapes.
+fn decode_path<'a>(raw_path: &'a str, prefix: &str) -> Cow<'a, str> {
     let bytes = raw_path.as_bytes();
-    let Some(first_escape) = ascii::find_byte(b'%', bytes) else {
-        return Cow::Borrowed(raw_path);
+    let mut out = if prefix.is_empty() || !raw_path.starts_with('/') {
+        None
+    } else {
+        let mut buffer = Vec::with_capacity(
+            prefix
+                .len()
+                .checked_add(bytes.len())
+                .expect("two paths fit usize"),
+        );
+        buffer.extend_from_slice(prefix.as_bytes());
+        Some(buffer)
     };
-
-    let mut out = None::<Vec<u8>>;
-    let mut remaining = bytes.split_at(first_escape).1;
+    let mut remaining = bytes;
     let mut uncopied = bytes;
     while let Some(index) = ascii::find_byte(b'%', remaining) {
         let tail = remaining.split_at(index).1;
@@ -106,13 +114,14 @@ fn build_base_scope<'py, const IS_HTTP: bool>(
     let (raw_path, query) = path_and_query
         .split_once('?')
         .unwrap_or((path_and_query, ""));
-    let path = decode_path(raw_path);
-    let resolved_scheme = if IS_HTTP {
-        view.scheme.as_ref()
-    } else if view.scheme == "https" {
-        "wss"
-    } else {
-        "ws"
+    let path = decode_path(raw_path, view.stripped_prefix());
+    // Proxies can report either the handshake scheme or the WebSocket scheme.
+    let resolved_scheme = match (IS_HTTP, view.scheme.as_ref()) {
+        (true, "ws") => "http",
+        (true, "wss") => "https",
+        (true, scheme) => scheme,
+        (false, "https" | "wss") => "wss",
+        (false, _) => "ws",
     };
     Ok(dict!(py, {
         "type" => scope_type_to_python::<IS_HTTP>(py),
@@ -708,15 +717,17 @@ mod tests {
 
     #[test]
     fn decode_path_keeps_borrowed_input_without_valid_percent_escapes() {
-        assert_eq!(decode_path("/demo%zz"), Cow::Borrowed("/demo%zz"));
-        assert_eq!(decode_path("/demo%"), Cow::Borrowed("/demo%"));
+        assert_eq!(decode_path("/demo%zz", ""), Cow::Borrowed("/demo%zz"));
+        assert_eq!(decode_path("/demo%", ""), Cow::Borrowed("/demo%"));
+        assert_eq!(decode_path("*", "/api"), Cow::Borrowed("*"));
+        assert_eq!(decode_path("/%2F", "/a%20b"), "/a%20b//");
         assert_eq!(
-            decode_path("/demo%2Fok"),
+            decode_path("/demo%2Fok", ""),
             Cow::<'_, str>::Owned("/demo/ok".to_owned())
         );
         // Valid percent-decoding must survive an unrelated invalid UTF-8 escape.
         assert_eq!(
-            decode_path("/a%20b/%FF"),
+            decode_path("/a%20b/%FF", ""),
             Cow::<'_, str>::Owned("/a b/\u{FFFD}".to_owned())
         );
     }

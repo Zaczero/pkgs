@@ -1,11 +1,11 @@
 ---
-description: HTTP scopes and request and response messages exported by h2corn.types.
+description: ASGI HTTP requests, response bodies, file transfers, early hints, and trailers in h2corn.types.
 ---
 
 # HTTP scope and messages
 
-Use these mappings in `h2corn.types` for the HTTP scope and the request and
-response events exchanged with an ASGI application.
+In `h2corn.types`, `HTTPRequest` represents one chunk of the request body.
+Read until `more_body` is false or absent, not until `body` is empty.
 
 ::: h2corn.types.HTTPScope
     options:

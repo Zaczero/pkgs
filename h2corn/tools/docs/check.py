@@ -98,7 +98,6 @@ def check_configuration(
     rendered: dict[str, _Anchors] | None = None,
 ) -> None:
     """Check exact option and command-control entries in rendered Config docs."""
-    import h2corn
     from h2corn._cli import build_parser
     from h2corn._config import config_options, import_options
 
@@ -137,7 +136,7 @@ def check_configuration(
 
     # These are controls, not Config options, so they must have their own
     # stable entries rather than merely occurring somewhere in the site.
-    parser = build_parser(h2corn.Config(), None)
+    parser = build_parser()
     config_names = {option.name for option in config_options()}
     import_env = {option.name: option.env_var for option in import_options()}
     seen: set[str] = set()

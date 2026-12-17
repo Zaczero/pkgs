@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import weakref
+from dataclasses import dataclass
 from typing import cast
 
 TYPE_CHECKING = False
@@ -16,10 +17,28 @@ if TYPE_CHECKING:
         Application,
         ApplicationFactory,
         FrameworkASGIApp,
+        LifespanMode,
         State,
     )
 
     FrameworkMessage = MutableMapping[str, Any]
+
+
+class ApplicationFactoryError(RuntimeError):
+    """A supervised worker failed to construct its loop-local application."""
+
+
+class StartupStopped(BaseException):
+    """Shutdown interrupted a primary startup that had not replied yet."""
+
+
+def _close_rejected_coroutine(application: Awaitable[None]) -> None:
+    """Release an unstarted request or lifespan coroutine on scheduling failure."""
+    if (
+        inspect.iscoroutine(application)
+        and inspect.getcoroutinestate(application) == inspect.CORO_CREATED
+    ):
+        application.close()
 
 
 class LifespanStartupError(RuntimeError):
@@ -118,7 +137,7 @@ async def await_with_timeout(
     timeout_seconds: float | None,
     message: str,
     error: type[RuntimeError] = RuntimeError,
-):
+) -> None:
     if timeout_seconds is None or timeout_seconds <= 0:
         await awaitable
         return
@@ -174,7 +193,7 @@ class LifespanRunner:
         self.static_responses: _StaticResponses | None = None
         self.notify_drain: Callable[[], None] | None = None
         self._recv: asyncio.Queue[FrameworkMessage] = asyncio.Queue()
-        self._send: asyncio.Queue[FrameworkMessage] = asyncio.Queue()
+        self._reply: asyncio.Future[FrameworkMessage] | None = None
         self._task: asyncio.Future[None] | None = None
         # None until startup commits, then True until shutdown or discard.
         # An out-of-order startup message must never rearm the watcher.
@@ -218,22 +237,32 @@ class LifespanRunner:
         if not self._active and self._failure is None:
             await self.wait_retained_task()
 
-    async def _exchange(self, message: FrameworkMessage):
+    async def _exchange(
+        self, message: FrameworkMessage, stop: asyncio.Future[Any] | None = None
+    ) -> FrameworkMessage | None:
+        """Observe the reply itself, not a task waiting to collect it."""
         assert self._task is not None
-        event_task = asyncio.create_task(self._send.get())
+        reply = self._reply
+        assert reply is not None
+        self._recv.put_nowait(message)
+        waiters: set[asyncio.Future[Any]] = {self._task, reply}
+        if stop is not None:
+            waiters.add(stop)
         try:
-            await self._recv.put(message)
-            waiters: set[asyncio.Future[Any]] = {self._task, event_task}
-            done, _pending = await asyncio.wait(
-                waiters,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            # A published reply wins even when shutdown woke us first. In
+            # particular, startup.complete commits the app to a real shutdown.
+            if reply.done():
+                return reply.result()
+            if self._task.done():
+                return None
+            raise StartupStopped
         finally:
-            await cancel_task(event_task)
+            self._reply = None
 
-        return event_task.result() if event_task in done else None
-
-    async def startup(self, *, required: bool):
+    async def startup(
+        self, *, required: bool, stop: asyncio.Future[Any] | None = None
+    ) -> None:
         scope: dict[str, Any] = {
             'type': 'lifespan',
             'asgi': {'version': '3.0', 'spec_version': '2.0'},
@@ -258,12 +287,12 @@ class LifespanRunner:
             }
         startup_seen = False
 
-        async def receive():
+        async def receive() -> FrameworkMessage:
             nonlocal startup_seen
             startup_seen = True
             return await self._recv.get()
 
-        async def send(message: FrameworkMessage):
+        async def send(message: FrameworkMessage) -> None:
             if message.get('type') == 'h2corn.http.static':
                 if (
                     static_table is None
@@ -296,21 +325,32 @@ class LifespanRunner:
                         assert self._task is not None
                         asyncio.get_running_loop().call_soon(self._watcher, self._task)
                 return
-            await self._send.put(message)
+            if self._reply is not None and not self._reply.done():
+                self._reply.set_result(message)
 
-        # A synchronous ASGI wrapper can reject the scope before returning
-        # its awaitable. In required mode this is a boot failure too, not a
-        # crashed worker for the supervisor to respawn.
+        # A wrapper can return an eager task that replies before the call
+        # itself returns, so install the reply before invoking it.
+        self._reply = asyncio.get_running_loop().create_future()
+        # A wrapper can reject the scope before it returns an awaitable.
+        # Use the same fallback as an asynchronous rejection in auto mode.
         try:
             application = self._app(scope, receive, send)
         except (Exception, asyncio.CancelledError) as call_error:
             if not required:
-                raise
+                if isinstance(call_error, asyncio.CancelledError):
+                    raise
+                return
             raise LifespanStartupError(
                 'lifespan application call failed'
             ) from call_error
-        self._task = asyncio.ensure_future(application)
-        message = await self._exchange({'type': 'lifespan.startup'})
+        # Keep the application visible to the loop's task factory. Rejection
+        # is a scheduling failure, not an unsupported lifespan in auto mode.
+        try:
+            self._task = asyncio.ensure_future(application)
+        except BaseException:
+            _close_rejected_coroutine(application)
+            raise
+        message = await self._exchange({'type': 'lifespan.startup'}, stop)
         if message is not None:
             match message.get('type'):
                 case 'lifespan.startup.complete':
@@ -323,11 +363,21 @@ class LifespanRunner:
                         else f'lifespan startup failed: {detail}'
                     )
                 case _ if not startup_seen:
-                    await self.discard_task()
                     if required:
                         raise LifespanStartupError(
                             f'lifespan startup is required; unexpected event before receive: {message.get("type")}'
                         )
+                    # The app doesn't support lifespan. Don't let resistant
+                    # cancellation here swallow shutdown or the startup timer.
+                    task = self._task
+                    task.cancel()
+                    await asyncio.wait(
+                        (task,) if stop is None else (task, stop),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not task.done():
+                        raise StartupStopped
+                    await self.discard_task()
                     return
                 case message_type:
                     raise LifespanStartupError(
@@ -342,26 +392,14 @@ class LifespanRunner:
             return
         exc = self._task.exception()
         self._task = None
-        # In `auto` mode any exception means "this application does not do
-        # lifespan", and the server carries on without it. That is the spec's
-        # fallback, and it costs nothing in practice because a framework that
-        # *does* implement lifespan reports a real startup failure through
-        # `lifespan.startup.failed` — Starlette sends exactly that before
-        # re-raising, so a genuine failure is already loud above and never
-        # reaches here. Neither the exception's type nor whether the
-        # application happened to call `receive()` distinguishes the two cases:
-        # an HTTP-only application that calls `receive()` unconditionally hits
-        # both. `on` mode fails instead, because there the operator asked for
-        # lifespan and wants to know why it did not run.
+        # An HTTP-only app may read the first message before rejecting the
+        # scope. Only an explicit startup.failed (above) is unambiguous in
+        # auto mode. With required lifespan, report what actually happened.
         if required:
-            # Chained, not re-raised bare: the application's exception alone
-            # reads like the server failed (an app raising `TimeoutError` looks
-            # exactly like the startup timeout), while the diagnosis alone
-            # hides where it came from.
+            action = 'raised' if exc is not None else 'returned'
             raise LifespanStartupError(
-                'lifespan startup is required but the app does not support it'
+                f'lifespan startup is required; application {action} before startup completed'
             ) from exc
-        return
 
     def watch(self, stop: Callable[[RuntimeError], None]) -> None:
         """Stop the worker if a started lifespan fails before shutdown."""
@@ -405,7 +443,7 @@ class LifespanRunner:
                 return error
         return error_type(message) if message is not None else None
 
-    async def shutdown(self):
+    async def shutdown(self) -> None:
         if self._task is None:
             return
         if not self._active:
@@ -421,10 +459,7 @@ class LifespanRunner:
             if (error := self._take_service_result(self._task)) is not None:
                 raise error
             return
-        # A cancelled startup exchange may leave completions queued.
-        # They must not be mistaken for the response to shutdown.
-        while not self._send.empty():
-            self._send.get_nowait()
+        self._reply = asyncio.get_running_loop().create_future()
         message = await self._exchange({'type': 'lifespan.shutdown'})
         if message is None:
             if self._task.cancelled():
@@ -456,25 +491,50 @@ class LifespanRunner:
                 self._task = None
 
 
+@dataclass(frozen=True, slots=True)
+class Factory:
+    """Keep the constructor role with its callable through fork and loop startup."""
+
+    create: ApplicationFactory
+
+
+def _create_application(factory: Factory) -> Application:
+    app = factory.create()
+    # A callable may also implement __await__. It was supplied as an app;
+    # neither await nor close it.
+    if callable(app):
+        return app
+    if inspect.isawaitable(app):
+        if inspect.iscoroutine(app):
+            app.close()
+        raise TypeError(
+            'application factory must return an ASGI callable, not an awaitable'
+        )
+    raise TypeError('application factory returned a non-callable')
+
+
 class PreparedApplication:
     """Own one application's construction and lifespan on its request loop."""
 
     def __init__(
         self,
-        source: Application | ApplicationFactory,
-        factory: bool,
-        mode: str,
+        source: Application | Factory,
+        mode: LifespanMode,
         publish_shutdown_error: Callable[[BaseException], None] | None = None,
         stop_on_failure: Callable[[RuntimeError, Callable[[], None] | None], None]
         | None = None,
         wake_native: Callable[[], None] | None = None,
+        *,
+        supervised: bool = False,
+        startup_failure: Callable[[RuntimeError], None] | None = None,
     ) -> None:
+        self._supervised = supervised
+        self._startup_failure = startup_failure
         self._publish_shutdown_error = publish_shutdown_error
         self._stop_on_failure = stop_on_failure
         self._wake_native = wake_native
         self.source = source
-        self.factory = factory
-        self.mode = mode
+        self.mode: LifespanMode = mode
         self.app: Application | None = None
         self._runner: LifespanRunner | None = None
         self._startup_task: asyncio.Task[Any] | None = None
@@ -483,11 +543,12 @@ class PreparedApplication:
         """Publish the failure cause before waking the independent accept loop."""
         return PreparedApplication(
             self.source,
-            self.factory,
             self.mode,
             self._publish_shutdown_error,
             self._stop_on_failure,
             wake_native,
+            supervised=self._supervised,
+            startup_failure=self._startup_failure,
         )
 
     @property
@@ -504,25 +565,50 @@ class PreparedApplication:
         """One loop-local notification, independent of final lifespan shutdown."""
         return None if self._runner is None else self._runner.notify_drain
 
-    async def startup(self, *, required: bool) -> None:
-        self._startup_task = asyncio.current_task()
-        app = cast('ApplicationFactory', self.source)() if self.factory else self.source
-        if inspect.isawaitable(app):
-            if inspect.iscoroutine(app):
-                app.close()
-            raise TypeError(
-                'application factory must return an ASGI callable, not an awaitable'
+    async def startup(
+        self,
+        *,
+        required: bool,
+        timeout: float | None = None,
+        stop: asyncio.Future[Any] | None = None,
+    ) -> None:
+        """Report a known boot failure before even the first rollback await."""
+        try:
+            await await_with_timeout(
+                self._start(required=required, stop=stop),
+                timeout,
+                startup_timeout_message(timeout or 0),
+                LifespanStartupError,
             )
-        if not callable(app):
-            raise TypeError('application factory returned a non-callable')
-        self.app = cast('Application', app)
+        except (ApplicationFactoryError, LifespanStartupError) as error:
+            # A peer's failure can cancel this startup too; cancellation alone
+            # is not evidence that this loop failed to start.
+            if self._startup_failure is not None:
+                self._startup_failure(error)
+            raise
+
+    async def _start(self, *, required: bool, stop: asyncio.Future[Any] | None) -> None:
+        if isinstance(self.source, Factory):
+            try:
+                self.app = _create_application(self.source)
+            except (Exception, asyncio.CancelledError, SystemExit) as error:
+                if not self._supervised:
+                    raise
+                # Translate sys.exit() here: asyncio would otherwise unwind
+                # the worker loop before startup rollback could run.
+                raise ApplicationFactoryError from error
+        else:
+            self.app = self.source
         if self.mode != 'off':
+            # Only a suspended lifespan can require cancellation. Retrieving
+            # a failed constructor's task result again loses its traceback.
+            self._startup_task = asyncio.current_task()
             self._runner = LifespanRunner(self.app)
-            await self._runner.startup(required=required)
-            stop = self._stop_on_failure
-            if stop is not None:
+            await self._runner.startup(required=required, stop=stop)
+            on_failure = self._stop_on_failure
+            if on_failure is not None:
                 wake_native = self._wake_native
-                self._runner.watch(lambda error: stop(error, wake_native))
+                self._runner.watch(lambda error: on_failure(error, wake_native))
         self._startup_task = None
 
     async def discard_task(self, timeout: float | None = None) -> bool:
@@ -596,12 +682,7 @@ async def start_prepared_application(
 ) -> PreparedApplication:
     """Start one secondary-loop runner and return its owning object."""
     try:
-        await await_with_timeout(
-            runner.startup(required=required),
-            startup_timeout,
-            startup_timeout_message(startup_timeout or 0),
-            LifespanStartupError,
-        )
+        await runner.startup(required=required, timeout=startup_timeout)
     except BaseException:
         # Bound discard by the same startup budget: an app that ignores
         # cancellation must not turn a timed-out startup into an unbounded wait.

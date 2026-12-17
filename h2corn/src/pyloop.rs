@@ -32,6 +32,7 @@ use std::task::{Context, Poll};
 use std::thread::{Builder as ThreadBuilder, JoinHandle};
 
 use parking_lot::Mutex;
+use pump::RequestCleanup;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -64,8 +65,17 @@ struct TokioRuntime {
     runtime: Runtime,
 }
 
-pub(crate) type BuildAwaitable = Box<
-    dyn for<'py> FnOnce(Python<'py>, Shard) -> PyResult<Py<PyAny>> + Send + pyo3::marker::Ungil,
+/// A lifecycle call runs on the owning loop. Synchronous acknowledgements
+/// need no Python task; a shutdown future already has a producer. Only our
+/// own secondary lifespan coroutines need a new, non-eager task.
+pub(crate) enum LoopAction {
+    Complete,
+    Future(Py<PyAny>),
+    Coroutine(Py<PyAny>),
+}
+
+type LoopCall = Box<
+    dyn for<'py> FnOnce(Python<'py>, Shard) -> PyResult<LoopAction> + Send + pyo3::marker::Ungil,
 >;
 
 pub(crate) enum UnraisableError {
@@ -219,16 +229,9 @@ pub(crate) enum PumpEvent {
         fut: Py<PyWeakrefReference>,
         payload: ResolvePayload,
     },
-    /// Run an arbitrary Python awaitable as a task and deliver its result
-    /// (cold path: the shutdown trigger).
-    SpawnAwaitable {
-        awaitable: Py<PyAny>,
-        slot: Arc<TaskSlot<PyResult<Py<PyAny>>>>,
-    },
-    /// Construct and run an awaitable on this loop. Used for transactional
-    /// secondary-loop lifecycle operations; construction is loop-affine.
-    CallAwaitable {
-        build: BuildAwaitable,
+    /// Run a lifecycle operation on this loop and return its outcome.
+    Call {
+        call: LoopCall,
         slot: Arc<TaskSlot<PyResult<Py<PyAny>>>>,
     },
     /// Drop a fallback shared-app owner on the main loop, then acknowledge so
@@ -238,7 +241,9 @@ pub(crate) enum PumpEvent {
         done: oneshot::Sender<()>,
     },
     /// Cancel an abandoned Python task on the event loop that owns it.
-    CancelTask { task: Py<PyAny> },
+    CancelTask { task: Py<PyAny>, request: bool },
+    /// Check previously cancelled requests for zero-grace shutdown.
+    CheckCleanup,
     /// Report a failed slot result whose waiter was abandoned after completion.
     ReportUnraisable { error: UnraisableError },
     /// Call a zero-argument Python callable on the loop thread — the
@@ -280,8 +285,6 @@ pub(crate) struct ShardHandle {
     task_kwnames: Py<PyTuple>,
     /// Cached keyword-name tuple for `loop.create_task(coroutine, name=..., eager_start=...)`.
     create_task_kwnames: Py<PyTuple>,
-    /// `asyncio.ensure_future` (cold path: [`PumpEvent::SpawnAwaitable`]).
-    ensure_future: Py<PyAny>,
     /// The bound pump callable handed to `call_soon*`. Set once right after
     /// construction (the pump pyclass needs the shard and vice versa).
     pump: PyOnceLock<Py<PyAny>>,
@@ -291,6 +294,7 @@ pub(crate) struct ShardHandle {
     /// per-request awaitable — a shared constant beats allocating each time.
     ready_none: Py<ReadyNone>,
     application: Mutex<Option<LoopApplication>>,
+    request_cleanup: Py<RequestCleanup>,
     pub(crate) static_responses: OnceLock<Arc<StaticTable>>,
 }
 
@@ -393,10 +397,10 @@ impl ShardHandle {
             task_name,
             task_kwnames: task_kwnames.unbind(),
             create_task_kwnames: create_task_kwnames.unbind(),
-            ensure_future: asyncio.getattr("ensure_future")?.unbind(),
             pump: PyOnceLock::new(),
             ready_none: Py::new(py, ReadyNone)?,
             application: Mutex::new(None),
+            request_cleanup: Py::new(py, RequestCleanup::default())?,
             static_responses: OnceLock::new(),
         });
 
@@ -451,10 +455,10 @@ impl ShardHandle {
             task_name: PyString::intern(py, "h2corn.request").unbind(),
             task_kwnames: PyTuple::empty(py).unbind(),
             create_task_kwnames: PyTuple::empty(py).unbind(),
-            ensure_future: py.None(),
             pump: PyOnceLock::new(),
             ready_none: Py::new(py, ReadyNone).expect("test ready_none"),
             application: Mutex::new(None),
+            request_cleanup: Py::new(py, RequestCleanup::default()).expect("test request cleanup"),
             static_responses: OnceLock::new(),
         })
     }
@@ -519,19 +523,6 @@ impl ShardHandle {
                 kwvalues,
             )
         }
-    }
-
-    /// Cold path: `asyncio.ensure_future(awaitable, loop=...)`.
-    pub(super) fn ensure_future<'py>(
-        &self,
-        py: Python<'py>,
-        awaitable: Py<PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let kwargs = PyDict::new(py);
-        kwargs.set_item(pyo3::intern!(py, "loop"), self.event_loop.bind(py))?;
-        self.ensure_future
-            .bind(py)
-            .call((awaitable,), Some(&kwargs))
     }
 
     pub(super) fn disarm(&self) {
@@ -882,19 +873,19 @@ pub(crate) fn runtime() -> &'static Runtime {
 }
 
 /// Construct and await a lifecycle operation on its owning Python loop.
-pub(crate) fn call_awaitable<B>(shard: Shard, build: B) -> SlotFuture<PyResult<Py<PyAny>>>
+pub(crate) fn call_on_loop<B>(shard: Shard, call: B) -> SlotFuture<PyResult<Py<PyAny>>>
 where
-    B: for<'py> FnOnce(Python<'py>, Shard) -> PyResult<Py<PyAny>>
+    B: for<'py> FnOnce(Python<'py>, Shard) -> PyResult<LoopAction>
         + Send
         + pyo3::marker::Ungil
         + 'static,
 {
     let slot = TaskSlot::new();
-    shard.push(PumpEvent::CallAwaitable {
-        build: Box::new(build),
+    shard.push(PumpEvent::Call {
+        call: Box::new(call),
         slot: Arc::clone(&slot),
     });
-    Arc::clone(&slot).wait(shard)
+    slot.wait(shard)
 }
 
 pub(crate) struct CatchUnwindFuture<F>(pub(crate) F);
@@ -1008,7 +999,10 @@ mod tests {
             shard
                 .armed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            shard.push(PumpEvent::CancelTask { task: py.None() });
+            shard.push(PumpEvent::CancelTask {
+                task: py.None(),
+                request: true,
+            });
             waiters.notify();
             drop(waiters);
             let mut batch = Vec::new();

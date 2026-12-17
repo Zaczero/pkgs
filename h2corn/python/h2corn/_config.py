@@ -1,4 +1,4 @@
-from __future__ import annotations
+"""Server options, validation and precedence across Python, TOML, environment and CLI."""
 
 import importlib.util
 import ipaddress
@@ -10,21 +10,20 @@ import string
 import struct
 import sys
 import tomllib
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import MISSING, InitVar, dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from functools import cache
 from pathlib import Path
 from typing import (
-    TYPE_CHECKING,
     Any,
     Literal,
+    Self,
     TypeVar,
     cast,
     dataclass_transform,
     get_args,
-    overload,
 )
 
 from h2corn.types import (
@@ -37,12 +36,8 @@ from h2corn.types import (
     ServerHeaderMode,
 )
 
-if TYPE_CHECKING:
-    from typing import Self
-
 _CliAction = Literal['bool', 'append']
-_StringCollection = tuple[object, ...] | list[object] | set[object] | frozenset[object]
-_StringTupleValue = str | _StringCollection | None
+_StringTupleValue = str | Iterable[str] | None
 _PathValue = str | os.PathLike[str] | Path | None
 _PrincipalValue = str | int | None
 _PROXY_PROTOCOL_MODES = get_args(ProxyProtocolMode)
@@ -63,20 +58,9 @@ _USIZE_MAX = 2 * sys.maxsize + 1
 _U32_MAX = (1 << 32) - 1
 _U64_MAX = (1 << 64) - 1
 DEFAULT_BIND = ('127.0.0.1:8000',)
-
-
-class _DefaultBind(tuple[str, ...]):
-    __slots__ = ()
-
-
-# Distinct sentinel tuple so `Config(bind=DEFAULT_BIND, port=9000)` is detected
-# as an explicit `bind` argument rather than conflated with the default.
-_DEFAULT_BIND_SENTINEL: tuple[str, ...] = _DefaultBind(DEFAULT_BIND)
 _Normalize = Callable[[Any], Any]
 _Parse = Callable[[str], Any]
 _T = TypeVar('_T')
-_InputT = TypeVar('_InputT')
-_ClassT = TypeVar('_ClassT')
 
 
 def _identity(value: Any) -> Any:
@@ -91,7 +75,7 @@ _SOURCE_NAMES: ContextVar[Mapping[str, str] | None] = ContextVar(
 
 
 @contextmanager
-def config_source_names(names: Mapping[str, str]):
+def config_source_names(names: Mapping[str, str]) -> Generator[None, None, None]:
     token = _SOURCE_NAMES.set(names)
     try:
         yield
@@ -111,9 +95,8 @@ def _parse_integer(value: str) -> int:
         raise ValueError(f'expected a base-10 integer, got {value!r}') from exc
 
 
-# `host` and `port` are not options in their own right -- they compose into
-# `bind` -- so both ingresses have to convert them by hand. One table, so the
-# environment and a parsed mapping cannot disagree about what `port` accepts.
+# External sources can override individual components of one TCP listener.
+# Only `bind` survives into the resolved configuration.
 CONVENIENCE_PARSERS: Mapping[str, Callable[[str], object]] = {
     'host': str,
     'port': _parse_integer,
@@ -306,6 +289,11 @@ def _normalize_forwarded_fields(
             f"{option_name('forwarded_fields')} cannot combine 'forwarded' with "
             f'X-family field(s): {", ".join(repr(field) for field in x_family)}'
         )
+    if 'prefix' in fields and 'stripped-prefix' in fields:
+        raise ValueError(
+            f"{option_name('forwarded_fields')} cannot combine 'prefix' and "
+            "'stripped-prefix': both select X-Forwarded-Prefix"
+        )
     return cast('tuple[ForwardedField, ...]', fields)
 
 
@@ -378,6 +366,19 @@ class FdBindSpec:
 BindSpec = TcpBindSpec | UnixBindSpec | FdBindSpec
 
 
+def _parse_tcp_host(host: str) -> str:
+    """Remove one optional bracket pair, leaving a stable, bare TCP host."""
+    if host.startswith('[') and host.endswith(']'):
+        host = host[1:-1]
+    if not host.strip():
+        raise ValueError('must not be empty; expected a TCP host name or IP address')
+    if '[' in host or ']' in host:
+        raise ValueError('brackets must form a single pair around the host')
+    if any(char.isspace() for char in host):
+        raise ValueError('must not contain whitespace')
+    return host
+
+
 def parse_bind_spec(value: str) -> BindSpec:
     value = value.strip()
     if not value:
@@ -399,14 +400,13 @@ def parse_bind_spec(value: str) -> BindSpec:
                 'fd', value, f'descriptor must be between 0 and {_C_INT_MAX}'
             )
         return FdBindSpec(fd)
-    if value.startswith('['):
-        host, sep, port = value[1:].rpartition(']:')
-    else:
-        host, sep, port = value.rpartition(':')
+    host, sep, port = value.rpartition(':')
     if not sep:
         raise _invalid_bind_target('TCP', value, 'expected host:port')
-    if not host:
-        raise _invalid_bind_target('TCP', value, 'host must not be empty')
+    try:
+        host = _parse_tcp_host(host)
+    except ValueError as exc:
+        raise _invalid_bind_target('TCP', value, f'host {exc}') from exc
     try:
         tcp_port = int(port)
     except ValueError as exc:
@@ -419,14 +419,15 @@ def parse_bind_spec(value: str) -> BindSpec:
 
 
 def format_tcp_bind(host: str, port: int) -> str:
-    if ':' in host and not host.startswith('['):
+    """Format a bare host without turning TCP host `unix` into a socket path."""
+    if ':' in host or host == 'unix':
         return f'[{host}]:{port}'
     return f'{host}:{port}'
 
 
 def _normalize_bind_specs(value: object) -> tuple[str, ...]:
     """Normalize bind strings or collections to validated listener strings."""
-    if value is None or value is _DEFAULT_BIND_SENTINEL:
+    if value is None or value is DEFAULT_BIND:
         return DEFAULT_BIND
     if isinstance(value, str):
         items = _parse_bind_env(value)
@@ -446,8 +447,15 @@ def _normalize_bind_specs(value: object) -> tuple[str, ...]:
         )
     normalized: list[str] = []
     tcp_ports: set[int] = set()
+    seen: set[BindSpec] = set()
     for item in items:
         spec = parse_bind_spec(item)
+        # Port 0 is no exception: these listeners share the assigned port.
+        if spec in seen:
+            raise ValueError(
+                f'duplicate {option_name("bind")} entry: {item!r}; each listener must be unique'
+            )
+        seen.add(spec)
         match spec:
             case TcpBindSpec(host, port):
                 normalized.append(format_tcp_bind(host, port))
@@ -461,25 +469,30 @@ def _normalize_bind_specs(value: object) -> tuple[str, ...]:
     return tuple(normalized)
 
 
-def bind_from_convenience(
+def _override_tcp(
+    bind: tuple[str, ...],
+    *,
     host: str | None,
     port: int | None,
-) -> tuple[str, ...] | None:
-    if host is None and port is None:
-        return None
+    source: str,
+    bind_label: str,
+) -> tuple[str, ...]:
+    """Change components of exactly one TCP listener, never replace a listener set."""
+    if len(bind) != 1 or not isinstance(
+        previous := parse_bind_spec(bind[0]), TcpBindSpec
+    ):
+        raise ValueError(
+            f'{source} requires a single configured TCP listener; check {bind_label}'
+        )
     if host is not None:
         if not isinstance(host, str):  # pyright: ignore[reportUnnecessaryIsInstance] - Runtime guard for untyped callers.
             raise TypeError(
                 f'{option_name("host")} must be a str or None, got {type(host).__name__}'
             )
-        if not host.strip() or host == '[]':
-            raise ValueError(
-                f'{option_name("host")} must not be empty; expected a TCP host name or IP address'
-            )
-        if host.startswith('[') != host.endswith(']'):
-            raise ValueError(
-                f'{option_name("host")} must be a host name or IP address; IPv6 brackets must be paired'
-            )
+        try:
+            host = _parse_tcp_host(host)
+        except ValueError as exc:
+            raise ValueError(f'{option_name("host")} {exc}') from exc
     if port is not None:
         if type(port) is not int:
             raise TypeError(
@@ -487,17 +500,12 @@ def bind_from_convenience(
             )
         if not 0 <= port <= 65_535:
             raise ValueError(f'{option_name("port")} must be between 0 and 65535')
-    return (format_tcp_bind(host or '127.0.0.1', 8000 if port is None else port),)
-
-
-def tcp_bind_convenience(bind: tuple[str, ...]) -> tuple[str, int] | None:
-    """Return the one TCP listener's host/port, when this has exactly one."""
-    if len(bind) != 1:
-        return None
-    spec = parse_bind_spec(bind[0])
-    if isinstance(spec, TcpBindSpec):
-        return spec.host, spec.port
-    return None
+    return (
+        format_tcp_bind(
+            previous.host if host is None else host,
+            previous.port if port is None else port,
+        ),
+    )
 
 
 def _choice_normalizer(
@@ -624,18 +632,23 @@ def _optional_seconds(
     return normalize
 
 
-def _root_path(value: object) -> str:
-    if not isinstance(value, str):
-        raise TypeError(
-            f'{option_name("root_path")} must be a str, got {type(value).__name__}'
-        )
-    try:
-        value.encode('utf-8')
-    except UnicodeEncodeError as exc:
-        raise ValueError(
-            f'{option_name("root_path")} must contain valid Unicode text'
-        ) from exc
-    return value
+def _mount_path(name: str) -> Callable[[str], str]:
+    def normalize(value: object) -> str:
+        if not isinstance(value, str):
+            raise TypeError(
+                f'{option_name(name)} must be a str, got {type(value).__name__}'
+            )
+        if value and not value.startswith('/'):
+            raise ValueError(f'{option_name(name)} must start with / or be empty')
+        try:
+            value.encode('utf-8')
+        except UnicodeEncodeError as exc:
+            raise ValueError(
+                f'{option_name(name)} must contain valid Unicode text'
+            ) from exc
+        return value.rstrip('/')
+
+    return normalize
 
 
 def _exact_bool(name: str) -> Callable[[bool], bool]:
@@ -708,13 +721,12 @@ _VALIDATE_POLICY_RESPONSE_STALL = _optional_seconds(
 class RequestPolicy:
     """Path-specific body and HTTP/2 response-stall policy overrides.
 
-    A matching rule takes precedence over global [`Config`][h2corn.Config]
-    settings and over native gRPC streaming defaults. Omitted (`None`) fields
-    inherit the global `Config` setting. Use `"none"` (or `0`) to disable
-    the limit or timer for matching paths. Values set to `"none"` are stored
-    as numeric zero. Native gRPC admission remains controlled by
-    `Config.grpc` (when disabled, native gRPC receives HTTP 415 even if a rule
-    matches).
+    A matching rule overrides global [`Config`][h2corn.Config] settings and
+    native gRPC streaming defaults. Omitted fields (`None`) inherit the
+    global setting. Use `0` or
+    `"none"` (stored as `0`) to disable a limit or timer for matching paths.
+    Rules cannot enable gRPC: with `Config.grpc=False`, native gRPC requests
+    receive HTTP 415 regardless of path.
 
     Timeout fields accept exact integers or floats and normalize to `float`;
     booleans, non-finite numbers, negative values, and durations outside the
@@ -725,13 +737,11 @@ class RequestPolicy:
             `/*`. Matched case-sensitively without query strings or
             percent-decoding; `/service/*` matches `/service/` and descendants,
             not `/service`.
-        limit_request_body_size: Maximum request body bytes (`0` through
-            `2**64 - 1`), `"none"` or `0` to disable, or `None` to inherit.
-        timeout_request_body_idle: Maximum idle seconds while reading a request
-            body, `"none"` or `0` to disable, or `None` to inherit.
+        limit_request_body_size: Maximum request body size in bytes (`0` through
+            `2**64 - 1`).
+        timeout_request_body_idle: Maximum idle seconds while reading a request body.
         timeout_h2_response_stall: Maximum seconds HTTP/2 response bytes may
-            stay blocked by peer flow control, `"none"` or `0` to disable, or
-            `None` to inherit.
+            stay blocked by peer flow control.
 
     Raises:
         TypeError: A field has the wrong Python type.
@@ -743,16 +753,19 @@ class RequestPolicy:
     timeout_request_body_idle: float | None = None
     timeout_h2_response_stall: float | None = None
 
-    if TYPE_CHECKING:
-
-        def __init__(
-            self,
-            *,
-            path: str,
-            limit_request_body_size: int | Literal['none'] | None = None,
-            timeout_request_body_idle: float | Literal['none'] | None = None,
-            timeout_h2_response_stall: float | Literal['none'] | None = None,
-        ) -> None: ...
+    def __init__(
+        self,
+        *,
+        path: str,
+        limit_request_body_size: int | Literal['none'] | None = None,
+        timeout_request_body_idle: float | Literal['none'] | None = None,
+        timeout_h2_response_stall: float | Literal['none'] | None = None,
+    ) -> None:
+        object.__setattr__(self, 'path', path)
+        object.__setattr__(self, 'limit_request_body_size', limit_request_body_size)
+        object.__setattr__(self, 'timeout_request_body_idle', timeout_request_body_idle)
+        object.__setattr__(self, 'timeout_h2_response_stall', timeout_h2_response_stall)
+        self.__post_init__()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'path', _request_policy_path(self.path))
@@ -825,7 +838,7 @@ def _request_policies_from_mapping(value: object) -> tuple[RequestPolicy, ...]:
         raise TypeError(f'{option_name("request_policies")} must be an array of tables')
     items = cast('tuple[object, ...] | list[object]', value)
     return tuple(
-        item if type(item) is RequestPolicy else _request_policy_from_mapping(item)
+        item if isinstance(item, RequestPolicy) else _request_policy_from_mapping(item)
         for item in items
     )
 
@@ -859,19 +872,18 @@ def _parse_request_policy_cli(value: str) -> RequestPolicy:
     )
 
 
-def _normalize_request_policies(
-    value: tuple[RequestPolicy, ...],
-) -> tuple[RequestPolicy, ...]:
-    """Require an immutable tuple of validated RequestPolicy records."""
-    if type(value) is not tuple:
+def _normalize_request_policies(value: object) -> tuple[RequestPolicy, ...]:
+    """Collect an iterable of RequestPolicy records once, preserving order."""
+    if not isinstance(value, Iterable) or isinstance(value, str | bytes | Mapping):
         raise TypeError(
-            f'{option_name("request_policies")} must be a tuple of RequestPolicy records, got {type(value).__name__}'
+            f'{option_name("request_policies")} must be an iterable of RequestPolicy records'
         )
-    if any(type(policy) is not RequestPolicy for policy in value):
+    policies = tuple(cast('Iterable[object]', value))
+    if any(not isinstance(policy, RequestPolicy) for policy in policies):
         raise TypeError(
             f'{option_name("request_policies")} must contain RequestPolicy records'
         )
-    return value
+    return cast('tuple[RequestPolicy, ...]', policies)
 
 
 @dataclass(frozen=True, slots=True)
@@ -918,13 +930,12 @@ class ConfigOption:
         return f'{summary} [env: {self.env_var}]'
 
 
-@overload
 def _option(
     *,
     default: _T,
     doc: str,
     env_parse: _Parse,
-    converter: None = None,
+    normalize: _Normalize = _identity,
     cli_help: str | None = None,
     cli_flags: tuple[str, ...] = (),
     cli_type: _Parse | None = None,
@@ -932,80 +943,12 @@ def _option(
     cli_choices: tuple[str, ...] | None = None,
     cli_metavar: str | None = None,
     can_unset: bool = False,
-) -> _T: ...
-
-
-@overload
-def _option(
-    *,
-    default: _InputT,
-    doc: str,
-    env_parse: _Parse,
-    converter: Callable[[_InputT], _T],
-    cli_help: str | None = None,
-    cli_flags: tuple[str, ...] = (),
-    cli_type: _Parse | None = None,
-    cli_action: _CliAction | None = None,
-    cli_choices: tuple[str, ...] | None = None,
-    cli_metavar: str | None = None,
-    can_unset: bool = False,
-) -> _T: ...
-
-
-@overload
-def _option(
-    *,
-    default_factory: Callable[[], _T],
-    doc: str,
-    env_parse: _Parse,
-    converter: None = None,
-    cli_help: str | None = None,
-    cli_flags: tuple[str, ...] = (),
-    cli_type: _Parse | None = None,
-    cli_action: _CliAction | None = None,
-    cli_choices: tuple[str, ...] | None = None,
-    cli_metavar: str | None = None,
-    can_unset: bool = False,
-) -> _T: ...
-
-
-@overload
-def _option(
-    *,
-    default_factory: Callable[[], _InputT],
-    doc: str,
-    env_parse: _Parse,
-    converter: Callable[[_InputT], _T],
-    cli_help: str | None = None,
-    cli_flags: tuple[str, ...] = (),
-    cli_type: _Parse | None = None,
-    cli_action: _CliAction | None = None,
-    cli_choices: tuple[str, ...] | None = None,
-    cli_metavar: str | None = None,
-    can_unset: bool = False,
-) -> _T: ...
-
-
-def _option(
-    *,
-    default: Any = MISSING,
-    default_factory: Any = MISSING,
-    doc: str,
-    env_parse: _Parse,
-    converter: _Normalize | None = None,
-    cli_help: str | None = None,
-    cli_flags: tuple[str, ...] = (),
-    cli_type: _Parse | None = None,
-    cli_action: _CliAction | None = None,
-    cli_choices: tuple[str, ...] | None = None,
-    cli_metavar: str | None = None,
-    can_unset: bool = False,
-) -> Any:
+) -> _T:
     metadata = {
         _OPTION_METADATA_KEY: OptionMetadata(
             doc=doc,
             env_parse=env_parse,
-            normalize=_identity if converter is None else converter,
+            normalize=normalize,
             cli_help=cli_help,
             cli_flags=cli_flags,
             cli_type=cli_type,
@@ -1015,42 +958,30 @@ def _option(
             can_unset=can_unset,
         )
     }
-    if default_factory is not MISSING:
-        return field(
-            default_factory=default_factory,
-            metadata=metadata,
-        )
     return field(default=default, metadata=metadata)
 
 
 @dataclass_transform(
-    frozen_default=True,
-    kw_only_default=True,
-    field_specifiers=(field, _option),
+    frozen_default=True, kw_only_default=True, field_specifiers=(_option,)
 )
-def _config_dataclass(cls: type[_ClassT]) -> type[_ClassT]:
+def _config_dataclass(cls: type[_T]) -> type[_T]:
     return dataclass(frozen=True, slots=True, kw_only=True)(cls)
 
 
 @cache
-def _declared_options(owner: type[Config | ImportSettings]) -> tuple[ConfigOption, ...]:
+def _declared_options(
+    owner: 'type[Config | ImportSettings]',
+) -> tuple[ConfigOption, ...]:
     options: list[ConfigOption] = []
     for config_field in fields(owner):
         if _OPTION_METADATA_KEY not in config_field.metadata:
             continue
         metadata = config_field.metadata[_OPTION_METADATA_KEY]
-        if config_field.default is not MISSING:
-            default = config_field.default
-        else:
-            default_factory = cast('Callable[[], Any]', config_field.default_factory)
-            default = default_factory()
-        if default is _DEFAULT_BIND_SENTINEL:
-            default = DEFAULT_BIND
         options.append(
             ConfigOption(
                 name=config_field.name,
                 metadata=metadata,
-                default=default,
+                default=config_field.default,
             )
         )
     return tuple(options)
@@ -1058,9 +989,9 @@ def _declared_options(owner: type[Config | ImportSettings]) -> tuple[ConfigOptio
 
 @_config_dataclass
 class ImportSettings:
-    """CLI application loading settings, separate from the server Config."""
+    """Worker import settings, separate from the server Config."""
 
-    target: str
+    target: str | None
     factory: bool = _option(
         default=False,
         doc=(
@@ -1089,6 +1020,19 @@ class ImportSettings:
         cli_type=parse_path,
     )
 
+    def __post_init__(self) -> None:
+        # Validate before binding or starting a reloader. Only a worker may
+        # import the module. Config-only CLI actions can omit the target.
+        if self.target is None:
+            return
+        module, _, attr = self.target.partition(':')
+        if (
+            not all(module.split('.'))
+            or any(c.isspace() or c in '/\\()' for c in module)
+            or not all(part.isidentifier() for part in attr.split('.'))
+        ):
+            raise ValueError(f'target must be in module:app form, got {self.target!r}')
+
 
 def import_options() -> tuple[ConfigOption, ...]:
     return _declared_options(ImportSettings)
@@ -1116,6 +1060,7 @@ OPTION_GROUPS: tuple[OptionGroup, ...] = (
         'Where the ASGI app lives and how it is loaded.',
         (
             'root_path',
+            'stripped_prefix',
             'lifespan',
             'timeout_lifespan_startup',
             'timeout_lifespan_shutdown',
@@ -1245,29 +1190,98 @@ def unsettable_options() -> tuple[str, ...]:
     )
 
 
-def unset_option_names(
-    keys: Iterable[str], source: str, supplied: Mapping[str, str]
-) -> dict[str, str]:
-    # Use a separate control rather than reserving a filename or account name.
-    allowed = unsettable_options()
-    names: dict[str, str] = {}
-    for key in keys:
-        if key not in allowed:
-            raise ValueError(
-                f'{source}: cannot unset {key!r}; '
-                f'accepted options: {", ".join(allowed)}'
-            )
-        if key in supplied:
-            raise ValueError(
-                f'{source}: cannot unset {key!r} and set {supplied[key]} in the same source'
-            )
-        names[key] = f'{source} ({key})'
-    return names
+@dataclass(slots=True)
+class ConfigLayer:
+    """Only explicitly supplied server options and their diagnostic labels."""
+
+    values: dict[str, Any] = field(default_factory=dict[str, Any])
+    names: dict[str, str] = field(default_factory=dict[str, str])
+
+    def unset(self, keys: Iterable[str], source: str) -> None:
+        # A separate control avoids reserving a filename or account name.
+        allowed = unsettable_options()
+        for key in dict.fromkeys(keys):
+            if key not in allowed:
+                raise ValueError(
+                    f'{source}: cannot unset {key!r}; '
+                    f'accepted options: {", ".join(allowed)}'
+                )
+            if key in self.values:
+                raise ValueError(
+                    f'{source}: cannot unset {key!r} and set {self.names[key]} in the same source'
+                )
+            self.values[key] = None
+            self.names[key] = f'{source} ({key})'
+
+    def overlay(self, layer: 'ConfigLayer') -> None:
+        """Apply one source. Only shadowed values miss final Config validation."""
+        if not layer.values:
+            return
+        with config_source_names(self.names):
+            for option in config_options():
+                if option.name in self.values and option.name in layer.values:
+                    option.metadata.normalize(self.values[option.name])
+            shortcuts = [
+                layer.names[key] for key in CONVENIENCE_PARSERS if key in layer.values
+            ]
+            if shortcuts:
+                label = ', '.join(shortcuts)
+                if 'bind' in layer.values:
+                    raise ValueError(
+                        f'{layer.names["bind"]} cannot be combined with {label}'
+                    )
+                bind = _normalize_bind_specs(self.values.get('bind'))
+                with config_source_names(layer.names):
+                    self.values['bind'] = _override_tcp(
+                        bind,
+                        host=layer.values.get('host'),
+                        port=layer.values.get('port'),
+                        source=label,
+                        bind_label=self.names.get('bind', 'bind'),
+                    )
+                self.names['bind'] = label
+        for key, value in layer.values.items():
+            if key not in CONVENIENCE_KEYS:
+                self.values[key] = value
+                self.names[key] = layer.names[key]
 
 
-def env_values(
-    env: Mapping[str, str],
-) -> tuple[dict[str, Any], dict[str, str]]:
+def _read_toml(path: str | os.PathLike[str]) -> dict[str, Any]:
+    try:
+        path = parse_path(path)
+    except ValueError as exc:
+        raise ValueError(f'path: {exc}') from exc
+    with path.open('rb') as handle:
+        return tomllib.load(handle)
+
+
+def _mapping_values(data: Mapping[str, object]) -> dict[str, Any]:
+    option_map = {option.name: option for option in config_options()}
+    if unknown := sorted(data.keys() - option_map.keys() - CONVENIENCE_KEYS):
+        raise ValueError(f'unknown config keys: {", ".join(unknown)}')
+
+    values: dict[str, Any] = {}
+    for key, value in data.items():
+        option = option_map.get(key)
+        if option is None:
+            continue
+        if isinstance(value, str):
+            values[option.name] = option.parse(value, key)
+        elif option.name == 'request_policies':
+            values[option.name] = _request_policies_from_mapping(value)
+        else:
+            values[option.name] = value
+    values |= {
+        key: parse_option_text(CONVENIENCE_PARSERS[key], raw, key)
+        if isinstance(raw, str)
+        else raw
+        for key in CONVENIENCE_KEYS & data.keys()
+        for raw in (data[key],)
+    }
+    return values
+
+
+def _env_values(env: Mapping[str, str]) -> ConfigLayer:
     """Parse server values and record the variables that set them."""
     convenience = env_option_names(CONVENIENCE_PARSERS)
     known = {
@@ -1293,44 +1307,37 @@ def env_values(
         for option in config_options()
         if (raw := env.get(option.env_var)) is not None
     }
-    names = env_option_names(values)
-    if (raw := env.get(UNSET_ENV_VAR)) is not None:
-        unset_names = unset_option_names(
-            (key.strip() for key in raw.split(',')), UNSET_ENV_VAR, names
-        )
-        names.update(unset_names)
-        values.update(dict.fromkeys(unset_names))
     values |= {
         key: parse_option_text(parse, raw, convenience[key])
         for key, parse in CONVENIENCE_PARSERS.items()
         if (raw := env.get(convenience[key])) is not None
     }
-    names.update(
-        (key, variable) for key, variable in convenience.items() if key in values
-    )
-    return values, names
+    layer = ConfigLayer(values, env_option_names(values))
+    if (raw := env.get(UNSET_ENV_VAR)) is not None:
+        layer.unset((key.strip() for key in raw.split(',')), UNSET_ENV_VAR)
+    return layer
 
 
 @_config_dataclass
 class Config:
     """Immutable server configuration.
 
-    All fields are keyword-only. Load from external sources with
-    [`Config.from_env`][h2corn.Config.from_env],
+    All arguments are keyword-only. `Config()` validates and normalizes them
+    without reading CLI flags, environment variables, or TOML files.
+    For CLI-style TOML and environment precedence, use
+    [`Config.load`][h2corn.Config.load]. To read
+    a single source, use [`Config.from_env`][h2corn.Config.from_env],
     [`Config.from_mapping`][h2corn.Config.from_mapping], or
-    [`Config.from_toml`][h2corn.Config.from_toml]. Direct construction
-    validates and normalizes its keyword arguments without reading CLI flags,
-    environment variables, or TOML files; see the
-    [Configuration reference](../configuration.md) for all fields, defaults,
-    and CLI/env/TOML precedence.
+    [`Config.from_toml`][h2corn.Config.from_toml]. See the
+    [Configuration reference](../configuration.md) for fields, defaults,
+    and precedence.
 
     Unix listeners (`unix:PATH`) and `user`/`group`/`umask` are POSIX-only.
 
     Raises:
         TypeError: An option has the wrong Python type.
         ValueError: An option value or combination (for example, `certfile`
-            without `keyfile`, `bind` with `host`/`port`, or TLS on a Unix
-            listener) is invalid.
+            without `keyfile` or TLS on a Unix listener) is invalid.
         NotImplementedError: An option is unsupported on this platform (for
             example, `reuse_port=True` without `SO_REUSEPORT` or
             `loop='uvloop'` on Windows).
@@ -1338,9 +1345,7 @@ class Config:
             installed.
 
     Examples:
-        Construct and inspect a configuration:
-
-        >>> config = Config(bind=('127.0.0.1:0',), access_log=False)
+        >>> config = Config(bind='127.0.0.1:0', access_log=False)
         >>> (config.bind, config.access_log)
         (('127.0.0.1:0',), False)
 
@@ -1354,41 +1359,60 @@ class Config:
 
     root_path: str = _option(
         default='',
-        doc='ASGI root path (to mount the application at a subpath).',
+        doc=(
+            'Mount path still present in the request, such as `/api`. For a mount removed '
+            'by the proxy use `stripped_prefix` instead. Use decoded paths starting with `/`; '
+            'trailing slashes are removed and `/` means no mount.'
+        ),
         env_parse=str,
-        converter=_root_path,
+        normalize=_mount_path('root_path'),
         cli_flags=('-r', '--root-path'),
+    )
+    stripped_prefix: str = _option(
+        default='',
+        doc=(
+            'Decoded mount prefix removed by the proxy, such as `/edge`. Prepended to '
+            'both `path` and `root_path` for HTTP and WebSocket scopes. `raw_path` and '
+            'the query are unchanged. The same path rules apply as for `root_path`.'
+        ),
+        env_parse=str,
+        normalize=_mount_path('stripped_prefix'),
     )
     lifespan: LifespanMode = _option(
         default='auto',
-        doc='ASGI lifespan handling mode.',
+        doc=(
+            'Use `on` if ASGI lifespan startup must succeed. In `auto` mode, '
+            'an exception before the first lifespan response can leave the '
+            'worker serving without lifespan. An explicit `lifespan.startup.failed` '
+            'stops startup in both modes. Use `off` to skip lifespan.'
+        ),
         env_parse=str,
-        converter=_normalize_lifespan,
+        normalize=_normalize_lifespan,
         cli_choices=_LIFESPAN_MODES,
     )
     timeout_lifespan_startup: float | None = _option(
         default=60.0,
-        doc='Maximum time to wait for ASGI lifespan startup in seconds. Use None (or "none") to disable.',
+        doc='ASGI lifespan startup timeout in seconds. Use None (or "none") to disable.',
         env_parse=_parse_optional_float,
-        converter=_optional_seconds(
+        normalize=_optional_seconds(
             'timeout_lifespan_startup', positive=True, native=False
         ),
         cli_type=_parse_optional_float,
     )
     timeout_lifespan_shutdown: float | None = _option(
         default=30.0,
-        doc='Maximum time to wait for ASGI lifespan shutdown in seconds. Use None (or "none") to disable.',
+        doc='ASGI lifespan shutdown timeout in seconds. Use None (or "none") to disable.',
         env_parse=_parse_optional_float,
-        converter=_optional_seconds(
+        normalize=_optional_seconds(
             'timeout_lifespan_shutdown', positive=True, native=False
         ),
         cli_type=_parse_optional_float,
     )
     bind: tuple[str, ...] = _option(
-        default_factory=lambda: _DEFAULT_BIND_SENTINEL,
+        default=DEFAULT_BIND,
         doc='Listener addresses to bind. Repeat the flag to add more listeners. Supports HOST:PORT, [IPv6]:PORT, unix:PATH, and fd://N.',
         env_parse=_parse_bind_env,
-        converter=_normalize_bind_specs,
+        normalize=_normalize_bind_specs,
         cli_flags=('-b', '--bind'),
         cli_action='append',
         cli_type=str,
@@ -1398,7 +1422,7 @@ class Config:
         default=None,
         doc='Octal mode from `0o000` to `0o777` for created Unix domain sockets; has no effect on TCP or inherited listeners. Use None (or "none") to use the mode assigned by the operating system.',
         env_parse=_parse_optional_octal,
-        converter=_optional_bounded_int(
+        normalize=_optional_bounded_int(
             'unix_permissions', minimum=0, maximum=0o777, octal=True
         ),
         cli_type=_parse_optional_octal,
@@ -1407,23 +1431,23 @@ class Config:
         default=1024,
         doc='Maximum number of queued connections on the listening socket.',
         env_parse=_parse_integer,
-        converter=_bounded_int(
+        normalize=_bounded_int(
             'backlog', minimum=1, maximum=_C_INT_MAX, unit='connections'
         ),
         cli_type=_parse_integer,
     )
     reuse_port: bool = _option(
         default=False,
-        doc='Set SO_REUSEPORT on the TCP listeners so other server processes can bind the same port — for zero-downtime deploys or independent processes. Workers of one server always share the inherited listener. TCP listeners only.',
+        doc='Set SO_REUSEPORT on TCP listeners so independent processes can bind the same port during deployments or share traffic. Workers of one server already share the inherited listener.',
         env_parse=_parse_bool,
-        converter=_exact_bool('reuse_port'),
+        normalize=_exact_bool('reuse_port'),
         cli_action='bool',
     )
     certfile: Path | None = _option(
         default=None,
         doc='PEM certificate chain file for direct TLS.',
         env_parse=parse_path,
-        converter=_optional_path('certfile'),
+        normalize=_optional_path('certfile'),
         cli_type=parse_path,
         can_unset=True,
     )
@@ -1431,7 +1455,7 @@ class Config:
         default=None,
         doc='PEM private key file for direct TLS. Encrypted keys are not supported.',
         env_parse=parse_path,
-        converter=_optional_path('keyfile'),
+        normalize=_optional_path('keyfile'),
         cli_type=parse_path,
         can_unset=True,
     )
@@ -1439,7 +1463,7 @@ class Config:
         default=None,
         doc='PEM CA bundle used to verify client certificates for direct TLS.',
         env_parse=parse_path,
-        converter=_optional_path('cafile'),
+        normalize=_optional_path('cafile'),
         cli_type=parse_path,
         can_unset=True,
     )
@@ -1447,14 +1471,14 @@ class Config:
         default='none',
         doc='Client certificate verification mode for direct TLS.',
         env_parse=str,
-        converter=_normalize_client_cert_mode,
+        normalize=_normalize_client_cert_mode,
         cli_choices=_CLIENT_CERT_MODES,
     )
     pidfile: Path | None = _option(
         default=None,
         doc='Write the server process PID to this file. On POSIX, only its owner may write it; the process umask may further restrict access.',
         env_parse=parse_path,
-        converter=_optional_path('pidfile'),
+        normalize=_optional_path('pidfile'),
         cli_type=parse_path,
         can_unset=True,
     )
@@ -1462,7 +1486,7 @@ class Config:
         default=None,
         doc='User name or numeric UID for worker processes and created Unix sockets.',
         env_parse=str,
-        converter=_optional_principal('user'),
+        normalize=_optional_principal('user'),
         cli_flags=('-u', '--user'),
         cli_type=str,
         can_unset=True,
@@ -1471,7 +1495,7 @@ class Config:
         default=None,
         doc='Group name or numeric GID for worker processes and created Unix sockets.',
         env_parse=str,
-        converter=_optional_principal('group'),
+        normalize=_optional_principal('group'),
         cli_flags=('-g', '--group'),
         cli_type=str,
         can_unset=True,
@@ -1480,7 +1504,7 @@ class Config:
         default=None,
         doc='Octal process umask to apply before creating files and sockets. Use None (or "none") to preserve the inherited umask.',
         env_parse=_parse_optional_octal,
-        converter=_optional_bounded_int('umask', minimum=0, maximum=0o777, octal=True),
+        normalize=_optional_bounded_int('umask', minimum=0, maximum=0o777, octal=True),
         cli_flags=('-m', '--umask'),
         cli_type=_parse_optional_octal,
     )
@@ -1488,7 +1512,7 @@ class Config:
         default=1,
         doc='Number of worker processes to spawn.',
         env_parse=_parse_integer,
-        converter=_bounded_int('workers', minimum=1, unit='processes'),
+        normalize=_bounded_int('workers', minimum=1, unit='processes'),
         cli_flags=('-w', '--workers'),
         cli_type=_parse_integer,
     )
@@ -1496,7 +1520,7 @@ class Config:
         default=2,
         doc='Number of Tokio runtime worker threads per worker process.',
         env_parse=_parse_integer,
-        converter=_bounded_int(
+        normalize=_bounded_int(
             'runtime_threads', minimum=1, maximum=_USIZE_MAX, unit='threads'
         ),
         cli_type=_parse_integer,
@@ -1505,7 +1529,7 @@ class Config:
         default='auto',
         doc="Python event-loop implementation: 'auto' uses uvloop when installed (the 'h2corn[uvloop]' extra), otherwise the stdlib asyncio loop. h2corn runs its I/O in Rust, so this only affects how application callbacks are scheduled.",
         env_parse=str,
-        converter=_normalize_loop,
+        normalize=_normalize_loop,
         cli_choices=_LOOP_IMPLS,
     )
     loop_threads: int = _option(
@@ -1516,14 +1540,14 @@ class Config:
             'Secondary loops require the built-in asyncio or uvloop factory '
             "(the default 'auto' resolves to one); multiple loop threads are "
             'rejected when embedded in a custom loop.\n\n'
-            'Each loop runs its own ASGI lifespan and state. Composes with workers.'
+            'Each loop runs its own ASGI lifespan and keeps separate state.'
         ),
         cli_help=(
             'Python event-loop threads per worker on free-threaded builds '
             '(ignored on GIL builds; each loop runs its own lifespan).'
         ),
         env_parse=_parse_integer,
-        converter=_bounded_int(
+        normalize=_bounded_int(
             'loop_threads', minimum=1, maximum=_USIZE_MAX, unit='threads'
         ),
         cli_type=_parse_integer,
@@ -1532,7 +1556,7 @@ class Config:
         default=None,
         doc='Maximum number of requests or WebSocket sessions a worker should complete before retiring. Use None (or "none") to disable.',
         env_parse=_parse_optional_int,
-        converter=_optional_bounded_int(
+        normalize=_optional_bounded_int(
             'max_requests', minimum=1, maximum=_U64_MAX, unit='requests'
         ),
         cli_type=_parse_optional_int,
@@ -1541,14 +1565,14 @@ class Config:
         default=0,
         doc='Maximum jitter added to max_requests to stagger worker retirements. Use 0 to add no jitter.',
         env_parse=_parse_integer,
-        converter=_bounded_int('max_requests_jitter', minimum=0, unit='requests'),
+        normalize=_bounded_int('max_requests_jitter', minimum=0, unit='requests'),
         cli_type=_parse_integer,
     )
     timeout_worker_healthcheck: float | None = _option(
         default=30.0,
         doc='Maximum time in seconds between worker healthcheck heartbeats before the supervisor replaces the worker. Use None (or "none") to disable.',
         env_parse=_parse_optional_float,
-        converter=_optional_seconds(
+        normalize=_optional_seconds(
             'timeout_worker_healthcheck', positive=True, native=False
         ),
         cli_type=_parse_optional_float,
@@ -1556,20 +1580,19 @@ class Config:
     http1: bool = _option(
         default=True,
         doc=(
-            'Whether to accept HTTP/1.1 connections, including HTTP/1.1 WebSocket '
-            'upgrade routes. Keep enabled when a production route uses HTTP/1.1. '
+            'Accept HTTP/1.1 connections, including WebSocket upgrades. '
             'Disable only when every route uses HTTP/2; WebSocket routes then '
             'require an RFC 8441 extended CONNECT path supported by the client '
             'and proxy.'
         ),
         env_parse=_parse_bool,
-        converter=_exact_bool('http1'),
+        normalize=_exact_bool('http1'),
         cli_action='bool',
     )
     grpc: bool = _option(
         default=False,
         doc=(
-            'Whether to admit native gRPC requests identified by the '
+            'Admit native gRPC requests identified by the '
             'case-insensitive `application/grpc` and '
             '`application/grpc+<valid non-empty subtype>` Content-Type media '
             'types. Parameters are ignored.\n\n'
@@ -1588,14 +1611,14 @@ class Config:
             'returns HTTP 415 when disabled.'
         ),
         env_parse=_parse_bool,
-        converter=_exact_bool('grpc'),
+        normalize=_exact_bool('grpc'),
         cli_action='bool',
     )
     access_log: bool = _option(
         default=True,
-        doc='Whether to log requests to stderr.',
+        doc='Log requests to stderr.',
         env_parse=_parse_bool,
-        converter=_exact_bool('access_log'),
+        normalize=_exact_bool('access_log'),
         cli_action='bool',
     )
     log_format: LogFormat = _option(
@@ -1603,32 +1626,31 @@ class Config:
         doc=(
             'Encoding for h2corn logs on stderr: the startup '
             "banner, worker lifecycle, errors and access records. 'json' "
-            'emits one object per line so the stream can be shipped without '
-            'parsing prose. Application logging and Python runtime exception '
-            'hooks keep their own configuration.'
+            'emits one object per line. Application logging and Python runtime '
+            'exception hooks keep their own configuration.'
         ),
         env_parse=str,
-        converter=_normalize_log_format,
+        normalize=_normalize_log_format,
         cli_choices=_LOG_FORMATS,
     )
     h2_extended_connect: bool = _option(
         default=True,
         doc=(
-            'Whether to advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL` and accept '
+            'Advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL` and accept '
             'HTTP/2 extended `CONNECT` (RFC 8441). Disable to keep WebSockets '
             'on HTTP/1.1 Upgrade while serving ordinary HTTP/2 requests. '
             'This applies to every route on the connection. Disabling both '
             '`http1` and `h2_extended_connect` leaves no WebSocket transport.'
         ),
         env_parse=_parse_bool,
-        converter=_exact_bool('h2_extended_connect'),
+        normalize=_exact_bool('h2_extended_connect'),
         cli_action='bool',
     )
     h2_max_concurrent_streams: int = _option(
         default=256,
         doc='Maximum active HTTP/2 streams per connection. At least 1.',
         env_parse=_parse_integer,
-        converter=_bounded_int(
+        normalize=_bounded_int(
             'h2_max_concurrent_streams', minimum=1, maximum=_U32_MAX
         ),
         cli_type=_parse_integer,
@@ -1637,7 +1659,7 @@ class Config:
         default=1_048_576,
         doc='Maximum total HTTP/1.1 request head size in bytes. Use None (or "none") for no limit.',
         env_parse=_parse_optional_int,
-        converter=_optional_bounded_int(
+        normalize=_optional_bounded_int(
             'limit_request_head_size', minimum=1, maximum=_USIZE_MAX, unit='bytes'
         ),
         cli_type=_parse_optional_int,
@@ -1646,7 +1668,7 @@ class Config:
         default=16_384,
         doc='Maximum HTTP/1.1 request line size in bytes. Use None (or "none") for no limit.',
         env_parse=_parse_optional_int,
-        converter=_optional_bounded_int(
+        normalize=_optional_bounded_int(
             'limit_request_line_size', minimum=1, maximum=_USIZE_MAX, unit='bytes'
         ),
         cli_type=_parse_optional_int,
@@ -1655,7 +1677,7 @@ class Config:
         default=100,
         doc='Maximum number of request header fields; HTTP/2 counts every decoded field, including duplicates. Use None (or "none") for no limit.',
         env_parse=_parse_optional_int,
-        converter=_optional_bounded_int(
+        normalize=_optional_bounded_int(
             'limit_request_fields', minimum=1, maximum=_USIZE_MAX, unit='fields'
         ),
         cli_type=_parse_optional_int,
@@ -1664,7 +1686,7 @@ class Config:
         default=32_768,
         doc='Maximum individual HTTP/1.1 header field size in bytes. Use None (or "none") for no limit.',
         env_parse=_parse_optional_int,
-        converter=_optional_bounded_int(
+        normalize=_optional_bounded_int(
             'limit_request_field_size', minimum=1, maximum=_USIZE_MAX, unit='bytes'
         ),
         cli_type=_parse_optional_int,
@@ -1673,7 +1695,7 @@ class Config:
         default=1_048_576,
         doc='Maximum decoded HTTP/2 header list size in bytes. Use None (or "none") for no limit.',
         env_parse=_parse_optional_int,
-        converter=_optional_bounded_int(
+        normalize=_optional_bounded_int(
             'h2_max_header_list_size', minimum=1, maximum=_U32_MAX, unit='bytes'
         ),
         cli_type=_parse_optional_int,
@@ -1682,7 +1704,7 @@ class Config:
         default=1_048_576,
         doc='Maximum compressed HTTP/2 header block size in bytes while collecting HEADERS and CONTINUATION frames. Use None (or "none") for no limit.',
         env_parse=_parse_optional_int,
-        converter=_optional_bounded_int(
+        normalize=_optional_bounded_int(
             'h2_max_header_block_size', minimum=1, maximum=_USIZE_MAX, unit='bytes'
         ),
         cli_type=_parse_optional_int,
@@ -1691,7 +1713,7 @@ class Config:
         default=65_536,
         doc='Maximum inbound HTTP/2 frame payload size to accept and advertise via SETTINGS_MAX_FRAME_SIZE.',
         env_parse=_parse_integer,
-        converter=_bounded_int(
+        normalize=_bounded_int(
             'h2_max_inbound_frame_size',
             minimum=_H2_MIN_FRAME_SIZE,
             maximum=_H2_MAX_FRAME_SIZE,
@@ -1703,7 +1725,7 @@ class Config:
         default=8_388_608,
         doc='HTTP/2 per-stream receive flow-control window in bytes (SETTINGS_INITIAL_WINDOW_SIZE). Controls inbound upload throughput; response throughput uses the peer-advertised send window. The default is 8 MiB.',
         env_parse=_parse_integer,
-        converter=_bounded_int(
+        normalize=_bounded_int(
             'h2_initial_stream_window_size',
             minimum=_H2_MIN_WINDOW_SIZE,
             maximum=_H2_MAX_WINDOW_SIZE,
@@ -1715,7 +1737,7 @@ class Config:
         default=8_388_608,
         doc='HTTP/2 connection-wide receive flow-control window in bytes. Bounds total charged upload bytes per connection; the default matches the 8 MiB stream window so one upload can use the whole connection budget.',
         env_parse=_parse_integer,
-        converter=_bounded_int(
+        normalize=_bounded_int(
             'h2_initial_connection_window_size',
             minimum=_H2_MIN_WINDOW_SIZE,
             maximum=_H2_MAX_WINDOW_SIZE,
@@ -1737,13 +1759,13 @@ class Config:
             'for no limit.'
         ),
         env_parse=_parse_optional_int,
-        converter=_optional_bounded_int(
+        normalize=_optional_bounded_int(
             'limit_request_body_size', minimum=1, maximum=_U64_MAX, unit='bytes'
         ),
         cli_type=_parse_optional_int,
     )
     request_policies: tuple[RequestPolicy, ...] = _option(
-        default_factory=tuple,
+        default=(),
         doc=(
             'Ordered path-specific body and HTTP/2 response-stall policies. '
             'The first exact path or terminal `/*` subtree match applies; '
@@ -1758,14 +1780,14 @@ class Config:
             'The global HTTP/2 response-stall timeout still applies to RPC '
             'responses.\n\n'
             '**Path matching.** Paths are raw ASCII '
-            'URI paths without query or fragment text and match case-sensitively '
-            'before the query, without percent-decoding or `root_path` changes. '
+            'URI paths without query or fragment. Matching is case-sensitive, '
+            'without percent-decoding or `root_path` changes. '
             '`/*` matches every normal HTTP path. Rules apply to HTTP/1 and '
             'HTTP/2; WebSockets keep their dedicated policy.\n\n'
             '**Input forms:**\n\n'
             '- Environment: `H2CORN_REQUEST_POLICIES` accepts a TOML array of inline tables.\n'
             '- CLI: repeat `--request-policy` with one TOML inline table per rule.\n'
-            '- Python: pass a tuple of [`RequestPolicy`][h2corn.RequestPolicy] records.\n\n'
+            '- Python: pass an iterable of [`RequestPolicy`][h2corn.RequestPolicy] records.\n\n'
             'Config validation rejects timeout values outside the runtime '
             'monotonic-clock range.'
         ),
@@ -1775,7 +1797,7 @@ class Config:
             'use "none" (or 0) to disable it.'
         ),
         env_parse=_parse_request_policies_toml,
-        converter=_normalize_request_policies,
+        normalize=_normalize_request_policies,
         cli_flags=('--request-policy',),
         cli_type=_parse_request_policy_cli,
         cli_action='append',
@@ -1785,7 +1807,7 @@ class Config:
         default=None,
         doc='Maximum number of concurrent ASGI request or session tasks per worker. Use None (or "none") for no limit.',
         env_parse=_parse_optional_int,
-        converter=_optional_bounded_int(
+        normalize=_optional_bounded_int(
             'limit_concurrency', minimum=1, maximum=_USIZE_MAX, unit='tasks'
         ),
         cli_type=_parse_optional_int,
@@ -1794,7 +1816,7 @@ class Config:
         default=None,
         doc='Maximum number of live client connections per worker. Use None (or "none") for no limit.',
         env_parse=_parse_optional_int,
-        converter=_optional_bounded_int(
+        normalize=_optional_bounded_int(
             'limit_connections', minimum=1, maximum=_USIZE_MAX, unit='connections'
         ),
         cli_type=_parse_optional_int,
@@ -1809,7 +1831,7 @@ class Config:
             '(or "none") to disable.'
         ),
         env_parse=_parse_optional_float,
-        converter=_optional_seconds('timeout_handshake', positive=True),
+        normalize=_optional_seconds('timeout_handshake', positive=True),
         cli_type=_parse_optional_float,
     )
     timeout_graceful_shutdown: float = _option(
@@ -1822,21 +1844,21 @@ class Config:
             'lifespan deadline.'
         ),
         env_parse=_parse_seconds,
-        converter=_seconds('timeout_graceful_shutdown', positive=False),
+        normalize=_seconds('timeout_graceful_shutdown', positive=False),
         cli_type=_parse_seconds,
     )
     timeout_keep_alive: float | None = _option(
         default=120.0,
         doc='Idle keep-alive timeout in seconds. Use None (or "none") to disable.',
         env_parse=_parse_optional_float,
-        converter=_optional_seconds('timeout_keep_alive', positive=True),
+        normalize=_optional_seconds('timeout_keep_alive', positive=True),
         cli_type=_parse_optional_float,
     )
     timeout_request_header: float | None = _option(
         default=10.0,
         doc='Idle timeout in seconds while reading an HTTP request head or an HTTP/2 header block. Use None (or "none") to disable.',
         env_parse=_parse_optional_float,
-        converter=_optional_seconds('timeout_request_header', positive=True),
+        normalize=_optional_seconds('timeout_request_header', positive=True),
         cli_type=_parse_optional_float,
     )
     timeout_request_body_idle: float | None = _option(
@@ -1852,44 +1874,44 @@ class Config:
             '(use "none" to disable).'
         ),
         env_parse=_parse_optional_float,
-        converter=_optional_seconds('timeout_request_body_idle', positive=True),
+        normalize=_optional_seconds('timeout_request_body_idle', positive=True),
         cli_type=_parse_optional_float,
     )
     timeout_h2_response_stall: float | None = _option(
         default=60.0,
         doc='Timeout in seconds for HTTP/2 response body bytes pinned behind peer flow control. Use None (or "none") to disable.',
         env_parse=_parse_optional_float,
-        converter=_optional_seconds('timeout_h2_response_stall', positive=True),
+        normalize=_optional_seconds('timeout_h2_response_stall', positive=True),
         cli_type=_parse_optional_float,
     )
     timeout_h2_write: float | None = _option(
         default=60.0,
         doc='Maximum time in seconds to finish pending HTTP/2 frame output and transport flushing. Progress does not renew the deadline; expiry closes the connection and every stream. Use None (or "none") to disable.',
         env_parse=_parse_optional_float,
-        converter=_optional_seconds('timeout_h2_write', positive=True),
+        normalize=_optional_seconds('timeout_h2_write', positive=True),
         cli_type=_parse_optional_float,
     )
     websocket_max_message_size: int | None = _option(
         default=16_777_216,
         doc='Maximum WebSocket message size in bytes. Defaults to 16 MiB; use None (or "none") for no limit.',
         env_parse=_parse_optional_int,
-        converter=_optional_bounded_int(
+        normalize=_optional_bounded_int(
             'websocket_max_message_size', minimum=1, maximum=_USIZE_MAX, unit='bytes'
         ),
         cli_type=_parse_optional_int,
     )
     websocket_per_message_deflate: bool = _option(
         default=True,
-        doc='Whether to negotiate permessage-deflate for WebSockets when the client offers it.',
+        doc='Negotiate permessage-deflate when the WebSocket client offers it.',
         env_parse=_parse_bool,
-        converter=_exact_bool('websocket_per_message_deflate'),
+        normalize=_exact_bool('websocket_per_message_deflate'),
         cli_action='bool',
     )
     websocket_ping_interval: float | None = _option(
         default=60.0,
         doc='Interval in seconds between server WebSocket ping frames. Use None (or "none") to disable.',
         env_parse=_parse_optional_float,
-        converter=_optional_seconds('websocket_ping_interval', positive=True),
+        normalize=_optional_seconds('websocket_ping_interval', positive=True),
         cli_type=_parse_optional_float,
     )
     timeout_websocket_ping: float | None = _option(
@@ -1907,42 +1929,45 @@ class Config:
             '(use "none" to disable; inactive when ping interval is none).'
         ),
         env_parse=_parse_optional_float,
-        converter=_optional_seconds('timeout_websocket_ping', positive=True),
+        normalize=_optional_seconds('timeout_websocket_ping', positive=True),
         cli_type=_parse_optional_float,
     )
     proxy_headers: bool = _option(
         default=False,
-        doc='Enable forwarding-header processing for peers in `trusted_peers`; `forwarded_fields` selects the facts and dialect.',
+        doc='Process forwarding headers from `trusted_peers`. `forwarded_fields` selects the fields and header format.',
         cli_help='Process forwarding headers from peers in trusted_peers.',
         env_parse=_parse_bool,
-        converter=_exact_bool('proxy_headers'),
+        normalize=_exact_bool('proxy_headers'),
         cli_action='bool',
     )
     trusted_peers: tuple[str, ...] = _option(
-        default_factory=lambda: ('127.0.0.1', '::1', 'unix'),
+        default=('127.0.0.1', '::1', 'unix'),
         doc=(
-            "Allowed IPs, CIDR networks, or 'unix' for proxy headers. Use '*' to trust all. "
+            "Allowed IPs, CIDR networks, or 'unix' for proxy headers and the PROXY protocol. Use '*' to trust all. "
             'Pass a comma-separated list on the CLI or in the environment.'
         ),
         env_parse=_parse_csv_tuple,
-        converter=_normalize_trusted_peers,
+        normalize=_normalize_trusted_peers,
         cli_type=_parse_csv_tuple,
         cli_action='append',
     )
     forwarded_fields: tuple[ForwardedField, ...] = _option(
-        default_factory=lambda: ('for', 'proto'),
+        default=('for', 'proto'),
         doc=(
-            'Forwarding facts to interpret from a trusted proxy: `for`, `proto`, '
-            '`host`, `port`, `prefix` select X-Forwarded-* fields; `forwarded` '
-            'selects RFC 7239 Forwarded. The dialects cannot be combined. '
+            'Requires `proxy_headers`. Replaces the default `for,proto`. '
+            '`for`, `proto`, `host` and `port` select X-Forwarded-* fields. '
+            'For X-Forwarded-Prefix, select `prefix` for a retained mount or '
+            '`stripped-prefix` for one removed by the proxy. For RFC 7239 Forwarded, '
+            'select `forwarded` alone. '
             'Pass a comma-separated list on the CLI or in the environment.'
         ),
         cli_help=(
-            'Forwarding facts to read from trusted proxies: for, proto, host, '
-            'port, prefix (X-Forwarded-*), or forwarded (RFC 7239). Pass comma-separated entries.'
+            'Requires --proxy-headers. Replace for,proto with a comma-separated list: '
+            'for, proto, host, port, prefix (retained) or stripped-prefix (removed) '
+            'for X-Forwarded-*, or forwarded alone for RFC 7239.'
         ),
         env_parse=_parse_csv_tuple,
-        converter=_normalize_forwarded_fields,
+        normalize=_normalize_forwarded_fields,
         cli_type=_parse_csv_tuple,
         cli_action='append',
     )
@@ -1950,7 +1975,7 @@ class Config:
         default='off',
         doc="Expect HAProxy's PROXY protocol on inbound connections.",
         env_parse=str,
-        converter=_normalize_proxy_protocol,
+        normalize=_normalize_proxy_protocol,
         cli_choices=_PROXY_PROTOCOL_MODES,
     )
     server_header: ServerHeaderMode = _option(
@@ -1965,21 +1990,21 @@ class Config:
             '(name and version).'
         ),
         env_parse=str,
-        converter=_normalize_server_header,
+        normalize=_normalize_server_header,
         cli_choices=_SERVER_HEADER_MODES,
     )
     date_header: bool = _option(
         default=True,
-        doc='Whether to add a default Date header when the application sets none.',
+        doc='Add a Date header unless the application sets one.',
         env_parse=_parse_bool,
-        converter=_exact_bool('date_header'),
+        normalize=_exact_bool('date_header'),
         cli_action='bool',
     )
     response_headers: tuple[str, ...] = _option(
-        default_factory=tuple,
+        default=(),
         doc=(
-            'Default response headers in lowercase `name: value` form, added '
-            'only when the application did not set that name itself. The first '
+            'Default response headers in lowercase `name: value` form. '
+            'Application headers take precedence by name. The first '
             '`--response-header` replaces headers from TOML or the environment; '
             'repeat the flag to add more headers.'
         ),
@@ -1989,110 +2014,90 @@ class Config:
             'from TOML or the environment; repeat to add headers.'
         ),
         env_parse=_parse_header_lines,
-        converter=_normalize_header_tuple,
+        normalize=_normalize_header_tuple,
         cli_flags=('--response-header',),
         cli_action='append',
         cli_type=str,
         cli_metavar='HEADER',
     )
-    # Constructor-only sugar for the overwhelmingly common one-TCP-listener
-    # case. `bind` is the one stored endpoint representation, so replace()
-    # keeps it without callers having to clear synchronized shadow fields.
-    host: InitVar[str | None] = None
-    port: InitVar[int | None] = None
 
-    if TYPE_CHECKING:
+    def __init__(
+        self,
+        *,
+        root_path: str = '',
+        stripped_prefix: str = '',
+        lifespan: LifespanMode = 'auto',
+        timeout_lifespan_startup: float | None = 60.0,
+        timeout_lifespan_shutdown: float | None = 30.0,
+        bind: str | Iterable[str] | None = DEFAULT_BIND,
+        unix_permissions: int | None = None,
+        backlog: int = 1024,
+        reuse_port: bool = False,
+        certfile: str | os.PathLike[str] | None = None,
+        keyfile: str | os.PathLike[str] | None = None,
+        cafile: str | os.PathLike[str] | None = None,
+        client_cert_mode: ClientCertMode = 'none',
+        pidfile: str | os.PathLike[str] | None = None,
+        user: str | int | None = None,
+        group: str | int | None = None,
+        umask: int | None = None,
+        workers: int = 1,
+        runtime_threads: int = 2,
+        loop: LoopImpl = 'auto',
+        loop_threads: int = 1,
+        max_requests: int | None = None,
+        max_requests_jitter: int = 0,
+        timeout_worker_healthcheck: float | None = 30.0,
+        http1: bool = True,
+        grpc: bool = False,
+        access_log: bool = True,
+        log_format: LogFormat = 'text',
+        h2_extended_connect: bool = True,
+        h2_max_concurrent_streams: int = 256,
+        limit_request_head_size: int | None = 1_048_576,
+        limit_request_line_size: int | None = 16_384,
+        limit_request_fields: int | None = 100,
+        limit_request_field_size: int | None = 32_768,
+        h2_max_header_list_size: int | None = 1_048_576,
+        h2_max_header_block_size: int | None = 1_048_576,
+        h2_max_inbound_frame_size: int = 65_536,
+        h2_initial_stream_window_size: int = 8_388_608,
+        h2_initial_connection_window_size: int = 8_388_608,
+        limit_request_body_size: int | None = 1_073_741_824,
+        request_policies: Iterable[RequestPolicy] = (),
+        limit_concurrency: int | None = None,
+        limit_connections: int | None = None,
+        timeout_handshake: float | None = 5.0,
+        timeout_graceful_shutdown: float = 30.0,
+        timeout_keep_alive: float | None = 120.0,
+        timeout_request_header: float | None = 10.0,
+        timeout_request_body_idle: float | None = 60.0,
+        timeout_h2_response_stall: float | None = 60.0,
+        timeout_h2_write: float | None = 60.0,
+        websocket_max_message_size: int | None = 16_777_216,
+        websocket_per_message_deflate: bool = True,
+        websocket_ping_interval: float | None = 60.0,
+        timeout_websocket_ping: float | None = 30.0,
+        proxy_headers: bool = False,
+        trusted_peers: str | Iterable[str] | None = ('127.0.0.1', '::1', 'unix'),
+        forwarded_fields: str | Iterable[ForwardedField] | None = ('for', 'proto'),
+        proxy_protocol: ProxyProtocolMode = 'off',
+        server_header: ServerHeaderMode = 'off',
+        date_header: bool = True,
+        response_headers: str | Iterable[str] | None = (),
+    ) -> None:
+        # Accepted inputs differ from stored types. Keep an ordinary typed
+        # signature for callers and introspection. Dataclass subclasses may
+        # generate their own initializer, so normalization belongs in post-init.
+        values = locals()
+        for option in config_options():
+            object.__setattr__(self, option.name, values[option.name])
+        self.__post_init__()
 
-        def __init__(
-            self,
-            *,
-            root_path: str = '',
-            lifespan: LifespanMode = 'auto',
-            timeout_lifespan_startup: float | None = 60.0,
-            timeout_lifespan_shutdown: float | None = 30.0,
-            bind: str | Iterable[str] | None = ...,
-            unix_permissions: int | None = None,
-            backlog: int = 1024,
-            reuse_port: bool = False,
-            certfile: str | os.PathLike[str] | None = None,
-            keyfile: str | os.PathLike[str] | None = None,
-            cafile: str | os.PathLike[str] | None = None,
-            client_cert_mode: ClientCertMode = 'none',
-            pidfile: str | os.PathLike[str] | None = None,
-            user: str | int | None = None,
-            group: str | int | None = None,
-            umask: int | None = None,
-            workers: int = 1,
-            runtime_threads: int = 2,
-            loop: LoopImpl = 'auto',
-            loop_threads: int = 1,
-            max_requests: int | None = None,
-            max_requests_jitter: int = 0,
-            timeout_worker_healthcheck: float | None = 30.0,
-            http1: bool = True,
-            grpc: bool = False,
-            access_log: bool = True,
-            log_format: LogFormat = 'text',
-            h2_extended_connect: bool = True,
-            h2_max_concurrent_streams: int = 256,
-            limit_request_head_size: int | None = 1_048_576,
-            limit_request_line_size: int | None = 16_384,
-            limit_request_fields: int | None = 100,
-            limit_request_field_size: int | None = 32_768,
-            h2_max_header_list_size: int | None = 1_048_576,
-            h2_max_header_block_size: int | None = 1_048_576,
-            h2_max_inbound_frame_size: int = 65_536,
-            h2_initial_stream_window_size: int = 8_388_608,
-            h2_initial_connection_window_size: int = 8_388_608,
-            limit_request_body_size: int | None = 1_073_741_824,
-            request_policies: tuple[RequestPolicy, ...] = (),
-            limit_concurrency: int | None = None,
-            limit_connections: int | None = None,
-            timeout_handshake: float | None = 5.0,
-            timeout_graceful_shutdown: float = 30.0,
-            timeout_keep_alive: float | None = 120.0,
-            timeout_request_header: float | None = 10.0,
-            timeout_request_body_idle: float | None = 60.0,
-            timeout_h2_response_stall: float | None = 60.0,
-            timeout_h2_write: float | None = 60.0,
-            websocket_max_message_size: int | None = 16_777_216,
-            websocket_per_message_deflate: bool = True,
-            websocket_ping_interval: float | None = 60.0,
-            timeout_websocket_ping: float | None = 30.0,
-            proxy_headers: bool = False,
-            trusted_peers: str | Iterable[str] | None = ...,
-            forwarded_fields: str | Iterable[ForwardedField] | None = ...,
-            proxy_protocol: ProxyProtocolMode = 'off',
-            server_header: ServerHeaderMode = 'off',
-            date_header: bool = True,
-            response_headers: str | Iterable[str] | None = (),
-            host: str | None = None,
-            port: int | None = None,
-        ) -> None: ...
-
-    def __post_init__(self, host: str | None, port: int | None) -> None:
-        bind_was_explicit = self.bind is not _DEFAULT_BIND_SENTINEL
+    def __post_init__(self) -> None:
         for option in config_options():
             normalized = option.metadata.normalize(getattr(self, option.name))
             object.__setattr__(self, option.name, normalized)
-        convenience_bind = bind_from_convenience(host, port)
-        if convenience_bind is not None:
-            if bind_was_explicit:
-                raise ValueError(
-                    f'{option_name("bind")} cannot be combined with {option_name("host")} or {option_name("port")}'
-                )
-            object.__setattr__(self, 'bind', convenience_bind)
-        # Port 0 is no exception: listeners that ask for it share the one port
-        # the kernel assigns, so a repeated `host:0` is the same listener twice
-        # and the second bind fails with EADDRINUSE.
-        seen: set[BindSpec] = set()
-        for bind in self.bind:
-            spec = parse_bind_spec(bind)
-            if spec in seen:
-                raise ValueError(
-                    f'duplicate {option_name("bind")} entry: {bind!r}; each listener must be unique'
-                )
-            seen.add(spec)
         if self.reuse_port:
             if not hasattr(socket, 'SO_REUSEPORT'):
                 raise NotImplementedError(
@@ -2157,17 +2162,18 @@ class Config:
         # forwarding headers". Turning it on while nothing can be believed, or
         # while no peer can ever be trusted, is the same state as leaving it
         # off, described by a configuration that claims the opposite.
-        if self.proxy_headers:
-            if not self.forwarded_fields:
-                raise ValueError(
-                    f'{option_name("proxy_headers")} requires at least one {option_name("forwarded_fields")} entry '
-                    f'— turn off {option_name("proxy_headers")} to process no forwarding headers'
-                )
-            if not self.trusted_peers:
-                raise ValueError(
-                    f'{option_name("proxy_headers")} requires at least one {option_name("trusted_peers")} entry '
-                    f'— turn off {option_name("proxy_headers")} to trust no peer'
-                )
+        if self.proxy_headers and not self.forwarded_fields:
+            raise ValueError(
+                f'{option_name("proxy_headers")} requires at least one {option_name("forwarded_fields")} entry '
+                f'— turn off {option_name("proxy_headers")} to process no forwarding headers'
+            )
+        if not self.trusted_peers and (
+            self.proxy_headers or self.proxy_protocol != 'off'
+        ):
+            enabled = 'proxy_headers' if self.proxy_headers else 'proxy_protocol'
+            raise ValueError(
+                f'{option_name(enabled)} requires at least one {option_name("trusted_peers")} entry'
+            )
         if self.h2_initial_stream_window_size > self.h2_initial_connection_window_size:
             raise ValueError(
                 f'{option_name("h2_initial_stream_window_size")} '
@@ -2177,15 +2183,75 @@ class Config:
                 'a stream window cannot exceed its connection window'
             )
 
+    def with_tcp(self, *, host: str | None = None, port: int | None = None) -> Self:
+        """Return a copy with the host or port of a single TCP listener changed.
+
+        Omitted or `None` components keep their configured values. A port of
+        `0` asks the OS for an available port. Use `dataclasses.replace` with
+        `bind` to replace the entire listener set instead.
+
+        Args:
+            host: Hostname or IP address. IPv6 brackets are optional.
+            port: TCP port from 0 through 65535.
+
+        Raises:
+            TypeError: A component has the wrong type.
+            ValueError: A component is invalid or `bind` does not specify
+                exactly one TCP listener.
+
+        Examples:
+            >>> config = Config(bind='[::1]:8000')
+            >>> config.with_tcp(port=0).bind
+            ('[::1]:0',)
+        """
+        bind = _override_tcp(
+            self.bind, host=host, port=port, source='with_tcp()', bind_label='bind'
+        )
+        return replace(self, bind=bind)
+
+    @classmethod
+    def load(
+        cls,
+        path: str | os.PathLike[str] | None = None,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> Self:
+        """Resolve server settings as the CLI would without server flags.
+
+        Start from defaults, apply one optional TOML file, then apply `H2CORN_*`
+        overrides, including `H2CORN_UNSET`. Lists replace inherited lists.
+        Options that require each other may come from different sources.
+        This does not read command-line arguments, apply application-loading
+        variables (`H2CORN_FACTORY`, `H2CORN_APP_DIR`, `H2CORN_ENV_FILE`), or
+        load an application environment file.
+
+        Args:
+            path: TOML file to use instead of `H2CORN_CONFIG`. If neither is
+                specified, no file is read.
+            env: Environment to use instead of `os.environ`, including for
+                file selection. Pass `{}` to ignore the process environment.
+
+        Raises:
+            OSError: The selected file cannot be opened or read.
+            tomllib.TOMLDecodeError: The file is not valid TOML.
+            ValueError: A key is unknown, a value cannot be parsed, or
+                the resolved settings are invalid.
+
+        Examples:
+            >>> Config.load(env={'H2CORN_WORKERS': '2'}).workers
+            2
+        """
+        config, _ = resolve_config(cls, path, os.environ if env is None else env)
+        return config
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Self:
         """Build a [`Config`][h2corn.Config] from `H2CORN_*` environment variables.
 
-        Each field maps to `H2CORN_<FIELD_NAME>` (unset variables use defaults;
-        unknown `H2CORN_*` names raise `ValueError`; other names are ignored).
-        Raises `ValueError` if `H2CORN_BIND` is combined with `H2CORN_HOST`
-        or `H2CORN_PORT`.
-        Variables for CLI application loading and TOML selection are not applied here.
+        Set `H2CORN_<FIELD_NAME>` to override a default. Combining
+        `H2CORN_BIND` with `H2CORN_HOST` or `H2CORN_PORT` raises `ValueError`.
+        This method ignores variables outside `H2CORN_*` and those for CLI
+        application loading and TOML selection.
 
         Args:
             env: Environment mapping to read; defaults to `os.environ`.
@@ -2201,17 +2267,14 @@ class Config:
             >>> (config.bind, config.workers)
             (('127.0.0.1:9000',), 2)
         """
-        values, names = env_values(os.environ if env is None else env)
-        with config_source_names(names):
-            return cls(**values)
+        return _from_layer(cls, _env_values(os.environ if env is None else env))
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, object]) -> Self:
         """Build a [`Config`][h2corn.Config] from a plain mapping (e.g. parsed JSON or TOML).
 
-        Keys must be `Config` field names or `host`/`port`. String values use
-        the same parsing rules as environment variables; non-strings are passed
-        directly to [`Config`][h2corn.Config] validation.
+        Strings follow the environment variable parsing rules. Other values
+        go directly to [`Config`][h2corn.Config] validation.
 
         Args:
             data: Mapping of `Config` field names (or `host`/`port`) to values.
@@ -2227,29 +2290,8 @@ class Config:
             >>> (config.workers, config.access_log)
             (2, False)
         """
-        option_map = {option.name: option for option in config_options()}
-        if unknown := sorted(data.keys() - option_map.keys() - CONVENIENCE_KEYS):
-            raise ValueError(f'unknown config keys: {", ".join(unknown)}')
-
-        values: dict[str, Any] = {}
-        for key, value in data.items():
-            option = option_map.get(key)
-            if option is None:
-                continue
-            if isinstance(value, str):
-                values[option.name] = option.parse(value, key)
-            elif option.name == 'request_policies':
-                values[option.name] = _request_policies_from_mapping(value)
-            else:
-                values[option.name] = value
-        values |= {
-            key: parse_option_text(CONVENIENCE_PARSERS[key], raw, key)
-            if isinstance(raw, str)
-            else raw
-            for key in CONVENIENCE_KEYS & data.keys()
-            for raw in (data[key],)
-        }
-        return cls(**values)
+        values = _mapping_values(data)
+        return _from_layer(cls, ConfigLayer(values, {key: key for key in values}))
 
     @classmethod
     def from_toml(cls, path: str | os.PathLike[str]) -> Self:
@@ -2284,10 +2326,45 @@ class Config:
             config = Config.from_toml('h2corn.toml')
             ```
         """
+        return cls.from_mapping(_read_toml(path))
+
+
+_ConfigT = TypeVar('_ConfigT', bound=Config)
+
+
+def _from_layer(cls: type[_ConfigT], layer: ConfigLayer) -> _ConfigT:
+    effective = ConfigLayer()
+    effective.overlay(layer)
+    with config_source_names(effective.names):
+        return cls(**effective.values)
+
+
+def resolve_config(
+    cls: type[_ConfigT],
+    path: str | os.PathLike[str] | None,
+    env: Mapping[str, str],
+    *,
+    flags: ConfigLayer | None = None,
+    path_label: str = 'path',
+) -> tuple[_ConfigT, dict[str, str]]:
+    """Merge only supplied options; keep their labels for later native checks."""
+    effective = ConfigLayer()
+    if path is None and (raw := env.get(CONFIG_PATH_ENV_VAR)) is not None:
+        path_label = CONFIG_PATH_ENV_VAR
+        path = parse_option_text(parse_path, raw, path_label)
+    if path is not None:
         try:
-            path = parse_path(path)
-        except ValueError as exc:
-            raise ValueError(f'path: {exc}') from exc
-        with path.open('rb') as handle:
-            data = tomllib.load(handle)
-        return cls.from_mapping(data)
+            values = _mapping_values(_read_toml(path))
+        except (OSError, TypeError, ValueError, OverflowError) as exc:
+            if flags is None:
+                raise
+            raise ValueError(
+                f'{path_label}: could not load TOML configuration file {path}: {exc}'
+            ) from exc
+        names = {key: f'{path}: {key}' for key in values}
+        effective.overlay(ConfigLayer(values, names))
+    effective.overlay(_env_values(env))
+    if flags is not None:
+        effective.overlay(flags)
+    with config_source_names(effective.names):
+        return cls(**effective.values), effective.names

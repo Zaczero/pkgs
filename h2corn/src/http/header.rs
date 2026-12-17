@@ -124,7 +124,7 @@ pub(crate) struct ResponseHeaderScan {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ForwardedView<'a> {
-    pub(crate) client_host: Option<Cow<'a, str>>,
+    pub(crate) client: Option<(Cow<'a, str>, u16)>,
     pub(crate) proto: Option<Cow<'a, str>>,
     pub(crate) host: Option<(Cow<'a, str>, Option<u16>)>,
 }
@@ -186,15 +186,15 @@ impl<'a> ForwardedParameterValue<'a> {
         Cow::Owned(decoded)
     }
 
-    fn node(self) -> Result<Option<Cow<'a, str>>, ()> {
+    fn node(self) -> Result<Option<(Cow<'a, str>, u16)>, ()> {
         let quoted = matches!(&self, Self::Quoted(_));
         match self.decode() {
             Cow::Borrowed(value) => match parse_forwarded_node(value, quoted).ok_or(())? {
-                ForwardedNode::Usable(host) => Ok(Some(Cow::Borrowed(host))),
+                ForwardedNode::Usable(host, port) => Ok(Some((Cow::Borrowed(host), port))),
                 ForwardedNode::Opaque => Ok(None),
             },
             Cow::Owned(value) => match parse_forwarded_node(&value, quoted).ok_or(())? {
-                ForwardedNode::Usable(host) => Ok(Some(Cow::Owned(host.to_owned()))),
+                ForwardedNode::Usable(host, port) => Ok(Some((Cow::Owned(host.to_owned()), port))),
                 ForwardedNode::Opaque => Ok(None),
             },
         }
@@ -249,7 +249,7 @@ impl<'a> ForwardedDelimiterCursor<'a> {
 }
 
 enum ForwardedNode<'a> {
-    Usable(&'a str),
+    Usable(&'a str, u16),
     Opaque,
 }
 
@@ -909,49 +909,46 @@ fn forwarded_obfuscated(value: &str) -> bool {
     })
 }
 
-fn forwarded_port(value: &str) -> bool {
-    (!value.is_empty() && value.len() <= 5 && value.bytes().all(|byte| byte.is_ascii_digit()))
-        || forwarded_obfuscated(value)
+/// Keep syntactically valid node ports even when they cannot identify a TCP
+/// port: obfuscated values and five-digit numbers above 65535 mean unknown.
+fn forwarded_port(value: &str) -> Option<u16> {
+    if forwarded_obfuscated(value) {
+        return Some(0);
+    }
+    if value.len() > 5 {
+        return None;
+    }
+    let number = parse_pos::<u32, false>(value.as_bytes()).ok()?;
+    Some(u16::try_from(number).unwrap_or(0))
 }
 
 fn parse_forwarded_node(value: &str, quoted: bool) -> Option<ForwardedNode<'_>> {
-    if value.starts_with('[') {
+    if let Some(value) = value.strip_prefix('[') {
         if !quoted {
             return None;
         }
         let (host, rest) = value.split_once(']')?;
-        let host = host.strip_prefix('[')?;
-        if host.parse::<std::net::Ipv6Addr>().is_err() {
-            return None;
-        }
-        if !rest.is_empty() && !rest.strip_prefix(':').is_some_and(forwarded_port) {
-            return None;
-        }
-        return Some(ForwardedNode::Usable(host));
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if rest.is_empty() {
+            0
+        } else {
+            forwarded_port(rest.strip_prefix(':')?)?
+        };
+        return Some(ForwardedNode::Usable(host, port));
     }
-    if value.contains(':') {
+    let (host, port) = if let Some((host, port)) = value.split_once(':') {
         if !quoted {
             return None;
         }
-        let (host, port) = value.rsplit_once(':')?;
-        if !forwarded_port(port) {
-            return None;
-        }
-        if host.eq_ignore_ascii_case("unknown") || forwarded_obfuscated(host) {
-            return Some(ForwardedNode::Opaque);
-        }
-        if host.parse::<std::net::Ipv4Addr>().is_err() {
-            return None;
-        }
-        return Some(ForwardedNode::Usable(host));
-    }
-    if value.eq_ignore_ascii_case("unknown") || forwarded_obfuscated(value) {
+        (host, forwarded_port(port)?)
+    } else {
+        (value, 0)
+    };
+    if host.eq_ignore_ascii_case("unknown") || forwarded_obfuscated(host) {
         return Some(ForwardedNode::Opaque);
     }
-    if value.parse::<std::net::Ipv4Addr>().is_ok() {
-        return Some(ForwardedNode::Usable(value));
-    }
-    None
+    host.parse::<std::net::Ipv4Addr>().ok()?;
+    Some(ForwardedNode::Usable(host, port))
 }
 
 const fn forwarded_reg_name(value: &str) -> bool {
@@ -1047,7 +1044,7 @@ fn parse_forwarded_authority(value: &str) -> Option<(&str, Option<u16>)> {
 }
 
 fn parse_forwarded_element(element: &str) -> Option<ForwardedView<'_>> {
-    let mut client_host = None;
+    let mut client = None;
     let mut proto = None;
     let mut host = None;
     let mut recognized_names = ForwardedParameterNames::empty();
@@ -1089,7 +1086,7 @@ fn parse_forwarded_element(element: &str) -> Option<ForwardedView<'_>> {
             recognized_names.insert(recognized_name);
         }
         if recognized_name == ForwardedParameterNames::FOR {
-            client_host = parameter.node().ok()?;
+            client = parameter.node().ok()?;
         } else if recognized_name == ForwardedParameterNames::PROTO {
             proto = Some(parameter.decode());
             if !request_scheme_is_valid(proto.as_ref()?.as_bytes()) {
@@ -1113,7 +1110,7 @@ fn parse_forwarded_element(element: &str) -> Option<ForwardedView<'_>> {
     }
 
     Some(ForwardedView {
-        client_host,
+        client,
         proto,
         host,
     })
@@ -1123,7 +1120,7 @@ fn parse_forwarded_element(element: &str) -> Option<ForwardedView<'_>> {
 ///
 /// `proto` and `host` describe the hop that handed us the request, so they come
 /// from the last element alone. `for` identifies the *client*, so it is walked
-/// back through hops matching `--forwarded-allow-ips` exactly as
+/// back through hops matching `--trusted-peers` exactly as
 /// `parse_x_forwarded_for_value` walks `X-Forwarded-For` — taking the last
 /// element's `for` would report the nearest proxy instead of the client
 /// whenever more than one trusted hop is in front.
@@ -1140,19 +1137,14 @@ pub(crate) fn parse_forwarded_value<'a>(
         if element.is_empty() {
             continue;
         }
-        let parsed = parse_forwarded_element(element)?;
         let ForwardedView {
-            client_host,
+            client,
             proto,
             host,
-        } = parsed;
-        if let Some(host) = client_host {
-            if trusted_host_matches(&config.proxy.trusted_peers, &host) {
-                if selected.is_none() {
-                    selected = Some(host);
-                }
-            } else {
-                selected = Some(host);
+        } = parse_forwarded_element(element)?;
+        if let Some((host, port)) = client {
+            if selected.is_none() || !trusted_host_matches(&config.proxy.trusted_peers, &host) {
+                selected = Some((host, port));
             }
         } else {
             selected = None;
@@ -1161,7 +1153,7 @@ pub(crate) fn parse_forwarded_value<'a>(
     }
     let (proto, host) = nearest?;
     Some(ForwardedView {
-        client_host: selected,
+        client: selected,
         proto,
         host,
     })
@@ -1170,21 +1162,19 @@ pub(crate) fn parse_forwarded_value<'a>(
 pub(crate) fn parse_x_forwarded_for_value<'a>(
     value: &'a str,
     config: &ServerConfig,
-) -> Option<&'a str> {
-    let mut furthest_host = None;
-
-    for host in value.rsplit(',').map(normalize_forwarded_value) {
-        if host.is_empty() {
+) -> Option<(Cow<'a, str>, u16)> {
+    let mut selected = None;
+    for value in value.rsplit(',').map(normalize_forwarded_value) {
+        if value.is_empty() {
             continue;
         }
-        let (normalized, _) = parse_host_port(host)?;
-        furthest_host = Some(normalized);
-        if !trusted_host_matches(&config.proxy.trusted_peers, normalized) {
-            return Some(normalized);
+        let (host, port) = parse_host_port(value)?;
+        selected = Some((Cow::Borrowed(host), port.unwrap_or(0)));
+        if !trusted_host_matches(&config.proxy.trusted_peers, host) {
+            break;
         }
     }
-
-    furthest_host
+    selected
 }
 
 pub(crate) fn normalize_scheme(scheme: &str) -> Cow<'_, str> {
@@ -1433,7 +1423,7 @@ mod tests {
 
         assert_eq!(
             parse_x_forwarded_for_value("203.0.113.10, 198.51.100.7", &config),
-            Some("198.51.100.7"),
+            Some(("198.51.100.7".into(), 0)),
         );
     }
 
@@ -1464,7 +1454,7 @@ mod tests {
             &config,
         )
         .expect("quoted delimiters and pairs are valid");
-        assert_eq!(parsed.client_host.as_deref(), Some("203.0.113.10"));
+        assert_eq!(parsed.client, Some(("203.0.113.10".into(), 0)));
         assert_eq!(parsed.proto.as_deref(), Some("https"));
         assert_eq!(
             parsed
@@ -1586,6 +1576,16 @@ mod tests {
     fn forwarded_parser_accepts_valid_nodes_and_authorities(#[case] value: &str) {
         let config = test_fixtures::server_config_parts();
         assert!(parse_forwarded_value(value, &config).is_some(), "{value:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::obfuscated(r#"for="203.0.113.10:_hidden""#, 0)]
+    #[case::out_of_range(r#"for="203.0.113.10:99999""#, 0)]
+    #[case::escaped(r#"for="203.0.113.10\:65535""#, u16::MAX)]
+    fn forwarded_client_port(#[case] value: &str, #[case] port: u16) {
+        let config = test_fixtures::server_config_parts();
+        let parsed = parse_forwarded_value(value, &config).expect("valid node");
+        assert_eq!(parsed.client, Some(("203.0.113.10".into(), port)));
     }
 
     #[rstest::rstest]

@@ -45,7 +45,9 @@ async def test_byte_span_sequence_crosses_flow_control_windows():
         })
         await send({'type': _SPAN, 'body': data, 'offset': len(data), 'count': 0})
 
-    async with running_server(app, Config(port=0, lifespan='off')) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
         port = server_port(server)
         status, _, body, _ = await http1_request(
             port=port, request=b'GET / HTTP/1.1\r\nHost: a\r\n\r\n'
@@ -71,7 +73,9 @@ async def test_byte_span_validation_precedes_admission():
                 await send(valid | fields)
         await send(valid)
 
-    async with running_server(app, Config(port=0, lifespan='off')) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
         assert await h2_request(port=server_port(server)) == (200, b'bc')
 
 
@@ -104,7 +108,9 @@ async def test_byte_span_charges_owner_and_releases_on_disconnect():
         cancelled.set()
         await send({'type': 'http.response.body', 'body': b''})
 
-    async with running_server(app, Config(port=0, lifespan='off')) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
         _, writer, conn, authority = await open_h2_connection(
             port=server_port(server), initial_window_size=0
         )

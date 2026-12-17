@@ -377,7 +377,7 @@ async def serve(args: argparse.Namespace) -> None:
                 certfile=args.cert / 'cert.pem' if args.cert else None,
                 keyfile=args.cert / 'key.pem' if args.cert else None,
             )
-            host = Server(lambda: connect_app(work), config, factory=True)
+            host = Server(factory=lambda: connect_app(work), config=config)
             task = asyncio.create_task(host.serve())
             await host.wait_started()
             write_json(args.receipt, {**worker_identity(), 'port': port})

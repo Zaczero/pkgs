@@ -4,7 +4,7 @@ description: Host Connect, native gRPC, and gRPC-Web ASGI applications on h2corn
 
 # gRPC and Connect
 
-h2corn serves the HTTP/2 and HTTP/1.1 transport for ASGI RPC frameworks such as [Connect Python](https://pypi.org/project/connectrpc/) (Connect, native gRPC, and gRPC-Web); the ASGI application owns service routing, codecs, and RPC status handling.
+[Connect Python](https://pypi.org/project/connectrpc/) supports Connect, native gRPC, and gRPC-Web. h2corn handles HTTP/2 and HTTP/1.1; the ASGI application handles routing, codecs, and RPC status.
 
 ## Setup
 
@@ -27,15 +27,15 @@ then serve it directly or mount it inside Starlette or FastAPI.
 
 ## Native gRPC admission
 
-Native gRPC (`application/grpc` and `application/grpc+<subtype>`) is opt-in via [`--grpc`](../configuration.md#option-grpc) (or `Config(grpc=True)`):
+Enable native gRPC (`application/grpc` and `application/grpc+<subtype>`) with [`--grpc`](../configuration.md#option-grpc) or `Config(grpc=True)`:
 
 ```bash title="template"
 h2corn myservice.asgi:app --grpc
 ```
 
-When disabled, native gRPC requests receive `415 Unsupported Media Type` before ASGI dispatch even if a `RequestPolicy` matches. Connect and gRPC-Web use ordinary HTTP media types and work without `--grpc`.
+Without `--grpc`, h2corn rejects native gRPC with `415 Unsupported Media Type` before ASGI dispatch. A matching `RequestPolicy` cannot override this. Connect and gRPC-Web work without the flag.
 
-`--grpc` controls protocol admission, not authentication; isolate internal RPC endpoints with a dedicated listener and network policy.
+`--grpc` does not authenticate clients. Isolate internal RPC endpoints with a dedicated listener and network policy.
 
 ## Example service
 
@@ -49,6 +49,8 @@ For [Connect WebSocket streaming](https://connectrpc.com/docs/protocol/#websocke
 
 ## Request policies and deadlines
 
-With `grpc=True`, unmatched native gRPC requests are exempt from global request-body size and body-idle limits, while [`timeout_h2_response_stall`](../configuration.md#option-timeout_h2_response_stall) and [`timeout_h2_write`](../configuration.md#option-timeout_h2_write) stay active.
+With `grpc=True` and no matching policy, native gRPC streams have no request body size or body idle limit. The HTTP/2 timers for [`timeout_h2_response_stall`](../configuration.md#option-timeout_h2_response_stall) and [`timeout_h2_write`](../configuration.md#option-timeout_h2_write) still apply. Connect and gRPC-Web use the global limits.
 
-Add [`RequestPolicy`](../api/config.md#h2corn.RequestPolicy) rules via [`request_policies`](../configuration.md#option-request_policies) to override `limit_request_body_size`, `timeout_request_body_idle`, or `timeout_h2_response_stall` per exact path or `/*` subtree (omit a limit or use `None` in Python to inherit the global `Config` value; `"none"` or `0` disables the limit or timer). Connect and gRPC-Web use global limits unless a rule matches. Note that [`timeout_request_body_idle`](../configuration.md#option-timeout_request_body_idle) bounds gaps between body frames, not total RPC duration; see [`limit_request_body_size`](../configuration.md#option-limit_request_body_size) for the global cap.
+To override these defaults, add a [`RequestPolicy`](../api/config.md#h2corn.RequestPolicy) to [`request_policies`](../configuration.md#option-request_policies) for an exact path or a `/*` subtree. A rule can set [`limit_request_body_size`](../configuration.md#option-limit_request_body_size), [`timeout_request_body_idle`](../configuration.md#option-timeout_request_body_idle), and `timeout_h2_response_stall`.
+
+**A matching rule inherits global `Config` values for omitted fields**, including fields set to `None` in Python. For native gRPC, setting only the stall timeout can therefore reintroduce both request body limits. Use `"none"` or `0` to disable a limit or timer. The body idle timeout bounds gaps between frames, not total RPC duration.

@@ -96,6 +96,10 @@ def set_format(value: LogFormat) -> None:
     _format = value
 
 
+class ReportedError(RuntimeError):
+    """A failure already logged at its source, catchable by Python callers."""
+
+
 @contextmanager
 def exit_on_error(
     event: Event, template: str, /, **fields: object
@@ -103,6 +107,8 @@ def exit_on_error(
     """Report an uncaught process-entrypoint failure without a second traceback."""
     try:
         yield
+    except ReportedError:
+        raise SystemExit(1) from None
     except Exception as error:
         event.log(
             template,

@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _rendered_configuration() -> dict[str, _Anchors]:
     from h2corn._cli import build_parser
-    from h2corn._config import Config, config_options
+    from h2corn._config import config_options
 
     options = config_options()
     option_names = {option.name for option in options}
@@ -42,7 +42,7 @@ def _rendered_configuration() -> dict[str, _Anchors]:
         )
         for option in options
     )
-    for action in build_parser(Config(), None)._actions:
+    for action in build_parser()._actions:
         if action.dest in option_names or not action.option_strings:
             continue
         parts.append(

@@ -13,7 +13,7 @@ hide:
 
 # The fastest ASGI server for Python
 
-Built in Rust. Ready for HTTP/2, HTTP/1.1, WebSockets, direct TLS, and gRPC.
+HTTP/2, HTTP/1.1, WebSockets, direct TLS, and gRPC. Built in Rust.
 
 [Get started](installation.md){ .md-button .md-button--primary }
 [User guide](guide/index.md){ .md-button }
@@ -33,11 +33,12 @@ hello.py:6:8
 ```
 
 ```bash
-h2corn hello:app
+uv run --with fastapi h2corn hello:app
+# In another terminal:
 curl --http2-prior-knowledge http://127.0.0.1:8000/
 ```
 
-Any ASGI 3 application runs unchanged; cleartext HTTP/2 and HTTP/1.1 share the listener.
+HTTP/1.1 and cleartext HTTP/2 share a listener. [Switching servers?](migrating.md)
 
 </div>
 </div>
@@ -48,8 +49,8 @@ Any ASGI 3 application runs unchanged; cleartext HTTP/2 and HTTP/1.1 share the l
 
     ---
 
-    HTTP framing, TLS, and stream multiplexing run in Rust. Connect, native
-    gRPC, and gRPC-Web applications use the same ASGI boundary.
+    Rust handles HTTP framing, TLS, and stream multiplexing. Serve Connect,
+    native gRPC, and gRPC-Web apps through ASGI.
 
     [:octicons-arrow-right-24: ASGI surface](asgi.md) ·
     [gRPC and Connect](guide/grpc.md)
@@ -58,8 +59,8 @@ Any ASGI 3 application runs unchanged; cleartext HTTP/2 and HTTP/1.1 share the l
 
     ---
 
-    Use a private `h2c` upstream behind a reverse proxy or terminate TLS
-    directly in h2corn. HTTP/1.1 shares the same listener by default.
+    Terminate TLS in h2corn or at a reverse proxy with a private `h2c`
+    connection to h2corn.
 
     [:octicons-arrow-right-24: Behind a reverse proxy](guide/proxy.md) ·
     [Direct TLS](guide/tls.md)
@@ -106,22 +107,22 @@ Serving the same [Starlette](https://www.starlette.io/) application on one worke
 <nav class="docs-map" aria-label="Documentation starting points">
   <a href="quickstart/">
     <strong>Quickstart</strong>
-    <span>Serve your first application.</span>
-    <small>Run an app, try HTTP/2, and reload on change</small>
+    <span>Run a FastAPI app.</span>
+    <small>Test HTTP/2 and reload on file changes</small>
   </a>
   <a href="migrating/">
     <strong>Migrating</strong>
-    <span>Coming from Uvicorn, Hypercorn, or Gunicorn?</span>
+    <span>Switch from Uvicorn, Hypercorn, or Gunicorn.</span>
     <small>Equivalent commands, proxy trust, and timeouts</small>
   </a>
   <a href="configuration/">
     <strong>Configuration</strong>
-    <span>Look up a flag or setting.</span>
+    <span>Configure listeners, workers, and limits.</span>
     <small>Every option in CLI, environment, and TOML form</small>
   </a>
   <a href="guide/proxy/">
     <strong>Deployment</strong>
-    <span>Put h2corn in production.</span>
+    <span>Route HTTP and WebSocket traffic.</span>
     <small>Reverse proxies, direct TLS, and operations</small>
   </a>
 </nav>

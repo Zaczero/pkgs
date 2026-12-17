@@ -94,9 +94,9 @@ plugins:
       minify_js: false
       htmlmin_opts:
         remove_comments: true
-        remove_empty_space: true
       cache_safe: true
   - mkdocstrings:
+      custom_templates: ../tools/docs/mkdocstrings
       default_handler: python
       handlers:
         python:
@@ -111,8 +111,9 @@ plugins:
             show_symbol_type_toc: true
             show_signature_annotations: true
             separate_signature: true
+            overloads_only: true
             signature_crossrefs: true
-            line_length: 80
+            line_length: 72
             merge_init_into_class: true
             members_order: source
             show_if_no_docstring: true

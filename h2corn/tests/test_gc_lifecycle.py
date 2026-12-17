@@ -121,7 +121,7 @@ def test_retained_drain_wait_does_not_keep_closed_loop_alive(startup_fails):
         await send({'type': 'lifespan.shutdown.complete'})
 
     async def serve_once():
-        server = running_server(app, Config(port=0, lifespan='on'))
+        server = running_server(app, Config(bind='127.0.0.1:0', lifespan='on'))
         if startup_fails:
             with pytest.raises(RuntimeError, match='rollback'):
                 async with server:

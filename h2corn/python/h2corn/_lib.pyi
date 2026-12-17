@@ -99,6 +99,7 @@ def serve_fds(
     *,
     worker_max_requests: int | None = None,
     drain_trigger: Callable[[BaseException | None], None] | None = None,
+    pending_trigger: Callable[[BaseException | None], None] | None = None,
 ) -> Awaitable[None]:
     """Adopt listener file descriptors and run one worker until shutdown.
 
@@ -121,6 +122,7 @@ def serve_fds(
         quiesce_fd: Descriptor signalling quiesce; borrowed and duplicated on Unix.
         worker_max_requests: Retirement budget including per-worker jitter.
         drain_trigger: Called after requests release, before secondary lifespan shutdown.
+        pending_trigger: Called with a serving failure or `None` for zero-grace cleanup still pending.
 
     Returns:
         Completes when the worker has stopped serving.

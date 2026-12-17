@@ -6,20 +6,20 @@ import re
 import sys
 import threading
 import warnings
-from contextlib import contextmanager, suppress
+from collections.abc import Coroutine  # ruff: ignore[typing-only-standard-library-import] - Public wait_closed() annotations resolve at runtime.
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast, overload
+from typing import TYPE_CHECKING, cast, overload
 
-from h2corn._cli import ImportSettings, run_cli
-from h2corn._config import Config, config_options, option_name
+from h2corn._cli import run_cli
+from h2corn._config import Config, ImportSettings, config_options, option_name
 from h2corn._lifespan import (
+    Factory,
     LifespanStartupError,
     PreparedApplication,
-    await_with_timeout,
-    cancel_task,
-    startup_timeout_message,
+    StartupStopped,
 )
 from h2corn._log import Event, exit_on_error
 from h2corn._socket import (
@@ -30,25 +30,26 @@ from h2corn._socket import (
     nonblocking_pipe,
 )
 from h2corn._systemd import notify_ready, notify_stopping
+from h2corn.types import Application, ApplicationFactory  # ruff: ignore[typing-only-first-party-import] - Public signatures support get_type_hints().
 
 if TYPE_CHECKING:
     from collections.abc import (
         Awaitable,
         Callable,
-        Coroutine,
         Generator,
         Iterable,
         Sequence,
     )
+    from contextlib import AbstractContextManager
 
     from h2corn._lib import _PreparedConfig
-    from h2corn.types import Application, ApplicationFactory
+    from h2corn.types import LoopImpl
 
 
 _ENV_KEY_PATTERN = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
 
 
-def event_loop_factory(loop: str) -> Callable[[], asyncio.AbstractEventLoop]:
+def event_loop_factory(loop: LoopImpl) -> Callable[[], asyncio.AbstractEventLoop]:
     """Return a worker-loop constructor that registers its loop as current."""
     import importlib
     import importlib.util
@@ -98,26 +99,34 @@ def _run_loop_thread(  # pyright: ignore[reportUnusedFunction] - Called by Rust.
         asyncio.set_event_loop(loop)
         return loop
 
+    with _owned_runner(create_current_loop) as runner:
+        run(runner.get_loop())
+
+
+@contextmanager
+def _owned_runner(
+    create_loop: Callable[[], asyncio.AbstractEventLoop],
+) -> Generator[asyncio.Runner, None, None]:
     try:
-        with asyncio.Runner(loop_factory=create_current_loop) as runner:
-            run(runner.get_loop())
+        with asyncio.Runner(loop_factory=create_loop) as runner:
+            try:
+                yield runner
+            finally:
+                # Runner closes async generators and the default executor via
+                # new tasks. Application admission stops before loop teardown.
+                runner.get_loop().set_task_factory(None)
     finally:
         asyncio.set_event_loop(None)
 
 
-@contextmanager
-def event_loop_runner(loop: str) -> Generator[asyncio.Runner, None, None]:
+def event_loop_runner(loop: LoopImpl) -> AbstractContextManager[asyncio.Runner]:
     """Run on a new current loop and leave no current loop behind.
 
     This matches `asyncio.run`, which also clears the current loop on exit.
     Reading the previous loop first would call `asyncio.get_event_loop()`,
     which on Python 3.12 and 3.13 creates and leaks a loop in a fresh process.
     """
-    try:
-        with asyncio.Runner(loop_factory=event_loop_factory(loop)) as runner:
-            yield runner
-    finally:
-        asyncio.set_event_loop(None)
+    return _owned_runner(event_loop_factory(loop))
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,7 +181,7 @@ def load_tls_material(config: Config) -> TlsMaterial | None:
 
 
 @contextmanager
-def _pidfile(config: Config):
+def _pidfile(config: Config) -> Generator[int | None, None, None]:
     """Open the pidfile and yield its descriptor (or `None` when unset).
 
     The open fd is part of the supervisor's child-discard set: workers must
@@ -220,7 +229,7 @@ def _pidfile(config: Config):
 
 
 @contextmanager
-def _process_umask(config: Config):
+def _process_umask(config: Config) -> Generator[None, None, None]:
     if config.umask is None:
         yield
         return
@@ -371,7 +380,8 @@ class _ServeGeneration:
     loop: asyncio.AbstractEventLoop
     shutdown: asyncio.Future[_ShutdownKind]
     returned: asyncio.Future[None]
-    released: asyncio.Task[None]
+    # Attached after claiming the generation, before `returned` can settle.
+    released: asyncio.Task[None] = field(init=False, repr=False)
     closed_waiters: set[asyncio.Future[None]] = field(
         default_factory=set[asyncio.Future[None]]
     )
@@ -379,36 +389,54 @@ class _ServeGeneration:
     first_error: BaseException | None = None
 
 
+def _server_config(config: object) -> Config:
+    if config is not None and not isinstance(config, Config):
+        raise TypeError(f'config must be a Config or None, got {type(config).__name__}')
+    return Config() if config is None else config
+
+
+def _source(
+    app: Application | None, factory: ApplicationFactory | None
+) -> Application | Factory:
+    if (app is None) == (factory is None):
+        raise TypeError('pass exactly one of app or factory')
+    if factory is not None:
+        if not callable(factory):
+            raise TypeError(
+                'factory must be callable; use run() for module:app imports'
+            )
+        return Factory(factory)
+    if not callable(app):
+        raise TypeError('app must be callable; use run() for module:app imports')
+    return app
+
+
 class Server:
     """In-process, single-worker ASGI server.
 
-    Embed `h2corn` inside an existing event loop (for example, a test harness
-    or custom process manager). For standalone deployments, prefer
-    [`serve`][h2corn.serve], which runs the multi-worker supervisor.
+    Use an existing event loop, for example in tests or a custom process
+    manager. For standalone deployments, prefer [`run`][h2corn.run].
 
     `workers` must be 1. Supervisor-only options (`max_requests`,
     `max_requests_jitter`, `timeout_worker_healthcheck`) are ignored with a
     warning.
 
     Args:
-        app: An ASGI 3 application callable, or a synchronous zero-argument
-            constructor when `factory=True`.
+        app: An ASGI 3 callable shared by the request loops. Pass either
+            `app` or `factory`, never both. Use [`run`][h2corn.run] for imports.
         config: Server configuration; defaults to `Config()`.
-        factory: Call `app` with no arguments to create an application for each
-            request loop each time the server starts. Without this flag,
-            request loops share the same application object.
+        factory: Synchronous zero-argument constructor called on each request
+            loop each time the server starts, e.g. `Server(factory=create_app)`.
 
     Raises:
-        TypeError: If `config` is neither `None` nor a [`Config`][h2corn.Config]
-            instance.
+        TypeError: Unless exactly one callable is supplied, or if `config`
+            is neither `None` nor a [`Config`][h2corn.Config] instance.
 
     Examples:
-        With `asyncio`, `Config`, and your ASGI application `app` already
-        available, run this fragment inside a coroutine. For a complete
-        example, see [Embedding](../guide/embedding.md#inside-an-asyncio-app).
+        Inside a coroutine (full example: [Embedding](../guide/embedding.md#inside-an-asyncio-app)):
 
         ```python
-        server = Server(app, Config(bind=('127.0.0.1:0',)))
+        server = Server(app, Config(bind='127.0.0.1:0'))
         serving = asyncio.create_task(server.serve())
         await server.wait_started()
         print(server.addresses)
@@ -417,58 +445,42 @@ class Server:
         ```
     """
 
-    app: Application | ApplicationFactory
     config: Config
-    factory: bool
+
+    @overload
+    def __init__(self, app: Application, config: Config | None = None) -> None: ...
 
     @overload
     def __init__(
-        self,
-        app: Application,
-        config: Config | None = None,
-        *,
-        factory: Literal[False] = False,
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self,
-        app: ApplicationFactory,
-        config: Config | None = None,
-        *,
-        factory: Literal[True],
-    ) -> None: ...
-
-    @overload
-    def __init__(
-        self,
-        app: Application | ApplicationFactory,
-        config: Config | None = None,
-        *,
-        factory: bool,
+        self, *, factory: ApplicationFactory, config: Config | None = None
     ) -> None: ...
 
     def __init__(
         self,
-        app: Application | ApplicationFactory,
+        app: Application | None = None,
         config: Config | None = None,
         *,
-        factory: bool = False,
+        factory: ApplicationFactory | None = None,
     ) -> None:
-        if config is None:
-            config = Config()
-        elif not isinstance(config, Config):  # pyright: ignore[reportUnnecessaryIsInstance] - Runtime guard for untyped callers.
-            raise TypeError(
-                f'config must be a Config or None, got {type(config).__name__}'
-            )
-        self.app = app
-        self.factory = factory
-        self.config = config
-        self._state_lock = threading.Lock()
+        self._source = _source(app, factory)
+        self.config = _server_config(config)
+        # Shutdown publishes to the loop while holding this lock. A scheduling
+        # hook can inspect the already committed state on the same thread.
+        self._state_lock = threading.RLock()
         self._generation: _ServeGeneration | None = None
         self._addresses: tuple[str, ...] = ()
         self._readiness = _Readiness.IDLE
         self._started_waiters: list[asyncio.Future[None]] = []
+
+    @property
+    def app(self) -> Application | None:
+        """The shared application, or `None` when a factory owns construction."""
+        return None if isinstance(self._source, Factory) else self._source
+
+    @property
+    def factory(self) -> ApplicationFactory | None:
+        """The per-loop constructor, or `None` for a shared application."""
+        return self._source.create if isinstance(self._source, Factory) else None
 
     def _fail_started(self, error: BaseException) -> None:
         """Fail current readiness waiters without retaining a generation's error.
@@ -497,10 +509,9 @@ class Server:
     async def wait_started(self) -> None:
         """Wait until listeners are bound, lifespan startup has finished, and the server is accepting connections.
 
-        Returns immediately if the server is already ready. A startup failure
-        reaches calls already waiting. Once the failed start has cleaned up,
-        new calls wait for the next start. You can wait from another thread's
-        event loop.
+        Returns immediately if the server is accepting connections. If startup
+        fails, pending calls raise the startup error. After cleanup, new calls
+        wait for the next start. You can await this from another thread's loop.
 
         Raises:
             RuntimeError: If the server is already shutting down, or if
@@ -509,21 +520,20 @@ class Server:
                 TLS, or running lifespan startup.
 
         Examples:
-            Inside a coroutine with an existing `server` and `asyncio` imported:
+            Inside a coroutine:
 
             ```python
             serving = asyncio.create_task(server.serve())
             await server.wait_started()
             ```
         """
-        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         with self._state_lock:
             if self._readiness is _Readiness.SERVING:
                 return
             if self._readiness is _Readiness.STOPPING:
                 # Do not queue waiters for a future lifecycle while stopping.
                 raise RuntimeError('the server is shutting down')
-            waiter = loop.create_future()
             self._started_waiters.append(waiter)
         # This waiter belongs to this call alone, so cancelling it affects
         # nobody else — and awaiting it directly is what lets a caller who
@@ -532,7 +542,7 @@ class Server:
         await waiter
 
     def wait_closed(self) -> Coroutine[None, None, None]:
-        """Wait for the current serve generation to release its resources.
+        """Wait for cleanup from the current `serve()` call to finish.
 
         Returns immediately when idle. May be awaited on another event loop.
         Cancelling the wait does not stop cleanup; errors belong to `serve()`.
@@ -542,11 +552,12 @@ class Server:
         return self._wait_released(generation)
 
     async def _wait_released(self, generation: _ServeGeneration | None) -> None:
-        loop = asyncio.get_running_loop()
+        if generation is None:
+            return
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         with self._state_lock:
-            if generation is None or self._generation is not generation:
+            if self._generation is not generation:
                 return
-            waiter = loop.create_future()
             generation.closed_waiters.add(waiter)
         try:
             await waiter
@@ -574,10 +585,10 @@ class Server:
         """Resolved listener addresses in `Config.bind` string form.
 
         Empty until [`serve()`][h2corn.Server.serve] has bound the listeners.
-        Carries the kernel-assigned port when bound to port `0`.
+        For port `0`, the addresses include the port assigned by the OS.
 
         Examples:
-            Inside a coroutine with an existing `server` and `asyncio` imported:
+            Inside a coroutine:
 
             ```python
             serving = asyncio.create_task(server.serve())
@@ -592,14 +603,16 @@ class Server:
 
     def shutdown(self) -> None:
         """
-        Initiate a graceful shutdown of an in-flight `serve()` call.
+        Request graceful shutdown of the active `serve()` call.
 
         Safe to call from any thread or coroutine. Calling it while idle
-        has no effect on the next `serve()` call. Native acceptance stops
-        immediately and cooperative tasks receive up to
-        `Config.timeout_graceful_shutdown` seconds to finish. Arbitrary
-        synchronous Python code cannot be preempted in-process; use supervised
-        workers when a hard kill bound is required.
+        has no effect on the next `serve()` call. The server stops accepting connections
+        immediately and gives cooperative tasks up to
+        `Config.timeout_graceful_shutdown` seconds to finish. With zero grace,
+        h2corn checks for unfinished requests after the callbacks queued by
+        cancellation, without waiting for another turn of the event loop.
+        Synchronous Python code cannot be preempted in-process; use
+        supervised workers when a hard kill bound is required.
         """
         self._request_shutdown(_ShutdownKind.STOP)
 
@@ -642,7 +655,9 @@ class Server:
                     failure.__cause__ = lifespan_error.__cause__
                     lifespan_error = failure
                 generation.first_error = lifespan_error
-            if previous is _Readiness.IDLE:
+            # Only the first request owns the stop kind and the pipe. A loop
+            # hook reentering shutdown must not schedule itself recursively.
+            if previous in {_Readiness.IDLE, _Readiness.STOPPING}:
                 return None
             self._readiness = _Readiness.STOPPING
             startup_error = generation.first_error
@@ -733,24 +748,20 @@ class Server:
     async def _await_generation(self, generation: _ServeGeneration) -> None:
         """Wait on the public boundary, absorbing cancellation into shutdown."""
         cancellation: asyncio.CancelledError | None = None
-        while True:
+        # Observe rather than shield: a cancelled shield can report the
+        # later drain error to the loop even though we consume it here.
+        while not generation.returned.done():
             try:
-                await asyncio.shield(generation.returned)
-                break
+                await asyncio.wait((generation.returned,))
             except asyncio.CancelledError as exc:
-                if generation.returned.done():
-                    break
                 if cancellation is None:
                     cancellation = exc
-                    self._request_shutdown(_ShutdownKind.STOP)
-                continue
-            except BaseException:
-                if cancellation is not None:
-                    raise cancellation from None
-                raise
+                    if not generation.returned.done():
+                        self._request_shutdown(_ShutdownKind.STOP)
         if cancellation is not None:
+            generation.returned.exception()
             raise cancellation
-        await generation.returned
+        generation.returned.result()
 
     def _claim_generation(
         self,
@@ -758,6 +769,9 @@ class Server:
     ) -> _ServeGeneration:
         """Publish a generation before any binding or lifespan work begins."""
         loop = asyncio.get_running_loop()
+        generation = _ServeGeneration(
+            loop=loop, shutdown=loop.create_future(), returned=loop.create_future()
+        )
         with self._state_lock:
             existing = self._generation
             if existing is not None:
@@ -767,42 +781,32 @@ class Server:
                     )
                 raise RuntimeError('this Server already has an active serve() call')
 
-            shutdown = loop.create_future()
-            returned = loop.create_future()
-            published: asyncio.Future[_ServeGeneration] = loop.create_future()
-
-            async def _lifecycle() -> None:
-                generation = await published
-                error: BaseException | None = None
-                try:
-                    await body(generation)
-                except BaseException as exc:
-                    error = exc
-                    raise
-                finally:
-                    self._finish_returned(generation, error)
-                    self._fail_started(
-                        RuntimeError('the server stopped before it started serving')
-                        if error is None
-                        else error,
-                    )
-
-            released = loop.create_task(_lifecycle())
-            generation = _ServeGeneration(
-                loop=loop,
-                shutdown=shutdown,
-                returned=returned,
-                released=released,
-            )
-            released.add_done_callback(
-                lambda task: self._clear_generation(generation, task)
-            )
+            # Claim before scheduling: even a synchronous hook must see the
+            # active generation and a shutdown must never lose to STARTING.
             self._generation = generation
-            # Publication is one transaction: a cross-thread shutdown must
-            # observe STARTING with the generation it is stopping, never a
-            # later write that resurrects readiness after STOPPING.
             self._readiness = _Readiness.STARTING
-            published.set_result(generation)
+
+        async def _lifecycle() -> None:
+            error: BaseException | None = None
+            try:
+                await body(generation)
+            except BaseException as exc:
+                error = exc
+                raise
+            finally:
+                self._finish_returned(generation, error)
+                self._fail_started(
+                    RuntimeError('the server stopped before it started serving')
+                    if error is None
+                    else error,
+                )
+
+        # The private owner cannot be refused or started eagerly by the
+        # application's task factory. The application itself still uses it.
+        generation.released = asyncio.Task(_lifecycle(), loop=loop, name='h2corn.serve')
+        generation.released.add_done_callback(
+            lambda task: self._clear_generation(generation, task)
+        )
         return generation
 
     async def serve(self) -> None:
@@ -813,14 +817,16 @@ class Server:
         the previous call has returned and [`wait_closed()`][h2corn.Server.wait_closed]
         has completed. Concurrent calls raise `RuntimeError`.
 
-        Cancelling the `serve()` task triggers the same bounded graceful drain
-        as `shutdown()` and re-raises `CancelledError` once the drain settles
-        or times out. If a cancellation-resistant request outlives the drain
-        budget, `serve()` raises `RuntimeError` while
+        Cancelling the `serve()` task triggers the same graceful drain as
+        `shutdown()`. If requests outlive the shutdown budget, `serve()` raises
+        `RuntimeError` on shutdown. If you cancelled the task, it re-raises
+        `CancelledError` instead, even if the drain times out. After a timeout,
         [`is_draining`][h2corn.Server.is_draining] stays true until cleanup and
-        lifespan shutdown finish. Blocking synchronous Python code cannot be
-        preempted in-process; use [`serve`][h2corn.serve] when a hard kill
-        bound is required. Startup/serving errors take precedence over rollback
+        lifespan shutdown finish.
+
+        Blocking synchronous Python code cannot be preempted in-process. For a
+        hard deadline, use the POSIX supervisor via [`run`][h2corn.run] or an
+        external process manager. Startup/serving errors take precedence over rollback
         errors; deferred cleanup failures go to the loop's exception handler.
 
         Raises:
@@ -834,7 +840,8 @@ class Server:
                 listener socket fails.
             RuntimeError: If this `Server` already has an active or draining
                 `serve()` call, lifespan fails or times out,
-                or requests outlive the graceful shutdown budget.
+                or requests outlive the graceful shutdown budget after `shutdown()`.
+            CancelledError: If you cancel the `serve()` task.
         """
         generation = self._claim_generation(self._serve_embedded)
         await self._await_generation(generation)
@@ -856,7 +863,7 @@ class Server:
         Supervisor workers hand inherited listeners and control triggers here
         instead of rebinding. Ownership of `fds` transfers unconditionally.
         `lifespan_failure_trigger` runs on the first request loop to report a
-        failure while serving, which may be a secondary thread.
+        failure during startup or service, which may be a secondary thread.
         """
         listeners = lease_owned_fds(fds, quiesce_fd=quiesce_fd)
         released = False
@@ -888,6 +895,7 @@ class Server:
                 await self._serve_with_primary_lifespan(
                     generation,
                     listeners,
+                    supervised=True,
                     retire_trigger=retire_trigger,
                     ready_trigger=ready_trigger,
                     drain_complete_trigger=drain_complete_trigger,
@@ -943,7 +951,7 @@ class Server:
             warnings.warn(
                 f'{names} {verb} when a supervisor replaces a worker, and '
                 'nothing supervises Server.serve(): it will run until you '
-                'shut it down. Use h2corn.serve() to get that.',
+                'shut it down. Use h2corn.run() to get that.',
                 stacklevel=3,
             )
 
@@ -954,7 +962,7 @@ class Server:
         ):
             raise ValueError(
                 'Server.serve() cannot combine pidfile with user or group; '
-                'use h2corn.serve() so the privileged supervisor owns the pidfile'
+                'use h2corn.run() so the privileged supervisor owns the pidfile'
             )
         if self.config.workers != 1:
             raise NotImplementedError(
@@ -978,10 +986,11 @@ class Server:
                 socket_owner=(identity.uid, identity.gid),
             ) as leases,
         ):
+            addresses = bound_addresses(
+                tuple(lease.socket for lease in leases if lease.socket is not None)
+            )
             with self._state_lock:
-                self._addresses = bound_addresses(
-                    tuple(lease.socket for lease in leases if lease.socket is not None)
-                )
+                self._addresses = addresses
             try:
                 # The pidfile is written before the drop for the same reason
                 # the listeners are bound before it: its directory is often
@@ -1006,6 +1015,7 @@ class Server:
         generation: _ServeGeneration,
         listeners: Sequence[ListenerLease],
         *,
+        supervised: bool = False,
         retire_trigger: Callable[[], None] | None = None,
         ready_trigger: Callable[[], None] | None = None,
         drain_complete_trigger: Callable[[], None] | None = None,
@@ -1056,29 +1066,43 @@ class Server:
             finally:
                 if wake_native is not None:
                     wake_native()
-            if previous is _Readiness.SERVING and lifespan_failure_trigger is not None:
+            if lifespan_failure_trigger is None:
+                return
+            if previous is _Readiness.STARTING:
+                # The worker hasn't committed to service. A peer can still
+                # be starting, so report before waiting for its rollback.
+                assert isinstance(generation.first_error, LifespanStartupError)
+                lifespan_failure_trigger(generation.first_error)
+            elif previous is _Readiness.SERVING:
                 lifespan_failure_trigger(error)
 
         lifespan = PreparedApplication(
-            self.app, self.factory, mode, publish_shutdown_error, stop_on_failure
+            self._source,
+            mode,
+            publish_shutdown_error,
+            stop_on_failure,
+            supervised=supervised,
+            startup_failure=lifespan_failure_trigger,
         )
         try:
-            await self._run_primary_startup(
-                generation,
-                lifespan,
-                mode,
-                startup_timeout,
-                release_pre_native_listeners,
+            await lifespan.startup(
+                required=mode == 'on', timeout=startup_timeout, stop=generation.shutdown
             )
             # The lifespan may have failed while its startup waiter settled.
             if generation.first_error is not None:
                 raise generation.first_error
-        except _StartupAborted as exc:
-            # Shutdown was requested before startup finished; the public
-            # boundary settles without error and cancellation is re-raised
-            # by the caller if that is how stop was asked for.
-            if exc.cleanup_error is not None:
-                raise exc.cleanup_error from None
+        except StartupStopped:
+            # Stop won before the app replied. Release listeners and the
+            # public waiter before joining cancellation-resistant cleanup.
+            try:
+                cleanup_error = release_pre_native_listeners()
+            except BaseException as exc:
+                cleanup_error = exc
+            await self._retain_until_lifespan_settles(
+                generation, lifespan, startup_timeout, cleanup_error
+            )
+            if cleanup_error is not None:
+                raise cleanup_error from None
             return
         except BaseException as exc:
             # Startup is the primary failure; cleanup must not replace it.
@@ -1089,6 +1113,21 @@ class Server:
             )
             raise
 
+        primary_shutdown: asyncio.Task[None] | None = None
+
+        def start_shutdown() -> None:
+            # Native has released all request owners. Give every supervised
+            # loop the same shutdown window, without serializing the primary
+            # behind a slow secondary. Startup rollback still settles first.
+            nonlocal primary_shutdown
+            if drain_complete_trigger is not None:
+                drain_complete_trigger()
+            primary_shutdown = asyncio.Task(
+                lifespan.stop(shutdown_timeout),
+                loop=generation.loop,
+                name='h2corn.shutdown',
+            )
+
         try:
             await self._native_serve(
                 generation,
@@ -1096,6 +1135,7 @@ class Server:
                 prepared_application=lifespan,
                 retire_trigger=retire_trigger,
                 ready_trigger=ready_trigger,
+                drain_complete_trigger=start_shutdown if supervised else None,
                 quiesce_fd=quiesce_fd,
                 prepared_config=prepared_config,
                 worker_max_requests=worker_max_requests,
@@ -1106,87 +1146,19 @@ class Server:
             self._finish_returned(generation, exc)
             raise
         finally:
-            # Native serving has released both requests and secondary loops.
-            # Secondary shutdown shares the supervisor's request and cleanup
-            # budget; only primary shutdown gets a fresh deadline.
-            if drain_complete_trigger is not None:
-                drain_complete_trigger()
-            await lifespan.stop(shutdown_timeout)
-
-    async def _run_primary_startup(
-        self,
-        generation: _ServeGeneration,
-        lifespan: PreparedApplication,
-        mode: str,
-        startup_timeout: float | None,
-        release_pre_native_listeners: Callable[[], BaseException | None],
-    ) -> None:
-        """Run primary lifespan startup, aborting if shutdown is requested first."""
-        startup = asyncio.ensure_future(
-            await_with_timeout(
-                lifespan.startup(required=mode == 'on'),
-                startup_timeout,
-                startup_timeout_message(startup_timeout or 0),
-                LifespanStartupError,
-            )
-        )
-
-        async def _wait_shutdown() -> None:
-            # Shield so cancelling this waiter cannot cancel the generation's
-            # shutdown future (asyncio cancels a Future when its last waiter
-            # is cancelled).
-            await asyncio.shield(generation.shutdown)
-
-        stop = asyncio.create_task(_wait_shutdown())
-        try:
-            done, _pending = await asyncio.wait(
-                {startup, stop},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if startup in done:
-                await startup
-                return
-            # Shutdown won the race: abandon startup so a cooperative app
-            # observes cancellation, and retain ownership if it does not.
-            try:
-                cleanup_error = release_pre_native_listeners()
-            except BaseException as exc:
-                cleanup_error = exc
-            if cleanup_error is None:
-                self._finish_returned(generation, None)
-            startup.cancel()
-            try:
-                await startup
-            except (Exception, asyncio.CancelledError):
-                pass
-            settled = await lifespan.discard_task(startup_timeout)
-            if not settled:
-                await lifespan.wait_retained_task()
-            if cleanup_error is not None:
-                self._finish_returned(generation, cleanup_error)
-            raise _StartupAborted(cleanup_error)
-        finally:
-            if not stop.done():
-                stop.cancel()
-                try:
-                    await stop
-                except (Exception, asyncio.CancelledError):
-                    pass
-            if not startup.done():
-                startup.cancel()
-                try:
-                    await startup
-                except (Exception, asyncio.CancelledError):
-                    pass
+            if primary_shutdown is None:
+                await lifespan.stop(shutdown_timeout)
+            else:
+                await primary_shutdown
 
     async def _retain_until_lifespan_settles(
         self,
         generation: _ServeGeneration,
         lifespan: PreparedApplication,
         timeout: float | None,
-        error: BaseException,
+        error: BaseException | None,
     ) -> None:
-        """Publish the public error, then wait out a cancellation-resistant task."""
+        """Publish the startup outcome, then wait out a cancellation-resistant task."""
         self._finish_returned(generation, error)
         settled = await lifespan.discard_task(timeout)
         if not settled:
@@ -1200,6 +1172,7 @@ class Server:
         prepared_application: PreparedApplication,
         retire_trigger: Callable[[], None] | None,
         ready_trigger: Callable[[], None] | None,
+        drain_complete_trigger: Callable[[], None] | None,
         quiesce_fd: int | None,
         prepared_config: _PreparedConfig,
         worker_max_requests: int | None = None,
@@ -1207,19 +1180,10 @@ class Server:
         """Drive one native serve lifecycle owned by `generation`."""
         from h2corn._lib import serve_fds
 
-        internal_quiesce_write_fd: int | None = None
-        if quiesce_fd is None and sys.platform != 'win32':
-            quiesce_fd, internal_quiesce_write_fd = nonblocking_pipe()
-        with self._state_lock:
-            if self._generation is not generation:
-                if internal_quiesce_write_fd is not None:
-                    assert quiesce_fd is not None
-                    os.close(quiesce_fd)
-                    os.close(internal_quiesce_write_fd)
-                raise RuntimeError('this Server already has an active serve() call')
-            generation.quiesce_write_fd = internal_quiesce_write_fd
+        started = False
 
         def _mark_started(error: BaseException | None = None) -> None:
+            nonlocal started
             # Readiness is SERVING only after lifespan startup (already done
             # when this runs) and native acceptance.
             if error is not None:
@@ -1246,6 +1210,7 @@ class Server:
                 ):
                     return
                 self._readiness = _Readiness.SERVING
+                started = True
                 waiters = self._started_waiters
                 self._started_waiters = []
             notify_ready()
@@ -1254,22 +1219,25 @@ class Server:
             if ready_trigger is not None:
                 ready_trigger()
 
-        if generation.shutdown.done():
-            # A request published before native construction still stops
-            # acceptance immediately once the native side exists.
-            self._request_shutdown(generation.shutdown.result())
-
-        async def _await_shutdown() -> str:
-            # Shield: cancel_task(shutdown_task) must not cancel the
-            # generation future that _request_shutdown publishes into.
-            kind = await asyncio.shield(generation.shutdown)
-            return kind.value
-
-        shutdown_task = asyncio.create_task(_await_shutdown())
-        # The drain's budget is an instant, not a task: it starts when shutdown
-        # is requested, and whether it has passed is a question for the clock.
-        drain_expires_at: float | None = None
+        # Native drain allows one grace period before cancellation and
+        # cleanup gets the same budget again. With no grace, only the task's
+        # loop can check for pending work behind Task.cancel().
+        budget = 2 * self.config.timeout_graceful_shutdown
         requests_drained = False
+
+        def report_pending(error: BaseException | None) -> None:
+            if error is not None:
+                _mark_started(error)
+                return
+            self._finish_returned(
+                generation,
+                RuntimeError(
+                    'shutdown finished with requests still running: '
+                    f'cancellation cleanup exceeded the {budget:g}s shutdown budget '
+                    '(twice timeout_graceful_shutdown). Lifespan '
+                    'shutdown will run after those requests release'
+                ),
+            )
 
         def mark_requests_drained(error: BaseException | None) -> None:
             nonlocal requests_drained
@@ -1284,7 +1252,19 @@ class Server:
                 _mark_started(generation.first_error)
             elif error is not None:
                 self._finish_returned(generation, error)
+            if started and drain_complete_trigger is not None:
+                drain_complete_trigger()
 
+        # A stop before this handoff needs no native server. Afterwards the
+        # requester takes the writer even if the loop hasn't run its callback.
+        internal_pipe = quiesce_fd is None and sys.platform != 'win32'
+        with self._state_lock:
+            if self._generation is not generation:
+                raise RuntimeError('this Server already has an active serve() call')
+            if self._readiness is _Readiness.STOPPING:
+                return
+            if internal_pipe:
+                quiesce_fd, generation.quiesce_write_fd = nonblocking_pipe()
         try:
             # Native duplication is synchronous. Keep the leases alive while
             # it runs, then the caller may close them without affecting native.
@@ -1292,157 +1272,99 @@ class Server:
                 prepared_application,
                 [listener.raw_handle() for listener in listeners],
                 prepared_config,
-                shutdown_task,
+                # The native wait may be cancelled when the pipe wins. It
+                # does not own the generation's shutdown signal.
+                asyncio.shield(generation.shutdown),
                 retire_trigger,
                 _mark_started,
                 quiesce_fd,
                 worker_max_requests=worker_max_requests,
                 drain_trigger=mark_requests_drained,
+                pending_trigger=report_pending
+                if drain_complete_trigger is None
+                else None,
             )
             native_serve = asyncio.ensure_future(native_result)
-            while True:
-                shielded = asyncio.shield(native_serve)
+            # The native duck future also implements the coroutine protocol;
+            # asyncio.wait rejects it. Only observe completion here, then read
+            # its result without exposing it to cancellation or a lost shield.
+            completed = generation.loop.create_future()
+            native_serve.add_done_callback(lambda _: completed.set_result(None))
+            drain_expires_at: float | None = None
+            while not native_serve.done():
                 try:
-                    if drain_expires_at is None:
-                        if generation.shutdown.done():
-                            if native_serve.done():
-                                await shielded
-                                break
-                            # The native side spends up to
-                            # `timeout_graceful_shutdown` letting requests
-                            # finish and only then cancels them, so cleanup
-                            # gets the same budget again. A zero budget still
-                            # waits for an empty drain to finish; only a
-                            # positive budget can settle the public boundary
-                            # early while ownership continues.
-                            budget = 2 * self.config.timeout_graceful_shutdown
-                            if budget <= 0:
-                                await shielded
-                                break
-                            drain_expires_at = generation.loop.time() + budget
-                            continue
+                    if not budget or requests_drained or generation.returned.done():
+                        # A public timeout never releases the generation.
+                        await asyncio.wait((completed,))
+                    elif not generation.shutdown.done():
                         await asyncio.wait(
-                            (shielded, shutdown_task),
+                            (completed, generation.shutdown),
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                     else:
-                        if drain_expires_at > generation.loop.time():
-                            with suppress(TimeoutError):
-                                async with asyncio.timeout_at(drain_expires_at):
-                                    await shielded
-                        if native_serve.done() or requests_drained:
-                            await asyncio.shield(native_serve)
-                            break
-                        # Budget spent with the native server still releasing.
-                        # Public callers may leave; this generation keeps
-                        # ownership until drain and lifespan shutdown finish.
-                        self._finish_returned(
-                            generation,
-                            RuntimeError(
-                                'shutdown finished with requests still running: they '
-                                'ignored cancellation for longer than '
-                                f'{2 * self.config.timeout_graceful_shutdown:g}s '
-                                '(twice timeout_graceful_shutdown). Lifespan '
-                                'shutdown will run after those requests release'
-                            ),
+                        if drain_expires_at is None:
+                            drain_expires_at = generation.loop.time() + budget
+                        await asyncio.wait(
+                            (completed,),
+                            timeout=drain_expires_at - generation.loop.time(),
                         )
-                        await asyncio.shield(native_serve)
-                        return
-                    if native_serve.done():
-                        await shielded
-                        break
-                    continue
+                        if not native_serve.done() and not requests_drained:
+                            report_pending(None)
                 except asyncio.CancelledError:
-                    if native_serve.cancelled():
-                        # Native cancellation is a real failure, not a graceful
-                        # request to absorb into shutdown.
-                        await native_serve
-                    # The released task is not cancelled by the public caller;
-                    # keep draining under the generation's ownership.
                     if not generation.shutdown.done():
                         self._request_shutdown(_ShutdownKind.STOP)
-                    continue
+            native_serve.result()
         finally:
-            try:
-                await cancel_task(shutdown_task)
-            finally:
+            if internal_pipe:
                 with self._state_lock:
-                    if self._generation is generation:
-                        quiesce_write_fd = generation.quiesce_write_fd
-                        generation.quiesce_write_fd = None
-                    else:
-                        quiesce_write_fd = None
+                    quiesce_write_fd = generation.quiesce_write_fd
+                    generation.quiesce_write_fd = None
                 if quiesce_write_fd is not None:
                     os.close(quiesce_write_fd)
-                # A caller-supplied quiesce source is borrowed by serve_fds.
-                # Its owner is _serve_worker_fds (or the internal pipe branch
-                # below), not this native lifecycle.
-                if internal_quiesce_write_fd is not None:
-                    assert quiesce_fd is not None
-                    os.close(quiesce_fd)
-
-
-class _StartupAborted(BaseException):
-    """Internal: primary lifespan startup stopped because shutdown was requested."""
-
-    def __init__(self, cleanup_error: BaseException | None = None) -> None:
-        self.cleanup_error = cleanup_error
+                assert quiesce_fd is not None
+                os.close(quiesce_fd)
 
 
 @overload
-def serve(
-    app: Application,
-    config: Config | None = None,
-    *,
-    factory: Literal[False] = False,
-) -> None: ...
+def run(app: Application | str, config: Config | None = None) -> None: ...
 
 
 @overload
-def serve(
-    app: ApplicationFactory,
+def run(*, factory: ApplicationFactory | str, config: Config | None = None) -> None: ...
+
+
+def run(
+    app: Application | str | None = None,
     config: Config | None = None,
     *,
-    factory: Literal[True],
-) -> None: ...
-
-
-@overload
-def serve(
-    app: Application | ApplicationFactory,
-    config: Config | None = None,
-    *,
-    factory: bool,
-) -> None: ...
-
-
-def serve(
-    app: Application | ApplicationFactory,
-    config: Config | None = None,
-    *,
-    factory: bool = False,
+    factory: ApplicationFactory | str | None = None,
 ) -> None:
-    """Start the server, matching the `h2corn` CLI.
+    """Run the server until shutdown, blocking the calling thread like the `h2corn` CLI.
 
     On Unix, runs the multi-worker supervisor (even for `workers=1`) with
     inherited listeners and process signal handling (`SIGINT`/`SIGTERM`,
     `SIGHUP`, `SIGTTIN`, `SIGTTOU`; see
     [Operations](../guide/operations.md#signals)). On Windows, runs a single
-    in-process worker. For in-process embedding inside an existing event loop,
-    use [`Server`][h2corn.Server].
+    in-process worker. For an existing event loop, use [`Server`][h2corn.Server].
+
+    Call on the main thread. Each worker resolves import strings on Python's
+    normal search path. To pick up code changes on `SIGHUP`, keep the
+    launcher separate and don't import the application in the parent.
+    Workers inherit direct callables; [restart the supervisor](../guide/operations.md#what-sighup-reloads)
+    to update their code.
 
     Args:
-        app: An ASGI 3 application callable, or a synchronous zero-argument
-            constructor when `factory=True`.
-        config: Server configuration; defaults to `Config()`.
-        factory: Call `app` with no arguments to create an application for each
-            request loop when a worker starts. Without this flag, request
-            loops in the same worker share the application object.
+        app: An ASGI 3 callable shared by a worker's request loops, or an
+            import string like `"shop:app"`. Supply either `app` or `factory`.
+        config: Server settings. Defaults to `Config()`; pass `Config.load()`
+            to apply TOML and environment settings.
+        factory: A synchronous zero-argument constructor, or an import string
+            like `"shop:create_app"`. Called once on each running request loop.
 
     Raises:
-        TypeError: If `config` is neither `None` nor a [`Config`][h2corn.Config]
-            instance.
-        ValueError: If TLS PEM material, native configuration, or the
+        TypeError: Unless exactly one target is supplied, or if `config`
+            is neither `None` nor a [`Config`][h2corn.Config] instance.
+        ValueError: If the import string, TLS PEM material, native configuration, or the
             configured user/group is invalid.
         OSError: If reading TLS files, creating the pidfile, or binding a
             listener socket fails.
@@ -1458,52 +1380,43 @@ def serve(
         On POSIX, with your ASGI application `app` already defined:
 
         ```python
-        from h2corn import Config, serve
+        from h2corn import Config, run
 
-        serve(app, Config(workers=4))
+        run(app, Config(workers=4))
         ```
     """
-    if config is None:
-        config = Config()
-    elif not isinstance(config, Config):  # pyright: ignore[reportUnnecessaryIsInstance] - Runtime guard for untyped callers.
-        raise TypeError(f'config must be a Config or None, got {type(config).__name__}')
-    if sys.platform != 'win32':
-        from h2corn._supervisor import serve_with_supervisor
-
-        with _process_umask(config), _pidfile(config) as pid_fd:
-            serve_with_supervisor(app, config, pid_fd=pid_fd, factory=factory)
-        return
-
-    with event_loop_runner(config.loop) as runner:
-        server = (
-            Server(cast('ApplicationFactory', app), config, factory=True)
-            if factory
-            else Server(cast('Application', app), config)
-        )
-        runner.run(server.serve())
-
-
-def _serve_import_target(import_settings: ImportSettings, config: Config) -> None:
-    """Serve a `module:attr` target, importing it inside each worker.
-
-    The import is deferred rather than done here and inherited through `fork`,
-    so a replacement worker picks up the current code — which is what makes
-    `SIGHUP` reload the application rather than restart workers around the
-    module the parent imported at startup. It also stops workers sharing
-    whatever the import opened.
-    """
-    if sys.platform != 'win32':
-        from h2corn._supervisor import serve_with_supervisor
-
-        with _process_umask(config), _pidfile(config) as pid_fd:
-            serve_with_supervisor(import_settings, config, pid_fd=pid_fd)
-        return
-
-    source = import_target(import_settings)
-    if import_settings.factory:
-        serve(cast('ApplicationFactory', source), config, factory=True)
+    settings = _server_config(config)
+    target: Application | Factory | ImportSettings
+    if isinstance(app, str) and factory is None:
+        target = ImportSettings(target=app)
+    elif isinstance(factory, str) and app is None:
+        target = ImportSettings(target=factory, factory=True)
+    elif isinstance(app, str) or isinstance(factory, str):
+        raise TypeError('pass exactly one of app or factory')
     else:
-        serve(cast('Application', source), config)
+        target = _source(app, factory)
+    _launch(target, settings)
+
+
+def _launch(app: Application | Factory | ImportSettings, config: Config) -> None:
+    """Only workers resolve imports, after fork and any privilege drop."""
+    if sys.platform != 'win32':
+        from h2corn._supervisor import serve_with_supervisor
+
+        with _process_umask(config), _pidfile(config) as pid_fd:
+            serve_with_supervisor(app, config, pid_fd=pid_fd)
+        return
+
+    if isinstance(app, ImportSettings):
+        app = import_target(app)
+    with event_loop_runner(config.loop) as runner:
+        runner.run(worker_server(app, config).serve())
+
+
+def worker_server(source: Application | Factory, config: Config) -> Server:
+    if isinstance(source, Factory):
+        return Server(factory=source.create, config=config)
+    return Server(source, config)
 
 
 def load_env_file(path: Path) -> None:
@@ -1541,24 +1454,18 @@ def load_env_file(path: Path) -> None:
             os.environ.setdefault(key, value)
 
 
-def import_target(import_settings: ImportSettings) -> Application | ApplicationFactory:
+def import_target(import_settings: ImportSettings) -> Application | Factory:
     import importlib
 
     target = import_settings.target
+    assert target is not None
     module_name, _, attr = target.partition(':')
-    if not module_name or not attr:
-        raise ValueError('target must be in module:app form')
-
     if import_settings.env_file is not None:
         load_env_file(import_settings.env_file)
-
-    import_dir = (
-        os.getcwd()
-        if import_settings.app_dir is None
-        else os.fspath(import_settings.app_dir)
-    )
-    sys.path[:] = [entry for entry in sys.path if entry != import_dir]
-    sys.path.insert(0, import_dir)
+    if import_settings.app_dir is not None:
+        import_dir = os.fspath(import_settings.app_dir)
+        sys.path[:] = [entry for entry in sys.path if entry != import_dir]
+        sys.path.insert(0, import_dir)
 
     try:
         module = importlib.import_module(module_name)
@@ -1566,15 +1473,24 @@ def import_target(import_settings: ImportSettings) -> Application | ApplicationF
         raise RuntimeError(
             f'could not import module {module_name!r} from target {target!r}'
         ) from exc
-    target_obj = getattr(module, attr)
+    target_obj: object = module
+    try:
+        for part in attr.split('.'):
+            target_obj = getattr(target_obj, part)
+    except AttributeError as exc:
+        raise RuntimeError(
+            f'could not resolve attribute {attr!r} from target {target!r}'
+        ) from exc
     if not callable(target_obj):
         raise TypeError(f'import target {target!r} is not callable')
-    return cast('Application | ApplicationFactory', target_obj)
+    if import_settings.factory:
+        return Factory(cast('ApplicationFactory', target_obj))
+    return cast('Application', target_obj)
 
 
 def main() -> None:
     with exit_on_error(Event.CLI_ERROR, 'h2corn: error: {detail}'):
-        run_cli(_serve_import_target)
+        run_cli(_launch)
 
 
 if __name__ == '__main__':

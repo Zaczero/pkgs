@@ -165,7 +165,7 @@ async def test_h2spec_conformance(tmp_path: Path) -> None:
         await send({'type': 'http.response.body', 'body': b'hello'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         http1=False,
         h2_max_inbound_frame_size=16_384,
         lifespan='off',

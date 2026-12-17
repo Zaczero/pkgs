@@ -188,7 +188,7 @@ async def test_unsupported_message_type_allows_caught_response_fallback(
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'fallback'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, _headers, body = await _response(protocol, server_port(server))
 
     assert len(caught) == 1
@@ -210,7 +210,7 @@ async def test_informational_start_is_rejected_and_caught_fallback_is_complete(
             await send({'type': 'http.response.start', 'status': 418, 'headers': []})
             await send({'type': 'http.response.body', 'body': b'fallback'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, _headers, body = await _response(protocol, server_port(server))
 
     assert caught == ['/']
@@ -240,7 +240,7 @@ async def test_informational_start_does_not_desynchronise_http1_pipeline() -> No
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'second'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         try:
             writer.write(
@@ -275,7 +275,7 @@ async def test_streaming_declared_content_length_is_preserved_and_exact(
         await send({'type': 'http.response.body', 'body': b'a', 'more_body': True})
         await send({'type': 'http.response.body', 'body': b'bc'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, headers, body = await _response(protocol, server_port(server))
 
     assert (status, body) == (200, b'abc')
@@ -300,7 +300,7 @@ async def test_application_transfer_encoding_is_absent_and_server_frames_respons
         await send({'type': 'http.response.body', 'body': b'a', 'more_body': True})
         await send({'type': 'http.response.body', 'body': b'bc'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, headers, body = await _response(protocol, server_port(server))
 
     assert (status, body) == (200, b'abc')
@@ -332,7 +332,7 @@ async def test_205_replaces_every_application_content_length_with_zero(
         })
         await send({'type': 'http.response.body', 'body': b''})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, headers, body = await _response(protocol, server_port(server))
 
     assert (status, body) == (205, b'')
@@ -350,7 +350,7 @@ async def test_205_does_not_desynchronize_a_pipelined_keep_alive_connection() ->
         })
         await send({'type': 'http.response.body', 'body': body})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         writer.write(
             b'GET /reset HTTP/1.1\r\nhost: localhost\r\n\r\n'
@@ -390,7 +390,7 @@ async def test_bodyless_responses_never_emit_application_body(
         })
         await send({'type': 'http.response.body', 'body': payload})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         actual_status, _headers, body = await _response(
             protocol,
             server_port(server),
@@ -413,7 +413,7 @@ async def test_response_accepts_a_one_megabyte_header_value(protocol: str) -> No
         })
         await send({'type': 'http.response.body', 'body': b''})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         if protocol == 'h1':
             reader, writer = await asyncio.open_connection(
                 '127.0.0.1', server_port(server), limit=2 << 20
@@ -446,7 +446,7 @@ async def test_streaming_response_drains_before_the_app_waits(protocol: str) -> 
         await release.wait()
         await send({'type': 'http.response.body', 'body': b'second'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         port = server_port(server)
         if protocol == 'h1':
             reader, writer = await asyncio.open_connection('127.0.0.1', port)
@@ -530,7 +530,7 @@ async def test_send_after_a_real_response_close_raises(protocol: str) -> None:
         finally:
             late_send_finished.set()
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         port = server_port(server)
         if protocol == 'h1':
             reader, writer = await asyncio.open_connection('127.0.0.1', port)
@@ -617,7 +617,7 @@ async def test_an_uncaught_late_send_is_not_reported_as_an_app_failure(
         finally:
             late_send_finished.set()
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         try:
             writer.write(b'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
@@ -647,7 +647,7 @@ async def test_delayed_pathsend_is_not_lost(protocol: str, tmp_path) -> None:
         await release_pathsend.wait()
         await send({'type': 'http.response.pathsend', 'path': str(path)})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         port = server_port(server)
         if protocol == 'h1':
             reader, writer = await asyncio.open_connection('127.0.0.1', port)
@@ -726,7 +726,7 @@ async def test_invalid_response_header_can_be_caught_and_replaced(
             await send({'type': 'http.response.start', 'status': 418, 'headers': []})
             await send({'type': 'http.response.body', 'body': b'replaced'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, _headers, body = await _response(protocol, server_port(server))
 
     assert caught == ['/']
@@ -751,7 +751,9 @@ async def test_app_failure_before_response_commit_returns_500(
             await send({'type': 'http.response.body', 'body': b'a', 'more_body': True})
         raise ValueError('representation failed')
 
-    async with running_server(app, Config(port=0, lifespan='off')) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
         received, headers, body = await _response(
             protocol, server_port(server), method=method, h1_bodyless=method == 'HEAD'
         )
@@ -771,7 +773,7 @@ async def test_uncaught_invalid_response_header_is_complete_http1_500_and_closes
             'headers': [(b'bad\r\nheader', b'value')],
         })
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         try:
             writer.write(b'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
@@ -799,7 +801,7 @@ async def test_uncaught_invalid_response_header_is_500_without_h2_sibling_reset(
             'headers': [(b'bad\r\nheader', b'value')],
         })
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         statuses, bodies, resets, _ping_acks = await _send_h2_pair(
             port=server_port(server), first_path=b'/bad'
         )
@@ -828,7 +830,7 @@ async def test_a_malformed_late_send_reports_the_closed_stream() -> None:
         except BaseException as exc:
             errors.append(exc)
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, _headers, body, _trailers = await http1_request(
             port=server_port(server),
             request=b'GET / HTTP/1.1\r\nHost: x\r\n\r\n',
@@ -858,7 +860,7 @@ async def test_immediate_sends_after_terminal_body_raise() -> None:
                 errors.append(exc)
 
     ping = b'complete'
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         statuses, bodies, resets, ping_acks = await _send_h2_pair(
             port=server_port(server), first_path=b'/complete', ping=ping
         )
@@ -898,7 +900,7 @@ async def test_send_after_final_trailers_raises() -> None:
             except BaseException as exc:
                 errors.append(exc)
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, _headers, body, trailers = await http1_request(
             port=server_port(server),
             request=(
@@ -929,7 +931,7 @@ async def test_send_after_pathsend_raises(protocol: str, tmp_path) -> None:
         except BaseException as exc:
             errors.append(exc)
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, _headers, body = await _response(protocol, server_port(server))
 
     assert (status, body) == (200, b'pathsend')
@@ -960,7 +962,7 @@ async def test_reaching_content_length_with_more_body_true_stays_open(
         except BaseException as exc:
             errors.append(exc)
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, _headers, body = await _response(protocol, server_port(server))
 
     assert (status, body) == (200, b'done')
@@ -985,7 +987,7 @@ async def test_streaming_failure_closes_http1(failure: str) -> None:
         tail = b'b' if failure == 'short' else b'bcd'
         await send({'type': 'http.response.body', 'body': tail})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         try:
             writer.write(
@@ -1030,7 +1032,7 @@ async def test_streaming_failure_resets_only_h2_stream(failure: str) -> None:
         tail = b'b' if failure == 'short' else b'bcd'
         await send({'type': 'http.response.body', 'body': tail})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         statuses, bodies, resets, _ping_acks = await _send_h2_pair(
             port=server_port(server),
             first_path=b'/bad',
@@ -1058,7 +1060,7 @@ async def test_connection_close_finishes_first_http1_response_then_closes_pipeli
         })
         await send({'type': 'http.response.body', 'body': b'first'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         try:
             writer.write(
@@ -1097,7 +1099,7 @@ async def test_h2_dynamic_connection_option_rejects_before_csp_can_be_nominated(
             await send({'type': 'http.response.start', 'status': 418, 'headers': []})
             await send({'type': 'http.response.body', 'body': b'rejected'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, headers, body = await _response('h2', server_port(server))
 
     assert caught == ['/']
@@ -1134,7 +1136,7 @@ async def test_http1_426_emits_paired_upgrade_advertisement_and_101_is_rejected(
         })
         await send({'type': 'http.response.body', 'body': b'use h2c'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status_426, headers_426, body_426 = await _response(
             'h1', server_port(server), h1_close=False
         )

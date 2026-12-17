@@ -4,30 +4,27 @@ import argparse
 import importlib.metadata
 import os
 import sys
-from dataclasses import MISSING, dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import NoReturn, TypeAlias, cast
 
 from h2corn._config import (
     CONFIG_PATH_ENV_VAR,
+    CONVENIENCE_KEYS,
     CONVENIENCE_PARSERS,
     OPTION_GROUPS,
     UNSET_ENV_VAR,
     Config,
+    ConfigLayer,
     ConfigOption,
     ImportSettings,
     RequestPolicy,
-    bind_from_convenience,
     config_options,
     config_source_names,
-    env_values,
     import_options,
     nonempty_path_text,
-    option_name,
-    parse_option_text,
     parse_path,
-    tcp_bind_convenience,
-    unset_option_names,
+    resolve_config,
     unsettable_options,
 )
 from h2corn._log import Event, set_format
@@ -151,10 +148,9 @@ class _ConfigValue(argparse.Action):
 def _add_config_argument(
     container: _ArgumentContainer,
     option: ConfigOption,
-    default: object,
 ) -> None:
     kwargs: dict[str, Any] = {
-        'default': default,
+        'default': option.default,
         'dest': option.name,
         'help': option.help_text(),
     }
@@ -170,16 +166,6 @@ def _add_config_argument(
             'metavar': meta.cli_metavar,
         }
     container.add_argument(*option.cli_flags, **kwargs)
-
-
-def _add_named_config_arguments(
-    container: _ArgumentContainer,
-    base: Config,
-    option_map: dict[str, ConfigOption],
-    names: tuple[str, ...],
-):
-    for name in names:
-        _add_config_argument(container, option_map.pop(name), getattr(base, name))
 
 
 def _toml_value(value: object) -> _TomlLiteralValue:
@@ -270,7 +256,7 @@ def _print_config(config: Config) -> None:
     sys.stdout.write('\n'.join(lines) + '\n')
 
 
-def build_parser(base: Config, config_path: Path | None) -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
     try:
         version = importlib.metadata.version('h2corn')
     except importlib.metadata.PackageNotFoundError:
@@ -294,15 +280,14 @@ def build_parser(base: Config, config_path: Path | None) -> argparse.ArgumentPar
     parser.add_argument(
         'target',
         nargs='?',
-        help='The ASGI application to run, e.g., module:app.',
+        help='ASGI target in module:app form. Use --factory for a zero-argument constructor.',
     )
     parser.add_argument(
         '-c',
         '--config',
         action=_ConfigValue,
         config_parse=parse_path,
-        default=config_path,
-        help=f'Path to a TOML configuration file. [env: {CONFIG_PATH_ENV_VAR}]',
+        help=f'TOML configuration file. [env: {CONFIG_PATH_ENV_VAR}]',
     )
     parser.add_argument(
         '--unset',
@@ -322,19 +307,19 @@ def build_parser(base: Config, config_path: Path | None) -> argparse.ArgumentPar
     parser.add_argument(
         '--check-config',
         action='store_true',
-        help='Validate configuration, TLS material, and the process user and group, then exit without importing the target or starting the server.',
+        help='Check settings, TLS files, and process user and group without importing the target or starting the server.',
     )
     parser.add_argument(
         '--print-config',
         action='store_true',
-        help='Print the fully resolved configuration, then exit without importing the target or starting the server.',
+        help='Print resolved server settings as TOML, excluding the target and application loading options, then exit.',
     )
     option_map = {option.name: option for option in config_options()}
     for group in OPTION_GROUPS:
         section = parser.add_argument_group(group.title)
         if group.title == 'Application':
             for option in import_options():
-                _add_config_argument(section, option, option.default)
+                _add_config_argument(section, option)
         elif group.title == 'Listeners':
             section.add_argument(
                 '--host',
@@ -350,7 +335,8 @@ def build_parser(base: Config, config_path: Path | None) -> argparse.ArgumentPar
                 default=argparse.SUPPRESS,
                 help='TCP port override for a single listener. Reuses the base host unless --host is set. Rejected with --bind. [env: H2CORN_PORT; rejected with H2CORN_BIND]',
             )
-        _add_named_config_arguments(section, base, option_map, group.options)
+        for name in group.options:
+            _add_config_argument(section, option_map.pop(name))
         if group.title == 'Application':
             _add_development_arguments(parser)
 
@@ -371,7 +357,7 @@ def _add_development_arguments(parser: argparse.ArgumentParser) -> None:
         config_parse=nonempty_path_text,
         append=True,
         default=(),
-        help='Directory to watch for reload. Repeat the flag to add more directories. Overrides the default watch root.',
+        help='Watch this directory instead of the default reload root. Repeat for multiple directories.',
         metavar='DIR',
     )
     development.add_argument(
@@ -379,7 +365,7 @@ def _add_development_arguments(parser: argparse.ArgumentParser) -> None:
         action=_ConfigValue,
         append=True,
         default=_DEFAULT_RELOAD_INCLUDE_PATTERNS,
-        help='Glob for files that trigger reload. The first flag replaces the default patterns; repeat to add patterns.',
+        help='Glob for files that trigger reload. Replaces the default patterns. Repeat to add more.',
         metavar='PATTERN',
     )
     development.add_argument(
@@ -387,147 +373,53 @@ def _add_development_arguments(parser: argparse.ArgumentParser) -> None:
         action=_ConfigValue,
         append=True,
         default=_DEFAULT_RELOAD_EXCLUDE_PATTERNS,
-        help='Glob for files or directories to ignore. The first flag replaces the default patterns; repeat to add patterns.',
+        help='Glob for files or directories to ignore. Replaces the default patterns. Repeat to add more.',
         metavar='PATTERN',
     )
-
-
-def _overlay_tcp_bind_sugar(
-    base_bind: tuple[str, ...],
-    host: object,
-    port: object,
-) -> tuple[str, ...] | None:
-    convenience = tcp_bind_convenience(base_bind)
-    if convenience is None:
-        return None
-    base_host, base_port = convenience
-    host_value = base_host if host is MISSING else cast('str', host)
-    port_value = base_port if port is MISSING else cast('int', port)
-    bind = bind_from_convenience(host_value, port_value)
-    assert bind is not None
-    return bind
-
-
-def _apply_tcp_bind_sugar(
-    args: argparse.Namespace,
-    base: Config,
-    values: dict[str, Any],
-):
-    cli_bind: object = getattr(args, 'bind', None)
-    host: object = getattr(args, 'host', MISSING)
-    port: object = getattr(args, 'port', MISSING)
-    if isinstance(cli_bind, list):
-        conflicts = [
-            option_name(key)
-            for key, value in (('host', host), ('port', port))
-            if value is not MISSING
-        ]
-        if conflicts:
-            raise ValueError(
-                f'{option_name("bind")} cannot be combined with {", ".join(conflicts)}'
-            )
-        return
-    if host is MISSING and port is MISSING:
-        return
-    bind = _overlay_tcp_bind_sugar(base.bind, host, port)
-    if bind is None:
-        raise ValueError(
-            f'{option_name("host")}/{option_name("port")} require a single TCP listener base configuration'
-        )
-    values['bind'] = bind
 
 
 def parse_cli(
     argv: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> tuple[CliSettings, ImportSettings, Config]:
-    pre_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    pre_parser.add_argument(
-        '-c', '--config', action=_ConfigValue, config_parse=parse_path
-    )
-    pre_args, _ = pre_parser.parse_known_args(argv)
-
-    if env is None:
-        env = os.environ
-    config_path = pre_args.config
-    pre_names: Mapping[str, str] = getattr(pre_args, '_config_option_names', {})
-    config_source = pre_names.get('config', '--config')
-    try:
-        if config_path is None and (raw := env.get(CONFIG_PATH_ENV_VAR)) is not None:
-            config_source = CONFIG_PATH_ENV_VAR
-            config_path = parse_option_text(parse_path, raw, config_source)
-        base = Config.from_toml(config_path) if config_path is not None else Config()
-    except (
-        ValueError,
-        TypeError,
-        OSError,
-        NotImplementedError,
-        ModuleNotFoundError,
-        OverflowError,
-    ) as exc:
-        parser = build_parser(Config(), config_path)
-        if config_path is None:
-            parser.error(str(exc))
-        parser.error(
-            f'{config_source}: could not load TOML configuration file {config_path}: {exc}'
-        )
-    try:
-        environment_values, names = env_values(env)
-        import_defaults = {
-            option.name: option.parse(raw, option.env_var)
-            for option in import_options()
-            if (raw := env.get(option.env_var)) is not None
-        }
-        with config_source_names(names):
-            if environment_values:
-                merged = {
-                    option.name: environment_values.get(
-                        option.name, getattr(base, option.name)
-                    )
-                    for option in config_options()
-                }
-                host = environment_values.get('host', MISSING)
-                port = environment_values.get('port', MISSING)
-                if host is not MISSING or port is not MISSING:
-                    bind = _overlay_tcp_bind_sugar(base.bind, host, port)
-                    if bind is None:
-                        raise ValueError(
-                            f'{option_name("host")}/{option_name("port")} overrides require a single configured TCP listener'
-                        )
-                    merged['bind'] = bind
-                base = Config(**merged)
-    except (
-        ValueError,
-        TypeError,
-        OSError,
-        NotImplementedError,
-        ModuleNotFoundError,
-        OverflowError,
-    ) as exc:
-        parser = build_parser(base, config_path)
-        parser.error(str(exc))
-    parser = build_parser(base, config_path)
-    parser.set_defaults(**import_defaults)
+    # Help and version must work even when a configured file or variable is
+    # invalid. Parser defaults describe the schema, not inherited settings.
+    parser = build_parser()
     args = parser.parse_args(argv)
     if args.target is None and not (args.check_config or args.print_config):
         parser.error('target is required')
 
-    values: dict[str, Any] = {
-        option.name: tuple(cast('list[object]', value))
-        if isinstance(value, list)
-        else value
-        for option in config_options()
-        for value in (getattr(args, option.name),)
-    }
+    if env is None:
+        env = os.environ
     cli_names: Mapping[str, str] = getattr(args, '_config_option_names', {})
-    names.update(cli_names)
+    server_keys = {option.name for option in config_options()} | CONVENIENCE_KEYS
+    flags = ConfigLayer()
+    for key in server_keys & cli_names.keys():
+        value = getattr(args, key)
+        flags.values[key] = (
+            tuple(cast('list[object]', value)) if isinstance(value, list) else value
+        )
+        flags.names[key] = cli_names[key]
     try:
-        unset_names = unset_option_names(args.unset or (), '--unset', cli_names)
-        names.update(unset_names)
-        values.update(dict.fromkeys(unset_names))
-        with config_source_names(names):
-            _apply_tcp_bind_sugar(args, base, values)
-            config = Config(**values)
+        flags.unset(args.unset or (), '--unset')
+        config, names = resolve_config(
+            Config,
+            args.config,
+            env,
+            flags=flags,
+            path_label=cli_names.get('config', '--config'),
+        )
+        for option in import_options():
+            if (raw := env.get(option.env_var)) is not None:
+                value = option.parse(raw, option.env_var)
+                if option.name not in cli_names:
+                    setattr(args, option.name, value)
+        imports = ImportSettings(
+            target=args.target,
+            factory=args.factory,
+            app_dir=None if args.app_dir is None else args.app_dir.resolve(),
+            env_file=None if args.env_file is None else args.env_file.resolve(),
+        )
     except (
         ValueError,
         TypeError,
@@ -563,12 +455,7 @@ def parse_cli(
             reload_excludes=tuple(args.reload_exclude),
             option_names=names,
         ),
-        ImportSettings(
-            target='' if args.target is None else args.target,
-            factory=args.factory,
-            app_dir=None if args.app_dir is None else args.app_dir.resolve(),
-            env_file=None if args.env_file is None else args.env_file.resolve(),
-        ),
+        imports,
         config,
     )
 
@@ -639,4 +526,8 @@ def run_cli(
             env=env,
         )
         return
+    # The CLI resolves relative to its working directory. Programmatic
+    # run() leaves sys.path alone, just like an ordinary Python import.
+    if import_settings.app_dir is None:
+        import_settings = replace(import_settings, app_dir=Path.cwd())
     serve(import_settings, config)

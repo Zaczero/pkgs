@@ -4,7 +4,9 @@ description: Multi-worker supervision, application factories, signals, rolling r
 
 # Operations
 
-The CLI and [`serve()`][h2corn.serve] run a supervised worker pool on POSIX (single in-process worker on Windows). For running inside an existing event loop, see [Embedding](embedding.md). Examples use `hello:app` from [Quickstart](../quickstart.md#run-your-first-server); all options are in [Configuration](../configuration.md#option-index).
+The CLI and [`run()`][h2corn.run] supervise a worker pool on POSIX. On Windows they run one worker in-process. To use an existing event loop, see [Embedding](embedding.md).
+
+Examples use `hello:app` from [Quickstart](../quickstart.md#run-your-first-server). See [Configuration](../configuration.md#option-index) for all options.
 
 ## Configure the server
 
@@ -27,11 +29,13 @@ h2corn hello:app --workers 4
 
 Workers share the listeners opened by the supervisor and accept connections directly.
 
-[`--loop`](../configuration.md#option-loop) selects the Python event loop used by the application, not the Rust runtime that handles protocol framing and socket I/O. To compare `asyncio` and `uvloop`, measure with your application. See [Installing `uvloop`](../installation.md#optional-uvloop-extra).
+[`--loop`](../configuration.md#option-loop) selects the app's Python event loop (`asyncio` or [uvloop](../installation.md#optional-uvloop-extra)). Rust handles protocol framing and socket I/O with either loop.
 
 ### Application factories
 
-Pass [`--factory`](../configuration.md#command-factory), set `H2CORN_FACTORY=true`, or use `factory=True` with [`serve()`][h2corn.serve] / [`Server`][h2corn.Server] when the target is a synchronous zero-argument constructor. h2corn invokes it once per request loop on startup and reload; acquire async resources inside the returned app's lifespan.
+A factory is a synchronous, zero-argument function that returns an ASGI app.
+h2corn calls it once on each running request loop at startup, including in
+replacement workers. Acquire async resources in the returned app's lifespan.
 
 ```python title="factory.py"
 --8<-- "factory.py"
@@ -41,21 +45,28 @@ Pass [`--factory`](../configuration.md#command-factory), set `H2CORN_FACTORY=tru
 h2corn factory:create_app --factory
 ```
 
+On the CLI, use [`--factory`](../configuration.md#command-factory) or `H2CORN_FACTORY=true`.
+In the [Python launcher](../quickstart.md#start-from-python),
+pass the constructor itself or its import string as `factory=`:
+`run(factory='factory:create_app', config=Config.load())`.
+
 ### Free-threaded Python
 
-On free-threaded (no-GIL) CPython, one worker can run multiple Python event loops in parallel (`--loop-threads` composes with `--workers`; ignored on GIL builds):
+On free-threaded CPython, `--loop-threads` sets the number of Python event loops running in parallel **per worker**. GIL builds ignore it:
 
 ```bash
 h2corn hello:app --loop-threads 4
 ```
 
-Requests are distributed round-robin and stay on one loop. Each loop runs its own ASGI lifespan and state dictionary. Use an [application factory](#application-factories) for loop-bound state; without `--factory`, the app object is shared across loops and lifespan side effects run once per loop. Combine with [`--runtime-threads`](../configuration.md#option-runtime_threads) to scale the Rust I/O pool. Secondary loops require the built-in `asyncio` or `uvloop` factory (rejected when embedded in an unknown custom loop).
+h2corn assigns requests round-robin. Each request stays on one loop. Each loop has its own ASGI lifespan and state dictionary, so startup side effects run once per loop. Use an [application factory](#application-factories) for loop-bound state. Otherwise all loops in a worker share the app object.
+
+Secondary loops require the built-in `asyncio` or `uvloop` factory. Embedding in an unrecognized custom loop rules out secondary loops. [`--runtime-threads`](../configuration.md#option-runtime_threads) sets the size of the Rust I/O pool independently.
 
 ### Slow HTTP/2 readers
 
-`await send(...)` waits for local admission, not for the client to read the bytes. A download can therefore advance several chunks before the application sees backpressure. If the client resets the stream, stop sending and [release the download resources](#cleanup-after-a-client-disconnect). Do not retry an interrupted write.
+`await send(...)` waits for h2corn to accept the bytes, not for the client to read them. A download can therefore advance several chunks before the application sees backpressure. If the client resets the stream, stop sending and [release the download resources](#cleanup-after-a-client-disconnect). Do not retry an interrupted write.
 
-Each connection shares a 2 MiB response credit budget. Within that budget, h2corn keeps 32 KiB available for the first 16 KiB of individual HTTP responses. A short reply can still make progress while a download is waiting for stream credit, even if the reply arrives in several ASGI body events. The allowance is shared, not a buffer allocated for every stream.
+Streams on a connection share 2 MiB of response credit. Of that, h2corn reserves 32 KiB for the first 16 KiB of each HTTP response. A short reply can still make progress while a download is waiting for stream credit, even if the reply arrives in several ASGI body events. The allowance is shared, not a buffer allocated for every stream.
 
 HTTP/2 WebSockets use the same connection budget. A paused stream queues its frames in order without holding the writer slots that short HTTP replies need. Tiny frames have a minimum charge to bound queue overhead. A second WebSocket still competes for ordinary credit; the short-response allowance is for HTTP bodies.
 
@@ -74,7 +85,9 @@ import asyncio
 
 
 async def close_stream(stream):
-    closing = asyncio.create_task(asyncio.wait_for(stream.aclose(), timeout=1))
+    closing = asyncio.create_task(
+        asyncio.wait_for(stream.aclose(), timeout=1)
+    )
     try:
         await asyncio.wait({closing})
     finally:
@@ -100,11 +113,16 @@ Send signals to the supervisor PID (set [`--pidfile`](../configuration.md#option
 
 #### What `SIGHUP` reloads
 
-`SIGHUP` re-imports the CLI target in each replacement worker while keeping the supervisor's inherited listeners and resolved configuration:
+For rolling code updates, pass an import string and keep the launcher separate.
+The CLI puts [`--app-dir`](../configuration.md#command-app_dir) (default: the
+working directory) first on `sys.path`. `run()` uses Python's existing search
+path. In either case, workers inherit modules already imported by the
+supervisor, so don't import the application in the launcher.
 
 | State or input | `SIGHUP` behavior | Apply a change with |
 | --- | --- | --- |
-| Python module and application state | Re-imported in each replacement worker | `kill -HUP <supervisor-pid>` |
+| CLI target or import string passed to `run()` as `app` or `factory` | Resolved in each replacement worker | `kill -HUP <supervisor-pid>` |
+| Callable passed to `run()` as `app` or `factory` | Inherited from the supervisor; factories run again | Restart supervisor to load changed code |
 | TOML file ([`--config`](../configuration.md#command-config)) | Not re-read | `--check-config`, then restart supervisor |
 | `H2CORN_*` environment variables | Not re-read | Restart with new environment |
 | [`--env-file`](../configuration.md#command-env_file) | Not re-read | Restart supervisor |
@@ -127,9 +145,12 @@ Each worker retires after `max_requests` plus up to [`--max-requests-jitter`](..
 
 ### Health checks and crash backoff
 
-Workers emit periodic heartbeats to the supervisor; a worker silent past [`--timeout-worker-healthcheck`](../configuration.md#option-timeout_worker_healthcheck) seconds (wedged in a blocking call or busy loop) is replaced. Set `none` to disable.
+Each worker's primary event loop sends periodic heartbeats to the supervisor.
+The supervisor replaces a worker after [`--timeout-worker-healthcheck`](../configuration.md#option-timeout_worker_healthcheck)
+seconds of silence. Set `none` to disable the check. A heartbeat doesn't show whether a
+secondary loop is stuck in a blocking call.
 
-Crashed workers restart with exponential backoff, from 0.1 s up to 1 s. When three workers in a row exit without any worker becoming ready in between, and none is serving, the supervisor stops and exits non-zero.
+Crashed workers restart with exponential backoff, from 0.1 s up to 1 s. When three workers in a row exit without any worker becoming ready in between, and none is serving, the supervisor stops. The CLI exits 1; [`run()`][h2corn.run] raises `RuntimeError`.
 
 If a running loop loses its ASGI lifespan, the worker stops accepting
 connections. The supervisor replaces that worker, not the entire pool.
@@ -140,25 +161,48 @@ does not replay any requests that were in progress.
 ### Startup failures
 
 Readiness requires successful startup on every serving loop and native
-listener readiness. A lifespan crash before that point counts as a startup
-failure, even if one loop already sent `lifespan.startup.complete`.
+listener readiness. With the default `lifespan="auto"`, an exception while
+calling the app or awaiting its first lifespan response can mean the app
+doesn't support lifespan. h2corn continues without it. If startup is essential
+(for example, to open a database pool), use `lifespan="on"`. An explicit
+`lifespan.startup.failed` stops startup in either mode.
 
-A worker whose ASGI lifespan startup fails or exceeds [`--timeout-lifespan-startup`](../configuration.md#option-timeout_lifespan_startup) logs the reason once and exits with status 3. What the supervisor does next depends on whether the server is already serving:
+A crash after `lifespan.startup.complete` but before readiness still counts
+as a startup failure. Rolling replacements (`SIGHUP` or `--max-requests`)
+wait until all initial workers are ready. After that, a replacement still waits for the worker it
+will replace to start. Repeated signals for the same worker are coalesced.
+
+A supervised worker logs the reason once and normally exits with status 3 if it cannot
+import the application, the factory raises or returns a non-callable, or ASGI
+lifespan startup fails or exceeds
+[`--timeout-lifespan-startup`](../configuration.md#option-timeout_lifespan_startup).
+Import and factory errors include `sys.exit()` and are fatal to that worker
+even with lifespan disabled. The supervisor handles failures according to the worker's role:
 
 | When startup fails | Result |
 | --- | --- |
-| Before every worker has become ready | The server stops and exits 1. Startup is not repeated, so its side effects (migrations, connections) do not repeat either. |
+| Before every worker has become ready | The CLI exits 1; [`run()`][h2corn.run] raises `RuntimeError`. The supervisor does not retry startup. Other workers or loops may already have run their own startup code. |
 | Replacement during a `SIGHUP` reload or [`--max-requests`](../configuration.md#option-max_requests) recycle | The running workers keep serving and queued replacements are canceled. Send `SIGHUP` to retry. |
-| Worker added by `SIGTTIN` | The increment is withdrawn and the worker count stays where it was. Send `SIGTTIN` to retry. |
+| Worker added by `SIGTTIN` | The supervisor withdraws the increment unless a concurrent `SIGTTOU` already canceled it. Existing workers keep serving. Send `SIGTTIN` to retry. |
 | Replacement for a worker that crashed | Retried with the crash backoff above. |
+
+Once a worker reports an import, factory, or lifespan startup failure, the supervisor gives
+the worker one `timeout_lifespan_shutdown` window to roll back on all loops.
+If cleanup overruns, the supervisor kills the worker and records a startup
+failure, not a crash. Heartbeats don't extend the window.
+Setting `timeout_lifespan_startup` to `none` disables the startup timer, not
+this cleanup deadline. Setting `timeout_lifespan_shutdown` to `none` allows
+unlimited rollback. An embedded [`Server`][h2corn.Server] has no supervisor:
+use [`wait_closed()`][h2corn.Server.wait_closed] to wait for retained cleanup.
 
 ### Shutdown budget
 
 For a supervised POSIX service, set the service manager stop timeout to cover
-request draining, cancellation cleanup, and primary-loop ASGI lifespan shutdown.
+request draining, cancellation cleanup, and ASGI lifespan shutdown.
 Requests have up to [`timeout_graceful_shutdown`](../configuration.md#option-timeout_graceful_shutdown)
 to finish, and any still active are canceled and get the same amount of time
-to clean up. The worker then runs primary lifespan shutdown for up to
+to clean up. Once all request tasks finish, the worker runs lifespan shutdown
+concurrently on its serving loops. They share one window of up to
 [`timeout_lifespan_shutdown`](../configuration.md#option-timeout_lifespan_shutdown).
 Allow time for all three phases:
 
@@ -186,10 +230,11 @@ lifespan shutdown finishes. With `lifespan=off` there is no lifespan phase.
 </figure>
 
 The supervisor kills any retiring worker that exceeds its phase deadline.
-Connection closing shares the request drain budget. Secondary-loop lifespan
-shutdown on free-threaded Python happens before the supervisor switches to the
-primary lifespan deadline, so it must fit within the request and cancellation
-budget rather than adding another phase.
+Connection closing shares the request drain budget. Even at zero grace, the
+supervisor allows at least one second for signal delivery and confirmation
+that requests have released. Include that second in the margin for short
+timeouts. This doesn't delay request cancellation: a worker that never
+confirms the drain can still be killed even with unlimited lifespan shutdown.
 
 ### Closing client connections
 
@@ -208,7 +253,7 @@ ENTRYPOINT ["/srv/app/.venv/bin/h2corn", "myapp.asgi:application", "--config", "
 
 For [`docker stop -t`](https://docs.docker.com/reference/cli/docker/container/stop/#stop-container-with-timeout--t---timeout)
 and Compose [`stop_grace_period`](https://docs.docker.com/reference/compose-file/services/#stop_grace_period),
-allow `2 * timeout_graceful_shutdown + timeout_lifespan_shutdown` plus margin.
+allow the full [shutdown budget](#shutdown-budget).
 For example, with 5 seconds for draining, another 5 for cancellation cleanup,
 and 30 for lifespan shutdown, allow 50 seconds (including a 10-second margin).
 Add these settings to the h2corn service in Compose:
@@ -233,7 +278,7 @@ Under `Type=notify` (`NOTIFY_SOCKET`), h2corn sends `READY=1` once every worker 
 
 #### Full systemd unit
 
-`ExecStartPre` validates TOML and TLS before startup; `ExecReload` sends `SIGHUP` (application code only). Set [`TimeoutStopSec`](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#TimeoutStopSec=) to at least `2 * timeout_graceful_shutdown + timeout_lifespan_shutdown` plus margin; the unit below uses `100s` for the [default shutdown budget](#shutdown-budget). If the TLS key is root-only (`0600`), run the supervisor as root and drop privileges with [`--user`](../configuration.md#option-user)/[`--group`](../configuration.md#option-group) instead of setting `User=` in the unit.
+`ExecStartPre` validates TOML and TLS before startup; `ExecReload` sends `SIGHUP` (application code only). Set [`TimeoutStopSec`](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#TimeoutStopSec=) to cover the [shutdown budget](#shutdown-budget) (`100s` here with default timeouts). If the TLS key is root-only (`0600`), run the supervisor as root and drop privileges with [`--user`](../configuration.md#option-user)/[`--group`](../configuration.md#option-group) instead of setting `User=` in the unit.
 
 ```ini title="myapp.service (configuration template)"
 [Unit]
@@ -277,7 +322,7 @@ sudo h2corn hello:app \
   --group www-data
 ```
 
-The supervisor binds listeners, reads TLS PEM files (so private keys may remain `root:root` mode `0600`), sets Unix socket ownership and [`--unix-permissions`](../configuration.md#option-unix_permissions), and drops worker privileges before importing the application.
+The supervisor binds listeners, reads TLS PEM files (so private keys may remain `root:root` mode `0600`), and sets Unix socket ownership and [`--unix-permissions`](../configuration.md#option-unix_permissions). Workers drop privileges before resolving import strings. Passing an already imported callable to `run()` does not defer its import.
 
 If systemd already runs h2corn with the intended privileges, [unset inherited
 `user` and `group` overrides](../configuration.md#command-unset) instead of
@@ -288,6 +333,10 @@ setting them to empty values.
 ### Structured logs
 
 [`--log-format`](../configuration.md#option-log_format) `json` writes one JSON object per line to stderr for lifecycle, error, and access records. Numeric fields remain numbers; timestamps are left to the log collector.
+
+The CLI exits with status 1 after reporting a fatal supervisor error. If your
+Python launcher uses [`run()`][h2corn.run], catch `RuntimeError` there to keep
+Python's uncaught exception traceback out of the JSON stream.
 
 ```json title="illustrative output (values vary)"
 {"level":"info","event":"listening","pid":1200,"url":"http://127.0.0.1:8000"}
@@ -303,10 +352,11 @@ Every record includes `level` (`info`, `warning`, or `error`), `event`, and `pid
 | --- | --- |
 | `starting`, `listening` | Server version and bound `url`. |
 | `worker_started`, `worker_stopped` | Worker spawned or reaped (not application readiness; use [`Server.wait_started()`][h2corn.Server.wait_started] or [systemd readiness](#systemd-readiness)). |
-| `request` | `client`, `method`, `target` (includes query string; no headers or body), `protocol`, `status`, `duration_ms` (post-header handling), `rx_bytes`/`tx_bytes` (body payload accepted for output). |
+| `request` | `client`, `method`, `target` (includes query string; no headers or body), `protocol`, `status`, `duration_ms` (post-header handling), `rx_bytes` (request body bytes read), `tx_bytes` (response body bytes accepted for output). |
 | `websocket_closed` | Same connection/payload fields with `close_code` instead of `status`; handshake itself logs an HTTP `request` record. |
 | `failed` | `subject` and `detail` for server failures. |
-| `worker_failed`, `cli_error` | Uncaught failure `detail` including Python traceback and exception chain; a failed lifespan startup is a `worker_failed` record whose `detail` gives the reason. |
+| `worker_failed`, `cli_error` | Uncaught failure `detail` including Python traceback and exception chain. For [startup failures](#startup-failures), `worker_failed` identifies the `phase` (application import, application factory or lifespan startup) and `detail` gives the reason. |
+| `supervisor_failed` | Fatal supervisor error. `detail` explains why the service stopped; check the worker records for the original failure. |
 | `replacement_aborted`, `scale_up_withdrawn` | A [startup failure](#startup-failures) after readiness: queued replacements were canceled, or a `SIGTTIN` increment was withdrawn; `workers` is the count kept serving. |
 
 Event names and existing field types/units remain stable within a major release; consumers should ignore newly added events or fields (see [Release policy](../about/compatibility.md#release-policy)). [`--no-access-log`](../configuration.md#option-access_log) with `--log-format json` suppresses per-request records while keeping JSON diagnostics.

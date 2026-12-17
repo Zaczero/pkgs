@@ -77,7 +77,7 @@ async def test_unknown_extension_frame_is_discarded_before_following_ping() -> N
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(port=0, h2_max_inbound_frame_size=SERVER_MAX_FRAME_SIZE)
+    config = Config(bind='127.0.0.1:0', h2_max_inbound_frame_size=SERVER_MAX_FRAME_SIZE)
     async with running_server(app, config) as server:
         reader, writer, _conn, _authority = await open_h2_connection(
             port=server_port(server)
@@ -251,7 +251,7 @@ async def test_h2_request_target_and_host_grammar() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    config = Config(port=0, access_log=False, lifespan='off')
+    config = Config(bind='127.0.0.1:0', access_log=False, lifespan='off')
     async with running_server(app, config) as server:
         authority = f'127.0.0.1:{server_port(server)}'.encode()
         valid = await _raw_h2_request_frames(
@@ -306,7 +306,7 @@ async def test_h2_scheme_and_edge_ows_are_rejected(
         raise AssertionError(f'invalid request reached app: {scope!r}')
 
     async with running_server(
-        app, Config(port=0, access_log=False, lifespan='off')
+        app, Config(bind='127.0.0.1:0', access_log=False, lifespan='off')
     ) as server:
         frames = await _raw_h2_request_frames(port=server_port(server), headers=headers)
 
@@ -330,7 +330,7 @@ async def test_h2_connection_and_te_field_policy(
         raise AssertionError(f'forbidden H2 field reached app: {scope!r}')
 
     async with running_server(
-        app, Config(port=0, access_log=False, lifespan='off')
+        app, Config(bind='127.0.0.1:0', access_log=False, lifespan='off')
     ) as server:
         frames = await _raw_h2_request_frames(
             port=server_port(server),
@@ -365,7 +365,7 @@ async def test_h2_request_trailers_obey_the_field_policy(
         await receive()
 
     async with running_server(
-        app, Config(port=0, access_log=False, lifespan='off')
+        app, Config(bind='127.0.0.1:0', access_log=False, lifespan='off')
     ) as server:
         frames = await _raw_h2_request_frames(
             port=server_port(server),
@@ -410,7 +410,7 @@ async def _start_blocked_request_server(
         await send({'type': 'http.response.body', 'body': body})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         access_log=False,
         timeout_graceful_shutdown=2.0,
     )
@@ -450,7 +450,7 @@ async def test_h2_limit_concurrency_rejects_second_stream_with_503() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'slow'})
 
-    config = Config(port=0, limit_concurrency=1)
+    config = Config(bind='127.0.0.1:0', limit_concurrency=1)
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -609,7 +609,7 @@ async def test_content_length_mismatch_is_rejected() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'unreachable'})
 
-    config = Config(port=0, limit_request_body_size=None)
+    config = Config(bind='127.0.0.1:0', limit_request_body_size=None)
     async with running_server(app, config) as server:
         kind, detail = await _h2_expect_error(
             port=server_port(server),
@@ -639,7 +639,7 @@ async def test_short_content_length_cancels_app_suspended_away_from_receive() ->
         finally:
             cancelled.set()
 
-    config = Config(port=0, lifespan='off', access_log=False)
+    config = Config(bind='127.0.0.1:0', lifespan='off', access_log=False)
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -699,7 +699,7 @@ async def test_incomplete_streaming_response_resets_stream() -> None:
         })
         await prefix_received.wait()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -767,7 +767,9 @@ async def test_rolling_pathsend_eof_resets_only_that_stream(tmp_path: Path) -> N
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.pathsend', 'path': str(file_path)})
 
-    async with running_server(app, Config(port=0, lifespan='off')) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
         )
@@ -869,7 +871,7 @@ async def test_stream_window_overrun_resets_only_that_stream() -> None:
         # Never reads the body, so nothing replenishes the stream window.
         await asyncio.Future()
 
-    config = Config(port=0, h2_initial_stream_window_size=65535)
+    config = Config(bind='127.0.0.1:0', h2_initial_stream_window_size=65535)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -921,7 +923,7 @@ async def test_refused_field_block_ends_the_connection_not_just_the_stream() -> 
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    config = Config(port=0, h2_max_header_block_size=32)
+    config = Config(bind='127.0.0.1:0', h2_max_header_block_size=32)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -981,7 +983,7 @@ async def test_generic_connect_is_rejected_with_501(extended: bool) -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'unreachable'})
 
-    config = Config(port=0, h2_extended_connect=extended)
+    config = Config(bind='127.0.0.1:0', h2_extended_connect=extended)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -1024,7 +1026,7 @@ async def test_generic_connect_without_port_resets_stream_before_app_dispatch() 
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'unreachable'})
 
-    config = Config(port=0, access_log=False, lifespan='off')
+    config = Config(bind='127.0.0.1:0', access_log=False, lifespan='off')
     async with running_server(app, config) as server:
         reader, writer, _conn, _authority = await open_h2_connection(
             port=server_port(server)
@@ -1063,7 +1065,7 @@ async def test_disabled_extended_connect_omits_setting_and_keeps_http2() -> None
         await send({'type': 'http.response.start', 'status': 204})
         await send({'type': 'http.response.body'})
 
-    config = Config(port=0, lifespan='off', h2_extended_connect=False)
+    config = Config(bind='127.0.0.1:0', lifespan='off', h2_extended_connect=False)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -1122,7 +1124,7 @@ async def test_extended_connect_websocket_decodes_masked_h2_data_and_echoes() ->
         await send({'type': 'websocket.send', 'bytes': message['bytes']})
         await send({'type': 'websocket.close', 'code': 1000})
 
-    config = Config(port=0, access_log=False, lifespan='off')
+    config = Config(bind='127.0.0.1:0', access_log=False, lifespan='off')
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -1184,7 +1186,7 @@ async def test_max_concurrent_stream_limit_is_enforced() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'hello'})
 
-    config = Config(port=0, h2_max_concurrent_streams=1)
+    config = Config(bind='127.0.0.1:0', h2_max_concurrent_streams=1)
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -1301,7 +1303,7 @@ async def test_closed_stream_backlog_does_not_consume_concurrency_quota() -> Non
             raise
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         h2_max_concurrent_streams=1,
         access_log=False,
         lifespan='off',
@@ -1417,7 +1419,7 @@ async def test_keep_alive_bounds_post_response_app_with_body_backlog() -> None:
             app_cancelled.set()
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         h2_max_concurrent_streams=1,
         access_log=False,
         lifespan='off',
@@ -1462,7 +1464,7 @@ async def test_client_must_send_settings_as_first_frame() -> None:
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         writer.write(
@@ -1491,7 +1493,7 @@ async def test_server_settings_advertise_max_frame_size() -> None:
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         writer.write(b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n' + _encode_h2_settings([]))
@@ -1519,7 +1521,7 @@ async def test_server_settings_advertise_header_list_size() -> None:
         await send({'type': 'http.response.body', 'body': b''})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         h2_max_concurrent_streams=456,
         h2_max_header_list_size=123_456,
     )
@@ -1548,7 +1550,7 @@ async def test_invalid_ping_emits_goaway_after_valid_preface_and_settings() -> N
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         writer.write(
@@ -1580,7 +1582,7 @@ async def test_response_data_frames_respect_peer_max_frame_size() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': payload})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -1623,7 +1625,7 @@ async def test_response_data_frames_cap_at_server_target_when_peer_allows_more()
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': payload})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -1678,7 +1680,7 @@ async def test_streamed_multi_chunk_response_bytes_and_end_stream_placement() ->
             })
         await send({'type': 'http.response.body', 'body': chunks[-1]})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -1728,7 +1730,7 @@ async def test_rapid_reset_flood_triggers_enhance_your_calm_goaway() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -1798,7 +1800,7 @@ async def test_request_body_idle_timeout_only_resets_stalled_stream(
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'fast'})
 
-    config = Config(port=0, timeout_request_body_idle=0.1)
+    config = Config(bind='127.0.0.1:0', timeout_request_body_idle=0.1)
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -1899,7 +1901,7 @@ async def test_body_idle_timeout_spares_flow_controlled_final_response() -> None
         await release.wait()
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         lifespan='off',
         timeout_request_body_idle=0.2,
         timeout_h2_response_stall=10,
@@ -1963,7 +1965,7 @@ async def test_suppressed_trailers_retire_half_open_request_after_wire_end() -> 
             await release.wait()
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         lifespan='off',
         h2_max_concurrent_streams=1,
         timeout_request_body_idle=None,
@@ -2021,7 +2023,7 @@ async def test_disabled_grpc_rejects_before_policy_and_keeps_h2_sibling_usable()
         await send({'type': 'http.response.body', 'body': b''})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         grpc=False,
         limit_request_body_size=4,
         request_policies=(
@@ -2119,7 +2121,7 @@ async def test_enabled_grpc_stream_ignores_request_body_idle_timeout() -> None:
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(port=0, grpc=True, timeout_request_body_idle=0.05)
+    config = Config(bind='127.0.0.1:0', grpc=True, timeout_request_body_idle=0.05)
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -2220,7 +2222,7 @@ async def test_request_policy_owns_initial_and_refreshed_body_idle_deadlines() -
         await send({'type': 'http.response.body', 'body': b''})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         grpc=True,
         timeout_request_body_idle=0.12,
         request_policies=(
@@ -2329,7 +2331,7 @@ async def test_h2_header_block_size_limit_resets_stream() -> None:
     async def app(scope, receive, send):
         raise AssertionError('header block limit should reject before the app runs')
 
-    config = Config(port=0, h2_max_header_block_size=32)
+    config = Config(bind='127.0.0.1:0', h2_max_header_block_size=32)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -2373,7 +2375,7 @@ async def test_h2_single_frame_header_block_size_limit_ends_the_connection() -> 
     async def app(scope, receive, send):
         raise AssertionError('single-frame header block limit should reject early')
 
-    config = Config(port=0, h2_max_header_block_size=32)
+    config = Config(bind='127.0.0.1:0', h2_max_header_block_size=32)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -2416,7 +2418,7 @@ async def test_h2_header_field_limit_rejects_indexed_cookie_bomb() -> None:
         dispatched = True
         raise AssertionError('header field limit should reject before scope build')
 
-    config = Config(port=0, limit_request_fields=8)
+    config = Config(bind='127.0.0.1:0', limit_request_fields=8)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -2471,7 +2473,7 @@ async def test_h2_abandoned_header_fragment_ends_the_connection() -> None:
         })
         await send({'type': 'http.response.body', 'body': b'fast'})
 
-    config = Config(port=0, timeout_request_header=0.05)
+    config = Config(bind='127.0.0.1:0', timeout_request_header=0.05)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -2533,7 +2535,7 @@ async def test_h2_response_stall_timeout_resets_flow_control_blocked_stream() ->
         await send({'type': 'http.response.body', 'body': b'x' * 1024})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         timeout_h2_response_stall=0.05,
         timeout_keep_alive=10.0,
     )
@@ -2576,7 +2578,7 @@ async def test_h2_response_stall_policies_are_owned_per_stream() -> None:
         await send({'type': 'http.response.body', 'body': b'x' * 1024})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         timeout_h2_response_stall=None,
         request_policies=(
             RequestPolicy(
@@ -2665,7 +2667,7 @@ async def test_invalid_h2_preface_emits_goaway_protocol_error() -> None:
     async def app(scope, receive, send):
         raise AssertionError('invalid preface should fail before request dispatch')
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         try:
@@ -2695,7 +2697,7 @@ async def test_h2_inbound_frame_size_limit_ignores_larger_peer_setting() -> None
             'oversized control frame should close before any request runs'
         )
 
-    config = Config(port=0, h2_max_inbound_frame_size=16_384)
+    config = Config(bind='127.0.0.1:0', h2_max_inbound_frame_size=16_384)
     async with running_server(app, config) as server:
         reader, writer, conn, _authority = await open_h2_connection(
             port=server_port(server)
@@ -2727,7 +2729,7 @@ async def test_h2_padding_only_data_replenishes_flow_control_windows() -> None:
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(port=0, access_log=False, lifespan='off')
+    config = Config(bind='127.0.0.1:0', access_log=False, lifespan='off')
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -2794,7 +2796,7 @@ async def test_h2_receive_credit_waits_for_app_consumption_without_stalling_inpu
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(port=0, access_log=False, lifespan='off')
+    config = Config(bind='127.0.0.1:0', access_log=False, lifespan='off')
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -2866,7 +2868,7 @@ async def test_h2_backlogged_small_body_frames_are_coalesced_without_early_credi
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(port=0, access_log=False, lifespan='off')
+    config = Config(bind='127.0.0.1:0', access_log=False, lifespan='off')
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -2919,7 +2921,7 @@ async def test_h2_connection_close_response_header_is_stripped() -> None:
         })
         await send({'type': 'http.response.body', 'body': b'unreachable'})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server)), timeout=5
@@ -2939,7 +2941,9 @@ async def test_window_update_on_a_server_stream_id_is_a_protocol_error() -> None
     async def app(scope, receive, send):
         raise AssertionError('no request is made')
 
-    async with running_server(app, Config(port=0, access_log=False)) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', access_log=False)
+    ) as server:
         reader, writer, _conn, _authority = await open_h2_connection(
             port=server_port(server)
         )
@@ -2964,7 +2968,9 @@ async def test_h2_priority_accepts_idle_self_dependency_without_reset() -> None:
     async def app(scope, receive, send):
         raise AssertionError('PRIORITY must not create a request')
 
-    async with running_server(app, Config(port=0, access_log=False)) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', access_log=False)
+    ) as server:
         reader, writer, _conn, _authority = await open_h2_connection(
             port=server_port(server)
         )
@@ -2998,7 +3004,9 @@ async def test_h2_malformed_priority_resets_only_its_stream() -> None:
         if scope['path'] == '/three':
             stream_three_completed.set()
 
-    async with running_server(app, Config(port=0, access_log=False)) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', access_log=False)
+    ) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
         )
@@ -3051,7 +3059,9 @@ async def test_h2_malformed_priority_on_an_idle_stream_ends_the_connection() -> 
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    async with running_server(app, Config(port=0, access_log=False)) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', access_log=False)
+    ) as server:
         reader, writer, conn, _authority = await open_h2_connection(
             port=server_port(server)
         )
@@ -3104,7 +3114,9 @@ async def test_h2_fixed_length_violation_on_a_live_stream_ends_the_connection(
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    async with running_server(app, Config(port=0, access_log=False)) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', access_log=False)
+    ) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
         )
@@ -3168,7 +3180,9 @@ async def test_window_update_for_finished_streams_allocates_nothing() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    async with running_server(app, Config(port=0, access_log=False)) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', access_log=False)
+    ) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
         )
@@ -3240,7 +3254,9 @@ async def test_header_only_responses_retain_nothing_per_stream() -> None:
             await send({'type': 'http.response.start', 'status': 200, 'headers': []})
             await send({'type': 'http.response.body', 'body': b''})
 
-        async with running_server(app, Config(port=0, access_log=False)) as server:
+        async with running_server(
+            app, Config(bind='127.0.0.1:0', access_log=False)
+        ) as server:
             reader, writer, conn, authority = await open_h2_connection(
                 port=server_port(server)
             )
@@ -3303,7 +3319,7 @@ async def test_a_rejected_header_block_keeps_the_hpack_table_in_step() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    config = Config(port=0, access_log=False, limit_request_fields=8)
+    config = Config(bind='127.0.0.1:0', access_log=False, limit_request_fields=8)
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -3369,7 +3385,7 @@ async def test_uppercase_header_resets_stream_without_breaking_hpack_table() -> 
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    config = Config(port=0, access_log=False)
+    config = Config(bind='127.0.0.1:0', access_log=False)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -3453,7 +3469,7 @@ async def test_hpack_static_dynamic_and_never_indexed_match_python_reference() -
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    config = Config(port=0, access_log=False)
+    config = Config(bind='127.0.0.1:0', access_log=False)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -3534,7 +3550,7 @@ async def test_header_budget_then_bad_hpack_is_compression_error() -> None:
     async def app(scope, receive, send):
         raise AssertionError('should not run')
 
-    config = Config(port=0, access_log=False, limit_request_fields=1)
+    config = Config(bind='127.0.0.1:0', access_log=False, limit_request_fields=1)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)

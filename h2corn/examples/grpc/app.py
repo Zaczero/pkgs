@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, cast
 from asgi_lifespan import LifespanManager
 from connectrpc.code import Code
 from connectrpc.errors import ConnectError
-from h2corn import Config, RequestPolicy, serve
+from h2corn import Config, RequestPolicy, run
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Mount, Route
@@ -137,10 +137,9 @@ async def _notebook_service() -> AsyncGenerator[Notebook, None]:
 
 
 if __name__ == '__main__':
-    serve(
-        create_app,
-        Config(
-            port=8000,
+    run(
+        factory=create_app,
+        config=Config(
             grpc=True,
             lifespan='on',
             limit_request_body_size=64 * 1024 * 1024,
@@ -153,5 +152,4 @@ if __name__ == '__main__':
                 ),
             ),
         ),
-        factory=True,
     )

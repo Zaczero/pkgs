@@ -1236,48 +1236,72 @@ mod tests {
                 ConnectionSecurity::Plaintext,
             );
 
-            let label_for =
-                |name: &[u8], value: &'static [u8], expected: &str, overridden: bool| {
-                    let head = Bytes::from_static(value);
-                    let mut headers = H1RequestHeaders::new(head.clone());
-                    let mut header_meta = RequestHeaderMeta::default();
-                    if !name.is_empty() {
-                        let known = headers.push(name, &head).unwrap().expect("known field");
-                        header_meta.observe_known_header_slice(known, &head, 0, true);
-                    }
-                    let request = RequestHead {
-                        http_version: HttpVersion::Http1_1,
-                        method: Method::GET,
-                        target: RequestTarget::normal(
-                            BytesStr::from_static("http"),
-                            BytesStr::from_static("/"),
-                        ),
-                        headers: RequestHeaders::from_h1(headers),
-                        header_meta,
-                    };
-                    let context = RequestContext::new(Arc::clone(&connection), request);
-                    let resolved = resolve_scope_view_for_asgi(
-                        &context.request,
-                        &connection.config,
-                        &connection.info,
-                    );
-                    assert_eq!(resolved.client_overridden, overridden);
-                    let (host, port) = resolved.view.client.expect("peer client");
-                    host.with_text(|host| assert_eq!(host, expected));
-                    let log = ActiveAccessLog::new(&context);
-                    drop(context);
-                    assert_eq!(log.per_request_client_label.is_some(), overridden);
-                    assert_eq!(log.client_label().trim_end(), format!("{expected}:{port}"));
+            let label_for = |name: &[u8],
+                             value: &'static [u8],
+                             expected: &str,
+                             expected_port: u16,
+                             expected_label: &str| {
+                let overridden = expected != "127.0.0.1";
+                let head = Bytes::from_static(value);
+                let mut headers = H1RequestHeaders::new(head.clone());
+                let mut header_meta = RequestHeaderMeta::default();
+                if !name.is_empty() {
+                    let known = headers.push(name, &head).unwrap().expect("known field");
+                    header_meta.observe_known_header_slice(known, &head, 0, true);
+                }
+                let request = RequestHead {
+                    http_version: HttpVersion::Http1_1,
+                    method: Method::GET,
+                    target: RequestTarget::normal(
+                        BytesStr::from_static("http"),
+                        BytesStr::from_static("/"),
+                    ),
+                    headers: RequestHeaders::from_h1(headers),
+                    header_meta,
                 };
-            label_for(b"", b"", "127.0.0.1", false);
-            label_for(b"x-forwarded-for", b"not an ip", "127.0.0.1", false);
-            label_for(b"x-forwarded-prefix", b"/edge", "127.0.0.1", false);
-            label_for(b"x-forwarded-for", b"198.51.100.9", "198.51.100.9", true);
+                let context = RequestContext::new(Arc::clone(&connection), request);
+                let resolved = resolve_scope_view_for_asgi(
+                    &context.request,
+                    &connection.config,
+                    &connection.info,
+                );
+                assert_eq!(resolved.client_overridden, overridden);
+                let (host, port) = resolved.view.client.expect("peer client");
+                host.with_text(|host| assert_eq!(host, expected));
+                assert_eq!(port, expected_port);
+                let log = ActiveAccessLog::new(&context);
+                drop(context);
+                assert_eq!(log.per_request_client_label.is_some(), overridden);
+                assert_eq!(log.client_label().trim_end(), expected_label);
+            };
+            label_for(b"", b"", "127.0.0.1", 54321, "127.0.0.1:54321");
+            label_for(
+                b"x-forwarded-for",
+                b"not an ip",
+                "127.0.0.1",
+                54321,
+                "127.0.0.1:54321",
+            );
+            label_for(
+                b"x-forwarded-prefix",
+                b"/edge",
+                "127.0.0.1",
+                54321,
+                "127.0.0.1:54321",
+            );
+            label_for(
+                b"x-forwarded-for",
+                b"198.51.100.9",
+                "198.51.100.9",
+                0,
+                "198.51.100.9",
+            );
             label_for(
                 b"forwarded",
-                b"for=203.0.113.7;proto=https",
+                b"for=\"203.0.113.7:3123\";proto=https",
                 "203.0.113.7",
-                true,
+                3123,
+                "203.0.113.7:3123",
             );
         });
     }

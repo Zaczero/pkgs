@@ -39,7 +39,7 @@ async def test_fragmented_trailers_deliver_request_end(fragments: int) -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    config = Config(port=0, access_log=False)
+    config = Config(bind='127.0.0.1:0', access_log=False)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -114,7 +114,7 @@ async def test_fragmented_trailers_without_end_stream_resets_stream_keeps_hpack(
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    config = Config(port=0, access_log=False)
+    config = Config(bind='127.0.0.1:0', access_log=False)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -190,7 +190,7 @@ async def test_trailer_budget_rejection_then_dynamic_index_reuse() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    config = Config(port=0, access_log=False, limit_request_fields=2)
+    config = Config(bind='127.0.0.1:0', access_log=False, limit_request_fields=2)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -267,7 +267,7 @@ async def test_refused_new_stream_insertion_then_successful_indexed_request() ->
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    config = Config(port=0, access_log=False, h2_max_concurrent_streams=1)
+    config = Config(bind='127.0.0.1:0', access_log=False, h2_max_concurrent_streams=1)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -364,7 +364,7 @@ async def test_tracked_rejected_stream_insertion_then_successful_request() -> No
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    config = Config(port=0, access_log=False)
+    config = Config(bind='127.0.0.1:0', access_log=False)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -454,7 +454,7 @@ async def test_non_continuation_interrupts_header_block(
     async def app(scope, receive, send):
         raise AssertionError('interrupted header block must not reach the app')
 
-    config = Config(port=0, access_log=False)
+    config = Config(bind='127.0.0.1:0', access_log=False)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -496,7 +496,7 @@ async def test_wrong_stream_continuation_is_connection_protocol_error() -> None:
     async def app(scope, receive, send):
         raise AssertionError('mismatched CONTINUATION must not reach the app')
 
-    config = Config(port=0, access_log=False)
+    config = Config(bind='127.0.0.1:0', access_log=False)
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -565,7 +565,7 @@ async def test_header_timeout_on_tracked_trailers_ends_the_connection() -> None:
         await send({'type': 'http.response.body', 'body': b'ok'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         access_log=False,
         timeout_request_header=0.05,
         h2_max_concurrent_streams=1,

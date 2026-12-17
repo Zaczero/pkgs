@@ -42,7 +42,9 @@ def _headers(event: ExchangeEvent) -> list[tuple[bytes, bytes]]:
 
 async def _h2_exchange(app, *, hint_received: asyncio.Event | None = None):
     """Drive one H2 request, returning every interim and final event in order."""
-    async with running_server(app, Config(port=0, lifespan='off')) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
         )
@@ -166,7 +168,9 @@ async def test_the_extension_is_not_offered_on_http1() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    async with running_server(app, Config(port=0, lifespan='off')) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
         await http1_request(
             port=server_port(server),
             request=b'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n',
@@ -239,7 +243,9 @@ async def test_a_hint_after_the_final_body_does_not_destroy_the_response() -> No
         await send({'type': 'http.response.early_hint', 'links': LINKS})
         await send({'type': 'http.response.trailers', 'headers': [(b'x-t', b'1')]})
 
-    async with running_server(app, Config(port=0, lifespan='off')) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         writer.write(
             b'GET / HTTP/1.1\r\nHost: x\r\nTE: trailers\r\nConnection: close\r\n\r\n'

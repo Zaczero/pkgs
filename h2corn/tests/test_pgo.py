@@ -47,18 +47,23 @@ def test_generator_records_joined_worker_before_retirement(tmp_path, monkeypatch
             receipt = tmp_path / 'exit-37.json'
             retired = []
 
-            def retire(sentinel, instance, *, replacement):
+            def retire(self, sentinel, instance, *, replacement):
                 assert receipt.is_file()
                 retired.append((sentinel, instance, replacement))
 
-            state = SimpleNamespace(
+            supervisor_type = symbols['_Supervisor']
+            monkeypatch.setattr(supervisor_type, 'retire_worker', retire)
+            state = supervisor_type(
+                app=None,
+                config=h2corn.Config(),
+                fds=(),
+                identity=None,
+                prepared_config=None,
+                selector=None,
                 workers={9: worker},
-                reload_cycle=SimpleNamespace(replacement=9),
-                retire_worker=retire,
+                reload_cycle=symbols['_ReloadCycle'](target=8, replacement=9),
             )
-            symbols['_Supervisor'].handle_worker_event(
-                state, symbols['_WorkerEvent'].EXIT, 9
-            )
+            state.handle_worker_event(symbols['_WorkerEvent'].EXIT, 9)
             assert retired == [(9, worker, True)]
             assert json.loads(receipt.read_bytes()) == {
                 'pid': 37,

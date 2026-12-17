@@ -1,11 +1,11 @@
 ---
-description: Lifespan scope and startup and shutdown messages exported by h2corn.types.
+description: ASGI startup and shutdown events in h2corn.types.
 ---
 
 # Lifespan scope and messages
 
-Use these mappings in `h2corn.types` for application startup and shutdown events
-in the ASGI lifespan protocol.
+With lifespan enabled, each event loop runs its own lifespan. Requests on that loop receive a
+shallow copy of the state set during startup.
 
 ::: h2corn.types.LifespanScope
     options:

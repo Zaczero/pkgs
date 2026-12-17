@@ -31,6 +31,8 @@ enum SlotAbandonment<T> {
 }
 
 pub(crate) trait SlotValue {
+    const REQUEST: bool = false;
+
     fn report_unaccepted(self, shard: &Shard);
 }
 
@@ -39,6 +41,8 @@ impl SlotValue for () {
 }
 
 impl SlotValue for Result<(), H2CornError> {
+    const REQUEST: bool = true;
+
     fn report_unaccepted(self, shard: &Shard) {
         if let Err(error) = self {
             shard.push(PumpEvent::ReportUnraisable {
@@ -220,7 +224,10 @@ impl<T: SlotValue, Guard> Drop for SlotFuture<T, Guard> {
         };
         match self.slot.abandon() {
             SlotAbandonment::Unresolved(Some(task)) => {
-                shard.push(super::PumpEvent::CancelTask { task });
+                shard.push(super::PumpEvent::CancelTask {
+                    task,
+                    request: T::REQUEST,
+                });
             },
             SlotAbandonment::Unresolved(None)
             | SlotAbandonment::Settled

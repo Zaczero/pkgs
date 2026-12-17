@@ -225,7 +225,7 @@ async def _running_factory_server(
     factory: Callable[[], Starlette],
     config: Config,
 ) -> AsyncGenerator[Server, None]:
-    server = Server(factory, config, factory=True)
+    server = Server(factory=factory, config=config)
     serving = asyncio.create_task(server.serve())
     await wait_for_server(server, serving)
     try:
@@ -262,7 +262,7 @@ def _connect_app(
     config: Config | None = None,
 ) -> tuple[Starlette, Config]:
     if config is None:
-        config = Config(port=0, lifespan='on', grpc=True)
+        config = Config(bind='127.0.0.1:0', lifespan='on', grpc=True)
     else:
         config = replace(config, grpc=True)
     return _app(service), config
@@ -634,7 +634,7 @@ async def test_factory_and_lifespan_use_the_serving_loop() -> None:
         _running_factory_server(
             create_app,
             Config(
-                port=0,
+                bind='127.0.0.1:0',
                 grpc=True,
                 lifespan='on',
                 timeout_graceful_shutdown=2.0,
@@ -701,7 +701,7 @@ async def test_rpc_and_ordinary_http_share_one_listener() -> None:
     from examples.grpc.app import create_app
 
     app = create_app()
-    config = Config(port=0, grpc=True, lifespan='on')
+    config = Config(bind='127.0.0.1:0', grpc=True, lifespan='on')
 
     async with running_server(app, config) as server:
         port = server_port(server)
@@ -725,7 +725,7 @@ async def test_rpc_and_ordinary_http_share_one_listener() -> None:
 
 async def test_enabled_grpc_upload_is_exempt_from_the_global_body_cap() -> None:
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         lifespan='on',
         limit_request_body_size=128,
     )
@@ -750,7 +750,7 @@ async def test_enabled_grpc_upload_is_exempt_from_the_global_body_cap() -> None:
 async def test_enabled_grpc_duplex_stream_allows_an_idle_gap() -> None:
     service = _NotebookService()
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         lifespan='on',
         timeout_request_body_idle=0.05,
     )
@@ -798,7 +798,7 @@ async def test_grpc_over_tls_uses_existing_certificate_helpers(tmp_path: Path) -
     app, config = _connect_app(
         _NotebookService(),
         Config(
-            port=0,
+            bind='127.0.0.1:0',
             lifespan='on',
             certfile=certificate,
             keyfile=private_key,
@@ -832,7 +832,7 @@ async def test_grpc_over_mutual_tls_uses_existing_certificate_helpers(
     app, config = _connect_app(
         _NotebookService(),
         Config(
-            port=0,
+            bind='127.0.0.1:0',
             lifespan='on',
             certfile=server_cert,
             keyfile=server_key,

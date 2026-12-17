@@ -984,6 +984,7 @@ pub(crate) mod test_fixtures {
             access_log: false,
             log_format: LogFormat::Text,
             root_path: Box::from(""),
+            stripped_prefix_len: 0,
             root_path_scope: pyo3::sync::PyOnceLock::new(),
             limit_request_fields: None,
             http1: Http1Config {

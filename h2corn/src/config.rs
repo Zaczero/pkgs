@@ -69,6 +69,8 @@ bitflags! {
         const PORT = 1 << 3;
         const PREFIX = 1 << 4;
         const FORWARDED = 1 << 5;
+        // The same header as PREFIX, but removed before the request reached us.
+        const STRIPPED_PREFIX = 1 << 6;
     }
 }
 
@@ -201,7 +203,9 @@ pub(crate) struct ServerConfig {
     pub binds: Box<[BindTarget]>,
     pub access_log: bool,
     pub log_format: LogFormat,
+    /// Full static ASGI mount: stripped prefix followed by the retained root.
     pub root_path: Box<str>,
+    pub stripped_prefix_len: usize,
     /// `root_path` as the scope sees it, built once per configuration.
     ///
     /// Every request under a mounted application carries the same string, and

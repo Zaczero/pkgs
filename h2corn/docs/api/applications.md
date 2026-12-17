@@ -4,10 +4,9 @@ description: ASGI application aliases, callables, and message unions exported by
 
 # ASGI applications and aliases
 
-Use the aliases in `h2corn.types` to annotate an ASGI application, factory, or
-message handler. [`Application`][h2corn.types.Application] covers both
-[`ASGIApp`][h2corn.types.ASGIApp], which names the exact scope and message types,
-and the broader mutable-mapping annotations used by web frameworks.
+[`Application`][h2corn.types.Application] accepts two callback signatures:
+[`ASGIApp`][h2corn.types.ASGIApp] uses the precise scope and message types
+in `h2corn.types`; framework callbacks can use mutable mappings instead.
 
 ::: h2corn.types.ASGIApp
     options:

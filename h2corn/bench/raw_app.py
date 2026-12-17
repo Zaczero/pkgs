@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from h2corn import HTTPResponseBody, HTTPResponseStart, Receive, Scope, Send
+    from h2corn.types import HTTPResponseBody, HTTPResponseStart, Receive, Scope, Send
 
 FILE_RESPONSE_PATH = Path('bench/_file_response_payload.bin')
 DOWNLOAD_CHUNK = b'x' * (16 * 1024)
@@ -175,7 +175,7 @@ async def app(scope: Scope, receive: Receive, send: Send) -> None:
         return
 
     if path == '/__bench/worker-pid':
-        # Read at request time: the app module is imported before the
+        # Read at request time: a server may import the app before the
         # supervisor forks, so a module-level pid would name the supervisor
         # and every worker would look like the same process.
         await send(PLAIN_START)

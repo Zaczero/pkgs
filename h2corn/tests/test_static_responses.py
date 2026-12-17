@@ -51,7 +51,7 @@ async def test_static_get_and_dynamic_fallback():
         await send({'type': 'http.response.start', 'status': 204})
         await send({'type': 'http.response.body'})
 
-    async with running_server(app, Config(port=0, lifespan='on')) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0', lifespan='on')) as server:
         port = server_port(server)
         status, headers, data, _ = await http1_request(
             port=port,
@@ -100,7 +100,7 @@ async def test_static_get_and_dynamic_fallback():
             assert await h2_request(port=port, **({'path': '/a'} | extra)) == (204, b'')
             assert len(calls) == count + 1
     async with running_server(
-        app, Config(port=0, lifespan='on', root_path='/sub')
+        app, Config(bind='127.0.0.1:0', lifespan='on', root_path='/sub')
     ) as server:
         assert await h2_request(port=server_port(server), path='/a') == (204, b'')
 
@@ -143,7 +143,7 @@ async def test_exact_encoding_choices_and_capacity_cutoff(protocol):
         await send({'type': 'http.response.start', 'status': 204})
         await send({'type': 'http.response.body'})
 
-    async with running_server(app, Config(port=0, lifespan='on')) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0', lifespan='on')) as server:
         port = server_port(server)
 
         async def request(path, fields):

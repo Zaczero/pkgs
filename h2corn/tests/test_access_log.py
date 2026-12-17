@@ -39,6 +39,7 @@ async def app(scope, receive, send):
 """,
     expected_status: int = 200,
     expected_body: bytes = b'hello',
+    forwarded_for: bytes | None = None,
 ) -> str:
     # The process-wide batched sink must finish with the test that produced it.
     script = f"""
@@ -56,10 +57,11 @@ async def main():
         server = Server(
             app,
             Config(
-                port=0,
+                bind='127.0.0.1:0',
                 access_log=access_log,
                 log_format=log_format,
                 lifespan='off',
+                proxy_headers={forwarded_for is not None},
             ),
         )
         servers.append(server)
@@ -98,13 +100,14 @@ asyncio.run(main(), debug=False)
                 )
                 port = int(address.decode().rsplit(':', 1)[1])
                 ports.append(port)
+            headers = b'Host: x\r\nConnection: close\r\n'
+            if forwarded_for is not None:
+                headers += b'X-Forwarded-For: ' + forwarded_for + b'\r\n'
             responses = await asyncio.gather(
                 *(
                     http1_request(
                         port=port,
-                        request=b'GET '
-                        + target
-                        + b' HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n',
+                        request=b'GET ' + target + b' HTTP/1.1\r\n' + headers + b'\r\n',
                     )
                     for port, (_, _, target) in zip(ports, servers, strict=True)
                 )
@@ -176,6 +179,16 @@ async def test_json_access_log_emits_one_parsable_record_per_request(
     # The client label carries no column padding -- that belongs to the text
     # line, and a forwarded host may legitimately end in a space.
     assert record['client'] == record['client'].strip()
+
+
+@pytest.mark.parametrize('address', [b'203.0.113.10', b'[2001:db8::1]:41234'])
+async def test_access_log_uses_only_the_forwarded_client_port(
+    tmp_path: Path, address: bytes
+) -> None:
+    stderr = await _serve_requests(
+        tmp_path / 'server.stderr', (('json', True, b'/'),), forwarded_for=address
+    )
+    assert _json_records(stderr)[-1]['client'] == address.decode()
 
 
 async def test_json_access_log_escapes_a_hostile_target(
@@ -309,7 +322,7 @@ async def test_programmatic_supervisor_keeps_json_diagnostics(
     script = f"""
 import os
 import signal
-from h2corn import Config, serve
+from h2corn import Config, run
 
 async def app(scope, receive, send):
     assert scope['type'] == 'lifespan'
@@ -321,7 +334,11 @@ async def app(scope, receive, send):
     assert (await receive())['type'] == 'lifespan.shutdown'
     await send({{'type': 'lifespan.shutdown.complete'}})
 
-serve(app, Config(port=0, lifespan='on', log_format='json', loop='asyncio'))
+try:
+    run(app, Config(bind='127.0.0.1:0', lifespan='on', log_format='json', loop='asyncio'))
+except RuntimeError as error:
+    assert {fail_startup!r} and 'failed startup before the server was ready' in str(error)
+    raise SystemExit(1) from None
 """
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -330,18 +347,7 @@ serve(app, Config(port=0, lifespan='on', log_format='json', loop='asyncio'))
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    prefix = bytearray()
     try:
-        if fail_startup:
-            assert process.stderr is not None
-            async with asyncio.timeout(HANG_BOUND):
-                while line := await process.stderr.readline():
-                    prefix.extend(line)
-                    if json.loads(line)['event'] == 'worker_failed':
-                        process.terminate()
-                        break
-                else:
-                    pytest.fail('worker exited without reporting its startup failure')
         stdout, stderr = await asyncio.wait_for(
             process.communicate(), timeout=HANG_BOUND
         )
@@ -350,7 +356,7 @@ serve(app, Config(port=0, lifespan='on', log_format='json', loop='asyncio'))
             process.kill()
             await process.wait()
     assert not stdout
-    records = _json_records((prefix + stderr).decode())
+    records = _json_records(stderr.decode())
     events = [r['event'] for r in records]
     assert 'worker_started' in events
     assert 'supervisor_stopping' in events
@@ -360,8 +366,11 @@ serve(app, Config(port=0, lifespan='on', log_format='json', loop='asyncio'))
     assert started['pid'] == process.pid
     assert started['worker_pid'] != process.pid
     failures = [r for r in records if r['event'] == 'worker_failed']
-    assert bool(failures) is fail_startup
+    assert len(failures) == int(fail_startup)
+    assert events.count('supervisor_failed') == int(fail_startup)
     if fail_startup:
+        assert process.returncode == 1
+        assert 'application raised before startup completed' in failures[0]['detail']
         assert 'RuntimeError: worker startup canary' in failures[0]['detail']
         assert failures[0]['pid'] == next(
             r['worker_pid'] for r in records if r['event'] == 'worker_started'
@@ -421,7 +430,7 @@ async def app(scope, receive, send):
     assert (await receive())['type'] == 'websocket.disconnect'
 
 async def main():
-    server = Server(app, Config(port=0, lifespan='off', log_format='json'))
+    server = Server(app, Config(bind='127.0.0.1:0', lifespan='off', log_format='json'))
     task = asyncio.create_task(server.serve())
     try:
         await server.wait_started()
@@ -483,7 +492,7 @@ async def app(scope, receive, send):
     await send({'type': 'http.response.body', 'body': b''})
 
 async def main():
-    server = Server(app, Config(port=0, lifespan='off', log_format='json'))
+    server = Server(app, Config(bind='127.0.0.1:0', lifespan='off', log_format='json'))
     task = asyncio.create_task(server.serve())
     await server.wait_started()
     print(server.addresses[0], flush=True)

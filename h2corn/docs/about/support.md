@@ -4,11 +4,15 @@ description: Where to file h2corn bugs and security reports, what to include, an
 
 # Support
 
-Get help with h2corn, report a security issue privately, or arrange commercial support.
-
 ## Issues, questions, and feature requests
 
-File bug reports, questions, and feature requests in the [GitHub issue tracker](https://github.com/Zaczero/pkgs/issues). Include the `h2corn --version`, Python version, OS, relevant `h2corn --print-config` output or proxy topology, and the full traceback. Omit TLS private keys, credentials, cookies, and sensitive headers.
+Use the [GitHub issue tracker](https://github.com/Zaczero/pkgs/issues). For bugs, include:
+
+- `h2corn --version` output, Python version, and OS
+- Relevant `h2corn --print-config` output or proxy topology
+- The full traceback
+
+Redact TLS private keys, credentials, cookies, and sensitive headers.
 
 ## Security disclosures
 
@@ -16,4 +20,4 @@ Report security issues through [GitHub's private vulnerability reporting](https:
 
 ## Commercial support
 
-Paid engineering support (architecture/proxy reviews, migrations, performance audits, and prioritized fixes) is available for teams running h2corn in production. Reach out at [monicz.dev](https://monicz.dev/#get-in-touch).
+For paid help with production deployments, contact [monicz.dev](https://monicz.dev/#get-in-touch). Services include architecture and proxy reviews, migrations, performance audits, and prioritized fixes.

@@ -1,13 +1,13 @@
 import asyncio
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Coroutine, Iterable
 from typing import Literal, assert_type, cast, get_args, get_origin, get_type_hints
 
 import h2corn
 import pytest
 from fastapi import FastAPI
-from h2corn import Config, RequestPolicy, SendAfterCloseError, Server, serve
+from h2corn import Config, RequestPolicy, SendAfterCloseError, Server, run
 from h2corn.types import (
     Application,
     ApplicationFactory,
@@ -71,7 +71,7 @@ assert h2corn.__all__ == (
     'RequestPolicy',
     'SendAfterCloseError',
     'Server',
-    'serve',
+    'run',
 )
 assert 'h2corn._server' not in sys.modules
 assert 'h2corn._lib' not in sys.modules
@@ -98,14 +98,25 @@ async def _typed_app(scope: Scope, receive: Receive, send: Send) -> None:
 def _factory_entrypoint_types(
     precise: ApplicationFactory,
     framework: type[FastAPI],
-    dynamic_factory: bool,
+    config: Config,
 ) -> None:
-    assert_type(Server(precise, factory=True), Server)
-    assert_type(Server(framework, factory=True), Server)
-    assert_type(Server(precise, factory=dynamic_factory), Server)
-    assert_type(serve(precise, factory=True), None)
-    assert_type(serve(framework, factory=True), None)
-    assert_type(serve(precise, factory=dynamic_factory), None)
+    assert_type(Server(_typed_app, config), Server)
+    assert_type(Server(factory=precise), Server)
+    assert_type(Server(factory=framework, config=config), Server)
+    assert_type(run(_typed_app, config), None)
+    assert_type(run('shop:app', config), None)
+    assert_type(run(factory=precise), None)
+    assert_type(run(factory=framework, config=config), None)
+    assert_type(run(factory='shop:build', config=config), None)
+    h2corn.rnu(_typed_app, config)  # pyright: ignore[reportAttributeAccessIssue] - lazy exports must not admit unknown names.
+
+
+def test_public_launch_hints_resolve_at_runtime() -> None:
+    assert get_type_hints(Server.wait_closed)['return'] == Coroutine[None, None, None]
+    for fn in (run, Server.__init__):
+        annotations = get_type_hints(fn)
+        assert annotations['config'] == Config | None
+        assert annotations['return'] is type(None)
 
 
 def _config_converter_input_types() -> None:
@@ -198,10 +209,15 @@ async def _typed_websocket_utf8(scope: Scope, receive: Receive, send: Send) -> N
 def _extension_types_expose_supported_capabilities() -> None:
     parameters: ExtensionParameters = {}
     http: HTTPExtensions = {
+        'h2corn.http.bytespan': {'version': 1},
         'http.response.pathsend': parameters,
         'http.response.zerocopysend': parameters,
     }
     websocket: WebSocketExtensions = {'websocket.http.response': parameters}
+    span = http.get('h2corn.http.bytespan')
+    if span is not None:
+        assert_type(span['version'], Literal[1])
+        assert_type(span.get('version'), Literal[1] | None)
     assert_type(http['http.response.pathsend'], ExtensionParameters)
     assert_type(websocket['websocket.http.response'], ExtensionParameters)
 
@@ -346,7 +362,7 @@ async def test_http_scope_matches_its_published_contract(
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(port=0, root_path=root_path, lifespan=lifespan)
+    config = Config(bind='127.0.0.1:0', root_path=root_path, lifespan=lifespan)
     async with running_server(app, config) as server:
         if protocol == 'h1':
             await http1_request(

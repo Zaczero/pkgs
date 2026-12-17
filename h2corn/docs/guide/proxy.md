@@ -4,7 +4,7 @@ description: Run h2corn behind nginx, Caddy, or HAProxy over a private h2c upstr
 
 # Behind a reverse proxy
 
-Terminate client TLS and ALPN at the reverse proxy, and forward ordinary HTTP requests to h2corn over cleartext HTTP/2 (`h2c` [prior knowledge](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.3)) on a private TCP or Unix socket. Keeping those requests on HTTP/2 avoids HTTP/1.1 downgrade framing ambiguities ([request smuggling](https://portswigger.net/web-security/request-smuggling/advanced/http2-downgrading)). To terminate TLS directly instead, see [Direct TLS](tls.md).
+Terminate TLS and negotiate ALPN at the reverse proxy. Forward ordinary HTTP requests to h2corn over cleartext HTTP/2 (`h2c` [prior knowledge](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.3)) on a private TCP or Unix socket. Keeping those requests on HTTP/2 avoids HTTP/1.1 downgrade framing ambiguities ([request smuggling](https://portswigger.net/web-security/request-smuggling/advanced/http2-downgrading)). To terminate TLS directly instead, see [Direct TLS](tls.md).
 
 <figure class="proxy-route">
   <div class="hops" role="img" aria-label="A public client reaches the reverse proxy over HTTPS. Inside the private trust boundary the proxy forwards ordinary requests to h2corn over cleartext HTTP/2 with prior knowledge.">
@@ -17,7 +17,7 @@ Terminate client TLS and ALPN at the reverse proxy, and forward ordinary HTTP re
       <p><strong>h2corn</strong><br>ASGI application</p>
     </div>
   </div>
-  <figcaption>The edge terminates client TLS; ordinary HTTP requests use h2c on the private hop. h2corn trusts forwarding metadata only from allowlisted proxy peers.</figcaption>
+  <figcaption>h2corn trusts forwarding metadata only from allowlisted proxy peers.</figcaption>
 </figure>
 
 ## Proxy requirements
@@ -32,12 +32,68 @@ Terminate client TLS and ALPN at the reverse proxy, and forward ordinary HTTP re
 
 Both mechanisms are opt-in and restricted to peers in [`--trusted-peers`](../configuration.md#option-trusted_peers):
 
-- **[`--proxy-headers`](../configuration.md#option-proxy_headers)** interprets `X-Forwarded-For` and `X-Forwarded-Proto` by default. Select additional `X-Forwarded-*` facts with [`--forwarded-fields`](../configuration.md#option-forwarded_fields) `for,proto,host,port,prefix`, or `--forwarded-fields forwarded` for [RFC 7239](https://datatracker.ietf.org/doc/html/rfc7239) `Forwarded` (dialects cannot be combined). Starting with `--proxy-headers` and an empty `--forwarded-fields` or `--trusted-peers` fails validation.
+- **[`--proxy-headers`](../configuration.md#option-proxy_headers)** uses `X-Forwarded-For` and `X-Forwarded-Proto` by default. [`--forwarded-fields`](../configuration.md#option-forwarded_fields) replaces that list. Keep `for,proto` when adding `host`, `port` or a [mount prefix](#mount-paths). For [RFC 7239](https://datatracker.ietf.org/doc/html/rfc7239) `Forwarded`, select `forwarded` alone. Empty field or peer lists fail validation with `--proxy-headers`.
 - **[`--proxy-protocol`](../configuration.md#option-proxy_protocol) `v1|v2`** parses HAProxy's [PROXY protocol](https://github.com/haproxy/haproxy/blob/master/doc/proxy-protocol.txt) preamble for transport-level client addresses when the proxy is configured to send it.
 
-With `--proxy-headers` enabled, h2corn strips every recognized forwarding header (including underscore spellings such as `X_Forwarded_For`) that is not selected or arrives from an untrusted peer before building `scope["headers"]`; selected headers from trusted peers remain visible to the application.
+Have the edge overwrite every selected header. With `--proxy-headers` enabled,
+h2corn removes recognized forwarding headers it doesn't use from `scope["headers"]`,
+including underscore spellings such as `X_Forwarded_For`. This includes all
+forwarding headers it recognizes from untrusted peers.
 
-When evaluating `X-Forwarded-For` or `Forwarded`, h2corn walks from the right, skipping hops in `--trusted-peers` and picking the first untrusted address. The single-edge templates below overwrite `X-Forwarded-For` with the direct client address (`$remote_addr` in nginx, `%[src]` in HAProxy) so untrusted client values are discarded at the edge. Behind a multi-hop trusted proxy chain, append instead (`proxy_add_x_forwarded_for`, `option forwardfor`, or Caddy's default) and include every upstream proxy in `--trusted-peers`.
+Validate the public hostname and port at the edge. Send that authority as `Host`
+(or HTTP/2 `:authority`) on both HTTP and WebSocket routes. For example, for
+`https://example.com:8443`, send `Host: example.com:8443`. Trusted forwarded
+host and port values can override `scope["server"]`, but don't rewrite `Host`.
+Starlette and FastAPI use `Host` when present to build absolute URLs.
+
+h2corn reads `X-Forwarded-For` or `Forwarded` from right to left, skipping addresses in `--trusted-peers` until it finds the first untrusted address.
+
+The single-edge templates overwrite `X-Forwarded-For` with the direct client address (`$remote_addr` in nginx, `%[src]` in HAProxy) so untrusted client values are discarded at the edge. With several trusted proxies, append instead (`proxy_add_x_forwarded_for`, `option forwardfor`, or Caddy's default) and include every upstream proxy in `--trusted-peers`.
+
+The client address and port in `scope["client"]` and the access log come from the
+same hop. For example, `X-Forwarded-For: 203.0.113.10` gives `("203.0.113.10", 0)`
+and the log omits the unknown port. An explicit port, as in
+`Forwarded: for="[2001:db8::1]:41234"`, appears in both.
+
+## Mount paths
+
+Compare the public path with the path in h2corn's access log. Set
+[`--root-path`](../configuration.md#option-root_path) for the mount the proxy **keeps**
+and [`--stripped-prefix`](../configuration.md#option-stripped_prefix) for the part it
+**removes**. For a public request to `/edge/app/posts/`:
+
+| Path reaching h2corn | Server options |
+| --- | --- |
+| `/edge/app/posts/` | `--root-path /edge/app` |
+| `/app/posts/` | `--stripped-prefix /edge --root-path /app` |
+| `/posts/` | `--stripped-prefix /edge/app` |
+
+All three give the app `root_path="/edge/app"` and `path="/edge/app/posts/"`.
+For both HTTP and WebSockets, h2corn restores only the stripped part to `path`.
+It never guesses from matching segments: `/app/app/posts/` can be a valid path.
+`raw_path`, `query_string` and request policy matching still use the request as
+received. In the middle row, match policies against `/app/posts/`.
+
+If the mount varies, have the trusted proxy overwrite `X-Forwarded-Prefix`.
+Select **either** `prefix` for a retained mount **or** `stripped-prefix` for a
+removed one. For the middle row, a loopback proxy sending `X-Forwarded-Prefix: /edge`
+lets you replace `--stripped-prefix /edge` with:
+
+```bash
+h2corn hello:app --proxy-headers --trusted-peers 127.0.0.1 \
+  --forwarded-fields for,proto,stripped-prefix --root-path /app
+```
+
+Don't repeat the same mount in the header and configuration. Stripped parts
+come before retained parts; within each group the header comes first. Use
+decoded paths starting with `/` (`/a%20b` stays literal). Trailing slashes are
+removed, `/` means no mount and relative header values are ignored.
+
+**Check through the public proxy.** For a route registered at `/posts/`, request
+`/edge/app/posts?sort=a`. Check that the slash redirect points to
+`https://example.com:8443/edge/app/posts/?sort=a` on the example origin above.
+Follow it and check a generated link and a WebSocket connection under the same
+mount, using `wss://example.com:8443/edge/app/ws` for a `/ws` route.
 
 ## nginx
 
@@ -105,9 +161,7 @@ if the proxy uses it for WebSocket upgrades; an HTTP/2-only listener requires
 
 Set [`--trusted-peers`](../configuration.md#option-trusted_peers) to the bridge or
 overlay CIDRs that contain the proxy addresses **as seen by h2corn**, not the
-public clients' CIDRs. For example, on a dedicated backend with subnet
-`172.30.0.0/24`, add this to the h2corn service in Compose. Replace the subnet
-with your backend network's actual subnet:
+public clients' CIDRs. For a dedicated `172.30.0.0/24` backend, the h2corn service in Compose would use:
 
 ```yaml title="Compose service settings (configuration template)"
 environment:

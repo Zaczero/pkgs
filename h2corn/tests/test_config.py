@@ -1,16 +1,17 @@
 import argparse
 import dataclasses
+import inspect
 import os
 import pickle
 import sys
 import tomllib
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, assert_type, cast, get_type_hints
 
 import pytest
 from h2corn import Config, RequestPolicy
 from h2corn._cli import CliSettings, ImportSettings, build_parser, parse_cli, run_cli
-from h2corn._config import config_options, tcp_bind_convenience
+from h2corn._config import config_options
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -59,8 +60,8 @@ def test_config_pickle_round_trips(value: Config | RequestPolicy) -> None:
     assert restored == value
 
 
-def test_server_and_serve_reject_non_config_argument() -> None:
-    from h2corn import Server, serve
+def test_server_and_run_reject_non_config_argument() -> None:
+    from h2corn import Server, run
 
     async def app(scope, receive, send) -> None:
         pass
@@ -68,7 +69,7 @@ def test_server_and_serve_reject_non_config_argument() -> None:
     with pytest.raises(TypeError, match='config must be a Config or None'):
         Server(app, cast('Config', {'workers': 1}))
     with pytest.raises(TypeError, match='config must be a Config or None'):
-        serve(app, cast('Config', {'workers': 1}))
+        run(app, cast('Config', {'workers': 1}))
 
 
 def test_unknown_server_environment_variable_is_actionable() -> None:
@@ -78,11 +79,52 @@ def test_unknown_server_environment_variable_is_actionable() -> None:
 
 
 def test_config_fields_are_exactly_the_documented_options() -> None:
-    # Constructor-only host/port sugar is an InitVar pair, not stored state.
     field_names = {config_field.name for config_field in dataclasses.fields(Config)}
     option_names = {option.name for option in config_options()}
 
-    assert field_names == option_names
+    assert field_names == option_names == set(inspect.signature(Config).parameters)
+
+
+def test_configuration_signatures_show_inputs_not_normalized_values() -> None:
+    from collections.abc import Iterable
+
+    for cls in (Config, RequestPolicy):
+        params = inspect.signature(cls).parameters
+        for field in dataclasses.fields(cls):
+            assert params[field.name].kind is inspect.Parameter.KEYWORD_ONLY
+            default = (
+                inspect.Parameter.empty
+                if field.default is dataclasses.MISSING
+                else field.default
+            )
+            assert params[field.name].default == default
+    inputs = get_type_hints(Config.__init__)
+    assert inputs['bind'] == str | Iterable[str] | None
+    assert inputs['pidfile'] == str | os.PathLike[str] | None
+    assert inputs['request_policies'] == Iterable[RequestPolicy]
+    assert get_type_hints(Config)['bind'] == tuple[str, ...]
+    assert get_type_hints(_NamedConfig.__init__)['pidfile'] == Path | None
+    assert (
+        get_type_hints(RequestPolicy.__init__)['limit_request_body_size']
+        == int | Literal['none'] | None
+    )
+    assert get_type_hints(RequestPolicy)['limit_request_body_size'] == int | None
+
+
+def test_request_policies_acquire_iterables_once() -> None:
+    policies = [
+        RequestPolicy(path='/upload', timeout_request_body_idle='none'),
+        _NamedPolicy(path='/more/*'),
+    ]
+    config = Config(request_policies=iter(policies))
+    assert config.request_policies == tuple(policies)
+    assert config.request_policies[0].timeout_request_body_idle == 0.0
+    assert (
+        dataclasses.replace(config, access_log=False).request_policies
+        == config.request_policies
+    )
+    with pytest.raises(TypeError, match='request_policies'):
+        Config(request_policies=[{'path': '/bad'}])  # type: ignore[list-item]
 
 
 @pytest.mark.parametrize(
@@ -387,39 +429,50 @@ def test_config_principal_rejects_bool(field_name: str, bad_value: bool) -> None
         Config.from_mapping({field_name: bad_value})
 
 
-def test_config_convenience_port_requires_exact_int_in_range() -> None:
-    assert Config(port=0).bind == ('127.0.0.1:0',)
-    assert Config(port=65_535).bind == ('127.0.0.1:65535',)
+def test_tcp_port_requires_exact_int_in_range() -> None:
+    assert Config().with_tcp(port=0).bind == ('127.0.0.1:0',)
+    assert Config().with_tcp(port=65_535).bind == ('127.0.0.1:65535',)
     with pytest.raises(TypeError, match='port'):
-        Config(port=True)  # type: ignore[arg-type]
+        Config().with_tcp(port=True)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match='port'):
-        Config(port=1.0)  # type: ignore[arg-type]
+        Config().with_tcp(port=1.0)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match='port'):
-        Config(port=_IntSubclass(8000))  # type: ignore[arg-type]
+        Config().with_tcp(port=_IntSubclass(8000))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match='port'):
-        Config(port=-1)
+        Config().with_tcp(port=-1)
     with pytest.raises(ValueError, match='port'):
-        Config(port=65_536)
+        Config().with_tcp(port=65_536)
     with pytest.raises(TypeError, match='port'):
         Config.from_mapping({'port': 1.0})
     with pytest.raises(ValueError, match='port'):
         Config.from_mapping({'port': 65_536})
 
 
-def test_config_convenience_inputs_normalize_once_into_bind() -> None:
-    from h2corn._config import DEFAULT_BIND
-
-    config = Config(host='[::1]', port=0)
-
-    assert config.bind == ('[::1]:0',)
+def test_edit_tcp_listener_preserves_inherited_components() -> None:
+    config = _NamedConfig.load(env={'H2CORN_HOST': '::1', 'H2CORN_PORT': '8080'})
+    local = assert_type(config.with_tcp(port=0), _NamedConfig)
+    assert local.bind == ('[::1]:0',)
+    assert config.with_tcp(host='localhost').bind == ('localhost:8080',)
+    assert config.with_tcp(host='[::1]', port=0) == local
+    assert config.bind == ('[::1]:8080',)
     assert dataclasses.replace(config, workers=2).bind == config.bind
     assert dataclasses.replace(config, bind=('127.0.0.1:9010',)).bind == (
         '127.0.0.1:9010',
     )
+    for name in ('host', 'port'):
+        assert not hasattr(config, name)
+        with pytest.raises(TypeError, match=name):
+            dataclasses.replace(config, **{name: 0})
     with pytest.raises(ValueError, match='bind cannot be combined'):
-        Config(bind=('127.0.0.1:9010',), port=9020)
-    with pytest.raises(ValueError, match='bind cannot be combined'):
-        Config(bind=DEFAULT_BIND, port=9000)
+        Config.from_mapping({'bind': '127.0.0.1:8000', 'port': 9000})
+
+
+@pytest.mark.parametrize(
+    'bind', [('fd://3',), ('unix:test.sock',), ('localhost:80', 'localhost:81')]
+)
+def test_edit_tcp_never_discards_other_listeners(bind: tuple[str, ...]) -> None:
+    with pytest.raises(ValueError, match='single configured TCP listener'):
+        Config(bind=bind).with_tcp(host='127.0.0.1', port=0)
 
 
 def test_config_from_env_defaults_to_os_environ(
@@ -840,6 +893,29 @@ def test_request_policy_rejects_unrepresentable_durations(
         RequestPolicy(**values)  # type: ignore[arg-type]
 
 
+def test_tcp_host_named_unix_stays_tcp_across_config_updates(tmp_path: Path) -> None:
+    config = Config(bind=('[unix]:0',))
+    assert config.bind == ('[unix]:0',)
+    assert config.with_tcp(port=80).bind == ('[unix]:80',)
+    with pytest.raises(ValueError, match='single configured TCP listener'):
+        Config(bind='unix:0').with_tcp(port=80)
+    assert Config.from_mapping({'host': 'unix', 'port': 0}) == config
+    path = tmp_path / 'service.toml'
+    path.write_text('host = "[unix]"')
+    layered = Config.load(env={'H2CORN_CONFIG': str(path), 'H2CORN_PORT': '0'})
+    assert layered == config
+    updated = dataclasses.replace(layered, workers=2)
+    assert dataclasses.replace(updated, workers=1).bind == config.bind
+
+
+@pytest.mark.parametrize('host', ['[[unix]]', '[ unix]', '[ ]', 'unix]', '[unix'])
+def test_rejects_malformed_tcp_hosts(host: str) -> None:
+    with pytest.raises(ValueError, match='invalid TCP bind target'):
+        Config(bind=(f'{host}:0',))
+    with pytest.raises(ValueError, match='H2CORN_HOST'):
+        Config.load(env={'H2CORN_HOST': host})
+
+
 def test_config_rejects_empty_unix_bind_path() -> None:
     with pytest.raises(ValueError, match='invalid unix bind target'):
         Config(bind=('unix:',))
@@ -896,6 +972,36 @@ def test_parse_cli_accepts_tls_options() -> None:
     assert config.keyfile == Path('server.key')
     assert config.cafile == Path('clients.pem')
     assert config.client_cert_mode == 'optional'
+
+
+def test_mount_paths_are_canonical_across_layers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from h2corn._cli import _print_config
+
+    assert Config(root_path='/', stripped_prefix='/') == Config()
+    path = tmp_path / 'service.toml'
+    path.write_text('root_path = "/portal/"\nstripped_prefix = "/outer/"')
+    env = {'H2CORN_CONFIG': str(path), 'H2CORN_STRIPPED_PREFIX': '/edge//'}
+    config = Config.load(env=env)
+    assert (config.root_path, config.stripped_prefix) == ('/portal', '/edge')
+    _, _, resolved = parse_cli(
+        ['--root-path', '/inner/', '--stripped-prefix', '/public/', '--print-config'],
+        env,
+    )
+    _print_config(resolved)
+    printed = tomllib.loads(capsys.readouterr().out)
+    assert printed['root_path'] == '/inner'
+    assert printed['stripped_prefix'] == '/public'
+    assert Config.from_mapping(printed) == resolved
+    with pytest.raises(ValueError, match=r'root_path.*start with /'):
+        Config(root_path='relative')
+    with pytest.raises(ValueError, match=r'H2CORN_STRIPPED_PREFIX.*start with /'):
+        Config.load(env={'H2CORN_STRIPPED_PREFIX': 'relative'})
+    with pytest.raises(ValueError, match=r'forwarded_fields.*X-Forwarded-Prefix'):
+        Config(forwarded_fields=('prefix', 'stripped-prefix'))
+    with pytest.raises(ValueError, match=r'proxy_protocol.*trusted_peers'):
+        Config(proxy_protocol='v2', trusted_peers=())
 
 
 def test_parse_cli_accepts_forwarded_fields() -> None:
@@ -973,7 +1079,6 @@ def test_config_normalizes_multiple_bind_entries() -> None:
         '[::1]:8000',
         'unix:/tmp/h2corn.sock',
     )
-    assert tcp_bind_convenience(config.bind) is None
 
 
 def test_config_allows_ping_timeout_with_disabled_interval() -> None:
@@ -1118,9 +1223,80 @@ def test_config_rejects_websocket_message_size_inherit() -> None:
         Config.from_mapping({'websocket_max_message_size': 'inherit'})
 
 
+def test_load_resolves_the_same_server_options_as_the_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / 'service.toml'
+    path.write_text(
+        'host = "::1"\nworkers = 1\npidfile = "old.pid"\n'
+        'response_headers = ["x-stage: default"]\naccess_log = false\n'
+    )
+    env = {
+        'H2CORN_CONFIG': str(path),
+        'H2CORN_PORT': '0',
+        'H2CORN_WORKERS': '2',
+        'H2CORN_UNSET': 'pidfile',
+        'H2CORN_RESPONSE_HEADERS': 'x-stage: env',
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    expected = Config(
+        bind=('[::1]:0',),
+        workers=2,
+        response_headers=('x-stage: env',),
+        access_log=False,
+    )
+    assert Config.load() == parse_cli(['--print-config'], env)[2] == expected
+    assert Config.load(env={}) == Config()
+    assert Config.from_toml(path).pidfile == Path('old.pid')
+    assert Config.from_env(env).bind == ('127.0.0.1:0',)
+    env['H2CORN_CONFIG'] = ''
+    assert parse_cli(['-c', str(path), '--print-config'], env)[2] == expected
+    env.update(H2CORN_FACTORY='bad', H2CORN_APP_DIR='', H2CORN_ENV_FILE='')
+    loaded = assert_type(Config.load(path, env=env), Config)
+    assert loaded == expected
+    named = assert_type(_NamedConfig.load(path, env=env), _NamedConfig)
+    assert named.label == 'custom'
+
+
+def test_cross_source_requirements_use_the_effective_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / 'tls.toml'
+    path.write_text('certfile = "cert.pem"')
+    env = {'H2CORN_CONFIG': str(path), 'H2CORN_KEYFILE': 'key.pem'}
+    tls = Config.load(env=env)
+    assert tls == Config(certfile='cert.pem', keyfile='key.pem')
+    assert Config.load(path, env={'H2CORN_UNSET': 'certfile'}) == Config()
+    env['H2CORN_MAX_REQUESTS_JITTER'] = '5'
+    _, _, effective = parse_cli(['--check-config', '--max-requests', '100'], env)
+    assert effective == dataclasses.replace(
+        tls, max_requests=100, max_requests_jitter=5
+    )
+    with pytest.raises(SystemExit):
+        parse_cli(['--check-config', '--unset', 'keyfile'], env)
+    error = capsys.readouterr().err
+    assert 'tls.toml: certfile' in error and '--unset (keyfile)' in error
+
+
+def test_load_rejects_invalid_lower_sources(tmp_path: Path) -> None:
+    path = tmp_path / 'broken.toml'
+    path.write_text('workers = 0')
+    with pytest.raises(ValueError, match=r'broken\.toml: workers'):
+        Config.load(path, env={'H2CORN_WORKERS': '1'})
+    path.write_text('bind = ["127.0.0.1:8080"]\nport = 80')
+    with pytest.raises(ValueError, match='bind cannot be combined'):
+        Config.load(path, env={'H2CORN_BIND': '127.0.0.1:9000'})
+    path.write_text('bind = ["localhost:0", "localhost:0"]')
+    with pytest.raises(ValueError, match='duplicate'):
+        Config.load(path, env={'H2CORN_BIND': '127.0.0.1:9000'})
+    path.write_text('bind = ["fd://3"]')
+    with pytest.raises(ValueError, match=r'H2CORN_PORT.*single.*broken\.toml: bind'):
+        Config.load(path, env={'H2CORN_PORT': '80'})
+
+
 def test_cli_parser_defaults_and_flags_follow_config_option_schema() -> None:
-    base = Config(port=9011, http1=False, access_log=False)
-    parser = build_parser(base, None)
+    parser = build_parser()
     option_actions = {
         option.name: next(
             action
@@ -1134,7 +1310,7 @@ def test_cli_parser_defaults_and_flags_follow_config_option_schema() -> None:
     for option in config_options():
         action = option_actions[option.name]
         help_text = option.help_text()
-        assert action.default == getattr(base, option.name)
+        assert action.default == option.default
         assert action.help == help_text
         assert '`' not in help_text
         assert '][' not in help_text
@@ -1501,28 +1677,27 @@ def test_parse_cli_accepts_check_config_without_target() -> None:
     )
 
     assert cli_settings == CliSettings(check_config=True)
-    assert import_settings == ImportSettings(target='')
+    assert import_settings == ImportSettings(target=None)
     assert isinstance(config, Config)
 
 
-def test_parse_cli_builds_one_parser_after_configuration_resolves(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize('action', ['--help', '--version'])
+def test_cli_recovery_ignores_environment_and_config(
+    action: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """Normal startup pays for argparse once; error presentation stays lazy."""
-    from h2corn import _cli
+    def output(args: list[str], env: dict[str, str]) -> str:
+        with pytest.raises(SystemExit) as exc:
+            parse_cli(args, env)
+        assert exc.value.code == 0
+        return capsys.readouterr().out
 
-    real_build_parser = _cli.build_parser
-    bases: list[Config] = []
-
-    def build_once(base: Config, config_path: Path | None):
-        bases.append(base)
-        return real_build_parser(base, config_path)
-
-    monkeypatch.setattr(_cli, 'build_parser', build_once)
-
-    _, _, config = _cli.parse_cli(['--check-config'], {})
-
-    assert bases == [config]
+    assert output(
+        ['-c', str(tmp_path / 'missing'), action],
+        {
+            'H2CORN_FACTORY': 'yes',
+            'H2CORN_WORKERS': 'two',
+        },
+    ) == output([action], {})
 
 
 def test_parse_cli_version_exits_without_target(
@@ -1542,7 +1717,7 @@ def test_parse_cli_accepts_print_config_without_target() -> None:
     )
 
     assert cli_settings == CliSettings(print_config=True)
-    assert import_settings == ImportSettings(target='')
+    assert import_settings == ImportSettings(target=None)
     assert isinstance(config, Config)
 
 
@@ -1802,9 +1977,9 @@ def test_config_validates_string_inputs_and_header_syntax_eagerly() -> None:
     with pytest.raises(TypeError, match=r'root_path.*str'):
         Config(root_path=123)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match=r'host.*str'):
-        Config(host=123)  # type: ignore[arg-type]
+        Config().with_tcp(host=123)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match=r'host.*empty'):
-        Config(host='')
+        Config().with_tcp(host='')
     with pytest.raises(ValueError, match=r'response_headers.*name: value'):
         Config(response_headers=('missing colon',))
 

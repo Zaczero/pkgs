@@ -15,7 +15,6 @@ from h2corn._cli import build_parser
 from h2corn._config import (
     OPTION_GROUPS,
     UNSET_ENV_VAR,
-    Config,
     ConfigOption,
     OptionMetadata,
     config_options,
@@ -113,8 +112,14 @@ def _intro_section() -> str:
         'source replaces the whole list from a lower source. Repeat a list flag to '
         'add entries within the same invocation; to keep an inherited entry, '
         'pass it explicitly with the flag.\n\n'
+        'Each source must use known options and valid individual values. '
+        'Requirements between options apply to the final settings. For example, '
+        'you can set `max_requests_jitter` in TOML and supply the required '
+        '`max_requests` with `H2CORN_MAX_REQUESTS` or `--max-requests`.\n\n'
         '`--host` / `--port` and `H2CORN_HOST` / `H2CORN_PORT` are shortcuts for '
-        'one TCP listener. See [`--host`](#command-host) and [`--port`](#command-port) '
+        'one TCP listener. In Python, set `bind` on `Config` or use '
+        '[`with_tcp()`][h2corn.Config.with_tcp] to change one component. '
+        'See [`--host`](#command-host) and [`--port`](#command-port) '
         'for how they interact with `bind`. h2corn rejects `H2CORN_BIND` '
         'combined with `H2CORN_HOST` or `H2CORN_PORT`.\n\n'
         + python_constructor_description()
@@ -140,8 +145,14 @@ def _index_table() -> str:
 def _factories_section() -> str:
     return (
         '## Building a `Config` programmatically\n\n'
+        'Use [`Config.load()`][h2corn.Config.load] for the same server settings as '
+        'the CLI without flags. It reads the TOML file named by `H2CORN_CONFIG` '
+        '(if set), then applies `H2CORN_*` overrides. `Config.load("service.toml")` '
+        'selects a file like `--config service.toml`. Pass `env=` to replace '
+        'the process environment for both file selection and overrides. '
+        'Choose the application and factory mode separately.\n\n'
         'A [`Config`][h2corn.Config] cannot be changed after construction. '
-        'To load options from another source, use '
+        'To read **only one source**, use '
         '[`Config.from_env()`][h2corn.Config.from_env] for environment variables, '
         '[`Config.from_mapping()`][h2corn.Config.from_mapping] for a mapping, or '
         '[`Config.from_toml()`][h2corn.Config.from_toml] for a TOML file.\n\n'
@@ -151,7 +162,7 @@ def _factories_section() -> str:
 def _command_section() -> str:
     """Render parser flags that are not Config fields."""
     option_names = {option.name for option in config_options()}
-    parser = build_parser(Config(), None)
+    parser = build_parser()
     loading = {option.name: option for option in import_options()}
     entries: list[str] = []
     meanings = {
@@ -169,9 +180,9 @@ def _command_section() -> str:
         'reload_include': 'Glob for files that trigger reload. The first flag replaces the default patterns; repeat to add patterns.',
         'reload_exclude': 'Glob for files or directories to ignore. The first flag replaces the default patterns; repeat to add patterns.',
         'check_config': 'Validate configuration, TLS material, and process user and group, then exit without importing the application or binding listeners.',
-        'print_config': 'Print the fully resolved configuration, then exit.',
+        'print_config': 'Print resolved server settings as TOML, then exit. The target, application loading options and development flags are not server settings.',
         'version': 'Print the installed h2corn version, then exit.',
-        'help': 'Print command help, then exit.',
+        'help': 'Print command help with built-in defaults, then exit. Like `--version`, this does not load TOML or environment settings.',
         'host': 'Change the host of a single TCP listener. h2corn rejects `--host` combined with `--bind` and `H2CORN_HOST` combined with `H2CORN_BIND`.',
         'port': 'Change the port (0 through 65535) of a single TCP listener. h2corn rejects `--port` combined with `--bind` and `H2CORN_PORT` combined with `H2CORN_BIND`.',
     }

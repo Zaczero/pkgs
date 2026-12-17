@@ -70,7 +70,7 @@ use crate::proxy_protocol::{
     ProxyProtocolMode, ServerAddr, ServerEndpoint, TrustedPeer, read_h2_preface,
     read_preamble_protocol, read_proxy_v1, read_proxy_v2,
 };
-use crate::pyloop::{PumpEvent, Shard, TaskSlot, call_awaitable};
+use crate::pyloop::{LoopAction, Shard, call_on_loop};
 use crate::runtime::{
     AppRuntimeHandle, ConnectionContext, ConnectionShared, ShutdownKind, ShutdownState,
 };
@@ -416,9 +416,9 @@ pub(crate) async fn serve_from_fds(
         // Through the pump, not `Python::attach`: this runs on a tokio thread,
         // and attaching there creates and tears down a thread state (costly on
         // free-threaded builds, and the one rule the pump exists to keep).
-        call_awaitable(app.main_shard(), move |py, shard| {
+        call_on_loop(app.main_shard(), move |py, _| {
             trigger.bind(py).call1((py.None(),))?;
-            Ok(shard.ready_none().clone_ref(py).into_any())
+            Ok(LoopAction::Complete)
         })
         .await?;
     }
@@ -1003,12 +1003,7 @@ where
 }
 
 async fn shutdown_future(trigger: Py<PyAny>, shard: Shard) -> ShutdownKind {
-    let slot = TaskSlot::new();
-    shard.push(PumpEvent::SpawnAwaitable {
-        awaitable: trigger,
-        slot: Arc::clone(&slot),
-    });
-    if let Ok(value) = Arc::clone(&slot).wait(shard).await {
+    if let Ok(value) = call_on_loop(shard, move |_, _| Ok(LoopAction::Future(trigger))).await {
         // Once per server shutdown, so the thread-state cost the pump exists
         // to avoid does not apply; the alternative is a bespoke pump event
         // for a single string conversion.

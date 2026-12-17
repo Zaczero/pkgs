@@ -10,15 +10,15 @@ import sys
 import threading
 import time
 import traceback
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, cast
 
-from h2corn._cli import ImportSettings
-from h2corn._lifespan import LifespanStartupError, cancel_task
-from h2corn._log import Event, exit_on_error, set_format
+from h2corn._config import ImportSettings
+from h2corn._lifespan import ApplicationFactoryError, LifespanStartupError, cancel_task
+from h2corn._log import Event, ReportedError, exit_on_error, set_format
 from h2corn._reload import take_reload_parent_liveness_fd
 from h2corn._socket import (
     SignalWakeupPipe,
@@ -57,15 +57,16 @@ if TYPE_CHECKING:
 
     from h2corn._config import Config
     from h2corn._lib import _PreparedConfig
+    from h2corn._lifespan import Factory
     from h2corn._server import ProcessIdentity
-    from h2corn.types import Application, ApplicationFactory
+    from h2corn.types import Application
 
 _WORKER_FAILURE_BACKOFF_INITIAL = 0.1
 _WORKER_FAILURE_BACKOFF_MAX = 1.0
 #: Consecutive worker failures, with no worker becoming ready in between,
 #: after which a supervisor with nothing serving stops instead of respawning.
 _UNREADY_FAILURE_LIMIT = 3
-#: A worker's exit status when its application's lifespan startup did not
+#: A worker's exit status when its application's startup did not
 #: complete. Startup is deterministic far more often than not, so this is a
 #: boot failure, not a crash (Gunicorn's WORKER_BOOT_ERROR is also 3).
 _EXIT_STARTUP_FAILED = 3
@@ -73,7 +74,11 @@ _CONTROL_HEARTBEAT = b'H'
 _CONTROL_RETIRE = b'R'
 _CONTROL_READY = b'Y'
 _CONTROL_FAILED = b'F'
+_CONTROL_STARTUP_FAILED = b'B'
 _CONTROL_LIFESPAN = b'L'
+# Even an empty worker must receive its signal and report a native drain
+# across the control pipe. This is not a minimum native request grace.
+_MIN_DRAIN_HANDOFF = 1.0
 _QUIESCE_RESTART = b'R'
 _QUIESCE_STOP = b'S'
 _RESTART_SIGNAL = getattr(signal, 'SIGUSR1', None)
@@ -82,6 +87,7 @@ _MAX_SELECT_TIMEOUT = (2**31 - 1) / 1000
 
 
 class _RetirementPhase(StrEnum):
+    STARTUP_ROLLBACK = 'startup rollback'
     REQUEST_CLEANUP = 'request cleanup'
     LIFESPAN_SHUTDOWN = 'lifespan shutdown'
 
@@ -121,14 +127,13 @@ class _Worker:
     ready: bool = False
     health_deadline: float | None = None
     expected_exit: bool = False
-    reload_scheduled: bool = False
     retirement: _WorkerRetirement | None = None
     forced_retirement_reap: bool = False
     #: Spawned to satisfy a SIGTTIN increment rather than to replace capacity.
     scale_up: bool = False
 
 
-def _restart_worker(worker: _WorkerProcess):
+def _restart_worker(worker: _WorkerProcess) -> None:
     if not worker.is_alive() or worker.pid is None:
         return
     if _RESTART_SIGNAL is None:
@@ -199,10 +204,9 @@ def _install_parent_death_signal(expected_supervisor_pid: int) -> None:
 
 
 def _worker_entry(
-    app: Application | ApplicationFactory | ImportSettings,
+    app: Application | Factory | ImportSettings,
     *,
     config: Config,
-    factory: bool = False,
     worker_max_requests: int | None = None,
     fds: tuple[int, ...],
     identity: ProcessIdentity,
@@ -211,12 +215,12 @@ def _worker_entry(
     inherited_supervisor_fds: tuple[int, ...] = (),
     control_write_fd: int | None = None,
     quiesce_read_fd: int | None = None,
-):
+) -> None:
     from h2corn._server import (
-        Server,
         drop_process_privileges,
         event_loop_runner,
         import_target,
+        worker_server,
     )
 
     # Clear the parent's signal-wakeup routing before closing its pipe ends:
@@ -250,44 +254,75 @@ def _worker_entry(
     ):
         drop_process_privileges(identity)
         _install_parent_death_signal(expected_supervisor_pid)
-        if isinstance(app, ImportSettings):
-            factory = app.factory
-            app = import_target(app)
-        server = (
-            Server(cast('ApplicationFactory', app), config, factory=True)
-            if factory
-            else Server(cast('Application', app), config)
-        )
         phase = _CONTROL_HEARTBEAT
         reported_failure: RuntimeError | None = None
         control_lock = threading.Lock()
 
-        def _send_control(
-            message: bytes = b'', *, failure: RuntimeError | None = None
-        ) -> None:
-            # Failure can arrive from a secondary thread racing readiness or
-            # teardown. Never write READY after FAILED or into a reused fd.
-            nonlocal phase, reported_failure
-            with control_lock:
-                if control_write_fd is None:
-                    return
-                if failure is not None:
-                    reported_failure = failure
-                if message in (_CONTROL_READY, _CONTROL_LIFESPAN):
-                    phase = message
-                if reported_failure is not None:
-                    message = _CONTROL_FAILED
-                    if phase == _CONTROL_LIFESPAN:
-                        message += _CONTROL_LIFESPAN
+        def _write_control(message: bytes) -> None:
+            if control_write_fd is None:
+                return
+            with suppress(OSError):
                 try:
-                    os.write(control_write_fd, message or phase)
-                except OSError:
-                    pass
+                    os.write(control_write_fd, message)
+                except BlockingIOError:
+                    # No heartbeat can be relied on after failure or drain.
+                    # The supervisor keeps reading until this worker exits.
+                    if message in (
+                        _CONTROL_STARTUP_FAILED,
+                        _CONTROL_FAILED,
+                        _CONTROL_LIFESPAN,
+                    ):
+                        os.set_blocking(control_write_fd, True)
+                        try:
+                            os.write(control_write_fd, message)
+                        finally:
+                            os.set_blocking(control_write_fd, False)
+
+        if isinstance(app, ImportSettings):
+            try:
+                app = import_target(app)
+            except (Exception, asyncio.CancelledError, SystemExit) as error:
+                _write_control(_CONTROL_STARTUP_FAILED)
+                _log_startup_failure('application import', error)
+                raise SystemExit(_EXIT_STARTUP_FAILED) from None
+        server = worker_server(app, config)
+
+        def _send_control(message: bytes = b'') -> None:
+            # Never write READY after a failure or into a reused fd.
+            nonlocal phase
+            with control_lock:
+                if message == _CONTROL_LIFESPAN:
+                    _write_control(message)
+                    phase = message
+                elif reported_failure is None and phase != _CONTROL_LIFESPAN:
+                    if message == _CONTROL_READY:
+                        phase = message
+                    _write_control(message or phase)
 
         def _mark_failed(error: RuntimeError) -> None:
-            # Cleanup may never return to exit_on_error. Start the supervisor's
-            # deadline before formatting the application exception can block.
-            _send_control(failure=error)
+            # The first failing loop starts the supervisor's deadline before
+            # exception formatting or application rollback can block.
+            nonlocal reported_failure
+            with control_lock:
+                if reported_failure is not None:
+                    return
+                reported_failure = error
+                _write_control(
+                    _CONTROL_STARTUP_FAILED
+                    if isinstance(
+                        error, (ApplicationFactoryError, LifespanStartupError)
+                    )
+                    else _CONTROL_FAILED
+                )
+            if isinstance(error, ApplicationFactoryError):
+                cause = error.__cause__
+                _log_startup_failure(
+                    'application factory', cause if cause is not None else error
+                )
+                return
+            if isinstance(error, LifespanStartupError):
+                _log_startup_failure('lifespan startup', error)
+                return
             Event.WORKER_FAILED.log(
                 'Worker [{worker_pid}] failed: {detail}',
                 worker_pid=os.getpid(),
@@ -298,13 +333,13 @@ def _worker_entry(
             with control_lock:
                 return error is reported_failure
 
-        async def _heartbeat_loop(interval: float):
+        async def _heartbeat_loop(interval: float) -> None:
             while True:
                 # Retry status if a full pipe dropped an earlier notification.
                 _send_control()
                 await asyncio.sleep(interval)
 
-        async def _run_worker():
+        async def _run_worker() -> None:
             nonlocal control_write_fd
             loop = asyncio.get_running_loop()
             handled = [signal.SIGINT, signal.SIGTERM]
@@ -357,14 +392,8 @@ def _worker_entry(
         with event_loop_runner(config.loop) as runner:
             try:
                 runner.run(_run_worker())
-            except LifespanStartupError as error:
-                # The reason is the whole report; the supervisor decides what
-                # a failed boot means for the fleet from the exit status.
-                Event.WORKER_FAILED.log(
-                    'Worker [{worker_pid}] failed lifespan startup: {detail}',
-                    worker_pid=os.getpid(),
-                    detail=_startup_failure_detail(error),
-                )
+            except (ApplicationFactoryError, LifespanStartupError) as error:
+                _mark_failed(error)
                 raise SystemExit(_EXIT_STARTUP_FAILED) from None
             except RuntimeError as error:
                 if _already_reported(error):
@@ -372,12 +401,23 @@ def _worker_entry(
                 raise
 
 
-def _startup_failure_detail(error: LifespanStartupError) -> str:
-    """The message, plus the application's own traceback when it raised one."""
-    cause = error.__cause__
-    if cause is None:
-        return str(error)
-    return f'{error}\n' + ''.join(traceback.format_exception(cause)).rstrip()
+def _log_startup_failure(phase: str, error: BaseException) -> None:
+    """Log once in the worker; let the supervisor decide what to retry."""
+    if isinstance(error, LifespanStartupError):
+        # A failed event or timeout needs only its reason, not our own stack.
+        detail = str(error)
+        if error.__cause__ is not None:
+            detail += (
+                '\n' + ''.join(traceback.format_exception(error.__cause__)).rstrip()
+            )
+    else:
+        detail = ''.join(traceback.format_exception(error)).rstrip()
+    Event.WORKER_FAILED.log(
+        'Worker [{worker_pid}] failed {phase}: {detail}',
+        worker_pid=os.getpid(),
+        phase=phase,
+        detail=detail,
+    )
 
 
 def _posix_worker_selector() -> selectors.BaseSelector:
@@ -421,19 +461,20 @@ class _Supervisor:
     tracks at most one in-flight rolling replacement.
     """
 
-    app: Application | ApplicationFactory | ImportSettings
+    app: Application | Factory | ImportSettings
     config: Config
     fds: tuple[int, ...]
     identity: ProcessIdentity
     prepared_config: _PreparedConfig
-    factory: bool = False
     pid_fd: int | None = None
     parent_liveness_fd: int | None = None
     supervisor_pid: int = field(default_factory=os.getpid)
     selector: selectors.BaseSelector = field(default_factory=_posix_worker_selector)
     signal_wakeup: SignalWakeupPipe | None = None
     workers: dict[int, _Worker] = field(default_factory=dict[int, _Worker])
-    reload_queue: deque[int] = field(default_factory=deque[int])
+    #: Ordered set of workers awaiting replacement. Being queued does not
+    #: mean we have asked the worker to stop: only expected_exit does.
+    reload_queue: OrderedDict[int, None] = field(default_factory=OrderedDict[int, None])
     reload_cycle: _ReloadCycle | None = None
     #: Worker failures since any worker last became ready. Counting by
     #: readiness rather than in a time window also stops a fleet whose
@@ -447,10 +488,13 @@ class _Supervisor:
     fatal_error: str | None = None
     last_failure_exit_code: int | None = None
     target_workers: int = field(init=False)
+    #: Apply signals and failed increments together, outside signal handlers.
+    scale_requests: deque[int] = field(default_factory=deque[int])
+    failed_scale_ups: list[int | None] = field(default_factory=list[int | None])
     #: SIGTTIN increments whose worker has not been spawned yet.
     scale_up_pending: int = 0
     #: The fleet has served at its full target at least once. Before that, a
-    #: failed lifespan startup stops the server instead of being retried.
+    #: failed startup stops the server instead of being retried.
     fleet_ready: bool = False
     #: `READY=1` is sent once per process lifetime. Readiness is a fact about
     #: the fleet reaching a serving state, not about any individual worker, and
@@ -592,7 +636,6 @@ class _Supervisor:
                 kwargs={
                     'config': self.config,
                     'worker_max_requests': worker_max_requests,
-                    'factory': self.factory,
                     'fds': self.fds,
                     'identity': self.identity,
                     'prepared_config': self.prepared_config,
@@ -693,7 +736,7 @@ class _Supervisor:
             self.stopping = True
 
     def record_startup_failure(self, worker: _Worker, *, replacement: bool) -> None:
-        """Decide what a worker whose lifespan startup failed means for the fleet.
+        """Decide what a worker whose startup failed means for the fleet.
 
         Before the fleet has ever served, the same application will fail the
         same way, so the server stops instead of repeating startup (and its
@@ -707,19 +750,17 @@ class _Supervisor:
         pid = worker.process.pid
         if not self.fleet_ready:
             self.fatal_error = (
-                f'Stopped: worker [{pid}] failed lifespan startup before the server '
+                f'Stopped: worker [{pid}] failed startup before the server '
                 'was ready. The reason is logged above.'
             )
             self.stopping = True
             return
         if replacement:
-            for sentinel in self.reload_queue:
-                queued = self.workers.get(sentinel)
-                if queued is not None:
-                    queued.reload_scheduled = False
+            # Include a SIGHUP received in this same selector turn.
+            self.reload_requested = False
             self.reload_queue.clear()
             Event.REPLACEMENT_ABORTED.log(
-                'Replacement worker [{worker_pid}] failed lifespan startup; keeping '
+                'Replacement worker [{worker_pid}] failed startup; keeping '
                 '{workers} running workers and cancelling queued replacements. '
                 'Send SIGHUP to retry.',
                 worker_pid=pid,
@@ -727,20 +768,18 @@ class _Supervisor:
             )
             return
         if worker.scale_up:
-            self.target_workers -= 1
-            Event.SCALE_UP_WITHDRAWN.log(
-                'New worker [{worker_pid}] failed lifespan startup; staying at '
-                '{workers} workers. Send SIGTTIN to retry.',
-                worker_pid=pid,
-                workers=self.target_workers,
-            )
+            self.failed_scale_ups.append(pid)
             return
         self.record_worker_failure(_EXIT_STARTUP_FAILED)
 
     def retire_worker(
         self, sentinel: int, worker: _Worker, *, replacement: bool = False
     ) -> None:
-        expected = worker.expected_exit or worker.reload_scheduled
+        # A sentinel can be reused as soon as the process is closed. If the
+        # target died first, its successor now fills missing capacity.
+        self.reload_queue.pop(sentinel, None)
+        if self.reload_cycle is not None and self.reload_cycle.target == sentinel:
+            self.reload_cycle = None
         for fd in (sentinel, worker.control_read_fd):
             with suppress(KeyError):
                 self.selector.unregister(fd)
@@ -748,7 +787,7 @@ class _Supervisor:
         if worker.quiesce_write_fd is not None:
             os.close(worker.quiesce_write_fd)
             worker.quiesce_write_fd = None
-        if expected:
+        if worker.expected_exit:
             Event.WORKER_STOPPED.log(
                 'Stopped worker [{worker_pid}]', worker_pid=worker.process.pid
             )
@@ -766,32 +805,8 @@ class _Supervisor:
 
     def schedule_worker_retire(self, sentinel: int) -> None:
         worker = self.workers.get(sentinel)
-        if worker is None or worker.expected_exit or worker.reload_scheduled:
-            return
-        worker.reload_scheduled = True
-        self.reload_queue.append(sentinel)
-
-    def next_reload_target(self) -> int | None:
-        while self.reload_queue:
-            sentinel = self.reload_queue[0]
-            worker = self.workers.get(sentinel)
-            if worker is not None and not worker.expected_exit:
-                return sentinel
-            self.reload_queue.popleft()
-            if worker is not None:
-                worker.reload_scheduled = False
-        return None
-
-    def request_reload_retire(self, sentinel: int) -> None:
-        if self.reload_queue and self.reload_queue[0] == sentinel:
-            self.reload_queue.popleft()
-        else:
-            with suppress(ValueError):
-                self.reload_queue.remove(sentinel)
-        worker = self.workers.get(sentinel)
-        if worker is not None:
-            worker.reload_scheduled = False
-        self.begin_worker_retirement(sentinel, restart=True)
+        if worker is not None and not worker.expected_exit:
+            self.reload_queue[sentinel] = None
 
     def quiesce_worker(self, sentinel: int, *, restart: bool) -> None:
         worker = self.workers.get(sentinel)
@@ -811,15 +826,28 @@ class _Supervisor:
                 detail=str(exc),
             )
 
-    def track_retirement(self, worker: _Worker) -> bool:
+    def lifespan_retirement(self, phase: _RetirementPhase) -> _WorkerRetirement:
+        timeout = self.config.timeout_lifespan_shutdown
+        return _WorkerRetirement(
+            phase, None if timeout is None else time.monotonic() + timeout
+        )
+
+    def track_retirement(
+        self, worker: _Worker, *, startup_failed: bool = False
+    ) -> bool:
         if worker.expected_exit:
             return False
         worker.expected_exit = True
         worker.health_deadline = None
-        if worker.retirement is None:
+        if startup_failed:
+            worker.retirement = self.lifespan_retirement(
+                _RetirementPhase.STARTUP_ROLLBACK
+            )
+        elif worker.retirement is None:
             worker.retirement = _WorkerRetirement(
                 _RetirementPhase.REQUEST_CLEANUP,
-                time.monotonic() + 2 * self.config.timeout_graceful_shutdown,
+                time.monotonic()
+                + max(_MIN_DRAIN_HANDOFF, 2 * self.config.timeout_graceful_shutdown),
             )
         return True
 
@@ -855,6 +883,12 @@ class _Supervisor:
                 or retirement.deadline > now
             ):
                 continue
+            if retirement.phase is _RetirementPhase.REQUEST_CLEANUP:
+                # The drain acknowledgement can arrive after select() while
+                # we're processing other workers in this batch.
+                self.drain_control_messages(sentinel)
+                if worker.retirement is not retirement:
+                    continue
             worker.retirement = None
             self.force_kill_retirement(
                 sentinel,
@@ -871,7 +905,18 @@ class _Supervisor:
             except BlockingIOError:
                 return
             if not data:
+                # EOF stays readable throughout process teardown. Keep the
+                # descriptor owned until reap but wait on the sentinel only.
+                with suppress(KeyError):
+                    self.selector.unregister(worker.control_read_fd)
                 return
+            # Decide boot policy once, before a rollback timeout can turn the
+            # exit status into SIGKILL. A failed boot has no requests to drain.
+            if _CONTROL_STARTUP_FAILED[0] in data and self.track_retirement(
+                worker, startup_failed=True
+            ):
+                replacement = self.detach_replacement(sentinel)
+                self.record_startup_failure(worker, replacement=replacement)
             # A failed worker is already draining. Track its hard stop and
             # replace capacity without signalling it or resetting its budget.
             if _CONTROL_FAILED[0] in data and self.track_retirement(worker):
@@ -888,28 +933,34 @@ class _Supervisor:
                 if not worker.ready:
                     self.unready_failures = 0
                 worker.ready = True
-                self.note_fleet_ready()
+                worker.scale_up = False
                 reload_cycle = self.reload_cycle
                 if reload_cycle is not None and self.is_viable_reload_replacement(
                     sentinel
                 ):
                     target = reload_cycle.target
                     self.reload_cycle = None
-                    self.request_reload_retire(target)
+                    self.begin_worker_retirement(target, restart=True)
             if _CONTROL_RETIRE[0] in data:
                 self.schedule_worker_retire(sentinel)
-            if _CONTROL_LIFESPAN[0] in data:
+            if _CONTROL_LIFESPAN[0] in data and not worker.forced_retirement_reap:
                 retirement = worker.retirement
+                # A process group signal can reach the worker first. Latch
+                # that handoff even if there is no heartbeat to repeat it.
                 if (
-                    retirement is not None
-                    and retirement.phase is not _RetirementPhase.LIFESPAN_SHUTDOWN
+                    retirement is None
+                    or retirement.phase is _RetirementPhase.REQUEST_CLEANUP
                 ):
-                    retirement.phase = _RetirementPhase.LIFESPAN_SHUTDOWN
-                    retirement.deadline = (
-                        None
-                        if self.config.timeout_lifespan_shutdown is None
-                        else time.monotonic() + self.config.timeout_lifespan_shutdown
+                    worker.health_deadline = None
+                    worker.retirement = self.lifespan_retirement(
+                        _RetirementPhase.LIFESPAN_SHUTDOWN
                     )
+
+    def detach_replacement(self, sentinel: int) -> bool:
+        if self.reload_cycle is None or sentinel != self.reload_cycle.replacement:
+            return False
+        self.reload_cycle = None
+        return True
 
     def handle_worker_event(self, kind: _WorkerEvent, sentinel: int) -> None:
         """Consume a control or sentinel event for a worker we own."""
@@ -921,11 +972,7 @@ class _Supervisor:
             with suppress(KeyError):
                 self.selector.unregister(sentinel)
             return
-        replacement = (
-            self.reload_cycle is not None and sentinel == self.reload_cycle.replacement
-        )
-        if replacement:
-            self.reload_cycle = None
+        replacement = self.detach_replacement(sentinel)
         worker.process.join()
         self.retire_worker(sentinel, worker, replacement=replacement)
 
@@ -959,6 +1006,11 @@ class _Supervisor:
             deadline = worker.health_deadline
             if deadline is None or deadline > now:
                 continue
+            # A queued startup diagnosis takes precedence over a stale
+            # heartbeat deadline: treating it as a crash would retry it.
+            self.drain_control_messages(sentinel)
+            if worker.health_deadline != deadline:
+                continue
             Event.WORKER_HEALTHCHECK_FAILED.log(
                 'Worker [{worker_pid}] failed healthcheck and will be replaced',
                 worker_pid=worker.process.pid,
@@ -976,7 +1028,47 @@ class _Supervisor:
             return False
         return self.begin_worker_retirement(sentinel, restart=False)
 
+    def reconcile_scaling(self) -> None:
+        # Settle the requested size before assigning any slots. A down/up
+        # pair in one turn keeps the same workers and creates no spare
+        # increment to misclassify the next crash replacement.
+        previous = self.target_workers
+        while self.scale_requests:
+            self.target_workers = max(
+                1, self.target_workers + self.scale_requests.popleft()
+            )
+        if self.target_workers > previous:
+            self.scale_up_pending += self.target_workers - previous
+
+        # A scale-down can cancel an increment in the very selector turn
+        # that reports its failed startup. Withdraw that slot only once.
+        for _ in range(previous - self.target_workers):
+            if self.scale_up_pending:
+                self.scale_up_pending -= 1
+            elif self.failed_scale_ups:
+                self.failed_scale_ups.pop()
+            else:
+                for sentinel, worker in reversed(self.workers.items()):
+                    if not worker.scale_up or worker.expected_exit:
+                        continue
+                    # Preserve a serving peer in preference to a starting
+                    # increment. If a peer died, this slot is now owed.
+                    worker.scale_up = False
+                    if self.active_workers() > self.active_worker_capacity():
+                        self.begin_worker_retirement(sentinel, restart=False)
+                    break
+        for pid in self.failed_scale_ups:
+            self.target_workers -= 1
+            Event.SCALE_UP_WITHDRAWN.log(
+                'New worker [{worker_pid}] failed startup; staying at '
+                '{workers} workers. Send SIGTTIN to retry.',
+                worker_pid=pid,
+                workers=self.target_workers,
+            )
+        self.failed_scale_ups.clear()
+
     def reconcile(self) -> None:
+        self.reconcile_scaling()
         if self.reload_requested:
             self.reload_requested = False
             self.unready_failures = 0
@@ -989,13 +1081,21 @@ class _Supervisor:
                 break
         if self.stopping:
             return
+        # Apply the whole batch of readiness, exit and scale events before
+        # publishing READY. Only then may a rolling replacement add a second
+        # process for a slot already counted in the initial fleet.
+        self.note_fleet_ready()
         if self.respawn_at is not None and time.monotonic() < self.respawn_at:
             return
         self.respawn_at = None
-        target = self.next_reload_target()
+        target = next(iter(self.reload_queue), None)
         if (
             target is not None
+            and self.fleet_ready
             and self.reload_cycle is None
+            # A SIGHUP during startup queues the worker but must not
+            # duplicate its startup before we know whether it succeeds.
+            and self.workers[target].ready
             and not any(worker.expected_exit for worker in self.workers.values())
             and self.active_workers() <= self.target_workers
         ):
@@ -1034,21 +1134,6 @@ class _Supervisor:
                 self.workers[sentinel].scale_up = True
 
     def wait_timeout(self) -> float | None:
-        if (
-            self.reload_queue
-            and self.reload_cycle is None
-            and not any(worker.expected_exit for worker in self.workers.values())
-            and self.active_workers() <= self.target_workers
-        ):
-            return 0.0
-        timeout_seconds: list[float] = []
-        if (
-            not self.stopping
-            and self.respawn_at is not None
-            and self.active_workers() < self.target_workers
-        ):
-            timeout_seconds.append(max(0.0, self.respawn_at - time.monotonic()))
-        now = time.monotonic()
         deadlines = [
             deadline
             for worker in self.workers.values()
@@ -1058,11 +1143,14 @@ class _Supervisor:
             )
             if deadline is not None
         ]
-        if deadlines:
-            timeout_seconds.append(max(0.0, min(deadlines) - now))
-        timeout = min(timeout_seconds, default=None)
-        if timeout is None:
+        # reconcile() already started any eligible replacement. A queued
+        # reload waits for readiness, retirement or the same backoff as a
+        # capacity deficit, even with the whole old fleet still serving.
+        if not self.stopping and self.respawn_at is not None:
+            deadlines.append(self.respawn_at)
+        if not deadlines:
             return None
+        timeout = max(0.0, min(deadlines) - time.monotonic())
         # A deadline further out than the selector's wait can express is not an
         # error — waking early just re-runs this loop — but handing it over
         # raises `OverflowError` from inside the supervisor.
@@ -1075,13 +1163,10 @@ class _Supervisor:
         self.reload_requested = True
 
     def handle_scale_up(self, *_: object) -> None:
-        self.target_workers += 1
-        self.scale_up_pending += 1
+        self.scale_requests.append(1)
 
     def handle_scale_down(self, *_: object) -> None:
-        if self.target_workers > 1:
-            self.target_workers -= 1
-            self.scale_up_pending = max(0, self.scale_up_pending - 1)
+        self.scale_requests.append(-1)
 
     def run(self) -> None:
         if sys.platform == 'win32':
@@ -1107,6 +1192,11 @@ class _Supervisor:
                 while not self.stopping:
                     ready = self.selector.select(self.wait_timeout())
                     for key, _ in ready:
+                        # A group stop can wake us alongside an already
+                        # exited worker. Leave pending events to the shutdown
+                        # loop, which marks all exits expected before reaping.
+                        if self.stopping:
+                            return
                         fileobj = key.fileobj
                         if not isinstance(fileobj, int):
                             continue
@@ -1131,12 +1221,6 @@ class _Supervisor:
                     self.check_worker_healthchecks()
                     self.kill_expired_retirements()
                     self.reconcile()
-                    # After reconciliation, so a retirement or scale-down that
-                    # removes the worker holding readiness back is seen. A
-                    # READY byte alone is not enough: the last topology change
-                    # before the fleet is complete may not be a worker
-                    # reporting in.
-                    self.note_fleet_ready()
             finally:
                 self.stopping = True
                 # Before draining, not after, so the unit's published state
@@ -1146,23 +1230,22 @@ class _Supervisor:
                 notify_stopping()
                 with suppress(OSError):
                     Event.SUPERVISOR_STOPPING.log('Shutting down supervisor')
-                self.wait_for_retired_workers(wakeup.read_fd)
-                with suppress(KeyError):
-                    self.selector.unregister(wakeup.read_fd)
                 if self.parent_liveness_fd is not None:
                     with suppress(KeyError):
                         self.selector.unregister(self.parent_liveness_fd)
+                self.wait_for_retired_workers(wakeup.read_fd)
+                with suppress(KeyError):
+                    self.selector.unregister(wakeup.read_fd)
                 self.selector.close()
 
                 self.signal_wakeup = None
 
 
 def serve_with_supervisor(
-    app: Application | ApplicationFactory | ImportSettings,
+    app: Application | Factory | ImportSettings,
     config: Config,
     *,
     pid_fd: int | None = None,
-    factory: bool = False,
 ) -> None:
     set_format(config.log_format)
     if sys.platform == 'win32':
@@ -1208,7 +1291,6 @@ def serve_with_supervisor(
             fds=listener_fds,
             identity=identity,
             prepared_config=prepared_config,
-            factory=factory,
             pid_fd=pid_fd,
             parent_liveness_fd=parent_liveness_fd,
         )
@@ -1221,4 +1303,4 @@ def serve_with_supervisor(
 
         if supervisor.fatal_error is not None:
             Event.SUPERVISOR_FAILED.log('{detail}', detail=supervisor.fatal_error)
-            raise SystemExit(1)
+            raise ReportedError(supervisor.fatal_error)

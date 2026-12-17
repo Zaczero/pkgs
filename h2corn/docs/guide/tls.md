@@ -13,7 +13,7 @@ h2corn hello:app \
   --keyfile /etc/ssl/example/privkey.pem
 ```
 
-ALPN advertises `h2,http/1.1` by default, or `h2` only with [`--no-http1`](../configuration.md#option-http1). Encrypted private keys, legacy TLS versions, and OpenSSL cipher strings are unsupported; decrypt keys before startup.
+ALPN advertises `h2,http/1.1` by default, or `h2` only with [`--no-http1`](../configuration.md#option-http1). Use an unencrypted PEM key. h2corn does not accept OpenSSL cipher strings.
 
 To serve HTTP/2 and [keep WebSockets on HTTP/1.1](websockets.md#keep-websockets-on-http11), use `--no-h2-extended-connect`. This changes HTTP/2 settings, not ALPN.
 
@@ -54,7 +54,11 @@ Each scope gets its own TLS dictionary. Its immutable values, including the cert
 
 The supervisor reads PEM files once at startup while privileged (so keys may stay `root:root` `0600`) and shares the compiled acceptor across workers. `SIGHUP` reloads application code only.
 
-To rotate certificates: write complete replacement files, set permissions, atomically rename into place, validate with `h2corn` [`--check-config`](../configuration.md#command-check_config), and restart the supervisor (or run a second process with [`--reuse-port`](../configuration.md#option-reuse_port) before stopping the old one).
+To rotate certificates:
+
+1. Write complete replacement files, set permissions, and atomically rename each file into place.
+2. Validate the new files with `h2corn` [`--check-config`](../configuration.md#command-check_config).
+3. Restart the supervisor, or start a second process with [`--reuse-port`](../configuration.md#option-reuse_port) before stopping the old one.
 
 ## Restrictions
 

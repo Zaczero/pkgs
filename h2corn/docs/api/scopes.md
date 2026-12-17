@@ -4,10 +4,9 @@ description: ASGI version, header, state, and extension types shared by h2corn s
 
 # Scopes and extensions
 
-These types in `h2corn.types` describe values shared by the HTTP, WebSocket,
-and lifespan scope contracts. Extension mappings are server metadata and should
-be treated as read-only; the outer `scope["extensions"]` mapping remains the
-per-scope place for an application's namespaced key.
+Treat each extension's parameters as read-only server metadata. Add custom
+extensions under a namespaced key in the outer `scope["extensions"]` mapping,
+which is local to each scope.
 
 ::: h2corn.types.ASGIVersions
     options:
@@ -75,11 +74,9 @@ per-scope place for an application's namespaced key.
 
 ## Extension mapping fields
 
-ASGI extension keys use dotted names and map to their parameter types.
-
 ### `HTTPExtensions["h2corn.http.bytespan"]` { #h2corn.types.HTTPExtensions.h2corn.http.bytespan }
 
-A read-only [`ExtensionParameters`][h2corn.types.ExtensionParameters] mapping with `version: 1`.
+A read-only mapping with one field: `version: Literal[1]`.
 See [Sending part of a bytes object](../asgi.md#sending-part-of-a-bytes-object).
 
 ### `HTTPExtensions["http.response.pathsend"]` { #h2corn.types.HTTPExtensions.http.response.pathsend }
@@ -96,12 +93,10 @@ An [`ExtensionParameters`][h2corn.types.ExtensionParameters] mapping; see [ASGI 
 
 ### `HTTPExtensions["http.response.early_hint"]` { #h2corn.types.HTTPExtensions.http.response.early_hint }
 
-Advertised only on HTTP/2. If this key is present, the application may send one
-or more [`HTTPResponseEarlyHint`][h2corn.types.HTTPResponseEarlyHint] events
-before `http.response.start`. Each sends a separate `103 Early Hints` response;
-the application must still send a final response. h2corn also accepts hints
-after `http.response.start` until the final headers are committed, and drops
-later hints without interrupting the response.
+Only on HTTP/2. When advertised, you may send one or more [`HTTPResponseEarlyHint`][h2corn.types.HTTPResponseEarlyHint]
+events before `http.response.start`. Each sends a separate `103 Early Hints`;
+a final response is still required. After `http.response.start`, h2corn
+accepts hints until it commits the final headers, then ignores later hints.
 
 ### `HTTPExtensions["tls"]` { #h2corn.types.HTTPExtensions.tls }
 

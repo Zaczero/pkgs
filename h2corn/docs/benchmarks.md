@@ -6,8 +6,7 @@ hide:
 
 # Benchmarks
 
-These results describe the builds listed under [Environment](#environment) and
-[gRPC Environment](#grpc-environment).
+Tested builds: [HTTP](#environment) · [gRPC](#grpc-environment).
 
 <!-- benchmark:results -->
 **h2corn delivered 10–36× the throughput of Gunicorn, Uvicorn, and Hypercorn**
@@ -61,8 +60,7 @@ defines the exact workloads and sampling rules.
 - Multiplexed HTTP/2 uses ten concurrent streams on one connection.
 - Static files are 128 KiB Starlette `FileResponse` objects, using
   [`http.response.pathsend`](asgi.md#sending-a-file) where supported.
-  Gunicorn 26.2.0 fails the reused-connection check, so its file results are
-  reported as failed.
+  Gunicorn 26.2.0 failed the file test on a reused connection.
 - Streaming downloads yield eight 16 KiB chunks. Streaming POSTs upload 1 KiB
   and receive three chunks with 20 ms of application delay.
 - WebSocket trials connect, echo one text message, and disconnect: they measure

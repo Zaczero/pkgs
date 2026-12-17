@@ -1,6 +1,7 @@
 import asyncio
 import errno
 import io
+import json
 import os
 import queue
 import select
@@ -25,7 +26,6 @@ from tests._support import HANG_BOUND, gil_is_disabled, open_fd_count
 
 if TYPE_CHECKING:
     from h2corn._socket import ListenerLease
-    from h2corn.types import ApplicationFactory
 
 _posix_supervisor = pytest.mark.skipif(
     sys.platform == 'win32', reason='POSIX worker supervisor'
@@ -93,7 +93,7 @@ import threading
 
 from h2corn import Config, _lib
 
-config = Config(port=0, log_format=sys.argv[1], access_log=False)
+config = Config(bind='127.0.0.1:0', log_format=sys.argv[1], access_log=False)
 tls = _lib.prepare_config(config)
 read_fd, write_fd = os.pipe()
 saved_stderr = os.dup(2)
@@ -195,7 +195,7 @@ async def app(scope, receive, send):
 async def run():
     asyncio.new_event_loop = collecting_loop
     server = Server(
-        app, Config(port=0, loop_threads=3, lifespan='on', access_log=False),
+        app, Config(bind='127.0.0.1:0', loop_threads=3, lifespan='on', access_log=False),
     )
     if fail_startup:
         try:
@@ -313,7 +313,7 @@ def test_native_serve_completion_releases_its_event_loop_readers() -> None:
         config = Config(access_log=False, lifespan='off')
         from h2corn._lifespan import PreparedApplication
 
-        prepared = PreparedApplication(app, False, 'off')
+        prepared = PreparedApplication(app, 'off')
         await prepared.startup(required=False)
         ready = asyncio.Event()
         shutdown: asyncio.Future[str] = asyncio.Future()
@@ -355,11 +355,8 @@ def test_native_serve_completion_releases_its_event_loop_readers() -> None:
 def test_event_loop_factory_selection_is_explicit() -> None:
     from h2corn._server import event_loop_factory
 
-    try:
-        original_loop = asyncio.get_event_loop()
-    except RuntimeError:
-        original_loop = None
-
+    # Own the current loop in these synchronous tests. Reading an unset loop
+    # to restore it later can implicitly create one on Python 3.11.
     previous_loop = asyncio.new_event_loop()
     asyncio.set_event_loop(previous_loop)
     created_loops = []
@@ -394,7 +391,7 @@ def test_event_loop_factory_selection_is_explicit() -> None:
             assert isinstance(uvloop_loop, uvloop.Loop)
             assert asyncio.get_event_loop() is uvloop_loop
     finally:
-        asyncio.set_event_loop(original_loop)
+        asyncio.set_event_loop(None)
         for loop in created_loops:
             loop.close()
         previous_loop.close()
@@ -405,7 +402,7 @@ def test_event_loop_factory_selection_is_explicit() -> None:
     [False, True],
     ids=['unset-current-loop', 'existing-current-loop'],
 )
-def test_serve_runner_factory_registers_and_clears_current_loop(
+def test_run_registers_and_clears_current_loop(
     monkeypatch: pytest.MonkeyPatch,
     current_loop_before: bool,
 ) -> None:
@@ -421,10 +418,6 @@ def test_serve_runner_factory_registers_and_clears_current_loop(
         async def serve(self) -> None:
             serving_loops.append(asyncio.get_running_loop())
 
-    try:
-        original_loop = asyncio.get_event_loop()
-    except RuntimeError:
-        original_loop = None
     previous_loop = asyncio.new_event_loop() if current_loop_before else None
     asyncio.set_event_loop(previous_loop)
 
@@ -434,11 +427,11 @@ def test_serve_runner_factory_registers_and_clears_current_loop(
     monkeypatch.setattr(server_module.sys, 'platform', 'win32')
     monkeypatch.setattr(server_module, 'Server', RecordingServer)
     try:
-        server_module.serve(app, Config(loop='asyncio'))
+        server_module.run(app, Config(loop='asyncio'))
         with pytest.raises(RuntimeError):
             asyncio.get_event_loop()
     finally:
-        asyncio.set_event_loop(original_loop)
+        asyncio.set_event_loop(None)
         if previous_loop is not None:
             previous_loop.close()
 
@@ -754,7 +747,7 @@ def test_drop_process_privileges_sets_groups_before_ids(
 
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX worker supervisor')
-def test_serve_import_target_defers_import_when_privilege_drop_is_configured(
+def test_launch_defers_import_when_privilege_drop_is_configured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from h2corn import _server
@@ -782,7 +775,7 @@ def test_serve_import_target_defers_import_when_privilege_drop_is_configured(
     import_settings = ImportSettings(target='example:app')
     config = Config(user='www-data')
 
-    _server._serve_import_target(import_settings, config)
+    _server.run('example:app', config)
 
     assert imported is False
     assert captured['supervisor'] == (import_settings, config)
@@ -986,7 +979,7 @@ def test_worker_retirement_gives_request_cleanup_and_lifespan_separate_deadlines
     os.write(write_fd, _supervisor._CONTROL_LIFESPAN)
     supervisor.drain_control_messages(7)
     # This acknowledgement, not the original retirement clock, starts the
-    # primary lifespan deadline.
+    # shared lifespan deadline.
     assert supervisor.wait_timeout() == 5.0
     now = 20.99
     supervisor.kill_expired_retirements()
@@ -996,6 +989,39 @@ def test_worker_retirement_gives_request_cleanup_and_lifespan_separate_deadlines
     assert supervisor.workers[7].retirement is None
     os.close(read_fd)
     os.close(write_fd)
+
+
+@_posix_supervisor
+@pytest.mark.parametrize('handoff', ['early', 'pending', 'missing'])
+def test_unlimited_lifespan_needs_a_drain_acknowledgement(
+    monkeypatch: pytest.MonkeyPatch, handoff: str
+) -> None:
+    from h2corn import _supervisor
+
+    now = 10.0
+    monkeypatch.setattr(_supervisor.time, 'monotonic', lambda: now)
+    supervisor = _supervisor_state(
+        Config(timeout_graceful_shutdown=0, timeout_lifespan_shutdown=None)
+    )
+    read_fd, write_fd = _supervisor.nonblocking_pipe()
+    worker = _supervisor._Worker(_FakeWorkerProcess(7), read_fd, None)
+    supervisor.workers[7] = worker
+    try:
+        if handoff == 'early':
+            os.write(write_fd, _supervisor._CONTROL_LIFESPAN)
+            supervisor.drain_control_messages(7)
+        supervisor.begin_worker_retirement(7, restart=False)
+        if handoff == 'pending':
+            # The worker answered while the supervisor was handling other events.
+            os.write(write_fd, _supervisor._CONTROL_LIFESPAN)
+        now += 1
+        supervisor.kill_expired_retirements()
+        assert worker.forced_retirement_reap == (handoff == 'missing')
+        assert supervisor.wait_timeout() is None
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+        supervisor.selector.close()
 
 
 @_posix_supervisor
@@ -1120,9 +1146,9 @@ async def app(scope, receive, send):
         with socket.create_server(('127.0.0.1', 0)) as listener:
             port = listener.getsockname()[1]
             command = (
-                'from h2corn import Config, serve; '
+                'from h2corn import Config, run; '
                 'from supervisor_lifecycle_app import app; '
-                f"serve(app, Config(bind=('fd://{listener.fileno()}',), access_log=False, "
+                f"run(app, Config(bind=('fd://{listener.fileno()}',), access_log=False, "
                 "lifespan='on', timeout_graceful_shutdown=1, "
                 'timeout_lifespan_shutdown=5))'
             )
@@ -1475,6 +1501,62 @@ def test_supervisor_reap_closes_each_owned_fd_once(
 
 
 @_posix_supervisor
+def test_worker_control_eof_waits_for_exit_without_spinning() -> None:
+    import selectors
+
+    from h2corn import _supervisor
+
+    supervisor = _supervisor_state(Config())
+    read_fd, write_fd = os.pipe()
+    sentinel, exit_fd = os.pipe()
+    process = _FakeWorkerProcess(sentinel)
+    supervisor.workers[sentinel] = _supervisor._Worker(
+        process, read_fd, None, expected_exit=True
+    )
+    supervisor.selector.register(read_fd, selectors.EVENT_READ)
+    supervisor.selector.register(sentinel, selectors.EVENT_READ)
+    os.close(write_fd)
+    try:
+        supervisor.drain_control_messages(sentinel)
+        assert not supervisor.selector.select(0)
+        os.fstat(read_fd)  # Owned until the process is reaped.
+        os.write(exit_fd, b'x')
+        assert [key.fd for key, _ in supervisor.selector.select(0)] == [sentinel]
+    finally:
+        supervisor.handle_worker_event(_supervisor._WorkerEvent.EXIT, sentinel)
+        os.close(sentinel)
+        os.close(exit_fd)
+        supervisor.selector.close()
+    assert process.closed
+
+
+@_posix_supervisor
+def test_parent_eof_stops_watching_before_retirement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from h2corn import _supervisor
+
+    supervisor = _supervisor_state(Config())
+    read_fd, write_fd = os.pipe()
+    supervisor.parent_liveness_fd = read_fd
+    os.close(write_fd)
+    supervisor.workers[11] = _supervisor._Worker(_FakeWorkerProcess(11), -1, None)
+
+    def wait_for_retired_workers(state, _wakeup):
+        assert state.stopping
+        assert not state.selector.select(0)
+
+    monkeypatch.setattr(
+        _supervisor._Supervisor, 'wait_for_retired_workers', wait_for_retired_workers
+    )
+    try:
+        supervisor.run()
+    finally:
+        os.close(read_fd)
+        supervisor.selector.close()
+
+
+@_posix_supervisor
 def test_supervisor_wait_never_exceeds_what_the_selector_accepts() -> None:
     """A far-off deadline must not become an `OverflowError` in the loop.
 
@@ -1577,7 +1659,9 @@ def test_failed_reload_replacement_spawn_leaves_no_cycle(
     from h2corn import _supervisor
 
     supervisor = _supervisor_state(Config())
-    supervisor.workers = {11: _supervisor._Worker(_FakeWorkerProcess(11), -1, None)}
+    supervisor.workers = {
+        11: _supervisor._Worker(_FakeWorkerProcess(11), -1, None, ready=True)
+    }
     supervisor.schedule_worker_retire(11)
 
     def fail_spawn(_self: object) -> int:
@@ -1655,7 +1739,7 @@ async def test_lifespan_crash_during_secondary_startup(
     server = Server(
         app,
         Config(
-            port=0,
+            bind='127.0.0.1:0',
             loop_threads=3 if secondary_fails else 2,
             lifespan='on',
             timeout_lifespan_startup=None,
@@ -1760,6 +1844,63 @@ async def app(scope, receive, send):
 
 
 @_posix_supervisor
+@pytest.mark.parametrize('cli', [False, True])
+def test_factory_system_exit_is_one_catchable_startup_failure(
+    tmp_path: Path, cli: bool
+) -> None:
+    (tmp_path / 'shop.py').write_text("""
+def build():
+    with open('calls', 'a') as calls:
+        calls.write('x')
+    raise SystemExit(2)
+""")
+    if cli:
+        args = [
+            '-m',
+            'h2corn',
+            'shop:build',
+            '--factory',
+            '--bind',
+            '127.0.0.1:0',
+            '--log-format',
+            'json',
+        ]
+    else:
+        args = [
+            '-c',
+            """
+from h2corn import Config, run
+try:
+    run(factory='shop:build', config=Config(bind='127.0.0.1:0', log_format='json'))
+except RuntimeError as error:
+    print(error)
+""",
+        ]
+    result = subprocess.run(
+        [sys.executable, *args],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=HANG_BOUND,
+        check=False,
+    )
+    assert result.returncode == (1 if cli else 0), result.stderr
+    assert (tmp_path / 'calls').read_text() == 'x'
+    failures = [
+        event
+        for line in result.stderr.splitlines()
+        if (event := json.loads(line))['level'] == 'error'
+    ]
+    assert [event['event'] for event in failures] == [
+        'worker_failed',
+        'supervisor_failed',
+    ]
+    assert failures[0]['phase'] == 'application factory'
+    assert failures[0]['detail'].count('SystemExit: 2') == 1
+    assert result.stdout.strip() == ('' if cli else failures[1]['detail'])
+
+
+@_posix_supervisor
 def test_lifespan_startup_failure_before_readiness_stops_the_server() -> None:
     """The same application fails the same way: no respawn, no repeated side effects."""
     supervisor = _supervisor_state(Config(workers=2))
@@ -1768,13 +1909,61 @@ def test_lifespan_startup_failure_before_readiness_stops_the_server() -> None:
 
     assert supervisor.stopping
     assert supervisor.fatal_error == (
-        'Stopped: worker [1011] failed lifespan startup before the server was '
+        'Stopped: worker [1011] failed startup before the server was '
         'ready. The reason is logged above.'
     )
 
 
 @_posix_supervisor
-def test_failed_replacement_startup_keeps_the_serving_fleet() -> None:
+@pytest.mark.parametrize('startup_succeeds', [False, True])
+def test_reload_waits_for_the_whole_initial_fleet(
+    monkeypatch: pytest.MonkeyPatch,
+    startup_succeeds: bool,
+) -> None:
+    from h2corn import _supervisor
+
+    supervisor = _supervisor_state(Config(workers=2, timeout_worker_healthcheck=None))
+    supervisor.workers[11] = _supervisor._Worker(
+        _FakeWorkerProcess(11), -1, None, ready=True
+    )
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    process = _FakeWorkerProcess(12)
+    supervisor.workers[12] = _supervisor._Worker(process, read_fd, None)
+    monkeypatch.setattr(_supervisor._Supervisor, 'spawn_worker', lambda _: 13)
+    notified = []
+    monkeypatch.setattr(
+        _supervisor, 'notify_ready', lambda: notified.append(True) or True
+    )
+    supervisor.handle_reload()
+    try:
+        supervisor.reconcile()
+        assert supervisor.reload_cycle is None
+        assert supervisor.wait_timeout() is None
+        assert not notified
+        if startup_succeeds:
+            os.write(write_fd, _supervisor._CONTROL_READY)
+            supervisor.drain_control_messages(12)
+            supervisor.reconcile()
+            assert notified == [True]
+            assert supervisor.reload_cycle == _supervisor._ReloadCycle(11, 13)
+        else:
+            process.exitcode = _supervisor._EXIT_STARTUP_FAILED
+            supervisor.handle_worker_event(_supervisor._WorkerEvent.EXIT, 12)
+            assert supervisor.stopping
+            assert supervisor.fatal_error is not None
+            assert not notified
+    finally:
+        os.close(write_fd)
+        if 12 in supervisor.workers:
+            os.close(read_fd)
+
+
+@_posix_supervisor
+@pytest.mark.parametrize('stuck', [False, True])
+def test_failed_replacement_startup_keeps_the_serving_fleet(
+    monkeypatch: pytest.MonkeyPatch, stuck: bool
+) -> None:
     from h2corn import _supervisor
 
     supervisor = _supervisor_state(Config(workers=2))
@@ -1785,24 +1974,150 @@ def test_failed_replacement_startup_keeps_the_serving_fleet() -> None:
         )
         supervisor.schedule_worker_retire(sentinel)
 
-    supervisor.retire_worker(13, _startup_failed_worker(13), replacement=True)
+    supervisor.workers[13] = _startup_failed_worker(13)
+    supervisor.reload_cycle = _supervisor._ReloadCycle(target=11, replacement=13)
+    # A second SIGHUP also queues the starting replacement. This doesn't
+    # mean the supervisor asked it to exit or should retry its failure.
+    supervisor.handle_reload()
+    supervisor.reconcile()
+    if stuck:
+        now = 10.0
+        monkeypatch.setattr(_supervisor.time, 'monotonic', lambda: now)
+        worker = supervisor.workers[13]
+        os.set_blocking(worker.control_read_fd, False)
+        worker.health_deadline = now
+        os.write(worker.quiesce_write_fd, _supervisor._CONTROL_STARTUP_FAILED)
+        supervisor.check_worker_healthchecks()
+        assert not supervisor.reload_queue
+        assert supervisor.reload_cycle is None
+        assert supervisor.wait_timeout() == 30
+        now += 30
+        supervisor.kill_expired_retirements()
+        assert worker.forced_retirement_reap
+        worker.process.exitcode = -signal.SIGKILL
+    supervisor.handle_worker_event(_supervisor._WorkerEvent.EXIT, 13)
 
     assert not supervisor.stopping
     assert not supervisor.reload_queue
-    assert not any(worker.reload_scheduled for worker in supervisor.workers.values())
+    assert supervisor.reload_cycle is None
+    assert set(supervisor.workers) == {11, 12}
     assert supervisor.unready_failures == 0
 
 
 @_posix_supervisor
-def test_failed_scale_up_startup_withdraws_the_increment() -> None:
-    supervisor = _supervisor_state(Config(workers=2))
+def test_reload_replacement_crash_waits_for_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from h2corn import _supervisor
+
+    now = 10.0
+    monkeypatch.setattr(_supervisor.time, 'monotonic', lambda: now)
+    supervisor = _supervisor_state(Config(workers=1))
     supervisor.fleet_ready = True
-    supervisor.handle_scale_up()
+    supervisor.workers[11] = _supervisor._Worker(
+        _FakeWorkerProcess(11), -1, None, ready=True
+    )
+    supervisor.schedule_worker_retire(11)
+    read_fd, write_fd = os.pipe()
+    process = _FakeWorkerProcess(12)
+    process.exitcode = 1
+    supervisor.workers[12] = _supervisor._Worker(process, read_fd, write_fd)
+    supervisor.reload_cycle = _supervisor._ReloadCycle(target=11, replacement=12)
+    supervisor.handle_worker_event(_supervisor._WorkerEvent.EXIT, 12)
+    supervisor.reconcile()
+    assert supervisor.wait_timeout() == pytest.approx(
+        _supervisor._WORKER_FAILURE_BACKOFF_INITIAL
+    )
+    now += _supervisor._WORKER_FAILURE_BACKOFF_INITIAL
+    monkeypatch.setattr(_supervisor._Supervisor, 'spawn_worker', lambda _: 13)
+    supervisor.reconcile()
+    assert supervisor.reload_cycle == _supervisor._ReloadCycle(
+        target=11, replacement=13
+    )
 
-    supervisor.retire_worker(13, _startup_failed_worker(13, scale_up=True))
 
-    assert supervisor.target_workers == 2
+@_posix_supervisor
+def test_reload_target_crash_leaves_replacement_to_restore_capacity() -> None:
+    from h2corn import _supervisor
+
+    supervisor = _supervisor_state(Config(workers=1))
+    supervisor.fleet_ready = True
+    read_fd, write_fd = os.pipe()
+    process = _FakeWorkerProcess(11)
+    process.exitcode = 1
+    supervisor.workers[11] = _supervisor._Worker(process, read_fd, write_fd, ready=True)
+    supervisor.schedule_worker_retire(11)
+    supervisor.workers[12] = _startup_failed_worker(12)
+    supervisor.reload_cycle = _supervisor._ReloadCycle(target=11, replacement=12)
+    supervisor.handle_worker_event(_supervisor._WorkerEvent.EXIT, 11)
+    supervisor.handle_worker_event(_supervisor._WorkerEvent.EXIT, 12)
+    assert not supervisor.reload_queue
+    assert supervisor.reload_cycle is None
+    assert supervisor.unready_failures == 2
+
+
+@_posix_supervisor
+@pytest.mark.parametrize(
+    ('initial', 'increments', 'reductions'),
+    [(2, 1, 0), (1, 1, 1), (2, 1, 1), (2, 2, 1), (2, 2, 2)],
+)
+def test_failed_scale_up_withdraws_each_increment_once(
+    monkeypatch: pytest.MonkeyPatch, initial: int, increments: int, reductions: int
+) -> None:
+    from h2corn import _supervisor
+
+    supervisor = _supervisor_state(Config(workers=initial))
+    supervisor.fleet_ready = True
+    for sentinel in range(initial):
+        supervisor.workers[sentinel] = _supervisor._Worker(
+            _FakeWorkerProcess(sentinel, alive=True), -1, None, ready=True
+        )
+
+    def spawn(_self):
+        sentinel = len(supervisor.workers)
+        supervisor.workers[sentinel] = _startup_failed_worker(sentinel)
+        return sentinel
+
+    monkeypatch.setattr(_supervisor._Supervisor, 'spawn_worker', spawn)
+    for _ in range(increments):
+        supervisor.handle_scale_up()
+    supervisor.reconcile()
+    assert supervisor.target_workers == initial + increments
+    for _ in range(reductions):
+        supervisor.handle_scale_down()
+    for sentinel in range(initial, initial + increments):
+        supervisor.handle_worker_event(_supervisor._WorkerEvent.EXIT, sentinel)
+    supervisor.reconcile()
+    assert supervisor.target_workers == initial
+    assert supervisor.active_workers() == initial
+    assert not supervisor.unready_failures
     assert not supervisor.stopping
+
+
+@_posix_supervisor
+def test_scale_down_while_a_peer_crashes_preserves_owed_capacity() -> None:
+    from h2corn import _supervisor
+
+    # Two serving, one newly requested by SIGTTIN and still starting.
+    supervisor = _supervisor_state(Config(workers=3))
+    supervisor.fleet_ready = True
+    supervisor.workers[11] = _supervisor._Worker(
+        _FakeWorkerProcess(11), -1, None, ready=True
+    )
+    read_fd, write_fd = os.pipe()
+    peer = _FakeWorkerProcess(12)
+    peer.exitcode = 1
+    supervisor.workers[12] = _supervisor._Worker(peer, read_fd, write_fd, ready=True)
+    supervisor.workers[13] = _startup_failed_worker(13, scale_up=True)
+
+    supervisor.handle_scale_down()
+    supervisor.handle_worker_event(_supervisor._WorkerEvent.EXIT, 12)
+    supervisor.reconcile()
+    assert not supervisor.workers[13].expected_exit
+    supervisor.handle_worker_event(_supervisor._WorkerEvent.EXIT, 13)
+    assert supervisor.unready_failures == 2
+    assert supervisor.target_workers == 2
+    assert supervisor.can_spawn_worker()
 
 
 @_posix_supervisor
@@ -1888,12 +2203,75 @@ def test_pidfile_cleanup_keeps_replaced_path(tmp_path: Path) -> None:
     assert pid_path.read_text() == 'replacement\n'
 
 
-def test_import_target_requires_module_app_form() -> None:
-    from h2corn import _server
-    from h2corn._cli import ImportSettings
+def test_only_run_accepts_import_strings_and_checks_before_binding() -> None:
+    from h2corn import run
 
-    with pytest.raises(ValueError, match='module:app form'):
-        _server.import_target(ImportSettings(target='demoapp'))
+    with socket.socket() as occupied:
+        occupied.bind(('127.0.0.1', 0))
+        occupied.listen()
+        config = Config(bind=f'127.0.0.1:{occupied.getsockname()[1]}')
+        target = cast('Any', 'main:app')
+        with pytest.raises(TypeError, match=r'app must be callable.*run'):
+            Server(target, config)
+        with pytest.raises(TypeError, match=r'factory must be callable.*run'):
+            Server(factory=target, config=config)
+        with pytest.raises(ValueError, match='module:app form'):
+            run('main', config)
+        with pytest.raises(ValueError, match='module:app form'):
+            run(factory='main:create_app()', config=config)
+        for start in (Server, run):
+            invoke = cast('Any', start)
+            with pytest.raises(TypeError, match='exactly one'):
+                invoke(config=config)
+            with pytest.raises(TypeError, match='exactly one'):
+                invoke(lambda *_: None, config, factory=lambda: None)
+            with pytest.raises(TypeError, match='factory must be callable'):
+                invoke(config=config, factory=True)
+
+
+@pytest.mark.parametrize('flag', ['--check-config', '--reload', '--print-config'])
+@pytest.mark.parametrize(
+    'target',
+    ['demoapp', 'demoapp::x', ':app', 'demo:build()', 'demo:app.', 'demo..api:app'],
+)
+def test_cli_rejects_bad_import_before_reload_or_config_actions(
+    flag: str, target: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from h2corn._cli import parse_cli
+
+    with pytest.raises(SystemExit) as failure:
+        parse_cli([target, flag], {})
+    assert failure.value.code == 2
+    assert 'target must be in module:app form' in capsys.readouterr().err
+
+
+def test_deferred_import_uses_python_search_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from h2corn import _server
+    from h2corn._config import ImportSettings
+
+    module = 'demoapp_search_path'
+    (tmp_path / f'{module}.py').write_text(
+        'raise RuntimeError("unexpected cwd import")'
+    )
+    src = tmp_path / 'src'
+    src.mkdir()
+    (src / f'{module}.py').write_text(
+        'class Site:\n    async def app(self, scope, receive, send): pass\nsite = Site()'
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(src))
+    before = sys.path.copy()
+    target = _server.import_target(ImportSettings(target=f'{module}:site.app'))
+    assert callable(target)
+    assert sys.path == before
+    with pytest.raises(
+        RuntimeError,
+        match=r'attribute .*site.missing.*target .*demoapp_search_path:site.missing',
+    ) as failure:
+        _server.import_target(ImportSettings(target=f'{module}:site.missing'))
+    assert isinstance(failure.value.__cause__, AttributeError)
 
 
 def test_import_target_names_the_target_when_module_import_fails() -> None:
@@ -1963,7 +2341,7 @@ def create_app():
         ImportSettings(target=f'{module_name}:create_app', factory=True)
     )
 
-    assert callable(app)
+    assert _server.worker_server(app, Config()).factory is not None
 
 
 @pytest.mark.asyncio
@@ -1986,7 +2364,7 @@ def create_app():
     source = _server.import_target(
         ImportSettings(target=f'{module_name}:create_app', factory=True)
     )
-    server = Server(cast('ApplicationFactory', source), Config(port=0), factory=True)
+    server = _server.worker_server(source, Config(bind='127.0.0.1:0'))
     with pytest.raises(TypeError, match='application factory returned a non-callable'):
         await server.serve()
 
@@ -2383,7 +2761,7 @@ def test_cli_check_config_exits_before_import_and_serve(
         served = True
 
     monkeypatch.setattr(_server, 'import_target', _import_target)
-    monkeypatch.setattr(_server, 'serve', _serve)
+    monkeypatch.setattr(_server, '_launch', _serve)
     monkeypatch.setattr(sys, 'argv', ['h2corn', '--check-config', 'example:app'])
 
     _server.main()
@@ -2410,7 +2788,7 @@ def test_cli_check_config_works_without_target(
         served = True
 
     monkeypatch.setattr(_server, 'import_target', _import_target)
-    monkeypatch.setattr(_server, 'serve', _serve)
+    monkeypatch.setattr(_server, '_launch', _serve)
     monkeypatch.setattr(sys, 'argv', ['h2corn', '--check-config'])
 
     _server.main()
@@ -2438,7 +2816,7 @@ def test_cli_print_config_exits_before_import_and_serve(
         served = True
 
     monkeypatch.setattr(_server, 'import_target', _import_target)
-    monkeypatch.setattr(_server, 'serve', _serve)
+    monkeypatch.setattr(_server, '_launch', _serve)
     monkeypatch.setattr(sys, 'stdout', stdout)
     monkeypatch.setattr(
         sys,
@@ -2472,7 +2850,7 @@ def test_cli_print_config_works_without_target(
         served = True
 
     monkeypatch.setattr(_server, 'import_target', _import_target)
-    monkeypatch.setattr(_server, 'serve', _serve)
+    monkeypatch.setattr(_server, '_launch', _serve)
     monkeypatch.setattr(sys, 'stdout', stdout)
     monkeypatch.setattr(sys, 'argv', ['h2corn', '--print-config'])
 
@@ -2534,7 +2912,7 @@ async def test_serve_warns_about_settings_only_a_supervisor_implements(
             message = await receive()
             await send({'type': f'{message["type"]}.complete'})
 
-    server = Server(app, Config(port=0, max_requests=100, access_log=False))
+    server = Server(app, Config(bind='127.0.0.1:0', max_requests=100, access_log=False))
     serving = asyncio.create_task(server.serve())
     # Recorded rather than scoped to a `pytest.warns` block: the warning is
     # raised by the serve task, so exactly when it lands relative to any
@@ -2559,7 +2937,7 @@ async def test_wait_started_resolves_when_the_listeners_are_live() -> None:
             message = await receive()
             await send({'type': f'{message["type"]}.complete'})
 
-    server = Server(app, Config(port=0, access_log=False))
+    server = Server(app, Config(bind='127.0.0.1:0', access_log=False))
     serving = asyncio.create_task(server.serve())
     await server.wait_started()
     try:
@@ -2583,7 +2961,7 @@ async def test_wait_started_can_be_awaited_before_serve_begins() -> None:
             message = await receive()
             await send({'type': f'{message["type"]}.complete'})
 
-    server = Server(app, Config(port=0, access_log=False))
+    server = Server(app, Config(bind='127.0.0.1:0', access_log=False))
     waiting = asyncio.ensure_future(server.wait_started())
     await asyncio.sleep(0)
     serving = asyncio.create_task(server.serve())
@@ -2634,7 +3012,7 @@ async def test_wait_started_does_not_call_a_stopped_server_started() -> None:
             message = await receive()
             await send({'type': f'{message["type"]}.complete'})
 
-    server = Server(app, Config(port=0, access_log=False))
+    server = Server(app, Config(bind='127.0.0.1:0', access_log=False))
     serving = asyncio.create_task(server.serve())
     await server.wait_started()
     server.shutdown()
@@ -2657,7 +3035,7 @@ async def test_wait_started_refuses_to_wait_on_a_shutting_down_server() -> None:
             message = await receive()
             await send({'type': f'{message["type"]}.complete'})
 
-    server = Server(app, Config(port=0, access_log=False))
+    server = Server(app, Config(bind='127.0.0.1:0', access_log=False))
     serving = asyncio.create_task(server.serve())
     await server.wait_started()
     server.shutdown()
@@ -2685,7 +3063,7 @@ async def test_shutdown_during_claimed_starting_generation() -> None:
     async def app(scope, receive, send):
         raise AssertionError('the test replaces the embedded lifecycle')
 
-    server = Server(app, Config(port=0, lifespan='off', access_log=False))
+    server = Server(app, Config(bind='127.0.0.1:0', lifespan='off', access_log=False))
 
     class ClaimWindowLock:
         def __init__(self) -> None:
@@ -2772,7 +3150,7 @@ async def test_shutdown_publishes_before_its_lifecycle_loop_can_close(
     async def app(_scope, _receive, _send):
         raise AssertionError('the test replaces the embedded lifecycle')
 
-    server = Server(app, Config(port=0, lifespan='off', access_log=False))
+    server = Server(app, Config(bind='127.0.0.1:0', lifespan='off', access_log=False))
 
     class PublicationLock:
         def __init__(self) -> None:
@@ -2862,7 +3240,7 @@ async def test_abandoned_readiness_waits_do_not_accumulate() -> None:
     async def app(scope, receive, send):
         return None
 
-    server = Server(app, Config(port=0))
+    server = Server(app, Config(bind='127.0.0.1:0'))
     for _ in range(20):
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(server.wait_started(), timeout=0.001)
@@ -2880,7 +3258,7 @@ async def test_wait_started_reports_a_configuration_serve_can_never_honour() -> 
     async def app(scope, receive, send):
         return None
 
-    server = Server(app, Config(port=0, workers=4))
+    server = Server(app, Config(bind='127.0.0.1:0', workers=4))
     waiting = asyncio.ensure_future(server.wait_started())
     await asyncio.sleep(0)
     with pytest.raises(NotImplementedError):
@@ -2896,15 +3274,19 @@ async def test_wait_started_reports_a_configuration_serve_can_never_honour() -> 
     [
         (
             Config(
-                port=0,
+                bind='127.0.0.1:0',
                 pidfile=Path('server.pid'),
                 user=os.getuid() if hasattr(os, 'getuid') else 1,
             ),
             ValueError,
             'cannot combine pidfile',
         ),
-        (Config(port=0, workers=2), NotImplementedError, 'only supports workers=1'),
-        (Config(port=0, max_requests=1), UserWarning, 'nothing supervises'),
+        (
+            Config(bind='127.0.0.1:0', workers=2),
+            NotImplementedError,
+            'only supports workers=1',
+        ),
+        (Config(bind='127.0.0.1:0', max_requests=1), UserWarning, 'nothing supervises'),
     ],
 )
 async def test_claimed_generation_preflight_settles_waiters(
@@ -2956,7 +3338,7 @@ async def test_duplicate_serve_does_not_settle_active_generation() -> None:
         startup_entered.set()
         await asyncio.Future()
 
-    server = Server(app, Config(port=0, lifespan='on', access_log=False))
+    server = Server(app, Config(bind='127.0.0.1:0', lifespan='on', access_log=False))
     serving = asyncio.create_task(server.serve())
     await asyncio.wait_for(startup_entered.wait(), timeout=2)
     waiter_registered = asyncio.Event()
@@ -3094,9 +3476,7 @@ async def test_pre_native_exit_preserves_borrowed_fd() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pre_native_release_attempts_all_and_preserves_startup_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_pre_native_release_attempts_all_and_preserves_startup_error() -> None:
     from h2corn import Server
     from h2corn._lib import prepare_config
 
@@ -3113,18 +3493,13 @@ async def test_pre_native_release_attempts_all_and_preserves_startup_error(
             if self.error is not None:
                 raise self.error
 
-    async def app(*_args):
-        raise AssertionError('startup runner is replaced')
-
-    config = Config(lifespan='on')
-    server = Server(app, config)
-    first = Lease('first', RuntimeError('cleanup failure'))
-    second = Lease('second')
-
-    async def fail_startup(*_args, **_kwargs) -> None:
+    def create_app():
         raise sentinel
 
-    monkeypatch.setattr(server, '_run_primary_startup', fail_startup)
+    config = Config(lifespan='on')
+    server = Server(factory=create_app, config=config)
+    first = Lease('first', RuntimeError('cleanup failure'))
+    second = Lease('second')
 
     async def body(generation) -> None:
         await server._serve_with_primary_lifespan(
@@ -3162,7 +3537,10 @@ async def test_shutdown_wins_startup_and_waits_for_retained_lifespan() -> None:
             raise
 
     config = Config(
-        port=0, lifespan='on', timeout_lifespan_startup=None, access_log=False
+        bind='127.0.0.1:0',
+        lifespan='on',
+        timeout_lifespan_startup=None,
+        access_log=False,
     )
     server = Server(app, config)
     public = asyncio.create_task(server.serve())
@@ -3196,7 +3574,7 @@ async def main():
     async def unused_app(*args):
         raise AssertionError('no requests are sent')
 
-    warm = Server(unused_app, Config(port=0, runtime_threads=1, lifespan='off', access_log=False))
+    warm = Server(unused_app, Config(bind='127.0.0.1:0', runtime_threads=1, lifespan='off', access_log=False))
     warming = asyncio.create_task(warm.serve())
     await warm.wait_started()
     warm.shutdown()
@@ -3220,7 +3598,7 @@ async def main():
             reported.set_result(context)
     loop.set_exception_handler(report)
 
-    server = Server(create_app, Config(port=0, runtime_threads=2, lifespan='on', access_log=False), factory=True)
+    server = Server(factory=create_app, config=Config(bind='127.0.0.1:0', runtime_threads=2, lifespan='on', access_log=False))
     try:
         await server.serve()
     except ValueError as error:

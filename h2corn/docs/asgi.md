@@ -1,5 +1,5 @@
 ---
-description: The ASGI surface h2corn presents to an application — advertised extensions, sending files, lifespan state, and what send() raises.
+description: ASGI extensions, file transfers, lifespan state, disconnects, and send() errors in h2corn.
 ---
 
 # ASGI surface
@@ -10,8 +10,6 @@ available. The default `lifespan="auto"` omits this key from the lifespan
 scope. For RPC applications, see [gRPC and Connect](guide/grpc.md).
 
 ## Extensions
-
-Advertised under `scope["extensions"]`:
 
 | Extension | Scope | Offered when |
 | --------- | ----- | ------------ |
@@ -36,16 +34,14 @@ the peer expects WebSocket **text** messages. It avoids converting the text
 to or from a Python `str` at the ASGI boundary. Only WebSocket scopes
 advertise it, on both HTTP/1.1 and HTTP/2.
 
-Check that `version` is an `int` with value `1` and compare the **exact type of
-the callback you received** for each direction independently. The scope entry
-carries dedicated native callback types, not alternate callbacks or the shared
-type of plain Python functions. Middleware can replace `receive` or `send`
-without removing the scope entry. If the check fails, use the standard ASGI
-callback for that direction. Never unwrap a callback to get around middleware.
+Middleware can wrap `receive` or `send` without removing the extension.
+The scope advertises dedicated native callback **types**, not replacement
+callbacks. Require integer version `1` and check each callback's exact type
+independently. On a mismatch, use standard ASGI for that direction. Never
+unwrap middleware.
 
-For example, this raw ASGI app echoes text and binary messages. It also works
-when the server does not advertise the extension or middleware wraps either
-callback:
+This echo app preserves text and binary messages with either callback
+wrapped or the extension absent:
 
 ```python title="websocket_echo.py"
 async def app(scope, receive, send):
@@ -83,7 +79,10 @@ async def app(scope, receive, send):
         elif event["type"] == "websocket.receive":
             text = event.get("text")
             if text is None:
-                await send({"type": "websocket.send", "bytes": event["bytes"]})
+                await send({
+                    "type": "websocket.send",
+                    "bytes": event["bytes"],
+                })
             else:
                 await send({"type": "websocket.send", "text": text})
 ```
@@ -108,40 +107,52 @@ async def send_part(scope, send, data: bytes, start: int, count: int):
     name = "h2corn.http.bytespan"
     version = scope.get("extensions", {}).get(name, {}).get("version")
     if type(version) is int and version == 1:
-        await send({"type": name, "body": data, "offset": start, "count": count})
+        await send({
+            "type": name,
+            "body": data,
+            "offset": start,
+            "count": count,
+        })
     else:
-        await send({"type": "http.response.body", "body": data[start:start + count]})
+        await send({
+            "type": "http.response.body",
+            "body": data[start:start + count],
+        })
 ```
 
-`body` must be immutable `bytes`, not a mutable buffer or view. Both byte
-positions (`offset` and `count`) must be nonnegative integers. The entire
-interval must fit; it is never clipped. As with `http.response.body`, set
-`more_body=True` to continue. For multipart ranges, interleave spans with
-ordinary body events carrying your boundaries and headers. Content length
-and flow control count the selected bytes, not the backing storage.
+`body` must be immutable `bytes`, not a mutable buffer or view. `offset`
+and `count` must be nonnegative integers. Unlike a Python slice, the span
+must fit entirely within `body`. Set `more_body=True` to continue. For
+multipart ranges, interleave spans with ordinary body events carrying
+boundaries and headers.
 
-Each nonempty span pins its **whole** bytes object, potentially beyond
-`await send()`, until written or discarded (including on disconnect).
-Admission charges the whole owner against the response byte budget for
-**each** queued span. A canceled send does not retract data already accepted.
-For short pieces of a much larger, otherwise disposable object, consider a
-slice instead. This avoids copying at the Python boundary, not necessarily
-in TLS or the transport. Middleware that handles only standard body events
-should remove the capability from the downstream scope.
+Content length and flow control count only the selected bytes. The queue
+budget counts the **entire object for each nonempty span**. Each span pins
+the object until written or discarded, possibly beyond `await send()`.
+Disconnect releases it; canceling a send does not retract accepted data.
+For a short piece of an otherwise disposable large object, a slice may
+use less memory. Spans avoid a Python copy, not necessarily a TLS or
+transport copy.
+
+Middleware that handles only standard body events should remove the
+extension from the downstream scope.
 
 ## Sending a file
 
-Two extensions send a file without routing its bytes through Python. Use `pathsend` when the server
-should open the file, and `zerocopysend` when you already hold a descriptor, or want to send a
-*range* of one — which `pathsend` cannot express.
+Both extensions bypass Python for file data:
 
-`pathsend` is terminal: it is the whole response body, and mixing it with `http.response.body`
-raises. `zerocopysend` is not — it may be sent repeatedly and interleaved with
-`http.response.body`:
+- `pathsend` opens a path and sends the entire file as the response body.
+  Mixing it with `http.response.body` raises an error.
+- `zerocopysend` sends all or part of an open file. You can repeat it and
+  interleave it with `http.response.body`.
 
 ```python title="partial application fragment"
 async def app(scope, receive, send):
-    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({
+        "type": "http.response.start",
+        "status": 200,
+        "headers": [],
+    })
     with open("/srv/media/clip.mp4", "rb") as handle:
         await send({
             "type": "http.response.zerocopysend",
@@ -164,20 +175,18 @@ even for a single file segment. A mismatch closes the HTTP/1.1 connection or
 resets the HTTP/2 stream rather than silently changing the length. Declare
 the range length when sending a `206` with `Content-Range`.
 
-The range is sized from the descriptor's reported size, so a file whose size is not its length —
-anything under `/proc` or `/sys` — is rejected rather than served as an empty body. Read those and
-send them with `http.response.body`.
+h2corn sizes ranges from the descriptor's reported size. It rejects files
+whose reported size is unreliable, such as those under `/proc` and `/sys`.
+Read those files in Python and send `http.response.body` instead.
 
-Zero-copy is best-effort, and the buffered path is byte-for-byte identical on
-the wire. TLS, Unix sockets, non-Linux platforms, and small ranges use the
-buffered path. On HTTP/1.1, a segment that is not the entire body — one mixed with
-`http.response.body` or followed by trailers — is also streamed through a
-rolling read rather than `sendfile`.
+Zero-copy is best effort. TLS, Unix sockets, non-Linux platforms, and small
+ranges use buffered reads with identical output. On HTTP/1.1, h2corn also
+streams segments in buffered reads when mixed with other body events or followed by trailers
+rather than using `sendfile`.
 
 ## Lifespan state
 
-`scope["state"]` is the namespace
-the application fills during startup:
+Store shared resources in `scope["state"]` during startup:
 
 ```python title="partial lifespan fragment"
 async def lifespan(scope, receive, send):
@@ -202,11 +211,10 @@ await `server.wait_closed()` before reusing the server.
 
 ## Graceful drain notification
 
-A long-running request can finish early when its worker starts draining.
-Don't wait for `lifespan.shutdown` to tell requests to finish: that message
-comes after request draining. Instead, run `h2corn app:app --lifespan on`
-with this `app.py`. It shares the wait function through lifespan state so
-an HTTP request can end on drain or after 20 seconds, whichever comes first.
+`lifespan.shutdown` arrives **after** requests drain. To end long-running
+requests when draining starts, share `h2corn.drain`'s `wait` callback via
+lifespan state. Run this `app.py` with `h2corn app:app --lifespan on`.
+Each HTTP request ends on drain or after 20 seconds, whichever comes first.
 
 ```python title="app.py"
 import asyncio
@@ -215,7 +223,9 @@ import asyncio
 async def app(scope, receive, send):
     if scope["type"] == "lifespan":
         await receive()  # lifespan.startup
-        scope["state"]["wait_for_drain"] = scope["extensions"]["h2corn.drain"]["wait"]
+        scope["state"]["wait_for_drain"] = (
+            scope["extensions"]["h2corn.drain"]["wait"]
+        )
         await send({"type": "lifespan.startup.complete"})
         await receive()  # lifespan.shutdown
         await send({"type": "lifespan.shutdown.complete"})
@@ -238,9 +248,8 @@ lifespan. Call `wait()` separately for each waiter on that loop. Canceling
 one wait doesn't affect others. Once notified, even later waits return
 `None` immediately.
 
-h2corn schedules notification when the worker actually starts graceful
-drain, not when a reload is requested. There's no need to poll readiness.
-Delivery isn't guaranteed: cancellation or connection closure may come
+h2corn schedules notification when graceful drain starts, not when a
+reload is requested. Delivery isn't guaranteed: cancellation or connection closure may come
 first. Notification doesn't extend the [shutdown budget](guide/operations.md#shutdown-budget).
 If you start a background listener, cancel and join it when lifespan ends.
 Startup rollback, for example, can run cleanup without any drain notice.
@@ -262,12 +271,15 @@ cap = scope.get("extensions", {}).get("h2corn.http.static", {})
 version = cap.get("version")
 if type(version) is int and version == 1 and cap.get("app_id") == id(app):
     entries = [(b"/hello", ((b"content-type", b"text/plain"),), b"hello")]
-    fields = ((b"content-type", b"text/plain"), (b"vary", b"Accept-Encoding"))
+    fields = (
+        (b"content-type", b"text/plain"),
+        (b"vary", b"Accept-Encoding"),
+    )
     advertised = cap.get("accept_encoding", ())
     if cap.get("accept_encoding_absent") is True:
         advertised = (*advertised, None)
-    # These are the app's prepared bytes for /data. Its usual selector
-    # prefers Brotli when both gzip and br are offered, and plain on absence.
+    # Match the /data handler: prefer Brotli over gzip and serve
+    # uncompressed bytes when Accept-Encoding is absent.
     for coding, body, selected in (
         (b"gzip", gzip_data, (b"gzip",)),
         (b"br", brotli_data, (b"br", b"gzip, br")),
@@ -275,33 +287,39 @@ if type(version) is int and version == 1 and cap.get("app_id") == id(app):
     ):
         values = tuple(value for value in selected if value in advertised)
         if values:
-            headers = fields if coding is None else (*fields, (b"content-encoding", coding))
+            headers = (
+                fields if coding is None
+                else (*fields, (b"content-encoding", coding))
+            )
             entries.append((b"/data", headers, body, values))
-    await send({"type": "h2corn.http.static", "app": app, "entries": entries})
+    await send({
+        "type": "h2corn.http.static",
+        "app": app,
+        "entries": entries,
+    })
 ```
 
-Keep the normal `/data` HTTP handler in place. It uses the same selector
-and representation bytes, including for fields the table cannot match
-(such as weighted lists) and entries the server did not retain.
+**Keep the ordinary HTTP handler.** The server may stop consuming entries
+early or decline any hit. For `/data`, use the same selector and response
+bytes for misses, including weighted lists and entries the server skipped.
 
-`app` is the actual callable, not its factory. Don't forward registration
-from an inner app: the server checks identity. Send once per lifespan.
-The server consumes the iterable during `send`, retains immutable `bytes`
-bodies and snapshots paths and fields. Each loop installs its own table
-only after successful startup. Restart to replace it.
+**Registration.** Send once per lifespan. Pass the top-level callable as
+`app`, not its factory or an inner application. The server checks identity,
+consumes the iterable during `send`, retains immutable `bytes` bodies and
+snapshots paths and fields. Each loop installs its own table only after
+successful startup. Restart to replace it.
 
-Each entry contains an unescaped ASCII path starting with `/`, a tuple
+**Entry format.** Each entry contains an unescaped ASCII path starting with `/`, a tuple
 of up to 64 ASGI header pairs with lowercase names, and the complete `bytes`
 body. Omit hop-by-hop fields, `Trailer`, `Set-Cookie`, and `Content-Range`.
 For triples, the path must be unique and `Content-Encoding` must be absent.
 If present, one `Content-Length` must equal the byte count in decimal.
 Invalid entries raise `TypeError` or `ValueError`. The table
 stops at 16,384 entries or before exceeding 128 MiB of paths, field names,
-values and bodies combined. **Always implement the ordinary HTTP fallback**:
-the server may stop consuming the iterable early or decline any hit.
+values and bodies combined.
 
-If the capability includes `accept_encoding`, the application can also
-offer preselected responses for **exact** `Accept-Encoding` field values.
+**Encoding variants.** If the extension advertises `accept_encoding`,
+you can offer preselected responses for **exact** `Accept-Encoding` field values.
 Run the application's usual selector at startup for the advertised `bytes`
 values. `b""` represents one present but empty field and can only select an
 identity response. If `accept_encoding_absent` is `True`, also run the
@@ -316,18 +334,18 @@ listed in **every** selected `bytes` value. The coding must be a nonempty
 single token other than `*` or `identity`.
 For each path, use either a single triple or one or more four-item entries
 with nonempty, disjoint tuples of supported values. With four-item entries,
-a single field must match a
-retained value byte for byte, and a request without the field matches only
-a retained `None`. Repeated fields and all other misses go to the app;
-there is no implicit default, even if an identity representation was registered.
+a single field must match a retained value byte for byte. An absent field
+matches only a retained `None`. Repeated fields and all other misses go to
+the application. An identity entry is not a default.
 
-Only exact, bodyless GETs with no query or configured root path qualify.
-`Accept` can be absent, `*/*`, or a single list matching the unparameterized
+**Request matching.** Only exact, bodyless GETs with no query or configured
+root path qualify. `Accept` can be absent, `*/*`, or a single list matching the unparameterized
 `Content-Type` (including wildcards). All weights must be positive. Complex
 parameters or quoted strings fall through to the app. For triples,
 `Accept-Encoding` must be absent or one field exactly matching an advertised
 value.
-The application promises the same response regardless of browser metadata
+
+The application must return the same response regardless of browser metadata
 (including `Sec-Fetch-*`, `Sec-CH-*`, priority and language), client and
 proxy addresses (`Forwarded`, `Via`, `X-Forwarded-For`, `CDN-Loop`), host,
 port or scheme. Conditions, ranges, HEAD, forwarded prefixes, `Origin`,
@@ -344,10 +362,9 @@ the next network read. Check `more_body` rather than the size of `body`
 to tell when the request ends.
 
 After the last `http.request` event, `receive()` waits until the response
-finishes or h2corn detects that the client has gone away. When the client
-disconnects, h2corn delivers `http.disconnect` to a pending `receive()` before
-canceling the application task. The task is also canceled if it is not
-waiting on `receive()`.
+finishes or h2corn detects that the client has gone away. On disconnect,
+h2corn cancels the application task. If `receive()` is pending, h2corn
+delivers `http.disconnect` first.
 
 Once the final `send()` succeeds, `receive()` returns `http.disconnect`
 even if the application has not read the entire request. This ends the
@@ -403,13 +420,11 @@ transport is still writable. A peer close is delivered as `websocket.disconnect`
 `http.response.pathsend` maps a missing file to `404` and a permission failure or non-regular file
 to `403`.
 
-`ValueError` also covers a `websocket.accept` that names a subprotocol the client did not offer, or
-that carries a header the handshake owns. Both are raised from the `send()` call that supplied them,
-so an application can catch one and accept a subprotocol the client *did* offer instead.
-
-Catch `ValueError` around `send()` when an application means to replace a malformed outbound message
-with a valid one. Uvicorn raises `RuntimeError` for several of these, so a handler ported from it may
-be catching the wrong type.
+An unoffered subprotocol or a handshake-controlled header in `websocket.accept`
+raises `ValueError` directly from that `send()`. Catch it there to retry with
+a valid message, such as a subprotocol the client offered. When porting from
+Uvicorn, check handlers for `RuntimeError`: h2corn uses `ValueError` for
+several malformed messages that Uvicorn reports as `RuntimeError`.
 
 ## HTTP protocol rules
 

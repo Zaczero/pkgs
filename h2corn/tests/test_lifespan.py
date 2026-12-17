@@ -67,7 +67,7 @@ async def test_cancelled_startup_rolls_back_published_completion() -> None:
         events.append((await receive())['type'])
         await send({'type': 'lifespan.shutdown.complete'})
 
-    owner = PreparedApplication(app, False, 'on')
+    owner = PreparedApplication(app, 'on')
     startup = asyncio.create_task(
         start_prepared_application(owner, required=True, startup_timeout=1)
     )
@@ -81,7 +81,6 @@ async def test_cancelled_startup_rolls_back_published_completion() -> None:
 
 
 async def test_cancelled_startup_waits_for_rollback_completion() -> None:
-    starting = asyncio.Event()
     publish = asyncio.Event()
     stopping = asyncio.Event()
     finish = asyncio.Event()
@@ -89,8 +88,10 @@ async def test_cancelled_startup_waits_for_rollback_completion() -> None:
 
     async def app(scope, receive, send):
         events.append((await receive())['type'])
-        starting.set()
+        # Request cancellation first but commit startup before the owner can
+        # observe it, without relying on an extra turn in the exchange.
         await publish.wait()
+        startup.cancel()
         await send({'type': 'lifespan.startup.complete'})
         events.append((await receive())['type'])
         stopping.set()
@@ -98,17 +99,16 @@ async def test_cancelled_startup_waits_for_rollback_completion() -> None:
         events.append('released')
         await send({'type': 'lifespan.shutdown.complete'})
 
-    owner = PreparedApplication(app, False, 'on')
+    owner = PreparedApplication(app, 'on')
     startup = asyncio.create_task(
         start_prepared_application(owner, required=True, startup_timeout=1)
     )
-    await starting.wait()
-    startup.cancel()
     publish.set()
-    await stopping.wait()
-    # Let the rollback waiter consume any queued response before the app finishes.
-    await asyncio.sleep(0)
-    finish.set()
+    try:
+        await asyncio.wait_for(stopping.wait(), 2)
+        assert not startup.done()
+    finally:
+        finish.set()
     with pytest.raises(asyncio.CancelledError):
         await startup
     await owner.stop(shutdown_timeout=1)
@@ -178,7 +178,7 @@ async def test_lifespan_on_requires_support() -> None:
 
     with pytest.raises(
         RuntimeError,
-        match='lifespan startup is required but the app does not support it',
+        match='lifespan startup is required; application returned before startup completed',
     ):
         await _run_lifespan(app, mode='on', after_startup=after)
 
@@ -197,7 +197,9 @@ async def test_lifespan_falls_back_when_the_app_never_reads_the_scope(
         served = True
 
     if mode == 'on':
-        with pytest.raises(RuntimeError, match='does not support it') as raised:
+        with pytest.raises(
+            RuntimeError, match='application raised before startup completed'
+        ) as raised:
             await _run_lifespan(app, mode=mode, after_startup=after)
         assert isinstance(raised.value.__cause__, AssertionError)
         assert served is False
@@ -240,7 +242,9 @@ async def test_lifespan_on_reports_the_diagnosis_and_keeps_the_cause(
         nonlocal served
         served = True
 
-    with pytest.raises(RuntimeError, match='does not support it') as raised:
+    with pytest.raises(
+        RuntimeError, match='application raised before startup completed'
+    ) as raised:
         await _run_lifespan(app, mode='on', after_startup=after)
     assert isinstance(raised.value.__cause__, type(error))
     assert served is False
@@ -365,7 +369,9 @@ async def test_lifespan_app_timeout_error_is_not_rewritten_as_server_timeout() -
     async def after(_runner):
         return None
 
-    with pytest.raises(RuntimeError, match='does not support it') as raised:
+    with pytest.raises(
+        RuntimeError, match='application raised before startup completed'
+    ) as raised:
         await _run_lifespan(app, mode='on', after_startup=after, startup_timeout=1.0)
     assert isinstance(raised.value.__cause__, TimeoutError)
     assert str(raised.value.__cause__) == 'custom-timeout'
@@ -516,17 +522,43 @@ async def test_auto_does_not_change_the_lifespan_probe() -> None:
         await _run_lifespan(app, mode='on')
 
 
-async def test_required_lifespan_rejection_before_returning_an_awaitable() -> None:
+async def test_lifespan_rejection_before_returning_an_awaitable() -> None:
     error = ValueError('unsupported scope')
+    served = False
 
     def wrapper(scope, _receive, _send):
-        if 'extensions' in scope:
+        if scope['type'] == 'lifespan':
             raise error
         return asyncio.sleep(0)
 
+    async def after(_runner):
+        nonlocal served
+        served = True
+
+    await _run_lifespan(wrapper, mode='auto', after_startup=after)
+    assert served
     with pytest.raises(LifespanStartupError) as caught:
         await _run_lifespan(wrapper, mode='on')
     assert caught.value.__cause__ is error
+
+
+async def test_wrapper_can_return_a_task_that_already_reported_failure() -> None:
+    def wrapper(_scope, _receive, send):
+        return asyncio.create_task(
+            send({'type': 'lifespan.startup.failed', 'message': 'early'})
+        )
+
+    eager = getattr(asyncio, 'eager_task_factory', None)
+    if eager is None:
+        pytest.skip('eager tasks require Python 3.12 or newer')
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    loop.set_task_factory(eager)
+    try:
+        with pytest.raises(LifespanStartupError, match='early'):
+            await _run_lifespan(wrapper, mode='auto')
+    finally:
+        loop.set_task_factory(previous)
 
 
 async def test_drain_wait_is_latched_and_local_to_one_serving_generation() -> None:
@@ -543,7 +575,9 @@ async def test_drain_wait_is_latched_and_local_to_one_serving_generation() -> No
             await wait()
         await send({'type': 'lifespan.shutdown.complete'})
 
-    server = Server(app, Config(port=0, lifespan='on', timeout_graceful_shutdown=0))
+    server = Server(
+        app, Config(bind='127.0.0.1:0', lifespan='on', timeout_graceful_shutdown=0)
+    )
     for generation in range(2):
         async with asyncio.timeout(5), asyncio.TaskGroup() as group:
             serving = group.create_task(server.serve())
@@ -575,7 +609,7 @@ async def test_lifespan_crash_with_startup_completion_never_reports_ready() -> N
         await send({'type': 'lifespan.shutdown.complete'})
 
     first = True
-    server = Server(app, Config(port=0, lifespan='auto'))
+    server = Server(app, Config(bind='127.0.0.1:0', lifespan='auto'))
     serving = asyncio.create_task(server.serve())
     try:
         with pytest.raises(LifespanStartupError, match='lifespan crashed') as ready:
@@ -625,7 +659,9 @@ async def test_unsolicited_shutdown_failure_stops_worker(
         finally:
             finished.set()
 
-    server = Server(app, Config(port=0, lifespan='auto', timeout_lifespan_shutdown=0.1))
+    server = Server(
+        app, Config(bind='127.0.0.1:0', lifespan='auto', timeout_lifespan_shutdown=0.1)
+    )
     serving = asyncio.create_task(server.serve())
     try:
         if not immediate:
@@ -665,7 +701,7 @@ async def test_secondary_failure_allows_startup_settlement_before_stop() -> None
         finally:
             released.set()
 
-    owner = PreparedApplication(app, False, 'on', stop_on_failure=stop)
+    owner = PreparedApplication(app, 'on', stop_on_failure=stop)
     secondary = owner.secondary(stopped.set)
     await start_prepared_application(secondary, required=True, startup_timeout=1)
     trigger.set()
@@ -699,7 +735,7 @@ async def test_shutdown_during_failed_startup_cleanup_keeps_next_waiter() -> Non
         await receive()
         await send({'type': 'lifespan.shutdown.complete'})
 
-    server = Server(app, Config(port=0, lifespan='on'))
+    server = Server(app, Config(bind='127.0.0.1:0', lifespan='on'))
     serving = asyncio.create_task(server.serve())
     try:
         with pytest.raises(RuntimeError, match='lifespan startup failed'):
@@ -755,7 +791,8 @@ async def test_lifespan_crash_stops_the_whole_worker(secondary: bool) -> None:
         await send({'type': 'lifespan.shutdown.complete'})
 
     server = Server(
-        app, Config(port=0, lifespan='auto', loop_threads=2 if secondary else 1)
+        app,
+        Config(bind='127.0.0.1:0', lifespan='auto', loop_threads=2 if secondary else 1),
     )
     serving = asyncio.create_task(server.serve())
     try:
@@ -803,7 +840,9 @@ async def test_lifespan_crash_retains_request_cleanup_and_original_failure(
             cancelled.set()
             await release.wait()
 
-    server = Server(app, Config(port=0, lifespan='on', timeout_graceful_shutdown=0.1))
+    server = Server(
+        app, Config(bind='127.0.0.1:0', lifespan='on', timeout_graceful_shutdown=0.1)
+    )
     serving = asyncio.create_task(server.serve())
     await wait_for_server(server, serving)
     loop = asyncio.get_running_loop()
@@ -841,6 +880,35 @@ async def test_lifespan_crash_retains_request_cleanup_and_original_failure(
             loop.set_exception_handler(handler)
     assert not server.is_draining
     assert [report.__cause__ for report in reports] == ([failure] if late else [])
+
+
+@pytest.mark.parametrize('outcome', ['failed', 'crash', 'shutdown'])
+async def test_stop_does_not_hide_an_already_published_startup_reply(outcome) -> None:
+    error = ValueError('startup crash')
+
+    async def app(_scope, receive, send):
+        await receive()
+        server.shutdown()
+        await asyncio.sleep(0)  # Publish the stop before the startup observer resumes.
+        if outcome == 'failed':
+            await send({'type': 'lifespan.startup.failed', 'message': 'broken'})
+            return
+        await send({'type': 'lifespan.startup.complete'})
+        if outcome == 'crash':
+            raise error
+        assert (await receive())['type'] == 'lifespan.shutdown'
+        await send({'type': 'lifespan.shutdown.failed', 'message': 'broken'})
+
+    server = Server(app, Config(bind='127.0.0.1:0', lifespan='on', access_log=False))
+    try:
+        with pytest.raises(
+            RuntimeError, match='crashed' if outcome == 'crash' else 'broken'
+        ) as failure:
+            await server.serve()
+        if outcome == 'crash':
+            assert failure.value.__cause__ is error
+    finally:
+        await asyncio.wait_for(server.wait_closed(), 2)
 
 
 async def test_server_shutdown_during_blocked_startup_never_serves() -> None:

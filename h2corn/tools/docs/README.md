@@ -4,7 +4,7 @@ From `h2corn/`, follow the [site build and publication runbook](../../../tools/d
 Use inline API links in Google-style docstrings; `See Also:` is not a section
 of the configured parser. Check that the rendered link reaches the intended
 entry. Exercise networked examples via the existing embedded-server example,
-not just by importing `serve`.
+not just by importing `run`.
 
 For deployment changes, follow the request through the documented hops: which
 peer is trusted to forward identity, where TLS terminates, and which HTTP or

@@ -1,18 +1,22 @@
 //! The pump callable: a plain loop callback that performs all Python work
 //! batched under one GIL hold — app task starts, duck-future resolutions,
-//! and cold-path awaitable spawns.
+//! and lifecycle operations.
 
+use std::collections::HashMap;
 use std::mem;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::Mutex;
 use pyo3::exceptions::asyncio::CancelledError;
 use pyo3::prelude::*;
+use tokio::sync::Notify;
 
 use crate::app_call::AppCallArgs;
 use crate::error::H2CornError;
 use crate::pyapi::errors::{SendAfterCloseError, into_pyerr};
-use crate::pyloop::{PumpEvent, RustFuture, Shard, ShardHandle, TaskSlot, UnraisableError};
+use crate::pyloop::{
+    LoopAction, PumpEvent, RustFuture, Shard, ShardHandle, TaskSlot, UnraisableError,
+};
 use crate::runtime::RequestTaskGuard;
 
 enum DoneSlot {
@@ -116,25 +120,24 @@ fn process_event(py: Python<'_>, shard: &Shard, event: PumpEvent) {
                 payload.requeue();
             }
         },
-        PumpEvent::SpawnAwaitable { awaitable, slot } => {
-            if let Err(err) = spawn_awaitable(py, shard, awaitable, &slot) {
-                fill_value_slot(py, &slot, Err(into_pyerr(err)), None);
+        PumpEvent::Call { call, slot } => {
+            let result =
+                call(py, Arc::clone(shard)).and_then(|action| run_action(py, shard, action, &slot));
+            if let Err(error) = result {
+                fill_value_slot(py, &slot, Err(error), None);
             }
-        },
-        PumpEvent::CallAwaitable { build, slot } => match build(py, Arc::clone(shard)) {
-            Ok(awaitable) => {
-                if let Err(err) = spawn_awaitable(py, shard, awaitable, &slot) {
-                    fill_value_slot(py, &slot, Err(into_pyerr(err)), None);
-                }
-            },
-            Err(err) => fill_value_slot(py, &slot, Err(err), None),
         },
         PumpEvent::ReleaseApp { app, done } => {
             drop(app);
             let _send_result = done.send(());
         },
-        PumpEvent::CancelTask { task } => {
-            cancel_task(py, task.bind(py));
+        PumpEvent::CancelTask { task, request } => {
+            cancel_task(py, task.bind(py), request.then_some(shard));
+        },
+        PumpEvent::CheckCleanup => {
+            if let Err(error) = shard.request_cleanup.get().check_pending(py) {
+                error.write_unraisable(py, Some(shard.request_cleanup.bind(py)));
+            }
         },
         PumpEvent::ReportUnraisable { error } => {
             let error = match error {
@@ -174,7 +177,16 @@ fn start_task(
     // refcount traffic.
     let coroutine = app.bind(py).call1((args.scope, args.receive, args.send))?;
 
-    let task = shard.construct_task(py, &coroutine)?;
+    let task = shard.construct_task(py, &coroutine).inspect_err(|_| {
+        // A refusing task factory leaves a fresh coroutine with us. Do not
+        // close an arbitrary awaitable or replace the scheduling error.
+        if let Err(error) = py
+            .import("h2corn._lifespan")
+            .and_then(|module| module.call_method1("_close_rejected_coroutine", (&coroutine,)))
+        {
+            error.write_unraisable(py, Some(&coroutine));
+        }
+    })?;
 
     // Eager tasks for fully-buffered requests complete inside the
     // constructor: deliver the outcome now — zero callbacks, zero Handles.
@@ -192,19 +204,27 @@ fn start_task(
     })?;
     task.call_method1(pyo3::intern!(py, "add_done_callback"), (done,))?;
     if let Some(task) = slot.set_task(task.unbind()) {
-        cancel_task(py, task.bind(py));
+        cancel_task(py, task.bind(py), Some(shard));
     }
     Ok(())
 }
 
-/// Cold path: run an arbitrary awaitable (shutdown trigger) as a task.
-fn spawn_awaitable(
+/// Never ask an application task factory to acknowledge readiness or
+/// authorize cleanup of resources held by an already running application.
+fn run_action(
     py: Python<'_>,
     shard: &Shard,
-    awaitable: Py<PyAny>,
+    action: LoopAction,
     slot: &Arc<TaskSlot<PyResult<Py<PyAny>>>>,
 ) -> PyResult<()> {
-    let task = shard.ensure_future(py, awaitable)?;
+    let task = match action {
+        LoopAction::Complete => {
+            fill_value_slot(py, slot, Ok(py.None()), None);
+            return Ok(());
+        },
+        LoopAction::Future(future) => future.into_bound(py),
+        LoopAction::Coroutine(coro) => shard.task_type.bind(py).call1((coro,))?,
+    };
     // Abandonment may race task construction. Attach before publishing so
     // loop-side cleanup and guard release are never skipped.
     let done = Py::new(py, TaskDone {
@@ -212,7 +232,7 @@ fn spawn_awaitable(
     })?;
     task.call_method1(pyo3::intern!(py, "add_done_callback"), (done,))?;
     if let Some(task) = slot.set_task(task.unbind()) {
-        cancel_task(py, task.bind(py));
+        cancel_task(py, task.bind(py), None);
     }
     Ok(())
 }
@@ -235,8 +255,79 @@ fn task_outcome(py: Python<'_>, task: &Bound<'_, PyAny>) -> Result<(), H2CornErr
     }
 }
 
-fn cancel_task(py: Python<'_>, task: &Bound<'_, PyAny>) {
+/// Keep abandoned requests alive even when cleanup awaits a private Future:
+/// asyncio itself holds only weak references. No normal request registers.
+#[pyclass(frozen, immutable_type, name = "_RequestCleanup")]
+#[derive(Default)]
+pub(super) struct RequestCleanup {
+    pending: Mutex<HashMap<usize, Py<PyAny>>>,
+    shutdown: OnceLock<Arc<Notify>>,
+}
+
+impl ShardHandle {
+    /// A disconnect can leave cleanup pending before shutdown starts; an
+    /// aborted H2 child can dispatch cancellation after connections join.
+    pub(crate) fn watch_request_cleanup(&self, pending: Arc<Notify>) {
+        let cleanup = self.request_cleanup.get();
+        cleanup
+            .shutdown
+            .set(pending)
+            .expect("one shutdown per shard");
+        if !cleanup.pending.lock().is_empty() {
+            self.push(PumpEvent::CheckCleanup);
+        }
+    }
+}
+
+impl RequestCleanup {
+    fn check_pending(&self, py: Python<'_>) -> PyResult<()> {
+        // A task can be done while its removal callback is still queued.
+        // Check on its own loop, outside the lock: done() may call Python.
+        let tasks = self
+            .pending
+            .lock()
+            .values()
+            .map(|task| task.clone_ref(py))
+            .collect::<Vec<_>>();
+        for task in tasks {
+            if !task_is_done(py, task.bind(py))? {
+                self.shutdown.get().expect("shutdown started").notify_one();
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl RequestCleanup {
+    fn __call__(this: &Bound<'_, Self>, task: &Bound<'_, PyAny>) -> PyResult<()> {
+        let py = task.py();
+        let key = task.as_ptr().addr();
+        let cleanup = this.get();
+        if task_is_done(py, task)? {
+            let released = cleanup.pending.lock().remove(&key);
+            drop(released);
+        } else {
+            task.call_method1(pyo3::intern!(py, "add_done_callback"), (this,))?;
+            cleanup.pending.lock().insert(key, task.clone().unbind());
+            if let Some(shutdown) = cleanup.shutdown.get() {
+                shutdown.notify_one();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn cancel_task(py: Python<'_>, task: &Bound<'_, PyAny>, request: Option<&Shard>) {
     if let Err(err) = task.call_method0(pyo3::intern!(py, "cancel")) {
+        err.write_unraisable(py, Some(task));
+    }
+    // FIFO behind callbacks queued by cancel(). With zero grace we don't
+    // wait for further turns, even to propagate cancellation from a child.
+    if let Some(shard) = request
+        && let Err(err) = shard.call_soon().call1(py, (&shard.request_cleanup, task))
+    {
         err.write_unraisable(py, Some(task));
     }
 }
@@ -408,7 +499,10 @@ mod tests {
             let task = locals.get_item("task").unwrap().unwrap().unbind();
             let shard = ShardHandle::test_stub(py);
 
-            process_event(py, &shard, PumpEvent::CancelTask { task });
+            process_event(py, &shard, PumpEvent::CancelTask {
+                task,
+                request: false,
+            });
 
             assert_eq!(reported.len(), 1);
             let unraisable = reported.get_item(0).unwrap();
@@ -456,7 +550,10 @@ mod tests {
             let task = locals.get_item("task").unwrap().unwrap().unbind();
             let shard = ShardHandle::test_stub(py);
 
-            process_event(py, &shard, PumpEvent::CancelTask { task });
+            process_event(py, &shard, PumpEvent::CancelTask {
+                task,
+                request: false,
+            });
 
             assert!(reported.is_empty());
             sys.setattr("unraisablehook", original_hook).unwrap();

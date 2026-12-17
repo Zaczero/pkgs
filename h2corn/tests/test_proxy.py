@@ -96,7 +96,7 @@ async def test_proxy_headers_are_ignored_from_untrusted_peer() -> None:
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         trusted_peers=('10.0.0.0/8',),
     )
@@ -138,14 +138,14 @@ async def test_default_forwarded_fields_strip_unselected_trusted_headers() -> No
     async def app(scope, receive, send):
         seen_headers.update(name for name, _value in scope['headers'])
         payload = (
-            f'{scope["scheme"]}|{scope["client"][0]}|{scope["server"][0]}|'
-            f'{scope["server"][1]}|{scope.get("root_path", "")}'
+            f'{scope["scheme"]}|{scope["client"][0]}|{scope["client"][1]}|'
+            f'{scope["server"][0]}|{scope["server"][1]}|{scope.get("root_path", "")}'
         ).encode()
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         trusted_peers=('127.0.0.1',),
     )
@@ -170,7 +170,7 @@ async def test_default_forwarded_fields_strip_unselected_trusted_headers() -> No
         )
 
     assert status == 200
-    assert body == f'https|203.0.113.10|127.0.0.1|{port}|'.encode()
+    assert body == f'https|203.0.113.10|0|127.0.0.1|{port}|'.encode()
     assert {b'x-forwarded-for', b'x-forwarded-proto'} <= seen_headers
     assert not seen_headers.intersection({
         b'forwarded',
@@ -190,7 +190,7 @@ async def test_proxy_headers_strip_underscore_spellings(transport: str) -> None:
         await send({'type': 'http.response.body', 'body': b''})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         trusted_peers=('127.0.0.1',),
     )
@@ -243,7 +243,7 @@ async def test_proxy_headers_infer_default_port_from_forwarded_scheme() -> None:
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         forwarded_fields=('for', 'proto', 'host'),
         trusted_peers=('127.0.0.1',),
@@ -287,7 +287,7 @@ async def test_proxy_headers_join_forwarded_prefix_and_root_path(
         })
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         root_path=root_path,
         proxy_headers=True,
         forwarded_fields=('prefix',),
@@ -306,11 +306,81 @@ async def test_proxy_headers_join_forwarded_prefix_and_root_path(
     assert body == expected.encode()
 
 
+@pytest.mark.parametrize(
+    ('field', 'trusted', 'prefix', 'removed', 'root', 'expected_root', 'expected_path'),
+    [
+        ('prefix', True, '/edge', '', '/app', '/edge/app', '/app/é'),
+        (
+            'stripped-prefix',
+            True,
+            '/edge/',
+            '/app/',
+            '',
+            '/edge/app',
+            '/edge/app/app/é',
+        ),
+        ('stripped-prefix', True, '/edge/', '', '/app/', '/edge/app', '/edge/app/é'),
+        ('stripped-prefix', True, '/edge', '', '', '/edge', '/edge/app/é'),
+        ('stripped-prefix', False, '/edge', '/app', '', '/app', '/app/app/é'),
+        ('stripped-prefix', True, 'relative', '/app', '', '/app', '/app/app/é'),
+        ('prefix', True, 'relative', '', '/app/', '/app', '/app/é'),
+        ('prefix', True, '/app', '/外/', '', '/外/app', '/外/app/é'),
+        ('prefix', True, '/', '/é%20', '/app', '/é%20/app', '/é%20/app/é'),
+        ('prefix', True, '/', '/', '/', '', '/app/é'),
+    ],
+)
+async def test_proxy_mount_paths(
+    field: str,
+    trusted: bool,
+    prefix: str,
+    removed: str,
+    root: str,
+    expected_root: str,
+    expected_path: str,
+) -> None:
+    async def app(scope, receive, send):
+        assert scope.get('root_path', '') == expected_root
+        assert scope['path'] == expected_path
+        assert scope['raw_path'] == b'/app/%C3%A9'
+        assert scope['query_string'] == b'next=%2F'
+        assert (b'x-forwarded-prefix' in dict(scope['headers'])) == (
+            trusted and prefix.startswith('/')
+        )
+        await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+        await send({'type': 'http.response.body', 'body': b'ok'})
+
+    config = Config(
+        bind='127.0.0.1:0',
+        lifespan='off',
+        root_path=root,
+        stripped_prefix=removed,
+        proxy_headers=True,
+        forwarded_fields=field,
+        trusted_peers=('127.0.0.1' if trusted else '192.0.2.1',),
+    )
+    path = '/app/%C3%A9?next=%2F'
+    async with running_server(app, config) as server:
+        port = server_port(server)
+        status, _, body, _ = await http1_request(
+            port=port,
+            request=(
+                f'GET {path} HTTP/1.1\r\nHost: localhost\r\n'
+                f'X-Forwarded-Prefix: {prefix}\r\nConnection: close\r\n\r\n'
+            ).encode(),
+        )
+        assert (status, body) == (200, b'ok')
+        assert await h2_request(
+            port=port,
+            path=path,
+            extra_headers=[(b'x-forwarded-prefix', prefix.encode())],
+        ) == (200, b'ok')
+
+
 async def test_proxy_headers_support_bracketed_ipv6_forwarded_values() -> None:
     async def app(scope, receive, send):
         payload = (
-            f'{scope["scheme"]}|{scope["client"][0]}|{scope["server"][0]}|'
-            f'{scope["server"][1]}'
+            f'{scope["scheme"]}|{scope["client"][0]}|{scope["client"][1]}|'
+            f'{scope["server"][0]}|{scope["server"][1]}'
         ).encode()
         await send({
             'type': 'http.response.start',
@@ -320,7 +390,7 @@ async def test_proxy_headers_support_bracketed_ipv6_forwarded_values() -> None:
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         forwarded_fields=('forwarded',),
         trusted_peers=('127.0.0.1',),
@@ -340,7 +410,7 @@ async def test_proxy_headers_support_bracketed_ipv6_forwarded_values() -> None:
         )
 
     assert status == 200
-    assert body == b'https|2001:db8::1|2001:db8::2|8443'
+    assert body == b'https|2001:db8::1|1234|2001:db8::2|8443'
 
 
 async def test_proxy_headers_support_mixed_case_forwarded_parameters() -> None:
@@ -357,7 +427,7 @@ async def test_proxy_headers_support_mixed_case_forwarded_parameters() -> None:
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         forwarded_fields=('forwarded',),
         trusted_peers=('127.0.0.1',),
@@ -393,7 +463,7 @@ async def test_forwarded_dialect_is_selected_without_x_family_fallback(
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         forwarded_fields=('forwarded',),
         trusted_peers=('127.0.0.1',),
@@ -434,7 +504,7 @@ async def test_malformed_forwarded_keeps_defaults_and_does_not_apply_unselected_
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         forwarded_fields=('forwarded',),
         trusted_peers=('127.0.0.1',),
@@ -485,7 +555,7 @@ async def test_non_utf8_forwarded_keeps_transport_defaults(transport: str) -> No
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         forwarded_fields=('forwarded',),
         trusted_peers=('127.0.0.1',),
@@ -530,8 +600,8 @@ async def test_proxy_headers_walk_forwarded_for_through_trusted_hops() -> None:
 
     async def app(scope, receive, send):
         payload = (
-            f'{scope["scheme"]}|{scope["client"][0]}|{scope["server"][0]}|'
-            f'{scope["server"][1]}'
+            f'{scope["scheme"]}|{scope["client"][0]}|{scope["client"][1]}|'
+            f'{scope["server"][0]}|{scope["server"][1]}'
         ).encode()
         await send({
             'type': 'http.response.start',
@@ -541,7 +611,7 @@ async def test_proxy_headers_walk_forwarded_for_through_trusted_hops() -> None:
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         forwarded_fields=('forwarded',),
         # The edge proxy is trusted too, so the walk has to pass through it.
@@ -557,7 +627,7 @@ async def test_proxy_headers_walk_forwarded_for_through_trusted_hops() -> None:
                         # The edge saw the client; the next hop saw the edge.
                         (
                             b'for=203.0.113.10;proto=http;host=attacker.example, '
-                            b'for=198.51.100.7;proto=https;host="example.com:8443"'
+                            b'for="198.51.100.7:54321";proto=https;host="example.com:8443"'
                         ),
                     ),
                 ],
@@ -566,7 +636,7 @@ async def test_proxy_headers_walk_forwarded_for_through_trusted_hops() -> None:
         )
 
     assert status == 200
-    assert body == b'https|203.0.113.10|example.com|8443'
+    assert body == b'https|203.0.113.10|0|example.com|8443'
 
 
 async def test_proxy_headers_use_backend_facing_forwarded_hop() -> None:
@@ -583,7 +653,7 @@ async def test_proxy_headers_use_backend_facing_forwarded_hop() -> None:
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         forwarded_fields=('forwarded',),
         trusted_peers=('127.0.0.1',),
@@ -628,7 +698,7 @@ async def test_proxy_headers_reject_repeated_forwarded_fields(
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         forwarded_fields=('forwarded',),
         trusted_peers=('127.0.0.1',),
@@ -669,8 +739,8 @@ async def test_proxy_headers_reject_repeated_forwarded_fields(
 async def test_proxy_headers_walk_x_forwarded_for_from_backend_facing_end() -> None:
     async def app(scope, receive, send):
         payload = (
-            f'{scope["scheme"]}|{scope["client"][0]}|{scope["server"][0]}|'
-            f'{scope["server"][1]}'
+            f'{scope["scheme"]}|{scope["client"][0]}|{scope["client"][1]}|'
+            f'{scope["server"][0]}|{scope["server"][1]}'
         ).encode()
         await send({
             'type': 'http.response.start',
@@ -680,7 +750,7 @@ async def test_proxy_headers_walk_x_forwarded_for_from_backend_facing_end() -> N
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         forwarded_fields=('for', 'proto', 'host'),
         trusted_peers=('127.0.0.1',),
@@ -690,7 +760,7 @@ async def test_proxy_headers_walk_x_forwarded_for_from_backend_facing_end() -> N
             h2_request(
                 port=server_port(server),
                 extra_headers=[
-                    (b'x-forwarded-for', b'203.0.113.10, 198.51.100.7'),
+                    (b'x-forwarded-for', b'203.0.113.10, 198.51.100.7:41234'),
                     (b'x-forwarded-proto', b'https'),
                     (b'x-forwarded-host', b'example.com:8443'),
                 ],
@@ -699,7 +769,7 @@ async def test_proxy_headers_walk_x_forwarded_for_from_backend_facing_end() -> N
         )
 
     assert status == 200
-    assert body == b'https|198.51.100.7|example.com|8443'
+    assert body == b'https|198.51.100.7|41234|example.com|8443'
 
 
 async def test_proxy_headers_use_backend_facing_proto_and_host_tokens() -> None:
@@ -715,7 +785,7 @@ async def test_proxy_headers_use_backend_facing_proto_and_host_tokens() -> None:
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         forwarded_fields=('proto', 'host'),
         trusted_peers=('127.0.0.1',),
@@ -750,7 +820,7 @@ async def test_proxy_headers_use_backend_facing_port_and_prefix_tokens() -> None
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         root_path='/root',
         proxy_headers=True,
         forwarded_fields=('proto', 'host', 'port', 'prefix'),
@@ -780,7 +850,7 @@ async def test_http1_requires_proxy_header_when_proxy_protocol_is_configured() -
         await send({'type': 'http.response.body', 'body': b'optional proxy'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         trusted_peers=('127.0.0.1',),
         proxy_protocol='v1',
     )
@@ -811,7 +881,7 @@ async def test_proxy_protocol_v1_rewrites_scope_from_trusted_peer() -> None:
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         trusted_peers=('127.0.0.1',),
         proxy_protocol='v1',
     )
@@ -840,7 +910,7 @@ async def test_proxy_protocol_v1_rejects_overlong_header_line() -> None:
         )
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         trusted_peers=('127.0.0.1',),
         proxy_protocol='v1',
     )
@@ -874,7 +944,7 @@ async def test_proxy_protocol_v2_and_forwarded_headers_stack_cleanly() -> None:
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         proxy_headers=True,
         forwarded_fields=('proto', 'host', 'prefix'),
         trusted_peers=('127.0.0.1/32',),
@@ -917,7 +987,7 @@ async def test_proxy_protocol_v2_zero_destination_keeps_bind_server_tuple() -> N
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         trusted_peers=('127.0.0.1',),
         proxy_protocol='v2',
     )
@@ -997,7 +1067,7 @@ async def test_proxy_protocol_v2_ignores_trailing_tlvs() -> None:
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         trusted_peers=('127.0.0.1',),
         proxy_protocol='v2',
     )
@@ -1026,7 +1096,7 @@ async def test_proxy_protocol_v1_requires_header_in_strict_mode() -> None:
         await send({'type': 'http.response.body', 'body': b'ok'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         trusted_peers=('127.0.0.1',),
         proxy_protocol='v1',
     )
@@ -1046,7 +1116,7 @@ async def test_proxy_protocol_v1_rejects_address_family_mismatch() -> None:
         await send({'type': 'http.response.body', 'body': b'ok'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         trusted_peers=('127.0.0.1',),
         proxy_protocol='v1',
     )
@@ -1078,7 +1148,7 @@ async def test_untrusted_proxy_protocol_header_is_rejected() -> None:
         await send({'type': 'http.response.body', 'body': b'ok'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         trusted_peers=('10.0.0.0/8',),
         proxy_protocol='v1',
     )
@@ -1111,7 +1181,7 @@ async def test_untrusted_proxy_protocol_configuration_fault_is_reported(
         await send({'type': 'http.response.body', 'body': b'ok'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         trusted_peers=('10.0.0.0/8',),
         proxy_protocol='v1',
     )
@@ -1162,7 +1232,7 @@ async def test_proxy_v2_maximum_payload_followed_by_http() -> None:
         })
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         trusted_peers=('127.0.0.1',),
         proxy_protocol='v2',
     )
@@ -1189,7 +1259,7 @@ async def test_proxy_v2_maximum_payload_truncated() -> None:
         await send({'type': 'http.response.body', 'body': b''})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         trusted_peers=('127.0.0.1',),
         proxy_protocol='v2',
     )
@@ -1227,7 +1297,7 @@ async def test_proxy_v2_local_and_proxy_minimums() -> None:
         await send({'type': 'http.response.body', 'body': b''})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         trusted_peers=('127.0.0.1', '::1'),
         proxy_protocol='v2',
     )
@@ -1311,7 +1381,7 @@ async def test_proxy_v2_invalid_version_family_transport(
         await send({'type': 'http.response.body', 'body': b''})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         trusted_peers=('127.0.0.1',),
         proxy_protocol='v2',
     )
@@ -1357,7 +1427,7 @@ async def test_proxy_v2_prefix_split_at_every_boundary(split_at: int) -> None:
         await send({'type': 'http.response.body', 'body': b''})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         trusted_peers=('127.0.0.1',),
         proxy_protocol='v2',
     )

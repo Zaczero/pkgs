@@ -205,6 +205,23 @@ impl MessageInflater {
     }
 }
 
+// With no context takeover, zlib-rs level 1 (deflate_quick) needs a
+// repeated four-byte string to save space: its fixed codes cost at least
+// eight bits per literal. For tiny events a bounded scan is cheaper than
+// resetting the encoder's hash table. Include overlapping matches.
+fn may_compress(payload: &[u8]) -> bool {
+    if payload.len() > 48 {
+        return true;
+    }
+    let mut words = payload.array_windows::<4>();
+    while let Some(word) = words.next() {
+        if words.clone().any(|other| other == word) {
+            return true;
+        }
+    }
+    false
+}
+
 impl PerMessageDeflateMode for PerMessageDeflateEnabled {
     type Inflater = Option<MessageInflater>;
 
@@ -215,7 +232,7 @@ impl PerMessageDeflateMode for PerMessageDeflateEnabled {
     }
 
     fn compress(payload: &[u8]) -> Result<Option<Bytes>, flate2::CompressError> {
-        if payload.is_empty() {
+        if !may_compress(payload) {
             return Ok(None);
         }
         let mut encoder = ENCODER.take().map_or_else(
@@ -594,6 +611,11 @@ mod tests {
         super::ENCODER.set(None);
         super::DECODER.set(None);
         assert!(PerMessageDeflateEnabled::compress(b"").unwrap().is_none());
+        assert!(
+            PerMessageDeflateEnabled::compress(br#"42["cursor",{"x":103,"y":456,"u":7}]"#)
+                .unwrap()
+                .is_none()
+        );
         assert!(super::ENCODER.take().is_none());
         assert!(
             PerMessageDeflateEnabled::compress(b"compressible compressible")
@@ -602,6 +624,15 @@ mod tests {
         );
         assert!(super::ENCODER.take().is_some());
         assert!(super::DECODER.take().is_none());
+    }
+
+    #[test]
+    fn overlapping_matches_still_compress() {
+        assert!(
+            PerMessageDeflateEnabled::compress(b"aaaaaaa")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

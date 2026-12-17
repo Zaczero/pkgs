@@ -8,6 +8,8 @@ Install h2corn from [PyPI](https://pypi.org/project/h2corn/):
 
 === "uv"
 
+    In your project directory:
+
     ```bash
     uv add h2corn
     ```
@@ -43,17 +45,25 @@ See [Compatibility](about/compatibility.md) for wheel tags and platform restrict
     pip install "h2corn[uvloop]"
     ```
 
-On Windows, `--loop auto` always uses `asyncio`. On other platforms, the
-extra requires `uvloop`. If there's no matching `uvloop` wheel and you don't
-want to compile it, install `h2corn` without the extra.
+On Windows, `--loop auto` always uses `asyncio`. On other platforms,
+the extra requires `uvloop`. Omit it to avoid compiling `uvloop` if no wheel matches.
 
 ## Verify
 
-Print the installed version:
+=== "uv"
 
-```bash
-h2corn --version
-```
+    ```bash
+    uv run h2corn --version
+    ```
+
+=== "pip"
+
+    ```bash
+    h2corn --version
+    ```
+
+Commands that start with `h2corn` or `python` assume your environment is active.
+In a uv project, you can prefix them with `uv run` instead.
 
 ## Build from source
 
@@ -72,5 +82,4 @@ python -m pip install --no-binary=h2corn h2corn
 
 ## Next steps
 
-Continue to [Quickstart](quickstart.md) to run an ASGI application, or see
-[Migrating to h2corn](migrating.md) if you already run an ASGI server.
+Run an ASGI app with the [Quickstart](quickstart.md) or [migrate from another server](migrating.md).

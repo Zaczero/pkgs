@@ -73,6 +73,45 @@ pub(crate) struct ScopeView<'a> {
     pub client: Option<(ScopeHost<'a>, u16)>,
     pub server: (ScopeHost<'a>, Option<u16>),
     pub root_path: Cow<'a, str>,
+    stripped_prefix_len: usize,
+}
+
+impl<'a> ScopeView<'a> {
+    pub(super) fn stripped_prefix(&self) -> &str {
+        self.root_path
+            .get(..self.stripped_prefix_len)
+            .expect("prefix length taken at a mount boundary")
+    }
+
+    /// Within each part of the mount (stripped, then retained), the
+    /// forwarded component goes before the configured one.
+    fn add_forwarded_prefix(&mut self, prefix: &'a str, stripped: bool) {
+        if prefix.is_empty() {
+            return;
+        }
+        if self.root_path.is_empty() {
+            self.root_path = Cow::Borrowed(prefix);
+            self.stripped_prefix_len = if stripped { prefix.len() } else { 0 };
+            return;
+        }
+        let mut joined = String::with_capacity(
+            prefix
+                .len()
+                .checked_add(self.root_path.len())
+                .expect("two paths fit usize"),
+        );
+        let (outer, inner) = self.root_path.split_at(self.stripped_prefix_len);
+        if stripped {
+            joined.push_str(prefix);
+            joined.push_str(outer);
+            self.stripped_prefix_len = joined.len();
+        } else {
+            joined.push_str(outer);
+            joined.push_str(prefix);
+        }
+        joined.push_str(inner);
+        self.root_path = Cow::Owned(joined);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -122,6 +161,7 @@ pub(crate) fn default_scope_view<'a>(
         client: default_client(info),
         server: default_server(config, info),
         root_path: Cow::Borrowed(config.root_path.as_ref()),
+        stripped_prefix_len: config.stripped_prefix_len,
     }
 }
 
@@ -137,7 +177,7 @@ pub(crate) struct ResolvedScopeView<'a> {
 /// other parts of the same Forwarded element; the access log needs neither
 /// the default scope nor a reconstructed scheme, server, or mounted path.
 struct ClientForwarding<'a> {
-    host: Option<Cow<'a, str>>,
+    client: Option<(ScopeHost<'a>, u16)>,
     forwarded: Option<ForwardedView<'a>>,
     consumed: ForwardedFields,
 }
@@ -158,7 +198,7 @@ fn client_forwarding<'a>(
             )
         })
         .flatten();
-    let host = if fields.contains(ForwardedFields::FOR)
+    let client = if fields.contains(ForwardedFields::FOR)
         && let Some(client) = proxy_header_value(&request.headers, slots.x_forwarded_for)
             .and_then(|value| parse_x_forwarded_for_value(value, config))
     {
@@ -166,15 +206,15 @@ fn client_forwarding<'a>(
             consumed.insert(ForwardedFields::FORWARDED);
         }
         consumed.insert(ForwardedFields::FOR);
-        Some(Cow::Borrowed(client))
+        Some(client)
     } else {
         forwarded.as_mut().and_then(|value| {
             consumed.insert(ForwardedFields::FORWARDED);
-            value.client_host.take()
+            value.client.take()
         })
     };
     ClientForwarding {
-        host,
+        client: client.map(|(host, port)| (ScopeHost::Text(host), port)),
         forwarded,
         consumed,
     }
@@ -188,11 +228,7 @@ pub(crate) fn forwarded_client<'a>(
     if !info.proxy_headers_trusted {
         return None;
     }
-    let host = client_forwarding(request, config, request.header_meta.proxy_headers()?).host?;
-    Some((
-        ScopeHost::Text(host),
-        info.client.as_ref().map_or(0, |client| client.port),
-    ))
+    client_forwarding(request, config, request.header_meta.proxy_headers()?).client
 }
 
 /// Resolve the request's scope view and record whether trusted proxy headers
@@ -226,16 +262,13 @@ pub(crate) fn resolve_scope_view_for_asgi<'a>(
 
     let mut view = defaults.clone();
     let ClientForwarding {
-        host,
+        client,
         forwarded,
         consumed: mut consumed_fields,
     } = client_forwarding(request, config, slots);
-    let client_overridden = host.is_some();
-    if let Some(host) = host {
-        view.client = Some((
-            ScopeHost::Text(host),
-            info.client.as_ref().map_or(0, |client| client.port),
-        ));
+    let client_overridden = client.is_some();
+    if client_overridden {
+        view.client = client;
     }
     let proxy_headers = request_proxy_headers(&request.headers, slots);
     let forwarded_fields = config.proxy.forwarded_fields;
@@ -288,14 +321,17 @@ pub(crate) fn resolve_scope_view_for_asgi<'a>(
         view.server.1 = Some(port);
     }
 
-    if forwarded_fields.contains(ForwardedFields::PREFIX)
+    if forwarded_fields.intersects(ForwardedFields::PREFIX | ForwardedFields::STRIPPED_PREFIX)
         && let Some(prefix) = proxy_headers
             .x_forwarded_prefix
             .map(last_csv_token)
-            .filter(|value| !value.is_empty())
+            .filter(|value| value.starts_with('/'))
     {
         consumed_fields.insert(ForwardedFields::PREFIX);
-        view.root_path = join_root_path(prefix, config.root_path.as_ref());
+        view.add_forwarded_prefix(
+            prefix.trim_end_matches('/'),
+            forwarded_fields.contains(ForwardedFields::STRIPPED_PREFIX),
+        );
     }
 
     let server_overridden = view.server != defaults.server;
@@ -340,45 +376,6 @@ fn default_port_for_scheme(scheme: &str) -> Option<u16> {
         "http" | "ws" => Some(80),
         "https" | "wss" => Some(443),
         _ => None,
-    }
-}
-
-fn join_root_path<'a>(prefix: &'a str, root_path: &'a str) -> Cow<'a, str> {
-    let original_root_path = root_path;
-    let prefix = prefix.trim_end_matches('/');
-    let root_path = root_path.trim_start_matches('/');
-    match (prefix.is_empty(), root_path.is_empty()) {
-        (true, true) => Cow::Borrowed(""),
-        (false, true) => Cow::Borrowed(prefix),
-        (true, false) => {
-            if let Some(rest) = original_root_path.strip_prefix('/')
-                && !rest.starts_with('/')
-            {
-                return Cow::Borrowed(original_root_path);
-            }
-            let mut joined = String::with_capacity(
-                root_path
-                    .len()
-                    .checked_add(1)
-                    .expect("root path and slash fit usize"),
-            );
-            joined.push('/');
-            joined.push_str(root_path);
-            Cow::Owned(joined)
-        },
-        (false, false) => {
-            let mut joined = String::with_capacity(
-                prefix
-                    .len()
-                    .checked_add(root_path.len())
-                    .and_then(|bytes| bytes.checked_add(1))
-                    .expect("two path strings and separator fit usize"),
-            );
-            joined.push_str(prefix);
-            joined.push('/');
-            joined.push_str(root_path);
-            Cow::Owned(joined)
-        },
     }
 }
 

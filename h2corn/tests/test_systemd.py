@@ -96,7 +96,9 @@ async def test_a_serving_server_announces_itself(notify_socket: socket.socket) -
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'ok'})
 
-    async with running_server(app, Config(port=0, access_log=False, lifespan='off')):
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', access_log=False, lifespan='off')
+    ):
         # Already sent by the time the server is serving, so this never blocks
         # on a notification that is still coming.
         assert notify_socket.recv(64) == b'READY=1'

@@ -140,7 +140,7 @@ async def test_wait_closed_observes_captured_generation_and_port_zero_banner(
         raise AssertionError('no requests')
 
     async with running_server(
-        app, Config(port=0, lifespan='off', log_format='json')
+        app, Config(bind='127.0.0.1:0', lifespan='off', log_format='json')
     ) as server:
         previous = server.wait_closed()
         assert server.addresses[0] != '127.0.0.1:0'
@@ -356,7 +356,7 @@ async def test_embedded_serve_rejects_pidfile_across_privilege_drop(
 
     with pytest.raises(
         ValueError,
-        match=r'use h2corn\.serve\(\) so the privileged supervisor owns the pidfile',
+        match=r'use h2corn\.run\(\) so the privileged supervisor owns the pidfile',
     ):
         await server.serve()
     assert not pid.exists()
@@ -710,17 +710,21 @@ async def test_shutdown_waits_for_cancelled_request_cleanup_before_reuse() -> No
     await assert_serve_reusable(server)
 
 
-async def test_lifespan_shutdown_runs_only_after_request_releases_the_app() -> None:
+@pytest.mark.parametrize('grace', [0, 0.05])
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_lifespan_shutdown_runs_only_after_request_releases_the_app(
+    grace: float, cancel: bool
+) -> None:
     """Lifespan shutdown closes what startup opened; a request may still use it.
 
     When cleanup outlives the graceful deadline, `serve()` stops waiting and
-    `releasing` is true — but lifespan shutdown must not run until the request
+    `is_draining` is true — but lifespan shutdown must not run until the request
     has actually released the application, and it must run exactly once after.
     """
     order: list[str] = []
     request_started = asyncio.Event()
     cancellation_seen = asyncio.Event()
-    release_cleanup = asyncio.Event()
+    cleanup: list[weakref.ReferenceType[asyncio.Future[None]]] = []
 
     async def app(scope, receive, send):
         if scope['type'] == 'lifespan':
@@ -736,8 +740,12 @@ async def test_lifespan_shutdown_runs_only_after_request_releases_the_app() -> N
         try:
             await asyncio.Future()
         except asyncio.CancelledError:
+            # No external strong reference: the server owns cleanup even
+            # when the coroutine and its private Future form an isolated cycle.
+            release = asyncio.Future[None]()
+            cleanup.append(weakref.ref(release))
             cancellation_seen.set()
-            await release_cleanup.wait()
+            await release
             order.append('request-cleanup-done')
             raise
 
@@ -747,7 +755,7 @@ async def test_lifespan_shutdown_runs_only_after_request_releases_the_app() -> N
             bind=('127.0.0.1:0',),
             access_log=False,
             lifespan='on',
-            timeout_graceful_shutdown=0.05,
+            timeout_graceful_shutdown=grace,
         ),
     )
     serving = asyncio.create_task(server.serve())
@@ -761,22 +769,148 @@ async def test_lifespan_shutdown_runs_only_after_request_releases_the_app() -> N
     )
     await asyncio.wait_for(request_started.wait(), timeout=2)
 
-    server.shutdown()
-    await asyncio.wait_for(cancellation_seen.wait(), timeout=2)
-    with pytest.raises(RuntimeError, match='requests still running'):
-        await asyncio.wait_for(serving, timeout=2)
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    errors: list[dict[str, object]] = []
+    loop.set_exception_handler(lambda _loop, context: errors.append(context))
+    try:
+        if cancel:
+            serving.cancel()
+        else:
+            server.shutdown()
+        await asyncio.wait_for(cancellation_seen.wait(), timeout=2)
+        # wait_for(serving, ...) would cancel it on timeout and then hang
+        # waiting for the very cleanup that this test hasn't released yet.
+        done, _ = await asyncio.wait((serving,), timeout=2)
+        assert serving in done, 'serve() waited for over-budget cleanup'
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await serving
+        else:
+            with pytest.raises(RuntimeError, match='requests still running'):
+                await serving
 
-    assert server.is_draining is True
-    assert order == [], 'nothing may have shut down while the request runs'
-    with pytest.raises(RuntimeError, match='still releasing a previous serve'):
-        await server.serve()
-
-    release_cleanup.set()
-    await asyncio.wait_for(server.wait_closed(), timeout=5)
-    await asyncio.gather(request, return_exceptions=True)
+        gc.collect()
+        assert cleanup[0]() is not None
+        assert server.is_draining is True
+        assert order == [], 'nothing may have shut down while the request runs'
+        with pytest.raises(RuntimeError, match='still releasing a previous serve'):
+            await server.serve()
+    finally:
+        loop.set_exception_handler(previous)
+        if cleanup and (pending := cleanup[0]()) is not None:
+            pending.set_result(None)
+            del pending
+        await asyncio.wait_for(server.wait_closed(), timeout=5)
+        await asyncio.gather(request, serving, return_exceptions=True)
+    gc.collect()
+    assert cleanup[0]() is None
+    assert not errors
     assert order == ['request-cleanup-done', 'lifespan-shutdown']
     assert server.is_draining is False
     await assert_serve_reusable(server)
+
+
+@pytest.mark.parametrize('finish_first', [False, True])
+async def test_zero_grace_counts_only_unfinished_disconnected_requests(
+    finish_first: bool,
+) -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def app(scope, receive, send):
+        async def child() -> None:
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+                await release.wait()
+
+        try:
+            await asyncio.create_task(child())
+        finally:
+            finished.set()
+
+    server = Server(
+        app,
+        Config(
+            bind='127.0.0.1:0',
+            lifespan='off',
+            access_log=False,
+            timeout_graceful_shutdown=0,
+        ),
+    )
+    serving = asyncio.create_task(server.serve())
+    await wait_for_server(server, serving)
+    request = asyncio.create_task(h2_request(port=server_port(server)))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        request.cancel()
+        await asyncio.wait_for(cancelled.wait(), 2)
+        if finish_first:
+            release.set()
+            await asyncio.wait_for(finished.wait(), 2)
+        server.shutdown()
+        done, _ = await asyncio.wait((serving,), timeout=2)
+        assert serving in done
+        if finish_first:
+            await serving
+        else:
+            with pytest.raises(RuntimeError, match='requests still running'):
+                await serving
+            assert not finished.is_set()
+    finally:
+        release.set()
+        server.shutdown()
+        await asyncio.wait_for(server.wait_closed(), 5)
+        await asyncio.gather(request, serving, return_exceptions=True)
+    assert finished.is_set()
+
+
+@pytest.mark.skipif(
+    sys.platform != 'linux',
+    reason='Linux shutdown of a listening socket wakes accept with EINVAL',
+)
+async def test_accept_failure_precedes_pending_request_cleanup() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def app(scope, receive, send):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            await release.wait()
+
+    with socket.create_server(('127.0.0.1', 0)) as listener:
+        server = Server(
+            app,
+            Config(
+                bind=f'fd://{listener.fileno()}',
+                lifespan='off',
+                access_log=False,
+                timeout_graceful_shutdown=0,
+            ),
+        )
+        serving = asyncio.create_task(server.serve())
+        await wait_for_server(server, serving)
+        request = asyncio.create_task(h2_request(port=server_port(server)))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            listener.shutdown(socket.SHUT_RDWR)
+            done, _ = await asyncio.wait((serving,), timeout=2)
+            assert serving in done
+            with pytest.raises(OSError, match=rf'os error {errno.EINVAL}\b'):
+                await serving
+            assert server.is_draining
+        finally:
+            release.set()
+            server.shutdown()
+            await asyncio.wait_for(server.wait_closed(), 5)
+            await asyncio.gather(request, serving, return_exceptions=True)
 
 
 async def test_generation_holds_through_lifespan_shutdown_so_two_cannot_overlap() -> (
@@ -1062,6 +1196,7 @@ async def test_worker_fds_success_releases_transferred_descriptors(monkeypatch) 
         *,
         worker_max_requests,
         drain_trigger,
+        pending_trigger,
     ):
         assert prepared_config is native_config
         assert worker_max_requests == 18
@@ -1099,26 +1234,20 @@ async def test_worker_fds_success_releases_transferred_descriptors(monkeypatch) 
 
 
 @pytest.mark.skipif(not gil_is_disabled(), reason='requires a private secondary loop')
-async def test_worker_notifies_supervisor_before_primary_shutdown() -> None:
+async def test_worker_notifies_supervisor_before_concurrent_lifespan_shutdown() -> None:
     from h2corn._lib import prepare_config
 
-    primary = asyncio.get_running_loop()
-    secondary_stopped = threading.Event()
-    phases: list[tuple[str, bool]] = []
+    notified = threading.Event()
+    stopping = threading.Barrier(2, timeout=5)
 
     async def app(_scope, receive, send):
         assert (await receive())['type'] == 'lifespan.startup'
         await send({'type': 'lifespan.startup.complete'})
         assert (await receive())['type'] == 'lifespan.shutdown'
-        is_primary = asyncio.get_running_loop() is primary
-        if is_primary:
-            phases.append(('primary shutdown', secondary_stopped.is_set()))
+        assert notified.is_set()
+        # Neither loop should consume the other's shutdown window.
+        await asyncio.to_thread(stopping.wait)
         await send({'type': 'lifespan.shutdown.complete'})
-        if not is_primary:
-            secondary_stopped.set()
-
-    def notify_supervisor() -> None:
-        phases.append(('supervisor notification', secondary_stopped.is_set()))
 
     config = Config(loop_threads=2, lifespan='on', access_log=False)
     prepared = prepare_config(config)
@@ -1129,17 +1258,22 @@ async def test_worker_notifies_supervisor_before_primary_shutdown() -> None:
         await server._serve_worker_fds(
             [listener.detach()],
             ready_trigger=server.shutdown,
-            drain_complete_trigger=notify_supervisor,
+            drain_complete_trigger=notified.set,
             prepared_config=prepared,
         )
 
-    assert phases == [('supervisor notification', True), ('primary shutdown', True)]
+    assert notified.is_set()
+    assert not stopping.broken
 
 
 async def test_worker_startup_failure_releases_owned_resources_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from h2corn._lib import prepare_config
+    from h2corn._lifespan import LifespanStartupError
+
     sentinel = RuntimeError('worker startup sentinel')
+    reported: list[RuntimeError] = []
     releases: list[str] = []
     quiesce_closes: list[int] = []
 
@@ -1162,24 +1296,24 @@ async def test_worker_startup_failure_releases_owned_resources_once(
         quiesce_closes.append,
     )
 
-    async def fail_startup(*_args, **_kwargs) -> None:
+    async def app(scope, receive, send):
+        assert scope['type'] == 'lifespan'
+        assert (await receive())['type'] == 'lifespan.startup'
         raise sentinel
-
-    async def app(*_args):
-        raise AssertionError('startup runner is replaced')
-
-    from h2corn._lib import prepare_config
 
     config = Config(lifespan='on')
     server = Server(app, config)
-    monkeypatch.setattr(server, '_run_primary_startup', fail_startup)
 
-    with pytest.raises(RuntimeError) as error:
+    with pytest.raises(LifespanStartupError) as error:
         await server._serve_worker_fds(
-            [11, 12], quiesce_fd=quiesce_fd, prepared_config=prepare_config(config)
+            [11, 12],
+            quiesce_fd=quiesce_fd,
+            prepared_config=prepare_config(config),
+            lifespan_failure_trigger=reported.append,
         )
 
-    assert error.value is sentinel
+    assert reported == [error.value]
+    assert error.value.__cause__ is sentinel
     assert releases == ['second', 'first']
     assert quiesce_closes == [quiesce_fd]
 
@@ -1387,7 +1521,7 @@ async def test_serve_fds_count_mismatch_leaves_caller_handles_open() -> None:
         raise AssertionError('listener adoption must fail before app dispatch')
 
     async def attempt(raw_fds: list[int]) -> None:
-        prepared = PreparedApplication(app, False, 'off')
+        prepared = PreparedApplication(app, 'off')
         await prepared.startup(required=False)
 
         async def wait_for_shutdown() -> str:
@@ -1458,7 +1592,7 @@ async def test_serve_fds_rejects_unsafe_descriptor_ownership(
         raise AssertionError('descriptor validation precedes app dispatch')
 
     shutdown = asyncio.get_running_loop().create_future()
-    prepared = PreparedApplication(app, False, 'off')
+    prepared = PreparedApplication(app, 'off')
     await prepared.startup(required=False)
     config = Config(
         bind=tuple(f'fd://{index}' for index in range(len(listener_fds))),
@@ -1487,7 +1621,7 @@ async def test_serve_fds_negative_handle_is_value_error() -> None:
         pass
 
     config = Config(bind=('fd://0',), lifespan='off')
-    prepared = PreparedApplication(app, False, 'off')
+    prepared = PreparedApplication(app, 'off')
     await prepared.startup(required=False)
     with pytest.raises(ValueError, match='socket handles must be nonnegative'):
         serve_fds(
@@ -1515,7 +1649,7 @@ async def test_serve_fds_closed_positive_sources_raise_oserror(
         pytest.skip('RLIMIT_NOFILE is infinite or outside the native fd range')
     invalid_fd = soft_limit
     config = Config(bind=('fd://0',), lifespan='off')
-    prepared = PreparedApplication(app, False, 'off')
+    prepared = PreparedApplication(app, 'off')
     await prepared.startup(required=False)
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
@@ -1553,7 +1687,7 @@ async def test_serve_fds_returns_awaitable_and_duplicates_sources() -> None:
             await send({'type': 'http.response.start', 'status': 200, 'headers': []})
             await send({'type': 'http.response.body', 'body': b'fd-duplicate'})
 
-    prepared = PreparedApplication(app, False, 'off')
+    prepared = PreparedApplication(app, 'off')
     await prepared.startup(required=False)
     try:
         result = serve_fds(
@@ -1969,7 +2103,9 @@ async def test_secondary_drains_while_primary_loop_is_blocked() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': role})
 
-    config = Config(port=0, loop_threads=2, lifespan='on', timeout_graceful_shutdown=8)
+    config = Config(
+        bind='127.0.0.1:0', loop_threads=2, lifespan='on', timeout_graceful_shutdown=8
+    )
     async with running_server(app, config) as server:
         async with asyncio.timeout(15), asyncio.TaskGroup() as group:
             requests = [
@@ -2306,7 +2442,7 @@ async def test_server_serve_writes_and_cleans_up_pid_file(tmp_path: Path) -> Non
         await send({'type': 'http.response.body', 'body': b'pid'})
 
     pid_path = tmp_path / 'h2corn.pid'
-    config = Config(pidfile=pid_path, port=0)
+    config = Config(pidfile=pid_path, bind='127.0.0.1:0')
     async with running_server(app, config):
         assert pid_path.read_text() == f'{os.getpid()}\n'
 
@@ -2334,6 +2470,87 @@ async def test_worker_supervisor_serves_requests(tmp_path: Path, workers: int) -
         assert process.returncode is None
     finally:
         await _terminate_process(process)
+
+
+@pytest.mark.parametrize('secondary', [False, True])
+async def test_worker_does_not_retry_failed_factory(
+    tmp_path: Path, secondary: bool
+) -> None:
+    if secondary and not gil_is_disabled():
+        pytest.skip('requires a private secondary loop')
+    calls = tmp_path / 'attempts'
+    process, _ = await _spawn_server_process(
+        tmp_path=tmp_path,
+        module_name='broken_factory',
+        module_source=f"""
+        import threading
+
+        def app():
+            if {secondary} and threading.current_thread() is threading.main_thread():
+                return lambda *args: None  # lifespan off, never serves
+            with open({str(calls)!r}, 'a') as f:
+                f.write('x')
+            raise ValueError('constructor failed')
+        """,
+        workers=1,
+        extra_args=['--factory', '--lifespan', 'off', '--loop-threads', '2'],
+    )
+    try:
+        assert await asyncio.wait_for(process.wait(), HANG_BOUND) == 1
+    finally:
+        await _terminate_process(process)
+    assert calls.read_text() == 'x'
+    stderr = _server_log_path(tmp_path, 'broken_factory').read_text()
+    assert 'failed application factory' in stderr
+    assert stderr.count('ValueError: constructor failed') == 1
+    assert 'in app' in stderr
+
+
+@pytest.mark.parametrize('error', ['ImportError', 'SystemExit'])
+async def test_failed_import_aborts_reload_until_next_sighup(
+    tmp_path: Path, error: str
+) -> None:
+    version = tmp_path / 'version'
+    version.write_text('old')
+    process, port = await _spawn_server_process(
+        tmp_path=tmp_path,
+        module_name='versioned_app',
+        module_source=f"""
+        from pathlib import Path
+        version = Path({str(version)!r}).read_bytes()
+        if version == b'broken':
+            raise {error}('missing dependency')
+
+        async def app(scope, receive, send):
+            await send({{'type': 'http.response.start', 'status': 200, 'headers': []}})
+            await send({{'type': 'http.response.body', 'body': version}})
+        """,
+        workers=1,
+        extra_args=['--lifespan', 'off'],
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(HANG_BOUND):
+            await _wait_for_h2_body(port=port, body=b'old')
+            version.write_text('broken')
+            process.send_signal(signal.SIGHUP)
+            assert process.stderr is not None
+            # The worker tells the supervisor before formatting the traceback.
+            # Their messages can arrive in either order.
+            cause = f'{error}: missing dependency'.encode()
+            logs = await process.stderr.readuntil(b'Send SIGHUP to retry')
+            if cause not in logs:
+                logs += await process.stderr.readuntil(cause)
+            assert b'failed application import' in logs
+            assert await h2_request(port=port) == (200, b'old')
+            version.write_text('fixed')
+            process.send_signal(signal.SIGHUP)
+            await _wait_for_h2_body(port=port, body=b'fixed')
+    finally:
+        await _terminate_process(process)
+    logs += await process.stderr.read()
+    assert logs.count(cause) == 1
+    assert logs.count(b'Send SIGHUP to retry') == 1
 
 
 async def test_cli_factory_constructs_the_application_on_a_running_worker_loop(
@@ -2929,7 +3146,7 @@ async def test_lifespan_startup_timeout_stops_the_server_with_one_actionable_lin
         'timeout_lifespan_startup (--timeout-lifespan-startup, '
         'H2CORN_TIMEOUT_LIFESPAN_STARTUP) or set it to "none"'
     ) in stderr
-    assert 'failed lifespan startup before the server was ready' in stderr
+    assert 'failed startup before the server was ready' in stderr
     assert 'Traceback' not in stderr
     assert 'asyncio.run() shutdown' not in stderr
 

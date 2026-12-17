@@ -23,12 +23,12 @@ from h2corn._config import (
 TYPE_CHECKING = False
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Generator, Iterable, Mapping, Sequence
     from typing import Any, Self
 
 
 @contextmanager
-def swap_signal_handlers(handlers: Mapping[int, Any]):
+def swap_signal_handlers(handlers: Mapping[int, Any]) -> Generator[None, None, None]:
     previous = {sig: signal.signal(sig, handler) for sig, handler in handlers.items()}
     try:
         yield
@@ -59,7 +59,7 @@ class SignalWakeupPipe:
 
 
 @contextmanager
-def signal_wakeup_pipe():
+def signal_wakeup_pipe() -> Generator[SignalWakeupPipe, None, None]:
     read_fd, write_fd = nonblocking_pipe()
     try:
         # Documented to raise off the main thread; the pipe is ours either
@@ -288,7 +288,7 @@ def _adopt_listener(fd: int) -> _BorrowedListener:
     return listener
 
 
-def _prepare_tcp_listener(sock: socket.socket, *, reuse_port: bool = False):
+def _prepare_tcp_listener(sock: socket.socket, *, reuse_port: bool = False) -> None:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
     if reuse_port:
@@ -312,7 +312,7 @@ def _prepare_tcp_listener(sock: socket.socket, *, reuse_port: bool = False):
             pass
 
 
-def _finish_bound_socket(sock: socket.socket, backlog: int):
+def _finish_bound_socket(sock: socket.socket, backlog: int) -> socket.socket:
     sock.listen(backlog)
     if not getattr(socket, 'SOCK_NONBLOCK', 0):
         sock.setblocking(False)
@@ -353,7 +353,9 @@ def _build_tcp_listener(host: str, port: int, config: Config) -> _CreatedListene
             return listener
     if last_error is None:
         raise OSError(f'could not resolve bind address: {host!r}')
-    raise OSError(f'could not bind {host}:{port}: {last_error}') from last_error
+    raise OSError(
+        f'could not bind {format_tcp_bind(host, port)}: {last_error}'
+    ) from last_error
 
 
 def lease_owned_fds(
@@ -538,7 +540,7 @@ def bound_sockets(
     config: Config,
     *,
     socket_owner: tuple[int | None, int | None] = (None, None),
-):
+) -> Generator[tuple[BoundListener, ...], None, None]:
     leases = _build_sockets(config, socket_owner=socket_owner)
     try:
         yield leases

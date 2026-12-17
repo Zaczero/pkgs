@@ -14,14 +14,13 @@ from examples.grpc.gen.h2corn.interop.v1.notebook_pb import GetNoteRequest
 
 async def main() -> None:
     server = Server(
-        create_app,
-        Config(
+        factory=create_app,
+        config=Config(
             bind=('127.0.0.1:0',),
             access_log=False,
             grpc=True,
             lifespan='on',
         ),
-        factory=True,
     )
     serving = asyncio.create_task(server.serve())
     try:

@@ -21,7 +21,9 @@ from tests._support import (
 )
 
 if TYPE_CHECKING:
-    from h2corn.types import ApplicationFactory
+    from collections.abc import Generator
+
+    from h2corn.types import ApplicationFactory, Receive, Scope, Send
 
 pytestmark = pytest.mark.asyncio
 
@@ -91,9 +93,10 @@ async def test_factory_pairs_each_app_with_its_request_loop_and_state(lifespan) 
         return app
 
     server = Server(
-        create_app,
-        Config(port=0, loop_threads=3, lifespan=lifespan, access_log=False),
-        factory=True,
+        factory=create_app,
+        config=Config(
+            bind='127.0.0.1:0', loop_threads=3, lifespan=lifespan, access_log=False
+        ),
     )
     serving = asyncio.create_task(server.serve())
     try:
@@ -103,7 +106,8 @@ async def test_factory_pairs_each_app_with_its_request_loop_and_state(lifespan) 
     finally:
         await stop_serving(server, serving)
 
-    assert server.app is create_app
+    assert server.factory is create_app
+    assert server.app is None
     assert len(constructed) == effective_loops
     assert len({loop for loop, _ in constructed}) == effective_loops
     assert set(requested) == {token for _, token in constructed}
@@ -126,7 +130,8 @@ async def test_factory_is_reconstructed_for_each_serve_generation() -> None:
         return app
 
     server = Server(
-        create_app, Config(port=0, lifespan='off', access_log=False), factory=True
+        factory=create_app,
+        config=Config(bind='127.0.0.1:0', lifespan='off', access_log=False),
     )
     for _ in range(2):
         serving = asyncio.create_task(server.serve())
@@ -141,26 +146,50 @@ async def test_factory_is_reconstructed_for_each_serve_generation() -> None:
 
 @pytest.mark.parametrize('result', ['non-callable', 'awaitable', 'exception'])
 async def test_factory_failures_are_fatal_under_auto_lifespan(result) -> None:
+    failure = ValueError('constructor failed')
+
     async def async_factory():
         return None
 
     def create_app():
         asyncio.get_running_loop()
         if result == 'exception':
-            raise ValueError('constructor failed')
+            raise failure
         return async_factory() if result == 'awaitable' else 7
 
     server = Server(
-        cast('ApplicationFactory', create_app),
-        Config(port=0, lifespan='auto'),
-        factory=True,
+        factory=cast('ApplicationFactory', create_app),
+        config=Config(bind='127.0.0.1:0', lifespan='auto'),
     )
     error = ValueError if result == 'exception' else TypeError
     match = 'constructor failed' if result == 'exception' else 'application factory'
-    with pytest.raises(error, match=match):
+    with pytest.raises(error, match=match) as caught:
         await server.serve()
+    if result == 'exception':
+        assert caught.value is failure
+        assert any(frame.name == 'create_app' for frame in caught.traceback)
     assert server.addresses == ()
     assert not server.is_draining
+
+
+@pytest.mark.parametrize('factory', [False, True])
+async def test_awaitable_application_is_called_not_awaited(factory: bool) -> None:
+    class App:
+        def __await__(self) -> Generator[None, None, None]:
+            raise AssertionError('the application itself must not be awaited')
+
+        async def __call__(self, _scope: Scope, _receive: Receive, send: Send) -> None:
+            await send({'type': 'http.response.start', 'status': 204, 'headers': []})
+            await send({'type': 'http.response.body'})
+
+    config = Config(bind='127.0.0.1:0', lifespan='off', access_log=False)
+    server = Server(factory=App, config=config) if factory else Server(App(), config)
+    serving = asyncio.create_task(server.serve())
+    try:
+        await wait_for_server(server, serving)
+        assert (await _request(server)).startswith(b'HTTP/1.1 204')
+    finally:
+        await stop_serving(server, serving)
 
 
 async def test_factory_shutdown_preserves_tasks_on_borrowed_primary_loop() -> None:
@@ -174,7 +203,9 @@ async def test_factory_shutdown_preserves_tasks_on_borrowed_primary_loop() -> No
 
         return app
 
-    server = Server(create_app, Config(port=0, lifespan='off'), factory=True)
+    server = Server(
+        factory=create_app, config=Config(bind='127.0.0.1:0', lifespan='off')
+    )
     serving = asyncio.create_task(server.serve())
     try:
         await wait_for_server(server, serving)
@@ -207,9 +238,13 @@ async def test_startup_failure_is_published_before_primary_cleanup_settles() -> 
         return app
 
     server = Server(
-        create_app,
-        Config(port=0, lifespan='on', timeout_lifespan_startup=None, access_log=False),
-        factory=True,
+        factory=create_app,
+        config=Config(
+            bind='127.0.0.1:0',
+            lifespan='on',
+            timeout_lifespan_startup=None,
+            access_log=False,
+        ),
     )
     ready = asyncio.create_task(server.wait_started())
     serving = asyncio.create_task(server.serve())
@@ -280,16 +315,15 @@ async def test_failed_factory_startup_retains_peer_cleanup_without_readiness() -
         return app
 
     server = Server(
-        create_app,
-        Config(
-            port=0,
+        factory=create_app,
+        config=Config(
+            bind='127.0.0.1:0',
             loop_threads=3,
             lifespan='on',
             timeout_lifespan_startup=None,
             timeout_lifespan_shutdown=None,
             access_log=False,
         ),
-        factory=True,
     )
     serving = asyncio.create_task(server.serve())
     ready = asyncio.create_task(server.wait_started())
@@ -366,9 +400,10 @@ async def test_private_loop_settles_async_generators_and_default_executor() -> N
         return app
 
     server = Server(
-        create_app,
-        Config(port=0, loop_threads=2, lifespan='on', access_log=False),
-        factory=True,
+        factory=create_app,
+        config=Config(
+            bind='127.0.0.1:0', loop_threads=2, lifespan='on', access_log=False
+        ),
     )
     serving = asyncio.create_task(server.serve())
     try:
@@ -540,7 +575,7 @@ async def test_secondary_shutdown_timeout_retains_private_loop(ack: bool) -> Non
     server = Server(
         app,
         Config(
-            port=0,
+            bind='127.0.0.1:0',
             loop_threads=2,
             lifespan='on',
             timeout_lifespan_shutdown=0.1,

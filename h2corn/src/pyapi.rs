@@ -30,9 +30,9 @@ use crate::log::emit_banner as emit_access_banner;
 use crate::proxy_protocol::{ProxyProtocolMode, TrustedPeer, parse_trusted_peer};
 use crate::pyapi::errors::{IntoPyResult as _, into_pyerr};
 use crate::pyloop::{
-    PumpEvent, ResolvePayload, SecondaryLoopFactory, Shard, ShardHandle, ShardThread, SlotFuture,
-    call_awaitable, init_runtime, new_rust_future, release_app, report_shard_thread_panic, runtime,
-    spawn_shard_thread,
+    LoopAction, PumpEvent, ResolvePayload, SecondaryLoopFactory, Shard, ShardHandle, ShardThread,
+    SlotFuture, call_on_loop, init_runtime, new_rust_future, release_app,
+    report_shard_thread_panic, runtime, spawn_shard_thread,
 };
 use crate::runtime::{AppRuntime, AppRuntimeHandle, RuntimeLimits};
 use crate::server::{
@@ -87,6 +87,7 @@ struct ServeTask {
     preparation_config: ApplicationPreparationConfig,
     secondary_factories: Vec<Py<PyAny>>,
     drain_trigger: Option<Py<PyAny>>,
+    pending_trigger: Option<Py<PyAny>>,
     shard_threads: Vec<ShardThread>,
 }
 
@@ -116,10 +117,6 @@ impl<'py> PyConfig<'py> {
                 .map(Some)
                 .ok_or_else(|| PyValueError::new_err(format!("{name} must be > 0 or None")))
         })
-    }
-
-    fn boxed_str(&self, name: &str) -> PyResult<Box<str>> {
-        Ok(Box::from(self.attr(name)?.extract::<&str>()?))
     }
 
     fn duration(&self, name: &'static str) -> PyResult<Duration> {
@@ -186,6 +183,7 @@ impl<'py> PyConfig<'py> {
                 "host" => ForwardedFields::HOST,
                 "port" => ForwardedFields::PORT,
                 "prefix" => ForwardedFields::PREFIX,
+                "stripped-prefix" => ForwardedFields::STRIPPED_PREFIX,
                 "forwarded" => ForwardedFields::FORWARDED,
                 other => {
                     return Err(PyValueError::new_err(format!(
@@ -335,12 +333,16 @@ impl<'py> PyConfig<'py> {
         let binds = self.binds()?;
         let http1 = self.http1()?;
         let request_policies = self.request_policies()?;
+        let mut root_path = self.get::<String>("stripped_prefix")?;
+        let stripped_prefix_len = root_path.len();
+        root_path.push_str(self.attr("root_path")?.extract::<&str>()?);
 
         Ok(ServerConfig {
             binds,
             access_log: self.get("access_log")?,
             log_format: self.get("log_format")?,
-            root_path: self.boxed_str("root_path")?,
+            root_path: root_path.into_boxed_str(),
+            stripped_prefix_len,
             root_path_scope: pyo3::sync::PyOnceLock::new(),
             limit_request_fields: self.nonzero_usize("limit_request_fields")?,
             http1,
@@ -602,7 +604,7 @@ fn start_secondary_application(
     config: ApplicationPreparationConfig,
 ) -> ApplicationStart {
     let (owner_tx, owner_rx) = oneshot::channel();
-    let start = call_awaitable(shard, move |py, _shard| {
+    let start = call_on_loop(shard, move |py, _shard| {
         let module = py.import("h2corn._lifespan")?;
         // The supervisor owns its pipe writer. A failed secondary cannot
         // depend on a busy primary loop to wake the native accept task.
@@ -622,10 +624,10 @@ fn start_secondary_application(
         let kwargs = PyDict::new(py);
         kwargs.set_item("required", config.required)?;
         kwargs.set_item("startup_timeout", config.startup_timeout)?;
-        module
+        let startup = module
             .getattr("start_prepared_application")?
-            .call((runner,), Some(&kwargs))
-            .map(Bound::unbind)
+            .call((runner,), Some(&kwargs))?;
+        Ok(LoopAction::Coroutine(startup.unbind()))
     });
     (owner_rx, start)
 }
@@ -635,11 +637,9 @@ async fn stop_secondary_application(
     runner: Py<PyAny>,
     shutdown_timeout: Option<f64>,
 ) -> Result<(), H2CornError> {
-    call_awaitable(shard, move |py, _| {
-        runner
-            .bind(py)
-            .call_method1("stop", (shutdown_timeout,))
-            .map(Bound::unbind)
+    call_on_loop(shard, move |py, _| {
+        let stop = runner.bind(py).call_method1("stop", (shutdown_timeout,))?;
+        Ok(LoopAction::Coroutine(stop.unbind()))
     })
     .await
     .map(drop)
@@ -672,12 +672,13 @@ async fn start_secondary_applications(
     }
     let mut starts = JoinSet::new();
     let (cancel, _) = watch::channel(false);
-    let shutdown = call_awaitable(
+    let shutdown = call_on_loop(
         Arc::clone(shards.first().expect("primary shard exists")),
         move |py, _| {
-            py.import("asyncio")?
-                .call_method1("shield", (shutdown_trigger,))
-                .map(Bound::unbind)
+            let signal = py
+                .import("asyncio")?
+                .call_method1("shield", (shutdown_trigger,))?;
+            Ok(LoopAction::Future(signal.unbind()))
         },
     );
     let shutdown = async {
@@ -724,9 +725,9 @@ async fn start_secondary_applications(
                 result = &mut start => result,
             };
             let result = match result {
-                Ok(runner) => call_awaitable(Arc::clone(&shard), move |py, shard| {
+                Ok(runner) => call_on_loop(Arc::clone(&shard), move |py, shard| {
                     install_prepared_application(py, runner.bind(py), &shard)?;
-                    Ok(shard.ready_none().clone_ref(py).into_any())
+                    Ok(LoopAction::Complete)
                 })
                 .await
                 .map(drop)
@@ -818,11 +819,9 @@ async fn stop_secondary_applications(
     } in runners
     {
         settlements.spawn(async move {
-            let settled = call_awaitable(Arc::clone(&shard), move |py, _| {
-                runner
-                    .bind(py)
-                    .call_method0("settle_startup")
-                    .map(Bound::unbind)
+            let settled = call_on_loop(Arc::clone(&shard), move |py, _| {
+                let settle = runner.bind(py).call_method0("settle_startup")?;
+                Ok(LoopAction::Coroutine(settle.unbind()))
             })
             .await;
             (index, shard, settled)
@@ -914,6 +913,26 @@ fn record_shutdown_failure(
     }
 }
 
+async fn notify_serve_result(
+    main_shard: Shard,
+    trigger: Py<PyAny>,
+    result: Result<(), H2CornError>,
+) -> Result<(), H2CornError> {
+    call_on_loop(main_shard, move |py, _| {
+        let result = result.into_pyresult();
+        if let Err(notification_error) = trigger
+            .bind(py)
+            .call1((result.as_ref().err().map(|error| error.value(py)),))
+        {
+            notification_error.write_unraisable(py, Some(trigger.bind(py)));
+        }
+        result.map(|()| LoopAction::Complete)
+    })
+    .await
+    .map(drop)
+    .map_err(H2CornError::from)
+}
+
 async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc<RuntimeLimits>>) {
     let ServeTask {
         app,
@@ -926,6 +945,7 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
         preparation_config,
         secondary_factories,
         drain_trigger,
+        pending_trigger,
         shard_threads,
     } = task;
     let main_shard = app.main_shard();
@@ -944,26 +964,16 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
     )
     .await;
     let mut result = startup_error.map_or(Ok(()), Err);
-    if let Err(error) = result {
+    if result.is_err() {
         drop(fds.take());
-        let error = into_pyerr(error);
         if let Some(trigger) = ready_trigger.take() {
-            result = call_awaitable(Arc::clone(&main_shard), move |py, _| {
-                if let Err(notification_error) = trigger.bind(py).call1((error.value(py),)) {
-                    notification_error.write_unraisable(py, Some(trigger.bind(py)));
-                }
-                Err(error)
-            })
-            .await
-            .map(drop)
-            .map_err(H2CornError::from);
-        } else {
-            result = Err(error.into());
+            result = notify_serve_result(Arc::clone(&main_shard), trigger, result).await;
         }
     } else if stopped {
         drop(fds.take());
     }
     if result.is_ok() && !stopped {
+        let zero_grace = config.timeout_graceful_shutdown.is_zero();
         result = serve_from_fds(
             Arc::clone(&app),
             fds.take()
@@ -975,6 +985,29 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
             &failure,
         )
         .await;
+        if let Some(trigger) = pending_trigger {
+            // Publish an accept failure before cleanup can mask it. For zero
+            // grace report an overrun only on outstanding Python work, never
+            // on a native owner that is still dispatching cancellation.
+            let report = if result.is_err() {
+                true
+            } else if zero_grace {
+                let pending = Arc::new(Notify::new());
+                for shard in &app.shards {
+                    shard.watch_request_cleanup(Arc::clone(&pending));
+                }
+                tokio::select! {
+                    biased;
+                    () = pending.notified() => true,
+                    () = app.wait_for_scoped_owners() => false,
+                }
+            } else {
+                false
+            };
+            if report {
+                result = notify_serve_result(Arc::clone(&main_shard), trigger, result).await;
+            }
+        }
     }
     // Connection joins settle native ownership, but a hard-aborted H2 child
     // can still be mid-destruction, and dropping a request SlotFuture only
@@ -988,19 +1021,7 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
     // secondary lifespan cleanup, which can outlive its public timeout.
     // Preserve an earlier failure.
     if let Some(trigger) = drain_trigger {
-        result = call_awaitable(Arc::clone(&main_shard), move |py, shard| {
-            let result = result.into_pyresult();
-            if let Err(notification_error) = trigger
-                .bind(py)
-                .call1((result.as_ref().err().map(|error| error.value(py)),))
-            {
-                notification_error.write_unraisable(py, Some(trigger.bind(py)));
-            }
-            result.map(|()| shard.ready_none().clone_ref(py).into_any())
-        })
-        .await
-        .map(drop)
-        .map_err(H2CornError::from);
+        result = notify_serve_result(Arc::clone(&main_shard), trigger, result).await;
     }
     {
         let shutdown_error = stop_secondary_applications(
@@ -1018,9 +1039,9 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
     for shard in &app.shards {
         let shard = Arc::clone(shard);
         releases.spawn(async move {
-            call_awaitable(shard, |py, shard| {
+            call_on_loop(shard, |py, shard| {
                 shard.release_application(py);
-                Ok(shard.ready_none().clone_ref(py).into_any())
+                Ok(LoopAction::Complete)
             })
             .await
             .map(drop)
@@ -1113,7 +1134,7 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
 }
 
 #[pyfunction]
-#[pyo3(signature = (prepared_application, fds, config, shutdown_trigger, retire_trigger=None, ready_trigger=None, quiesce_fd=None, *, worker_max_requests=None, drain_trigger=None))]
+#[pyo3(signature = (prepared_application, fds, config, shutdown_trigger, retire_trigger=None, ready_trigger=None, quiesce_fd=None, *, worker_max_requests=None, drain_trigger=None, pending_trigger=None))]
 /// Adopt listener file descriptors and run one worker until shutdown.
 ///
 /// Borrows every descriptor in `fds` and `quiesce_fd` for this synchronous call,
@@ -1135,6 +1156,7 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
 ///     quiesce_fd: Descriptor signalling quiesce; borrowed and duplicated on Unix.
 ///     worker_max_requests: Retirement budget including per-worker jitter.
 ///     drain_trigger: Called after requests release, before secondary lifespan shutdown.
+///     pending_trigger: Called with a serving failure or `None` for zero-grace cleanup still pending.
 ///
 /// Returns:
 ///     Completes when the worker has stopped serving.
@@ -1152,7 +1174,6 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
     reason = "startup owners transfer together into ServeTask, while each fallible exit releases them before detaching the loop"
 )]
 pub(crate) fn serve_fds<'py>(
-    py: Python<'py>,
     prepared_application: &Bound<'py, PyAny>,
     fds: Vec<PythonRawHandle>,
     config: &PreparedConfig,
@@ -1162,7 +1183,9 @@ pub(crate) fn serve_fds<'py>(
     quiesce_fd: Option<PythonRawHandle>,
     worker_max_requests: Option<NonZeroU64>,
     drain_trigger: Option<Py<PyAny>>,
+    pending_trigger: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let py = prepared_application.py();
     // Acquire RAII ownership before any fallible parsing/runtime setup. Every
     // early return and partial listener adoption now closes the remainder.
     let (fds, quiesce_fd) = own_serve_fds(fds, quiesce_fd).map_err(|error| match error {
@@ -1260,10 +1283,13 @@ pub(crate) fn serve_fds<'py>(
             return Err(err);
         },
     };
-    let shutdown_trigger = match py
-        .import("asyncio")
-        .and_then(|asyncio| asyncio.call_method1("ensure_future", (shutdown_trigger,)))
-    {
+    // Normalize once at admission, including the owning-loop check. The pump
+    // observes this future directly throughout startup and serving.
+    let shutdown_trigger = match py.import("asyncio").and_then(|asyncio| {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("loop", main_shard.event_loop())?;
+        asyncio.call_method("ensure_future", (shutdown_trigger,), Some(&kwargs))
+    }) {
         Ok(trigger) => trigger.unbind(),
         Err(error) => {
             drop(app);
@@ -1283,6 +1309,7 @@ pub(crate) fn serve_fds<'py>(
         preparation_config,
         secondary_factories,
         drain_trigger,
+        pending_trigger,
         shard_threads,
     };
     let resolve_fut = server_done.clone_ref(py);
@@ -1544,6 +1571,7 @@ mod tests {
         config.setattr("access_log", false).unwrap();
         config.setattr("log_format", "json").unwrap();
         config.setattr("root_path", "/api").unwrap();
+        config.setattr("stripped_prefix", "/edge").unwrap();
         config.setattr("limit_request_body_size", 987_654).unwrap();
         config.setattr("runtime_threads", 7).unwrap();
         config.setattr("loop_threads", 1).unwrap();
@@ -1625,7 +1653,8 @@ mod tests {
         }
         assert!(!extracted.access_log);
         assert_eq!(extracted.log_format, LogFormat::Json);
-        assert_eq!(extracted.root_path.as_ref(), "/api");
+        assert_eq!(extracted.root_path.as_ref(), "/edge/api");
+        assert_eq!(extracted.stripped_prefix_len, "/edge".len());
         assert_eq!(
             extracted
                 .request_policies
@@ -1870,6 +1899,18 @@ mod tests {
                 Some(Duration::from_secs_f64(2.5))
             );
         });
+    }
+
+    #[test]
+    fn bracketed_unix_is_a_tcp_host_not_a_socket_path() {
+        assert!(matches!(
+            parse_bind_target("[unix]:0").unwrap(),
+            BindTarget::Tcp { host, port: 0 } if host.as_ref() == "unix"
+        ));
+        assert!(matches!(
+            parse_bind_target("unix:0").unwrap(),
+            BindTarget::Unix { path } if path.as_ref() == "0"
+        ));
     }
 
     #[test]

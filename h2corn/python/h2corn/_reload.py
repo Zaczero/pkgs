@@ -33,8 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from typing import Protocol, Self
 
-    from h2corn._cli import ImportSettings
-    from h2corn._config import Config
+    from h2corn._config import Config, ImportSettings
 
     class _DarwinOS(Protocol):
         O_EVTONLY: int
@@ -195,7 +194,7 @@ def _inotify_bindings() -> tuple[
     return init1, add_watch, rm_watch
 
 
-def _display_reload_path(path: Path):
+def _display_reload_path(path: Path) -> str:
     try:
         return path.resolve().relative_to(Path.cwd().resolve()).as_posix()
     except ValueError:
@@ -205,7 +204,7 @@ def _display_reload_path(path: Path):
 def _changed_paths(
     previous: Mapping[Path, int],
     current: Mapping[Path, int],
-):
+) -> tuple[Path, ...]:
     return tuple(
         path
         for path in sorted(set(previous) | set(current))
@@ -213,7 +212,7 @@ def _changed_paths(
     )
 
 
-def _reload_change_message(changed_paths: tuple[Path, ...]):
+def _reload_change_message(changed_paths: tuple[Path, ...]) -> str:
     path = _display_reload_path(changed_paths[0])
     if len(changed_paths) == 1:
         return f'Reload change detected: {path}; restarting'
@@ -222,21 +221,21 @@ def _reload_change_message(changed_paths: tuple[Path, ...]):
     )
 
 
-def _reload_overflow_message():
+def _reload_overflow_message() -> str:
     return 'Reload event queue overflowed; resynchronizing and restarting'
 
 
 def _watch_dirs(
     import_settings: ImportSettings,
     reload_dirs: tuple[Path, ...],
-):
+) -> tuple[Path, ...]:
     roots = reload_dirs or (
         Path.cwd() if import_settings.app_dir is None else import_settings.app_dir,
     )
     return tuple(dict.fromkeys(root.resolve() for root in roots))
 
 
-def _matches_patterns(candidates: tuple[str, ...], patterns: tuple[str, ...]):
+def _matches_patterns(candidates: tuple[str, ...], patterns: tuple[str, ...]) -> bool:
     return bool(patterns) and any(
         fnmatchcase(candidate, pattern)
         for pattern in patterns
@@ -244,7 +243,7 @@ def _matches_patterns(candidates: tuple[str, ...], patterns: tuple[str, ...]):
     )
 
 
-def _match_dir_pattern(path: Path, root: Path, patterns: tuple[str, ...]):
+def _match_dir_pattern(path: Path, root: Path, patterns: tuple[str, ...]) -> bool:
     relative = path.relative_to(root)
     return _matches_patterns(
         (path.name, relative.as_posix(), *relative.parts),
@@ -252,7 +251,7 @@ def _match_dir_pattern(path: Path, root: Path, patterns: tuple[str, ...]):
     )
 
 
-def _is_excluded_dir(path: Path, root: Path, exclude_patterns: tuple[str, ...]):
+def _is_excluded_dir(path: Path, root: Path, exclude_patterns: tuple[str, ...]) -> bool:
     return path.name in _RELOAD_IGNORE_DIRS or _match_dir_pattern(
         path,
         root,
@@ -265,7 +264,7 @@ def _should_watch_file(
     root: Path,
     include_patterns: tuple[str, ...],
     exclude_patterns: tuple[str, ...],
-):
+) -> bool:
     relative = path.relative_to(root).as_posix()
     candidates = (path.name, relative)
     return _matches_patterns(candidates, include_patterns) and not _matches_patterns(
@@ -279,7 +278,7 @@ def _prune_walk_dirs(
     current_path: Path,
     root: Path,
     exclude_patterns: tuple[str, ...],
-):
+) -> None:
     dirnames[:] = [
         dirname
         for dirname in dirnames
@@ -347,7 +346,7 @@ def _watch_file_snapshot(
     watch_dirs: tuple[Path, ...],
     include_patterns: tuple[str, ...],
     exclude_patterns: tuple[str, ...],
-):
+) -> dict[Path, int]:
     snapshot: dict[Path, int] = {}
     for path in _walk_watch_files(watch_dirs, include_patterns, exclude_patterns):
         try:
@@ -446,7 +445,7 @@ def _apply_reload_events(
         return changed_paths
 
     notifier.rescan(events.rescan_directories)
-    changed_paths = _refresh_direct_paths(
+    direct_changes = _refresh_direct_paths(
         snapshot, events.paths | events.metadata_paths
     )
     rescanned_paths = _rescan_file_snapshot(
@@ -457,10 +456,10 @@ def _apply_reload_events(
         exclude_patterns,
     )
     # A content write remains authoritative even when its writer restores mtime.
-    return tuple(sorted(changed_paths | set(rescanned_paths) | events.paths))
+    return tuple(sorted(direct_changes | set(rescanned_paths) | events.paths))
 
 
-def _inotify_needs_rebuild(mask: int):
+def _inotify_needs_rebuild(mask: int) -> bool:
     return bool(
         mask & _INOTIFY_SELF_REBUILD_MASK
         or (mask & _INOTIFY_ISDIR and mask & _INOTIFY_DIR_REBUILD_MASK)
@@ -500,7 +499,7 @@ class _InotifyNotifier:
             self._fd = -1
             raise
 
-    def _sync_watches(self):
+    def _sync_watches(self) -> None:
         self._remove_watches(set(self._watches))
         for root in self._roots:
             self._add_subtree(root, root)
@@ -593,7 +592,7 @@ class _InotifyNotifier:
                     if mask & _INOTIFY_IGNORED:
                         self._watches.pop(wd, None)
 
-    def rebuild(self):
+    def rebuild(self) -> None:
         self._sync_watches()
 
     def rescan(self, directories: set[Path]) -> None:
@@ -610,7 +609,7 @@ class _InotifyNotifier:
             self._remove_watches(stale)
             self._add_subtree(root, directory)
 
-    def close(self):
+    def close(self) -> None:
         if self._fd != -1:
             os.close(self._fd)
             self._fd = -1
@@ -642,7 +641,7 @@ class _KqueueNotifier:
             self.close()
             raise
 
-    def _close_fds(self):
+    def _close_fds(self) -> None:
         for fd in tuple(self._paths):
             os.close(fd)
         self._paths.clear()
@@ -703,7 +702,7 @@ class _KqueueNotifier:
         if changelist:
             self._kqueue.control(changelist, 0, 0)
 
-    def _rebuild(self):
+    def _rebuild(self) -> None:
         self._close_fds()
         for root in self._roots:
             self._add_subtree(root, root)
@@ -727,7 +726,7 @@ class _KqueueNotifier:
                     events.paths.add(path)
         return events
 
-    def rebuild(self):
+    def rebuild(self) -> None:
         self._rebuild()
 
     def rescan(self, directories: set[Path]) -> None:
@@ -739,7 +738,7 @@ class _KqueueNotifier:
             self._remove_subtree(directory)
             self._add_subtree(root, directory)
 
-    def close(self):
+    def close(self) -> None:
         self._close_fds()
         self._kqueue.close()
 
@@ -968,7 +967,7 @@ def serve_with_reload(
     pass_fds = _configured_fd_bind_fds(config)
     stopping = False
 
-    def _handle_stop(*_):
+    def _handle_stop(*_: object) -> None:
         nonlocal stopping
         stopping = True
 

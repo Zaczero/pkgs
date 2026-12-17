@@ -206,7 +206,7 @@ async def test_tls_http1_disconnect_after_complete_request(
 
     cert, key = write_self_signed_cert(tmp_path)
     server_config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=cert,
         keyfile=key,
         lifespan='off',
@@ -263,7 +263,7 @@ async def test_tls_http2_alpn_round_trip(tmp_path: Path) -> None:
         })
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=certfile,
         keyfile=keyfile,
     )
@@ -350,7 +350,7 @@ async def test_h2_socket_backpressure_preserves_upload_reset_and_sibling_respons
 
     certfile, keyfile = write_self_signed_cert(tmp_path) if encrypted else (None, None)
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         lifespan='off',
         certfile=certfile,
         keyfile=keyfile,
@@ -444,7 +444,7 @@ async def test_tls_http2_overrides_spoofed_scheme(tmp_path: Path) -> None:
         await send({'type': 'http.response.body', 'body': scope['scheme'].encode()})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=certfile,
         keyfile=keyfile,
     )
@@ -471,7 +471,7 @@ async def test_tls_http2_trusted_forwarded_proto_overrides_tls_scheme(
         await send({'type': 'http.response.body', 'body': payload.encode()})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=certfile,
         keyfile=keyfile,
         proxy_headers=True,
@@ -505,7 +505,7 @@ async def test_tls_http1_absolute_form_preserves_tls_scheme(tmp_path: Path) -> N
         await send({'type': 'http.response.body', 'body': body})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=certfile,
         keyfile=keyfile,
     )
@@ -540,7 +540,7 @@ async def test_tls_proxy_protocol_rewrites_h2_scope(
         await send({'type': 'http.response.body', 'body': payload})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=certfile,
         keyfile=keyfile,
         proxy_protocol=proxy_protocol,
@@ -575,7 +575,7 @@ async def test_tls_without_http1_rejects_http1_alpn_client(tmp_path: Path) -> No
         raise AssertionError('request should not reach the ASGI app')
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         http1=False,
         certfile=certfile,
         keyfile=keyfile,
@@ -611,7 +611,7 @@ async def test_tls_without_http1_accepts_h2_when_client_also_offers_http1(
         await send({'type': 'http.response.body', 'body': scope['scheme'].encode()})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         http1=False,
         certfile=certfile,
         keyfile=keyfile,
@@ -638,7 +638,7 @@ async def test_tls_http1_websocket_scope_uses_wss(tmp_path: Path) -> None:
         await send({'type': 'websocket.close'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=certfile,
         keyfile=keyfile,
     )
@@ -683,7 +683,7 @@ async def test_tls_http2_websocket_scope_uses_wss(
         await send({'type': 'websocket.close'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=certfile,
         keyfile=keyfile,
     )
@@ -743,7 +743,7 @@ async def test_tls_http2_pathsend_streams_file(tmp_path: Path) -> None:
         await send({'type': 'http.response.pathsend', 'path': str(file_path)})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=certfile,
         keyfile=keyfile,
     )
@@ -767,7 +767,7 @@ async def test_tls_http1_fallback_without_alpn(tmp_path: Path) -> None:
         await send({'type': 'http.response.body', 'body': scope['scheme'].encode()})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=certfile,
         keyfile=keyfile,
     )
@@ -797,7 +797,7 @@ async def test_tls_without_http1_rejects_no_alpn_client(tmp_path: Path) -> None:
         raise AssertionError('request should not reach the ASGI app')
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         http1=False,
         certfile=certfile,
         keyfile=keyfile,
@@ -834,7 +834,7 @@ async def test_required_client_certificate_accepts_trusted_client(
         await send({'type': 'http.response.body', 'body': b'mtls'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=server_cert,
         keyfile=server_key,
         cafile=ca_cert,
@@ -856,7 +856,7 @@ async def test_required_client_certificate_rejects_missing_client_cert(
         raise AssertionError('request should not reach the ASGI app')
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=server_cert,
         keyfile=server_key,
         cafile=ca_cert,
@@ -888,7 +888,7 @@ async def test_optional_client_certificate_allows_missing_client_cert(
         await send({'type': 'http.response.body', 'body': b'optional'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=server_cert,
         keyfile=server_key,
         cafile=ca_cert,
@@ -930,7 +930,7 @@ async def test_tls_material_is_read_before_privileges_drop(
 
     monkeypatch.setattr(_server, 'drop_process_privileges', drop_and_seal_the_key)
 
-    config = Config(port=0, certfile=certfile, keyfile=keyfile)
+    config = Config(bind='127.0.0.1:0', certfile=certfile, keyfile=keyfile)
     context = client_context(certfile, alpn=['http/1.1'])
     try:
         async with running_server(app, config) as server:
@@ -963,7 +963,7 @@ async def test_tls_extension_reports_the_verified_client_certificate(
         await send({'type': 'http.response.body', 'body': b'mtls'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=server_cert,
         keyfile=server_key,
         cafile=ca_cert,
@@ -1028,7 +1028,7 @@ async def test_client_certificate_chain_exact_der_order(tmp_path: Path) -> None:
         await send({'type': 'http.response.body', 'body': b'chain'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=server_cert,
         keyfile=server_key,
         cafile=root_path,
@@ -1070,7 +1070,7 @@ async def test_tls_extension_reports_an_empty_chain_without_client_certs(
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'plain-tls'})
 
-    config = Config(port=0, certfile=certfile, keyfile=keyfile)
+    config = Config(bind='127.0.0.1:0', certfile=certfile, keyfile=keyfile)
     context = client_context(certfile, alpn=['http/1.1'])
     async with running_server(app, config) as server:
         assert await tls_http1_request(server_port(server), context) == b'plain-tls'
@@ -1095,7 +1095,7 @@ async def test_tls_extension_is_absent_on_a_plaintext_connection() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         _status, _headers, _body, _trailers = await http1_request(
             port=server_port(server),
             request=b'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n',
@@ -1116,7 +1116,7 @@ async def test_tls_extension_reaches_an_http2_request(tmp_path: Path) -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'h2'})
 
-    config = Config(port=0, certfile=certfile, keyfile=keyfile)
+    config = Config(bind='127.0.0.1:0', certfile=certfile, keyfile=keyfile)
     context = client_context(certfile, alpn=['h2'])
     async with running_server(app, config) as server:
         status, body = await tls_h2_request(server_port(server), context)
@@ -1146,7 +1146,7 @@ async def test_tls_extension_is_scope_local_and_reuses_the_client_chain(
         await send({'type': 'http.response.body', 'body': b'ok'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=server_cert,
         keyfile=server_key,
         cafile=ca_cert,
@@ -1194,7 +1194,7 @@ async def test_tls_extension_reaches_a_websocket_scope(tmp_path: Path) -> None:
         assert await receive() == {'type': 'websocket.connect'}
         await send({'type': 'websocket.close'})
 
-    config = Config(port=0, certfile=certfile, keyfile=keyfile)
+    config = Config(bind='127.0.0.1:0', certfile=certfile, keyfile=keyfile)
     context = client_context(certfile, alpn=['http/1.1'])
     async with running_server(app, config) as server:
         reader, writer = await open_prefixed_tls_connection(
@@ -1346,7 +1346,7 @@ async def test_prepared_config_survives_source_file_removal(tmp_path: Path) -> N
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'after-unlink'})
 
-    config = Config(port=0, certfile=certfile, keyfile=keyfile)
+    config = Config(bind='127.0.0.1:0', certfile=certfile, keyfile=keyfile)
     ca_bytes = certfile.read_bytes()
     async with running_server(app, config) as server:
         certfile.unlink()
@@ -1483,7 +1483,7 @@ async def test_client_cert_name_matches_leaf_rfc4514(tmp_path: Path) -> None:
         await send({'type': 'http.response.body', 'body': b'ok'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=server_cert,
         keyfile=server_key,
         cafile=ca_cert,
@@ -1616,7 +1616,7 @@ async def test_rfc4514_client_name_matches_cryptography(
         await send({'type': 'http.response.body', 'body': b'n'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         certfile=srv_cert,
         keyfile=srv_key,
         cafile=ca_path,
@@ -1648,7 +1648,7 @@ async def test_negotiated_cipher_suite_matches_scope(tmp_path: Path) -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'v'})
 
-    config = Config(port=0, certfile=certfile, keyfile=keyfile)
+    config = Config(bind='127.0.0.1:0', certfile=certfile, keyfile=keyfile)
 
     for maximum, expected in (
         (ssl.TLSVersion.TLSv1_2, 0x0303),
@@ -1701,7 +1701,7 @@ async def test_http1_plaintext_has_http_scheme_and_no_tls_extension() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         await http1_request(
             port=server_port(server),
             request=b'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n',
@@ -1721,7 +1721,7 @@ async def test_http1_tls_has_https_scheme_and_tls_extension(tmp_path: Path) -> N
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(port=0, certfile=certfile, keyfile=keyfile)
+    config = Config(bind='127.0.0.1:0', certfile=certfile, keyfile=keyfile)
     context = client_context(certfile, alpn=['http/1.1'])
     async with running_server(app, config) as server:
         await tls_http1_request(server_port(server), context)
@@ -1740,7 +1740,7 @@ async def test_http2_plaintext_preserves_scheme_without_tls_extension() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         await h2_request(port=server_port(server))
     assert captured_scheme == ['http']
     assert captured_extensions
@@ -1757,7 +1757,7 @@ async def test_http2_tls_forces_https_and_has_tls_extension(tmp_path: Path) -> N
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(port=0, certfile=certfile, keyfile=keyfile)
+    config = Config(bind='127.0.0.1:0', certfile=certfile, keyfile=keyfile)
     context = client_context(certfile, alpn=['h2'])
     async with running_server(app, config) as server:
         status, _body = await tls_h2_request(

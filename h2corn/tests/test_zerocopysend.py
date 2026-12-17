@@ -59,7 +59,9 @@ async def _http1(port: int, path: bytes = b'/') -> tuple[int, bytes]:
 
 
 def _serving(app):
-    return running_server(app, Config(port=0, access_log=False, lifespan='off'))
+    return running_server(
+        app, Config(bind='127.0.0.1:0', access_log=False, lifespan='off')
+    )
 
 
 async def test_single_segment_is_the_whole_body(tmp_path: Path) -> None:

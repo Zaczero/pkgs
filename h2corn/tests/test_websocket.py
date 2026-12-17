@@ -806,7 +806,7 @@ async def _assert_h2_websocket_close_code(
     extensions: str | None = None,
     reply_to_close: bool = False,
 ) -> None:
-    config = config or Config(port=0)
+    config = config or Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer, conn, stream_id, handshake = await _h2_open_websocket_stream(
             port=server_port(server),
@@ -844,7 +844,7 @@ async def _assert_http1_websocket_close_code(
     config: Config | None = None,
     extensions: str | None = None,
 ) -> None:
-    config = config or Config(port=0)
+    config = config or Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer, _ = await _http1_open_websocket_stream(
             port=server_port(server),
@@ -931,6 +931,56 @@ def _build_websocket_unary_denial_response_app():
     return app, state
 
 
+@pytest.mark.parametrize(
+    ('proto', 'ws_scheme', 'http_scheme', 'default_port'),
+    [
+        (b'http', 'ws', 'http', 80),
+        (b'https', 'wss', 'https', 443),
+        (b'ws', 'ws', 'http', 80),
+        (b'wss', 'wss', 'https', 443),
+    ],
+)
+async def test_forwarded_proto_selects_scheme_for_each_scope(
+    proto: bytes, ws_scheme: str, http_scheme: str, default_port: int
+) -> None:
+    from fastapi import FastAPI, Request, WebSocket
+
+    app = FastAPI()
+    observed = []
+
+    @app.get('/')
+    async def index(request: Request) -> None:
+        observed.append((request.url.scheme, request.scope['server']))
+
+    @app.websocket('/ws')
+    async def chat(websocket: WebSocket) -> None:
+        observed.append((websocket.url.scheme, websocket.scope['server']))
+        observed.append((
+            websocket.url_for('chat').scheme,
+            websocket.url_for('index').scheme,
+        ))
+        await websocket.close()
+
+    config = Config(
+        bind='127.0.0.1:0',
+        proxy_headers=True,
+        forwarded_fields=('proto', 'host'),
+        trusted_peers=('127.0.0.1',),
+    )
+    headers = [(b'x-forwarded-proto', proto), (b'x-forwarded-host', b'example.com')]
+    endpoint = ('example.com', default_port)
+    async with running_server(app, config) as server:
+        port = server_port(server)
+        status, _ = await h2_request(port=port, extra_headers=headers)
+        assert status == 200
+        assert observed == [(http_scheme, endpoint)]
+        for handshake in (_http1_websocket_handshake, _h2_websocket_handshake):
+            observed.clear()
+            status, _, _ = await handshake(port=port, path='/ws', extra_headers=headers)
+            assert status == 403
+            assert observed == [(ws_scheme, endpoint), (ws_scheme, http_scheme)]
+
+
 async def test_websocket_rfc8441_echo_round_trip() -> None:
     from fastapi import FastAPI, WebSocket
 
@@ -943,7 +993,7 @@ async def test_websocket_rfc8441_echo_round_trip() -> None:
         await websocket.send_text(f'echo:{message}')
         await websocket.close()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(websocket_app, config) as server:
         status, subprotocol, echoed = await asyncio.wait_for(
             _h2_websocket_round_trip(
@@ -973,7 +1023,7 @@ async def test_http1_websocket_upgrade_round_trip(extended: bool) -> None:
         await websocket.send_text(f'echo:{message}')
         await websocket.close()
 
-    config = Config(port=0, h2_extended_connect=extended)
+    config = Config(bind='127.0.0.1:0', h2_extended_connect=extended)
     async with running_server(websocket_app, config) as server:
         headers, echoed = await asyncio.wait_for(
             _http1_websocket_round_trip(
@@ -999,7 +1049,7 @@ async def test_http1_websocket_idle_session_ignores_timeout_request_body_idle() 
         await websocket.close()
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         timeout_request_body_idle=0.05,
         request_policies=(
             RequestPolicy(
@@ -1042,7 +1092,7 @@ async def test_h2_websocket_tunnel_ignores_http_body_limits() -> None:
         await websocket.close()
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         timeout_request_body_idle=0.05,
         limit_request_body_size=16,
         request_policies=(RequestPolicy(path='/ws', timeout_request_body_idle=0.01),),
@@ -1116,7 +1166,7 @@ async def test_websocket_accepts_requested_subprotocol_across_transports(
         await websocket.accept(subprotocol='superchat')
         await websocket.close()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(websocket_app, config) as server:
         status, headers, _ = await asyncio.wait_for(
             handshake(
@@ -1144,7 +1194,7 @@ async def test_http1_websocket_scope_exposes_required_empty_subprotocols() -> No
         events.append(await receive())
         await send({'type': 'websocket.close'})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, headers, body = await asyncio.wait_for(
             _http1_websocket_handshake(port=server_port(server), path='/ws'),
@@ -1181,13 +1231,15 @@ async def test_websocket_proxy_headers_rewrite_scope_from_trusted_peer(
         # so the key must be there. A defensive default would let the scope
         # stop carrying it -- or carry the wrong value -- unnoticed.
         state['root_path'] = scope['root_path']
+        state['path'] = scope['path']
+        state['raw_path'] = scope['raw_path']
         state['contract_keys'] = set(WebSocketScope.__required_keys__) - set(scope)
         assert await receive() == {'type': 'websocket.connect'}
         await send({'type': 'websocket.close'})
 
     config = Config(
-        port=0,
-        root_path='/root',
+        bind='127.0.0.1:0',
+        stripped_prefix='/root/',
         proxy_headers=True,
         forwarded_fields=('forwarded',),
         trusted_peers=('127.0.0.1',),
@@ -1216,6 +1268,8 @@ async def test_websocket_proxy_headers_rewrite_scope_from_trusted_peer(
     assert isinstance(state['client'][1], int)
     assert state['server'] == ('example.com', 9443)
     assert state['root_path'] == '/root'
+    assert state['path'] == '/root/ws'
+    assert state['raw_path'] == b'/ws'
     assert state['contract_keys'] == set(), (
         f'websocket scope is missing required keys: {state["contract_keys"]}'
     )
@@ -1231,7 +1285,7 @@ async def test_http1_websocket_invalid_version_is_rejected_with_426() -> None:
         await websocket.accept()
         await websocket.close()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(websocket_app, config) as server:
         status, headers, body = await asyncio.wait_for(
             _http1_websocket_handshake(
@@ -1270,7 +1324,7 @@ async def test_websocket_duplicate_versions_are_rejected_before_app_dispatch(
         await receive()
         await send({'type': 'websocket.accept'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, headers, body = await handshake(
             port=server_port(server),
             path='/ws',
@@ -1303,7 +1357,7 @@ async def test_websocket_single_supported_version_dispatches(
         await send({'type': 'websocket.accept'})
         await send({'type': 'websocket.close'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, _headers, _body = await handshake(
             port=server_port(server), path='/ws', version='13'
         )
@@ -1328,7 +1382,7 @@ async def test_websocket_handshake_failure_names_its_cause(
         # Neither answer the handshake allows, so the session cannot proceed.
         await send({'type': 'websocket.send', 'text': 'before the handshake'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, _headers, _body = await handshake(port=server_port(server), path='/ws')
 
     assert status == 500
@@ -1358,7 +1412,7 @@ async def test_http1_websocket_invalid_or_duplicate_key_is_rejected_before_app_d
         await receive()
         await send({'type': 'websocket.accept'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, headers, body = await _http1_websocket_handshake(
             port=server_port(server),
             path='/ws',
@@ -1381,7 +1435,7 @@ async def test_http1_websocket_missing_key_is_rejected_with_400() -> None:
         await websocket.accept()
         await websocket.close()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(websocket_app, config) as server:
         status, headers, body = await asyncio.wait_for(
             _http1_websocket_handshake(port=server_port(server), path='/ws', key=None),
@@ -1403,7 +1457,7 @@ async def test_http1_websocket_non_get_method_is_rejected_with_400() -> None:
         await websocket.accept()
         await websocket.close()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(websocket_app, config) as server:
         status, headers, body = await asyncio.wait_for(
             _http1_websocket_handshake(
@@ -1434,7 +1488,9 @@ async def test_http1_websocket_handshake_rejects_a_request_body(headers) -> None
         dispatched.append(scope)
         await send({'type': 'websocket.accept'})
 
-    async with running_server(app, Config(port=0, lifespan='off')) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
         status, response_headers, body = await _http1_websocket_handshake(
             port=server_port(server), path='/ws', extra_headers=headers
         )
@@ -1465,7 +1521,9 @@ async def test_websocket_subprotocols_must_be_tokens_across_transports(
         dispatched.append(scope)
         await send({'type': 'websocket.accept'})
 
-    async with running_server(app, Config(port=0, lifespan='off')) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
         status, headers, body = await handshake(
             port=server_port(server), path='/ws', subprotocol=subprotocol
         )
@@ -1483,7 +1541,7 @@ async def test_http1_h2c_upgrade_round_trip() -> None:
         await send({'type': 'http.response.body', 'body': b'upgraded'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         timeout_h2_response_stall=0.05,
         request_policies=(
             RequestPolicy(
@@ -1581,7 +1639,7 @@ async def test_websocket_inbound_backpressure_preserves_ordered_messages(
     ) + _encode_ws_client_frame(0x8, (1000).to_bytes(2, 'big'))
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         websocket_max_message_size=4,
         timeout_graceful_shutdown=5.0,
     )
@@ -1688,7 +1746,7 @@ async def test_http1_websocket_peer_close_drains_full_inbound_queue() -> None:
     received: list = []
     app = _full_inbound_queue_app(gate, finished, received)
 
-    config = Config(port=0, timeout_graceful_shutdown=5.0)
+    config = Config(bind='127.0.0.1:0', timeout_graceful_shutdown=5.0)
     async with running_server(app, config) as server:
         reader, writer, _ = await _http1_open_websocket_stream(
             port=server_port(server),
@@ -1741,7 +1799,7 @@ async def test_h2_websocket_peer_close_drains_full_inbound_queue() -> None:
     app = _full_inbound_queue_app(gate, finished, received)
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         websocket_max_message_size=inbound_budget,
         timeout_graceful_shutdown=5.0,
     )
@@ -1823,7 +1881,7 @@ async def test_http1_websocket_answers_ping_before_outbound_queue_drains() -> No
             await send({'type': 'websocket.send', 'bytes': payload})
         await receive()
 
-    config = Config(port=0, lifespan='off', websocket_ping_interval=None)
+    config = Config(bind='127.0.0.1:0', lifespan='off', websocket_ping_interval=None)
     async with running_server(app, config) as server:
         reader, writer, _ = await _http1_open_websocket_stream(
             port=server_port(server), path='/ws'
@@ -1875,7 +1933,7 @@ async def test_http1_websocket_ping_timeout_releases_blocked_writer(
                 await receive()
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         lifespan='off',
         limit_connections=1,
         websocket_ping_interval=0.25,
@@ -1921,7 +1979,7 @@ async def test_http1_websocket_ping_timeout_with_full_inbound_queue(
     interval, timeout = 0.05, 0.1
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         websocket_max_message_size=32,
         websocket_ping_interval=interval,
         timeout_websocket_ping=timeout,
@@ -1963,7 +2021,7 @@ async def test_h2_websocket_ping_timeout_with_full_inbound_queue(
     interval, timeout = 0.05, 0.1
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         websocket_max_message_size=32,
         websocket_ping_interval=interval,
         timeout_websocket_ping=timeout,
@@ -2016,7 +2074,7 @@ async def test_websocket_shutdown_reaches_a_fully_paused_inbound_queue(
         _encode_ws_client_frame(0x2, bytes([index])) for index in range(queued_messages)
     )
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         websocket_max_message_size=32,
         timeout_graceful_shutdown=5.0,
     )
@@ -2107,7 +2165,7 @@ async def test_websocket_ping_interval_zero_emits_no_ping() -> None:
         await asyncio.Event().wait()
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         websocket_ping_interval=None,
         timeout_websocket_ping=0.05,
     )
@@ -2156,7 +2214,7 @@ async def test_websocket_delivers_every_queued_message_when_the_app_returns() ->
         for _ in range(messages):
             await send({'type': 'websocket.send', 'bytes': payload})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer, _ = await _http1_open_websocket_stream(
             port=server_port(server),
@@ -2190,7 +2248,7 @@ async def test_http1_websocket_delivers_terminal_reply_after_dropping_receive() 
         await send({'type': 'websocket.send', 'text': 'invalid metadata'})
         await send({'type': 'websocket.close', 'code': 1002})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         reader, writer, _ = await _http1_open_websocket_stream(
             port=server_port(server), path='/ws'
         )
@@ -2223,7 +2281,10 @@ async def test_h2_websocket_close_allows_peer_end_then_releases_stream(
         await send({'type': 'websocket.close', 'code': 1000})
 
     config = Config(
-        port=0, lifespan='off', timeout_keep_alive=0.2, timeout_graceful_shutdown=0.5
+        bind='127.0.0.1:0',
+        lifespan='off',
+        timeout_keep_alive=0.2,
+        timeout_graceful_shutdown=0.5,
     )
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
@@ -2288,7 +2349,7 @@ async def test_h2_websocket_late_reset_preserves_app_cleanup() -> None:
         finally:
             app_finished.set()
 
-    config = Config(port=0, lifespan='off', timeout_graceful_shutdown=10)
+    config = Config(bind='127.0.0.1:0', lifespan='off', timeout_graceful_shutdown=10)
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -2380,7 +2441,7 @@ async def test_websocket_local_close_handshake(
             {'type': 'websocket.disconnect', 'code': 1000, 'reason': 'done'}
         ]
 
-    config = Config(port=0, lifespan='off', websocket_ping_interval=None)
+    config = Config(bind='127.0.0.1:0', lifespan='off', websocket_ping_interval=None)
     async with running_server(app, config) as server:
         if transport == 'h2':
             reader, writer, conn, authority = await open_h2_connection(
@@ -2491,7 +2552,7 @@ async def test_accepted_websocket_app_exception_still_finalizes_the_session() ->
         await send({'type': 'websocket.accept'})
         raise RuntimeError('intentional accepted-session failure')
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         reader, writer, _ = await _http1_open_websocket_stream(
             port=server_port(server),
             path='/ws',
@@ -2550,7 +2611,7 @@ async def test_websocket_ping_timeout_fires_when_pings_outpace_it() -> None:
         await asyncio.Event().wait()
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         websocket_ping_interval=interval,
         timeout_websocket_ping=timeout,
     )
@@ -2593,7 +2654,7 @@ async def test_websocket_closes_normally_every_time_the_app_just_returns() -> No
         await send({'type': 'websocket.send', 'text': 'bye'})
         pending.append(receive())
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     closes = []
     async with running_server(app, config) as server:
         for _ in range(connections):
@@ -2634,7 +2695,7 @@ async def test_websocket_multiple_messages_round_trip_on_one_stream() -> None:
             await websocket.send_text(f'echo:{message}')
         await websocket.close()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(websocket_app, config) as server:
         reader, writer, conn, stream_id, handshake = await _h2_open_websocket_stream(
             port=server_port(server),
@@ -2697,7 +2758,7 @@ async def test_websocket_fragmented_text_message_round_trip() -> None:
         await websocket.send_text(f'echo:{message}')
         await websocket.close()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(websocket_app, config) as server:
         reader, writer, conn, stream_id, handshake = await _h2_open_websocket_stream(
             port=server_port(server),
@@ -2768,7 +2829,7 @@ async def test_websocket_fragmented_text_message_with_interleaved_ping_round_tri
         await websocket.send_text(f'echo:{message}')
         await websocket.close()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(websocket_app, config) as server:
         reader, writer, conn, stream_id, handshake = await _h2_open_websocket_stream(
             port=server_port(server),
@@ -2865,7 +2926,7 @@ async def test_h2_websocket_single_frame_split_across_data_frames_round_trip() -
         await websocket.close()
 
     frame = _encode_ws_client_frame(0x1, b'hello')
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(websocket_app, config) as server:
         reader, writer, conn, stream_id, handshake = await _h2_open_websocket_stream(
             port=server_port(server),
@@ -2925,7 +2986,7 @@ async def test_websocket_denial_response_extension_round_trip_across_transports(
 ) -> None:
     app, state = _build_websocket_denial_response_app()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, headers, body = await asyncio.wait_for(
             handshake(port=server_port(server), path='/ws'),
@@ -2951,7 +3012,7 @@ async def test_websocket_unary_denial_response_is_fixed_length_across_transports
 ) -> None:
     app, state = _build_websocket_unary_denial_response_app()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, headers, body = await asyncio.wait_for(
             handshake(port=server_port(server), path='/ws'),
@@ -2998,7 +3059,7 @@ async def test_websocket_denial_rejects_informational_status_through_send(
             })
             await send({'type': 'websocket.http.response.body', 'body': b'fallback'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, _headers, body = await asyncio.wait_for(
             handshake(port=server_port(server), path='/ws'), timeout=5
         )
@@ -3032,7 +3093,7 @@ async def test_websocket_accept_strips_application_connection_fields(
         await send({'type': 'websocket.accept', 'headers': application_fields})
         await send({'type': 'websocket.close'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, headers, _body = await asyncio.wait_for(
             handshake(port=server_port(server), path='/ws'), timeout=5
         )
@@ -3064,7 +3125,7 @@ async def test_http1_websocket_accept_owns_transport_headers_once() -> None:
         await send({'type': 'websocket.accept', 'headers': application_fields})
         await send({'type': 'websocket.close'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
         try:
             writer.write(
@@ -3118,7 +3179,7 @@ async def test_h2_websocket_accept_strips_http1_handshake_fields() -> None:
         })
         await send({'type': 'websocket.close'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, headers, body = await _h2_websocket_handshake(
             port=server_port(server), path='/ws'
         )
@@ -3160,7 +3221,7 @@ async def test_websocket_denial_strips_application_connection_fields(
         })
         await send({'type': 'websocket.http.response.body', 'body': b'denied'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, headers, body = await asyncio.wait_for(
             handshake(port=server_port(server), path='/ws'), timeout=5
         )
@@ -3189,7 +3250,7 @@ async def test_h2_websocket_scope_exposes_required_empty_subprotocols() -> None:
         events.append(await receive())
         await send({'type': 'websocket.close'})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, headers, body = await asyncio.wait_for(
             _h2_websocket_handshake(port=server_port(server), path='/ws'),
@@ -3219,7 +3280,7 @@ async def test_http1_websocket_scope_exposes_requested_subprotocols() -> None:
         })
         await send({'type': 'websocket.close'})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, headers, body = await asyncio.wait_for(
             _http1_websocket_handshake(
@@ -3253,7 +3314,7 @@ async def test_websocket_scope_exposes_requested_subprotocols() -> None:
         })
         await send({'type': 'websocket.close'})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, headers, body = await asyncio.wait_for(
             _h2_websocket_handshake(
@@ -3281,7 +3342,7 @@ async def test_websocket_invalid_version_is_rejected_with_426() -> None:
         await websocket.accept()
         await websocket.close()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(websocket_app, config) as server:
         status, headers, body = await asyncio.wait_for(
             _h2_websocket_handshake(port=server_port(server), path='/ws', version='12'),
@@ -3303,7 +3364,7 @@ async def test_websocket_rejects_unrequested_subprotocol() -> None:
         await websocket.accept(subprotocol='other')
         await websocket.close()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(websocket_app, config) as server:
         status, headers, body = await asyncio.wait_for(
             _h2_websocket_handshake(
@@ -3335,7 +3396,7 @@ async def test_websocket_rejects_application_negotiation_headers(
         await send({'type': 'websocket.accept', 'headers': [(name, b'value')]})
         await send({'type': 'websocket.close'})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, headers, body = await asyncio.wait_for(
             handshake(port=server_port(server), path='/ws'),
             timeout=5,
@@ -3368,7 +3429,7 @@ async def test_failed_handshake_cancels_pending_app_before_releasing_admission()
             websocket_cancelled.set()
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         access_log=False,
         lifespan='off',
         limit_concurrency=1,
@@ -3444,7 +3505,7 @@ async def test_websocket_client_close_is_acknowledged_and_stream_ends(
         disconnects.append(await receive())
         app_finished.set()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         if transport == 'h2':
             (
@@ -3509,7 +3570,7 @@ async def test_websocket_keeps_receiving_after_dropping_send(transport: str) -> 
         disconnected.set()
 
     close_payload = (1000).to_bytes(2, 'big')
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         port = server_port(server)
         h2_stream = None
         if transport == 'h2':
@@ -3581,7 +3642,7 @@ async def test_websocket_local_close_wakes_the_reader(transport: str) -> None:
         app,
         expected_code=1008,
         reply_to_close=True,
-        config=Config(port=0, timeout_graceful_shutdown=1),
+        config=Config(bind='127.0.0.1:0', timeout_graceful_shutdown=1),
     )
     assert disconnects == [
         {'type': 'websocket.disconnect', 'code': 1008, 'reason': 'done'}
@@ -3605,7 +3666,7 @@ async def test_websocket_denial_ends_receive(handshake, custom: bool) -> None:
             await send({'type': 'websocket.close'})
         disconnects.append(await receive())
 
-    config = Config(port=0, timeout_graceful_shutdown=1)
+    config = Config(bind='127.0.0.1:0', timeout_graceful_shutdown=1)
     async with running_server(app, config) as server:
         status, _, _ = await handshake(port=server_port(server), path='/ws')
     assert status == (429 if custom else 403)
@@ -3653,7 +3714,7 @@ async def test_websocket_graceful_server_shutdown_uses_expected_close_code(
         disconnects.append(await receive())
         disconnect_event.set()
 
-    config = Config(port=0, timeout_graceful_shutdown=0.2)
+    config = Config(bind='127.0.0.1:0', timeout_graceful_shutdown=0.2)
     async with running_server(app, config) as server:
         stream_id = None
         if transport == 'h2':
@@ -3724,7 +3785,7 @@ async def test_websocket_pending_handshake_receive_on_peer_loss(
         assert await pending == {'type': 'websocket.disconnect', 'code': 1006}
         disconnected.set()
 
-    config = Config(port=0, lifespan='off', timeout_handshake=None)
+    config = Config(bind='127.0.0.1:0', lifespan='off', timeout_handshake=None)
     async with running_server(app, config) as server, asyncio.timeout(5):
         port = server_port(server)
         if transport == 'h2':
@@ -3767,7 +3828,7 @@ async def test_h2_websocket_peer_end_cancels_app_away_from_receive(
 ) -> None:
     finished = asyncio.Event()
     app = _parked_websocket_app(finished)
-    config = Config(port=0, timeout_graceful_shutdown=10)
+    config = Config(bind='127.0.0.1:0', timeout_graceful_shutdown=10)
     async with running_server(app, config) as server:
         _reader, writer, conn, stream_id, _handshake = await _h2_open_websocket_stream(
             port=server_port(server), path='/ws'
@@ -3829,7 +3890,7 @@ async def test_h2_websocket_pending_receive_observes_disconnect_before_cancellat
         finally:
             finished.set()
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         reader, writer, conn, stream_id, handshake = await _h2_open_websocket_stream(
             port=server_port(server), path='/ws'
         )
@@ -3907,7 +3968,9 @@ async def test_websocket_utf8_mixes_pending_receives_and_preserves_wire_opcodes(
         _encode_ws_client_frame(0x2, payload),
         _encode_ws_client_frame(0x1),
     ])
-    async with running_server(app, Config(port=0, lifespan='off')) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
         port = server_port(server)
         if transport == 'h2':
             (
@@ -4033,7 +4096,7 @@ async def test_websocket_send_after_disconnect_raises_oserror(
             state['valid_send_after_close'] = None
         app_finished.set()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         conn = None
         stream_id = None
@@ -4206,7 +4269,7 @@ async def test_deflate_offer_matrix(
         await websocket.accept()
         await websocket.close()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(websocket_app, config) as server:
         status, headers, _ = await asyncio.wait_for(
             handshake(
@@ -4250,7 +4313,7 @@ async def test_h2_websocket_permessage_deflate_round_trip(utf8_text: bool) -> No
         await send({'type': _WS_UTF8, 'bytes': b'echo:' + message['bytes']})
         await send({'type': 'websocket.close'})
 
-    config = Config(port=0, lifespan='off')
+    config = Config(bind='127.0.0.1:0', lifespan='off')
     async with running_server(
         utf8_app if utf8_text else websocket_app, config
     ) as server:
@@ -4327,7 +4390,7 @@ async def test_websocket_message_size_limit_closes_with_1009(
         websocket_app,
         client_frames=[_encode_ws_client_frame(0x1, b'hello')],
         expected_code=1009,
-        config=Config(port=0, websocket_max_message_size=4),
+        config=Config(bind='127.0.0.1:0', websocket_max_message_size=4),
     )
 
 
@@ -4355,7 +4418,7 @@ async def test_websocket_compressed_message_size_limit_closes_with_1009(
             )
         ],
         expected_code=1009,
-        config=Config(port=0, websocket_max_message_size=4),
+        config=Config(bind='127.0.0.1:0', websocket_max_message_size=4),
         extensions='permessage-deflate',
     )
 
@@ -4439,7 +4502,9 @@ async def test_h2_websocket_backpressure_preserves_sibling_progress(
         finally:
             released.set()
 
-    async with running_server(app, Config(port=0, lifespan='off')) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server), initial_window_size=0
         )
@@ -4543,7 +4608,7 @@ async def test_h2_websocket_output_is_bounded_by_the_connection_byte_budget(
         else:
             await fill_output(send)
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         _reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server), initial_window_size=0
         )
@@ -4605,7 +4670,7 @@ async def test_websocket_accept_subprotocol_error_is_raised_from_send(
             accepted = True
             await send({'type': 'websocket.close', 'code': 1000})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, headers, _body = await asyncio.wait_for(
             _h2_websocket_handshake(
                 port=server_port(server), path='/ws', subprotocol='chat'
@@ -4652,7 +4717,7 @@ async def test_h2_websocket_denial_body_is_bounded_by_the_connection_byte_budget
             sends_completed += 1
         all_sent.set()
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         _reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server), initial_window_size=0
         )
@@ -4688,7 +4753,9 @@ async def test_multiple_parked_websocket_receives_survive_cancellation() -> None
         observed.extend([await first, later, await receive()])
         await send({'type': 'websocket.close'})
 
-    async with running_server(app, Config(port=0, lifespan='off')) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
         reader, writer, _ = await _http1_open_websocket_stream(
             port=server_port(server), path='/ws'
         )

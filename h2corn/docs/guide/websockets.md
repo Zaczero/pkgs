@@ -4,19 +4,26 @@ description: WebSockets over HTTP/1.1 (RFC 6455) and HTTP/2 (RFC 8441), limits, 
 
 # WebSockets
 
-h2corn serves WebSockets over both [RFC 6455](https://datatracker.ietf.org/doc/html/rfc6455) (HTTP/1.1 `Upgrade`) and [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441) (HTTP/2 extended `CONNECT`). Applications receive the same ASGI `websocket` scope, `receive`, and `send` interface regardless of transport; see [WebSocket scope and messages](../api/websockets.md).
+HTTP/1.1 `Upgrade` ([RFC 6455](https://datatracker.ietf.org/doc/html/rfc6455)) and HTTP/2 extended `CONNECT` ([RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441)) use the same ASGI [WebSocket scope and messages](../api/websockets.md).
+
+## Behind a TLS-terminating proxy
+
+Configure [proxy headers and trusted peers](proxy.md#proxy-headers-and-proxy-protocol) to preserve the public scheme across a cleartext upstream hop. For either handshake, h2corn maps trusted `X-Forwarded-Proto` or `Forwarded` `proto` values as follows:
+
+- `https` or `wss` sets `scheme="wss"` for WebSockets and `scheme="https"` for HTTP.
+- `http` or `ws` sets `scheme="ws"` for WebSockets and `scheme="http"` for HTTP.
 
 ## Disconnects and `send()`
 
-After accepting, an application can use just one direction. Releasing `send` does not stop `receive()`, and releasing `receive` does not close the socket or discard replies. If no reader or pending receive remains, h2corn discards incoming application data but still processes Ping, Pong, and Close. Keeping a reader and falling behind instead applies backpressure.
+After acceptance, releasing `send` leaves `receive()` active. Releasing `receive` leaves the socket open and preserves queued replies. Once no reader or pending receive remains, h2corn discards incoming application data but still processes Ping, Pong, and Close. A slow reader instead applies backpressure.
 
 Once the peer closes or the session ends, `send()` raises [`SendAfterCloseError`][h2corn.SendAfterCloseError] (subclass of `OSError`; see [What `send()` raises](../asgi.md#what-send-raises)). Frameworks such as [Starlette](https://www.starlette.io/) and [FastAPI](https://fastapi.tiangolo.com/) translate this into `WebSocketDisconnect`.
 
-When your application closes an accepted socket, a reader waiting in `receive()` gets `websocket.disconnect` with the local close code and reason after any messages already queued. This lets a sender stop a quiet reader without waiting for a peer reply. It does not confirm delivery.
+A pending `receive()` reports `websocket.disconnect`:
 
-When the application returns, h2corn stops accepting new sends and drains queued replies. If there was no explicit Close, the server closes normally (`1000`). A second accept instead ends the session with `1011`. An independent pending reader observes the same code.
-
-A completed HTTP denial ends the exchange. A waiting reader gets `websocket.disconnect` with code `1005` (no WebSocket close status). If the client disconnects while the app is deciding or waiting to send the next denial chunk, a pending `receive()` can instead report `1006` (abnormal closure). Neither code goes on the wire.
+- **Local close:** after queued messages, the reader gets the application's close code and reason without waiting for a peer reply.
+- **Application return:** h2corn stops accepting sends and drains queued replies. Without an explicit Close, the reader sees `1000` (normal closure). A second accept ends the session with `1011` instead.
+- **HTTP denial:** a completed denial yields `1005` (no WebSocket close status). A client disconnect before the decision or between denial chunks can yield `1006` (abnormal closure). Neither code goes on the wire.
 
 ## Closing handshake
 
@@ -34,9 +41,9 @@ Defaults and flags live in [WebSocket configuration](../configuration.md#websock
 
 If the Pong deadline expires, h2corn aborts the WebSocket. On HTTP/2 it sends `RST_STREAM(CANCEL)` for that stream only. The local status `1006` indicates abnormal closure and is never sent in a Close frame.
 
-On an accepted HTTP/1.1 WebSocket, writing a frame can block the next ping. With both keep-alive settings enabled, h2corn drops the connection if a write or flush stays blocked for the ping interval plus the pong timeout. Each successful partial write starts a fresh window. A large message can take longer than one window as long as it keeps moving. If a frame is already partially written, the server cannot append a Close frame safely.
+On HTTP/1.1, a blocked frame write can delay the next ping. After acceptance, h2corn drops the connection if a write or flush stalls for the ping interval plus the pong timeout. Each partial write restarts the timer, so it limits stalls, not total message time. A partially written frame leaves no safe way to append a Close frame.
 
-Setting either option to `None` disables this write limit. An application timeout on `send()` alone does not release the connection: the server may still have queued bytes to send after the application exits. HTTP/2 has separate [output and flow-control limits](operations.md#slow-http2-readers).
+Setting either option to `None` disables this write limit. Timing out `send()` alone does not release the connection: queued bytes may outlive the application. HTTP/2 has separate [output and flow-control limits](operations.md#slow-http2-readers).
 
 ## Keep WebSockets on HTTP/1.1
 
@@ -46,7 +53,7 @@ If the application requires HTTP/1.1 `Upgrade`, keep HTTP/1.1 enabled and disabl
 h2corn ws:app --no-h2-extended-connect
 ```
 
-By default, h2corn advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL` on HTTP/2. A browser that already loaded a page over HTTP/2 can then try a WebSocket on that connection instead of opening an HTTP/1.1 connection. Rejecting that handshake in the application need not make the browser retry.
+By default, h2corn advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL` on HTTP/2. Browsers can reuse that connection for WebSockets and may not retry over HTTP/1.1 if the application rejects the handshake.
 
 [`--no-h2-extended-connect`](../configuration.md#option-h2_extended_connect) (`Config(h2_extended_connect=False)`) omits the setting and refuses extended `CONNECT` before ASGI dispatch. Ordinary HTTP/2 requests still work. This choice applies to every route, not one WebSocket subprotocol. If a proxy terminates HTTP/2, configure that hop to omit the setting or translate the handshake to HTTP/1.1.
 

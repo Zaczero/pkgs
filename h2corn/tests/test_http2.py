@@ -38,7 +38,7 @@ async def test_http2_response_defaults_apply_to_normal_app_responses() -> None:
         await send({'type': 'http.response.body', 'body': b'ok'})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         date_header=True,
         response_headers=('x-extra: works',),
     )
@@ -84,7 +84,7 @@ async def test_http2_empty_response_content_length(
         })
         await send({'type': 'http.response.body', 'body': b''})
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         response_status, response_headers, body, _trailers = await asyncio.wait_for(
             h2_request_with_headers(port=server_port(server), method=method), timeout=5
         )
@@ -104,7 +104,7 @@ async def test_h2_request_round_trip() -> None:
         })
         await send({'type': 'http.response.body', 'body': b'hello from h2corn'})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server)), timeout=5
@@ -142,7 +142,9 @@ async def test_h2_response_budget_preserves_sibling_progress(chunk_size: int) ->
             })
             body_admitted.put_nowait(index)
 
-    async with running_server(app, Config(port=0, lifespan='off')) as server:
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server), initial_window_size=0
         )
@@ -213,7 +215,7 @@ async def test_application_failure_aborts_terminal_body_waiting_for_peer_credit(
             raise RuntimeError('failure after terminal admission')
 
     async with running_server(
-        app, Config(port=0, lifespan='off', timeout_h2_response_stall=None)
+        app, Config(bind='127.0.0.1:0', lifespan='off', timeout_h2_response_stall=None)
     ) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server), initial_window_size=0
@@ -291,7 +293,7 @@ async def test_empty_body_request_gets_empty_state_and_terminal_receive_event() 
         second = await receive()
         received.extend((first, second))
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server)), timeout=5
@@ -314,7 +316,7 @@ async def test_fastapi_request_state_defaults_without_scope_state() -> None:
         request.state.message = 'ready'
         return PlainTextResponse(request.state.message)
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(fastapi_app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server), path='/state'),
@@ -336,7 +338,7 @@ async def test_http_scope_advertises_pathsend_extension() -> None:
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server)), timeout=5
@@ -366,7 +368,7 @@ async def test_http_scope_advertises_trailer_extension_when_request_accepts_it()
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(
@@ -407,7 +409,7 @@ async def test_fastapi_lifespan_state_is_visible_to_requests() -> None:
     async def message(request: Request) -> PlainTextResponse:
         return PlainTextResponse(request.app.state.message)
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(fastapi_app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server), path='/message'),
@@ -456,7 +458,7 @@ async def test_each_debug_loop_has_transactional_lifespan_and_isolated_state(
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': body})
 
-    config = Config(port=0, loop_threads=4, lifespan='on', access_log=False)
+    config = Config(bind='127.0.0.1:0', loop_threads=4, lifespan='on', access_log=False)
     async with running_server(app, config) as server:
         bodies = []
         for _ in range(8):
@@ -505,7 +507,7 @@ async def test_secondary_lifespan_startups_run_concurrently() -> None:
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(port=0, loop_threads=4, lifespan='on', access_log=False)
+    config = Config(bind='127.0.0.1:0', loop_threads=4, lifespan='on', access_log=False)
     async with running_server(app, config) as server:
         status, _ = await h2_request(port=server_port(server))
         assert status == 204
@@ -553,7 +555,7 @@ async def test_secondary_lifespan_failure_rolls_back_started_loops() -> None:
 
     server = Server(
         app,
-        Config(port=0, loop_threads=4, lifespan='on', access_log=False),
+        Config(bind='127.0.0.1:0', loop_threads=4, lifespan='on', access_log=False),
     )
     with pytest.raises(RuntimeError, match='lifespan startup failed: secondary'):
         await server.serve()
@@ -639,7 +641,7 @@ async def test_secondary_lifespan_failure_awaits_cancelled_startup_cleanup() -> 
     server = Server(
         app,
         Config(
-            port=0,
+            bind='127.0.0.1:0',
             loop_threads=5,
             lifespan='on',
             timeout_lifespan_startup=startup_timeout,
@@ -696,7 +698,7 @@ async def test_secondary_startup_retains_its_loop_until_cancelled_task_settles()
     server = Server(
         app,
         Config(
-            port=0,
+            bind='127.0.0.1:0',
             loop_threads=2,
             lifespan='on',
             timeout_lifespan_startup=0.05,
@@ -739,7 +741,7 @@ async def test_uvloop_secondary_factory_mismatch_fails_transactionally(
 
     server = Server(
         app,
-        Config(port=0, loop_threads=2, lifespan='on', access_log=False),
+        Config(bind='127.0.0.1:0', loop_threads=2, lifespan='on', access_log=False),
     )
     with pytest.raises(
         RuntimeError,
@@ -757,7 +759,7 @@ async def test_fastapi_request_headers_work_with_tuple_backed_scope_headers() ->
     async def header(request: Request) -> PlainTextResponse:
         return PlainTextResponse(request.headers['x-demo'])
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(fastapi_app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(
@@ -782,7 +784,7 @@ async def test_scope_headers_support_repeated_iteration_and_synthesized_host() -
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': payload})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         port = server_port(server)
         status, body = await asyncio.wait_for(
@@ -810,7 +812,7 @@ async def test_lifespan_startup_failure_is_reported() -> None:
         return FailingLifespan()
 
     fastapi_app = FastAPI(lifespan=lifespan)
-    server = Server(fastapi_app, Config(port=0, access_log=False))
+    server = Server(fastapi_app, Config(bind='127.0.0.1:0', access_log=False))
 
     with pytest.raises(RuntimeError, match='boom'):
         await server.serve()
@@ -820,7 +822,7 @@ async def test_h2_header_list_limit_returns_431() -> None:
     async def app(scope, receive, send):
         raise AssertionError('header list limit should reject before the app runs')
 
-    config = Config(port=0, h2_max_header_list_size=8)
+    config = Config(bind='127.0.0.1:0', h2_max_header_list_size=8)
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(
@@ -838,7 +840,7 @@ async def test_h2_header_list_limit_counts_rfc_overhead() -> None:
     async def app(scope, receive, send):
         raise AssertionError('header list limit should reject before the app runs')
 
-    config = Config(port=0, h2_max_header_list_size=90)
+    config = Config(bind='127.0.0.1:0', h2_max_header_list_size=90)
     extra_headers = [(f'x{i}'.encode(), b'1') for i in range(10)]
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
@@ -859,7 +861,7 @@ async def test_h2_content_length_limit_returns_413() -> None:
             'request body size limit should reject before the app runs'
         )
 
-    config = Config(port=0, limit_request_body_size=4)
+    config = Config(bind='127.0.0.1:0', limit_request_body_size=4)
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(
@@ -885,7 +887,7 @@ async def test_h2_enabled_native_grpc_exceeds_global_body_cap() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': body})
 
-    config = Config(port=0, grpc=True, limit_request_body_size=4)
+    config = Config(bind='127.0.0.1:0', grpc=True, limit_request_body_size=4)
     async with running_server(app, config) as server:
         grpc_status, grpc_body = await h2_request(
             port=server_port(server),
@@ -927,7 +929,7 @@ async def test_h2_connect_and_grpc_web_keep_the_global_body_cap(
     async def app(scope, receive, send):
         raise AssertionError('oversized request should be rejected before the app')
 
-    config = Config(port=0, grpc=grpc_enabled, limit_request_body_size=4)
+    config = Config(bind='127.0.0.1:0', grpc=grpc_enabled, limit_request_body_size=4)
     async with running_server(app, config) as server:
         status, body = await h2_request(
             port=server_port(server),
@@ -954,7 +956,7 @@ async def test_h2_request_policy_allows_content_length_and_streaming_uploads() -
         await send({'type': 'http.response.body', 'body': body})
 
     config = Config(
-        port=0,
+        bind='127.0.0.1:0',
         limit_request_body_size=4,
         request_policies=(
             RequestPolicy(
@@ -1005,7 +1007,7 @@ async def test_request_body_can_be_consumed() -> None:
         })
         await send({'type': 'http.response.body', 'body': body})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server), method='POST', body=b'payload'),
@@ -1026,7 +1028,7 @@ async def test_request_body_can_be_consumed_across_multiple_data_frames() -> Non
         })
         await send({'type': 'http.response.body', 'body': body})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -1078,7 +1080,7 @@ async def test_request_body_can_be_consumed_across_delayed_small_data_frames() -
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': bytes(body)})
 
-    config = Config(port=0, lifespan='off')
+    config = Config(bind='127.0.0.1:0', lifespan='off')
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -1129,7 +1131,7 @@ async def test_request_body_can_be_consumed_with_empty_h2_data_frames() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': body})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server)
@@ -1179,7 +1181,7 @@ async def test_h2_streaming_response_small_chunks_arrive_in_order() -> None:
             await asyncio.sleep(0.01)
         await send({'type': 'http.response.body', 'body': b'd'})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server)), timeout=5
@@ -1217,7 +1219,7 @@ async def test_response_trailers_are_sent_when_request_accepts_them() -> None:
             'headers': [(b'x-finished', b'yes')],
         })
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, _, body, trailers = await asyncio.wait_for(
             h2_request_with_headers(
@@ -1256,7 +1258,7 @@ async def test_response_trailers_require_request_te_trailers() -> None:
             'trailers': True,
         })
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server)), timeout=5
@@ -1290,7 +1292,7 @@ async def test_http_response_pathsend_streams_file(tmp_path: Path) -> None:
         })
         await send({'type': 'http.response.pathsend', 'path': str(file_path)})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server)), timeout=5
@@ -1317,7 +1319,7 @@ async def test_http_response_pathsend_synthesizes_content_length_when_missing(
         })
         await send({'type': 'http.response.pathsend', 'path': str(file_path)})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, headers, body, _trailers = await asyncio.wait_for(
             h2_request_with_headers(port=server_port(server)),
@@ -1347,7 +1349,7 @@ async def test_http_response_pathsend_replaces_wrong_content_length(
         })
         await send({'type': 'http.response.pathsend', 'path': str(file_path)})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, headers, body, _trailers = await asyncio.wait_for(
             h2_request_with_headers(port=server_port(server)),
@@ -1385,7 +1387,7 @@ async def test_http_response_pathsend_rejects_non_regular_files(
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.pathsend', 'path': str(target)})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     try:
         async with running_server(app, config) as server:
             port = server_port(server)
@@ -1443,7 +1445,7 @@ async def test_http_response_pathsend_fifo_16_returns_to_baseline(
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.pathsend', 'path': str(target)})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         port = server_port(server)
         # Warm the process so baseline includes runtime/worker threads.
@@ -1504,7 +1506,7 @@ async def test_http_response_pathsend_follows_symlink_to_regular_file(
         })
         await send({'type': 'http.response.pathsend', 'path': str(link)})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, headers, body, _trailers = await asyncio.wait_for(
             h2_request_with_headers(port=server_port(server)),
@@ -1532,7 +1534,7 @@ async def test_http_response_pathsend_streams_large_file(tmp_path: Path) -> None
         })
         await send({'type': 'http.response.pathsend', 'path': str(file_path)})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server)), timeout=5
@@ -1563,7 +1565,7 @@ async def test_http_response_pathsend_sendfile_tier_delivers_byte_identical(
         })
         await send({'type': 'http.response.pathsend', 'path': str(file_path)})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server)), timeout=10
@@ -1585,7 +1587,7 @@ async def test_h2_head_pathsend_synthesizes_content_length_and_keeps_empty_body(
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.pathsend', 'path': str(file_path)})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, headers, body, _trailers = await asyncio.wait_for(
             h2_request_with_headers(port=server_port(server), method='HEAD'),
@@ -1629,7 +1631,7 @@ async def test_h2_suppressed_pathsend_discards_declared_trailers(
             'headers': [(b'x-finished', b'yes')],
         })
 
-    async with running_server(app, Config(port=0)) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, _, body, trailers = await asyncio.wait_for(
             h2_request_with_headers(
                 port=server_port(server),
@@ -1672,7 +1674,7 @@ async def test_http_response_pathsend_can_be_followed_by_trailers(
             'headers': [(b'x-finished', b'yes')],
         })
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, headers, body, trailers = await asyncio.wait_for(
             h2_request_with_headers(
@@ -1708,7 +1710,7 @@ async def test_starlette_file_response_uses_pathsend(tmp_path: Path) -> None:
     async def download() -> FileResponse:
         return FileResponse(file_path)
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(fastapi_app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server), path='/download'),
@@ -1735,7 +1737,7 @@ async def test_starlette_file_response_accepts_relative_pathsend(
     async def download() -> FileResponse:
         return FileResponse(relative_path)
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(fastapi_app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server), path='/download'),
@@ -1756,7 +1758,7 @@ async def test_starlette_head_file_response_keeps_empty_body(tmp_path: Path) -> 
     async def head_download() -> FileResponse:
         return FileResponse(file_path)
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(fastapi_app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server), path='/download', method='HEAD'),
@@ -1772,7 +1774,7 @@ async def test_h2_head_response_suppresses_app_body() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'hello'})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server), method='HEAD'),
@@ -1789,7 +1791,7 @@ async def test_h2_no_body_unary_request_can_complete_inline() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'inline'})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server)), timeout=5
@@ -1806,7 +1808,7 @@ async def test_h2_no_body_request_falls_back_after_initial_await() -> None:
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         await send({'type': 'http.response.body', 'body': b'await-before-start'})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server)), timeout=5
@@ -1823,7 +1825,7 @@ async def test_h2_no_body_request_preserves_buffered_start_when_falling_back() -
         await asyncio.sleep(0)
         await send({'type': 'http.response.body', 'body': b'await-after-start'})
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, body = await asyncio.wait_for(
             h2_request(port=server_port(server)), timeout=5
@@ -1856,7 +1858,7 @@ async def test_h2_disconnect_on_aborted_upload() -> None:
         except Exception as e:
             events.append(f'error: {e}')
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         _reader, writer, conn, auth = await open_h2_connection(port=server_port(server))
         stream_id = conn.get_next_available_stream_id()
@@ -1898,7 +1900,7 @@ async def test_h2_synchronous_app_failure_returns_500() -> None:
 
         return lifespan()
 
-    config = Config(port=0)
+    config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         status, _body = await asyncio.wait_for(
             h2_request(port=server_port(server), method='GET'),

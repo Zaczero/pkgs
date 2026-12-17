@@ -4,8 +4,6 @@ description: Supported Python runtimes, wheel coverage, public API boundary, and
 
 # Compatibility
 
-Check which Python runtimes and platforms can install h2corn from a wheel.
-
 ## Python and wheels
 
 | Distribution | Coverage |
@@ -21,7 +19,7 @@ sockets require POSIX; Windows runs one worker in-process. See [Installation](..
 
 ## Versioning and public surface {#release-policy}
 
-Public APIs are the symbols exported in `h2corn.__all__` and `h2corn.types.__all__`, CLI flags, `H2CORN_*` environment variables, TOML keys, and documented JSON log event/field names. Modules and attributes prefixed with `_` (such as `h2corn._*`) are private and may change in any release.
+The public API covers symbols in `h2corn.__all__` and `h2corn.types.__all__`, CLI flags, `H2CORN_*` environment variables, TOML keys, and documented JSON log event and field names. Modules and attributes starting with `_` are private and may change in any release.
 
 - Patch releases preserve documented behavior except for bug and security fixes.
 - Minor releases may add APIs and options.

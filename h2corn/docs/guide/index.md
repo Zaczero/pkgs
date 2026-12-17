@@ -4,7 +4,7 @@ description: Deploy an ASGI application, manage workers and shutdown, use WebSoc
 
 # User guide
 
-Deploy and operate h2corn with these guides. For exact options and contracts, see
+Reference:
 [Configuration](../configuration.md), [ASGI surface](../asgi.md), and the [Python API](../api/index.md).
 
 ## Deploy an application

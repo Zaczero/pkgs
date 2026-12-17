@@ -13,7 +13,9 @@ from typing import Any, Literal, NotRequired, Protocol, TypedDict
 #: Client certificate verification mode for direct TLS.
 ClientCertMode = Literal['none', 'optional', 'required']
 #: Forwarded header field selector for `Config.forwarded_fields`.
-ForwardedField = Literal['for', 'proto', 'host', 'port', 'prefix', 'forwarded']
+ForwardedField = Literal[
+    'for', 'proto', 'host', 'port', 'prefix', 'stripped-prefix', 'forwarded'
+]
 #: ASGI lifespan handling mode for `Config.lifespan`.
 LifespanMode = Literal['auto', 'on', 'off']
 #: Diagnostic and access-log encoding for `Config.log_format`.
@@ -44,14 +46,12 @@ class TLSExtension(TypedDict):
     ASGI TLS extension 0.2 (`spec_version` is omitted), under
     `scope["extensions"]["tls"]`.
 
-    Present only on connections h2corn terminated itself; a connection
-    arriving through a TLS-terminating proxy has no `tls` key at all.
-    Each scope has its own dict; its immutable values are shared on the
-    connection. Edits to the dict do not affect other scopes.
+    Present only when h2corn terminates TLS. Each scope has its own dict,
+    so edits are local even though immutable values share storage.
 
-    `client_cert_chain` holds the certificates the peer presented, in PEM,
-    leaf first — empty unless `client_cert_mode` asked for one. When the chain is
-    nonempty, `client_cert_name` is the leaf subject as an RFC 4514 string.
+    `client_cert_chain` lists the peer's PEM certificates, leaf first.
+    It is empty unless `client_cert_mode` requests a certificate. For a
+    nonempty chain, `client_cert_name` is the RFC 4514 leaf subject.
     `client_cert_error` is always `None`: a certificate that fails verification
     fails the handshake and never reaches an application.
     """
@@ -67,9 +67,9 @@ class TLSExtension(TypedDict):
 class DrainExtension(TypedDict):
     """Graceful drain notification for this event loop and lifespan.
 
-    Call `wait()` on the owning loop and await the result. It returns `None`
-    once notified, including for later calls. Canceling one wait leaves the
-    others intact. Awaiting on a different loop raises `RuntimeError`.
+    Await `wait()` on the owning loop. Once draining starts and the loop
+    receives notice, current and future waits return `None`. Canceling one
+    wait leaves others intact. Awaiting on another loop raises `RuntimeError`.
     Notification is best effort, not a shutdown barrier.
     """
 
@@ -79,11 +79,10 @@ class DrainExtension(TypedDict):
 class WebSocketUTF8Extension(TypedDict):
     """Version 1 of `h2corn.websocket.utf8`, advertised only on WebSocket scopes.
 
-    Check that `version` is an int with value 1, then compare the exact type
-    of the callback you received to the dedicated type for that direction.
-    For example, use `type(receive) is cap['receive_type']` before calling
-    `receive.utf8()`. If middleware replaced that callback, use it normally
-    instead; this metadata does not expose a way around middleware.
+    Require `type(version) is int` and `version == 1`. Check each callback
+    independently: `type(receive) is cap['receive_type']` for `receive.utf8()`
+    and `type(send) is cap['send_type']` for sending UTF-8 events. If middleware
+    wraps either callback, use standard ASGI for that direction.
     """
 
     version: Literal[1]
@@ -92,7 +91,7 @@ class WebSocketUTF8Extension(TypedDict):
 
 
 class StaticExtension(TypedDict):
-    """Registration capability. Compare `app_id` to `id(app)` before sending."""
+    """Register constant GET responses only if `app_id` matches `id(app)`."""
 
     version: Literal[1]
     app_id: int
@@ -110,7 +109,7 @@ StaticResponseEntry = (
 
 
 class LifespanHTTPStatic(TypedDict):
-    """Offer (raw path, header tuple, body) triples for constant identity GETs.
+    """Register `(raw_path, headers, body)` triples for constant identity GET responses.
 
     A fourth item restricts the response to a nonempty tuple of advertised
     `accept_encoding` values, or `None` for absence if `accept_encoding_absent`
@@ -132,7 +131,8 @@ class LifespanHTTPStatic(TypedDict):
 HTTPExtensions = TypedDict(
     'HTTPExtensions',
     {
-        'h2corn.http.bytespan': NotRequired[ExtensionParameters],
+        # A shared mappingproxy, not a mutable TypedDict.
+        'h2corn.http.bytespan': NotRequired[Mapping[Literal['version'], Literal[1]]],
         'http.response.pathsend': ExtensionParameters,
         # Unix only: the descriptor handling it needs has no Windows
         # equivalent, so the key is absent there rather than advertising a
@@ -185,7 +185,7 @@ ASGIVersions = ConnectionASGIVersions | LifespanASGIVersions
 
 
 class HTTPScope(TypedDict):
-    """An HTTP request scope in [`Scope`][h2corn.types.Scope]."""
+    """[`Scope`][h2corn.types.Scope]: One HTTP request, not the entire connection."""
 
     type: Literal['http']
     asgi: ConnectionASGIVersions
@@ -204,7 +204,7 @@ class HTTPScope(TypedDict):
 
 
 class WebSocketScope(TypedDict):
-    """A WebSocket scope in [`Scope`][h2corn.types.Scope]."""
+    """[`Scope`][h2corn.types.Scope]: One WebSocket session, from handshake through disconnect."""
 
     type: Literal['websocket']
     asgi: ConnectionASGIVersions
@@ -223,7 +223,7 @@ class WebSocketScope(TypedDict):
 
 
 class LifespanScope(TypedDict):
-    """A lifespan scope in [`Scope`][h2corn.types.Scope]."""
+    """[`Scope`][h2corn.types.Scope]: Startup, shared state, and shutdown for one event loop."""
 
     type: Literal['lifespan']
     asgi: LifespanASGIVersions
@@ -238,7 +238,7 @@ Scope = HTTPScope | WebSocketScope | LifespanScope
 
 
 class HTTPRequest(TypedDict):
-    """An HTTP request event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
+    """[`ReceiveMessage`][h2corn.types.ReceiveMessage]: One request body chunk. A missing or false `more_body` marks the last chunk."""
 
     type: Literal['http.request']
     body: NotRequired[bytes]
@@ -246,19 +246,19 @@ class HTTPRequest(TypedDict):
 
 
 class HTTPDisconnect(TypedDict):
-    """An HTTP disconnect event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
+    """[`ReceiveMessage`][h2corn.types.ReceiveMessage]: The client disconnected or the response ended. This does not confirm delivery."""
 
     type: Literal['http.disconnect']
 
 
 class WebSocketConnect(TypedDict):
-    """A WebSocket connect event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
+    """[`ReceiveMessage`][h2corn.types.ReceiveMessage]: Handshake request. Accept, close, or send an HTTP denial."""
 
     type: Literal['websocket.connect']
 
 
 class WebSocketReceiveBytes(TypedDict):
-    """A binary WebSocket event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
+    """[`ReceiveMessage`][h2corn.types.ReceiveMessage]: Incoming binary message with `text` absent or `None`."""
 
     type: Literal['websocket.receive']
     bytes: bytes
@@ -266,7 +266,7 @@ class WebSocketReceiveBytes(TypedDict):
 
 
 class WebSocketReceiveText(TypedDict):
-    """A text WebSocket event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
+    """[`ReceiveMessage`][h2corn.types.ReceiveMessage]: Incoming text message with `bytes` absent or `None`."""
 
     type: Literal['websocket.receive']
     text: str
@@ -274,7 +274,7 @@ class WebSocketReceiveText(TypedDict):
 
 
 class WebSocketDisconnect(TypedDict):
-    """A WebSocket disconnect event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
+    """[`ReceiveMessage`][h2corn.types.ReceiveMessage]: End of the session, with a close code and optional reason."""
 
     type: Literal['websocket.disconnect']
     code: int
@@ -320,13 +320,13 @@ class WebSocketReceiveWithUTF8(Protocol):
 
 
 class LifespanStartup(TypedDict):
-    """A lifespan startup event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
+    """[`ReceiveMessage`][h2corn.types.ReceiveMessage]: Initialize resources for this event loop before accepting requests."""
 
     type: Literal['lifespan.startup']
 
 
 class LifespanShutdown(TypedDict):
-    """A lifespan shutdown event in [`ReceiveMessage`][h2corn.types.ReceiveMessage]."""
+    """[`ReceiveMessage`][h2corn.types.ReceiveMessage]: Release resources after request draining."""
 
     type: Literal['lifespan.shutdown']
 
@@ -345,7 +345,7 @@ ReceiveMessage = (
 
 
 class HTTPResponseStart(TypedDict):
-    """An HTTP response-start event in [`SendMessage`][h2corn.types.SendMessage]."""
+    """[`SendMessage`][h2corn.types.SendMessage]: Status and headers. Set `trailers=True` to send trailers after the body."""
 
     type: Literal['http.response.start']
     status: int
@@ -354,7 +354,7 @@ class HTTPResponseStart(TypedDict):
 
 
 class HTTPResponseBody(TypedDict):
-    """An HTTP response-body event in [`SendMessage`][h2corn.types.SendMessage]."""
+    """[`SendMessage`][h2corn.types.SendMessage]: Send a body chunk. Set `more_body=True` unless this is the last chunk."""
 
     type: Literal['http.response.body']
     body: NotRequired[bytes]
@@ -364,8 +364,9 @@ class HTTPResponseBody(TypedDict):
 class HTTPResponseByteSpan(TypedDict):
     """One body segment backed by immutable bytes (`h2corn.http.bytespan` v1).
 
-    Send exactly `count` bytes starting at `offset`. The whole owner is
-    retained and charged against the queue budget, even for a short segment.
+    Send exactly `count` bytes starting at `offset`. Each nonempty span
+    retains the entire `bytes` object and counts its full size against the
+    queue budget.
     Set `more_body` for another segment, file or ordinary body event.
     """
 
@@ -377,7 +378,7 @@ class HTTPResponseByteSpan(TypedDict):
 
 
 class HTTPResponseTrailers(TypedDict):
-    """An HTTP response-trailers event in [`SendMessage`][h2corn.types.SendMessage]."""
+    """[`SendMessage`][h2corn.types.SendMessage]: Send the promised trailers after the final body chunk."""
 
     type: Literal['http.response.trailers']
     headers: Headers
@@ -385,16 +386,13 @@ class HTTPResponseTrailers(TypedDict):
 
 
 class SupportsFileno(Protocol):
-    """Structural protocol for file-descriptor objects.
-
-    At runtime, the descriptor must name a readable regular file.
-    """
+    """An object whose `fileno()` must refer to a readable regular file at runtime."""
 
     def fileno(self) -> int: ...
 
 
 class HTTPResponsePathsend(TypedDict):
-    """An HTTP path-send event in [`SendMessage`][h2corn.types.SendMessage]."""
+    """[`SendMessage`][h2corn.types.SendMessage]: Send the entire file as the response body. Do not mix with body chunks."""
 
     type: Literal['http.response.pathsend']
     path: str
@@ -403,12 +401,13 @@ class HTTPResponsePathsend(TypedDict):
 class HTTPResponseZeroCopySend(TypedDict):
     """A response body segment in [`SendMessage`][h2corn.types.SendMessage], read straight from an open file.
 
-    Sent after `http.response.start`, as many times as wanted, and freely
-    interleaved with `http.response.body`. `offset` defaults to the
-    descriptor's current position and `count` to the rest of the file.
+    After `http.response.start`, interleave file segments with ordinary
+    `http.response.body` chunks. Set `more_body=True` to continue. By default,
+    `offset` is the descriptor's current position and `count` covers the rest
+    of the file.
 
-    The descriptor stays yours: this server duplicates it and closes only the
-    duplicate, so closing it as soon as `send()` returns is safe.
+    h2corn duplicates the descriptor and closes only its copy. You can close
+    yours as soon as `send()` returns.
     """
 
     type: Literal['http.response.zerocopysend']
@@ -432,7 +431,7 @@ class HTTPResponseEarlyHint(TypedDict):
 
 
 class WebSocketAccept(TypedDict):
-    """A WebSocket accept event in [`SendMessage`][h2corn.types.SendMessage]."""
+    """[`SendMessage`][h2corn.types.SendMessage]: Complete the handshake. Any selected subprotocol must come from the client's offer."""
 
     type: Literal['websocket.accept']
     subprotocol: NotRequired[str | None]
@@ -440,7 +439,7 @@ class WebSocketAccept(TypedDict):
 
 
 class WebSocketSendBytes(TypedDict):
-    """A binary WebSocket event in [`SendMessage`][h2corn.types.SendMessage]."""
+    """[`SendMessage`][h2corn.types.SendMessage]: Outgoing binary message with `text` absent or `None`."""
 
     type: Literal['websocket.send']
     bytes: bytes
@@ -448,7 +447,7 @@ class WebSocketSendBytes(TypedDict):
 
 
 class WebSocketSendText(TypedDict):
-    """A text WebSocket event in [`SendMessage`][h2corn.types.SendMessage]."""
+    """[`SendMessage`][h2corn.types.SendMessage]: Outgoing text message with `bytes` absent or `None`."""
 
     type: Literal['websocket.send']
     text: str
@@ -456,7 +455,7 @@ class WebSocketSendText(TypedDict):
 
 
 class WebSocketClose(TypedDict):
-    """A WebSocket close event in [`SendMessage`][h2corn.types.SendMessage]."""
+    """[`SendMessage`][h2corn.types.SendMessage]: Reject a pending handshake or close an accepted session."""
 
     type: Literal['websocket.close']
     code: NotRequired[int]
@@ -464,7 +463,7 @@ class WebSocketClose(TypedDict):
 
 
 class WebSocketHTTPResponseStart(TypedDict):
-    """A WebSocket HTTP response-start event in [`SendMessage`][h2corn.types.SendMessage]."""
+    """[`SendMessage`][h2corn.types.SendMessage]: Start an HTTP denial instead of accepting the WebSocket."""
 
     type: Literal['websocket.http.response.start']
     status: int
@@ -472,7 +471,7 @@ class WebSocketHTTPResponseStart(TypedDict):
 
 
 class WebSocketHTTPResponseBody(TypedDict):
-    """A WebSocket HTTP response-body event in [`SendMessage`][h2corn.types.SendMessage]."""
+    """[`SendMessage`][h2corn.types.SendMessage]: Send an HTTP denial body chunk. Set `more_body=True` if more follow."""
 
     type: Literal['websocket.http.response.body']
     body: NotRequired[bytes]
@@ -480,26 +479,26 @@ class WebSocketHTTPResponseBody(TypedDict):
 
 
 class LifespanStartupComplete(TypedDict):
-    """A lifespan startup-complete event in [`SendMessage`][h2corn.types.SendMessage]."""
+    """[`SendMessage`][h2corn.types.SendMessage]: Signal that this event loop is ready for requests."""
 
     type: Literal['lifespan.startup.complete']
 
 
 class LifespanStartupFailed(TypedDict):
-    """A lifespan startup-failed event in [`SendMessage`][h2corn.types.SendMessage]."""
+    """[`SendMessage`][h2corn.types.SendMessage]: Abort startup with an optional diagnostic."""
 
     type: Literal['lifespan.startup.failed']
     message: NotRequired[str]
 
 
 class LifespanShutdownComplete(TypedDict):
-    """A lifespan shutdown-complete event in [`SendMessage`][h2corn.types.SendMessage]."""
+    """[`SendMessage`][h2corn.types.SendMessage]: Signal that cleanup on this event loop has finished."""
 
     type: Literal['lifespan.shutdown.complete']
 
 
 class LifespanShutdownFailed(TypedDict):
-    """A lifespan shutdown-failed event in [`SendMessage`][h2corn.types.SendMessage]."""
+    """[`SendMessage`][h2corn.types.SendMessage]: Report a shutdown failure with an optional diagnostic."""
 
     type: Literal['lifespan.shutdown.failed']
     message: NotRequired[str]
@@ -551,9 +550,9 @@ FrameworkASGIApp = Callable[
     ],
     Awaitable[None],
 ]
-#: Any ASGI 3 application accepted by [`serve`][h2corn.serve] and [`Server`][h2corn.Server].
+#: Any ASGI 3 application accepted by [`run`][h2corn.run] and [`Server`][h2corn.Server].
 Application = ASGIApp | FrameworkASGIApp
-#: Synchronous zero-argument constructor used with `factory=True`. Called once
+#: Synchronous zero-argument constructor passed as `factory=`. Called once
 #: on each running request loop per generation; async resources belong in lifespan.
 ApplicationFactory = Callable[[], Application]
 
