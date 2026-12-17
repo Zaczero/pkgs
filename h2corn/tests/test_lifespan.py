@@ -543,22 +543,22 @@ async def test_lifespan_rejection_before_returning_an_awaitable() -> None:
 
 
 async def test_wrapper_can_return_a_task_that_already_reported_failure() -> None:
-    def wrapper(_scope, _receive, send):
-        return asyncio.create_task(
-            send({'type': 'lifespan.startup.failed', 'message': 'early'})
-        )
-
     eager = getattr(asyncio, 'eager_task_factory', None)
     if eager is None:
         pytest.skip('eager tasks require Python 3.12 or newer')
-    loop = asyncio.get_running_loop()
-    previous = loop.get_task_factory()
-    loop.set_task_factory(eager)
-    try:
-        with pytest.raises(LifespanStartupError, match='early'):
-            await _run_lifespan(wrapper, mode='auto')
-    finally:
-        loop.set_task_factory(previous)
+
+    def wrapper(_scope, _receive, send):
+        # Call the factory directly: uvloop passes eager_start=None, which
+        # Python 3.13's eager factory rejects before send() can run.
+        task = eager(
+            asyncio.get_running_loop(),
+            send({'type': 'lifespan.startup.failed', 'message': 'early'}),
+        )
+        task.result()  # The reply must already have been sent before we return.
+        return task
+
+    with pytest.raises(LifespanStartupError, match='early'):
+        await _run_lifespan(wrapper, mode='auto')
 
 
 async def test_drain_wait_is_latched_and_local_to_one_serving_generation() -> None:
