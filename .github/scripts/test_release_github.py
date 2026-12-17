@@ -15,6 +15,10 @@ TAG = 'githead/2.0.3'
 BASE = 'repos/example/pkgs/releases'
 WHEEL = 'githead-2.0.3-py3-none-any.whl'
 SOURCE = 'githead-2.0.3.tar.gz'
+BODY = (
+    '## Changelog\n\n'
+    f'- Fixed [setup](https://github.com/example/pkgs/blob/{SHA}/README.md).'
+)
 
 
 class GitHub:
@@ -92,7 +96,6 @@ def github(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GitHub:
     monkeypatch.setenv('GITHUB_REF', 'refs/tags/' + TAG)
     monkeypatch.setenv('GITHUB_SHA', SHA)
     monkeypatch.setenv('GITHUB_REPOSITORY', 'example/pkgs')
-    monkeypatch.setenv('PYPI', 'true')
     monkeypatch.setenv('GITHUB_OUTPUT', 'output')
     monkeypatch.chdir(tmp_path)
     Path('CHANGELOG.md').write_text(
@@ -134,9 +137,7 @@ def test_resume_only_missing(
         run('publish', monkeypatch)
     assert github.writes == ['create', gh.CHECKSUMS, WHEEL, SOURCE, 'publish']
     assert github.release['name'] == 'githead 2.0.3'
-    body = github.release['body']
-    assert f'blob/{SHA}/README.md' in body and 'Older note' not in body
-    assert f'pypi.org/project/{TAG}/' in body
+    assert github.release['body'] == BODY
 
 
 @pytest.mark.parametrize(
@@ -179,7 +180,7 @@ def test_changed_after_prepare(github: GitHub, monkeypatch: pytest.MonkeyPatch) 
 
 def test_standalone_release(github: GitHub, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('GITHUB_REF', 'refs/tags/githead-2.0.3')
-    assert 'PyPI' not in gh.Release.current().metadata(pypi=False)['body']
+    assert gh.Release.current().metadata()['body'] == BODY
     monkeypatch.setenv('GITHUB_REF', 'refs/heads/githead-2.0.3')
     with pytest.raises(ValueError, match='release tag'):
         gh.Release.current()
@@ -199,7 +200,7 @@ def test_archive_only_after_successful_publish() -> None:
     assert archive['steps'][:2] == pypi['steps'][:2]
     assert not archive['steps'][1]['with'].get('merge-multiple')
     assert archive['steps'][-2]['run'].endswith('release_pypi.py verify')
-    assert archive['steps'][-1]['uses'] == './.github/actions/github-release'
+    assert archive['steps'][-1] == {'uses': './.github/actions/github-release'}
     prepare, attest, publish = yaml.safe_load(
         (root / 'actions/github-release/action.yaml').read_text()
     )['runs']['steps']

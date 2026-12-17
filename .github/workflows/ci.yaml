@@ -335,5 +335,3 @@ jobs:
         run: python3 .github/scripts/release_pypi.py verify
 
       - uses: ./.github/actions/github-release # zizmor: ignore[self-repository] -- same revision
-        with:
-          pypi: 'true'

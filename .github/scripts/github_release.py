@@ -77,21 +77,12 @@ class Release:
         if commit != self.sha:
             raise ValueError(f'{self.tag} now points to {commit}, not {self.sha}')
 
-    def metadata(self, *, pypi: bool) -> dict[str, str]:
+    def metadata(self) -> dict[str, str]:
         notes = release_notes(self.package, self.version, self.repository, self.sha)
-        tree = f'https://github.com/{self.repository}'
-        links = [
-            f'[Source]({tree}/tree/{self.sha})',
-            f'[Verify downloads]({tree}/blob/{self.sha}/.github/CONTRIBUTING.md#verify-downloads)',
-        ]
-        if pypi:
-            links.insert(
-                0, f'[PyPI](https://pypi.org/project/{self.package}/{self.version}/)'
-            )
         return {
             'tag_name': self.tag,
             'name': f'{self.package} {self.version}',
-            'body': notes + '\n\n---\n\n' + ' · '.join(links),
+            'body': f'## Changelog\n\n{notes}',
         }
 
     def lookup(self) -> int | None:
@@ -235,7 +226,7 @@ def main() -> None:
     parser.add_argument('command', choices=('prepare', 'publish'))
     args = parser.parse_args()
     release = Release.current()
-    metadata = release.metadata(pypi=os.environ.get('PYPI') == 'true')
+    metadata = release.metadata()
     directory = Path('dist')
     files = inventory(directory)
     manifest = directory / CHECKSUMS

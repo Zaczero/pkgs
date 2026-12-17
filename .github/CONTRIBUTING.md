@@ -22,6 +22,8 @@ Use short bullets. Lead with breaking changes and what to do. Describe the
 affected behavior, not the implementation: “Fixed a `pip` error when unpacking
 source distributions.” Leave internal details out of the public notes.
 Combine related commits and name the workload and comparison for measured gains.
+GitHub uses the package and version as the release title and adds `## Changelog`
+above the entry. Start with the bullets; don't repeat the heading or add a footer.
 
 Check the entry locally with `python3 .github/scripts/package_version.py check-changelog PACKAGE VERSION`.
 CI checks the package links, version order and nonempty notes. The release
