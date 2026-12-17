@@ -13,6 +13,7 @@ from tests._support import (
     assert_serve_reusable,
     gil_is_disabled,
     http1_request,
+    read_http1_response,
     running_server,
     server_port,
 )
@@ -58,16 +59,25 @@ async def _instrumented_serve() -> None:
     await assert_serve_reusable(server)
 
 
-def test_scheduling_hooks_can_inspect_the_serving_generation() -> None:
+def test_scheduling_hooks_can_inspect_the_serving_generation(tmp_path: Path) -> None:
     # A non-reentrant lock blocks the entire loop, including asyncio timeouts.
     subprocess.run(
         [
             sys.executable,
             '-c',
-            'import asyncio; from tests.test_task_factory import _instrumented_serve; '
-            'asyncio.run(_instrumented_serve())',
+            """
+import asyncio
+import sys
+
+# Import the checkout's test helper even with PYTHONSAFEPATH enabled.
+sys.path.insert(0, sys.argv[1])
+from tests.test_task_factory import _instrumented_serve
+
+asyncio.run(_instrumented_serve())
+""",
+            str(Path(__file__).resolve().parents[1]),
         ],
-        cwd=Path(__file__).resolve().parents[1],
+        cwd=tmp_path,
         check=True,
         timeout=HANG_BOUND,
     )
@@ -213,7 +223,9 @@ async def test_request_task_uses_factory_installed_after_server_start() -> None:
 
 
 @pytest.mark.asyncio
-async def test_request_factory_refusal_closes_the_unstarted_coroutine() -> None:
+async def test_request_factory_refusal_closes_the_unstarted_coroutine(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
     rejected = []
 
     async def app(_scope, _receive, send):
@@ -236,12 +248,23 @@ async def test_request_factory_refusal_closes_the_unstarted_coroutine() -> None:
         request = b'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'
         loop.set_task_factory(factory)
         try:
-            assert (await http1_request(port=port, request=request))[0] == 500
+            reader, writer = await asyncio.open_connection('127.0.0.1', port)
+            try:
+                writer.write(request)
+                await writer.drain()
+                assert (await read_http1_response(reader))[0] == 500
+                # The 500 can reach the client before the failed request releases
+                # its admission slot. HTTP/1 closes after settling this failure.
+                assert await asyncio.wait_for(reader.read(1), HANG_BOUND) == b''
+            finally:
+                writer.close()
+                await writer.wait_closed()
             (coro,) = rejected
             assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
             assert (await http1_request(port=port, request=request))[0] == 200
         finally:
             loop.set_task_factory(previous)
+    assert 'ValueError: request refused' in capfd.readouterr().err
 
 
 def test_request_task_uses_loop_subclass_create_task() -> None:

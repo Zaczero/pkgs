@@ -1869,12 +1869,18 @@ def build():
         args = [
             '-c',
             """
+import sys
+
 from h2corn import Config, run
+
+# Unlike the CLI, run() resolves import strings on Python's search path.
+sys.path.insert(0, sys.argv[1])
 try:
     run(factory='shop:build', config=Config(bind='127.0.0.1:0', log_format='json'))
 except RuntimeError as error:
     print(error)
 """,
+            str(tmp_path),
         ]
     result = subprocess.run(
         [sys.executable, *args],
