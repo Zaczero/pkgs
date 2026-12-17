@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from decimal import InvalidOperation, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import TYPE_CHECKING
 
 import pytest
@@ -51,11 +51,6 @@ def test_json_documents_preserve_token_boundaries_and_signed_zero() -> None:
     assert type(values[0]) is int and values[0] == 0
     assert type(values[1]) is float and math.copysign(1, values[1]) == -1
     assert values[2] == 5e-324
-    with localcontext() as context:
-        context.traps[InvalidOperation] = True
-        with pytest.raises(errors.DecodingError):
-            JsonDocument('0e999999999999999999999999').decode()
-
     text = 'abcdefghijklmno'
     assert JsonDocument(f'"{text}🪴\\n"').decode() == text + '🪴\n'
     for invalid in ('00', '0e', '1.', '[1,]', f'"{text}\x1f"', f'"{text}\\q"'):
@@ -63,19 +58,63 @@ def test_json_documents_preserve_token_boundaries_and_signed_zero() -> None:
             JsonDocument(invalid).decode()
 
 
+def test_json_zero_with_extreme_exponent_respects_decimal_range() -> None:
+    # Gres distinguishes zero from underflow with Decimal. Only the C
+    # implementation rejects this exponent even for a zero coefficient.
+    doc = JsonDocument('-0e999999999999999999999999')
+    with localcontext() as context:
+        context.traps[InvalidOperation] = True
+        try:
+            Decimal(doc.text)
+        except InvalidOperation:
+            with pytest.raises(errors.DecodingError) as caught:
+                doc.decode()
+            assert isinstance(caught.value.__cause__, InvalidOperation)
+        else:
+            zero = doc.decode()
+            assert type(zero) is float and zero.hex() == (-0.0).hex()
+
+
+def test_json_integer_beyond_the_default_digit_limit(postgres: Postgres) -> None:
+    doc = JsonDocument('-1' + '0' * 4999 + '7')
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            sql = 'SELECT $1::jsonb AS amount'
+            # Pure Python Decimal can hit the same digit limit as int(str).
+            try:
+                int(Decimal(doc.text))
+            except ValueError:
+                with pytest.raises(errors.DecodingError) as caught:
+                    await db.fetch_one(sql, (doc,), row=scalar())
+                assert caught.value.column_name == 'amount'
+                assert isinstance(caught.value.__cause__, ValueError)
+                with pytest.raises(errors.DecodingError) as caught:
+                    doc.decode(numbers='decimal')
+                assert isinstance(caught.value.__cause__, ValueError)
+            else:
+                parsed = await db.fetch_one(sql, (doc,), row=scalar())
+                exact = doc.decode(numbers='decimal')
+                assert type(parsed) is type(exact) is int
+                assert parsed == exact == -(10**5000 + 7)
+
+    asyncio.run(run())
+
+
 def test_parsed_json_keys_and_number_tokens(postgres: Postgres) -> None:
     async def run() -> None:
         async with postgres.connect() as db:
+            # Exercise the integer fallback even at Python's minimum digit limit.
             doc, numbers = await db.fetch_one(
                 r"""SELECT '{"a":0,"b":2,"\u0061":1e0}'::json,
-                          ('[1.0,1' || repeat('0', 5000) || ']')::jsonb""",
+                          ('[1.0,1' || repeat('0', 599) || ']')::jsonb""",
                 row=tuple,
             )
             assert isinstance(doc, dict) and isinstance(numbers, list)
             assert list(doc.items()) == [('a', 1.0), ('b', 2)]
             assert type(doc['a']) is float
             assert type(numbers[0]) is float and numbers[0] == 1.0
-            assert type(numbers[1]) is int and numbers[1] == 10**5000
+            assert type(numbers[1]) is int and numbers[1] == 10**599
             assert (
                 await db.fetch_one('SELECT \'" +1_2 "\'::json', row=scalar(int)) == 12
             )
