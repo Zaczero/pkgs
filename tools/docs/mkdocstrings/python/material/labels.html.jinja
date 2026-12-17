@@ -1,0 +1,5 @@
+{# The heading already marks attributes. Keep a class-only field distinct. #}
+{%- if 'instance-attribute' in labels or 'module-attribute' in labels -%}
+  {%- set labels = labels|reject('in', ['class-attribute', 'instance-attribute', 'module-attribute'])|list -%}
+{%- endif -%}
+{% include '_base/labels.html.jinja' %}

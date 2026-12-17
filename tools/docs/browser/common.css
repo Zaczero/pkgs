@@ -92,6 +92,34 @@ html {
   line-height: 1.5;
 }
 
+/* Wrap generated signatures, not examples or the side-by-side comparison of
+   overloads. Indent a continuation one space past Python's parameter indent. */
+@media screen {
+  .md-typeset .doc-signature:not(.doc-overloads-details *) pre > code {
+    --continuation: 5ch;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    text-indent: var(--continuation) hanging each-line;
+    padding-inline: 0.5rem;
+
+    /* Reserve the copy button and a character of clearance on the first
+       two lines, even before Material mounts it. */
+    &::before {
+      content: "";
+      float: inline-end;
+      width: calc(1.6rem + 1ch);
+      height: 1.5lh;
+    }
+
+    /* Move a linked type to the next line before breaking its name. */
+    & a {
+      display: inline-block;
+      text-indent: 0;
+      max-width: calc(100% - var(--continuation));
+    }
+  }
+}
+
 .md-typeset .code-token {
   white-space: nowrap;
 }

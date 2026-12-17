@@ -1,0 +1,9 @@
+{# The stock template emits / only on reaching a non-positional-only parameter.
+   Keep its type links and formatter for calls ending in a positional-only argument. #}
+{%- set call -%}{% include "_base/signature.html.jinja" %}{%- endset -%}
+{%- if call and function.parameters and function.parameters[-1].kind.value == 'positional-only' -%}
+  {%- set args, close, result = call.rpartition(')') -%}
+  {{- args -}}{%- if not args.endswith(('(', '/')) %}, /{% endif -%}{{- close -}}{{- result -}}
+{%- else -%}
+  {{- call -}}
+{%- endif -%}
