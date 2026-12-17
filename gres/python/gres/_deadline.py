@@ -12,6 +12,7 @@ from gres._lib import SessionHandle
 
 if TYPE_CHECKING:
     from gres._telemetry import Telemetry
+    from gres._transaction import Transaction
 
 
 class InheritType(Enum):
@@ -47,47 +48,58 @@ def earlier(a: float | None, b: float | None) -> float | None:
     return b if a is None else a if b is None else min(a, b)
 
 
-_UNTIMED = nullcontext()
+UNTIMED = nullcontext()
 
 
 def deadline(
     value: float | None,
     *,
     backend: SessionHandle | None = None,
+    scope: 'Transaction | None' = None,
     waiting: str = 'opening',
 ) -> AbstractAsyncContextManager[asyncio.Timeout | None]:
     """Arm the caller-task timer only when there is a deadline to enforce.
 
     Without a backend, `waiting` names what the caller was waiting for in the message.
     """
-    return _UNTIMED if value is None else _timed(value, backend, waiting)
+    return UNTIMED if value is None else _timed(value, backend, scope, waiting)
 
 
 @asynccontextmanager
 async def _timed(
-    value: float, backend: SessionHandle | None, waiting: str
+    value: float, backend: SessionHandle | None, scope: 'Transaction | None', waiting: str
 ) -> AsyncGenerator[asyncio.Timeout, None]:
     if value == 0:
-        raise errors.TimeoutError(
-            'deadline expired before dispatch',
-            sent=False,
-        )
+        failure = errors.TimeoutError('deadline expired before dispatch', sent=False)
+        if scope is not None:
+            failure._transaction_aborted = scope._requires_rollback()
+        raise failure
     clock = asyncio.timeout(value)
+    cancelled = False
     try:
         async with clock:
-            yield clock
+            try:
+                yield clock
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
     except TimeoutError as exc:
-        if not clock.expired():
+        # Only translate a cancellation converted by this clock, never a
+        # producer's own TimeoutError raised while unwinding.
+        if not cancelled or not clock.expired():
             raise
         if backend is not None:
             message = 'operation deadline expired'
         else:
             message = f'{waiting} deadline expired'
-        raise errors.TimeoutError(
+        failure = errors.TimeoutError(
             message,
             sent=backend is not None and backend.possibly_sent,
             invalidated=backend is not None and backend.retiring,
-        ) from exc
+        )
+        if scope is not None:
+            failure._transaction_aborted = scope._requires_rollback()
+        raise failure from exc
 
 
 CleanupAction = Literal[

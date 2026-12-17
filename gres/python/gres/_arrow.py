@@ -38,10 +38,10 @@ class Prefetched(AsyncIterator['ArrowArrayExportable']):
 
 
 class ArrowStream(SessionResource, AsyncIterator['RecordBatch']):
-    """Arrow record batches of one query, read inside its `async with` block.
+    """Arrow record batches from `Executor.stream_arrow()`.
 
-    Obtained from `Executor.stream_arrow()`; not constructed directly. The
-    schema and any batches already delivered remain valid after the block exits.
+    Iterate inside the `async with` block. The schema and delivered batches
+    remain valid after the block exits.
     """
 
     def __init__(
@@ -50,6 +50,7 @@ class ArrowStream(SessionResource, AsyncIterator['RecordBatch']):
         schema: Schema,
         conversion: ResultSchema | None,
         first_result: Callable[[], None] | None,
+        check_deadline: Callable[[], None] | None,
     ) -> None:
         from arro3.core import RecordBatch
 
@@ -58,6 +59,7 @@ class ArrowStream(SessionResource, AsyncIterator['RecordBatch']):
         self._reader: AsyncIterator[ArrowArrayExportable] | None = reader
         self._conversion = conversion
         self._first_result = first_result
+        self._check_deadline = check_deadline
 
     @property
     def schema(self) -> Schema:
@@ -82,9 +84,14 @@ class ArrowStream(SessionResource, AsyncIterator['RecordBatch']):
                 exc._mark_dispatch('possibly_sent')
                 raise
         if self._first_result is not None:
+            if self._check_deadline is not None:
+                self._check_deadline()
             self._first_result()
             self._first_result = None
+        if self._check_deadline is not None:
+            self._check_deadline()
         return record
 
     def _release(self) -> None:
-        self._reader = self._conversion = self._first_result = None
+        self._reader = self._conversion = None
+        self._first_result = self._check_deadline = None

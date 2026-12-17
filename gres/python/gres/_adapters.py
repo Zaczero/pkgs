@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass
 from enum import Enum
@@ -13,6 +14,7 @@ from gres import errors
 from gres._array import Array
 from gres._buffer import Buffer, snapshot
 from gres._identifier import Identifier
+from gres._types import WireFormat  # ruff: ignore[typing-only-first-party-import] - get_type_hints(Codec)
 
 if TYPE_CHECKING:
     from gres._lib import ArrayElement, Entry, SessionHandle
@@ -28,14 +30,14 @@ class EnumBinding(Generic[_E]):
     """
 
     type: Identifier
-    enum: type[_E]
+    enum: builtins.type[_E]
     _by_member: Mapping[_E, str]
     _by_label: Mapping[str, _E]
 
     def __init__(
         self,
         type: Identifier,
-        enum: type[_E],
+        enum: builtins.type[_E],
         *,
         labels: Literal['name', 'value'] | Mapping[_E, str],
     ) -> None:
@@ -93,9 +95,9 @@ _T = TypeVar('_T')
 class CompositeBinding(Generic[_T]):
     """Bind a schema-qualified two-part `Identifier` for a PostgreSQL composite type to a Python factory.
 
-    Decoding passes SQL attributes to `factory` as keyword arguments. `fields`,
-    when given, maps `{sql_attr: python_kwarg}`; `encode`, when given, returns
-    `{sql_attr: value}`.
+    Decoding passes SQL attributes to `factory` as keyword arguments.
+    Use `fields={sql_attr: python_kwarg}` to rename them. A custom `encode`
+    must return `{sql_attr: value}`.
     """
 
     type: Identifier
@@ -135,7 +137,7 @@ class Adapter(Generic[_T, _Native]):
     """
 
     type: Identifier
-    python_type: type[_T]
+    python_type: builtins.type[_T]
     _: KW_ONLY
     decode: Callable[[_Native], _T] | None = None
     encode: Callable[[_T], _Native] | None = None
@@ -149,7 +151,7 @@ def _check_binding(
 ) -> None:
     if not isinstance(identity, Identifier) or len(identity.parts) != 2:
         raise ValueError('binding requires a schema-qualified type')
-    if not isinstance(python_type, type):
+    if not isinstance(python_type, builtins.type):
         raise TypeError('python_type must be a class')
     if encode is None and decode is None:
         raise ValueError('binding requires an encoder or decoder')
@@ -168,9 +170,9 @@ class Codec(Generic[_T]):
     """
 
     type: Identifier
-    python_type: type[_T]
+    python_type: builtins.type[_T]
     _: KW_ONLY
-    format: Literal['text', 'binary']
+    format: WireFormat
     decode: Callable[[memoryview], _T] | None = None
     encode: Callable[[_T], Buffer] | None = None
 
@@ -265,9 +267,10 @@ class WireBinding:
         )
 
 
-Binding: TypeAlias = (
+TypeBinding: TypeAlias = (
     EnumBinding[Any] | Codec[Any] | Adapter[Any, Any] | CompositeBinding[Any]
 )
+"""Conversion for one PostgreSQL type, selected by its schema-qualified name."""
 
 Transform: TypeAlias = Callable[[object], object]
 
@@ -294,7 +297,14 @@ class FieldBinding:
     whole: Transform | None
     leaf: Transform | None
     wire: WireBinding | None
-    output_type: type | None = None
+
+    def result_classes(self, array: type) -> tuple[type, ...]:
+        """Element hooks leave the array intact. A whole-value hook can return a subclass."""
+        if self.whole is not None or (
+            self.wire is not None and self.wire.element is None
+        ):
+            return ()
+        return (array,)
 
     def input(self, entry: Entry) -> Transform | None:
         if self.leaf is None:
@@ -306,15 +316,18 @@ class FieldBinding:
         )
 
 
-ColumnBindings: TypeAlias = Mapping[str | int, Binding]
+ColumnAdapters: TypeAlias = Mapping[str | int, TypeBinding]
+"""Decoders keyed by unique result column name or zero-based position. Select each column at most once."""
 
 
-def column_bindings(selectors: ColumnBindings, names: list[str]) -> dict[int, Binding]:
+def column_bindings(
+    selectors: ColumnAdapters, names: list[str]
+) -> dict[int, TypeBinding]:
     """Resolve unique names and zero-based positions before catalog access or callbacks."""
     positions: dict[str, int] = {}
     for i, name in enumerate(names):
         positions[name] = -1 if name in positions else i
-    result: dict[int, Binding] = {}
+    result: dict[int, TypeBinding] = {}
     for key, binding in selectors.items():
         i = positions.get(key, -1) if isinstance(key, str) else key
         if type(i) is not int or not 0 <= i < len(names) or i in result:
@@ -331,12 +344,12 @@ def column_bindings(selectors: ColumnBindings, names: list[str]) -> dict[int, Bi
 
 async def check_column_types(
     backend: SessionHandle,
-    columns: dict[int, Binding],
+    columns: dict[int, TypeBinding],
     oids: list[int],
     catalog: dict[int, Entry],
 ) -> None:
     """A different qualified identity must be a domain over the reported type, not a lookalike."""
-    unresolved: dict[int, Binding] = {}
+    unresolved: dict[int, TypeBinding] = {}
     for i, binding in columns.items():
         entry = catalog[oids[i]]
         parts = binding.type.parts
@@ -378,12 +391,14 @@ async def check_column_types(
 class BindingsByType:
     """A resource or operation's selected declarations. Omitted overrides inherit; empty overrides replace."""
 
-    def __init__(self, bindings: Sequence[Binding]) -> None:
-        self.by_name = {b.type.parts: b for b in bindings}
+    def __init__(self, bindings: Sequence[TypeBinding]) -> None:
+        self.by_name: dict[tuple[str, ...], TypeBinding] = {
+            b.type.parts: b for b in bindings
+        }
         if len(self.by_name) != len(bindings):
             raise ValueError('duplicate binding for a PostgreSQL type')
 
-    def get(self, target: Entry | ArrayElement) -> Binding | None:
+    def get(self, target: Entry | ArrayElement) -> TypeBinding | None:
         """Use the declared identity, or the alias reported by this backend."""
         binding = self.by_name.get(target.parts)
         if binding is None and (alias := target.temporary_alias) is not None:
@@ -391,15 +406,18 @@ class BindingsByType:
         return binding
 
     def field(
-        self, entry: Entry, *, output: bool, override: Binding | None = None
+        self, entry: Entry, *, output: bool, override: TypeBinding | None = None
     ) -> FieldBinding | None:
         whole = leaf = None
-        output_type: type | None = None
         element = entry.element
         for target in (entry, element):
             if target is None:
                 break
-            b = (override if target is entry else None) or self.get(target)
+            b = (
+                override
+                if target is entry and override is not None
+                else self.get(target)
+            )
             if b is None:
                 continue
             if isinstance(b, CompositeBinding):
@@ -436,22 +454,37 @@ class BindingsByType:
                         whole,
                         None,
                         WireBinding(b, element if target is element else None),
-                        output_type,
                     )
                 hook = b.decode if output else b.encode
             if target is entry:
                 whole = hook
-                if output:
-                    output_type = (
-                        b.enum if isinstance(b, EnumBinding) else b.python_type
-                    )
             else:
                 leaf = hook
         return (
-            FieldBinding(whole, leaf, None, output_type)
+            FieldBinding(whole, leaf, None)
             if whole is not None or leaf is not None
             else None
         )
 
-    def select(self, override: Sequence[Binding] | None) -> BindingsByType:
+    def same_adapters(self, other: BindingsByType) -> bool:
+        """Compare fresh selections without relying on user equality or a mutable sequence.
+
+        Only reuse the same frozen declarations. Subclasses can change a decoder
+        or a name between calls, even when the binding itself hasn't changed.
+        """
+        if len(self.by_name) != len(other.by_name):
+            return False
+        for binding, previous in zip(
+            self.by_name.values(), other.by_name.values(), strict=True
+        ):
+            if (
+                binding is not previous
+                or type(binding) is not Adapter
+                or type(binding.type) is not Identifier
+                or any(type(part) is not str for part in binding.type.parts)
+            ):
+                return False
+        return True
+
+    def select(self, override: Sequence[TypeBinding] | None) -> BindingsByType:
         return self if override is None else BindingsByType(override)

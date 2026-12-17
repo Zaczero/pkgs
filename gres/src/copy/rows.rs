@@ -5,23 +5,22 @@ use pyo3::exceptions::{PyAttributeError, PyKeyError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{
-    PyByteArray, PyBytes, PyDict, PyInt, PyIterator, PyList, PyString, PyTuple, PyType,
-};
+use pyo3::types::{PyBytes, PyDict, PyInt, PyIterator, PyList, PyString, PyTuple, PyType};
 
 use super::EncodedBatch;
 use crate::failure::{Failure, label_input};
 use crate::rows::Codec;
 use crate::rows::field::{append_payload, encode_python_binary};
+use crate::value_protocol::Collection;
 
 fn error(s: &'static str) -> PyErr {
     Failure::Encoding(s).python(true, false)
 }
 fn label_row(err: PyErr, py: Python<'_>, index: usize) -> PyErr {
     label_input(err, py, |error| {
-        // The server already accepted COPY, even before the first row is sent.
+        // COPY is active; only CopyFail cleanup can establish session disposition.
         error.setattr("_dispatch_state", "possibly_sent")?;
-        error.setattr("_connection_invalidated", false)?;
+        error.setattr("_connection_invalidated", py.None())?;
         error.setattr("_phase", "encode")?;
         Ok(format!("COPY row {}", index.wrapping_add(1)))
     })
@@ -146,8 +145,6 @@ impl RowEncoder {
             Key,
             Attribute,
         }
-        static MAPPING: PyOnceLock<Py<PyType>> = PyOnceLock::new();
-        static SEQUENCE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
         let py = row.py();
         // Plain tuples and sequences match the selected columns by position. Records with
         // field names, such as NamedTuples, dataclasses, attrs classes, pydantic models and
@@ -158,34 +155,23 @@ impl RowEncoder {
             Shape::List(list)
         } else if let Ok(dict) = row.cast_exact::<PyDict>() {
             Shape::Dict(dict)
-        } else if row.is_instance_of::<PyList>() {
-            Shape::Position
-        } else if row.is_instance_of::<PyTuple>() {
-            if row.get_type().hasattr(intern!(py, "_fields"))? {
-                Shape::Attribute
-            } else {
-                Shape::Position
-            }
-        } else if row.is_instance_of::<PyDict>()
-            || row.is_instance(MAPPING.import(py, "collections.abc", "Mapping")?)?
-        {
-            Shape::Key
-        } else if row.is_instance_of::<PyString>()
-            || row.is_instance_of::<PyBytes>()
-            || row.is_instance_of::<PyByteArray>()
-            || row.is_instance_of::<PyType>()
-        {
-            return Err(error(
-                "expected a sequence of values, mapping, or record with named fields",
-            ));
-        } else if crate::value_protocol::is_sequence_value(row) {
-            return Err(error(
-                "a vector, bit string, path or polygon fills one COPY field; write (value,) for a one-column row",
-            ));
-        } else if row.is_instance(SEQUENCE.import(py, "collections.abc", "Sequence")?)? {
-            Shape::Position
         } else {
-            Shape::Attribute
+            match Collection::of(row)? {
+                Some(Collection::Mapping) => Shape::Key,
+                Some(Collection::Sequence)
+                    if row.is_instance_of::<PyTuple>()
+                        && row.get_type().hasattr(intern!(py, "_fields"))? =>
+                {
+                    Shape::Attribute
+                },
+                Some(Collection::Sequence) => Shape::Position,
+                None if row.is_instance_of::<PyType>() => {
+                    return Err(error(
+                        "expected a sequence of values, mapping, or record with named fields",
+                    ));
+                },
+                None => Shape::Attribute,
+            }
         };
         let length = match shape {
             Shape::Tuple(row) => Some(row.len()),

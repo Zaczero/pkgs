@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import sys
 import typing
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from typing import LiteralString, TypeAlias
 
-from gres._identifier import Identifier
+from gres._identifier import Identifier, column_names
 from gres._pgvalue import PgValue
-from gres._query import LiteralAtom, Query, Source, captured_fragment
+from gres._query import (
+    LiteralAtom,
+    Query,
+    QueryParams,
+    SQLSource,
+    captured_fragment,
+    named_items,
+)
 
 if sys.version_info >= (3, 14):
     from string.templatelib import Template
@@ -21,7 +28,11 @@ else:
 
 
 def join(items: Iterable[object], sep: LiteralString = ', ') -> Query:
-    """Separate typed bindings with trusted SQL. Ordinary strings are values, never column names."""
+    """Iterate `items` and separate its bindings with trusted SQL.
+
+    A string supplies its characters. Use `[value]` for one item. String items
+    bind as data; wrap names in `Identifier`.
+    """
     if '\0' in sep:
         raise ValueError('SQL contains NUL')
     args = tuple(items)
@@ -34,7 +45,7 @@ def assignments(changes: Mapping[str, object]) -> Query:
         raise ValueError('SET requires at least one assignment')
     return join(
         captured_fragment('\0 = \0', (Identifier(name), value))
-        for name, value in changes.items()
+        for name, value in named_items(changes)
     )
 
 
@@ -47,7 +58,7 @@ def _predicate(
             continue
         if isinstance(part, Mapping):
             mapping = typing.cast('Mapping[str, object]', part)
-            for name, value in mapping.items():
+            for name, value in named_items(mapping):
                 col = Identifier(name)
                 operands.append(
                     captured_fragment('(\0 IS NULL)', (col,))
@@ -86,7 +97,7 @@ class _TypeExpression(Query):
     _type_only = True
 
 
-def _type_expression(value: Source | Identifier | Query) -> Query:
+def _type_expression(value: SQLSource | Identifier | Query) -> Query:
     if isinstance(value, str):
         return _TypeExpression(value)
     expression = object.__new__(_TypeExpression)
@@ -94,7 +105,7 @@ def _type_expression(value: Source | Identifier | Query) -> Query:
     return expression
 
 
-def cast(value: object, type: Source | Identifier | Query) -> Query:
+def cast(value: object, type: SQLSource | Identifier | Query) -> Query:
     """Cast a bound value or SQL expression. Use an `Identifier` for a dynamic type name."""
     return captured_fragment('CAST(\0 AS \0)', (value, _type_expression(type)))
 
@@ -105,7 +116,7 @@ class Literal(Query):
     __slots__ = ()
 
     def __init__(
-        self, value: object, *, type: Source | Identifier | Query | None = None
+        self, value: object, *, type: SQLSource | Identifier | Query | None = None
     ) -> None:
         if type is None and isinstance(value, PgValue):
             type = value.type
@@ -113,22 +124,32 @@ class Literal(Query):
         self.__setstate__(('\0', (atom,), True, False))
 
 
+def _insert_records(records: Iterable[object]) -> Iterator[Mapping[str, object]]:
+    if isinstance(records, Mapping):
+        yield typing.cast('Mapping[str, object]', records)
+        return
+    for record in records:
+        if not isinstance(record, Mapping):
+            raise TypeError('INSERT records must be mappings')
+        yield typing.cast('Mapping[str, object]', record)
+
+
 def insert(
     table: str | Identifier,
     records: Mapping[str, object] | Iterable[Mapping[str, object]],
     *,
-    columns: Sequence[str] | None = None,
+    columns: list[str] | tuple[str, ...] | None = None,
 ) -> Query:
-    """Insert finite records in the selected column order. Without `columns`, require the first record's keys in every row."""
-    source = (
-        iter((typing.cast('Mapping[str, object]', records),))
-        if isinstance(records, Mapping)
-        else iter(records)
-    )
+    """Build one `INSERT` with `columns` given as a list or tuple of names.
+
+    Without `columns`, every record must have the first record's keys.
+    """
+    selected = None if columns is None else column_names(columns)
+    source = _insert_records(records)
     first = next(source, None)
     if first is None:
         raise ValueError('INSERT needs at least one record')
-    names = tuple(first if columns is None else columns)
+    names = tuple(first) if selected is None else selected
     expected = set(names)
     if len(names) != len(expected):
         raise ValueError('INSERT columns must be unique')
@@ -142,7 +163,7 @@ def insert(
     row = '(' + ', '.join('\0' for _ in names) + ')'
     count = 0
     for record in chain((first,), source):
-        if columns is None and (
+        if selected is None and (
             len(record) != len(names) or not expected.issuperset(record)
         ):
             raise ValueError('INSERT records must have the same columns')
@@ -154,12 +175,17 @@ def insert(
 
 
 def values(
-    records: Mapping[str, object] | Iterable[Mapping[str, object] | Sequence[object]],
+    records: Mapping[str, object] | Iterable[QueryParams],
     *,
-    columns: Mapping[str, Source | Identifier | Query],
+    columns: Mapping[str, SQLSource | Identifier | Query],
     alias: str | Identifier,
 ) -> Query:
-    """Build an aliased, explicitly typed `VALUES` relation. Empty input yields an empty relation of those types."""
+    """Build an aliased `VALUES` relation. Empty input preserves the declared column types.
+
+    A mapping is one row; otherwise, Gres iterates `records` for rows. Mappings
+    and named tuples match by column name. Other sequences supply cells by index.
+    Use `[(value,)]` for one row with a single cell.
+    """
     if not columns:
         raise ValueError('VALUES needs at least one typed column')
     names = tuple(columns)
@@ -171,11 +197,25 @@ def values(
         if isinstance(records, Mapping)
         else records
     ):
-        cells = (
-            (record[name] for name in names)
-            if isinstance(record, Mapping)
-            else iter(record)
-        )
+        if type(record) is tuple or type(record) is list:
+            cells = iter(typing.cast('Sequence[object]', record))
+        elif isinstance(record, Mapping):
+            cells = (record[name] for name in names)
+        elif (
+            isinstance(record, tuple)
+            and (declared := getattr(type(record), '_fields', None)) is not None
+        ):
+            # _asdict() follows __iter__, which a subclass can override. Read
+            # only requested fields, not unrelated attributes or tuple methods.
+            fields = frozenset(declared)
+            for name in names:
+                if name not in fields:
+                    raise KeyError(name)
+            cells = (getattr(record, name) for name in names)
+        elif isinstance(record, Sequence):  # pyright: ignore[reportUnnecessaryIsInstance] - runtime admission for untyped rows.
+            cells = (record[index] for index in range(len(record)))
+        else:
+            raise TypeError('VALUES row must be a mapping or sequence')
         for cell, typ in zip(cells, types, strict=True):
             data.extend((cell, typ))
         count += 1

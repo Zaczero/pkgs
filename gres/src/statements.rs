@@ -1,4 +1,5 @@
 //! Bounded protocol preparation. A held backend can reuse its descriptor; a transaction proxy can only track a name.
+use std::collections::HashMap;
 use std::hash::{BuildHasher as _, RandomState};
 use std::sync::{Arc, Mutex};
 
@@ -14,29 +15,35 @@ use crate::wire::{Observation, Wire};
 const SLOTS: usize = 64;
 const MAX_SQL: usize = 16 * 1024;
 const MAX_SIGNATURE: usize = 64 * 1024;
-#[derive(Default)]
-struct Slot {
-    candidate: Option<u64>,
-    entry: Option<Arc<Entry>>,
-}
-struct Entry {
-    sql: String,
-    name: Arc<str>,
-    cached: Option<(ResultMode, u64, Arc<query::Signature>)>,
-}
-/// Each slot has one owner. A collision evicts a preparation, never changes the SQL selected.
 /// Names are never recycled within a client, even after eviction or a failed Parse.
-pub(crate) struct Statements {
-    slots: Box<[Slot; SLOTS]>,
+#[derive(Default)]
+struct Names {
     hash: RandomState,
     next: u64,
+}
+impl Names {
+    fn allocate(&mut self) -> Result<Arc<str>, Failure> {
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or(Failure::Protocol("exhausted statement identifiers"))?;
+        Ok(format!("__gres_{:016x}_{:x}", self.hash.hash_one(0_u8), self.next).into())
+    }
+}
+struct Tracked {
+    sql: String,
+    name: Arc<str>,
+}
+/// Transaction proxies retain only names; every use still needs Describe.
+pub(crate) struct Statements {
+    slots: Box<[Option<Tracked>; SLOTS]>,
+    names: Names,
 }
 impl Default for Statements {
     fn default() -> Self {
         Self {
-            slots: Box::new(std::array::from_fn(|_| Slot::default())),
-            hash: RandomState::new(),
-            next: 0,
+            slots: Box::new(std::array::from_fn(|_| None)),
+            names: Names::default(),
         }
     }
 }
@@ -72,13 +79,6 @@ pub(crate) async fn describe(
     Ok((description, boundary))
 }
 impl Statements {
-    fn name(&mut self) -> Result<Arc<str>, Failure> {
-        self.next = self
-            .next
-            .checked_add(1)
-            .ok_or(Failure::Protocol("exhausted statement identifiers"))?;
-        Ok(format!("__gres_{:016x}_{:x}", self.hash.hash_one(0_u8), self.next).into())
-    }
     /// Only a proxy promising named protocol tracking can retain names across idle Sync.
     async fn describe(
         &mut self,
@@ -91,12 +91,8 @@ impl Statements {
             wire.count(Event::StatementBypass);
             return query::describe_released(wire, sql, mode, boundary).await;
         }
-        let index = self.hash.hash_one(&sql) as usize % SLOTS;
-        let slot = &mut self
-            .slots
-            .get_mut(index)
-            .expect("index modulo slot count")
-            .entry;
+        let index = self.names.hash.hash_one(&sql) as usize % SLOTS;
+        let slot = self.slots.get_mut(index).expect("index modulo slot count");
         if let Some(entry) = slot
             && entry.sql == sql
         {
@@ -121,7 +117,7 @@ impl Statements {
         if old.is_some() {
             wire.count(Event::StatementEvicted);
         }
-        let name = self.name()?;
+        let name = self.names.allocate()?;
         let mut registered = false;
         let result = query::describe(
             wire,
@@ -136,14 +132,10 @@ impl Statements {
         )
         .await;
         if registered {
-            self.slots
-                .get_mut(index)
-                .expect("index modulo slot count")
-                .entry = Some(Arc::new(Entry {
+            *slot = Some(Tracked {
                 sql,
                 name: Arc::clone(&name),
-                cached: None,
-            }));
+            });
         }
         result.map(|mut desc| {
             desc.target = Target::Tracked(name);
@@ -206,10 +198,81 @@ impl CommandTypes {
         Ok(desc)
     }
 }
+struct Entry {
+    sql: String,
+    name: Arc<str>,
+    // Even an unexpectedly wide descriptor leaves a registered name to close.
+    cached: Option<(ResultMode, u64, Arc<query::Signature>)>,
+}
+struct Resident {
+    last_used: u64,
+    entry: Arc<Entry>,
+}
+/// Fingerprints guide admission and replacement only. A hit always checks the full key.
+/// Keep first sightings separate so one-off SQL cannot evict a registered statement.
+#[derive(Default)]
+struct SessionCache {
+    names: Names,
+    candidates: Vec<u64>,
+    entries: HashMap<u64, Resident>,
+    clock: u64,
+}
+impl SessionCache {
+    fn remember(&mut self, hash: u64) {
+        if self.candidates.len() == SLOTS {
+            // FIFO would forget *every* recurring query in a rotation one over
+            // capacity. Under pressure use the session's randomized fingerprint
+            // to pick a victim instead. Only admission, not execution, is lossy.
+            *self
+                .candidates
+                .get_mut(hash as usize % SLOTS)
+                .expect("full admission table") = hash;
+        } else {
+            self.candidates.push(hash);
+        }
+    }
+    fn promote(&mut self, hash: u64) -> bool {
+        // Refresh a stale generation in place, rather than waiting for another use.
+        if self
+            .entries
+            .get(&hash)
+            .is_some_and(|r| r.entry.cached.is_some())
+        {
+            return true;
+        }
+        if let Some(i) = self.candidates.iter().position(|&h| h == hash) {
+            self.candidates.swap_remove(i);
+            return true;
+        }
+        false
+    }
+    fn replace(&mut self, hash: u64, generation: u64) -> Option<Arc<Entry>> {
+        if let Some(old) = self.entries.remove(&hash) {
+            return Some(old.entry);
+        }
+        if self.entries.len() < SLOTS {
+            return None;
+        }
+        // Scan only on admission into a full cache, never on a hit. Prefer stale names.
+        let (&victim, _) = self.entries.iter().max_by_key(|(_, r)| {
+            let stale = r
+                .entry
+                .cached
+                .as_ref()
+                .is_none_or(|(_, g, _)| *g != generation);
+            (stale, self.clock.wrapping_sub(r.last_used))
+        })?;
+        self.entries.remove(&victim).map(|r| r.entry)
+    }
+    const fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+}
 /// An immutable statement reference admitted on the caller. The worker still owns Close and Bind.
 pub(crate) struct Cached {
     entry: Arc<Entry>,
-    slot: usize,
+    hash: u64,
 }
 impl Cached {
     pub(crate) fn name(&self) -> &str {
@@ -242,8 +305,8 @@ impl Cached {
             .lock()
             .expect("statement cache")
             .as_ref()
-            .and_then(|t| t.slots.get(self.slot)?.entry.as_ref())
-            .is_some_and(|e| Arc::ptr_eq(e, &self.entry)))
+            .and_then(|t| t.entries.get(&self.hash))
+            .is_some_and(|r| Arc::ptr_eq(&r.entry, &self.entry)))
     }
 }
 /// Execute a statement-cache hit through its registered name, and count it.
@@ -254,7 +317,7 @@ fn execute_hit(wire: &Wire, mut desc: Description) -> Description {
     wire.count(Event::StatementHit);
     desc
 }
-/// Admit a hit the caller read on its own thread, if the same entry still holds its slot at
+/// Admit a hit the caller read on its own thread, if the same entry is still resident at
 /// the current generation. This replaces the worker's own lookup; `None` means describe anew.
 pub(crate) fn admit_hit(wire: &Wire, desc: Description) -> Option<Description> {
     let Target::Cached(hit) = &desc.target else {
@@ -264,11 +327,12 @@ pub(crate) fn admit_hit(wire: &Wire, desc: Description) -> Option<Description> {
 }
 /// Only a session-affine worker publishes entries. Lock scopes contain no I/O or Python callbacks.
 #[derive(Default)]
-pub(crate) struct SessionStatements(Mutex<Option<Statements>>);
+pub(crate) struct SessionStatements(Mutex<Option<SessionCache>>);
 impl SessionStatements {
     pub(crate) fn reset(&self) {
         if let Some(t) = self.0.lock().expect("statement cache").as_mut() {
-            t.slots.fill_with(Slot::default);
+            t.entries.clear();
+            t.candidates.clear();
         }
     }
     pub(crate) fn lookup(
@@ -280,23 +344,24 @@ impl SessionStatements {
         if sql.len() > MAX_SQL {
             return None;
         }
-        let locked = self.0.lock().expect("statement cache");
-        let t = locked.as_ref()?;
-        let hash = t.hash.hash_one((sql, mode));
-        let index = hash as usize % SLOTS;
-        let slot = t.slots.get(index)?;
-        let e = slot.entry.as_ref()?;
+        let mut locked = self.0.lock().expect("statement cache");
+        let t = locked.as_mut()?;
+        let hash = t.names.hash.hash_one((sql, mode));
+        let now = t.tick();
+        let resident = t.entries.get_mut(&hash)?;
+        let e = &resident.entry;
         let (m, g, sig) = e.cached.as_ref()?;
         if *m != mode || *g != observation.statement_generation() || e.sql != sql {
             return None;
         }
+        resident.last_used = now;
         let signature = Arc::clone(sig);
         let entry = Arc::clone(e);
         drop(locked);
         Some(Description {
             origins: None,
             signature,
-            target: Target::Cached(Cached { entry, slot: index }),
+            target: Target::Cached(Cached { entry, hash }),
         })
     }
     async fn describe(
@@ -317,38 +382,35 @@ impl SessionStatements {
             return Ok((execute_hit(wire, desc), Boundary::Checkpoint));
         }
         wire.count(Event::StatementMiss);
-        let (hash, index, registration) = {
+        let generation = wire.statement_generation();
+        let (hash, registration) = {
             let mut lock = self.0.lock().expect("statement cache");
-            let t = lock.get_or_insert_with(Statements::default);
-            let hash = t.hash.hash_one((&sql, mode));
-            let index = hash as usize % SLOTS;
-            let slot = t.slots.get_mut(index).expect("slot index");
-            let registration = if slot.candidate == Some(hash) {
-                let old = slot.entry.take();
-                Some((old, t.name()?))
+            let t = lock.get_or_insert_with(SessionCache::default);
+            let hash = t.names.hash.hash_one((&sql, mode));
+            let registration = if t.promote(hash) {
+                let name = t.names.allocate()?;
+                Some((t.replace(hash, generation), name))
             } else {
                 None
             };
             drop(lock);
-            (hash, index, registration)
+            (hash, registration)
         };
         let Some((old, name)) = registration else {
             let desc = query::describe(wire, Statement::Unnamed(&sql), mode, boundary).await?;
-            self.0
-                .lock()
-                .expect("statement cache")
-                .as_mut()
-                .expect("initialized table")
-                .slots
-                .get_mut(index)
-                .expect("slot index")
-                .candidate = (desc.retained_bytes() <= MAX_SIGNATURE).then_some(hash);
+            if desc.retained_bytes() <= MAX_SIGNATURE {
+                self.0
+                    .lock()
+                    .expect("statement cache")
+                    .as_mut()
+                    .expect("initialized table")
+                    .remember(hash);
+            }
             return Ok((desc, boundary));
         };
         if old.is_some() {
             wire.count(Event::StatementEvicted);
         }
-        let generation = wire.statement_generation();
         let mut registered = false;
         match query::describe(
             wire,
@@ -366,19 +428,15 @@ impl SessionStatements {
             Ok(mut desc) => {
                 let cached = (desc.retained_bytes() <= MAX_SIGNATURE)
                     .then(|| (mode, generation, Arc::clone(&desc.signature)));
-                let mut lock = self.0.lock().expect("statement cache");
-                let slot = lock
-                    .as_mut()
-                    .expect("initialized table")
-                    .slots
-                    .get_mut(index)
-                    .expect("slot index");
-                slot.candidate = cached.as_ref().map(|_| hash);
-                slot.entry = Some(Arc::new(Entry {
+                let entry = Arc::new(Entry {
                     sql,
                     name: Arc::clone(&name),
                     cached,
-                }));
+                });
+                let mut lock = self.0.lock().expect("statement cache");
+                let t = lock.as_mut().expect("initialized table");
+                let last_used = t.tick();
+                t.entries.insert(hash, Resident { last_used, entry });
                 drop(lock);
                 desc.target = Target::Prepared(name, None);
                 Ok((desc, boundary))
@@ -460,5 +518,27 @@ pub(crate) async fn close(wire: &mut Wire, name: &str) -> Result<(), Failure> {
                 ));
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SLOTS, SessionCache};
+
+    #[test]
+    fn one_extra_query_does_not_prevent_admission_of_a_recurring_set() {
+        // Use fixed fingerprints so this checks replacement, not the hash seed.
+        let mut cache = SessionCache::default();
+        let mut promoted = 0;
+        for _ in 0..2 {
+            for hash in 0..=SLOTS as u64 {
+                if cache.promote(hash) {
+                    promoted += 1;
+                } else {
+                    cache.remember(hash);
+                }
+            }
+        }
+        assert!(promoted >= SLOTS / 2);
     }
 }

@@ -6,13 +6,11 @@ use pyo3::exceptions::{PyIndexError, PyKeyError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence, PyString,
-    PyTuple, PyType,
-};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
 use crate::failure::Failure;
 use crate::literal::{self, Hole, Rendered};
+use crate::value_protocol::Collection;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Style {
@@ -479,6 +477,7 @@ struct Frame<'py> {
     text: PyBackedStr,
     cursor: usize,
     params: Option<Bound<'py, PyAny>>,
+    positional: Option<usize>,
     owner: usize,
     style: Option<Style>,
     interpolation: usize,
@@ -496,10 +495,23 @@ impl<'py> Frame<'py> {
         if !captured && text.as_bytes().contains(&0) {
             return Err(encoding("SQL contains NUL"));
         }
+        let positional = match &params {
+            Some(p) => match Collection::of(p)? {
+                Some(Collection::Sequence) => Some(p.len()?),
+                Some(Collection::Mapping) => None,
+                None => {
+                    return Err(pyo3::exceptions::PyTypeError::new_err(
+                        "query parameters must be a mapping or a sequence of values; write (value,) for a single parameter",
+                    ));
+                },
+            },
+            None => None,
+        };
         Ok(Self {
             text,
             cursor: 0,
             params,
+            positional,
             owner,
             style: None,
             interpolation: 0,
@@ -509,65 +521,57 @@ impl<'py> Frame<'py> {
         })
     }
 }
-/// Positions of a root positional sequence that the SQL references. Short sequences, the
-/// common case, use a bitmask without allocating.
-enum Referenced {
-    Mask { len: usize, seen: u64 },
-    Many(Vec<bool>),
-}
-impl Referenced {
-    fn new(len: usize) -> Self {
-        if len <= 64 {
-            Self::Mask { len, seen: 0 }
-        } else {
-            Self::Many(vec![false; len])
-        }
-    }
-    fn mark(&mut self, index: usize) {
-        match self {
-            Self::Mask { len, seen } if index < *len => *seen |= 1 << index,
-            Self::Mask { .. } => {},
-            Self::Many(seen) => {
-                if let Some(slot) = seen.get_mut(index) {
-                    *slot = true;
-                }
-            },
-        }
-    }
-    fn first_unreferenced(&self) -> Option<usize> {
-        match self {
-            Self::Mask { len, seen } => (0..*len).find(|i| seen & (1 << i) == 0),
-            Self::Many(seen) => seen.iter().position(|s| !s),
-        }
-    }
+/// A placeholder is resolved once per fragment. Data reuses its wire position;
+/// SQL structure must be rendered at each occurrence, using the original object.
+#[derive(Clone)]
+enum Slot<'py> {
+    Wire(usize),
+    Sql(Bound<'py, PyAny>),
 }
 #[derive(Default)]
-struct Slots {
+struct Slots<'py> {
     // The normal $1, $2, ... prefix already names its wire slots. Only reordered
     // or fragment-shifted positions need entries in the sparse map.
     ordered: usize,
-    names: HashMap<String, usize>,
-    positions: HashMap<usize, usize>,
+    names: HashMap<String, Slot<'py>>,
+    positions: HashMap<usize, Slot<'py>>,
 }
-impl Slots {
-    fn get(&self, key: Key<'_>) -> Option<usize> {
+impl<'py> Slots<'py> {
+    fn get(&self, key: Key<'_>) -> Option<Slot<'py>> {
         match key {
-            Key::Name(name) => self.names.get(name),
-            Key::Index(i) if i < self.ordered => return Some(i.wrapping_add(1)),
-            Key::Index(i) => self.positions.get(&i),
+            Key::Name(name) => self.names.get(name).cloned(),
+            Key::Index(i) if i < self.ordered => Some(Slot::Wire(i.wrapping_add(1))),
+            Key::Index(i) => self.positions.get(&i).cloned(),
         }
-        .copied()
     }
-    fn remember(&mut self, key: Key<'_>, slot: usize) {
-        match key {
-            Key::Name(name) => {
+    fn remember(&mut self, key: Key<'_>, slot: Slot<'py>) {
+        match (key, slot) {
+            (Key::Name(name), slot) => {
                 self.names.insert(name.to_owned(), slot);
             },
-            Key::Index(i) if i == self.ordered && i.wrapping_add(1) == slot => self.ordered = slot,
-            Key::Index(i) => {
+            (Key::Index(i), Slot::Wire(n)) if i == self.ordered && i.wrapping_add(1) == n => {
+                self.ordered = n;
+            },
+            (Key::Index(i), slot) => {
                 self.positions.insert(i, slot);
             },
         }
+    }
+    /// Direct calls have already required a value for each reference. Reusable
+    /// SQL can have missing defaults, but its positions must still be contiguous.
+    fn check_positions(&self, py: Python<'_>, supplied: usize) -> PyResult<()> {
+        let distinct = self.ordered.wrapping_add(self.positions.len());
+        if let Some(i) =
+            (self.ordered..supplied.max(distinct)).find(|i| !self.positions.contains_key(i))
+        {
+            if i < supplied {
+                return Err(unreferenced(py, i)?);
+            }
+            let err = binding_error(py, "numbered placeholders must not skip a position")?;
+            Key::Index(i).label(err.value(py))?;
+            return Err(err);
+        }
+        Ok(())
     }
 }
 /// A repeatable statement has one row of fixed child values and root slots selected by
@@ -576,9 +580,10 @@ impl Slots {
 #[derive(Default)]
 pub(crate) struct BatchSlots {
     live: Vec<(usize, SlotKey, bool)>,
-    named: bool,
+    fixed_names: Vec<Py<PyString>>,
+    positional_structure: bool,
     fixed: Vec<Py<PyAny>>,
-    captured: bool,
+    style: Option<Style>,
 }
 enum SlotKey {
     Name(Py<PyString>),
@@ -614,22 +619,29 @@ impl<'a, 'py> Bundle<'a, 'py> {
             .cast_exact::<PyDict>()
             .map_or(Self::Other(value), Self::Dict)
     }
-    fn by_index(self, index: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
-        match self {
-            Self::Tuple(tuple) => Ok(if index < tuple.len() {
-                Some(tuple.get_borrowed_item(index)?.to_owned())
-            } else {
-                None
-            }),
-            Self::List(list) => optional(list.get_item(index), list.py()),
-            Self::Dict(dict) => optional(dict.get_item(index), dict.py()).map(Option::flatten),
-            Self::Other(obj) => optional(obj.get_item(index), obj.py()),
+    fn by_index(self, index: usize, len: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
+        if index >= len {
+            return Ok(None);
+        }
+        let (item, py) = match self {
+            Self::Tuple(tuple) => return Ok(Some(tuple.get_borrowed_item(index)?.to_owned())),
+            Self::List(list) => (list.get_item(index), list.py()),
+            Self::Dict(_) => unreachable!("named parameter container"),
+            Self::Other(obj) => (obj.get_item(index), obj.py()),
+        };
+        match item {
+            Err(err) if err.is_instance_of::<PyIndexError>(py) => Ok(None),
+            result => result.map(Some),
         }
     }
     fn by_name<K: IntoPyObject<'py>>(self, key: K) -> PyResult<Option<Bound<'py, PyAny>>> {
         match self {
-            Self::Dict(dict) => optional(dict.get_item(key), dict.py()).map(Option::flatten),
-            Self::Other(obj) => optional(obj.get_item(key), obj.py()),
+            Self::Dict(dict) => dict.get_item(key),
+            // Only a missing key permits a prepared statement to use its default.
+            Self::Other(obj) => match obj.get_item(key) {
+                Err(err) if err.is_instance_of::<PyKeyError>(obj.py()) => Ok(None),
+                result => result.map(Some),
+            },
             Self::Tuple(_) | Self::List(_) => unreachable!("positional parameter container"),
         }
     }
@@ -646,6 +658,9 @@ impl BatchSlots {
                 visit.call(name)?;
             }
         }
+        for name in &self.fixed_names {
+            visit.call(name)?;
+        }
         for value in &self.fixed {
             visit.call(value)?;
         }
@@ -657,54 +672,69 @@ impl BatchSlots {
     }
     pub(crate) fn bind(&self, bundle: &Bound<'_, PyAny>) -> PyResult<Vec<Py<PyAny>>> {
         let py = bundle.py();
-        let named = is_mapping(bundle);
-        if bundle.is_instance_of::<PyString>()
-            || bundle.is_instance_of::<PyBytes>()
-            || bundle.is_instance_of::<PyByteArray>()
-            || crate::value_protocol::is_sequence_value(bundle)
-            || !(named || bundle.is_instance_of::<PySequence>())
-        {
+        let Some(collection) = Collection::of(bundle)? else {
             return Err(binding_error(
                 py,
-                "params must be a mapping or a non-text sequence of values",
+                "params must be a mapping or a sequence of values",
             )?);
+        };
+        if self.style == Some(Style::Captured) {
+            if !bundle.is_empty()? {
+                return Err(binding_error(
+                    py,
+                    "params must be empty: captured SQL has no externally rebindable parameters",
+                )?);
+            }
+            return self.defaults(py);
         }
-        if self.captured && !bundle.is_empty()? {
+        let named = matches!(collection, Collection::Mapping);
+        if !self.live.is_empty() && (self.style == Some(Style::Named)) != named {
             return Err(binding_error(
                 py,
-                "params must be empty: captured SQL has no externally rebindable parameters",
-            )?);
-        }
-        let mut values: Vec<_> = self.fixed.iter().map(|v| v.clone_ref(py)).collect();
-        if !self.live.is_empty() && self.named != named {
-            return Err(binding_error(
-                py,
-                if self.named {
+                if self.style == Some(Style::Named) {
                     "params must be a mapping for named placeholders"
                 } else {
-                    "params must be a non-text sequence for numbered placeholders"
+                    "params must be a sequence for numbered placeholders"
                 },
             )?);
         }
-        if !self.captured && !self.named {
+        let supplied = if named {
+            // Unused names are allowed. Names that selected SQL are not unused.
+            for name in &self.fixed_names {
+                let name = name.bind(py);
+                if bundle.contains(name)? {
+                    let err = binding_error(
+                        py,
+                        "omit this key: SQL structure is fixed before execution",
+                    )?;
+                    Key::Name(name.to_str()?).label(err.value(py))?;
+                    return Err(err);
+                }
+            }
+            0
+        } else {
             let supplied = bundle.len()?;
             if supplied > self.live.len() {
-                let index = (0..supplied)
-                    .find(|i| {
-                        !self
-                            .live
-                            .iter()
-                            .any(|(_, key, _)| matches!(key, SlotKey::Index(read) if i == read))
-                    })
-                    .unwrap_or(self.live.len());
-                return Err(unreferenced(py, index)?);
+                // Compact replacement positions need not be SQL placeholder numbers.
+                if self.positional_structure {
+                    let err = binding_error(py, "too many positional values")?;
+                    let expected = self.live.len();
+                    let message = format!(
+                        "expected {expected} positional values, received {supplied}; omit fixed SQL structure"
+                    );
+                    err.value(py).setattr("args", (message,))?;
+                    return Err(err);
+                }
+                return Err(unreferenced(py, self.live.len())?);
             }
-        }
+            supplied
+        };
+        let mut values: Vec<_> = self.fixed.iter().map(|v| v.clone_ref(py)).collect();
         let bundle = Bundle::new(bundle);
-        for (index, key, default) in &self.live {
+        for (offset, (index, key, default)) in self.live.iter().enumerate() {
             match match key {
                 SlotKey::Name(name) => bundle.by_name(name.bind(py)),
-                SlotKey::Index(i) => bundle.by_index(*i),
+                SlotKey::Index(_) => bundle.by_index(offset, supplied),
             }? {
                 Some(value) => {
                     *values
@@ -712,7 +742,7 @@ impl BatchSlots {
                         .expect("slot selected during binding") = value.unbind();
                 },
                 None => {
-                    if !*default {
+                    if !named || !*default {
                         return Err(key.missing(py)?);
                     }
                 },
@@ -725,8 +755,7 @@ impl BatchSlots {
     /// Width of a tuple prefix that already matches the server slots, without fixed
     /// or reordered positions. A tuple of any other length takes the checked path.
     pub(crate) fn positional_width(&self) -> Option<usize> {
-        (!self.captured
-            && !self.named
+        (self.style == Some(Style::Numbered)
             && self.live.len() == self.fixed.len()
             && self.live.iter().enumerate().all(|(i, (slot, key, _))| {
                 *slot == i && matches!(key, SlotKey::Index(k) if *k == i)
@@ -740,24 +769,6 @@ impl BatchSlots {
         }
         Ok(self.fixed.iter().map(|v| v.clone_ref(py)).collect())
     }
-}
-fn optional<T>(result: PyResult<T>, py: Python<'_>) -> PyResult<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(err)
-            if err.is_instance_of::<PyKeyError>(py) || err.is_instance_of::<PyIndexError>(py) =>
-        {
-            Ok(None)
-        },
-        Err(err) => Err(err),
-    }
-}
-/// Whether a parameter container binds by name. A tuple or list never does; answering
-/// that from its type flags skips the Python-level `collections.abc.Mapping` check that
-/// PyO3 runs for anything other than a `dict`.
-fn is_mapping(bundle: &Bound<'_, PyAny>) -> bool {
-    !(bundle.is_instance_of::<PyTuple>() || bundle.is_instance_of::<PyList>())
-        && bundle.is_instance_of::<PyMapping>()
 }
 /// Render one graph iteratively. Never hash or compare bound Python values. A fragment has its own
 /// lexical scope; whitespace around inserted SQL prevents partial tokens or trailing comments from
@@ -774,44 +785,23 @@ pub(crate) fn bind_text<'py>(
     adapt_literals: bool,
     mut batch: Option<&mut BatchSlots>,
 ) -> PyResult<(Rendered, Vec<Py<PyAny>>, Option<Origins>)> {
-    // Built-in sequences are already admitted. Keep their borrowed container for
-    // the root fragment instead of rechecking ABCs and rediscovering it per slot.
-    let root_sequence = params.and_then(|p| {
-        p.cast_exact::<PyTuple>()
-            .map(Bundle::Tuple)
-            .or_else(|_| p.cast_exact::<PyList>().map(Bundle::List))
-            .ok()
-    });
-    let named = root_sequence.is_none() && params.is_some_and(is_mapping);
-    if let Some(p) = params
-        && root_sequence.is_none()
-        && (p.is_instance_of::<PyString>()
-            || p.is_instance_of::<PyBytes>()
-            || p.is_instance_of::<PyByteArray>()
-            || p.is_instance_of::<pyo3::types::PyMemoryView>()
-            || crate::value_protocol::is_sequence_value(p)
-            || !(named || p.is_instance_of::<PySequence>()))
-    {
-        return Err(pyo3::exceptions::PyTypeError::new_err(
-            "query parameters must be a mapping or a sequence of values; write (value,) for a single parameter",
-        ));
-    }
-    // Every element of a positional sequence must be referenced: an unused trailing value
-    // is almost always a misplaced argument, not an intentional extra.
-    let mut positional = match params {
-        Some(p) if batch.is_none() && !captured && !named => Some(Referenced::new(p.len()?)),
-        _ => None,
-    };
+    let py = query.py();
+    let root_bundle = params.map(Bundle::new);
     let mut frame = Frame::new(sql, params.cloned(), 0, captured)?;
     let mut parents = Vec::new();
     let mut rendered = String::with_capacity(frame.text.len());
     let mut holes = Vec::new();
     let mut values = Vec::new();
-    let mut owners = HashMap::<usize, (Bound<'py, PyAny>, Slots, Bound<'py, PyAny>)>::new();
+    let mut owners = HashMap::<usize, (Bound<'py, PyAny>, Slots<'py>, Bound<'py, PyAny>)>::new();
     let mut origins = Origins::default();
     let mut root_slots = Slots::default();
     let mut active = std::collections::HashSet::new();
     loop {
+        let slots = if frame.owner == 0 {
+            &mut root_slots
+        } else {
+            &mut owners.get_mut(&frame.owner).expect("live fragment owner").1
+        };
         let source = frame
             .text
             .get(frame.cursor..)
@@ -819,6 +809,9 @@ pub(crate) fn bind_text<'py>(
         let Some(token) = reference(source, standard, frame.interpolation)? else {
             if frame.captured && source.as_bytes().contains(&0) {
                 return Err(encoding("interpolation inside SQL quotes or comments"));
+            }
+            if !frame.captured {
+                slots.check_positions(py, frame.positional.unwrap_or_default())?;
             }
             rendered.push_str(source);
             if let Some((at, start, value)) = frame.literal.take() {
@@ -845,73 +838,119 @@ pub(crate) fn bind_text<'py>(
             ));
         }
         rendered.push_str(token.before);
-        if frame.owner == 0
-            && let (Some(seen), Key::Index(i)) = (positional.as_mut(), token.key)
-        {
-            seen.mark(i);
-        }
         if frame.style.is_some_and(|style| style != token.style) {
             return Err(encoding("use one parameter style per SQL fragment"));
         }
         let live = batch.is_some() && frame.owner == 0 && !frame.captured;
         let bundle = frame.params.as_ref();
         if !live && bundle.is_none() {
-            return Err(token.key.missing(query.py())?);
+            return Err(token.key.missing(py)?);
         }
-        let sequence = (frame.owner == 0).then_some(root_sequence).flatten();
         if frame.style.is_none()
             && let Some(b) = bundle
-            && (token.style == Style::Named) != (sequence.is_none() && is_mapping(b))
+            && (token.style == Style::Named) != frame.positional.is_none()
             && !(live && b.is_empty()?)
         {
             return Err(binding_error(
-                query.py(),
+                py,
                 if token.style == Style::Named {
                     "params must be a mapping for named placeholders"
                 } else {
-                    "params must be a non-text sequence for numbered placeholders"
+                    "params must be a sequence for numbered placeholders"
                 },
             )?);
         }
         frame.style = Some(token.style);
-        let slots = if frame.owner == 0 {
-            &mut root_slots
-        } else {
-            &mut owners.get_mut(&frame.owner).expect("live fragment owner").1
-        };
         if token.style == Style::Captured {
             frame.interpolation = frame.interpolation.wrapping_add(1);
         }
-        if let Some(slot) = slots.get(token.key) {
-            if frame.type_only {
-                return Err(
-                    Failure::Shape("SQL type expression cannot bind a value").python(false, false)
-                );
-            }
-            write!(rendered, "${slot}").expect("String formatting");
-            continue;
-        }
-        let py = query.py();
-        let value = if let (Some(sequence), Key::Index(i)) = (sequence, token.key) {
-            sequence.by_index(i)?
-        } else if let Some(b) =
-            bundle.filter(|b| !live || (token.style == Style::Named) == is_mapping(b))
-        {
-            let bundle = Bundle::new(b);
-            match token.key {
-                Key::Name(name) => bundle.by_name(name)?,
-                Key::Index(i) => bundle.by_index(i)?,
-            }
-        } else {
-            None
+        // The root template and composed statements visit each interpolation
+        // exactly once. Nested fragments can recur, including captured children.
+        let reusable = frame.owner != 0 || !frame.captured;
+        let known = if reusable { slots.get(token.key) } else { None };
+        let remember = known.is_none() && !frame.captured;
+        let value = match known {
+            Some(Slot::Wire(slot)) => {
+                if frame.type_only {
+                    return Err(Failure::Shape("SQL type expression cannot bind a value")
+                        .python(false, false));
+                }
+                write!(rendered, "${slot}").expect("String formatting");
+                continue;
+            },
+            Some(Slot::Sql(value)) => Some(value),
+            None => {
+                let bundle = if frame.owner == 0 {
+                    root_bundle
+                } else {
+                    bundle.map(Bundle::new)
+                };
+                match (bundle, token.key, frame.positional) {
+                    (Some(b), Key::Name(name), None) => b.by_name(name)?,
+                    (Some(b), Key::Index(i), Some(len)) => b.by_index(i, len)?,
+                    _ => None,
+                }
+            },
         };
         if !live && value.is_none() {
             return Err(token.key.missing(py)?);
         }
         let default = value.is_some();
         let value = value.unwrap_or_else(|| py.None().into_bound(py));
+        // Exact built-in data cannot be a fragment or dispatch a user __class__
+        // hook. Subclasses and other objects keep the checked structural path.
+        let plain = value.is_none()
+            || value.is_exact_instance_of::<PyInt>()
+            || value.is_exact_instance_of::<PyBool>()
+            || value.is_exact_instance_of::<PyFloat>()
+            || value.is_exact_instance_of::<PyString>()
+            || value.is_exact_instance_of::<PyBytes>();
+        let atom = value.is_exact_instance(literal_atom);
+        let is_template = template.is_some_and(|ty| value.is_exact_instance(ty));
+        let fragment = !plain && (atom || is_template || value.is_instance(query)?);
+        let quoted_name = !plain && !fragment && value.is_instance(identifier)?;
+        if !fragment && !quoted_name {
+            if frame.type_only {
+                return Err(
+                    Failure::Shape("SQL type expression cannot bind a value").python(false, false)
+                );
+            }
+            if live && let Some(plan) = batch.as_deref_mut() {
+                let key = match token.key {
+                    Key::Name(n) => SlotKey::Name(n.into_pyobject(py)?.unbind()),
+                    Key::Index(i) => SlotKey::Index(i),
+                };
+                plan.live.push((values.len(), key, default));
+            }
+            origins.record(values.len(), token.key);
+            values.push(value.unbind());
+            let slot = values.len();
+            if reusable {
+                slots.remember(token.key, Slot::Wire(slot));
+            }
+            write!(rendered, "${slot}").expect("String formatting");
+            continue;
+        }
+        if remember {
+            slots.remember(token.key, Slot::Sql(value.clone()));
+            if live && let Some(plan) = batch.as_deref_mut() {
+                match token.key {
+                    Key::Name(name) => plan.fixed_names.push(name.into_pyobject(py)?.unbind()),
+                    Key::Index(_) => plan.positional_structure = true,
+                }
+            }
+        }
+        if quoted_name {
+            let quoted = identifier
+                .call_method1(intern!(py, "_sql"), (value,))?
+                .extract::<PyBackedStr>()?;
+            rendered.push(' ');
+            rendered.push_str(&quoted);
+            rendered.push(' ');
+            continue;
+        }
         let mut pending = None;
-        let value = if value.is_exact_instance(literal_atom) {
+        let value = if atom {
             let label =
                 |err| crate::failure::label_input(err, py, |_| Ok("Literal.value".to_owned()));
             let payload = value.getattr(intern!(py, "value"))?;
@@ -955,77 +994,49 @@ pub(crate) fn bind_text<'py>(
         } else {
             value
         };
-        // Exact built-in data cannot be a fragment or dispatch a user __class__
-        // hook. Subclasses and other objects keep the checked structural path.
-        let plain = value.is_none()
-            || value.is_exact_instance_of::<PyInt>()
-            || value.is_exact_instance_of::<PyBool>()
-            || value.is_exact_instance_of::<PyFloat>()
-            || value.is_exact_instance_of::<PyString>()
-            || value.is_exact_instance_of::<PyBytes>();
-        let is_template = template.is_some_and(|ty| value.is_exact_instance(ty));
-        if !plain && (value.is_instance(query)? || is_template) {
-            let owner = value.as_ptr().addr();
-            if !active.insert(owner) {
-                return Err(encoding("cyclic SQL fragment"));
-            }
-            let entry = owners.entry(owner);
-            let record = match entry {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    let fragment = if is_template {
-                        query.call1((&value,))?
-                    } else {
-                        value.clone()
-                    };
-                    e.insert((value, Slots::default(), fragment))
-                },
-            };
-            let mut child = Frame::new(
-                record.2.getattr(intern!(py, "_text"))?.extract()?,
-                Some(record.2.getattr(intern!(py, "_params"))?),
-                owner,
-                record.2.getattr(intern!(py, "_captured"))?.extract()?,
-            )?;
-            child.type_only =
-                frame.type_only || record.2.getattr(intern!(py, "_type_only"))?.is_truthy()?;
-            rendered.push(' ');
-            child.literal = pending.map(|(at, value)| (at, rendered.len(), value));
-            parents.push(std::mem::replace(&mut frame, child));
-        } else if !plain && value.is_instance(identifier)? {
-            let quoted = identifier
-                .call_method1(intern!(py, "_sql"), (value,))?
-                .extract::<PyBackedStr>()?;
-            rendered.push(' ');
-            rendered.push_str(&quoted);
-            rendered.push(' ');
-        } else {
-            if frame.type_only {
-                return Err(
-                    Failure::Shape("SQL type expression cannot bind a value").python(false, false)
-                );
-            }
-            if live && let Some(plan) = batch.as_deref_mut() {
-                plan.named = token.style == Style::Named;
-                let key = match token.key {
-                    Key::Name(n) => SlotKey::Name(n.into_pyobject(py)?.unbind()),
-                    Key::Index(i) => SlotKey::Index(i),
-                };
-                plan.live.push((values.len(), key, default && plan.named));
-            }
-            origins.record(values.len(), token.key);
-            values.push(value.unbind());
-            let slot = values.len();
-            slots.remember(token.key, slot);
-            write!(rendered, "${slot}").expect("String formatting");
+        let owner = value.as_ptr().addr();
+        if !active.insert(owner) {
+            return Err(encoding("cyclic SQL fragment"));
         }
+        let entry = owners.entry(owner);
+        let record = match entry {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let fragment = if is_template {
+                    query.call1((&value,))?
+                } else {
+                    value.clone()
+                };
+                e.insert((value, Slots::default(), fragment))
+            },
+        };
+        let mut child = Frame::new(
+            record.2.getattr(intern!(py, "_text"))?.extract()?,
+            Some(record.2.getattr(intern!(py, "_params"))?),
+            owner,
+            record.2.getattr(intern!(py, "_captured"))?.extract()?,
+        )?;
+        child.type_only =
+            frame.type_only || record.2.getattr(intern!(py, "_type_only"))?.is_truthy()?;
+        rendered.push(' ');
+        child.literal = pending.map(|(at, value)| (at, rendered.len(), value));
+        parents.push(std::mem::replace(&mut frame, child));
     }
     if let Some(plan) = batch {
+        // Replacement rows contain only the outer data positions, in source order.
+        // Keep the wire destination and original diagnostic label alongside each.
+        plan.style = if captured {
+            Some(Style::Captured)
+        } else {
+            frame.style
+        };
+        if plan.style == Some(Style::Numbered) && !root_slots.positions.is_empty() {
+            plan.live.sort_unstable_by_key(|(_, key, _)| match key {
+                SlotKey::Index(i) => *i,
+                SlotKey::Name(_) => unreachable!("numbered parameter plan"),
+            });
+        }
         plan.fixed = std::mem::take(&mut values);
-        plan.captured = captured;
-    }
-    if let Some(index) = positional.and_then(|seen| seen.first_unreferenced()) {
-        return Err(unreferenced(query.py(), index)?);
     }
     Ok((
         Rendered::new(rendered, holes, adapt_literals),

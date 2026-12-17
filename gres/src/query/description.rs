@@ -24,6 +24,18 @@ pub(crate) struct Description {
     // A released backend requires revalidation; a held prepared statement keeps its identity.
     pub(crate) target: Target,
 }
+/// A row declaration can reuse native plans without retaining the SQL,
+/// statement handle, parameter labels or other Python objects in Description.
+#[pyo3::pyclass(frozen, module = "gres._lib")]
+pub(crate) struct RowSignature(Arc<Signature>);
+
+#[pyo3::pymethods]
+impl RowSignature {
+    pub(crate) fn matches(&self, desc: &Description) -> bool {
+        self.0.same_result(desc)
+    }
+}
+
 /// Backend descriptor, shareable across admitted operations. Never retains Python values.
 pub(crate) struct Signature {
     /// Unique among this process's signatures. A statement-cache hit returns the same
@@ -58,11 +70,14 @@ impl Signature {
     /// Whether `current` describes the same parameters and result, so values converted and
     /// rows planned against this signature remain valid for it.
     pub(crate) fn matches(&self, current: &Self) -> bool {
+        self.params == current.params && self.same_result(current)
+    }
+    /// Parameter codecs are checked independently of the result projection.
+    pub(crate) fn same_result(&self, current: &Self) -> bool {
         self.shape == current.shape
-            && self.params == current.params
-            && self.layout.names == current.layout.names
             && self.layout.oids == current.layout.oids
             && self.layout.typmods == current.layout.typmods
+            && self.layout.names == current.layout.names
     }
 }
 impl std::ops::Deref for Description {
@@ -105,6 +120,12 @@ impl Description {
     #[getter]
     fn signature_id(&self) -> u64 {
         self.signature.id
+    }
+    #[getter]
+    fn row_signature(&self) -> Option<RowSignature> {
+        // Keep only small layouts. Large results still use statement-id lookups.
+        (self.outputs.is_ok() && self.retained_bytes() <= 16 * 1024)
+            .then(|| RowSignature(Arc::clone(&self.signature)))
     }
     /// Label a failure with the caller's placeholder, not its renumbered Bind slot.
     pub(super) fn label_parameter(&self, index: usize, error: &Bound<'_, PyAny>) -> PyResult<()> {

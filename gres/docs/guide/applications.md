@@ -4,15 +4,16 @@ description: Manage a gres.Pool in ASGI lifespans (FastAPI, Starlette, Litestar)
 
 # Web apps and testing
 
-Open one `Pool` per process on startup, close it on shutdown, and type query helpers against [`Executor`](../api/queries.md#gres.Executor) so they run on a pool, checked-out connection, or transaction.
+Type query helpers against [`Executor`](../api/queries.md#gres.Executor) to reuse them with a pool, a checked-out connection, or a transaction.
 
 ## ASGI lifespan
 
-Open the pool inside the application [lifespan](https://starlette.dev/lifespan/) so it binds to the server's event loop and closes cleanly on exit:
+Open one pool per event loop in the application [lifespan](https://starlette.dev/lifespan/) and close it on shutdown. FastAPI, Starlette and Litestar all accept a lifespan context manager.
+
+This FastAPI app and the tests below use `station(id int PRIMARY KEY, name text NOT NULL)`.
 
 ```python
-# Partial: requires FastAPI. Starlette and Litestar accept the same
-# lifespan function.
+# Partial: requires FastAPI and the station table.
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -31,11 +32,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(lifespan=lifespan)
 
 
-def database(request: Request) -> Pool:
+async def database(request: Request) -> Pool:
     return request.app.state.pool
 
 
-async def find_station(db: Executor, station: int) -> dict[str, object] | None:
+async def find_station(
+    db: Executor, station: int
+) -> dict[str, object] | None:
     return await db.fetch_optional(
         'SELECT id, name FROM station WHERE id = $1', (station,)
     )
@@ -51,22 +54,28 @@ async def get_station(
     return row
 
 
-@app.post('/stations/{station}/rename')
+@app.post('/stations/{station}/rename', status_code=204)
 async def rename_station(
     station: int, name: str, pool: Annotated[Pool, Depends(database)]
 ) -> None:
     async with pool.transaction() as tx:
-        await tx.execute(
+        command = await tx.execute(
             'UPDATE station SET name = $1 WHERE id = $2', (name, station)
         )
-        await tx.execute("SELECT pg_notify('stations', $1)", (str(station),))
+        if command.row_count == 0:
+            raise HTTPException(status_code=404, detail='Station not found')
+        await tx.execute(
+            "SELECT pg_notify('stations', $1)", (str(station),)
+        )
 ```
 
-Single queries can run directly on `pool`. Open `pool.transaction()` inside the handler or service function so commit failures raise before a response is sent. Demand beyond `max_size + max_waiters` raises `PoolBusyError`, which maps cleanly to HTTP 503.
+Run single queries directly on `pool`. Keep `pool.transaction()` inside the handler so a commit failure reaches the application before it sends a response. PostgreSQL delivers the [notification](notifications.md) only on commit.
+
+When all `max_size` sessions are busy and `max_waiters` callers are queued, the pool raises `PoolBusyError` for new requests. Map it to HTTP 503.
 
 ## Testing with pytest-asyncio
 
-With [pytest-asyncio](https://pytest-asyncio.readthedocs.io/), share one session-scoped pool and wrap each test in a transaction that rolls back on teardown:
+Share a session-scoped pool and roll back each test's transaction on teardown. Both [pytest-asyncio](https://pytest-asyncio.readthedocs.io/) loop scopes must match the pool fixture's scope so tests and fixtures use the event loop that opened the pool:
 
 ```toml
 # Configuration: pyproject.toml. Fixtures and tests share the session
@@ -78,8 +87,8 @@ asyncio_default_test_loop_scope = "session"
 ```
 
 ```python
-# Partial: conftest.py and a test module. PGHOST, PGDATABASE, and the
-# other PG* variables select a test database.
+# Partial: conftest.py and a test module. Set PGHOST, PGDATABASE and
+# PGUSER for a test database with an empty station table.
 from collections.abc import AsyncIterator
 
 import pytest_asyncio
@@ -102,12 +111,10 @@ async def db(pool: Pool) -> AsyncIterator[Transaction]:
 async def test_rename(db: Transaction) -> None:
     await db.execute("INSERT INTO station VALUES (1, 'Harbour')")
     await db.execute("UPDATE station SET name = 'Port' WHERE id = 1")
-    assert (
-        await db.fetch_one(
-            'SELECT name FROM station WHERE id = 1', row=scalar(str)
-        )
-        == 'Port'
+    name = await db.fetch_one(
+        'SELECT name FROM station WHERE id = 1', row=scalar(str)
     )
+    assert name == 'Port'
 ```
 
-Code taking an `Executor` runs inside `db`; nested `transaction()` calls become savepoints and roll back with the fixture. Tests needing a separate session (such as `LISTEN`) should use `pool` directly and clean up their own tables (or isolate databases per worker). Both pytest-asyncio loop-scope settings must match the pool fixture's scope because connections are bound to their opening event loop.
+Pass `db` to helpers that accept an `Executor`. Nested `transaction()` calls create savepoints that roll back with the fixture. For tests that need a separate session, such as `LISTEN`, use `pool` directly and clean up their tables or isolate databases per worker.

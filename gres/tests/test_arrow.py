@@ -187,6 +187,196 @@ def test_copy_from_arrow_writes_every_source_field_by_default(
     asyncio.run(run())
 
 
+def test_copy_from_arrow_rejects_zero_field_schema(postgres: Postgres) -> None:
+    async def run() -> None:
+        async with postgres.connect() as db, postgres.connect() as other:
+            await db.execute('CREATE TEMP TABLE defaults(i int DEFAULT 7)')
+            sql = 'SELECT FROM generate_series(1, 2)'
+            table = await db.fetch_arrow(sql)
+            assert table.num_rows == 2 and table.num_columns == 0
+            batches = table.to_batches()
+
+            async def unadvertised() -> AsyncIterator[RecordBatch]:
+                for batch in batches:
+                    yield batch
+
+            async with other.stream_arrow(sql) as stream:
+                for source in (table, batches[0], batches, unadvertised(), stream):
+                    with pytest.raises(ValueError, match='at least one column'):
+                        await db.copy_from_arrow('defaults', source)
+                assert (await anext(stream)).num_rows == 2
+            with pytest.raises(ValueError, match='at least one column'):
+                await db.copy_from_arrow('defaults', table, columns=[])
+            with pytest.raises(TypeError, match='missing Arrow column'):
+                await db.copy_from_arrow('defaults', table, columns=['i'])
+            assert await db.fetch_all('SELECT * FROM defaults') == []
+
+    asyncio.run(run())
+
+
+def test_copy_arrow_requires_explicit_column_names(postgres: Postgres) -> None:
+    def unread() -> Iterator[RecordBatch]:
+        pytest.fail('COPY consumed batches with rejected columns')
+        yield from ()
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            for columns in (iter(['id']), {'id': None}.keys(), 'id'):
+                with pytest.raises(TypeError, match='columns must be a list or tuple'):
+                    await db.copy_from_arrow('missing_table', unread(), columns=columns)  # pyright: ignore[reportArgumentType]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    'stop', ['yield', 'return', 'raise', 'deadline', 'transaction']
+)
+def test_arrow_inference_cancellation_before_dispatch(
+    postgres: Postgres, stop: str
+) -> None:
+    from arro3.core import Array
+    from gres import errors
+
+    async def run() -> None:
+        waiting = asyncio.Event()
+        batch = RecordBatch.from_arrays(
+            [Array([1], type=DataType.int32())], names=['i']
+        )
+
+        async def batches() -> AsyncIterator[RecordBatch]:
+            waiting.set()
+            try:
+                await asyncio.Future[None]()
+            except asyncio.CancelledError:
+                if stop == 'return':
+                    return
+                if stop == 'raise':
+                    raise ValueError('producer cleanup failed') from None
+                yield batch
+
+        async with postgres.connect() as db:
+            await db.execute('CREATE TEMP TABLE inferred(i int)')
+            if stop == 'transaction':
+                tx = db.transaction(timeout=0.2)
+                async with asyncio.timeout(2):
+                    with pytest.raises(errors.TimeoutError) as caught:
+                        async with tx:
+                            await tx.copy_from_arrow(
+                                'inferred', batches(), timeout=None
+                            )
+                assert waiting.is_set()
+                assert caught.value.dispatch_state == 'not_sent'
+                assert caught.value.connection_invalidated is True
+                assert tx.outcome == 'rolled_back'
+                return
+            if stop == 'deadline':
+                async with asyncio.timeout(2):
+                    with pytest.raises(errors.TimeoutError) as caught:
+                        await db.copy_from_arrow('inferred', batches(), timeout=0.1)
+                assert waiting.is_set()
+                assert caught.value.dispatch_state == 'not_sent'
+                assert caught.value.connection_invalidated is False
+            else:
+                task = asyncio.create_task(db.copy_from_arrow('inferred', batches()))
+                await asyncio.wait_for(waiting.wait(), 2)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            assert await db.fetch_all('SELECT i FROM inferred') == []
+
+    asyncio.run(run())
+
+
+def test_arrow_discovery_reserves_the_destination_session(postgres: Postgres) -> None:
+    from arro3.core import Array
+    from gres import errors, scalar
+
+    async def run() -> None:
+        batch = RecordBatch.from_arrays(
+            [Array([1], type=DataType.int32())], names=['i']
+        )
+        async with postgres.connect() as db:
+            await db.execute('CREATE TEMP TABLE inferred(i int)')
+            async with db.transaction() as outer:
+                async with outer.transaction() as inner:
+
+                    async def rollback_savepoint() -> AsyncIterator[RecordBatch]:
+                        await inner.rollback()
+                        yield batch
+
+                    with pytest.raises(errors.InterfaceError, match='in progress'):
+                        await outer.copy_from_arrow('inferred', rollback_savepoint())
+                    await inner.rollback()
+                await outer.execute('INSERT INTO inferred VALUES (2)')
+
+            async def rollback_session() -> AsyncIterator[RecordBatch]:
+                await db.execute('ROLLBACK')
+                yield batch
+
+            await db.execute('BEGIN')
+            with pytest.raises(errors.InterfaceError, match='in progress'):
+                await db.copy_from_arrow('inferred', rollback_session())
+            await db.execute('ROLLBACK')
+            assert await db.fetch_all('SELECT i FROM inferred', row=scalar(int)) == [2]
+
+            pulled = False
+
+            async def source() -> AsyncIterator[RecordBatch]:
+                nonlocal pulled
+                pulled = True
+                yield batch
+
+            first = source()
+            async with db.stream('SELECT 1'):
+                with pytest.raises(errors.InterfaceError, match='in progress'):
+                    await db.copy_from_arrow('inferred', first)
+            assert not pulled
+            assert (await db.copy_from_arrow('inferred', first)).row_count == 1
+
+            tx = db.transaction()
+
+            async def close_root() -> AsyncIterator[RecordBatch]:
+                await tx.rollback()
+                yield batch
+
+            async def early_rollback() -> None:
+                async with tx:
+                    with pytest.raises(
+                        errors.InterfaceError, match='in progress'
+                    ) as caught:
+                        await tx.copy_from_arrow('inferred', close_root())
+                    assert caught.value.transaction_outcome is None
+                    await tx.copy_from_arrow('inferred', close_root())
+
+            with pytest.raises(errors.InterfaceError, match='in progress') as escaped:
+                await early_rollback()
+            assert escaped.value.transaction_outcome == tx.outcome == 'rolled_back'
+
+    asyncio.run(run())
+
+
+def test_arrow_discovery_timeout_belongs_to_the_current_operation(
+    postgres: Postgres,
+) -> None:
+    from gres import errors
+
+    async def batches() -> AsyncIterator[RecordBatch]:
+        yield await asyncio.Future[RecordBatch]()
+
+    async def run() -> None:
+        async with postgres.connect() as db, db.transaction() as tx:
+            await tx.execute('CREATE TEMP TABLE inferred(i int)')
+            for timeout in (0, 0.05):
+                with pytest.raises(errors.TimeoutError) as caught:
+                    await tx.copy_from_arrow('inferred', batches(), timeout=timeout)
+                assert caught.value.dispatch_state == 'not_sent'
+                assert caught.value.transaction_aborted is False
+                assert caught.value.transaction_outcome is None
+            assert await tx.fetch_all('SELECT i FROM inferred') == []
+
+    asyncio.run(run())
+
+
 def test_arrow_inference_imports_each_foreign_batch_once(postgres: Postgres) -> None:
     from contextvars import ContextVar
     from threading import get_ident

@@ -339,6 +339,15 @@ def test_executemany_savepoint_recovery(postgres: Postgres) -> None:
 
 
 def test_isolation_and_autocommit(postgres: Postgres) -> None:
+    def transaction_flags(conn: SAConnection) -> tuple[bool, bool]:
+        # Inside a transaction the dialect reads live settings, not the
+        # configured values cached on the pooled connection.
+        dialect: Any = conn.dialect
+        return (
+            dialect.get_readonly(conn.connection),
+            dialect.get_deferrable(conn.connection),
+        )
+
     async def run() -> None:
         engine = engine_for(postgres)
         from sqlalchemy import text
@@ -366,6 +375,7 @@ def test_isolation_and_autocommit(postgres: Postgres) -> None:
                                 )
                             )
                         ).one() == ('serializable', 'on', 'on')
+                        assert await db.run_sync(transaction_flags) == (True, True)
                 async with engine.connect() as db:
                     assert (
                         await db.execute(
@@ -374,6 +384,7 @@ def test_isolation_and_autocommit(postgres: Postgres) -> None:
                             )
                         )
                     ).one() == (True, 'off', 'off')
+                    assert await db.run_sync(transaction_flags) == (False, False)
         finally:
             await engine.dispose()
 
@@ -456,6 +467,37 @@ def test_cancel_retires_session_and_preserves_cancellation(postgres: Postgres) -
                     assert pid != first and count == 0
             finally:
                 await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_aborted_commit_reports_rollback_and_keeps_session(postgres: Postgres) -> None:
+    async def run() -> None:
+        engine = engine_for(postgres)
+        from gres.errors import TransactionLostError
+        from sqlalchemy.exc import DataError, OperationalError
+
+        try:
+            async with engine.connect() as db:
+                await db.exec_driver_sql('CREATE TEMP TABLE pending(n int)')
+                await db.commit()
+                await db.exec_driver_sql('INSERT INTO pending VALUES (1)')
+                with pytest.raises(DataError):
+                    await db.exec_driver_sql('SELECT 1/0')
+                # PostgreSQL acknowledges this COMMIT with ROLLBACK instead.
+                with pytest.raises(OperationalError) as failed:
+                    await db.commit()
+                cause = failed.value.orig
+                assert isinstance(cause, TransactionLostError)
+                assert cause.transaction_outcome == 'rolled_back'
+                assert cause.transaction_aborted is True
+                assert cause.connection_invalidated is False
+                await db.rollback()
+                assert (
+                    await db.exec_driver_sql('SELECT count(*) FROM pending')
+                ).scalar_one() == 0
+        finally:
+            await engine.dispose()
 
     asyncio.run(run())
 

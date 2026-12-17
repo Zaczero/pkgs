@@ -3,6 +3,13 @@
 from dataclasses import dataclass
 
 
+def column_names(columns: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    """Snapshot an explicit list or tuple of selected column names."""
+    if not isinstance(columns, (list, tuple)):  # pyright: ignore[reportUnnecessaryIsInstance] - runtime admission for untyped callers.
+        raise TypeError('columns must be a list or tuple of names')
+    return tuple(columns)
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class Identifier:
     """One or more literal name components. A dot inside a component is part of the name."""

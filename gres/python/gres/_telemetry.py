@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from opentelemetry.metrics import Counter, Histogram, MeterProvider
     from opentelemetry.trace import Span, Tracer, TracerProvider
 
-    from gres._query import Source
+    from gres._query import SQLSource
 
 
 PoolPhase = Literal['wait', 'create', 'reset', 'close']
@@ -44,7 +44,7 @@ class Observation:
         self._raw_shape: str | None = None
         self.first_result: Callable[[], None] | None = None
 
-    def query(self, name: str, sql: Source | Query, text: bool) -> None:
+    def query(self, name: str, sql: SQLSource | Query, text: bool) -> None:
         span = self._span
         if span is None:
             return
@@ -199,7 +199,7 @@ class Telemetry:
     def operation(
         self,
         name: str,
-        sql: Source | Query | None = None,
+        sql: SQLSource | Query | None = None,
         *,
         parameterized: bool = False,
     ) -> AbstractContextManager[Observation | None]:
@@ -225,7 +225,7 @@ class Telemetry:
     def _record(
         self,
         name: str,
-        sql: Source | Query | None,
+        sql: SQLSource | Query | None,
         span: Span | None,
         stream: bool,
         parameterized: bool,

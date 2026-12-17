@@ -13,7 +13,7 @@ hide:
 
 # <span>Rust speed.</span> <span>Python feel.</span> <span>All of PostgreSQL.</span>
 
-Gres is an async PostgreSQL and PostGIS driver for Python, with a Rust core, strict types end to end, and Arrow, COPY and spatial data built in.
+Gres is an async PostgreSQL and PostGIS driver for Python with a Rust core. Fetch typed rows, stream Arrow batches, or load tables with binary COPY.
 
 [Get started](installation.md){ .md-button .md-button--primary }
 [User guide](guide/index.md){ .md-button }
@@ -50,7 +50,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment, like libpq clients.
+`Pool()` reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment.
 
 </div>
 </div>
@@ -68,9 +68,9 @@ Reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment, like libpq clie
 
     ---
 
-    The wire protocol, type codecs and bulk transfer are implemented in Rust
-    and run on a dedicated I/O thread. Repeated statements are prepared
-    automatically, and batched writes are pipelined.
+    A dedicated I/O thread handles the wire protocol, type codecs and bulk
+    transfers. Gres automatically prepares repeated statements and pipelines
+    batched writes.
 
     [:octicons-arrow-right-24: Queries and transactions](guide/queries.md)
 
@@ -78,9 +78,10 @@ Reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment, like libpq clie
 
     ---
 
-    Select a scalar, tuple or dataclass as the row type. Use exact
-    representations when you need to retain array bounds, infinite dates
-    or the JSON text returned by PostgreSQL.
+    Return a tuple or dataclass per row, or use `row=scalar(int)` for one integer column.
+    Exact representations
+    preserve array bounds, infinite dates or the JSON text returned by
+    PostgreSQL.
 
     [:octicons-arrow-right-24: Types and adapters](guide/types.md)
 
@@ -114,7 +115,7 @@ Reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment, like libpq clie
 
     [:octicons-arrow-right-24: Connections](guide/connections.md)
 
--   :material-cog-sync:{ .lg .middle } **Defined failure behavior**
+-   :material-cog-sync:{ .lg .middle } **Retries and cancellation**
 
     ---
 
@@ -137,8 +138,8 @@ Reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment, like libpq clie
   </a>
   <a href="migrating/">
     <strong>Migrating</strong>
-    <span>Coming from asyncpg or Psycopg&nbsp;3?</span>
-    <small>Equivalent calls and value conventions, side by side</small>
+    <span>Switch from asyncpg or Psycopg&nbsp;3.</span>
+    <small>Compare calls, return types and transaction behavior</small>
   </a>
   <a href="api/">
     <strong>API reference</strong>

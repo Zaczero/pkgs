@@ -19,14 +19,12 @@ async def main() -> None:
             'CREATE TABLE station(id int PRIMARY KEY, name text NOT NULL)'
         )
         try:
-            # A transaction keeps one session until commit or rollback.
             async with pool.transaction() as tx:
                 await tx.execute_many(
                     'INSERT INTO station VALUES ($1, $2)',
                     [(1, 'Harbour'), (2, 'Airport')],
                 )
 
-            # Each statement on the pool borrows a session and returns it.
             async def name(station: int) -> str:
                 return await pool.fetch_one(
                     'SELECT name FROM station WHERE id = $1',
@@ -35,8 +33,9 @@ async def main() -> None:
                 )
 
             async with asyncio.TaskGroup() as group:
-                names = [group.create_task(name(station)) for station in (1, 2)]
-            print([task.result() for task in names])  # ['Harbour', 'Airport']
+                tasks = [group.create_task(name(i)) for i in (1, 2)]
+            names = [task.result() for task in tasks]
+            print(names)  # ['Harbour', 'Airport']
         finally:
             await pool.execute('DROP TABLE IF EXISTS station')
 
@@ -44,41 +43,41 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Session lease scopes:
+- **Direct calls** such as `pool.fetch_one()` borrow a session for one statement. The call's `timeout` includes checkout.
+- **`async with pool.connection() as db`** keeps one session across statements, as required for `TEMP` tables and `prepare()`. Its `timeout` covers checkout only.
+- **`async with pool.transaction() as tx`** holds one session until the block exits, even after an early `await tx.rollback()`.
+- **Streams and listeners** hold their session until the `async with` block exits.
 
-- **Direct pool call** (`pool.fetch_one`, etc.): borrows a session for that statement; `timeout` includes waiting for a session.
-- **`async with pool.connection() as db`:** holds one session across multiple statements (required for `TEMP` tables and `prepare()`); `timeout` bounds only checkout wait.
-- **`async with pool.transaction() as tx`:** holds one session through commit or rollback.
-- **Streams and listeners:** hold their session until the `async with` block exits.
-
-`async with Pool() as pool` opens and authenticates at least one session (`max(1, min_size)`) before returning. A failed `open()` cleans up partial sessions and can be retried; `aclose()` is terminal.
+Entering `async with Pool() as pool` opens and authenticates `max(1, min_size)` sessions. If `open()` fails, Gres cleans up partial sessions and you can retry. After `aclose()`, the pool cannot reopen.
 
 ### Reset on return
 
-Returning a session to the pool resets session settings, role, temporary objects, listeners, cursors, session advisory locks, and explicit `PREPARE`/`prepare()` statements before the next borrower uses it.
+Before the next borrower uses a session, Gres resets settings and role, drops temporary objects, removes listeners, closes cursors, releases session advisory locks, and clears explicit `PREPARE`/`prepare()` statements.
 
-- Gres retains its own [automatically prepared statements](queries.md#prepared-statements) unless the borrower ran DDL, `SET`, `DO`, `CALL`, or `PREPARE`, hit an error, or left an explicit statement open — in which case it runs [`DISCARD ALL`](https://www.postgresql.org/docs/current/sql-discard.html).
+- Gres normally keeps its [automatically prepared statements](queries.md#prepared-statements). It runs [`DISCARD ALL`](https://www.postgresql.org/docs/current/sql-discard.html) instead if the borrower ran DDL, `SET`, `DO`, `CALL`, or `PREPARE`, hit an error, or left an explicit statement open.
 - Returning a session with an unfinished raw `BEGIN` rolls it back and raises `InterfaceError`.
-- On successful exit from a `pool.connection()` block with an idle session, reset continues in the background. The session counts against `max_size` until it is clean. If every session is busy or resetting, checkout obeys the pool's waiter limit and the checkout timeout. A failed reset retires the session instead of raising at block exit.
+- When `pool.connection()` exits successfully with an idle session, Gres resets it in the background. The session counts toward `max_size` during reset. If all sessions are busy or resetting, the waiter limit and checkout timeout still apply. A failed reset retires the session without raising at block exit.
 - Direct single-operation calls such as `pool.fetch_one()` can also return before reset finishes. If the next operation has already checked out that session, waiting for reset counts against its operation timeout; a lost session reports `dispatch_state == 'not_sent'`.
 - Gres cannot detect `PREPARE` inside a function or (before PostgreSQL 18) `search_path` modified via `set_config()`; run those on a dedicated connection or issue `DISCARD ALL` before release.
 
 ## Size the pool
 
-- `max_size` caps total physical sessions (including connecting, resetting, and closing). Across all worker processes, keep total `max_size` below PostgreSQL's [`max_connections`](https://www.postgresql.org/docs/current/runtime-config-connection.html#GUC-MAX-CONNECTIONS) with headroom for admin and migrations.
+Share one pool per event loop. In ASGI, open and close it in the application lifespan, not at import. Four workers with two loops each and `max_size=10` can open up to 80 sessions. Allow for overlapping workers during rolling restarts.
+
+- `max_size` caps physical sessions per pool (including connecting, resetting, and closing). Keep the total below PostgreSQL's [`max_connections`](https://www.postgresql.org/docs/current/runtime-config-connection.html#GUC-MAX-CONNECTIONS) with headroom for admin and migrations.
 - `max_waiters` caps the checkout queue; excess callers fail immediately with `PoolBusyError`.
-- `min_size` keeps a baseline of idle sessions; `max_idle` expires surplus idle sessions (`None` disables expiry).
+- `min_size` sets the number of sessions the pool aims to keep open, including checked-out sessions. `max_idle` expires surplus idle sessions (`None` disables expiry).
 - A pool bounds database sessions, not client CPU; see the [eight-process timings](../benchmarks.md#result-saturated) when sizing multi-worker deployments.
 
 See the [`Pool` reference](../api/connections.md#gres.Pool) for defaults.
 
 ### Monitor the pool
 
-`pool.stats` returns a [`PoolStats`](../api/connections.md#gres.PoolStats) snapshot without borrowing a session. Unclaimed sessions mid-reset count as `resetting` rather than `idle`; once claimed they count as `in_use`. Sessions still closing after a cleanup timeout still hold capacity until `aclose()` observes completion. See [Observability](observability.md) for matching OpenTelemetry metrics.
+`pool.stats` returns a [`PoolStats`](../api/connections.md#gres.PoolStats) snapshot without borrowing a session. During reset, an unclaimed session counts as `resetting`, not `idle`. Once claimed, it counts as `in_use`. After a cleanup timeout, closing sessions occupy slots until `aclose()` observes completion. See [Observability](observability.md) for OpenTelemetry metrics.
 
 ## PgBouncer transaction pooling
 
-Set `pool_mode='transaction'` on `Pool` or `Connection` behind [PgBouncer](https://www.pgbouncer.org/features.html) `pool_mode = transaction` or any hosted transaction pooler (the default `'session'` is for direct connections and session poolers):
+Keep the default `pool_mode='session'` for direct connections and session poolers. For [PgBouncer](https://www.pgbouncer.org/features.html) with `pool_mode = transaction` or a hosted transaction pooler, set `pool_mode='transaction'` on `Pool` or `Connection`:
 
 ```python
 # Partial: configuration; the host name is a placeholder.
@@ -97,6 +96,6 @@ pool = Pool(
 
 ### Prepared statements behind a transaction pooler
 
-- By default, Gres creates no named statements in transaction mode; repeated `execute()` calls outside a transaction can still reuse built-in parameter types locally, while fetches verify result columns against the backend.
+- By default, Gres creates no named statements in transaction mode. Outside a transaction, repeated `execute()` calls can reuse built-in parameter types locally. Fetches verify result columns against the backend.
 - Pass `auto_prepare=True` only when every pooler endpoint tracks protocol-level prepared statements (`max_prepared_statements > 0`). Without tracking, backend reassignment will fail the query without replay. Tracking does not make SQL `PREPARE` or session settings portable.
 - For fresh parameter inference on every call, set `auto_prepare=False` (or pass `prepare=False` per call). After schema changes, call [`invalidate_types()`](types.md#refresh-type-metadata-after-a-migration) and follow PgBouncer's [`max_prepared_statements` guidance](https://www.pgbouncer.org/config.html#max_prepared_statements).

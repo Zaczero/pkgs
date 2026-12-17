@@ -50,7 +50,7 @@ async def measure():
             tx = db.transaction()
             with phase('transaction.begin'):
                 await tx.__aenter__()  # ruff: ignore[unnecessary-dunder-call] - measure entry independently of release.
-            sp = tx.savepoint()
+            sp = tx.transaction()
             with phase('savepoint.begin'):
                 await sp.__aenter__()  # ruff: ignore[unnecessary-dunder-call] - measure entry independently of release.
             with phase('fetch_one.bound'):
@@ -124,9 +124,13 @@ async def measure():
                         await ctx.__aexit__(None, None, None)
 
         await asyncio.gather(*(client(i * 32) for i in range(32)))
+        # Lease exit can return before reset finishes. Check readiness outside the sample.
+        async with asyncio.timeout(3):
+            while pool.stats.resetting:  # ruff: ignore[async-busy-wait] - Pool exposes stats, not a reset event.
+                await asyncio.sleep(0.001)
         assert pool.stats.idle == 4 and pool.stats.pending_cleanup == 0
     # A real lock wait witnesses dispatch; cancelling a task merely scheduled
-    # to run would not exercise PostgreSQL cancellation or physical retirement.
+    # to run would not exercise PostgreSQL cancellation.
     async with Pool(max_size=1, max_waiters=1) as pool, Connection() as monitor:
         async with monitor.transaction() as guard:
             key = await guard.fetch_one('SELECT pg_backend_pid()', row=scalar(int))
@@ -158,11 +162,17 @@ async def measure():
                             raise AssertionError(
                                 'cancelled blocked statement returned normally'
                             )
-                with phase('cancel.replacement_read'):
-                    replacement = await pool.fetch_one(
-                        'SELECT pg_backend_pid()', row=scalar(int)
-                    )
-                assert replacement != pid
+                # A clean reset can preserve the backend. Keep those reads out
+                # of the replacement series, which includes opening a session.
+                start = perf_counter_ns()
+                next_pid = await pool.fetch_one(
+                    'SELECT pg_backend_pid()', row=scalar(int)
+                )
+                elapsed = perf_counter_ns() - start
+                if next_pid == pid:
+                    samples['cancel.reused_read'].append(elapsed)
+                    continue
+                samples['cancel.replacement_read'].append(elapsed)
                 async with asyncio.timeout(3):
                     while await guard.fetch_one(
                         'SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid=$1)',
@@ -191,6 +201,11 @@ if __name__ == '__main__':
         'Operation                                 N   median us      p95 us      max us'
     )
     for key, values in readings.items():
+        p95 = (
+            quantiles(values, n=20, method='inclusive')[-1]
+            if len(values) > 1
+            else values[0]
+        )
         print(
-            f'{key:38} {len(values):4d} {median(values) / 1000:11.1f} {quantiles(values, n=20, method="inclusive")[-1] / 1000:11.1f} {max(values) / 1000:11.1f}'
+            f'{key:38} {len(values):4d} {median(values) / 1000:11.1f} {p95 / 1000:11.1f} {max(values) / 1000:11.1f}'
         )

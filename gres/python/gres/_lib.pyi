@@ -4,6 +4,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import (
     Any,
+    ClassVar,
     Generic,
     Literal,
     Never,
@@ -19,7 +20,9 @@ from gres._authentication import AuthOptions
 from gres._buffer import Buffer
 from gres._command import Command
 from gres._deadline import InheritType
-from gres._query import Bindings
+from gres._query import QueryParams
+from gres._rows import _Output
+from gres._types import GeographyType, GeometryType, SessionMode
 
 __all__ = [
     'ArrayCodec',
@@ -28,7 +31,6 @@ __all__ = [
     'ArrowPortal',
     'BatchSlots',
     'BitString',
-    'Completion',
     'Continuation',
     'CopyEncoder',
     'CopyInput',
@@ -43,6 +45,7 @@ __all__ = [
     'EwkbGeometry',
     'HalfVector',
     'Interval',
+    'JsonDecoder',
     'LiteralChecks',
     'LiteralTargets',
     'Notification',
@@ -71,13 +74,14 @@ __all__ = [
     'RowBatch',
     'RowChecks',
     'RowEncoder',
+    'RowSignature',
     'SessionHandle',
     'SparseVector',
     'Subscription',
     'TcpOptions',
     'Tls',
+    'TransactionControl',
     'TypeIo',
-    'ValueCheck',
     'Vector',
     'WirePlan',
     'array_dimensions',
@@ -452,8 +456,9 @@ class Interval:
     ) -> Interval: ...
     @staticmethod
     def from_timedelta(value: timedelta) -> Interval:
-        """Construct from a `datetime.timedelta`, as a bound `timedelta` parameter is sent: elapsed
-        microseconds with `months` and `days` zero. `to_timedelta()` converts back.
+        """Store a `datetime.timedelta` as elapsed microseconds, as in parameter binding.
+
+        Both `months` and `days` are zero. `to_timedelta()` converts back.
 
         Raises `OverflowError` beyond PostgreSQL's signed 64-bit microsecond field.
         """
@@ -552,7 +557,7 @@ class PgTime:
 
 @final
 class PgTimestamp:
-    """A finite PostgreSQL `timestamp` or `timestamptz` outside or inside Python's `datetime` range."""
+    """A finite PostgreSQL `timestamp` or `timestamptz` independent of Python's year limits."""
 
     __match_args__ = ('date', 'time')
     def __new__(cls, date: PgDate, time: PgTime) -> Self:
@@ -656,7 +661,7 @@ class RecordCodec:
         limit: int | None = None,
         *,
         dataclass: type | None = None,
-        checks: Sequence[ValueCheck | None] | None = None,
+        checks: Sequence[_Output | None] | None = None,
     ) -> Self: ...
     def capture(self, value: object) -> tuple[object, ...]: ...
     def finish(self, plan: object, cells: tuple[object, ...]) -> bytes: ...
@@ -721,6 +726,7 @@ class ArrayElement:
 
 @final
 class ArrayCodec:
+    MAX_DIMENSIONS: ClassVar[int]
     def spatial_inputs(
         self, value: object, explicit: type
     ) -> tuple[bool, list[int]]: ...
@@ -751,10 +757,16 @@ class ArrayCodec:
     ) -> object: ...
 
 @final
+class RowSignature:
+    def matches(self, desc: Description) -> bool: ...
+
+@final
 class Description:
     def label_parameter(self, index: int, error: Exception) -> None: ...
     @property
     def signature_id(self) -> int: ...
+    @property
+    def row_signature(self) -> RowSignature | None: ...
     @property
     def groupable(self) -> bool: ...
     def direct_dml(self, sql: str) -> bool: ...
@@ -782,24 +794,17 @@ class Description:
 
 _Decoders: TypeAlias = Sequence[Callable[[object], object] | None]
 
-_ValueRule: TypeAlias = tuple[
-    bool,
-    bool,
-    str,
-    Sequence[type],
-    Sequence[tuple[type, str, object, tuple[object, ...] | None]],
-]
-
 @final
-class ValueCheck:
-    def __new__(cls, label: str, column: _ValueRule | None) -> Self: ...
+class JsonDecoder:
+    def __new__(cls, fallback: Callable[[str], object]) -> Self: ...
+    def __call__(self, text: str, /) -> object: ...
 
 @final
 class RowChecks:
     def __new__(
         cls,
         required: Sequence[tuple[int, str]],
-        outputs: Sequence[_ValueRule | None],
+        outputs: Sequence[_Output | None],
         keys: Sequence[str] | None = None,
     ) -> Self: ...
 
@@ -830,14 +835,14 @@ class PreparedStatement(Generic[_R]):
     def __new__(cls, _nonconstructible: Never, /) -> Self: ...
     async def fetch_one(
         self,
-        params: Bindings | None = None,
+        params: QueryParams | None = None,
         *,
         timeout: float | InheritType | None = ...,
     ) -> _R:
         """Return exactly one row, or raise `CardinalityError` after command completion."""
     async def fetch_optional(
         self,
-        params: Bindings | None = None,
+        params: QueryParams | None = None,
         *,
         timeout: float | InheritType | None = ...,
     ) -> _R | None:
@@ -849,20 +854,20 @@ class PreparedStatement(Generic[_R]):
         """
     async def fetch_all(
         self,
-        params: Bindings | None = None,
+        params: QueryParams | None = None,
         *,
         timeout: float | InheritType | None = ...,
     ) -> list[_R]:
         """Return all rows in order using the prepared projection."""
     async def execute(
         self,
-        params: Bindings | None = None,
+        params: QueryParams | None = None,
         *,
         timeout: float | InheritType | None = ...,
     ) -> Command:
         """Execute once and return the command tag, discarding result rows."""
     async def _exchange(
-        self, backend: SessionHandle, name: str, params: Bindings | None
+        self, backend: SessionHandle, name: str, params: QueryParams | None
     ) -> Any: ...
     def _check_open(self) -> None: ...
     def _close(self) -> None: ...
@@ -1036,8 +1041,15 @@ class CopyInput:
     async def finish(self, abort: bool) -> str: ...
 
 @final
-class Completion:
-    def __new__(cls, *, savepoint: bool = False) -> Self: ...
+class TransactionControl:
+    def __new__(
+        cls,
+        isolation: str | None = None,
+        read_only: bool | None = None,
+        deferrable: bool | None = None,
+    ) -> Self: ...
+    @staticmethod
+    def savepoint() -> TransactionControl: ...
     @property
     def outcome(self) -> Literal['committed', 'rolled_back', 'released'] | None: ...
 
@@ -1165,7 +1177,7 @@ class SessionHandle:
         parameters: Parameters,
         cleanup: float,
         auth: AuthOptions,
-        mode: str,
+        mode: SessionMode,
         provider: tuple[object | None, object | None, object | None] | None = None,
         max_value_bytes: int | None = None,
         metered: bool = False,
@@ -1196,10 +1208,13 @@ class SessionHandle:
     ) -> tuple[str | Deferred, BatchSlots, Origins | None]: ...
     async def ready(self) -> None: ...
     async def reset(self) -> None: ...
+    async def begin_transaction(self, control: TransactionControl) -> None: ...
+    async def finish_transaction(
+        self, control: TransactionControl, rollback: bool
+    ) -> None: ...
     async def execute(
         self,
         sql: str,
-        receipt: Completion | None = None,
         reset_after: bool = False,
     ) -> str: ...
     async def prepare(
@@ -1220,7 +1235,11 @@ class SessionHandle:
         origins: Origins | None,
         auto: bool | None,
         reset_after: bool,
-        check: dict[int, RowChecks | None] | None,
+        check: tuple[
+            dict[int, RowChecks | None],
+            tuple[tuple[RowSignature, RowChecks | None], ...],
+        ]
+        | None,
         /,
     ) -> tuple[Description, tuple[str, RowBatch] | None, RowChecks | None]: ...
     async def describe(
@@ -1274,7 +1293,6 @@ class SessionHandle:
     def transaction_failed(self) -> bool: ...
     @property
     def transaction_writes(self) -> bool: ...
-    def watch_transaction(self) -> None: ...
     @property
     def transaction_end(
         self,
@@ -1283,6 +1301,8 @@ class SessionHandle:
     @staticmethod
     def metric_instruments() -> list[tuple[str, str, str, str]]: ...
     def take_counters(self) -> list[tuple[str, str, int]]: ...
+    @property
+    def has_observations(self) -> bool: ...
     def take_notices(
         self,
     ) -> tuple[list[tuple[str, str, str, str | None, str | None]], int] | None: ...
@@ -1302,12 +1322,11 @@ class SessionHandle:
 class EwkbGeometry(Buffer):
     """A PostGIS `geometry` value as stored, in extended well-known binary (EWKB).
 
-    Results use this carrier for `geometry` columns under
-    `Decoding(geometry='exact')`, and it binds only to `geometry`
-    parameters and columns. Reading or binding it needs neither gometry nor
-    access to `spatial_ref_sys`. Construction checks the binary structure but
-    does not interpret coordinates. Values compare and hash by their bytes,
-    pickle, and export a read-only buffer.
+    `Decoding(geometry='exact')` returns this type for `geometry` columns.
+    It binds only to `geometry` and requires neither gometry nor access to
+    `spatial_ref_sys` for reading or binding. Construction checks binary
+    structure without interpreting coordinates. Values compare and hash by
+    their bytes, support pickling, and export a read-only buffer.
 
     Every PostGIS geometry kind is accepted, including curves and polyhedral
     surfaces.
@@ -1320,7 +1339,7 @@ class EwkbGeometry(Buffer):
         *,
         srid: int | None = None,
     ) -> Self:
-        """Construct an exact PostGIS carrier from EWKB or ISO WKB bytes.
+        """Read EWKB or ISO WKB without transforming coordinates.
 
         Args:
             wkb: EWKB or ISO WKB bytes, any byte buffer, or another carrier.
@@ -1338,7 +1357,7 @@ class EwkbGeometry(Buffer):
     def srid(self) -> int:
         """The database SRID, or 0 when unspecified. Not necessarily an EPSG code."""
     @property
-    def geometry_type(self) -> str:
+    def geometry_type(self) -> GeometryType:
         """The PostGIS shape kind, such as `'Point'` or `'CircularString'`."""
     @property
     def has_z(self) -> bool:
@@ -1353,12 +1372,11 @@ class EwkbGeometry(Buffer):
 class EwkbGeography(Buffer):
     """A PostGIS `geography` value as stored, in extended well-known binary (EWKB).
 
-    Results use this carrier for `geography` columns under
-    `Decoding(geometry='exact')`, and it binds only to `geography`
-    parameters and columns. Reading or binding it needs neither gometry nor
-    access to `spatial_ref_sys`. Construction checks the binary structure but
-    does not interpret coordinates. Values compare and hash by their bytes,
-    pickle, and export a read-only buffer.
+    `Decoding(geometry='exact')` returns this type for `geography` columns.
+    It binds only to `geography` and requires neither gometry nor access to
+    `spatial_ref_sys` for reading or binding. Construction checks binary
+    structure without interpreting coordinates. Values compare and hash by
+    their bytes, support pickling, and export a read-only buffer.
 
     Kinds that PostGIS geography does not support, such as curves, are
     rejected.
@@ -1371,7 +1389,7 @@ class EwkbGeography(Buffer):
         *,
         srid: int | None = None,
     ) -> Self:
-        """Construct an exact PostGIS carrier from EWKB or ISO WKB bytes.
+        """Read EWKB or ISO WKB without transforming coordinates.
 
         Args:
             wkb: EWKB or ISO WKB bytes, any byte buffer, or another carrier.
@@ -1389,7 +1407,7 @@ class EwkbGeography(Buffer):
     def srid(self) -> int:
         """The database SRID, or 0 when unspecified. Not necessarily an EPSG code."""
     @property
-    def geometry_type(self) -> str:
+    def geometry_type(self) -> GeographyType:
         """The PostGIS shape kind, such as `'Point'` or `'MultiPolygon'`."""
     @property
     def has_z(self) -> bool:

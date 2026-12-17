@@ -1,15 +1,15 @@
 """Qualified PostgreSQL values whose representation is selected explicitly, not inferred from their bytes."""
 
 from dataclasses import dataclass
-from typing import Literal
 
 from gres._buffer import Buffer, snapshot
 from gres._identifier import Identifier
+from gres._types import WireFormat
 
 
 @dataclass(frozen=True, slots=True, init=False)
 class PgValue:
-    """Owning text or binary payload labelled with its PostgreSQL schema and type name.
+    """Self-contained text or binary value with its PostgreSQL schema and type name.
 
     A label identifies the intended type, not an equivalent definition in another database.
     Text uses the destination's input routine and session settings; binary data must already
@@ -32,6 +32,6 @@ class PgValue:
         object.__setattr__(self, 'type', type)
 
     @property
-    def format(self) -> Literal['text', 'binary']:
+    def format(self) -> WireFormat:
         """PostgreSQL protocol format of the owned payload."""
         return 'text' if isinstance(self.data, str) else 'binary'

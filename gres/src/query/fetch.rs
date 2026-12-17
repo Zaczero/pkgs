@@ -4,11 +4,12 @@ use std::sync::Arc;
 use bytes::BytesMut;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
-use super::{Boundary, Description, ResultMode, Rows, Signature};
+use super::{Boundary, Description, ResultMode, RowSignature, Rows, Signature, Target};
 use crate::bindings::Origins;
 use crate::failure::Failure;
+use crate::projection::RowChecks;
 use crate::rows::{Codec, Integer, Value};
 use crate::wire::Wire;
 
@@ -30,24 +31,60 @@ pub(crate) struct Fetch {
     pub(crate) checked: Checked,
 }
 
-/// The result signature a caller's row check has accepted before dispatch.
+pub(crate) type Plans = (Py<PyDict>, Py<PyTuple>);
+pub(crate) type Completed = (Rows, Option<Py<RowChecks>>);
+
+/// A matching result may need no per-row conversion at all.
+struct Selected(Option<Py<RowChecks>>);
+
+/// A prepared signature or a snapshot of the last few layouts for this row
+/// declaration. No Python callbacks or mutable lookups on the wire worker.
 pub(crate) enum Checked {
     /// No row type constrains the result.
     Unconstrained,
-    /// The row check accepted this signature; a statement that no longer matches it, such as
-    /// a stale cache hit described again, returns to the caller to be checked first.
-    Accepted(Arc<Signature>),
+    Accepted(Arc<Signature>, Option<Py<RowChecks>>),
+    Recent(Vec<(Py<RowSignature>, Option<Py<RowChecks>>)>),
     /// The row check has seen no description yet; describe without executing.
     Pending,
 }
 impl Checked {
-    fn admits(&self, desc: &Description) -> bool {
+    /// Keep a strong reference to the matching plan across the exchange. A missing
+    /// entry requires planning, but a stored None means no residual checks.
+    pub(crate) fn lookup(
+        check: Option<Plans>,
+        cached: Option<&Description>,
+        held: bool,
+    ) -> PyResult<Self> {
+        let Some((plans, recent)) = check else {
+            return Ok(Self::Unconstrained);
+        };
+        Python::attach(|py| {
+            if let Some(desc) = cached {
+                if let Some(rules) = plans.bind(py).get_item(desc.id)? {
+                    return Ok(Self::Accepted(
+                        Arc::clone(&desc.signature),
+                        rules.extract()?,
+                    ));
+                }
+            } else if held && !recent.bind(py).is_empty() {
+                return Ok(Self::Recent(recent.extract(py)?));
+            }
+            Ok(Self::Pending)
+        })
+    }
+
+    /// A miss returns the description to the caller before executing.
+    fn select(self, desc: &Description) -> Option<Selected> {
         match self {
-            Self::Unconstrained => true,
-            Self::Accepted(signature) => {
-                Arc::ptr_eq(signature, &desc.signature) || signature.matches(&desc.signature)
-            },
-            Self::Pending => false,
+            Self::Unconstrained => Some(Selected(None)),
+            Self::Accepted(signature, rules) => (Arc::ptr_eq(&signature, &desc.signature)
+                || signature.same_result(desc))
+            .then_some(Selected(rules)),
+            Self::Recent(plans) => plans
+                .into_iter()
+                .find(|(result, _)| result.get().matches(desc))
+                .map(|(_, rules)| Selected(rules)),
+            Self::Pending => None,
         }
     }
 }
@@ -182,10 +219,11 @@ impl Fetch {
         sent: &mut bool,
         session_affinity: bool,
         tracked: Option<&mut Option<crate::statements::Statements>>,
-    ) -> Result<(Description, Option<Rows>), Failure> {
-        // When conversion must run on the caller, send Sync with Describe instead of
-        // waiting for a flushed signature just to issue a separate Sync exchange.
-        let boundary = if self.params.is_some() {
+    ) -> Result<(Description, Option<Completed>), Failure> {
+        // A previous row layout is a prediction, not a prepared statement. Send
+        // Sync with Describe so a mismatch needs no extra round trip to release it.
+        let predicted = matches!(self.checked, Checked::Recent(_));
+        let boundary = if self.params.is_some() && !predicted {
             Boundary::Dependent
         } else {
             Boundary::Checkpoint
@@ -215,6 +253,11 @@ impl Fetch {
             boundary.release(wire).await?;
             return Err(error);
         }
+        // Sync on an idle transaction pooler can release even a tracked backend.
+        // Query::run must re-describe against the backend that will actually bind.
+        if predicted && matches!(desc.target, Target::Released(_) | Target::Tracked(_)) {
+            return Ok((desc, None));
+        }
         let params = match self.params {
             Some(params) if params.executes(&desc) => params,
             Some(Params::Converted(..)) => {
@@ -228,10 +271,10 @@ impl Fetch {
         };
         // Placed after the conversion guard: converted values either bind to the signature
         // they were converted for, which the check accepted, or fail above; never twice.
-        if !self.checked.admits(&desc) {
+        let Some(Selected(rules)) = self.checked.select(&desc) else {
             boundary.release(wire).await?;
             return Ok((desc, None));
-        }
+        };
         let mut buf = BytesMut::new();
         let codecs = match desc.encode_bind(
             desc.target.bind_name(),
@@ -261,6 +304,6 @@ impl Fetch {
                 super::Retention::fetch(self.singular),
             )
             .await?;
-        Ok((desc, Some(rows)))
+        Ok((desc, Some((rows, rules))))
     }
 }

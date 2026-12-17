@@ -327,12 +327,7 @@ impl RangeCodec {
         exact: bool,
         convert: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let value = self.codec.decode(py, bytes, self.binary, exact)?;
-        let value = if let Some(f) = convert {
-            f.call1((value,))?
-        } else {
-            value
-        };
+        let value = self.codec.decode(py, bytes, self.binary, exact, convert)?;
         if value.is_none() {
             return Err(
                 Failure::Decoding("finite range endpoint decoded to None").python(true, false)

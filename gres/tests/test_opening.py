@@ -4,20 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from gres import Connection, Literal, errors, scalar
 
 if TYPE_CHECKING:
+    import typing
     from pathlib import Path
 
     from conftest import Postgres
     from gres import (
+        ChannelBinding,
         KeyPasswordProvider,
         KeyPasswordRequest,
         OAuthProvider,
+        PasswordMechanism,
         PasswordRequest,
+        SSLMode,
+        TargetSessionAttrs,
+        TLSVersion,
     )
 
 
@@ -119,7 +125,7 @@ def test_scram_binding_uses_rsa_pss_signature_parameters(
 
 
 def test_tls_authentication(postgres: Postgres) -> None:
-    def remote(host: str, password: str, *, binding: str = 'require') -> Connection:
+    def remote(host: str, password: str) -> Connection:
         return Connection(
             host=host,
             port=postgres.port,
@@ -127,7 +133,7 @@ def test_tls_authentication(postgres: Postgres) -> None:
             user='gres_test',
             password=password,
             sslrootcert=postgres.cert,
-            channel_binding=cast('Any', binding),
+            channel_binding='require',
         )
 
     async def run() -> None:
@@ -180,7 +186,14 @@ def test_tls_policy_and_revocation(
 
     ca('-gencrl', '-out', str(crl))
 
-    def remote(host: str = 'localhost', **options: Any) -> Connection:
+    def remote(
+        host: str = 'localhost',
+        *,
+        sslsni: bool | None = None,
+        sslmode: SSLMode | None = None,
+        ssl_min_protocol_version: TLSVersion | None = None,
+        ssl_max_protocol_version: TLSVersion | typing.Literal[''] | None = None,
+    ) -> Connection:
         return Connection(
             host=host,
             hostaddr='127.0.0.1',
@@ -190,7 +203,10 @@ def test_tls_policy_and_revocation(
             password=postgres.password,
             sslrootcert=postgres.cert,
             sslcrl=crl,
-            **options,
+            sslsni=sslsni,
+            sslmode=sslmode,
+            ssl_min_protocol_version=ssl_min_protocol_version,
+            ssl_max_protocol_version=ssl_max_protocol_version,
         )
 
     async def run() -> None:
@@ -198,10 +214,11 @@ def test_tls_policy_and_revocation(
         query = 'SELECT version FROM pg_stat_ssl WHERE pid=pg_backend_pid()'
         async with remote(sslsni=False) as db:
             assert await db.fetch_one(query, row=scalar(str)) == 'TLSv1.2'
-        async with remote(
-            ssl_min_protocol_version='TLSv1.3', ssl_max_protocol_version='TLSv1.3'
-        ) as db:
-            assert await db.fetch_one(query, row=scalar(str)) == 'TLSv1.3'
+        for maximum in ('TLSv1.3', ''):
+            async with remote(
+                ssl_min_protocol_version='TLSv1.3', ssl_max_protocol_version=maximum
+            ) as db:
+                assert await db.fetch_one(query, row=scalar(str)) == 'TLSv1.3'
         with pytest.raises(errors.ConfigurationError, match='exceeds'):
             await remote(ssl_min_protocol_version='TLSv1.3').open()
         with pytest.raises(errors.ConnectionError):
@@ -222,7 +239,7 @@ def test_tls_policy_and_revocation(
             assert await db.fetch_one(query, row=scalar(str)) == 'TLSv1.2'
         ca('-revoke', str(ca_dir / 'server.crt'))
         ca('-gencrl', '-out', str(crl))
-        for mode in ['verify-ca', 'verify-full']:
+        for mode in ('verify-ca', 'verify-full'):
             with pytest.raises(errors.ConnectionError, match=r'[Rr]evoked'):
                 await remote(sslmode=mode).open()
 
@@ -233,7 +250,7 @@ def test_transport_selection_and_no_password_replay(postgres: Postgres) -> None:
     async def run() -> None:
         async with postgres.connect() as db:
             await db.execute('CREATE DATABASE gres_tls_only')
-        requests: list[str] = []
+        requests: list[PasswordMechanism] = []
         password = postgres.password
 
         async def supply(request: PasswordRequest) -> str:
@@ -241,7 +258,9 @@ def test_transport_selection_and_no_password_replay(postgres: Postgres) -> None:
             return password
 
         def remote(
-            mode: str, database: str = 'postgres', binding: str = 'prefer'
+            mode: SSLMode,
+            database: str = 'postgres',
+            binding: ChannelBinding = 'prefer',
         ) -> Connection:
             return Connection(
                 host='localhost',
@@ -250,17 +269,18 @@ def test_transport_selection_and_no_password_replay(postgres: Postgres) -> None:
                 user='gres_test',
                 dbname=database,
                 password=supply,
-                sslmode=cast('Any', mode),
-                channel_binding=cast('Any', binding),
+                sslmode=mode,
+                channel_binding=binding,
             )
 
         sql = 'SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()'
-        for mode, database, binding, expected in [
+        cases: list[tuple[SSLMode, str, ChannelBinding, bool]] = [
             ('allow', 'postgres', 'prefer', False),
             ('allow', 'gres_tls_only', 'prefer', True),
             ('prefer', 'postgres', 'prefer', True),
             ('allow', 'postgres', 'require', True),
-        ]:
+        ]
+        for mode, database, binding, expected in cases:
             requests.clear()
             async with remote(mode, database, binding) as db:
                 assert await db.fetch_one(sql, row=scalar(bool)) is expected
@@ -356,9 +376,9 @@ def test_oauth_discovery_on_verified_endpoint(
         def remote(
             credential: str | OAuthProvider,
             *,
-            mode: str = 'verify-full',
-            binding: str = 'prefer',
-            attrs: str = 'any',
+            mode: SSLMode = 'verify-full',
+            binding: ChannelBinding = 'prefer',
+            attrs: TargetSessionAttrs = 'any',
         ) -> Connection:
             return Connection(
                 host='localhost',
@@ -366,12 +386,12 @@ def test_oauth_discovery_on_verified_endpoint(
                 port=postgres.port,
                 user='gres_reader',
                 dbname='gres_oauth',
-                sslmode=cast('Any', mode),
+                sslmode=mode,
                 sslrootcert=root if mode == 'verify-full' else None,
-                target_session_attrs=cast('Any', attrs),
+                target_session_attrs=attrs,
                 cleanup_timeout=0.1,
                 oauth_token=credential,
-                channel_binding=cast('Any', binding),
+                channel_binding=binding,
             )
 
         async with remote(token) as db:
@@ -391,11 +411,12 @@ def test_oauth_discovery_on_verified_endpoint(
                 await remote(supplied).open()
             assert rejected.value.sqlstate == '28000'
         requests.clear()
-        for mode, binding in [
+        incompatible: list[tuple[SSLMode, ChannelBinding]] = [
             ('disable', 'prefer'),
             ('require', 'prefer'),
             ('verify-full', 'require'),
-        ]:
+        ]
+        for mode, binding in incompatible:
             with pytest.raises(errors.ConfigurationError):
                 await remote(token, mode=mode, binding=binding).open()
         assert not requests
@@ -802,8 +823,11 @@ def test_host_timeout_does_not_wait_for_provider_cleanup(postgres: Postgres) -> 
             )
             with pytest.raises(errors.TimeoutError, match='timed out'):
                 await opening
-            with pytest.raises(errors.TimeoutError, match='cleanup is still pending'):
+            with pytest.raises(
+                errors.TimeoutError, match='cleanup is still pending'
+            ) as pending:
                 await connection.aclose()
+            assert pending.value.dispatch_state is None
         finally:
             release.set()
             await asyncio.gather(opening, return_exceptions=True)
@@ -1017,12 +1041,14 @@ def test_multi_host_opening(postgres: Postgres) -> None:
 
 
 def test_select_hot_standby(postgres: Postgres, standby_port: int) -> None:
-    async def selected(ports: tuple[int, int], attrs: str) -> tuple[bool, str, int]:
+    async def selected(
+        ports: tuple[int, int], attrs: TargetSessionAttrs
+    ) -> tuple[bool, str, int]:
         async with Connection(
             host=('localhost', 'localhost'),
             hostaddr=('127.0.0.1', '127.0.0.1'),
             port=ports,
-            target_session_attrs=cast('Any', attrs),
+            target_session_attrs=attrs,
             user='gres_test',
             dbname='postgres',
             password=postgres.password,
@@ -1030,7 +1056,7 @@ def test_select_hot_standby(postgres: Postgres, standby_port: int) -> None:
         ) as db:
             return await db.fetch_one(
                 "SELECT pg_is_in_recovery(), current_setting('default_transaction_read_only'), inet_server_port()",
-                row=tuple,
+                row=tuple[bool, str, int],
             )
 
     async def run() -> None:
@@ -1122,11 +1148,11 @@ def test_single_host_continues_after_authenticated_role_mismatch(
             replica.intercept_port(observe(True), listen='::1', port=port),
         ):
 
-            async def selected(role: str) -> bool:
+            async def selected(role: TargetSessionAttrs) -> bool:
                 async with Connection(
                     host='localhost',
                     port=port,
-                    target_session_attrs=cast('Any', role),
+                    target_session_attrs=role,
                     load_balance_hosts='disable',
                     user='gres_test',
                     dbname='postgres',
@@ -1237,7 +1263,7 @@ def test_protocol_version_settings(
 
 
 def test_require_auth(postgres: Postgres, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def opens(user: str, **settings: Any) -> None:
+    async def opens(user: str, *, require_auth: str | None = None) -> None:
         async with Connection(
             host='localhost',
             hostaddr='127.0.0.1',
@@ -1246,7 +1272,7 @@ def test_require_auth(postgres: Postgres, monkeypatch: pytest.MonkeyPatch) -> No
             user=user,
             password=postgres.password,
             sslrootcert=postgres.cert,
-            **settings,
+            require_auth=require_auth,
         ) as db:
             assert await db.fetch_one('SELECT 1', row=scalar(int)) == 1
 

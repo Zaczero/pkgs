@@ -8,6 +8,10 @@ Use `EwkbGeometry` and `EwkbGeography` to pass PostGIS bytes unchanged, or `Spat
 
 ::: gres.EwkbGeometry
 
+::: gres.GeometryType
+
 ::: gres.EwkbGeography
+
+::: gres.GeographyType
 
 ::: gres.SpatialParameter

@@ -13,11 +13,12 @@ from gres._copy import transfer
 from gres._copy_spatial import SpatialDestination
 from gres._copy_target import END, HEADER, destination
 from gres._identifier import Identifier
+from gres._iteration import iterate
 from gres._lib import RowEncoder
 from gres._pgvalue import PgValue
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
+    from collections.abc import AsyncGenerator, Callable, Iterable
 
     from gres._adapters import BindingsByType
     from gres._command import Command
@@ -33,7 +34,9 @@ async def _chunks(
     if isinstance(rows, AsyncIterable):
         loop = asyncio.get_running_loop()
         started = loop.time()
-        async for row in rows:
+        # Check each async pull, not just full buffers: after cancellation a
+        # producer can yield one small row and then block on the next pull.
+        async for row in iterate(rows):
             full = encoder.push(row)
             del row
             if full or loop.time() - started >= 0.002:
@@ -54,7 +57,7 @@ async def copy_from_rows(
     actor: _SessionExecutor,
     table: str | Identifier,
     rows: Iterable[object] | AsyncIterable[object],
-    columns: Sequence[str],
+    columns: tuple[str, ...],
     timeout: float | InheritType | None,
     bindings: BindingsByType,
 ) -> Command:
@@ -114,6 +117,7 @@ async def copy_from_rows(
                 )
             field = selected.get(oid)
             adapt = field.whole if field else None
+            leaf = field.leaf if field else None
             if field and (writer := field.wire):
                 if not writer.binary:
                     raise errors.EncodingError(
@@ -143,7 +147,7 @@ async def copy_from_rows(
                     entry,
                     bindings,
                     spatial_input=spatial.attribute if spatial else None,
-                    leaf=field.leaf if field else None,
+                    leaf=leaf,
                 )
             elif (element := entry.element) is not None:
                 if not element.io.binary_input:
@@ -158,12 +162,8 @@ async def copy_from_rows(
                         carrier=PgValue,
                         limit=actor._connection._max_value_bytes,
                     )
-                elif convert is not None or (field and field.leaf):
-                    convert = partial(
-                        array.encode,
-                        convert=convert,
-                        adapt=field.leaf if field else None,
-                    )
+                elif convert is not None or leaf is not None:
+                    convert = partial(array.encode, convert=convert, adapt=leaf)
                 else:
                     convert = array.encode
             fields.append((name, entry, identity, adapt, convert))

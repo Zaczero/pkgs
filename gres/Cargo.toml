@@ -27,7 +27,8 @@ rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
+# Preserve JSON integer and fractional tokens until the Python number policy is known.
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
 thiserror.workspace = true

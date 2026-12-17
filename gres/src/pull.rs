@@ -2,7 +2,7 @@
 use tokio::sync::{mpsc, watch};
 
 use crate::failure::Failure;
-use crate::supervisor::{Next, Response, exchange};
+use crate::supervisor::{Next, Response, exchange, finish_exchange};
 use crate::wire::Wire;
 
 /// Byte budget for draining a continuous result on early close, not a cap on normal reads.
@@ -49,10 +49,7 @@ pub(crate) async fn serve<S: Source>(
                 }
             },
             Some(Read::Close(reply)) => {
-                if reply.is_closed() {
-                    return Next::Cancel;
-                }
-                return exchange(reply, stop, async {
+                return finish_exchange(reply, stop, async {
                     body.close(wire).await.map_err(|e| (e, true))
                 })
                 .await;

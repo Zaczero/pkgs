@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, LiteralString, NamedTuple
 
 import pytest
 from gres import (
+    BitString,
     Identifier,
     Literal,
     Query,
@@ -21,7 +22,133 @@ from gres import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
     from conftest import Postgres
+
+
+def test_composition_requires_explicit_column_names_and_record_shapes() -> None:
+    for columns in (iter(['id']), {'id': None}.keys(), 'id'):
+        with pytest.raises(TypeError, match='columns must be a list or tuple'):
+            insert('letters', {'i': 1, 'd': 2, 'id': 12}, columns=columns)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(TypeError, match='records'):
+        insert('letters', [''])  # pyright: ignore[reportArgumentType] - not a DEFAULT VALUES row.
+    with pytest.raises(TypeError, match='row'):
+        values([iter(['US'])], columns={'code': 'text'}, alias='v')  # pyright: ignore[reportArgumentType] - an iterator is not a sequence.
+
+
+def test_composition_iterates_values_in_collection_slots(postgres: Postgres) -> None:
+    async def run() -> None:
+        async with postgres.connect() as db:
+            codes = values('US', columns={'code': 'text'}, alias='v')
+            assert await db.fetch_all(
+                'SELECT code FROM $codes ORDER BY code', {'codes': codes}, row=tuple
+            ) == [('S',), ('U',)]
+
+            cases: tuple[
+                tuple[Sequence[object], LiteralString, tuple[object, ...]], ...
+            ] = (
+                ('US', 'text', ('U', 'S')),
+                (b'US', 'int', (85, 83)),
+                (bytearray(b'US'), 'int', (85, 83)),
+                (memoryview(b'US'), 'int', (85, 83)),
+                (BitString('01'), 'boolean', (False, True)),
+            )
+            for record, sql_type, expected in cases:
+                rows = values(
+                    [record], columns={'a': sql_type, 'b': sql_type}, alias='v'
+                )
+                assert (
+                    await db.fetch_one('SELECT * FROM $rows', {'rows': rows}, row=tuple)
+                    == expected
+                )
+            assert await db.fetch_one(
+                'SELECT $items', {'items': join('US')}, row=tuple
+            ) == ('U', 'S')
+
+            await db.execute('CREATE TEMP TABLE letters(i int, d int, id int)')
+            await db.execute(
+                insert('letters', {'i': 1, 'd': 2, 'id': 12}, columns=('id',))
+            )
+            assert await db.fetch_one('SELECT * FROM letters', row=tuple) == (
+                None,
+                None,
+                12,
+            )
+
+    asyncio.run(run())
+
+
+def test_composed_insert_cannot_be_rebound() -> None:
+    statement = insert('station', {'name': 'Harbour'})
+    with pytest.raises(TypeError, match='composed'):
+        statement.bind({'name': 'Airport'})
+
+
+def test_values_record_shapes(postgres: Postgres) -> None:
+    class Rename(NamedTuple):
+        new: str
+        old: str
+
+    class ReverseIteration(Rename):
+        def __iter__(self) -> Iterator[str]:
+            return reversed(self)
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            rename = Rename('Airport', 'Harbour')
+            changes = values(
+                iter([rename, tuple(rename), {'new': 'Station', 'old': 'Pier'}]),
+                columns={'old': 'text', 'new': 'text'},
+                alias='v',
+            )
+            assert await db.fetch_all(
+                'SELECT * FROM $changes ORDER BY old', {'changes': changes}, row=tuple
+            ) == [('Airport', 'Harbour'), ('Harbour', 'Airport'), ('Pier', 'Station')]
+            with pytest.raises(KeyError, match='missing'):
+                values([rename], columns={'missing': 'text', 'new': 'text'}, alias='v')
+            reversed_row = values(
+                [ReverseIteration('Airport', 'Harbour')],
+                columns={'old': 'text', 'new': 'text'},
+                alias='v',
+            )
+            assert await db.fetch_one(
+                'SELECT * FROM $v', {'v': reversed_row}, row=tuple
+            ) == ('Harbour', 'Airport')
+            codes = values([('US',)], columns={'code': 'text'}, alias='v')
+            assert await db.fetch_one(
+                'SELECT code, $items::bytea FROM $codes',
+                {'codes': codes, 'items': join(iter([b'US']))},
+                row=tuple,
+            ) == ('US', b'US')
+
+    asyncio.run(run())
+
+
+def test_mapping_bindings_read_values_by_key(postgres: Postgres) -> None:
+    class Quantities(dict[str, int]):
+        def __getitem__(self, key: str) -> int:
+            return super().__getitem__(key) // 100
+
+    async def run() -> None:
+        params = Quantities(a=100, b=200)
+        sql: LiteralString = 'SELECT $a::int, $b::int'
+        captured = Query(sql, params)
+        merged = Query(sql, {'a': 9, 'b': 9}).bind(params)
+        async with postgres.connect() as db:
+            assert await db.fetch_one(sql, params, row=tuple) == (1, 2)
+            await db.execute('CREATE TEMP TABLE stock(a int, b int)')
+            await db.execute('INSERT INTO stock DEFAULT VALUES')
+            await db.execute('UPDATE stock SET $cols', {'cols': assignments(params)})
+            predicate = and_(params)
+            params.clear()
+            for query in (captured, merged):
+                assert await db.fetch_one(query, row=tuple) == (1, 2)
+            assert await db.fetch_one(
+                'SELECT * FROM stock WHERE $p', {'p': predicate}, row=tuple
+            ) == (1, 2)
+
+    asyncio.run(run())
 
 
 def test_custom_literal_uses_type_input_not_sql(postgres: Postgres) -> None:

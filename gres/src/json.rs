@@ -1,8 +1,11 @@
 //! PostgreSQL json/jsonb input and wire framing. Only Python row consumers parse a JSON tree.
+mod decode;
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
+pub(crate) use decode::JsonDecoder;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
@@ -10,7 +13,7 @@ use pyo3::types::{
     PyType,
 };
 
-use crate::failure::Failure;
+use crate::failure::{Failure, label_input};
 use crate::numeric::DecimalText;
 
 #[derive(Clone, Copy)]
@@ -231,7 +234,10 @@ fn encode_tree<const GROUP: bool>(root: Bound<'_, PyAny>) -> PyResult<Option<Str
                 }
                 out.push_str(&decimal.0);
             } else {
-                return Err(encoding("unsupported JSON value"));
+                // Parameter metadata identifies the outer input, not a nested leaf.
+                return Err(label_input(encoding("unsupported JSON value"), py, |_| {
+                    Ok(value.get_type().name()?.to_string_lossy().into_owned())
+                }));
             }
         }
         let Some(frame) = stack.last_mut() else {

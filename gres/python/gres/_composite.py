@@ -26,10 +26,11 @@ from gres._range import MultiRange, Range
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from gres._adapters import Binding, BindingsByType, FieldBinding, Transform
+    from gres._adapters import BindingsByType, FieldBinding, Transform, TypeBinding
     from gres._decoding import Decoding
-    from gres._lib import ArrayElement, Entry, SessionHandle, ValueCheck
+    from gres._lib import ArrayElement, Entry, SessionHandle
     from gres._postgis import SpatialInputs, SpatialPlan
+    from gres._rows import _Output
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,7 +87,7 @@ class RecordAttribute:
 
     keyword: str
     result: RecordResult | None
-    check: ValueCheck | None
+    check: _Output | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,9 +185,9 @@ class Records:
         return RecordTypes(list(roots), self.types, self.attributes)
 
     def composite_binding(
-        self, oid: int, bindings: BindingsByType, override: Binding | None
+        self, oid: int, bindings: BindingsByType, override: TypeBinding | None
     ) -> CompositeBinding[object] | None:
-        binding = override or bindings.get(self.types[oid])
+        binding = bindings.get(self.types[oid]) if override is None else override
         return binding if isinstance(binding, CompositeBinding) else None
 
     def result_classes(
@@ -195,46 +196,36 @@ class Records:
         bindings: BindingsByType,
         policy: Decoding,
         field: FieldBinding | None,
-        override: Binding | None,
+        override: TypeBinding | None,
         spatial: SpatialPlan | None,
         geometry_exact: bool,
         result: RecordResult | None = None,
-    ) -> tuple[bool, tuple[type, ...]]:
-        """Python carriers after the same field codecs and transforms as `decoder`."""
+    ) -> tuple[type, ...]:
+        """Known classes after `decoder`, or an empty tuple for a dynamic result."""
         array = Array if policy.arrays == 'exact' else list
         if field is not None:
-            if field.whole is not None:
-                cls = field.output_type
-                return False, () if cls is None or cls is object else (cls,)
-            if field.wire is not None:
-                cls = field.wire.codec.python_type
-                return (
-                    (True, (array,))
-                    if field.wire.element is not None
-                    else (False, () if cls is object else (cls,))
-                )
+            return field.result_classes(array)
         if entry.element is not None:
-            return True, (array,)
+            return (array,)
         if (oid := entry.record_oid) is not None:
             if result is not None:
-                return False, (result.factory,)
-            if composite := self.composite_binding(oid, bindings, override):
-                cls = composite.factory
-                return False, (cls,) if isinstance(cls, type) else ()
-            return True, (dict,)
+                # The record codec already enforces this constructor's result.
+                return (result.factory,)
+            if self.composite_binding(oid, bindings, override) is not None:
+                return ()
+            return (dict,)
         if edge := entry.range_child:
-            return True, (MultiRange if edge[1] else Range,)
+            return (MultiRange if edge[1] else Range,)
         if entry.spatial_type is not None and spatial is not None:
             if geometry_exact:
                 family = entry.spatial_type[1]
-                return True, (EwkbGeography if family == 'geography' else EwkbGeometry,)
-            assert spatial.gm is not None
-            return False, (spatial.gm.Geometry,)
+                return (EwkbGeography if family == 'geography' else EwkbGeometry,)
+            return ()
         if entry.scalar_oid in (114, 3802):
-            return True, json_classes(policy.json == 'document')
+            return json_classes(policy.json == 'document')
         if entry.scalar_oid is None:
-            return True, (PgValue,)
-        return True, tuple(entry.row_classes(policy.temporal == 'exact'))
+            return (PgValue,)
+        return tuple(entry.row_classes(policy.temporal == 'exact'))
 
     def spatial_namespace(
         self, roots: set[int], bindings: BindingsByType, *, output: bool
@@ -414,7 +405,7 @@ class Records:
         bindings: BindingsByType,
         exact: bool,
         json_decoder: Transform | None,
-        override: Binding | None = None,
+        override: TypeBinding | None = None,
         *,
         binary: bool = True,
         spatial: SpatialPlan | None = None,
@@ -471,7 +462,7 @@ class Records:
         *,
         output: bool,
         json_decoder: Transform | None = None,
-        override: Binding | None = None,
+        override: TypeBinding | None = None,
         exact: bool = False,
         spatial: SpatialPlan | None = None,
         geometry_exact: bool = False,
@@ -494,9 +485,11 @@ class Records:
         ] = []
         composite = self.composite_binding(oid, bindings, override)
         assert result is None or (output and composite is None)
-        checks: list[ValueCheck | None] | None = [] if result is not None else None
+        checks: list[_Output | None] | None = [] if result is not None else None
         mapping: Mapping[str, str] = (
-            composite.fields if composite and composite.fields else {}
+            composite.fields
+            if composite is not None and composite.fields is not None
+            else {}
         )
         attributes = self.attributes[oid]
         if mapping:
@@ -699,7 +692,7 @@ class Records:
                 attr.keyword
                 if attr is not None
                 else name
-                if not output and composite and composite.encode
+                if not output and composite is not None and composite.encode is not None
                 else mapping.get(name, name)
             )
             fields.append((key, child, storage, hook, finish))
@@ -721,8 +714,8 @@ class Records:
             )
         return RecordCodec(
             fields,
-            composite.factory if output and composite else None,
-            composite.encode if not output and composite else None,
+            composite.factory if output and composite is not None else None,
+            composite.encode if not output and composite is not None else None,
             binary,
             temporal_exact,
             self.max_value_bytes,

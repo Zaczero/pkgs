@@ -82,6 +82,9 @@ impl Observation {
     pub(crate) fn take_notices(&self) -> Option<(Vec<notice::Notice>, u64)> {
         self.notices.take()
     }
+    pub(crate) fn has_observations(&self) -> bool {
+        self.counters.is_some() || self.notices.pending()
+    }
     pub(crate) fn statement_generation(&self) -> u64 {
         self.statement_generation.load(Ordering::Acquire)
     }
@@ -650,7 +653,37 @@ impl<S: tokio::io::AsyncRead + Unpin> Wire<S> {
     }
     pub(crate) async fn command_tag(&mut self, len: u64) -> Result<String, Failure> {
         let tag = self.read_command_tag(len).await?;
-        let text = tag.as_str();
+        // A borrower can shadow or release the innermost managed savepoint.
+        // Neither the tag nor ReadyForQuery includes its name. Only a managed
+        // owner checks this marker; driver-owned commands use the path below.
+        if matches!(tag.as_str(), "SAVEPOINT" | "RELEASE")
+            && let Some(obs) = &self.observation
+        {
+            let _first = obs
+                .finish
+                .compare_exchange(0, b'?', Ordering::AcqRel, Ordering::Acquire);
+        }
+        self.observe_command_tag(&tag);
+        Ok(tag)
+    }
+    /// A managed command has a small, known set of possible tags. Bound its
+    /// length before reading; it never has to become an owned SQL string.
+    pub(crate) async fn read_control_tag<'a>(
+        &mut self,
+        len: u64,
+        buffer: &'a mut [u8],
+    ) -> Result<&'a str, Failure> {
+        let invalid = Failure::Protocol("invalid transaction command tag");
+        let Some(bytes) = usize::try_from(len).ok().and_then(|n| buffer.get_mut(..n)) else {
+            return Err(invalid);
+        };
+        self.socket.read_exact(bytes).await?;
+        let Some((&0, text)) = bytes.split_last() else {
+            return Err(invalid);
+        };
+        str::from_utf8(text).map_err(|_| invalid)
+    }
+    pub(crate) fn observe_command_tag(&self, text: &str) {
         if let Some(obs) = &self.observation {
             if changes_types(text) {
                 obs.changed_types();
@@ -714,7 +747,6 @@ impl<S: tokio::io::AsyncRead + Unpin> Wire<S> {
                         .compare_exchange(0, tag, Ordering::AcqRel, Ordering::Acquire);
             }
         }
-        Ok(tag)
     }
     /// Drain a split reader without reading ahead into the owning session's next frame.
     pub(crate) async fn drain_into(

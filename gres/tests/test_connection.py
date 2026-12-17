@@ -287,9 +287,9 @@ def test_record_limit_is_the_complete_parameter(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('handoff', ['transaction', 'large_row'])
+@pytest.mark.parametrize('operation', ['transaction', 'large_row'])
 def test_sequential_lookup_keeps_prepared_session(
-    postgres: Postgres, handoff: str
+    postgres: Postgres, operation: str
 ) -> None:
     async def run() -> None:
         async with (
@@ -298,7 +298,7 @@ def test_sequential_lookup_keeps_prepared_session(
         ):
             pid, first = await st.fetch_one((21,))
             assert first == 21
-            if handoff == 'transaction':
+            if operation == 'transaction':
                 async with db.transaction() as tx:
                     assert (
                         await tx.fetch_one('SELECT pg_backend_pid()', row=scalar(int))
@@ -336,6 +336,61 @@ def test_sequential_large_bind_keeps_session(
                 assert size == len(small)
                 assert await db.fetch_one(sql, (large,), row=row) == (pid, len(large))
                 assert await db.fetch_one(sql, (small,), row=row) == (pid, size)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('sequential', [False, True], ids=['worker', 'sequential'])
+def test_cancel_waiting_commit(postgres: Postgres, sequential: bool) -> None:
+    async def run() -> None:
+        async with asyncio.timeout(10), postgres.connect() as observer:
+            await observer.execute(
+                'CREATE TABLE commit_wait(n int UNIQUE DEFERRABLE INITIALLY DEFERRED)'
+            )
+            try:
+                async with (
+                    postgres.connect(sequential=sequential) as writer,
+                    observer.transaction() as holder,
+                    asyncio.TaskGroup() as group,
+                ):
+                    # The duplicate can be inserted, but COMMIT must wait for us.
+                    await holder.execute('INSERT INTO commit_wait VALUES (42)')
+                    tx = writer.transaction()
+                    inserted: asyncio.Future[int] = (
+                        asyncio.get_running_loop().create_future()
+                    )
+
+                    async def insert() -> None:
+                        async with tx:
+                            pid = await tx.fetch_one(
+                                'INSERT INTO commit_wait VALUES ($1) RETURNING pg_backend_pid()',
+                                (42,),
+                                row=scalar(int),
+                            )
+                            inserted.set_result(pid)
+
+                    task = group.create_task(insert())
+                    pid = await inserted
+                    while not await holder.fetch_one(
+                        'SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))',
+                        (pid,),
+                        row=scalar(bool),
+                    ):
+                        pass
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                    assert tx.outcome == 'unknown'
+                    await holder.rollback()
+                assert tx.outcome == 'committed'
+                assert (
+                    await observer.fetch_one(
+                        'SELECT n FROM commit_wait', row=scalar(int)
+                    )
+                    == 42
+                )
+            finally:
+                await observer.execute('DROP TABLE commit_wait')
 
     asyncio.run(run())
 

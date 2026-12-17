@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import builtins
-from typing import Literal
+
+from gres._types import DispatchState, ErrorPhase, TransactionOutcome  # ruff: ignore[typing-only-first-party-import] - runtime property annotations
 
 __all__ = [
     'CardinalityError',
@@ -52,22 +53,18 @@ class Error(Exception):
     _sqlstate: str | None = None
     _batch_index: int | None = None
     _transaction_aborted: bool | None = None
-    _phase: (
-        Literal['pool_wait', 'connect', 'bind', 'describe', 'encode', 'decode'] | None
-    ) = None
+    _phase: ErrorPhase | None = None
     _parameter_position: int | None = None
     _parameter_name: str | None = None
     _column_index: int | None = None
     _column_name: str | None = None
     _postgres_type: str | None = None
     _python_type: type[object] | None = None
-    _dispatch_state: Literal['not_sent', 'possibly_sent'] | None = None
+    _dispatch_state: DispatchState | None = None
     _connection_invalidated: bool | None = None
-    _transaction_outcome: (
-        Literal['committed', 'rolled_back', 'released', 'unknown'] | None
-    ) = None
+    _transaction_outcome: TransactionOutcome | None = None
 
-    def _mark_dispatch(self, state: Literal['not_sent', 'possibly_sent']) -> None:
+    def _mark_dispatch(self, state: DispatchState) -> None:
         """Add local boundary information only when the error has no native status."""
         if self.dispatch_state is None:
             self._dispatch_state = state
@@ -88,15 +85,15 @@ class Error(Exception):
     def transaction_aborted(self) -> bool | None:
         """Whether the managed scope required rollback when the operation failed.
 
-        `None` when no active scope state is known. A subsequent rollback is
-        reported separately by `transaction_outcome`.
+        A statement timeout reports the state after cancellation settles,
+        including an incomplete batch. `False` does not rule out execution.
+        `None` when no active scope state is known. A subsequent rollback
+        is reported separately by `transaction_outcome`.
         """
         return self._transaction_aborted
 
     @property
-    def phase(
-        self,
-    ) -> Literal['pool_wait', 'connect', 'bind', 'describe', 'encode', 'decode'] | None:
+    def phase(self) -> ErrorPhase | None:
         """Local step that failed, or `None` when no local stage is identified.
 
         For a pool checkout timeout, `'pool_wait'` means no slot was acquired and
@@ -137,11 +134,12 @@ class Error(Exception):
         return self._python_type
 
     @property
-    def dispatch_state(self) -> Literal['not_sent', 'possibly_sent'] | None:
+    def dispatch_state(self) -> DispatchState | None:
         """Whether the statement may have reached PostgreSQL.
 
-        `'not_sent'` if it never did, `'possibly_sent'` if it may have executed, and
-        `None` if the call was refused before it started.
+        Only `'not_sent'` rules out execution. `'possibly_sent'` means the statement
+        may have run. `None` means dispatch wasn't tracked, as for a timeout while
+        waiting for cleanup. For a batch, this covers all inputs, not just one.
         """
         return self._dispatch_state
 
@@ -154,13 +152,12 @@ class Error(Exception):
         return self._connection_invalidated
 
     @property
-    def transaction_outcome(
-        self,
-    ) -> Literal['committed', 'rolled_back', 'released', 'unknown'] | None:
-        """Disposition of a transaction or savepoint ended by this failure.
+    def transaction_outcome(self) -> TransactionOutcome | None:
+        """Outcome recorded when the failure ended a transaction or savepoint.
 
-        `None` if the failure has not ended a scope. `'unknown'` means it ended
-        without enough evidence to settle its disposition.
+        `None` if no scope outcome was recorded. `'unknown'` means the scope ended
+        without a conclusive result. A late acknowledgment can update the transaction's
+        `outcome`, not this snapshot. Releasing a savepoint is not a commit.
         """
         return self._transaction_outcome
 

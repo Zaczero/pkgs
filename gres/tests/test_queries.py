@@ -6,19 +6,30 @@ import asyncio
 import json
 import math
 import re
-from dataclasses import InitVar
-from decimal import Decimal, InvalidOperation, localcontext
+import sys
+from dataclasses import InitVar, dataclass
+from datetime import time
+from decimal import Decimal, FloatOperation, InvalidOperation, localcontext
 from typing import (
     TYPE_CHECKING,
     Annotated,
+    Any,
+    Generic,
     Literal,
     LiteralString,
     NewType,
+    TypeVar,
     assert_type,
+    get_overloads,
 )
 
 import pytest
-from gres import INHERIT, Decoding, Executor, errors, raw_sql, scalar
+from gres import INHERIT, Array, Connection, Decoding, Executor, errors, raw_sql, scalar
+
+if sys.version_info >= (3, 12):
+    from typing import TypeAliasType
+else:
+    from typing_extensions import TypeAliasType
 
 if TYPE_CHECKING:
     from conftest import Postgres
@@ -157,6 +168,161 @@ def test_query_binding_scopes(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
+def test_each_query_uses_all_its_positional_bindings(postgres: Postgres) -> None:
+    from gres import Query
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute('CREATE TEMP TABLE codes (code text)')
+            sql: LiteralString = 'INSERT INTO codes VALUES ($1)'
+            extra = Query('$1', ('U', 'S'))
+            with pytest.raises(errors.EncodingError, match=r'\$2: supplied') as nested:
+                await db.execute(sql, (extra,))
+            assert nested.value.dispatch_state == 'not_sent'
+            invalid = Query(sql, (Query("'US'"), 'unused'))
+            with pytest.raises(errors.EncodingError, match=r'\$2: supplied'):
+                async with db.prepare(invalid):
+                    pytest.fail('prepared a query with an unused argument')
+            with pytest.raises(errors.EncodingError, match=r'\$2: supplied'):
+                await db.execute_many(invalid, [()])
+            assert await db.fetch_all('SELECT * FROM codes') == []
+
+            part = Query('$2::text || $1::text', ('S', 'U'))
+            assert await db.fetch_one(
+                'SELECT $1, $1, $2::int', (part, 42), row=tuple
+            ) == ('US', 'US', 42)
+
+    asyncio.run(run())
+
+
+def test_repeated_placeholders_read_sql_structure_once(postgres: Postgres) -> None:
+    from gres import Identifier, Query
+
+    class Fragment(dict[str, object]):
+        def __getitem__(self, key: str) -> object:
+            return self.pop(key)
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            args = Fragment(col=Identifier('a'), extra=Query('$1::int', (20,)))
+            assert await db.fetch_one(
+                'SELECT $col + $extra, $extra + $col FROM (VALUES (1)) t(a)',
+                args,
+                row=tuple,
+            ) == (21, 21)
+
+    asyncio.run(run())
+
+
+def test_prepared_sql_structure_is_not_a_data_parameter(postgres: Postgres) -> None:
+    from collections import defaultdict
+
+    from gres import Identifier, Query
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute(
+                'CREATE TEMP TABLE first_target(n int); CREATE TEMP TABLE second_target(n int)'
+            )
+            table = Identifier('first_target')
+            other = Identifier('second_target')
+            plan = Query('INSERT INTO $table VALUES ($n)', {'table': table, 'n': 1})
+            async with db.prepare(plan) as write:
+                await write.execute({'extra': 123})
+                # Membership, not lookup: missing names don't invoke __missing__.
+                args = defaultdict(int, n=2)
+                await write.execute(args)
+                assert 'table' not in args
+                with pytest.raises(errors.EncodingError, match=r'\$table:') as fixed:
+                    await write.execute({'table': other, 'n': 3})
+                assert fixed.value.phase == 'bind'
+                assert fixed.value.parameter_name == 'table'
+                assert fixed.value.dispatch_state == 'not_sent'
+            async with db.prepare(
+                Query('INSERT INTO $t VALUES (4)', {'t': table})
+            ) as literal:
+                with pytest.raises(errors.EncodingError, match=r'\$t:'):
+                    await literal.execute({'t': None})
+            rows = [{'n': 5}, {'n': 6, 'table': other}]
+            for batch in (rows, iter(rows)):
+                with pytest.raises(errors.EncodingError, match=r'\$table:') as conflict:
+                    await db.execute_many(plan, batch)
+                assert conflict.value.batch_index == 1
+            await db.execute(plan.bind({'table': other, 'n': 7}))
+            assert await db.fetch_all(
+                'SELECT n FROM first_target ORDER BY n', row=tuple
+            ) == [(1,), (2,)]
+            assert await db.fetch_all('SELECT n FROM second_target', row=tuple) == [
+                (7,)
+            ]
+
+    asyncio.run(run())
+
+
+def test_prepared_defaults_only_replace_missing_keys(postgres: Postgres) -> None:
+    from gres import Query
+
+    class FirstValue(dict[str, str]):
+        def __getitem__(self, key: str) -> str:
+            return super().__getitem__(key).split()[0]
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute('CREATE TEMP TABLE stock(code text)')
+            plan = Query('INSERT INTO stock VALUES ($code)', {'code': 'AA'})
+            async with db.prepare(plan) as write:
+                await write.execute(FirstValue())
+                await write.execute(FirstValue(code='BB CC'))
+                with pytest.raises(IndexError):
+                    await write.execute(FirstValue(code=''))
+            with pytest.raises(IndexError):
+                await db.execute_many(plan, [FirstValue(code='')])
+            assert await db.fetch_all(
+                'SELECT code FROM stock ORDER BY code', row=tuple
+            ) == [('AA',), ('BB',)]
+
+    asyncio.run(run())
+
+
+def test_prepared_positional_defaults_and_replacement(postgres: Postgres) -> None:
+    from gres import Query
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            sql: LiteralString = 'SELECT $2::int, $1::int, $2::int'
+            async with db.prepare(Query(sql, (1, None)), row=tuple) as stmt:
+                assert await stmt.fetch_one() == (None, 1, None)
+                assert await stmt.fetch_one((3, 4)) == (4, 3, 4)
+                with pytest.raises(errors.EncodingError, match=r'\$2: the SQL'):
+                    await stmt.fetch_one((5,))
+                assert await stmt.fetch_one(None) == (None, 1, None)
+            async with db.prepare(Query(sql, (1,)), row=tuple) as partial:
+                with pytest.raises(errors.EncodingError, match=r'\$2: the SQL'):
+                    await partial.fetch_one()
+                assert await partial.fetch_one([6, 7]) == (7, 6, 7)
+
+            # SQL structure and the fragment's own parameters stay fixed. Only
+            # the outer values are supplied, in $n order rather than wire order.
+            await db.execute('CREATE TEMP TABLE triples (a int, b int, c int)')
+            insert = Query(
+                'INSERT INTO triples VALUES ($3, $1, $2)',
+                (Query('$1::int', (10,)), 20, 30),
+            )
+            async with db.prepare(insert) as write:
+                await write.execute()
+                await write.execute((21, 31))
+                with pytest.raises(errors.EncodingError, match='2 positional values'):
+                    await write.execute((0, 21, 31))
+            await db.execute_many(insert, [(22, 32), (23, 33)])
+            assert await db.fetch_all(
+                'SELECT * FROM triples ORDER BY c', row=tuple
+            ) == [(30, 10, 20), (31, 10, 21), (32, 10, 22), (33, 10, 23)]
+            with pytest.raises(errors.EncodingError, match=r'\$1:'):
+                await db.execute_many('SELECT $2::int', [(1, 2)])
+
+    asyncio.run(run())
+
+
 def test_positional_projection_errors_use_sql_column_labels(postgres: Postgres) -> None:
     from gres import Codec, Identifier
 
@@ -230,6 +396,30 @@ def test_captured_queries(postgres: Postgres) -> None:
             with pytest.raises(TypeError, match='template'):
                 await db.fetch_one(combined, (0,))
             assert await db.fetch_one(combined, row=scalar(int)) == 42
+            await db.execute('CREATE TEMP TABLE captured_values (n int)')
+            insert = Template(
+                'INSERT INTO captured_values VALUES (',
+                Interpolation(7, 'n'),
+                ') RETURNING n',
+            )
+            with pytest.raises(TypeError, match='pass no separate params'):
+                await db.fetch_one(insert, params=(), row=scalar(int))
+            assert await db.fetch_one(insert, params=None, row=scalar(int)) == 7
+            # A prepared call or batch item can repeat the captured values,
+            # but a non-empty set must never silently override or discard them.
+            async with db.prepare(insert, row=scalar(int)) as statement:
+                assert await statement.fetch_one(()) == 7
+                with pytest.raises(errors.EncodingError) as failed:
+                    await statement.fetch_one((8,))
+                assert failed.value.dispatch_state == 'not_sent'
+            assert (await db.execute_many(insert, [(), ()])).commands == 2
+            with pytest.raises(errors.EncodingError) as failed:
+                await db.execute_many(insert, [(9,)])
+            assert failed.value.dispatch_state == 'not_sent'
+            assert (
+                await db.fetch_all('SELECT n FROM captured_values', row=scalar(int))
+                == [7] * 4
+            )
             assert (
                 await db.fetch_one(
                     Template(
@@ -303,9 +493,8 @@ def test_parameterized_rows(postgres: Postgres) -> None:
             assert (
                 await db.fetch_one('SELECT NULL::int', row=scalar(int | None)) is None
             )
-            # Conversions are lossless: a boolean is not silently read as 1.
-            with pytest.raises(errors.DecodingError):
-                await db.fetch_one('SELECT true', row=scalar(int))
+            number = await db.fetch_one('SELECT true', row=scalar(int))
+            assert type(number) is int and number == int(True)
 
             def should_not_run(value: object) -> object:
                 raise AssertionError(value)
@@ -464,6 +653,10 @@ def test_column_number_conversions(postgres: Postgres) -> None:
                 ('SELECT 9007199254740993::int8', float(2**53 + 1)),
                 ("SELECT '1.23456789012345e-310'", 1.23456789012345e-310),
                 ("SELECT '-Infinity'::numeric", -math.inf),
+                ('SELECT 1e500::numeric', float(Decimal('1e500'))),
+                ('SELECT 1e-500::numeric', float(Decimal('1e-500'))),
+                ("SELECT '1e500'", float('1e500')),
+                ("SELECT '1e-500'", float('1e-500')),
             )
             for sql, expected in float_cases:
                 assert await db.fetch_one(sql, row=scalar(float)) == expected
@@ -482,15 +675,18 @@ def test_column_number_conversions(postgres: Postgres) -> None:
             for sql, expected in int_cases:
                 assert await db.fetch_one(sql, row=scalar(int)) == expected
                 assert await db.fetch_one(sql, row=tuple[int]) == (expected,)
+            tenth = 0.1
             assert await db.fetch_one(
-                'SELECT 0.1::float8, 9007199254740993::bigint',
+                'SELECT $1::float8, 9007199254740993::bigint',
+                (tenth,),
                 row=tuple[Decimal, Decimal],
-            ) == (Decimal('0.1'), Decimal(2**53 + 1))
+            ) == (Decimal(tenth), Decimal(2**53 + 1))
+            with localcontext() as context:
+                context.traps[FloatOperation] = True
+                with pytest.raises(errors.DecodingError) as trapped:
+                    await db.fetch_one('SELECT 0.1::float8', row=scalar(Decimal))
+                assert isinstance(trapped.value.__cause__, FloatOperation)
             invalid: tuple[tuple[LiteralString, type], ...] = (
-                ('SELECT 1e500::numeric AS n', float),
-                ('SELECT 1e-500::numeric AS n', float),
-                ("SELECT '1e500' AS n", float),
-                ("SELECT '1e-500' AS n", float),
                 ("SELECT 'NaN'::numeric AS n", int),
                 ("SELECT '-Infinity'::float8 AS n", int),
                 ("SELECT '2.9'::text AS n", int),
@@ -515,9 +711,8 @@ def test_column_number_conversions(postgres: Postgres) -> None:
             assert (
                 type(await db.fetch_one('SELECT 2', row=scalar(complex | int))) is int
             )
-            with pytest.raises(errors.DecodingError) as boolean:
-                await db.fetch_one('SELECT true', row=tuple[complex])
-            assert boolean.value.dispatch_state == 'not_sent'
+            (converted,) = await db.fetch_one('SELECT true', row=tuple[complex])
+            assert type(converted) is complex and converted == complex(True)
             assert type(await db.fetch_one('SELECT 1', row=scalar(float | int))) is int
             with pytest.raises(errors.DecodingError, match='ambiguous') as err:
                 async with db.prepare("SELECT '1'", row=scalar(int | float)):
@@ -527,7 +722,7 @@ def test_column_number_conversions(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
-def test_scalar_text_uses_client_spelling(postgres: Postgres) -> None:
+def test_scalar_text_uses_python_constructors(postgres: Postgres) -> None:
     async def run() -> None:
         async with postgres.connect() as db:
             assert (
@@ -537,18 +732,21 @@ def test_scalar_text_uses_client_spelling(postgres: Postgres) -> None:
             with pytest.raises(errors.DecodingError) as caught:
                 await db.fetch_one("SELECT '0x10'::text", row=scalar(int))
             assert caught.value.python_type is str
-            assert await db.fetch_one("SELECT ' OFF '::text", row=scalar(bool)) is False
-            with pytest.raises(errors.DecodingError, match='expects bool'):
-                await db.fetch_one("SELECT '2'::text", row=scalar(bool))
+            for text in ('off', '2', ''):
+                assert await db.fetch_one(
+                    'SELECT $1::text', (text,), row=scalar(bool)
+                ) is bool(text)
             assert await db.fetch_one(
                 "SELECT '0.1000'::text", row=scalar(Decimal)
             ) == Decimal('0.1')
             with localcontext() as context:
+                sql = "SELECT 'not a number'::text"
+                context.traps[InvalidOperation] = True
+                with pytest.raises(errors.DecodingError) as invalid:
+                    await db.fetch_one(sql, row=scalar(Decimal))
+                assert isinstance(invalid.value.__cause__, InvalidOperation)
                 context.traps[InvalidOperation] = False
-                with pytest.raises(errors.DecodingError):
-                    await db.fetch_one(
-                        "SELECT 'not a number'::text", row=scalar(Decimal)
-                    )
+                assert (await db.fetch_one(sql, row=scalar(Decimal))).is_nan()
 
     asyncio.run(run())
 
@@ -580,6 +778,295 @@ def test_scalar_error_names_decoded_json_null(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
+_Item = TypeVar('_Item')
+_Label = TypeVar('_Label')
+Identity = TypeAliasType('Identity', _Item, type_params=(_Item,))
+Items = TypeAliasType('Items', list[_Item], type_params=(_Item,))
+Labelled = TypeAliasType(
+    'Labelled', tuple[_Label, Items[_Item]], type_params=(_Item, _Label)
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Batch(Generic[_Item]):
+    first: _Item
+    rest: Items[_Item]
+
+
+def test_specialized_result_declarations(postgres: Postgres) -> None:
+    async def run() -> None:
+        async with postgres.connect() as db:
+            assert (
+                await db.fetch_one("SELECT '42'", row=scalar(Identity[Identity[int]]))
+                == 42
+            )
+            sql: LiteralString = "SELECT ARRAY['2']"
+            assert await db.fetch_one(sql, row=scalar(Items[int])) == ['2']
+            assert await db.fetch_one(sql, row=scalar(Items[str])) == ['2']
+            assert await db.fetch_one(sql, row=tuple[Items[int]]) == (['2'],)
+            assert await db.fetch_one(
+                "SELECT ARRAY[['2']]", row=scalar(Items[Items[int]])
+            ) == [['2']]
+            pair: LiteralString = "SELECT '1' AS first, ARRAY['2'] AS rest"
+            assert await db.fetch_one(pair, row=Labelled[int, str]) == ('1', ['2'])
+            batch = await db.fetch_one(pair, row=Batch[int])
+            assert batch.first == 1 and batch.rest == ['2']
+            assert await db.fetch_one(pair, row=Batch[str]) == Batch('1', ['2'])
+            with pytest.raises(errors.QueryShapeError):
+                await db.fetch_one(pair, row=tuple[()])
+            assert await db.fetch_one('SELECT ARRAY[true]', row=tuple[Items[int]]) == (
+                [True],
+            )
+
+    asyncio.run(run())
+
+
+def test_row_overloads_agree_across_query_methods() -> None:
+    # Order matters: a broad constructor can shadow a more specific row form.
+    selectors = [
+        [variant.__annotations__.get('row') for variant in get_overloads(method)]
+        for method in (
+            Executor.fetch_one,
+            Executor.fetch_optional,
+            Executor.fetch_all,
+            Executor.stream,
+            Connection.prepare,
+        )
+    ]
+    assert selectors[0]
+    assert all(variants == selectors[0] for variants in selectors)
+
+
+def test_declared_fields_checked_before_returning_can_write(postgres: Postgres) -> None:
+    @dataclass
+    class Price:
+        amount: int
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute('CREATE TEMP TABLE payments (amount int)')
+            sql: LiteralString = (
+                'INSERT INTO payments VALUES ($1) RETURNING amount AS cost'
+            )
+            assert await db.fetch_one(sql, (1,), row=scalar(int), prepare=True) == 1
+            for model in (Price, Array[int]):
+                with pytest.raises(
+                    errors.QueryShapeError, match="column 'cost'"
+                ) as invalid:
+                    await db.fetch_one(sql, (2,), row=model)
+                assert invalid.value.dispatch_state == 'not_sent'
+            with pytest.raises(errors.QueryShapeError, match="column 'cost'"):
+                async with db.prepare(sql, row=Price):
+                    pytest.fail('prepared a row with the wrong field name')
+            for noncallable in (None, Price | None):
+                with pytest.raises(TypeError, match='row=scalar'):
+                    await db.fetch_optional(sql, (3,), row=noncallable)  # pyright: ignore[reportArgumentType, reportCallIssue] - not a row factory.
+            assert await db.fetch_all(sql, (4,), row=scalar(Price | None)) == [Price(4)]
+            assert await db.fetch_all(
+                'SELECT amount FROM payments ORDER BY amount', row=scalar(int)
+            ) == [1, 4]
+
+    asyncio.run(run())
+
+
+def test_keyword_factories_run_only_on_returned_rows(postgres: Postgres) -> None:
+    class Id(int): ...
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            empty: LiteralString = 'SELECT 1 AS n WHERE false'
+            factories: tuple[Any, ...] = (
+                int,
+                Id,
+                Annotated[int, 'id'],
+                Items[int],
+                UserId,
+            )
+            for factory in factories:
+                assert await db.fetch_all(empty, row=factory) == []
+                assert await db.fetch_optional(empty, row=factory) is None
+                with pytest.raises(TypeError, match='keyword'):
+                    await db.fetch_one('SELECT 1 AS n', row=factory)
+            # A row without columns is still a call, with no arguments.
+            assert await db.fetch_all(
+                'SELECT FROM generate_series(1,1)', row=type(None)
+            ) == [None]
+            async with db.stream('SELECT 1 AS n', row=int) as rows:
+                with pytest.raises(TypeError, match='keyword'):
+                    await anext(rows)
+
+            await db.execute('CREATE TEMP TABLE payments (n int)')
+            sql: LiteralString = 'INSERT INTO payments VALUES ($1) RETURNING n'
+            with pytest.raises(TypeError, match='keyword'):
+                await db.fetch_one(sql, (1,), row=int, prepare=False)
+            async with db.prepare(sql, row=int) as stmt:
+                with pytest.raises(TypeError, match='keyword'):
+                    await stmt.fetch_one((2,))
+            assert await db.fetch_all(
+                'SELECT n FROM payments ORDER BY n', row=scalar(int)
+            ) == [1, 2]
+
+    asyncio.run(run())
+
+
+def test_scalar_checks_returning_before_execution(postgres: Postgres) -> None:
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute('CREATE TEMP TABLE counts (n int)')
+            sql: LiteralString = 'INSERT INTO counts VALUES ($1) RETURNING n'
+            assert await db.fetch_one(sql, (1,), row=scalar(int), prepare=True) == 1
+            assert await db.fetch_one(sql, (2,), row=scalar(int), prepare=True) == 2
+            # Reuse an accepted signature with a different projection.
+            assert await db.fetch_one(sql, (3,)) == {'n': 3}
+            assert await db.fetch_one('SELECT 3 AS n', row=dict[Literal['n'], int]) == {
+                'n': 3
+            }
+            with pytest.raises(errors.DecodingError, match='ambiguous') as incompatible:
+                await db.fetch_optional(sql, (4,), row=scalar(bytes | str))
+            assert incompatible.value.dispatch_state == 'not_sent'
+            # SQL names are always strings; only V in dict[K, V] selects a column conversion.
+            assert await db.fetch_one("SELECT '3' AS n", row=dict[int, int]) == {'n': 3}
+
+            wide: LiteralString = (
+                'INSERT INTO counts VALUES (5) RETURNING n, n + 1 AS next'
+            )
+            with pytest.raises(errors.QueryShapeError) as shape:
+                await db.fetch_all(wide, row=scalar(int))
+            assert shape.value.dispatch_state == 'not_sent'
+            with pytest.raises(errors.QueryShapeError):
+                async with db.prepare(wide, row=scalar(int)):
+                    pytest.fail('prepared a multi-column scalar')
+            with pytest.raises(errors.QueryShapeError):
+                async with db.stream(wide, row=scalar(int)):
+                    pytest.fail('opened a multi-column scalar stream')
+            assert await db.fetch_all('SELECT n FROM counts ORDER BY n') == [
+                {'n': 1},
+                {'n': 2},
+                {'n': 3},
+            ]
+
+    asyncio.run(run())
+
+
+def test_scalar_and_named_row_constructors(postgres: Postgres) -> None:
+    from datetime import date
+    from enum import Enum
+    from uuid import UUID
+
+    from gres import PgPoint, Range
+
+    class State(Enum):
+        OPEN = 'open'
+
+    @dataclass
+    class Price:
+        amount: Decimal
+
+    class Model:
+        def __init__(self, *, amount: Decimal):
+            self.value = amount
+
+        def display(self) -> str:
+            return f'${self.value}'
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            sql: LiteralString = 'SELECT 2.75 AS amount'
+            assert await db.fetch_one(sql, row=scalar(int)) == 2
+            assert (await db.fetch_one(sql, row=Model)).display() == '$2.75'
+            assert await db.fetch_one(sql, row=Price) == Price(Decimal('2.75'))
+            assert await db.fetch_one('SELECT 2.75', row=scalar(Price)) == Price(
+                Decimal('2.75')
+            )
+            assert await db.fetch_one(sql, row=lambda amount: f'${amount}') == '$2.75'
+            assert await db.fetch_all("SELECT 'open'", row=scalar(State)) == [
+                State.OPEN
+            ]
+            assert (
+                await db.fetch_one('SELECT NULL::int', row=scalar(int | None)) is None
+            )
+            assert await db.fetch_one('SELECT 42', row=scalar(Literal[42])) == 42
+            assert await db.fetch_one(
+                'SELECT 42', row=Annotated[tuple[int], 'by position']
+            ) == (42,)
+            assert await db.fetch_one("SELECT '0.5'", row=scalar(Decimal)) == Decimal(
+                '0.5'
+            )
+            assert await db.fetch_one('SELECT 3', row=scalar(complex)) == complex(3)
+            assert await db.fetch_one(
+                "SELECT DATE '2024-01-02'", row=scalar(date)
+            ) == date(2024, 1, 2)
+            parts: LiteralString = 'SELECT 2024 AS year, 1 AS month, 2 AS day'
+            assert await db.fetch_one(parts, row=date) == date(2024, 1, 2)
+            assert await db.fetch_one('SELECT 42 AS object', row=str) == '42'
+            assert await db.fetch_one("SELECT 'open' AS value", row=State) is State.OPEN
+            async with db.prepare('SELECT 1 AS x, 2 AS y', row=PgPoint) as stmt:
+                assert await stmt.fetch_one() == PgPoint(1, 2)
+            async with db.stream('SELECT ARRAY[1,2] AS values', row=Array[int]) as rows:
+                assert await anext(rows) == Array([1, 2])
+            assert await db.fetch_one('SELECT FROM generate_series(1,1)', row=int) == 0
+            assert await db.fetch_one(
+                "SELECT '00000000-0000-0000-0000-000000000001'", row=scalar(UUID)
+            ) == UUID(int=1)
+            async with db.stream('SELECT ARRAY[2]', row=scalar(list)) as rows:
+                assert await anext(rows) == [2]
+            async with db.prepare('SELECT ARRAY[2]', row=scalar(list[int])) as stmt:
+                assert await stmt.fetch_one() == [2]
+            bounds: LiteralString = "SELECT '[0:1]={1,2}'::int[]"
+            with pytest.raises(errors.DecodingError, match='lower bounds') as lossy:
+                await db.fetch_one(bounds, row=scalar(Array[int]))
+            assert lossy.value.phase == 'decode'
+            assert lossy.value.dispatch_state == 'possibly_sent'
+            exact = Decoding(arrays='exact')
+            assert await db.fetch_one(
+                bounds, row=scalar(Array[int]), decoding=exact
+            ) == Array((1, 2), lower_bounds=(0,))
+            assert await db.fetch_one('SELECT ARRAY[2]', row=scalar(set[int])) == {2}
+            assert await db.fetch_one(
+                'SELECT int4range(1,2)', row=scalar(Range[str])
+            ) == Range(1, 2)
+            assert await db.fetch_one('SELECT 1', row=scalar(Range[int])) == Range(1)
+
+    asyncio.run(run())
+
+
+def test_standard_column_constructors(postgres: Postgres) -> None:
+    from datetime import timedelta
+    from ipaddress import IPv4Address, IPv6Interface
+
+    from gres import PgTime, Vector
+
+    @dataclass
+    class Alarm:
+        start: time
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            for sql in ('SELECT 4 AS start', "SELECT TIME '04:00' AS start"):
+                assert await db.fetch_one(sql, row=scalar(time)) == time(4)
+                assert await db.fetch_one(sql, row=tuple[time]) == (time(4),)
+                assert await db.fetch_one(sql, row=Alarm) == Alarm(time(4))
+            assert await db.fetch_one(
+                'SELECT 4, 4, 4, 4, 4, 4',
+                row=tuple[str, bytes, PgTime, timedelta, IPv4Address, IPv6Interface],
+            ) == (
+                str(4),
+                bytes(4),
+                PgTime(4),
+                timedelta(4),
+                IPv4Address(4),
+                IPv6Interface(4),
+            )
+            assert await db.fetch_one(
+                "SELECT '192.0.2.1'", row=scalar(IPv4Address)
+            ) == IPv4Address('192.0.2.1')
+            assert await db.fetch_one(
+                'SELECT ARRAY[1, 2]', row=scalar(Vector)
+            ) == Vector([1, 2])
+
+    asyncio.run(run())
+
+
 def test_nominal_scalar(postgres: Postgres) -> None:
     async def run() -> None:
         async with postgres.connect() as db:
@@ -598,7 +1085,6 @@ def test_nominal_scalar(postgres: Postgres) -> None:
 
 
 def test_typed_rows_are_checked_against_the_result(postgres: Postgres) -> None:
-    from dataclasses import dataclass
     from typing import NamedTuple, TypedDict
 
     class Station(TypedDict):
@@ -611,7 +1097,7 @@ def test_typed_rows_are_checked_against_the_result(postgres: Postgres) -> None:
 
     @dataclass
     class Record:
-        id: int
+        id: int | str
 
     async def run() -> None:
         async with postgres.connect() as db:
@@ -641,30 +1127,24 @@ def test_typed_rows_are_checked_against_the_result(postgres: Postgres) -> None:
                     errors.QueryShapeError,
                     "column 'name' is not a field of Record",
                 ),
-                (
-                    'SELECT true AS id',
-                    Pair,
-                    errors.DecodingError,
-                    'decodes to bool, but the row type expects int',
-                ),
-                (
-                    'SELECT 1 AS id, true AS name',
-                    dict[str, int],
-                    errors.DecodingError,
-                    'decodes to bool, but the row type expects int',
-                ),
             )
+            pair = await db.fetch_one('SELECT true AS id', row=Pair)
+            assert type(pair.id) is int and pair.id == 1
+            fields = await db.fetch_one(
+                'SELECT 1 AS id, true AS name', row=dict[str, int]
+            )
+            assert type(fields['name']) is int and fields['name'] == 1
             for sql, row, error, message in cases:
                 with pytest.raises(error, match=re.escape(message)) as failed:
                     await db.fetch_all(sql, row=row)
                 # The result shape is known before execution, so nothing ran.
                 assert failed.value.dispatch_state == 'not_sent'
-            # A known-bad shape must not cost a committed write, whichever
+            # A known-ambiguous union must not cost a committed write, whichever
             # method fetches it.
             await db.execute('CREATE TEMP TABLE written (id boolean)')
             inserting: LiteralString = 'INSERT INTO written VALUES (true) RETURNING id'
             for fetch in (db.fetch_one, db.fetch_optional, db.fetch_all):
-                with pytest.raises(errors.DecodingError) as refused:
+                with pytest.raises(errors.DecodingError, match='ambiguous') as refused:
                     await fetch(inserting, row=Record)
                 assert refused.value.dispatch_state == 'not_sent'
                 assert refused.value.phase == 'describe'
@@ -682,7 +1162,7 @@ def test_typed_rows_are_checked_against_the_result(postgres: Postgres) -> None:
             await db.execute(
                 'ALTER TABLE drift ALTER COLUMN id TYPE boolean USING id <> 0'
             )
-            with pytest.raises(errors.DecodingError) as drifted:
+            with pytest.raises(errors.DecodingError, match='ambiguous') as drifted:
                 await db.fetch_one(drifting, row=Record)
             assert drifted.value.dispatch_state == 'not_sent'
             assert (
@@ -799,7 +1279,6 @@ def test_postgresql_19_types_and_statements(postgres: Postgres) -> None:
 
 
 def test_typed_row_nulls_in_fetch_stream_and_prepared(postgres: Postgres) -> None:
-    from dataclasses import dataclass
     from typing import NamedTuple, TypedDict
 
     @dataclass
@@ -837,7 +1316,7 @@ def test_typed_row_nulls_in_fetch_stream_and_prepared(postgres: Postgres) -> Non
             )
             assert await db.fetch_one(sql, row=tuple[None]) == (None,)
             assert await db.fetch_one('SELECT 1', row=scalar(lambda x: x)) == 1
-            assert await db.fetch_one(sql, row=scalar(lambda x: x)) is None
+            assert await db.fetch_one(sql, row=scalar(lambda x: x is None)) is True
             async with db.prepare(sql, row=RequiredField) as stmt:
                 with pytest.raises(errors.DecodingError, match='nonnullable'):
                     await stmt.fetch_optional()
@@ -860,6 +1339,37 @@ def test_typed_row_nulls_in_fetch_stream_and_prepared(postgres: Postgres) -> Non
     asyncio.run(run())
 
 
+def test_catalog_rows_use_the_selected_representation(postgres: Postgres) -> None:
+    exact = Decoding(arrays='exact')
+
+    class Policy(Decoding):
+        def __bool__(self) -> bool:
+            return False
+
+        # Application equality is not a description of the result codecs.
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, Policy) or exact == other
+
+        def __hash__(self) -> int:
+            return hash(exact)
+
+    async def run() -> None:
+        sql: LiteralString = 'SELECT ARRAY[7,8]'
+        row = tuple[list[int] | str]
+        async with postgres.connect(decoding=Policy(arrays='list')) as db:
+            for _ in range(10):
+                assert await db.fetch_one(sql, row=row) == ([7, 8],)
+            with pytest.raises(errors.DecodingError, match='ambiguous') as failed:
+                await db.fetch_one(sql, row=row, decoding=exact)
+            assert failed.value.dispatch_state == 'not_sent'
+            assert await db.fetch_one(sql, row=row) == ([7, 8],)
+        async with postgres.connect(decoding=Policy(arrays='exact')) as db:
+            with pytest.raises(errors.DecodingError, match='ambiguous'):
+                await db.fetch_one(sql, row=row)
+
+    asyncio.run(run())
+
+
 def test_typed_rows_use_the_selected_column_codec(postgres: Postgres) -> None:
     from datetime import date
 
@@ -873,12 +1383,11 @@ def test_typed_rows_use_the_selected_column_codec(postgres: Postgres) -> None:
     async def run() -> None:
         sql: LiteralString = "SELECT 1 AS id, TIMESTAMP '2024-01-01' AS a"
         async with postgres.connect(adapters=[adapter]) as db:
-            with pytest.raises(
-                errors.DecodingError, match='decodes to datetime'
-            ) as err:
-                await db.fetch_one(sql, row=tuple[str, int])
-            assert err.value.dispatch_state == 'not_sent'
+            with pytest.raises(errors.DecodingError) as err:
+                await db.fetch_one(sql, row=tuple[str, date])
+            assert err.value.dispatch_state == 'possibly_sent'
             assert err.value.column_name == 'a'
+            assert isinstance(err.value.__cause__, TypeError)
             assert await db.fetch_one('SELECT 1', row=tuple[str]) == ('1',)
             assert await db.fetch_one('SELECT 1', row=tuple[int]) == (1,)
             with pytest.raises(errors.DecodingError, match='nonnullable'):
@@ -893,10 +1402,11 @@ def test_typed_rows_use_the_selected_column_codec(postgres: Postgres) -> None:
                 row=tuple[PgDate | Infinity],
                 decoding=exact,
             ) == (Infinity.POSITIVE,)
-            with pytest.raises(errors.DecodingError, match='expects PgDate'):
+            with pytest.raises(errors.DecodingError) as invalid_date:
                 await db.fetch_one(
                     "SELECT DATE 'infinity'", row=tuple[PgDate], decoding=exact
                 )
+            assert isinstance(invalid_date.value.__cause__, TypeError)
             assert await db.fetch_one(
                 "SELECT 'null'::jsonb", row=tuple[dict[str, object] | None]
             ) == (None,)
@@ -904,10 +1414,10 @@ def test_typed_rows_use_the_selected_column_codec(postgres: Postgres) -> None:
                 await db.fetch_one("SELECT 'null'::jsonb", row=tuple[dict[str, object]])
             json: LiteralString = "SELECT '[]'::jsonb AS v"
             assert await db.fetch_one(json, row=tuple[list[object]]) == ([],)
-            with pytest.raises(
-                errors.DecodingError, match='does not match the row field type'
-            ):
-                await db.fetch_one(json, row=tuple[dict[str, object]])
+            assert await db.fetch_one(json, row=tuple[dict[str, object]]) == ({},)
+            with pytest.raises(errors.DecodingError) as invalid_mapping:
+                await db.fetch_one("SELECT '[1]'::jsonb", row=tuple[dict[str, object]])
+            assert isinstance(invalid_mapping.value.__cause__, TypeError)
             assert await db.fetch_one(
                 json, row=tuple[JsonDocument], decoding=Decoding(json='document')
             ) == (JsonDocument('[]'),)
@@ -916,7 +1426,7 @@ def test_typed_rows_use_the_selected_column_codec(postgres: Postgres) -> None:
 
 
 def test_dataclass_projection_uses_keyword_constructor(postgres: Postgres) -> None:
-    from dataclasses import dataclass, field
+    from dataclasses import field
 
     @dataclass(kw_only=True)
     class Record:

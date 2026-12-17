@@ -238,8 +238,8 @@ def test_cancel_row_copy_after_a_sent_prefix(postgres: Postgres) -> None:
             await asyncio.Future[None]()
             pytest.fail('cancelled row producer resumed')
 
-        async with postgres.connect() as writer, postgres.connect() as observer:
-            await observer.execute('CREATE TABLE cancelled_row_copy(payload bytea)')
+        async with postgres.connect() as writer:
+            await writer.execute('CREATE TEMP TABLE cancelled_row_copy(payload bytea)')
             task = asyncio.create_task(
                 writer.copy_from_rows(
                     'cancelled_row_copy', records(), columns=['payload']
@@ -249,10 +249,214 @@ def test_cancel_row_copy_after_a_sent_prefix(postgres: Postgres) -> None:
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            await writer.aclose()
-            assert await observer.fetch_one(
+            assert await writer.fetch_one(
                 'SELECT count(*) FROM cancelled_row_copy', row=tuple
             ) == (0,)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('stop', ['return', 'raise', 'deadline'])
+def test_cancel_copy_input_aborts_instead_of_finishing(
+    postgres: Postgres, stop: str
+) -> None:
+    async def run() -> None:
+        waiting = asyncio.Event()
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield b'1\n'
+            waiting.set()
+            try:
+                await asyncio.Future[None]()
+            except asyncio.CancelledError:
+                if stop == 'return':
+                    return
+                if stop == 'raise':
+                    raise ValueError('producer cleanup failed') from None
+                raise
+
+        async with postgres.connect() as db:
+            await db.execute('CREATE TEMP TABLE cancelled_input(n int)')
+            sql = 'COPY cancelled_input FROM STDIN'
+            if stop == 'deadline':
+                with pytest.raises(errors.TimeoutError) as caught:
+                    await db.copy_in(sql, chunks(), timeout=0.2)
+                assert waiting.is_set()
+                assert caught.value.dispatch_state == 'possibly_sent'
+                assert caught.value.connection_invalidated is False
+            else:
+                task = asyncio.create_task(db.copy_in(sql, chunks()))
+                await waiting.wait()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            assert await db.fetch_all('SELECT n FROM cancelled_input') == []
+
+    asyncio.run(run())
+
+
+def test_cancelled_row_producer_is_not_pulled_again(postgres: Postgres) -> None:
+    async def run() -> None:
+        pulled_again = False
+
+        async def rows() -> AsyncIterator[tuple[int]]:
+            nonlocal pulled_again
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                yield (1,)
+                pulled_again = True
+
+        async with postgres.connect() as db:
+            await db.execute('CREATE TEMP TABLE buffered(n int)')
+            task = asyncio.create_task(
+                db.copy_from_rows('buffered', rows(), columns=['n'])
+            )
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not pulled_again
+            assert await db.fetch_all('SELECT n FROM buffered') == []
+
+    asyncio.run(run())
+
+
+def test_copy_abort_and_rollback_share_cleanup_budget(postgres: Postgres) -> None:
+    async def run() -> None:
+        responses: list[bytes] = []
+
+        async def delay(tag: bytes, body: bytes) -> tuple[bool, bool]:
+            if (tag == b'E' and b'57014' in body) or (
+                tag == b'C' and body == b'ROLLBACK\0'
+            ):
+                responses.append(tag)
+                # Each receipt fits on its own, but the pair exceeds the budget.
+                await asyncio.sleep(0.3)
+            return True, True
+
+        async def rows() -> AsyncIterator[tuple[int]]:
+            yield (1,)
+            await asyncio.Future[None]()
+
+        async with postgres.intercept(delay, cleanup_timeout=0.45) as db:
+            await db.execute('CREATE TEMP TABLE delayed(n int)')
+            with pytest.raises(errors.TimeoutError) as caught:
+                await db.copy_from_rows('delayed', rows(), columns=['n'], timeout=0.2)
+            assert responses == [b'E', b'C']
+            assert caught.value.connection_invalidated is True
+            assert caught.value.transaction_outcome == 'rolled_back'
+            with pytest.raises(errors.InterfaceError, match='closed'):
+                await db.execute('SELECT 1')
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_cancel_after_copy_write_ack(
+    postgres: Postgres, monkeypatch: pytest.MonkeyPatch, batch: bool
+) -> None:
+    from gres._lib import CopyInput
+
+    async def run() -> None:
+        sent = asyncio.Event()
+        method = 'write_batch' if batch else 'write'
+        write = getattr(CopyInput, method)
+
+        async def hold_ack(sink: CopyInput, payload: object) -> None:
+            # The worker accepted this write and is waiting for the next input,
+            # but cancellation reaches the caller instead of the acknowledgement.
+            await write(sink, payload)
+            sent.set()
+            await asyncio.Future[None]()
+
+        monkeypatch.setattr(CopyInput, method, hold_ack)
+        async with postgres.connect(cleanup_timeout=0.5) as db:
+            await db.execute('CREATE TEMP TABLE ack_input(n int)')
+            op = (
+                db.copy_from_rows('ack_input', [(1,)], columns=['n'])
+                if batch
+                else db.copy_in('COPY ack_input FROM STDIN', [b'1\n'])
+            )
+            task = asyncio.create_task(op)
+            await asyncio.wait_for(sent.wait(), 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await db.fetch_all('SELECT n FROM ack_input') == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    'stop', ['cancel', 'cancel_again', 'malformed', 'rows', 'arrow']
+)
+def test_interrupted_copy_abort_retires_session(postgres: Postgres, stop: str) -> None:
+    async def run() -> None:
+        waiting = asyncio.Event()
+        abort = asyncio.Event()
+
+        async def chunks() -> AsyncIterator[bytes | memoryview]:
+            yield b'1\n'
+            if stop == 'malformed':
+                invalid = memoryview(b'2\n')
+                invalid.release()
+                yield invalid
+            waiting.set()
+            await asyncio.Future[None]()
+
+        async def forward(tag: bytes, body: bytes) -> tuple[bool, bool]:
+            if tag == b'E' and b'57014' in body:
+                abort.set()
+                # PostgreSQL received CopyFail but the caller never sees ReadyForQuery.
+                await asyncio.Future[None]()
+            return True, True
+
+        async with postgres.intercept(forward, cleanup_timeout=0.2) as db:
+            await db.execute('CREATE TEMP TABLE interrupted_input(n int)')
+            if stop in {'rows', 'arrow'}:
+                # Observe the operation's own metadata *inside* the scope;
+                # transaction exit would mask stale invalidation information.
+                async def load() -> None:
+                    async with db.transaction() as tx:
+                        if stop == 'rows':
+                            operation = tx.copy_from_rows(
+                                'interrupted_input', [(2**40,)], columns=['n']
+                            )
+                        else:
+                            from arro3.core import Array, DataType, RecordBatch
+
+                            data = RecordBatch.from_arrays(
+                                [Array([2**40], type=DataType.int64())], names=['n']
+                            )
+                            operation = tx.copy_from_arrow('interrupted_input', data)
+                        with pytest.raises(errors.EncodingError) as caught:
+                            await operation
+                        assert caught.value.connection_invalidated is True
+
+                with pytest.raises(errors.TransactionLostError):
+                    await load()
+            elif stop == 'malformed':
+                with pytest.raises(
+                    errors.EncodingError, match=r'chunks\[1\]'
+                ) as caught:
+                    await db.copy_in('COPY interrupted_input FROM STDIN', chunks())
+                assert caught.value.connection_invalidated is True
+            else:
+                task = asyncio.create_task(
+                    db.copy_in('COPY interrupted_input FROM STDIN', chunks())
+                )
+                await waiting.wait()
+                task.cancel()
+                if stop == 'cancel_again':
+                    await asyncio.wait_for(abort.wait(), 2)
+                    task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            assert abort.is_set()
+            with pytest.raises(errors.InterfaceError, match='closed'):
+                await db.execute('SELECT 1')
 
     asyncio.run(run())
 
@@ -379,9 +583,25 @@ def test_copy_output_deadline_is_observed_at_boundary(postgres: Postgres) -> Non
     asyncio.run(run())
 
 
+def test_copy_rows_requires_explicit_column_names(postgres: Postgres) -> None:
+    def unread() -> Iterator[object]:
+        pytest.fail('COPY consumed rows with rejected columns')
+        yield ()
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            for columns in (iter(['id']), {'id': None}.keys(), 'id'):
+                with pytest.raises(TypeError, match='columns must be a list or tuple'):
+                    await db.copy_from_rows('missing_table', unread(), columns=columns)  # pyright: ignore[reportArgumentType]
+
+    asyncio.run(run())
+
+
 def test_copy_records_match_columns_by_name(postgres: Postgres) -> None:
     from types import SimpleNamespace
     from typing import NamedTuple
+
+    from gres import PgPoint
 
     class Station(NamedTuple):
         id: int
@@ -411,5 +631,9 @@ def test_copy_records_match_columns_by_name(postgres: Postgres) -> None:
                 await db.copy_from_rows(
                     'named_rows', [SimpleNamespace(id=5)], columns=['name', 'id']
                 )
+            # Iterable, but not a sequence. Attribute names still decide.
+            await db.execute('CREATE TEMP TABLE coordinates(x float8, y float8)')
+            await db.copy_from_rows('coordinates', [PgPoint(1, 2)], columns=['y', 'x'])
+            assert await db.fetch_one('SELECT * FROM coordinates', row=tuple) == (1, 2)
 
     asyncio.run(run())

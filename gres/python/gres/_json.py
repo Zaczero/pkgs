@@ -4,21 +4,22 @@ import json
 import math
 from dataclasses import dataclass
 from decimal import Decimal, DecimalException
-from typing import Generic, Literal, TypeVar
+from typing import Generic, Literal, TypeAlias, TypeVar
 
 from gres import errors
 from gres._buffer import Buffer, snapshot
+from gres._lib import JsonDecoder
 
 _T_co = TypeVar('_T_co', covariant=True)
+_NumberMode: TypeAlias = Literal['python', 'decimal']
 
 
 @dataclass(frozen=True, slots=True)
 class Json(Generic[_T_co]):
-    """Bind a Python value as a JSON value, encoded when the statement is admitted.
+    """Bind a Python value as JSON when Gres admits the statement.
 
-    Needed only where a bare parameter means something else: `Json('text')` is a JSON
-    string, whereas a bare `str` is JSON source text, and `Json(None)` is JSON `null`,
-    whereas a bare `None` is SQL NULL.
+    `Json('text')` binds a JSON string; a bare `str` supplies JSON source text.
+    `Json(None)` binds JSON `null`; a bare `None` binds SQL `NULL`.
     """
 
     value: _T_co
@@ -54,9 +55,7 @@ _DECODERS = {
 }
 
 
-def parse_json(
-    text: str, *, numbers: Literal['python', 'decimal'] = 'python'
-) -> object:
+def _decode(text: str, *, numbers: _NumberMode = 'python') -> object:
     if numbers not in ('python', 'decimal'):
         raise ValueError('numbers must be python or decimal')
     decoder = _DECODERS[numbers]
@@ -71,6 +70,9 @@ def parse_json(
         return decoder.decode(text)
     except (ValueError, RecursionError, DecimalException) as exc:
         raise errors.DecodingError('invalid or unrepresentable JSON document') from exc
+
+
+parse_json = JsonDecoder(_decode)
 
 
 def json_classes(document: bool) -> tuple[type, ...]:
@@ -96,6 +98,10 @@ class JsonDocument:
     def __str__(self) -> str:
         return self.text
 
-    def decode(self, *, numbers: Literal['python', 'decimal'] = 'python') -> object:
+    def decode(self, *, numbers: _NumberMode = 'python') -> object:
         """Parse the document. Decimal mode retains exact non-integer numeric tokens."""
-        return parse_json(self.text, numbers=numbers)
+        # Borrow ASCII directly. Requesting UTF-8 for other Python strings
+        # would leave a second full copy cached on the retained document.
+        if numbers == 'python' and self.text.isascii():
+            return parse_json(self.text)
+        return _decode(self.text, numbers=numbers)

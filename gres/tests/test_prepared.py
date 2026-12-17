@@ -92,26 +92,41 @@ def test_cache_eviction_shares_the_replacement_flight(postgres: Postgres) -> Non
 
     async def run() -> None:
         async with postgres.intercept(observe) as db:
-            evicted = False
-            # Each key is admitted on its second use. With 64 occupied slots at
-            # most, a distinct 65th key guarantees at least one eviction.
-            for i in range(65):
-                sql = raw_sql(f'SELECT $1::int + {i}')
-                for n in (1, 2):
+            keys = [raw_sql(f'SELECT $1::int + {i}') for i in range(64)]
+            # Two full rotations must prepare every key, not just those with
+            # unique bucket indices. Verify each descriptor with a fresh value.
+            for n in (1, 2, 3):
+                for i, sql in enumerate(keys):
                     frames.clear()
                     assert await db.fetch_one(sql, (n,), row=tuple) == (n + i,)
-                    if b'3' in frames:
-                        assert bytes(frames) == b'31tT2DCZ'
-                        evicted = True
-            assert evicted
+                    if n == 3:
+                        assert bytes(frames) == b'2DCZ'
+                    else:
+                        assert b'3' not in frames
+
+            # Touch the oldest, then admit one more key. A first sighting
+            # must not evict, and Close must share the replacement flight.
+            assert await db.fetch_one(keys[0], (7,), row=tuple) == (7,)
+            extra = 'SELECT $1::int - 1'
+            frames.clear()
+            assert await db.fetch_one(extra, (8,), row=tuple) == (7,)
+            assert b'3' not in frames
+            frames.clear()
+            assert await db.fetch_one(extra, (9,), row=tuple) == (8,)
+            assert bytes(frames) == b'31tT2DCZ'
+            frames.clear()
+            assert await db.fetch_one(keys[0], (10,), row=tuple) == (10,)
+            assert bytes(frames) == b'2DCZ'
+            frames.clear()
+            assert await db.fetch_one(keys[1], (10,), row=tuple) == (11,)
+            assert b'1' in frames
             assert (
-                0
-                < await db.fetch_one(
+                await db.fetch_one(
                     "SELECT count(*) FROM pg_prepared_statements WHERE name LIKE '__gres_%'",
                     row=scalar(int),
                     prepare=False,
                 )
-                <= 64
+                == 64
             )
 
     asyncio.run(run())

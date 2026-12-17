@@ -36,6 +36,7 @@ from gres._lib import (
     Projection,
     RangeCodec,
     RecordCodec,
+    RowChecks,
     RowEncoder,
     pack_group,
     prepared_statement,
@@ -96,6 +97,19 @@ def test_native_codec_releases_callback_cycle(edge: str) -> None:
 def test_builtin_error_subclasses() -> None:
     assert issubclass(errors.ConnectionError, (errors.Error, ConnectionError))
     assert issubclass(errors.TimeoutError, (errors.Error, TimeoutError))
+
+
+def test_row_checks_release_column_key_cycle() -> None:
+    class Key(str):
+        __slots__ = ('__weakref__', 'plan')
+        plan: RowChecks
+
+    key = Key('count')
+    key.plan = RowChecks([], [], [key])
+    ref = weakref.ref(key)
+    del key
+    gc.collect()
+    assert ref() is None
 
 
 def test_native_copy_encoder_releases_carrier_cycle() -> None:

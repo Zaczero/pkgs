@@ -1,15 +1,32 @@
-//! Python value protocols shared by Gres's frozen value types: size accounting, `repr`
-//! spelling, hashing consistent with float equality, unpacking and `copy.replace`.
+//! Python collection protocols for input rows and Gres's frozen value types.
 use std::alloc::Layout;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::slice::PySliceIndices;
-use pyo3::types::{PyIterator, PyTuple};
+use pyo3::types::{PyDict, PyIterator, PyList, PyMapping, PySequence, PyTuple};
 
-use crate::geometric::{PgPath, PgPolygon};
-use crate::pgvector::{HalfVector, Vector};
-use crate::rows::bits::BitString;
+/// A row of inputs has a collection protocol independent of its element codecs.
+/// Like Query and values(), prefer keys when both protocols are implemented.
+pub(crate) enum Collection {
+    Mapping,
+    Sequence,
+}
+impl Collection {
+    pub(crate) fn of(value: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
+        if value.is_exact_instance_of::<PyTuple>() || value.is_exact_instance_of::<PyList>() {
+            return Ok(Some(Self::Sequence));
+        }
+        let py = value.py();
+        if value.is_instance_of::<PyDict>() || value.is_instance(&py.get_type::<PyMapping>())? {
+            Ok(Some(Self::Mapping))
+        } else if value.is_instance(&py.get_type::<PySequence>())? {
+            Ok(Some(Self::Sequence))
+        } else {
+            Ok(None)
+        }
+    }
+}
 
 pub(crate) fn sizeof(instance: &Bound<'_, PyAny>, heap: usize) -> PyResult<usize> {
     let py = instance.py();
@@ -35,16 +52,6 @@ where
     T: IntoPyObject<'py>,
 {
     PyTuple::new(py, fields)?.try_iter()
-}
-
-/// Whether `value` is a Gres value that is also a Python sequence. It binds as one parameter and
-/// fills one COPY field; reading it as a parameter set or a row would silently bind its elements.
-pub(crate) fn is_sequence_value(value: &Bound<'_, PyAny>) -> bool {
-    value.is_instance_of::<Vector>()
-        || value.is_instance_of::<HalfVector>()
-        || value.is_instance_of::<BitString>()
-        || value.is_instance_of::<PgPath>()
-        || value.is_instance_of::<PgPolygon>()
 }
 
 /// Apply `copy.replace()` keyword changes to the caller's local field bindings; the caller then

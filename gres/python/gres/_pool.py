@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncGenerator  # ruff: ignore[typing-only-standard-library-import] - get_type_hints(Pool.connection)
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Self, TypedDict, Unpack
+from typing import TYPE_CHECKING, Self, Unpack
 
 from gres import errors
-from gres._connection import Connection, report_observations, wait_closed
+from gres._connection import (
+    Connection,
+    ConnectionSettings,
+    report_observations,
+    wait_closed,
+)
 from gres._deadline import (
     INHERIT,
     InheritType,
@@ -20,90 +26,17 @@ from gres._deadline import (
 )
 from gres._lib import PoolGate
 from gres._listener import _ListenSource
-from gres._resource import close_context
+from gres._resource import close_context, start_resource_task
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
-    from pathlib import Path
+    from collections.abc import Callable
     from types import TracebackType
 
-    from opentelemetry.metrics import MeterProvider
-    from opentelemetry.trace import TracerProvider
-
-    from gres._adapters import Binding
-    from gres._authentication import (
-        KeyPasswordProvider,
-        OAuthProvider,
-        PasswordProvider,
-    )
-    from gres._connection import PoolMode
-    from gres._decoding import Decoding
     from gres._lib import PoolSlot, SessionHandle
     from gres._telemetry import PoolPhase
 
 
 _LOG = logging.getLogger('gres.pool')
-
-
-class _ConnectionSettings(TypedDict, total=False):
-    service: str | None
-    servicefile: str | Path | None
-    host: str | Sequence[str] | None
-    hostaddr: str | Sequence[str] | None
-    port: int | str | Sequence[int] | None
-    target_session_attrs: (
-        Literal[
-            'any', 'read-write', 'read-only', 'primary', 'standby', 'prefer-standby'
-        ]
-        | None
-    )
-    load_balance_hosts: Literal['disable', 'random'] | None
-    connect_timeout: float | None
-    keepalives: bool | None
-    keepalives_idle: int | None
-    keepalives_interval: int | None
-    keepalives_count: int | None
-    tcp_user_timeout: int | None
-    user: str | None
-    dbname: str | None
-    oauth_token: str | OAuthProvider | None
-    krbsrvname: str | None
-    gsslib: Literal['gssapi', 'sspi'] | None
-    password: str | PasswordProvider | None
-    passfile: str | Path | None
-    sslmode: (
-        Literal['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full']
-        | None
-    )
-    sslrootcert: str | Path | None
-    sslcert: str | Path | None
-    sslkey: str | Path | None
-    sslpassword: str | bytes | KeyPasswordProvider | None
-    sslcertmode: Literal['allow', 'disable', 'require'] | None
-    sslnegotiation: Literal['postgres', 'direct'] | None
-    sslsni: bool | None
-    ssl_min_protocol_version: Literal['TLSv1.2', 'TLSv1.3'] | None
-    ssl_max_protocol_version: Literal['TLSv1.2', 'TLSv1.3'] | None
-    sslcrl: str | Path | None
-    channel_binding: Literal['disable', 'prefer', 'require'] | None
-    require_auth: str | None
-    min_protocol_version: Literal['3.0', '3.2', 'latest'] | None
-    max_protocol_version: Literal['3.0', '3.2', 'latest'] | None
-    application_name: str | None
-    options: str | None
-    client_encoding: str | None
-    server_settings: Mapping[str, str] | None
-    pool_mode: PoolMode
-    auto_prepare: bool | None
-    decoding: Decoding | None
-    adapters: Sequence[Binding]
-    open_timeout: float | None
-    operation_timeout: float | None
-    max_value_bytes: int | None
-    cleanup_timeout: float
-    tracer_provider: TracerProvider | None
-    meter_provider: MeterProvider | None
-    trace_query_text: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,20 +69,22 @@ class PoolStats:
 
 
 class Pool(_ListenSource):
-    """A bounded pool of PostgreSQL sessions. Construction does not open a socket; use `connection()` to hold one session across several operations.
+    """A bounded pool of PostgreSQL sessions for one event loop.
+
+    Each query borrows a session. Use `connection()` to keep the same session
+    across operations or `transaction()` to commit several statements together.
 
     Args:
         dsn: A PostgreSQL URI or keyword connection string, as for
             `Connection`.
-        min_size: Sessions the pool keeps open while idle.
+        min_size: Minimum number of open sessions to maintain, including those in use.
         max_size: Physical capacity, including sessions being opened, reset,
             or closed.
         max_idle: Seconds an idle session above `min_size` is kept. `None`
             disables expiry.
         max_waiters: Callers allowed to queue for a session. Further demand
             raises `PoolBusyError`.
-        **settings: Every keyword option of `Connection` except `sequential`,
-            applied to each session.
+        **settings: [Connection options][gres.ConnectionSettings] for each session.
     """
 
     def __init__(
@@ -160,7 +95,7 @@ class Pool(_ListenSource):
         max_size: int = 10,
         max_idle: float | None = 300.0,
         max_waiters: int = 100,
-        **settings: Unpack[_ConnectionSettings],
+        **settings: Unpack[ConnectionSettings],
     ) -> None:
         if (
             type(max_size) is not int
@@ -223,7 +158,7 @@ class Pool(_ListenSource):
         expires = self._operation_deadline(timeout)
         lease = await self._acquire(remaining(expires))
         try:
-            async with lease._use(lease, None, expires=expires) as (_, backend):
+            async with lease._use(None, expires=expires) as (_, backend):
                 lease._reset_after = True
                 yield lease, backend
         except BaseException as primary:
@@ -264,7 +199,7 @@ class Pool(_ListenSource):
         )
 
     async def open(self) -> None:
-        """Authenticate the first connection before reporting readiness."""
+        """Open and authenticate `max(1, min_size)` sessions before returning."""
         loop = self._config._check_loop()
         if self._closed or self._config._opening:
             raise errors.InterfaceError('pool is closed or already opening')
@@ -331,7 +266,7 @@ class Pool(_ListenSource):
             if self._idle.pop(session, None) is not None:
                 self._maintain()
 
-        watcher = asyncio.create_task(lost(), name='gres pool connection watcher')
+        watcher = start_resource_task(lost(), name='gres pool connection watcher')
         self._watchers.add(watcher)
         watcher.add_done_callback(self._watchers.discard)
 
@@ -362,7 +297,7 @@ class Pool(_ListenSource):
                 async with deadline(self._config._open_timeout):
                     await self._warm(slot)
 
-            self._refill = loop.create_task(replenish(), name='gres pool refill')
+            self._refill = start_resource_task(replenish(), name='gres pool refill')
             self._refill.add_done_callback(self._refilled)
         elif healthy > self._minimum and self._idle and self._max_idle is not None:
             session = next(iter(self._idle))
@@ -593,11 +528,10 @@ class Pool(_ListenSource):
                     slot.release()
                     self._maintain()
 
-        # A task factory may run cleanup through its first suspension during create_task.
         self._cleanups[lease] = (
             reusable and session is not None and not session.retiring
         )
-        return asyncio.create_task(
+        return start_resource_task(
             cleanup(), name='gres pool connection cleanup'
         ), not background
 
@@ -646,8 +580,14 @@ class Pool(_ListenSource):
                 if refill is not None:
                     await asyncio.gather(refill, return_exceptions=True)
                 results = await asyncio.gather(
-                    self._config._configuration_drained(),
-                    *(retire_idle(s) for s in sessions),
+                    start_resource_task(
+                        self._config._configuration_drained(),
+                        name='gres pool configuration drain',
+                    ),
+                    *(
+                        start_resource_task(retire_idle(s), name='gres pool idle close')
+                        for s in sessions
+                    ),
                     *pending,
                     *tuple(self._watchers),
                     return_exceptions=True,
@@ -656,7 +596,7 @@ class Pool(_ListenSource):
                     if isinstance(result, BaseException):
                         raise result
 
-            self._drain_task = asyncio.create_task(finish(), name='gres pool close')
+            self._drain_task = start_resource_task(finish(), name='gres pool close')
         return self._drain_task
 
     async def __aenter__(self) -> Self:

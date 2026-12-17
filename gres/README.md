@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  Gres is a PostgreSQL and PostGIS driver for Python, with a Rust core, strict types end to end,<br>
-  and Arrow, COPY and spatial data built in.
+  Gres is an async PostgreSQL and PostGIS driver for Python with a Rust core.<br>
+  Fetch typed rows, stream Arrow batches, or load tables with binary COPY.
 </p>
 
 <p align="center">
@@ -38,8 +38,8 @@
 
 ---
 
-- **Rust core** — the wire protocol, type codecs, and bulk transfer are implemented in Rust on a dedicated I/O thread. Repeated statements are prepared automatically, and batched writes are pipelined.
-- **Typed results** — select a scalar, tuple, or dataclass as the row type. Use exact representations to preserve array bounds, infinite dates, or raw JSON text.
+- **Rust core** — a dedicated I/O thread handles the wire protocol, type codecs, and bulk transfers. Gres automatically prepares repeated statements and pipelines batched writes.
+- **Typed results** — return a tuple or dataclass per row, or use `row=scalar(int)` for one integer column. Use exact representations to preserve array bounds, infinite dates, or raw JSON text.
 - **Arrow and COPY** — results stream as [Apache Arrow](https://arrow.apache.org/) record batches, and binary `COPY` loads tables from Python rows or Arrow data.
 - **PostGIS** — `geometry` and `geography` values arrive as [gometry](https://gometry.monicz.dev/) objects carrying the database's CRS, as [GeoArrow](https://geoarrow.org/) columns, or as exact EWKB.
 - **TLS and authentication** — TCP connections verify the server certificate and host name by default. SCRAM-SHA-256 with channel binding, OAuth, Kerberos, and client certificates are supported.
@@ -52,7 +52,7 @@
 pip install gres
 ```
 
-Requires CPython 3.11+. Tested with PostgreSQL 19.0; see [PostgreSQL compatibility](https://gres.monicz.dev/about/compatibility/#postgresql) and [Installation](https://gres.monicz.dev/installation/) for optional extras.
+Requires CPython 3.11+. Tested with [PostgreSQL 19.0](https://gres.monicz.dev/about/compatibility/#postgresql). See [Installation](https://gres.monicz.dev/installation/) for optional extras.
 
 ## Example
 
@@ -82,7 +82,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment, like libpq clients.
+`Pool()` reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment.
 
 ## Documentation
 

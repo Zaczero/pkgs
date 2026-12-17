@@ -11,7 +11,6 @@ from collections.abc import (
     Generator,
     Iterable,
     Iterator,
-    Sequence,
 )
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, nullcontext
@@ -26,6 +25,8 @@ from gres._command import Command
 from gres._composite import Records
 from gres._copy import transfer
 from gres._copy_target import END, HEADER, destination
+from gres._deadline import deadline, earlier, remaining
+from gres._iteration import iterate
 from gres._lib import CopyEncoder, RecordTypes
 
 if TYPE_CHECKING:
@@ -38,7 +39,6 @@ if TYPE_CHECKING:
 
     from gres._connection import Connection
     from gres._copy_target import Destination
-    from gres._deadline import InheritType
     from gres._executor import _SessionExecutor
     from gres._identifier import Identifier
     from gres._lib import EncodedBatch, SessionHandle
@@ -127,9 +127,10 @@ class _BatchEncoder:
                         part = self.spatial.convert(part)
                     encoded = self.encoder.encode(*part.__arrow_c_array__(), start)
                 except errors.Error as exc:
-                    # These are driver conversions after CopyInResponse, not preflight failures.
+                    # The transfer owns CopyFail and final session disposition.
+                    exc._phase = 'encode'
                     exc._dispatch_state = 'possibly_sent'
-                    exc._connection_invalidated = False
+                    exc._connection_invalidated = None
                     raise
                 yield encoded
         finally:
@@ -168,7 +169,7 @@ class _Producer:
             return _advertised_schema(batches)
         raise TypeError(_SOURCE_TYPES)
 
-    def infer(self) -> tuple[Schema | None, tuple[str, ...]]:
+    def infer(self) -> tuple[Schema | None, tuple[str, ...] | None]:
         if (schema := self.open()) is not None:
             return schema, tuple(schema.names)
         if self.records is None:
@@ -177,7 +178,7 @@ class _Producer:
             try:
                 first = next(self.records)
             except StopIteration:
-                return None, ()
+                return None, None
             try:
                 self.first = _record(first)
             finally:
@@ -305,12 +306,12 @@ async def _attached_producer(
 
 async def _first_async(
     source: AsyncIterable[object],
-) -> tuple[AsyncGenerator[object, None] | None, tuple[str, ...]]:
-    pending = aiter(source)
+) -> tuple[AsyncGenerator[object, None] | None, tuple[str, ...] | None]:
+    pending = iterate(source)
     try:
         first = await anext(pending)
     except StopAsyncIteration:
-        return None, ()
+        return None, None
     try:
         record = _record(first)
         return _resume(record, pending), tuple(record.schema.names)
@@ -318,12 +319,42 @@ async def _first_async(
         del first
 
 
+@asynccontextmanager
+async def _discover_columns(
+    db: Connection, expires: float | None
+) -> AsyncGenerator[None, None]:
+    # Reserve the session through the first pull: a producer must not move
+    # this COPY across a transaction boundary. No SQL or wire cleanup yet.
+    db._check_available()
+    scope = db._active_scope
+    if scope is not None:
+        expires = earlier(expires, scope._expires)
+    db._phase = 'discovery'
+    try:
+        # A managed scope already exists, but no dispatch evidence belongs
+        # to this operation until discovery succeeds.
+        async with deadline(remaining(expires), scope=scope, waiting='operation'):
+            yield
+        # An empty source may never yield to the timer or reach destination().
+        if remaining(expires) == 0:
+            failure = errors.TimeoutError('operation deadline expired', sent=False)
+            if scope is not None:
+                failure._transaction_aborted = scope._requires_rollback()
+            raise failure
+    except errors.TimeoutError:
+        if scope is not None:
+            scope._check_expiry(db)
+        raise
+    finally:
+        db._end_operation()
+
+
 async def copy_from_arrow(
     actor: _SessionExecutor,
     table: str | Identifier,
     source: object,
-    columns: Sequence[str] | None,
-    timeout: float | InheritType | None,
+    columns: tuple[str, ...] | None,
+    expires: float | None,
 ) -> Command:
     db = actor._connection
     if isinstance(source, AsyncIterable):
@@ -337,18 +368,21 @@ async def copy_from_arrow(
     infer = columns is None
     try:
         if columns is None:
-            if lease is not None:
-                schema, columns = await lease.call(lease.producer.infer)
-            else:
-                assert cooperative is not None
-                schema = _advertised_schema(cooperative)
-                if schema is not None:
-                    columns = tuple(schema.names)
+            async with _discover_columns(db, expires):
+                if lease is not None:
+                    schema, columns = await lease.call(lease.producer.infer)
                 else:
-                    resumed, columns = await _first_async(cooperative)
-            if not columns:
+                    assert cooperative is not None
+                    schema = _advertised_schema(cooperative)
+                    if schema is not None:
+                        columns = tuple(schema.names)
+                    else:
+                        resumed, columns = await _first_async(cooperative)
+            # A zero-field schema can still describe rows. Only exhaustion
+            # without a schema bypasses destination column validation.
+            if columns is None:
                 return Command('COPY 0')
-        async with destination(actor, table, columns, timeout) as (
+        async with destination(actor, table, columns, remaining(expires)) as (
             owner,
             backend,
             dest,
@@ -374,7 +408,12 @@ async def copy_from_arrow(
                     assert cooperative is not None
                     if schema is not None:
                         encoder.check(schema)
-                    chunks = _async_chunks(cooperative, encoder)
+                    # _first_async already guarded the resumed iterator. Check
+                    # cancellation before invoking foreign batch exporters too.
+                    batches = (
+                        cooperative if resumed is not None else iterate(cooperative)
+                    )
+                    chunks = _async_chunks(batches, encoder)
                 try:
                     return await transfer(owner, backend, dest.target.copy_sql, chunks)
                 finally:

@@ -26,6 +26,9 @@ pub(crate) enum Failure {
     PoolBusy,
     #[error("{0}")]
     Interface(&'static str),
+    /// A commit or release instead rolled back, with a synchronized session.
+    #[error("{0}")]
+    RolledBack(&'static str),
     #[error("{0}")]
     Shape(&'static str),
     #[error("{0}")]
@@ -203,6 +206,7 @@ impl Failure {
         !matches!(
             self,
             Self::PoolBusy
+                | Self::RolledBack(_)
                 | Self::Shape(_)
                 | Self::ParameterEncoding { .. }
                 | Self::Encoding(_)
@@ -221,6 +225,7 @@ impl Failure {
             Self::NotificationOverflow => ("NotificationOverflowError", None),
             Self::PoolBusy => ("PoolBusyError", None),
             Self::Interface(_) => ("InterfaceError", None),
+            Self::RolledBack(_) => ("TransactionLostError", None),
             Self::Encoding(_) | Self::ParameterEncoding { .. } => ("EncodingError", None),
             Self::Decoding(_) | Self::ColumnDecoding { .. } => ("DecodingError", None),
             Self::Unsupported(_) | Self::MissingType => ("UnsupportedTypeError", None),
@@ -254,6 +259,9 @@ impl Failure {
                 if sent { "possibly_sent" } else { "not_sent" },
             )?;
             error.setattr("_connection_invalidated", retired)?;
+            if matches!(self, Self::RolledBack(_)) {
+                error.setattr("_transaction_aborted", true)?;
+            }
             if let Self::ParameterEncoding { origin, .. } = self {
                 origin.as_key().label(&error)?;
                 error.setattr("_phase", "encode")?;

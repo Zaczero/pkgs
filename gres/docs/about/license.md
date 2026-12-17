@@ -4,7 +4,7 @@ description: Gres's license and the third-party notices included in release pack
 
 # License & notices
 
-Gres is dual-licensed under the Apache License 2.0 or the MIT License, at your option. Both license texts are included in the distribution as `LICENSE-APACHE.md` and `LICENSE-MIT.md`.
+Choose either the Apache License 2.0 or the MIT License for Gres. The distribution includes both texts in `LICENSE-APACHE.md` and `LICENSE-MIT.md`.
 
 ## Third-party notices
 

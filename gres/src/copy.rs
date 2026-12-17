@@ -5,6 +5,8 @@ mod output;
 mod rows;
 pub(crate) use rows::RowEncoder;
 mod target;
+#[cfg(test)]
+mod tests;
 use bytes::BytesMut;
 pub(crate) use output::{CopyOutput, transmit};
 use postgres_protocol::IsNull;
@@ -17,7 +19,7 @@ use tokio::sync::{mpsc, watch};
 use crate::failure::Failure;
 use crate::literal::LiteralChecks;
 use crate::query::{self, ResultMode};
-use crate::supervisor::{Next, Response, exchange, request};
+use crate::supervisor::{Next, Response, exchange, finish_exchange, request};
 use crate::wire::Wire;
 
 enum Payload {
@@ -63,7 +65,9 @@ pub(crate) async fn receive(
     ready: Response<CopyInput>,
     stop: &mut watch::Receiver<bool>,
 ) -> Next {
-    let (tx, mut input) = mpsc::channel(1);
+    // The producer awaits each Data reply before pulling again. A cancelled
+    // write can still occupy its slot when the producer queues the abort.
+    let (tx, mut input) = mpsc::channel(2);
     let mut receiving = false;
     let next = exchange(ready, stop, async {
         let mut sent = false;
@@ -104,7 +108,7 @@ pub(crate) async fn receive(
                 }
             },
             Some(Input::End(abort, reply)) => {
-                return exchange(reply, stop, async {
+                return finish_exchange(reply, stop, async {
                     finish(wire, abort).await.map_err(|e| (e, true))
                 })
                 .await;
@@ -130,7 +134,7 @@ async fn input_feedback(wire: &mut Wire) -> Result<(), Failure> {
 }
 /// Deliver rejection at the next driver boundary without pulling more input or cancelling the producer.
 async fn deliver_rejection(
-    failure: Failure,
+    mut failure: Failure,
     input: &mut mpsc::Receiver<Input>,
     stop: &mut watch::Receiver<bool>,
 ) -> Next {
@@ -139,17 +143,25 @@ async fn deliver_rejection(
     } else {
         Next::Ready
     };
-    let request = tokio::select! {biased; _=stop.changed()=>return Next::Retire, r=input.recv()=>r};
-    match request {
-        Some(Input::Data(_, reply)) => {
-            let _delivery = reply.send(Err((failure, true)));
-        },
-        Some(Input::End(_, reply)) => {
-            let _delivery = reply.send(Err((failure, true)));
-        },
-        None => {},
+    loop {
+        let request =
+            tokio::select! {biased; _=stop.changed()=>return Next::Retire, r=input.recv()=>r};
+        match request {
+            Some(Input::Data(_, reply)) => {
+                // Cancellation can replace the pending write with an abort.
+                // Give that waiter the server result, not a closed channel.
+                let Err(Err((undelivered, _))) = reply.send(Err((failure, true))) else {
+                    return next;
+                };
+                failure = undelivered;
+            },
+            Some(Input::End(_, reply)) => {
+                let _delivery = reply.send(Err((failure, true)));
+                return next;
+            },
+            None => return next,
+        }
     }
-    next
 }
 
 enum Direction {

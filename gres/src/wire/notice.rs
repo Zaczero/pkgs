@@ -1,6 +1,7 @@
 //! Retain a bounded group of server notices for the application's log.
 use std::io;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::io::AsyncReadExt as _;
 
@@ -16,23 +17,42 @@ const FIELD: usize = 8 * 1024;
 pub(crate) type Notice = (String, String, String, Option<String>, Option<String>);
 
 #[derive(Default)]
-pub(super) struct Notices(Mutex<(Vec<Notice>, u64)>);
+pub(super) struct Notices {
+    group: Mutex<(Vec<Notice>, u64)>,
+    pending: AtomicBool,
+}
 impl Notices {
     pub(super) const fn new() -> Self {
-        Self(Mutex::new((Vec::new(), 0)))
+        Self {
+            group: Mutex::new((Vec::new(), 0)),
+            pending: AtomicBool::new(false),
+        }
+    }
+    /// Most operations have no diagnostics. Only a published group requires
+    /// the caller to take the log lock or enter the Python reporter.
+    pub(super) fn pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
     }
     fn record(&self, notice: Notice) {
-        let mut group = self.0.lock().expect("notice group");
+        let mut group = self.group.lock().expect("notice group");
         if group.0.len() < KEEP {
             group.0.push(notice);
         } else {
             group.1 = group.1.saturating_add(1);
         }
+        // Publish under the lock: a concurrent drain must clear the flag
+        // together with the group, not just before we set it.
+        self.pending.store(true, Ordering::Release);
+        drop(group);
     }
     /// The retained notices in arrival order, and how many more arrived.
     pub(crate) fn take(&self) -> Option<(Vec<Notice>, u64)> {
-        let group = std::mem::take(&mut *self.0.lock().expect("notice group"));
-        (!group.0.is_empty() || group.1 != 0).then_some(group)
+        let mut group = self.group.lock().expect("notice group");
+        if group.0.is_empty() {
+            return None;
+        }
+        self.pending.store(false, Ordering::Release);
+        Some(std::mem::take(&mut *group))
     }
 }
 

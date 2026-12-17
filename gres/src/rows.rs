@@ -890,7 +890,7 @@ impl<'a> Fields<'a> {
                 },
                 FieldLen::ExceedsLimit => {
                     return Err(
-                        Failure::Decoding("result field exceeds max_value_bytes").at_column(index),
+                        Failure::Decoding("result field exceeds max_value_bytes").at_column(index)
                     );
                 },
             }
@@ -948,7 +948,7 @@ impl Layout {
             f.take::<2>()?;
         }
         f.finish()?;
-        if named {
+        if named && n > 1 {
             let mut unique = std::collections::HashSet::with_capacity(n);
             if names.iter().any(|s| !unique.insert(s)) {
                 return Err(Failure::Shape(

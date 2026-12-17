@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
+from contextlib import contextmanager, nullcontext
+from typing import TYPE_CHECKING, Any, Never
+from typing import Literal as TypingLiteral
 
 import pytest
 from gres import (
@@ -20,8 +22,109 @@ from gres import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine, Generator
+
     from conftest import Postgres, RecordedMetrics
     from gres import PasswordRequest
+
+
+@contextmanager
+def _refuse_tasks() -> Generator[None, None, None]:
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+
+    def reject(
+        _loop: asyncio.AbstractEventLoop,
+        coro: Coroutine[Any, Any, Any] | Generator[Any, None, Any],
+        **_kwargs: Any,
+    ) -> Never:
+        coro.close()
+        raise RuntimeError('application task factory refused task')
+
+    loop.set_task_factory(reject)
+    try:
+        yield
+    finally:
+        loop.set_task_factory(previous)
+
+
+@pytest.mark.parametrize('raw_transaction', [False, True], ids=['clean', 'raw'])
+def test_release_with_refusing_task_factory(
+    postgres: Postgres, raw_transaction: bool
+) -> None:
+    async def run() -> None:
+        async with (
+            postgres.connect() as observer,
+            postgres.pool(max_size=1, cleanup_timeout=2) as pool,
+        ):
+            expected = (
+                pytest.raises(errors.InterfaceError, match='unfinished raw transaction')
+                if raw_transaction
+                else nullcontext()
+            )
+            with _refuse_tasks(), expected as failure:
+                async with pool.connection() as conn:
+                    pid = await conn.fetch_one(
+                        'SELECT pg_backend_pid()', row=scalar(int)
+                    )
+                    await conn.execute('CREATE TEMP TABLE leased(n int)')
+                    if raw_transaction:
+                        await conn.execute('BEGIN')
+                        assert (
+                            await observer.fetch_one(
+                                'SELECT state FROM pg_stat_activity WHERE pid=$1',
+                                (pid,),
+                                row=scalar(str),
+                            )
+                            == 'idle in transaction'
+                        )
+            if failure is not None:
+                assert failure.value.transaction_outcome == 'rolled_back'
+                assert (
+                    await observer.fetch_one(
+                        'SELECT state FROM pg_stat_activity WHERE pid=$1',
+                        (pid,),
+                        row=scalar(str),
+                    )
+                    == 'idle'
+                )
+            async with pool.connection(timeout=2) as conn:
+                assert await conn.fetch_one(
+                    "SELECT pg_backend_pid(), to_regclass('pg_temp.leased') IS NULL",
+                    row=tuple,
+                ) == (pid, True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('kind', ['pool', 'connection'])
+def test_close_with_refusing_task_factory(
+    postgres: Postgres, kind: TypingLiteral['pool', 'connection']
+) -> None:
+    async def run() -> None:
+        async with postgres.connect() as observer:
+            if kind == 'pool':
+                resource = postgres.pool(min_size=1, max_size=1)
+            else:
+                resource = postgres.connect()
+            async with resource:
+                pid = await resource.fetch_one(
+                    'SELECT pg_backend_pid()', row=scalar(int)
+                )
+                with _refuse_tasks():
+                    await resource.aclose()
+                if isinstance(resource, Pool):
+                    assert resource.stats.idle == resource.stats.pending_cleanup == 0
+            # Client retirement can complete just before PostgreSQL reaps its backend.
+            async with asyncio.timeout(2):
+                while await observer.fetch_one(  # ruff: ignore[async-busy-wait] - PostgreSQL exposes no backend-exit event.
+                    'SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid=$1)',
+                    (pid,),
+                    row=scalar(bool),
+                ):
+                    await asyncio.sleep(0.01)
+
+    asyncio.run(run())
 
 
 def test_operation_telemetry(postgres: Postgres) -> None:
@@ -873,20 +976,23 @@ def test_reset_preserves_automatic_statements_across_transactions(
 
 
 @pytest.mark.parametrize(
-    'eager',
+    'factory',
     [
-        False,
+        'default',
         pytest.param(
-            True,
+            'eager',
             marks=pytest.mark.skipif(
                 not hasattr(asyncio, 'eager_task_factory'),
                 reason='eager tasks need CPython 3.12+',
             ),
         ),
+        'refusing',
     ],
 )
 def test_retiring_producer_holds_pool_slot(
-    postgres: Postgres, eager: bool, recorded_metrics: RecordedMetrics
+    postgres: Postgres,
+    factory: TypingLiteral['default', 'eager', 'refusing'],
+    recorded_metrics: RecordedMetrics,
 ) -> None:
     from threading import Event
 
@@ -894,10 +1000,10 @@ def test_retiring_producer_holds_pool_slot(
 
     async def run() -> None:
         loop = asyncio.get_running_loop()
-        if eager:
-            factory = getattr(asyncio, 'eager_task_factory', None)
-            assert factory is not None
-            loop.set_task_factory(factory)
+        if factory == 'eager':
+            eager_factory = getattr(asyncio, 'eager_task_factory', None)
+            assert eager_factory is not None
+            loop.set_task_factory(eager_factory)
         entered = asyncio.Event()
         unblock = Event()
 
@@ -932,17 +1038,27 @@ def test_retiring_producer_holds_pool_slot(
                 transfer.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await transfer
-                with pytest.raises(
-                    errors.TimeoutError, match='pool connection cleanup'
-                ):
-                    await lease.aclose()
-                held = pool.stats
-                assert (held.in_use, held.closing, held.pending_cleanup) == (0, 1, 1)
-                with pytest.raises(errors.PoolBusyError):
-                    async with pool.connection():
-                        pass
-                with pytest.raises(errors.TimeoutError, match='pool cleanup'):
-                    await pool.aclose()
+                with _refuse_tasks() if factory == 'refusing' else nullcontext():
+                    with pytest.raises(
+                        errors.TimeoutError, match='pool connection cleanup'
+                    ):
+                        await lease.aclose()
+                    task = asyncio.current_task()
+                    assert task is not None
+                    loop.call_soon(task.cancel)
+                    with pytest.raises(asyncio.CancelledError):
+                        await lease.aclose()
+                    held = pool.stats
+                    assert (held.in_use, held.closing, held.pending_cleanup) == (
+                        0,
+                        1,
+                        1,
+                    )
+                    with pytest.raises(errors.PoolBusyError):
+                        async with pool.connection():
+                            pass
+                    with pytest.raises(errors.TimeoutError, match='pool cleanup'):
+                        await pool.aclose()
             finally:
                 unblock.set()
                 await asyncio.gather(transfer, return_exceptions=True)

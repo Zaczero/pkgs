@@ -2,14 +2,14 @@
 pub(crate) mod text;
 use bytes::{BufMut as _, BytesMut};
 use pyo3::class::gc::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{PyAttributeError, PyKeyError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyAttributeError, PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple, PyType};
 
 use crate::catalog::Entry;
 use crate::failure::{Failure, label_input};
-use crate::projection::ValueCheck;
+use crate::projection::{Column, ColumnSpec, column_constructor};
 use crate::rows::Fields;
 use crate::rows::field::{FieldCodec, remaining};
 
@@ -19,7 +19,7 @@ struct Attribute {
     finish: Option<Py<PyAny>>,
     codec: FieldCodec,
     adapt: Option<Py<PyAny>>,
-    check: Option<Py<ValueCheck>>,
+    check: Option<Box<Column>>,
 }
 type AttributeSpec<'py> = (
     Py<PyString>,
@@ -60,13 +60,16 @@ impl RecordCodec {
             visit.call(&field.name)?;
             visit.call(&field.adapt)?;
             visit.call(&field.finish)?;
-            visit.call(&field.check)?;
+            if let Some(check) = &field.check {
+                check.visit(visit)?;
+            }
         }
         Ok(())
     }
     #[new]
     #[pyo3(signature=(fields,factory=None,extract=None,binary=true,temporal_exact=false,limit=None,*,dataclass=None,checks=None))]
     fn new(
+        py: Python<'_>,
         fields: Vec<AttributeSpec<'_>>,
         factory: Option<Py<PyAny>>,
         extract: Option<Py<PyAny>>,
@@ -74,7 +77,7 @@ impl RecordCodec {
         temporal_exact: bool,
         limit: Option<u32>,
         dataclass: Option<Py<PyType>>,
-        checks: Option<Vec<Option<Py<ValueCheck>>>>,
+        checks: Option<Vec<Option<ColumnSpec>>>,
     ) -> PyResult<Self> {
         let factory = match (factory, dataclass) {
             (None, None) => Factory::Dict,
@@ -101,7 +104,12 @@ impl RecordCodec {
                     finish,
                     codec: FieldCodec::compile(storage)?,
                     adapt,
-                    check: checks.next().flatten(),
+                    check: checks
+                        .next()
+                        .flatten()
+                        .map(|s| Column::parse(py, s))
+                        .transpose()?
+                        .map(Box::new),
                 })
             })
             .collect::<PyResult<_>>()?;
@@ -141,20 +149,19 @@ impl RecordCodec {
                 fields.value().map_err(bad)?
             };
             let value = if let Some(bytes) = bytes {
-                let v = field
-                    .codec
-                    .decode(py, bytes, self.binary, self.temporal_exact)?;
-                if let Some(f) = &field.adapt {
-                    f.bind(py).call1((v,))?
-                } else {
-                    v
-                }
+                field.codec.decode(
+                    py,
+                    bytes,
+                    self.binary,
+                    self.temporal_exact,
+                    field.adapt.as_ref().map(|f| f.bind(py)),
+                )?
             } else {
                 py.None().into_bound(py)
             };
             // Adapters skip SQL NULL; target checks must still see it.
             let value = match &field.check {
-                Some(check) => check.get().apply(value)?,
+                Some(check) => check.apply(value)?,
                 None => value,
             };
             result.set_item(field.name.bind(py), value)?;
@@ -169,28 +176,10 @@ impl RecordCodec {
             Factory::Explicit(factory) => factory.bind(py).call((), Some(&result)),
             Factory::Dataclass(cls) => {
                 let cls = cls.bind(py);
-                let value = cls.call((), Some(&result)).map_err(|cause| {
-                    if cause.is_instance_of::<PyTypeError>(py)
-                        || cause.is_instance_of::<PyValueError>(py)
-                    {
-                        let error = Failure::Decoding(
-                            "dataclass constructor rejected the composite attributes",
-                        )
-                        .python(true, false);
-                        error.set_cause(py, Some(cause));
-                        error
-                    } else {
-                        cause
-                    }
-                })?;
-                if value.is_instance(cls)? {
-                    Ok(value)
-                } else {
-                    Err(
-                        Failure::Decoding("dataclass constructor returned a different type")
-                            .python(true, false),
-                    )
-                }
+                column_constructor(cls, cls.call((), Some(&result)), || {
+                    Failure::Decoding("dataclass constructor rejected the composite attributes")
+                        .python(true, false)
+                })
             },
         }
     }

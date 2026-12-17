@@ -1,10 +1,10 @@
 ---
-description: Build dynamic SQL safely with Gres — Query fragments, Identifier, optional predicates with and_() and or_(), insert(), values(), assignments(), cast(), Literal, and template strings.
+description: Compose SQL with bound parameters, quoted identifiers, optional predicates, multi-row writes, and Python template strings.
 ---
 
 # SQL composition
 
-Dynamic SQL in Gres separates SQL structure from bound data. Ordinary strings are always bound as data, never interpolated into SQL; only `Query`, `Identifier`, and `Literal` contribute SQL structure.
+In a `Query` binding, a string is data. Use `Identifier` for a name, `Query` for a SQL fragment, and `Literal` for an inline constant.
 
 ```python
 import asyncio
@@ -17,7 +17,8 @@ def search(city: str | None = None, active: bool | None = None) -> Query:
         {'active': active} if active is not None else None,
     )
     return Query(
-        'SELECT name FROM station WHERE $where ORDER BY id', {'where': where}
+        'SELECT name FROM station WHERE $where ORDER BY id',
+        {'where': where},
     )
 
 
@@ -27,18 +28,16 @@ async def main() -> None:
             'CREATE TEMP TABLE station('
             'id int PRIMARY KEY, name text, city text, active bool)'
         )
-        await db.execute(
-            insert(
-                'station',
-                [
-                    {'id': 1, 'name': 'Harbour', 'city': 'Oslo', 'active': True},
-                    {'id': 2, 'name': 'Airport', 'city': 'Oslo', 'active': False},
-                    {'id': 3, 'name': 'Central', 'city': 'Bergen', 'active': True},
-                ],
-            )
-        )
-        print(await db.fetch_all(search(city='Oslo', active=True), row=scalar(str)))  # ['Harbour']
-        print(await db.fetch_all(search(active=True), row=scalar(str)))  # ['Harbour', 'Central']
+        stations = [
+            {'id': 1, 'name': 'Harbour', 'city': 'Oslo', 'active': True},
+            {'id': 2, 'name': 'Airport', 'city': 'Oslo', 'active': False},
+            {'id': 3, 'name': 'Central', 'city': 'Bergen', 'active': True},
+        ]
+        await db.execute(insert('station', stations))
+        oslo = search(city='Oslo', active=True)
+        print(await db.fetch_all(oslo, row=scalar(str)))  # ['Harbour']
+        active = await db.fetch_all(search(active=True), row=scalar(str))
+        print(active)  # ['Harbour', 'Central']
 
 
 asyncio.run(main())
@@ -46,7 +45,7 @@ asyncio.run(main())
 
 ## Fragments and bindings
 
-`Query(sql, params)` holds SQL with its own named (`$name`) or positional (`$1`) bindings, so composed fragments never collide on parameter names. `query.bind(params)` returns a new `Query` with overridden bindings. Every execution method accepts a `Query` anywhere it accepts SQL text.
+Each `Query(sql, params)` snapshots its own [bindings](queries.md#parameter-binding) by mapping key (`$name`) or sequence index (`$1`). Nested fragments can reuse parameter names without collisions. For SQL text, `query.bind(params)` returns a new query with the named overrides or a replacement positional sequence. To change SQL structure, do this before [preparing the statement](queries.md#prepared-statements). Templates and helpers such as `insert()` capture their values and cannot be rebound.
 
 `raw_sql(text, params)` wraps runtime SQL from trusted code (such as a migration file); it does not sanitize untrusted input.
 
@@ -74,7 +73,17 @@ Use [`Identifier`](../api/composition.md#gres.Identifier) for dynamic table, col
 - `None` operands are omitted; empty `and_()` is `TRUE` and empty `or_()` is `FALSE`.
 - Plain strings raise `TypeError`; wrap trusted SQL fragments in `Query`.
 
-Using `assignments()` and `values()` in updates:
+## Inserts and updates
+
+`insert()` takes one mapping or an iterable of mappings. Pass selected columns as a list or tuple of names: `columns=['id']` or `columns=('id',)`, not `columns='id'`. An empty mapping generates `DEFAULT VALUES`. To insert two rows of defaults, use `await db.execute_many(insert('events', {}), [(), ()])`.
+
+`values()` takes one mapping or an iterable of records. Mappings and named tuples match by name; other sequences supply cells by index. Use `tuple(record)` to match a named tuple by position. `columns` is a mapping from names to SQL types.
+
+In a positional row, a bare string supplies characters and a byte buffer such as `memoryview(b'AB')` supplies integers. `values('US', columns={'code': 'text'}, alias='v')` also iterates the outer string, yielding two one-character rows. Use `values([('US',)], columns={'code': 'text'}, alias='v')` for one row containing `US`.
+
+`join()` iterates its input: `join('US')` binds `U` and `S`, while `join(['US'])` binds one value.
+
+For an `UPDATE`, use `assignments()` for one set of changes or `values()` to vary them by row:
 
 ```python
 # Partial: db is an open connection with the station table above.
@@ -82,7 +91,10 @@ from gres import Query, assignments, values
 
 changes = assignments({'city': 'Trondheim', 'active': False})
 await db.execute(
-    Query('UPDATE station SET $changes WHERE id = $id', {'changes': changes, 'id': 3})
+    Query(
+        'UPDATE station SET $changes WHERE id = $id',
+        {'changes': changes, 'id': 3},
+    )
 )
 
 renamed = values(
@@ -115,6 +127,10 @@ Use `Literal(value)` only where PostgreSQL requires an inline constant rather th
 ## Template strings
 
 On CPython 3.14+, [template strings](https://peps.python.org/pep-0750/) (`t'...'`) compose queries directly from locals: values bind as parameters while `Identifier`, `Query`, and `Literal` insert SQL structure.
+
+Templates capture their own values. In `Query(template)` and direct calls such as `db.fetch_one(template)`, omit `params` or pass `None`. Supplying a separate set, even `()`, or calling `Query(template).bind(...)` raises `TypeError` before execution. Type checkers can flag `Query(template, params)` but may miss `db.fetch_one(template, params)`.
+
+For values that vary across executions of a [prepared statement](queries.md#prepared-statements) or [batch](queries.md#batched-execution), use `$1` or `$name` placeholders. With a template, each empty parameter set repeats the captured values. A nonempty set raises `EncodingError`.
 
 ```python
 # Partial: CPython 3.14 or later; db is an open connection with the

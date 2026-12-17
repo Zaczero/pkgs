@@ -7,10 +7,12 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, assert_type
 
 import pytest
-from gres import errors, scalar
+from gres import INHERIT, errors, scalar
 
 if TYPE_CHECKING:
+    from arro3.core.types import ArrowArrayExportable
     from conftest import Postgres
+    from gres import Executor
 
 
 @pytest.mark.parametrize('fetch_size', [None, 1, 5])
@@ -30,6 +32,82 @@ def test_stream_rows(postgres: Postgres, fetch_size: int | None) -> None:
                 'SELECT 1 WHERE false', fetch_size=fetch_size
             ) as empty:
                 assert [item async for item in empty] == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('budget', ['stream', 'transaction', 'refill', 'idle'])
+def test_stream_deadline(
+    postgres: Postgres, monkeypatch: pytest.MonkeyPatch, budget: str
+) -> None:
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        now = loop.time
+        calls: list[int] = []
+
+        def model(n: int) -> int:
+            calls.append(n)
+            if n == 1 and budget != 'idle':
+                # Synchronous projection can overrun the budget before a timer runs.
+                monkeypatch.setattr(loop, 'time', lambda: now() + 60)
+            return n
+
+        async def consume(source: Executor) -> None:
+            async with source.stream(
+                'SELECT n FROM generate_series(1,10) n',
+                row=model,
+                timeout=30 if budget in ('stream', 'idle') else INHERIT,
+            ) as rows:
+                if budget == 'refill':
+                    assert await anext(rows) == 1
+                    assert await anext(rows) == 2
+                    return
+                if budget == 'idle':
+                    assert await anext(rows) == 1
+                    monkeypatch.setattr(loop, 'time', lambda: now() + 60)
+                with pytest.raises(errors.TimeoutError) as expired:
+                    await anext(rows)
+                assert expired.value.connection_invalidated
+                assert expired.value.dispatch_state == 'possibly_sent'
+                with pytest.raises(StopAsyncIteration):
+                    await anext(rows)
+                assert calls == [1]
+
+        async with postgres.connect(operation_timeout=30) as db:
+            if budget == 'transaction':
+                # Catching expiry inside the stream cannot make the transaction commit.
+                with pytest.raises(errors.TimeoutError, match='transaction deadline'):
+                    async with db.transaction(timeout=30) as tx:
+                        await consume(tx)
+            else:
+                await consume(db)
+
+    asyncio.run(run())
+
+
+def test_arrow_deadline_during_import(
+    postgres: Postgres, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from arro3.core import RecordBatch
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        now = loop.time
+
+        def delayed_import(batch: ArrowArrayExportable) -> RecordBatch:
+            result = RecordBatch.from_arrow(batch)
+            monkeypatch.setattr(loop, 'time', lambda: now() + 60)
+            return result
+
+        async with (
+            postgres.connect() as db,
+            db.stream_arrow('SELECT generate_series(1,10)', timeout=30) as batches,
+        ):
+            monkeypatch.setattr(batches, '_import', delayed_import)
+            with pytest.raises(errors.TimeoutError):
+                await anext(batches)
+            with pytest.raises(StopAsyncIteration):
+                await anext(batches)
 
     asyncio.run(run())
 

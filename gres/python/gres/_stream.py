@@ -47,6 +47,7 @@ class Reader(SessionResource, AsyncIterator[_T]):
         self.backend = backend
         self.output = output
         self.expires = expires
+        self.expired = False
         self.read_timeout = read_timeout
         # A resumable source buffers independently of its reader, so abandoning a read
         # leaves the session intact. The unfinished read is kept: its result may already
@@ -69,6 +70,7 @@ class Reader(SessionResource, AsyncIterator[_T]):
             # This deadline has ended delivery. Closing still abandons a pending
             # read, but must not report the same failure a second time.
             self.expires = None
+            self.expired = True
             self.done = True
             message = (
                 'listener wait deadline expired; set listen(..., timeout=seconds) or timeout=None'
@@ -83,7 +85,11 @@ class Reader(SessionResource, AsyncIterator[_T]):
             raise errors.InterfaceError(
                 'result stream is closed or another read is active'
             )
-        self.check_deadline()
+        # Source EOF can leave prefetched Arrow batches to deliver; expiry cannot.
+        if self.expired:
+            raise StopAsyncIteration
+        if self.expires is not None:
+            self.check_deadline()
 
     async def __anext__(self) -> _T:
         self.check_readable()
@@ -185,11 +191,12 @@ class Rows(SessionResource, AsyncIterator[Any]):
         self.first_result: Callable[[], None] | None = None
 
     async def __anext__(self) -> Any:
-        if self.reader is None or self.plan is None:
+        reader = self.reader
+        if reader is None or self.plan is None:
             raise errors.InterfaceError('result stream is closed')
-        self.reader.check_readable()
+        reader.check_readable()
         if not self.pending:
-            batch = await anext(self.reader)
+            batch = await anext(reader)
             if self.plan is None:  # pyright: ignore[reportUnnecessaryComparison] - context exit can release it during await.
                 raise errors.InterfaceError('result stream is closed')
             self.pending = batch
@@ -199,8 +206,11 @@ class Rows(SessionResource, AsyncIterator[Any]):
             exc._mark_dispatch('possibly_sent')
             raise
         if self.first_result is not None:
+            reader.check_deadline()
             self.first_result()
             self.first_result = None
+        if reader.expires is not None:
+            reader.check_deadline()
         return row
 
     def _release(self) -> None:
@@ -232,7 +242,7 @@ async def open_stream(
         if db._owner is not None and db._owner._expires is not None:
             parent = db._owner._expires
             expires = parent if expires is None else min(expires, parent)
-        async with db._use(actor, None, expires=start_by) as (_, backend):
+        async with db._use(None, expires=start_by) as (_, backend):
             try:
                 output, plan = await start(actor, backend)
             except errors.Error as exc:

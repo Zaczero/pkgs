@@ -86,11 +86,14 @@ extra:
 plugins:
   - search
   - mkdocstrings:
+      custom_templates: ../tools/docs/mkdocstrings
       default_handler: python
       handlers:
         python:
           paths: [python]
           options:
+            extensions:
+              - tools/docs/signatures.py
             # The stubs are the public surface; inspecting the extension finds classes that
             # name `gres` as their module and resolves them as aliases of themselves.
             allow_inspection: false
@@ -102,8 +105,9 @@ plugins:
             show_symbol_type_toc: true
             show_signature_annotations: true
             separate_signature: true
+            overloads_only: true
             signature_crossrefs: true
-            line_length: 80
+            line_length: 72
             merge_init_into_class: true
             members_order: source
             show_if_no_docstring: true

@@ -4,11 +4,31 @@ description: Reference for PostgreSQL value types, ranges, arrays, vectors, and 
 
 # Types and adapters
 
-Look up the Python types Gres uses for PostgreSQL values, along with options for decoding and custom conversion. See the [types and adapters guide](../guide/types.md) for the PostgreSQL-to-Python mappings.
+See [PostgreSQL to Python mappings](../guide/types.md) for the default types. In an adapter, `T` is the application type and `Native` is the type Gres would otherwise return.
 
 ## Decoding and adapters
 
 ::: gres.Decoding
+    options:
+      heading_level: 3
+
+::: gres.TemporalMode
+    options:
+      heading_level: 3
+
+::: gres.ArrowGeometryMode
+    options:
+      heading_level: 3
+
+::: gres.WireFormat
+    options:
+      heading_level: 3
+
+::: gres.TypeBinding
+    options:
+      heading_level: 3
+
+::: gres.ColumnAdapters
     options:
       heading_level: 3
 
@@ -60,6 +80,10 @@ Look up the Python types Gres uses for PostgreSQL values, along with options for
     options:
       heading_level: 3
 
+::: gres.RangeBounds
+    options:
+      heading_level: 3
+
 ::: gres.MultiRange
     options:
       heading_level: 3
@@ -67,6 +91,8 @@ Look up the Python types Gres uses for PostgreSQL values, along with options for
 ::: gres.Array
     options:
       heading_level: 3
+
+In `to_list()`, `Nested[T]` is an element of type `T` or a list of nested elements, depending on the array's dimensions.
 
 ::: gres.BitString
     options:

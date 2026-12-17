@@ -11,12 +11,10 @@ if TYPE_CHECKING:
 class SpatialParameter:
     """Bind a gometry value with an explicit SRID from the destination database.
 
-    Use it when more than one SRID in the database's `spatial_ref_sys`
-    defines the value's CRS, or to state the destination SRID explicitly. The
-    SQL parameter type selects `geometry` or `geography`. Gres checks that
-    the value's CRS matches that SRID's definition and that its model matches
-    the family; it never transforms coordinates. A typed destination column
-    with a different SRID rejects the value.
+    Use this to disambiguate multiple SRIDs for the same CRS. Gres checks
+    the CRS against `spatial_ref_sys` and the model against the SQL parameter
+    type (`geometry` or `geography`). It never transforms coordinates.
+    A destination column with a different declared SRID rejects the value.
 
     Args:
         value: A gometry geometry with a declared CRS.

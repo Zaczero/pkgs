@@ -21,7 +21,7 @@ mod description;
 pub(crate) mod fetch;
 
 use description::ResultShape;
-pub(crate) use description::{Description, Signature, WirePlan};
+pub(crate) use description::{Description, RowSignature, Signature, WirePlan};
 
 /// Parameter types bound in text format alongside `numeric`.
 const INT2VECTOR: u32 = 22;

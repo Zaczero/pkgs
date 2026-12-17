@@ -184,8 +184,19 @@ impl FieldCodec {
         bytes: &[u8],
         binary: bool,
         exact: bool,
+        convert: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        match self {
+        if let Self::Scalar { codec, .. } = self
+            && let Some((format, decoder)) = crate::json::JsonDecoder::for_field(codec, convert)
+        {
+            let text = if binary {
+                format.text(bytes)
+            } else {
+                super::text::scalar_text(bytes)
+            };
+            return decoder.parse(py, text.map_err(|e| e.python(true, false))?);
+        }
+        let value = match self {
             Self::Raw => Ok(PyBytes::new(py, bytes).into_any()),
             Self::Scalar { oid, codec } => if binary {
                 codec.decode_binary(bytes)
@@ -194,6 +205,10 @@ impl FieldCodec {
             }
             .map_err(|e| e.python(true, false))?
             .project(py, exact),
+        }?;
+        match convert {
+            Some(f) => f.call1((value,)),
+            None => Ok(value),
         }
     }
 }

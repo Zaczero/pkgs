@@ -30,8 +30,9 @@ async def main() -> None:
         async with engine.begin() as db:
             result = await db.execute(
                 text(
-                    "SELECT name FROM (VALUES (1, 'Harbour'), (2, 'Airport'))"
-                    ' AS s(id, name) WHERE id = :id'
+                    'SELECT name FROM '
+                    "(VALUES (1, 'Harbour'), (2, 'Airport')) "
+                    'AS s(id, name) WHERE id = :id'
                 ),
                 {'id': 1},
             )
@@ -43,11 +44,13 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-SQLAlchemy owns connection pooling and transactions (`AsyncConnection.stream()` for streaming, `begin_nested()` for savepoints). Pass Gres options via `connect_args` (e.g. `pool_mode='transaction'` behind PgBouncer); transaction isolation, read-only, and deferrable options apply at `BEGIN` even across reassigned pooler backends.
+SQLAlchemy manages the pool and transactions. Use `AsyncConnection.stream()` for streaming and `begin_nested()` for savepoints.
+
+Pass Gres options to `create_async_engine` via `connect_args`. For PgBouncer transaction pooling, use `connect_args={'pool_mode': 'transaction'}`. The dialect applies isolation, read-only, and deferrable settings at each `BEGIN`, so they still apply if PgBouncer assigns a different backend.
 
 ## Migrations with Alembic
 
-[Alembic](https://alembic.sqlalchemy.org/en/latest/cookbook.html#using-asyncio-with-alembic)'s async template (`alembic init -t async migrations`) works directly:
+Initialize [Alembic](https://alembic.sqlalchemy.org/en/latest/cookbook.html#using-asyncio-with-alembic) with `alembic init -t async migrations`, then set the URL in `alembic.ini`:
 
 ```ini
 # Configuration: alembic.ini. Host, user, and password come from PG*
@@ -55,11 +58,11 @@ SQLAlchemy owns connection pooling and transactions (`AsyncConnection.stream()` 
 sqlalchemy.url = postgresql+gres:///inventory?auto_prepare=false
 ```
 
-`auto_prepare=false` forces fresh type inference on every statement after `ALTER TABLE`. Once migrations commit, call [`invalidate_types()`](types.md#refresh-type-metadata-after-a-migration) on running application pools or restart workers.
+`auto_prepare=false` forces fresh type inference for each statement, including those after `ALTER TABLE`. After commit, call [`invalidate_types()`](types.md#refresh-type-metadata-after-a-migration) on each Gres `Pool` in the application or restart workers.
 
 ## Column types
 
-SQLAlchemy types retain their standard Python values; the dialect adapts at the boundary where Gres's native type differs:
+The dialect converts native Gres values to the Python types SQLAlchemy expects:
 
 | SQLAlchemy type | Python value | Note |
 | --- | --- | --- |
@@ -75,4 +78,6 @@ URL query parameters accept libpq settings plus `auto_prepare`, `open_timeout`, 
 
 ## Errors
 
-Catch SQLAlchemy exceptions as usual; `error.orig` holds the underlying `gres.errors.Error` (e.g. `UniqueViolation` with `sqlstate` and `constraint_name` inside `sqlalchemy.exc.IntegrityError`). On a connection failure during commit, inspect `error.orig.transaction_outcome` before reconciling; see [Retry safety](errors.md#retry-safety).
+Catch SQLAlchemy exceptions and inspect the underlying `gres.errors.Error` via `error.orig`. For example, an `IntegrityError` wrapping `UniqueViolation` exposes `error.orig.sqlstate` and `error.orig.constraint_name`.
+
+If the connection fails during commit, check `error.orig.transaction_outcome` before reconciling. See [Retry safety](errors.md#retry-safety).

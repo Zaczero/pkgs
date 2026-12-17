@@ -5,15 +5,15 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Coroutine
 from contextvars import copy_context
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from pathlib import Path  # ruff: ignore[typing-only-standard-library-import] - get_type_hints(KeyPasswordRequest)
+from typing import TYPE_CHECKING, Any, TypeAlias
+
+from gres._types import PasswordMechanism  # ruff: ignore[typing-only-first-party-import] - get_type_hints(PasswordRequest)
 
 if TYPE_CHECKING:
     import asyncio
-    from pathlib import Path
 
     from gres._lib import CredentialReply
-
-Mechanism: TypeAlias = Literal['password', 'md5', 'scram-sha-256', 'scram-sha-256-plus']
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -43,7 +43,7 @@ class PasswordRequest:
     """The server's password challenge before Gres sends credentials."""
 
     target: ConnectionTarget
-    mechanism: Mechanism
+    mechanism: PasswordMechanism
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,7 +80,7 @@ KeyPasswordProvider: TypeAlias = Callable[[KeyPasswordRequest], Awaitable[str | 
 OAuthProvider: TypeAlias = Callable[[OAuthRequest], Awaitable[str | None]]
 """Async callback returning a bearer token, or `None` on a request without discovery metadata to start discovery."""
 PasswordProvider: TypeAlias = Callable[[PasswordRequest], Awaitable[str]]
-"""Async callback returning a password when the server challenges with a password mechanism."""
+"""Async callback supplying a password in response to a server challenge."""
 
 
 class CredentialDispatch:
@@ -110,7 +110,7 @@ class CredentialDispatch:
         host: str,
         address: str | None,
         port: int,
-        mechanism: Mechanism,
+        mechanism: PasswordMechanism,
     ) -> Callable[[], None]:
         async def invoke() -> bytes:
             assert self._password is not None

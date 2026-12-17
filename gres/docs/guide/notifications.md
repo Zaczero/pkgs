@@ -25,16 +25,16 @@ asyncio.run(main())
 
 ## Receive notifications
 
-`async with pool.listen('jobs') as events` reserves a dedicated session until exit and waits for `LISTEN` to commit before yielding, so notifications committed after entry are delivered. Each `Notification` carries `channel`, `payload`, and the sending backend `pid`, supports pattern matching, and is picklable.
+`pool.listen('jobs')` reserves a session for the block. The block starts only after `LISTEN` commits, so the listener receives notifications committed from then on. Each `Notification` exposes `channel`, `payload`, and the sender's backend `pid` and supports pattern matching and pickling.
 
-- Publish notifications with ordinary SQL: `await tx.execute('SELECT pg_notify($1, $2)', ('jobs', job_id))` (delivered when the sending transaction commits).
+- Publish with `await tx.execute('SELECT pg_notify($1, $2)', ('jobs', job_id))`. PostgreSQL delivers the notification on commit.
 - Listening requires `pool_mode='session'` (not [transaction pooling](pools.md#pgbouncer-transaction-pooling)).
-- `buffer_bytes` (default 1 MiB) bounds unread buffered notifications; overflow raises `NotificationOverflowError`.
-- `timeout` (default `None`) limits total subscription lifetime and does not inherit `operation_timeout` (which bounds only initial registration). Expiry raises `gres.errors.TimeoutError` while reading or when leaving the context if a read has not already reported it. The session is retired, not reused.
+- `buffer_bytes` caps the buffer for unread notifications (default 1 MiB). Overflow raises `NotificationOverflowError`.
+- `operation_timeout` covers registration only. `timeout` limits the entire subscription and defaults to `None` (no deadline). On expiry, Gres retires the session and raises `gres.errors.TimeoutError` on read or, if no read reported it, on exit.
 
 ## Keep a worker consistent
 
-Because PostgreSQL drops notifications sent while no session is listening, subscribe first and then drain pending database state. Socket loss or `NotificationOverflowError` closes the listener session without reconnecting; catch both, re-subscribe, and re-scan:
+Treat notifications as a signal to check for work. PostgreSQL does not replay missed notifications, so subscribe **before** scanning for pending jobs. A lost connection or buffer overflow closes the listener without reconnecting. Repeat both steps after either failure:
 
 ```python
 # Partial: pool is an open gres.Pool; process_pending reads and claims
@@ -55,4 +55,4 @@ async def worker() -> None:
             await asyncio.sleep(1)
 ```
 
-Server diagnostics (`RAISE NOTICE`, etc.) go to the [`gres.notice` logger](observability.md#log-server-notices), not `listen()`.
+Server diagnostics such as `RAISE NOTICE` go to the [`gres.notice` logger](observability.md#log-server-notices), not `listen()`.

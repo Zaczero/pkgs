@@ -39,8 +39,8 @@ def column_field(
 ) -> Field:
     """The GeoArrow field a PostGIS column exports by default.
 
-    The PostGIS type modifier fixes the geometry kind and dimensions: a single kind such as
-    `geometry(Point,4326)` uses its native GeoArrow layout, any other column `geoarrow.wkb`.
+    Use native GeoArrow layouts for declared points, lines, polygons and their
+    multi forms. Other kinds and unconstrained columns use `geoarrow.wkb`.
     Read Gometry's schema capsule without materializing an Arrow array, so the layout,
     CRS and edges match the values Gometry exports.
     """

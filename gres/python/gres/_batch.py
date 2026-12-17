@@ -15,37 +15,42 @@ from gres._type_plan import TypePlan
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, Iterable, Sequence
 
-    from gres._adapters import Binding
+    from gres._adapters import TypeBinding
     from gres._executor import _SessionExecutor
     from gres._lib import SessionHandle
-    from gres._query import Bindings, Query, Source
+    from gres._query import Query, QueryParams, SQLSource
     from gres._telemetry import Observation
 
 
 async def run_batch(
     actor: _SessionExecutor,
-    sql: Source | Query,
-    parameter_sets: Iterable[Bindings] | AsyncIterable[Bindings],
-    adapters: Sequence[Binding] | None,
+    sql: SQLSource | Query,
+    parameter_sets: Iterable[QueryParams] | AsyncIterable[QueryParams],
+    adapters: Sequence[TypeBinding] | None,
     prepare: bool | None,
     timeout: float | None,
     observation: Observation | None,
 ) -> BatchResult:
     """Run a batch atomically, in its own transaction unless one is already open."""
-    from gres._transaction import _Scope, implicit_transaction
+    from gres._transaction import Transaction, implicit_transaction
 
     db = actor._connection
-    async with (
-        implicit_transaction(actor, timeout) as owner,
-        db._use(owner, timeout) as (_, backend),
-    ):
+    async with implicit_transaction(actor, timeout) as owner:
+        backend: SessionHandle | None = None
         try:
-            return await execute_batch(
-                owner, backend, sql, parameter_sets, adapters, prepare, observation
-            )
+            async with db._use(timeout) as (_, backend):
+                return await execute_batch(
+                    owner, backend, sql, parameter_sets, adapters, prepare, observation
+                )
         except BaseException as exc:
-            # Statements already sent belong to the open transaction: it must roll back.
-            if backend.possibly_sent and isinstance(owner, _Scope):
+            # The first execution can be dispatched while _use settles a cancelled
+            # description. Read dispatch only after settlement, and only if admitted.
+            if (
+                backend is not None
+                and backend.possibly_sent
+                and isinstance(owner, Transaction)
+                and not db._closed
+            ):
                 owner._batch_failure = exc
                 if isinstance(exc, errors.Error):
                     exc._transaction_aborted = True
@@ -55,9 +60,9 @@ async def run_batch(
 async def execute_batch(
     actor: _SessionExecutor,
     backend: SessionHandle,
-    sql: Source | Query,
-    parameter_sets: Iterable[Bindings] | AsyncIterable[Bindings],
-    adapters: Sequence[Binding] | None = None,
+    sql: SQLSource | Query,
+    parameter_sets: Iterable[QueryParams] | AsyncIterable[QueryParams],
+    adapters: Sequence[TypeBinding] | None = None,
     prepare: bool | None = None,
     observation: Observation | None = None,
 ) -> BatchResult:
@@ -71,11 +76,11 @@ async def execute_batch(
     count = 0
     total: int | None = 0
     prepared = None
-    end = db._begin_conversion(actor, backend)
+    end = db._begin_conversion(backend)
     loop = asyncio.get_running_loop()
     # Only concrete input has no producer to run ahead of the preceding receipt.
     materialized = (
-        cast('Sequence[Bindings]', parameter_sets)
+        cast('Sequence[QueryParams]', parameter_sets)
         if type(parameter_sets) in (list, tuple)
         else None
     )
@@ -128,7 +133,7 @@ async def execute_batch(
                 desc, slots = prepared
             if groupable and materialized is not None:
                 # The caller may yield while encoding, but the worker has no bytes to send yet.
-                db._begin_conversion(actor, backend)
+                db._begin_conversion(backend)
                 index = None  # The native group supplies a relative index on identified failures.
                 group = await pack_group(
                     desc, slots, materialized, count, db._max_value_bytes, bound
@@ -142,7 +147,7 @@ async def execute_batch(
                             invalidated=backend.retiring,
                         )
                     admitted, changed = await backend.execute_group(group)
-                    db._begin_conversion(actor, backend)
+                    db._begin_conversion(backend)
                     count += admitted
                     assert total is not None
                     total += changed
@@ -169,7 +174,7 @@ async def execute_batch(
             tag, _ = await backend.fetch(
                 desc, values, None if plan is None else plan.wire, False
             )
-            db._begin_conversion(actor, backend)
+            db._begin_conversion(backend)
             if not count and materialized is not None:
                 groupable = (
                     backend.in_transaction

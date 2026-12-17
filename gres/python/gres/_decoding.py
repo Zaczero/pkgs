@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from gres import errors
+from gres._types import TemporalMode
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -19,7 +20,7 @@ class Decoding:
     arrays: Literal['list', 'exact'] | None = None
     geometry: Literal['exact', 'gometry'] | None = None
     json: Literal['parsed', 'document'] | None = None
-    temporal: Literal['standard', 'exact'] | None = None
+    temporal: TemporalMode | None = None
     unknown: Literal['value', 'error'] | None = None
 
     def __post_init__(self) -> None:

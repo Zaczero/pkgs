@@ -19,7 +19,7 @@ class Command:
 
 @dataclass(frozen=True, slots=True)
 class BatchResult:
-    """Acknowledged executions and summed row count, or `None` for commands without a count. Not a commit receipt."""
+    """Acknowledged executions, not necessarily committed. The total row count is `None` for commands without a count."""
 
     commands: int
     row_count: int | None

@@ -6,14 +6,14 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, LiteralString, Self, TypeAlias, cast, overload
+from typing import TYPE_CHECKING, LiteralString, Self, TypeAlias, cast, overload
 
 from gres import errors
 from gres._composite import Records
 from gres._identifier import Identifier
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from gres._adapters import BindingsByType, Transform
     from gres._lib import BatchSlots, Deferred, LiteralChecks, Origins, SessionHandle
@@ -22,15 +22,38 @@ if TYPE_CHECKING:
 if sys.version_info >= (3, 14):
     from string.templatelib import Template
 
-    Source: TypeAlias = LiteralString | Template
+    SQLSource: TypeAlias = LiteralString | Template
     _template_type = Template
 else:
-    Source: TypeAlias = LiteralString
+    SQLSource: TypeAlias = LiteralString
     _template_type = None
 
-# A list or tuple, not any Sequence: `str` and `bytes` are sequences too, and a missing
-# comma in `('value')` must fail type checking rather than bind the first character.
-Bindings: TypeAlias = Mapping[str, object] | tuple[object, ...] | list[Any]
+QueryParams: TypeAlias = Mapping[str, object] | Sequence[object]
+"""A mapping for named placeholders or a sequence for numbered ones. Use `(value,)` for one value."""
+
+
+def named_items(params: Mapping[str, object]) -> Iterable[tuple[str, object]]:
+    # dict(subclass) and inherited dict.items() can both bypass __getitem__.
+    if type(params) is dict:
+        return cast('dict[str, object]', params).items()
+    return ((name, params[name]) for name in params)
+
+
+def _snapshot(params: QueryParams) -> Mapping[str, object] | tuple[object, ...]:
+    """Freeze bindings without changing which value each placeholder selects."""
+    if type(params) is tuple or type(params) is list:
+        return tuple(cast('Sequence[object]', params))
+    if type(params) is dict:
+        return MappingProxyType(cast('dict[str, object]', params).copy())
+    if isinstance(params, Mapping):
+        return MappingProxyType(dict(named_items(params)))
+    if isinstance(params, Sequence):  # pyright: ignore[reportUnnecessaryIsInstance] - also accept untyped callers.
+        # Match direct queries and COPY even when __iter__ reorders the items.
+        return tuple(params[i] for i in range(len(params)))
+    raise TypeError(
+        'query parameters must be a mapping or a sequence of values; '
+        'write (value,) for a single parameter'
+    )
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
@@ -43,23 +66,29 @@ class LiteralAtom:
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False, init=False, match_args=False)
 class Query:
-    """SQL with its own mapping or positional arguments. Reuse by identity, not by value equality."""
+    """SQL with its own named or positional parameters.
+
+    A template (Python 3.14+) captures its values; omit `params` or pass `None`.
+    """
 
     _type_only = False
     _text: str
-    _params: Bindings
+    _params: Mapping[str, object] | tuple[object, ...]
     _captured: bool
     _runtime_sql: bool
 
     if sys.version_info >= (3, 14):
+
         @overload
-        def __init__(self, sql: LiteralString, params: Bindings | None = None) -> None: ...
+        def __init__(
+            self, sql: LiteralString, params: QueryParams | None = None
+        ) -> None: ...
         @overload
         def __init__(self, sql: Template, params: None = None) -> None: ...
         @overload
-        def __init__(self, sql: Source, params: None = None) -> None: ...
+        def __init__(self, sql: SQLSource, params: None = None) -> None: ...
 
-    def __init__(self, sql: Source, params: Bindings | None = None) -> None:
+    def __init__(self, sql: SQLSource, params: QueryParams | None = None) -> None:
         object.__setattr__(self, '_runtime_sql', False)
         if sys.version_info >= (3, 14) and isinstance(sql, Template):
             if params is not None:
@@ -83,35 +112,31 @@ class Query:
             raise TypeError('expected SQL text or a native template')
         object.__setattr__(self, '_captured', False)
         object.__setattr__(self, '_text', str.__str__(sql))
-        if params is not None:
-            _check_container(params)
-        object.__setattr__(
-            self,
-            '_params',
-            MappingProxyType(dict(params))
-            if isinstance(params, Mapping)
-            else tuple(() if params is None else params),
-        )
+        object.__setattr__(self, '_params', () if params is None else _snapshot(params))
 
-    def bind(self, params: Bindings) -> Query:
+    def bind(self, params: QueryParams) -> Query:
         """Override local names or replace the positional sequence; leave this query unchanged.
 
-        A template query carries its own values, so binding it raises `TypeError`.
+        Templates and composed fragments such as `insert(...)` capture their
+        values and reject rebinding with `TypeError`.
         """
         if self._captured:
             raise TypeError(
-                'a template query binds its interpolated values; pass no separate params'
+                'a template or composed query already has its values; pass no separate params'
             )
-        _check_container(params)
+        if params is None:  # pyright: ignore[reportUnnecessaryComparison] - bind() requires an explicit parameter set.
+            raise TypeError('bind() requires a mapping or a sequence of values')
         if isinstance(params, Mapping):
-            if self._params and not isinstance(self._params, Mapping):
-                raise TypeError('cannot merge named bindings with positional bindings')
             if isinstance(self._params, Mapping):
-                params = dict(self._params) | dict(params)
+                merged = dict(self._params)
+                merged.update(named_items(params))
+                params = merged
+            elif self._params:
+                raise TypeError('cannot merge named bindings with positional bindings')
         return self._with_source(self._text, params, self._runtime_sql)
 
     @staticmethod
-    def _with_source(text: str, params: Bindings | None, runtime: bool) -> Query:
+    def _with_source(text: str, params: QueryParams | None, runtime: bool) -> Query:
         query = Query(cast('LiteralString', text), params)
         # The public dataclass is frozen; initialize provenance before publication.
         object.__setattr__(query, '_runtime_sql', runtime)  # ruff: ignore[unnecessary-dunder-call]
@@ -127,7 +152,7 @@ class Query:
         source = '<composed>' if self._captured else repr(self._text)
         return f'Query({source}, bindings={len(self._params)})'
 
-    def __getstate__(self) -> tuple[str, Bindings, bool, bool]:
+    def __getstate__(self) -> tuple[str, QueryParams, bool, bool]:
         # Keep native template identity during ordinary execution. At serialization the
         # target interpreter may predate templates, so normalize only structural values.
         memo: dict[int, Query] = {}
@@ -154,18 +179,12 @@ class Query:
         )
         return self._text, params, self._captured, self._runtime_sql
 
-    def __setstate__(self, state: tuple[str, Bindings, bool, bool]) -> None:
+    def __setstate__(self, state: tuple[str, QueryParams, bool, bool]) -> None:
         text, params, captured, runtime = state
         object.__setattr__(self, '_runtime_sql', runtime)
         object.__setattr__(self, '_captured', captured)
         object.__setattr__(self, '_text', text)
-        object.__setattr__(
-            self,
-            '_params',
-            MappingProxyType(dict(params))
-            if isinstance(params, Mapping)
-            else tuple(params),
-        )
+        object.__setattr__(self, '_params', _snapshot(params))
 
 
 def captured_fragment(text: str, args: tuple[object, ...]) -> Query:
@@ -174,23 +193,12 @@ def captured_fragment(text: str, args: tuple[object, ...]) -> Query:
     return fragment
 
 
-def _check_container(params: object) -> None:
-    """Reject containers whose items are not separate values, such as a missing tuple comma."""
-    if isinstance(params, (str, bytes, bytearray, memoryview)) or not isinstance(
-        params, (Mapping, Sequence)
-    ):
-        raise TypeError(
-            'query parameters must be a mapping or a sequence of values; '
-            'write (value,) for a single parameter'
-        )
-
-
-def raw_sql(text: str, params: Bindings | None = None) -> Query:
+def raw_sql(text: str, params: QueryParams | None = None) -> Query:
     """Compose trusted runtime SQL. Bind values separately, exactly as for literal query text."""
     return Query._with_source(text, params, True)
 
 
-def source_shape(sql: Source | Query, limit: int) -> tuple[str, bool]:
+def source_shape(sql: SQLSource | Query, limit: int) -> tuple[str, bool]:
     """Read only source text; telemetry never visits parameters or composed values."""
     if isinstance(sql, Query):
         return sql._text, sql._runtime_sql
@@ -209,8 +217,8 @@ def source_shape(sql: Source | Query, limit: int) -> tuple[str, bool]:
 
 async def compile_query(
     backend: SessionHandle,
-    sql: Source | Query,
-    params: Bindings | None,
+    sql: SQLSource | Query,
+    params: QueryParams | None,
     adapters: BindingsByType,
     observation: Observation | None = None,
 ) -> tuple[str, list[object], LiteralChecks | None, Origins | None]:
@@ -238,8 +246,8 @@ async def compile_query(
 
 async def compile_copy(
     backend: SessionHandle,
-    sql: Source | Query,
-    params: Bindings | None,
+    sql: SQLSource | Query,
+    params: QueryParams | None,
     adapters: BindingsByType,
 ) -> tuple[str, LiteralChecks | None]:
     """Resolve structural substitutions; never turn a COPY parameter into an inline literal."""
@@ -266,7 +274,7 @@ async def compile_copy(
 
 async def compile_batch(
     backend: SessionHandle,
-    sql: Source | Query,
+    sql: SQLSource | Query,
     adapters: BindingsByType,
     observation: Observation | None = None,
 ) -> tuple[str, BatchSlots, LiteralChecks | None, Origins | None]:
@@ -288,8 +296,8 @@ async def compile_batch(
 
 
 def _parts(
-    sql: Source | Query, params: Bindings | None
-) -> tuple[str, Bindings | None, bool]:
+    sql: SQLSource | Query, params: QueryParams | None
+) -> tuple[str, QueryParams | None, bool]:
     if sys.version_info >= (3, 14) and isinstance(sql, Template):
         sql = Query(sql)
     if isinstance(sql, Query):

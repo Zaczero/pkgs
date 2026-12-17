@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use arrow_schema::DataType;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyInt, PyString, PyType};
+use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyType};
 
 use crate::failure::Failure;
 
@@ -15,6 +15,33 @@ const POS_INF: u16 = 0xD000;
 const NEG_INF: u16 = 0xF000;
 const NEG: u16 = 0x4000;
 
+/// With the default rounding mode Rust and CPython both round to nearest,
+/// ties to even. Leave other spellings and range errors to the caller.
+pub(crate) fn finite_float(token: &str) -> Option<f64> {
+    // Include JSONB's fixed-point spelling of subnormal doubles, but not
+    // coefficients long enough to cancel a saturated exponent in from_str.
+    if token.len() > 512 {
+        return None;
+    }
+    let number = token.parse::<f64>().ok()?;
+    if !number.is_finite() {
+        return None;
+    }
+    if number == 0.0 {
+        let coefficient = match token.split_once(['e', 'E']) {
+            Some((c, e)) => {
+                e.parse::<i16>().ok()?;
+                c
+            },
+            None => token,
+        };
+        if coefficient.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+            return None;
+        }
+    }
+    Some(number)
+}
+
 fn decimal_class(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
     static DECIMAL: PyOnceLock<Py<PyType>> = PyOnceLock::new();
     DECIMAL.import(py, "decimal", "Decimal")
@@ -23,6 +50,15 @@ fn decimal_class(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
 /// Built-in integers only, excluding bool and subclasses. Wider values still use Decimal.
 pub(crate) fn exact_i64(value: &Bound<'_, PyAny>) -> Option<i64> {
     value.cast_exact::<PyInt>().ok()?.extract().ok()
+}
+
+/// Use Python's shortest round-trip spelling, not a subclass's display format.
+pub(crate) fn float_text<'py>(value: &Bound<'py, PyFloat>) -> PyResult<Bound<'py, PyString>> {
+    if value.is_exact_instance_of::<PyFloat>() {
+        value.repr()
+    } else {
+        PyFloat::new(value.py(), value.value()).repr()
+    }
 }
 
 /// Canonical decimal spelling, detached from Python. Constructing Decimal from a string
@@ -38,11 +74,8 @@ impl DecimalText {
             value.clone()
         } else if integers && value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() {
             cls.call1((value,))?
-        } else if integers && value.is_instance_of::<pyo3::types::PyFloat>() {
-            // The shortest round-trip spelling, as PostgreSQL's float8-to-numeric cast uses.
-            // A plain float's repr, since a subclass such as numpy.float64 decorates its own.
-            let float = pyo3::types::PyFloat::new(value.py(), value.extract::<f64>()?);
-            cls.call1((float.repr()?,))?
+        } else if integers && let Ok(float) = value.cast::<PyFloat>() {
+            cls.call1((float_text(float)?,))?
         } else {
             return Ok(None);
         };

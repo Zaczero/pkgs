@@ -455,6 +455,112 @@ def test_native_adapter_delegates_to_json_and_row_copy(postgres: Postgres) -> No
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('operation', ['execute', 'prepared', 'copy'])
+def test_false_valued_adapter_callbacks(postgres: Postgres, operation: str) -> None:
+    from gres import Adapter, Identifier
+
+    class Offset:
+        def __init__(self) -> None:
+            self.values: list[int] = []
+            self.truth_tests = 0
+
+        def __bool__(self) -> bool:
+            self.truth_tests += 1
+            return False
+
+        def __call__(self, value: int) -> int:
+            self.values.append(value)
+            return value + 100
+
+    encode, decode = Offset(), Offset()
+    binding = Adapter(
+        Identifier('pg_catalog', 'int4'), int, encode=encode, decode=decode
+    )
+
+    async def run() -> None:
+        async with postgres.connect(adapters=(binding,)) as db:
+            await db.execute('CREATE TEMP TABLE adapter_offsets (n int4, ns int4[])')
+            sql = 'INSERT INTO adapter_offsets VALUES ($1, $2)'
+            rows = [(1, [2, None]), (None, None)]
+            if operation == 'prepared':
+                async with db.prepare(sql) as stmt:
+                    for row in rows:
+                        await stmt.execute(row)
+            elif operation == 'copy':
+                await db.copy_from_rows('adapter_offsets', rows, columns=['n', 'ns'])
+            else:
+                for row in rows:
+                    await db.execute(sql, row)
+
+            select = 'SELECT n, ns FROM adapter_offsets ORDER BY n NULLS LAST'
+            assert await db.fetch_all(select, row=tuple, adapters=()) == [
+                (101, [102, None]),
+                (None, None),
+            ]
+            assert await db.fetch_all(select, row=tuple) == [
+                (201, [202, None]),
+                (None, None),
+            ]
+            assert encode.values == [1, 2]
+            assert decode.values == [101, 102]
+            assert (encode.truth_tests, decode.truth_tests) == (0, 0)
+
+    asyncio.run(run())
+
+
+def test_false_valued_composite_encoder_uses_sql_field_names(
+    postgres: Postgres,
+) -> None:
+    from dataclasses import dataclass
+
+    from gres import CompositeBinding, Identifier
+
+    @dataclass(frozen=True)
+    class Item:
+        title: str
+
+    class EncodeItem:
+        def __init__(self) -> None:
+            self.truth_tests = 0
+
+        def __bool__(self) -> bool:
+            self.truth_tests += 1
+            return False
+
+        def __call__(self, item: Item) -> dict[str, object]:
+            return {'label': item.title.lower()}
+
+    class Binding(CompositeBinding[Item]):
+        def __bool__(self) -> bool:
+            return False
+
+    encode = EncodeItem()
+    binding = Binding(
+        Identifier('pg_temp', 'aliased_item'),
+        Item,
+        fields={'label': 'title'},
+        encode=encode,
+    )
+
+    async def run() -> None:
+        async with postgres.connect(adapters=(binding,)) as db:
+            await db.execute(
+                'CREATE TYPE pg_temp.aliased_item AS (label text); '
+                'CREATE TEMP TABLE aliased_items (v pg_temp.aliased_item)'
+            )
+            item = Item('TEA')
+            assert await db.fetch_one(
+                'SELECT $1::pg_temp.aliased_item', (item,), row=tuple
+            ) == (Item('tea'),)
+            await db.copy_from_rows('aliased_items', [(item,)], columns=['v'])
+            assert await db.fetch_one('SELECT v FROM aliased_items', row=tuple) == (
+                Item('tea'),
+            )
+            assert encode.truth_tests == 0
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('prepared', [False, True])
 def test_reused_adapter_declarations_encode_each_value(
     postgres: Postgres, prepared: bool
@@ -1770,11 +1876,23 @@ def test_value_types_share_one_protocol() -> None:
         Interval.from_timedelta(timedelta.max)
 
 
-def test_sequence_values_bind_as_one_value(postgres: Postgres) -> None:
-    """A vector, bit string, path or polygon is one parameter or field, never a parameter set or row."""
+def test_sequences_bind_by_position_and_elements_bind_as_values(
+    postgres: Postgres,
+) -> None:
     from datetime import timedelta
 
-    from gres import BitString, Interval, PgPath, PgPoint, PgPolygon, Vector
+    from gres import (
+        BitString,
+        Interval,
+        MultiRange,
+        PgPath,
+        PgPoint,
+        PgPolygon,
+        Query,
+        Range,
+        Vector,
+        raw_sql,
+    )
 
     async def run() -> None:
         async with postgres.connect() as db:
@@ -1789,17 +1907,101 @@ def test_sequence_values_bind_as_one_value(postgres: Postgres) -> None:
                 polygon,
                 Interval.from_timedelta(timedelta(days=1, microseconds=1)),
             )
-            for value in (path, polygon, Vector([1.0]), BitString('1')):
-                with pytest.raises(TypeError, match=r'write \(value,\)'):
-                    await db.fetch_one('SELECT $1', value)  # pyright: ignore[reportArgumentType] - a value is not a parameter set.
-            await db.execute('CREATE TEMP TABLE shapes (p path)')
-            with pytest.raises(errors.EncodingError, match='fills one COPY field'):
-                await db.copy_from_rows('shapes', [path], columns=['p'])  # pyright: ignore[reportArgumentType] - a value is not a row.
-            await db.copy_from_rows('shapes', [(path,)], columns=['p'])
-            assert (
-                await db.fetch_one('SELECT p FROM shapes', row=scalar(PgPath)) == path
+            assert await db.fetch_one(
+                'SELECT $1::point, $2::point', path, row=tuple
+            ) == tuple(path)
+            assert await db.fetch_one(
+                Query('SELECT $1::float8, $2::float8', Vector([2.5, 3])), row=tuple
+            ) == (2.5, 3.0)
+            bits = BitString('10')
+            assert await db.fetch_one(
+                Query('SELECT $1::bool, $2::bool').bind(bits), row=tuple
+            ) == (True, False)
+            assert await db.fetch_one(
+                raw_sql('SELECT $1::varbit', (bits,)), row=tuple
+            ) == (bits,)
+            ranges = MultiRange([Range(1, 3)])
+            assert await db.fetch_one('SELECT $1::int4range', ranges, row=tuple) == (
+                Range(1, 3),
             )
-            assert PgPoint(1, 1) in path
+            assert await db.fetch_one(
+                Query('SELECT $1::int4multirange', (ranges,)), row=tuple
+            ) == (ranges,)
+            await db.execute('CREATE TEMP TABLE shapes (a point, b point, p path)')
+            await db.copy_from_rows('shapes', [path], columns=['a', 'b'])
+            await db.copy_from_rows('shapes', [(path,)], columns=['p'])
+            assert await db.fetch_all(
+                'SELECT * FROM shapes ORDER BY p IS NULL', row=tuple
+            ) == [(None, None, path), (PgPoint(0, 0), PgPoint(1, 1), None)]
+
+    asyncio.run(run())
+
+
+def test_text_and_binary_positional_rows(postgres: Postgres) -> None:
+    from gres import Query
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            assert await db.fetch_one('SELECT $1::text, $2::text', 'US', row=tuple) == (
+                'U',
+                'S',
+            )
+            assert await db.fetch_one('SELECT $1::text', ('US',), row=tuple) == ('US',)
+            with pytest.raises(errors.EncodingError, match=r'\$2: supplied'):
+                await db.fetch_one('SELECT $1::text', 'US')
+            view = memoryview(b'AB')
+            sql = 'SELECT $1::int, $2::int'
+            async with db.prepare(sql, row=tuple) as lookup:
+                for params in (b'AB', bytearray(b'AB'), view, range(65, 67)):
+                    assert await db.fetch_one(sql, params, row=tuple) == (65, 66)
+                    assert await db.fetch_one(Query(sql, params), row=tuple) == (65, 66)
+                    assert await lookup.fetch_one(params) == (65, 66)
+            await db.execute('CREATE TEMP TABLE octets (a int, b int, payload bytea)')
+            await db.execute_many(
+                'INSERT INTO octets(a, b) VALUES ($1, $2)', [view, b'CD']
+            )
+            await db.copy_from_rows('octets', [view[::-1]], columns=['a', 'b'])
+            await db.copy_from_rows('octets', [(view,)], columns=['payload'])
+            assert await db.fetch_all('SELECT * FROM octets ORDER BY a', row=tuple) == [
+                (65, 66, None),
+                (66, 65, None),
+                (67, 68, None),
+                (None, None, b'AB'),
+            ]
+
+    asyncio.run(run())
+
+
+def test_positional_rows_use_index_order(postgres: Postgres) -> None:
+    from gres import Query, values
+
+    class ReverseIteration(list[int]):
+        def __iter__(self) -> Iterator[int]:
+            return reversed(self)
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            row = ReverseIteration([1, 2])
+            query = Query('SELECT $1::int, $2::int', row)
+            relation = values([row], columns={'a': 'int', 'b': 'int'}, alias='v')
+            assert await db.fetch_one('SELECT $1::int, $2::int', row, row=tuple) == (
+                1,
+                2,
+            )
+            async with db.prepare('SELECT $1::int, $2::int', row=tuple) as lookup:
+                assert await lookup.fetch_one(row) == (1, 2)
+            await db.execute('CREATE TEMP TABLE pairs(a int, b int)')
+            await db.execute_many('INSERT INTO pairs VALUES ($1, $2)', [row])
+            await db.copy_from_rows('pairs', [row], columns=['a', 'b'])
+            row.clear()
+            assert await db.fetch_one(query, row=tuple) == (1, 2)
+            assert await db.fetch_one(
+                'SELECT * FROM $v', {'v': relation}, row=tuple
+            ) == (1, 2)
+            assert await db.fetch_all('SELECT * FROM pairs', row=tuple) == [
+                (1, 2),
+                (1, 2),
+            ]
 
     asyncio.run(run())
 

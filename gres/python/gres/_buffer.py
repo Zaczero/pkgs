@@ -2,6 +2,8 @@
 
 import sys
 
+__all__ = ['Buffer', 'snapshot']
+
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
 else:

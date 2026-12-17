@@ -4,7 +4,7 @@ description: Reference for Executor, Transaction, PreparedStatement, row selecti
 
 # Queries and results
 
-`Connection`, `Pool`, and `Transaction` all provide the [`Executor`][gres.Executor] methods. [Queries and transactions](../guide/queries.md) shows them in use.
+`Row` is the result type selected by [`row`](../guide/queries.md#row-shapes): `dict[str, object]` by default, `int` for `row=scalar(int)`, or `Station` for `row=Station`. A prepared statement uses the `row` passed to `prepare()`.
 
 ::: gres.Executor
 
@@ -15,6 +15,10 @@ description: Reference for Executor, Transaction, PreparedStatement, row selecti
         - outcome
         - rollback
         - prepare
+
+::: gres.IsolationLevel
+
+::: gres.TransactionOutcome
 
 ::: gres.PreparedStatement
 

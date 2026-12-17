@@ -8,11 +8,11 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::catalog::{Catalog, Entry, RecordLayouts};
-use crate::completion::Completion;
 use crate::failure::Failure;
 use crate::literal::{Deferred, Destination, LiteralChecks, LiteralTargets, Rendered};
 use crate::session::Session;
 use crate::startup::{Route, Startup};
+use crate::transaction::{Action, TransactionControl};
 use crate::transport::bounded::CALLER_BYTES;
 use crate::{columnar, copy, listener, portal, query, wire};
 
@@ -30,7 +30,8 @@ enum Request {
         Response<copy::CopyOutput>,
     ),
     // The bool on Command, Fetch and Query is `reset_after`; see `queue_reset`.
-    Command(Vec<u8>, Option<Py<Completion>>, bool, Response<String>),
+    Command(Vec<u8>, bool, Response<String>),
+    Transaction(Py<TransactionControl>, Action, Response<()>),
     Prepare(
         String,
         bool,
@@ -60,7 +61,7 @@ enum Request {
     Fetch(
         query::fetch::Fetch,
         bool,
-        Response<(query::Description, Option<query::Rows>)>,
+        Response<(query::Description, Option<query::fetch::Completed>)>,
     ),
     Query(query::Query, query::Retention, bool, Response<query::Rows>),
 }
@@ -70,7 +71,9 @@ impl Request {
             Self::Fetch(f, false, _) => f.caller_eligible(),
             Self::Query(q, query::Retention::Singular, false, _) => q.caller_eligible(),
             Self::Prepare(sql, ..) => sql.len() < CALLER_BYTES,
-            Self::ClosePrepared(..) => true,
+            // The six managed controls have bounded preframed SQL. Arbitrary
+            // Command requests can still contain a batch or a bulk operation.
+            Self::ClosePrepared(..) | Self::Transaction(..) => true,
             Self::Settle(_)
             | Self::Listen(..)
             | Self::Reset(_)
@@ -95,14 +98,25 @@ pub(crate) enum Next {
     Retire,
     Cancel,
 }
+/// A request abandoned before its first poll may be skipped only when
+/// the surrounding operation can safely continue without it.
 pub(crate) async fn exchange<T>(
-    mut reply: Response<T>,
+    reply: Response<T>,
     stop: &mut watch::Receiver<bool>,
     work: impl Future<Output = Result<T, (Failure, bool)>>,
 ) -> Next {
     if reply.is_closed() {
         return Next::Ready;
     }
+    finish_exchange(reply, stop, work).await
+}
+/// An open COPY or portal must synchronize or retire even if nobody is
+/// waiting for its final reply. Do not send an abandoned completion.
+pub(crate) async fn finish_exchange<T>(
+    mut reply: Response<T>,
+    stop: &mut watch::Receiver<bool>,
+    work: impl Future<Output = Result<T, (Failure, bool)>>,
+) -> Next {
     let result = tokio::select! {biased; _=stop.changed()=>return Next::Cancel,()=reply.closed()=>return Next::Cancel,r=work=>r};
     let next = if result.as_ref().is_err_and(|(e, _)| e.retires()) {
         Next::Retire
@@ -112,6 +126,46 @@ pub(crate) async fn exchange<T>(
     let _delivery = reply.send(result);
     next
 }
+/// A control exchange cannot be resumed by another caller. On interruption
+/// retire without issuing CancelRequest. Only a fully flushed finish may be
+/// polled again, solely to collect the receipt within the cleanup allowance.
+pub(crate) async fn transaction(
+    wire: &mut wire::Wire,
+    control: &TransactionControl,
+    action: Action,
+    mut reply: Response<()>,
+    stop: &mut watch::Receiver<bool>,
+    cleanup: Duration,
+) -> Next {
+    let counters = wire.counters().cloned();
+    let work = control.execute(wire, action);
+    tokio::pin!(work);
+    let result = tokio::select! {
+        biased;
+        // A transfer can make interruption and socket writability observable
+        // together. Never resume a partial write on a stopped session.
+        _ = stop.changed() => None,
+        () = reply.closed() => None,
+        result = &mut work => Some(result),
+    };
+    if let Some(result) = result {
+        if let Some(c) = counters {
+            control.report(&c);
+        }
+        let retire = result.as_ref().is_err_and(|(e, _)| e.retires());
+        let _delivery = reply.send(result);
+        return if retire { Next::Retire } else { Next::Ready };
+    }
+    drop(reply);
+    if control.flushed() {
+        let _receipt = tokio::time::timeout(cleanup, work).await;
+        if let Some(c) = counters {
+            control.report(&c);
+        }
+    }
+    Next::Retire
+}
+
 /// What an interrupted exchange needs to leave its session usable.
 struct Recovery {
     cancel: Arc<crate::session::Canceller>,
@@ -182,6 +236,7 @@ async fn recoverable<T>(
 pub(crate) struct SessionHandle {
     sequential: Option<Arc<sequential::Driver>>,
     observation: Arc<wire::Observation>,
+    mode: BackendMode,
     auto_prepare: Option<bool>,
     idle_failure: Arc<OnceLock<Failure>>,
     opening: Mutex<Option<oneshot::Receiver<Result<(), Failure>>>>,
@@ -281,51 +336,20 @@ async fn own(
                 )
                 .await
             },
-            Request::Command(sql, Some(receipt), _, mut reply) => {
-                if reply.is_closed() {
-                    return;
-                }
-                let work = session.execute(&sql, Some(receipt.get()));
-                tokio::pin!(work);
-                let result = tokio::select! {
-                    result = &mut work => Ok(result),
-                    _ = stop.changed() => Err(true),
-                    () = reply.closed() => Err(false),
-                };
-                match result {
-                    Ok(result) => {
-                        if let Some(c) = &counters {
-                            receipt.get().report(c);
-                        }
-                        let retire = result.as_ref().is_err_and(Failure::retires);
-                        let _delivery = reply.send(result.map_err(|e| (e, true)));
-                        if retire { Next::Retire } else { Next::Ready }
-                    },
-                    Err(stopping) => {
-                        // Never start an unsent COMMIT on behalf of an interrupted caller, and
-                        // never cancel one that was sent: its receipt records the outcome. A
-                        // submitted command that completes within the cleanup budget leaves
-                        // the session synchronized for the next request.
-                        drop(reply);
-                        if receipt.get().dispatched() {
-                            let last = tokio::time::timeout(cleanup, work).await;
-                            if let Some(c) = &counters {
-                                receipt.get().report(c);
-                            }
-                            match last {
-                                Ok(Ok(_)) if !stopping => Next::Ready,
-                                Ok(Err(e)) if !stopping && !e.retires() => Next::Ready,
-                                _ => Next::Retire,
-                            }
-                        } else {
-                            Next::Retire
-                        }
-                    },
-                }
+            Request::Transaction(control, action, reply) => {
+                transaction(
+                    &mut session.wire,
+                    control.get(),
+                    action,
+                    reply,
+                    &mut stop,
+                    cleanup,
+                )
+                .await
             },
-            Request::Command(sql, None, reset_after, reply) => {
+            Request::Command(sql, reset_after, reply) => {
                 recoverable(reply, &mut stop, &recovery, async || {
-                    let result = session.execute(&sql, None).await.map_err(|e| (e, true));
+                    let result = session.execute(&sql).await;
                     queued_reset = result.is_ok()
                         && queue_reset(&session, reset_after && session_affinity, reset_generation);
                     result
@@ -662,6 +686,7 @@ impl SessionHandle {
         Ok(Self {
             sequential,
             observation,
+            mode,
             auto_prepare: auto_prepare
                 .or_else(|| (mode != BackendMode::Transaction).then_some(true)),
             idle_failure,
@@ -682,19 +707,36 @@ impl SessionHandle {
             .map_err(|_| Failure::Interface("closed during startup").python(false, true))?
             .map_err(|e| e.python(false, true))
     }
-    #[pyo3(signature=(sql, receipt=None, reset_after=false))]
-    async fn execute(
+    async fn begin_transaction(&self, control: Py<TransactionControl>) -> PyResult<()> {
+        if !control.get().nested() && self.observation.in_transaction() {
+            return Err(
+                Failure::Interface("a raw transaction is already active").python(false, false)
+            );
+        }
+        self.submit(|tx| Request::Transaction(control, Action::Begin, tx), true)
+            .await
+    }
+    async fn finish_transaction(
         &self,
-        sql: String,
-        receipt: Option<Py<Completion>>,
-        reset_after: bool,
-    ) -> PyResult<String> {
+        control: Py<TransactionControl>,
+        rollback: bool,
+    ) -> PyResult<()> {
+        let action = if rollback {
+            Action::Rollback
+        } else {
+            Action::Commit
+        };
+        self.submit(|tx| Request::Transaction(control, action, tx), true)
+            .await
+    }
+    #[pyo3(signature=(sql, reset_after=false))]
+    async fn execute(&self, sql: String, reset_after: bool) -> PyResult<String> {
         if sql.as_bytes().contains(&0) {
             return Err(Failure::Input("SQL contains NUL").python(false, false));
         }
         let query = wire::packet(Some(b'Q'), &[sql.as_bytes(), b"\0"])
             .map_err(|e| e.python(false, false))?;
-        self.submit(|tx| Request::Command(query, receipt, reset_after, tx), true)
+        self.submit(|tx| Request::Command(query, reset_after, tx), true)
             .await
     }
     #[pyo3(signature=(sql,named,checks,origins))]
@@ -856,7 +898,7 @@ impl SessionHandle {
         origins: Option<Py<crate::bindings::Origins>>,
         auto: Option<bool>,
         reset_after: bool,
-        check: Option<Py<pyo3::types::PyDict>>,
+        check: Option<query::fetch::Plans>,
     ) -> PyResult<(
         query::Description,
         Option<query::Rows>,
@@ -872,27 +914,11 @@ impl SessionHandle {
         } else {
             None
         };
-        let mut rules = None;
-        let checked = match (&check, &cached) {
-            (None, _) => query::fetch::Checked::Unconstrained,
-            (Some(check), Some(desc)) => {
-                let accepted = Python::attach(|py| -> PyResult<_> {
-                    check
-                        .bind(py)
-                        .get_item(desc.id)?
-                        .map(|v| {
-                            v.extract::<Option<Py<crate::projection::RowChecks>>>()
-                                .map_err(PyErr::from)
-                        })
-                        .transpose()
-                })?;
-                accepted.map_or(query::fetch::Checked::Pending, |plan| {
-                    rules = plan;
-                    query::fetch::Checked::Accepted(Arc::clone(&desc.signature))
-                })
-            },
-            (Some(_), None) => query::fetch::Checked::Pending,
-        };
+        let checked = query::fetch::Checked::lookup(
+            check,
+            cached.as_ref(),
+            self.mode == BackendMode::Session || self.observation.in_transaction(),
+        )?;
         let params = if matches!(checked, query::fetch::Checked::Pending) {
             // Describe+Sync. A caller that has not accepted this signature must
             // plan before Bind; do not copy even primitive parameters yet.
@@ -929,10 +955,13 @@ impl SessionHandle {
             cached,
             checked,
         };
-        let (desc, rows) = self
+        let (desc, completed) = self
             .submit(|reply| Request::Fetch(fetch, reset_after, reply), true)
             .await?;
-        Ok((desc, rows, rules))
+        Ok(match completed {
+            Some((rows, rules)) => (desc, Some(rows), rules),
+            None => (desc, None, None),
+        })
     }
     #[pyo3(signature=(description,params,plan,singular,discard=false,reset_after=false,*,result_plan=None))]
     async fn fetch(
@@ -1059,12 +1088,15 @@ impl SessionHandle {
     fn metadata_generation(&self) -> u64 {
         self.observation.metadata_generation()
     }
-    fn watch_transaction(&self) {
-        self.observation.begin_observation();
-    }
+    /// None only while a managed transaction is still intact. A replacement
+    /// transaction can also have a non-idle ReadyForQuery; ROLLBACK TO and
+    /// ROLLBACK have the same tag. Don't infer a rollback in either case.
     #[getter]
     fn transaction_end(&self) -> Option<&'static str> {
-        self.observation.finish()
+        match (self.observation.finish(), self.observation.in_transaction()) {
+            (None, false) | (Some("rolled_back"), true) => Some("unknown"),
+            (end, _) => end,
+        }
     }
     fn begin_batch(&self) {
         self.observation.begin_batch();
@@ -1078,6 +1110,10 @@ impl SessionHandle {
             .counters
             .as_ref()
             .map_or_else(Vec::new, |c| c.take())
+    }
+    #[getter]
+    fn has_observations(&self) -> bool {
+        self.observation.has_observations()
     }
     fn take_notices(&self) -> Option<(Vec<crate::wire::Notice>, u64)> {
         self.observation.take_notices()
@@ -1123,8 +1159,8 @@ impl SessionHandle {
 }
 
 impl SessionHandle {
-    /// Read a session-affine statement signature without sending a worker request. Its slot
-    /// and generation are checked again on the worker before binding. The caller counts a
+    /// Read a session-affine statement signature without sending a worker request. Its entry
+    /// identity and generation are checked again on the worker before binding. The caller counts a
     /// hit it uses; a hit handed to the worker is counted there.
     fn cached_description(&self, sql: &str, mode: query::ResultMode) -> Option<query::Description> {
         if self.retiring() || self.idle_failure.get().is_some() {
@@ -1184,6 +1220,7 @@ impl SessionHandle {
             && request.caller_eligible()
         {
             let mut admitted = false;
+            let control = matches!(request, Request::Transaction(..));
             driver
                 .drive(
                     || {
@@ -1191,9 +1228,15 @@ impl SessionHandle {
                         admitted
                     },
                     rx,
-                    // An abandoned caller hands its exchange to the worker, which cancels
-                    // and finishes it; the session is retired only if that fails.
-                    || driver.promote(),
+                    // Fence control admission before transferring polling rights.
+                    // Statements instead settle on the worker for possible reuse.
+                    || {
+                        if control {
+                            self.retire();
+                        } else {
+                            driver.promote();
+                        }
+                    },
                 )
                 .await
                 .ok_or_else(|| closed(admitted))?

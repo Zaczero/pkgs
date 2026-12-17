@@ -9,9 +9,8 @@ import pytest
 from gres import Array, Decoding, Literal, errors, scalar
 
 if TYPE_CHECKING:
-    from typing import Literal as LiteralType
-
     from conftest import Postgres, RecordedMetrics
+    from gres import WireFormat
 
 
 def test_null_array_parameters_need_no_catalog_plan(
@@ -253,7 +252,7 @@ def test_array_leaf_adapter_keeps_tuple_cells_in_parameters_and_literals(
 
 @pytest.mark.parametrize('format', ['text', 'binary'])
 def test_tuple_wire_codec_supplies_array_element_shape(
-    postgres: Postgres, format: LiteralType['text', 'binary']
+    postgres: Postgres, format: WireFormat
 ) -> None:
     from gres import Codec, Identifier
 

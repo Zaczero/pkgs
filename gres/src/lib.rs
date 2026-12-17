@@ -1,5 +1,5 @@
 //! Python bindings for the Gres PostgreSQL driver.
-#![feature(once_cell_try, iter_array_chunks)]
+#![feature(once_cell_try, iter_array_chunks, portable_simd)]
 use pyo3::prelude::*;
 mod array;
 mod auth;
@@ -9,7 +9,6 @@ mod buffer;
 mod bytea;
 mod catalog;
 mod columnar;
-mod completion;
 mod composite;
 mod copy;
 mod ewkb;
@@ -36,6 +35,7 @@ mod statements;
 mod supervisor;
 mod temporal;
 mod tls;
+mod transaction;
 mod transport;
 mod value_protocol;
 mod wire;
@@ -45,6 +45,7 @@ fn gres_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<listener::Notification>()?;
     m.add_class::<listener::Subscription>()?;
     m.add_class::<bindings::BatchSlots>()?;
+    m.add_class::<json::JsonDecoder>()?;
     m.add_function(wrap_pyfunction!(bindings::sql_summary, m)?)?;
     m.add_class::<batch::PackedGroup>()?;
     m.add_function(wrap_pyfunction!(batch::pack_group, m)?)?;
@@ -62,6 +63,7 @@ fn gres_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ewkb::EwkbGeography>()?;
     m.add_class::<bindings::Origins>()?;
     m.add_class::<query::Description>()?;
+    m.add_class::<query::RowSignature>()?;
     m.add_class::<literal::LiteralTargets>()?;
     m.add_class::<literal::LiteralChecks>()?;
     m.add_class::<literal::Deferred>()?;
@@ -83,14 +85,13 @@ fn gres_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<projection::RowBatch>()?;
     m.add_class::<projection::Projection>()?;
     m.add_class::<projection::RowChecks>()?;
-    m.add_class::<projection::ValueCheck>()?;
     m.add_class::<copy::CopyOutput>()?;
     m.add_class::<copy::CopyInput>()?;
     m.add_class::<copy::CopyTarget>()?;
     m.add_class::<copy::CopyEncoder>()?;
     m.add_class::<copy::RowEncoder>()?;
     m.add_class::<copy::EncodedBatch>()?;
-    m.add_class::<completion::Completion>()?;
+    m.add_class::<transaction::TransactionControl>()?;
     m.add_class::<pgvector::SparseVector>()?;
     geometric::register(m)?;
     pyo3::types::PySequence::register::<geometric::PgPath>(m.py())?;

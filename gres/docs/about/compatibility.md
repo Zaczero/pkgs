@@ -4,8 +4,6 @@ description: Python, PostgreSQL, platform and connection-pooler compatibility fo
 
 # Compatibility
 
-Check which Python runtimes, PostgreSQL versions, and connection poolers you can use with Gres.
-
 ## Python and wheels {#python}
 
 | Distribution | Coverage |
@@ -25,7 +23,7 @@ By default, Gres requests wire protocol 3.2 and falls back to 3.0 when the serve
 
 CI runs against PostgreSQL 19.0 with PostGIS 3.7.0 on Linux, macOS, and Windows, and tests pgvector on Linux and macOS.
 
-Extension types are supported when the extension is installed in the database:
+Install the corresponding extension in each database that uses these types:
 
 | Extension | Types |
 | --- | --- |
@@ -37,7 +35,7 @@ PostgreSQL 19 additions work through ordinary calls: [JSON output from `COPY`](.
 
 ## Connection poolers
 
-Direct connections and session pooling need no configuration. Behind PgBouncer transaction pooling, set `pool_mode='transaction'`; see [PgBouncer transaction pooling](../guide/pools.md#pgbouncer-transaction-pooling). `LISTEN` requires a direct connection or session pooling.
+For [PgBouncer transaction pooling](../guide/pools.md#pgbouncer-transaction-pooling), set `pool_mode='transaction'`. Direct connections and session pooling use the default and support `LISTEN`; transaction pooling does not.
 
 ## Versioning
 

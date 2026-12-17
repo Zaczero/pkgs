@@ -6,13 +6,43 @@ import asyncio
 import json
 import struct
 import sys
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, assert_type, get_args
 
 import pytest
-from gres import Decoding, EwkbGeography, EwkbGeometry, SpatialParameter, errors, scalar
+from gres import (
+    Decoding,
+    EwkbGeography,
+    EwkbGeometry,
+    GeographyType,
+    GeometryType,
+    SpatialParameter,
+    errors,
+    scalar,
+)
 
 if TYPE_CHECKING:
     from conftest import Postgres
+
+
+def test_exact_geometry_types() -> None:
+    # A point has coordinates; the other empty shapes have a zero count.
+    point = struct.pack('<BIdd', 1, 1, 1, 2)
+    geometry: set[str] = set()
+    geography: set[str] = set()
+    # WKB types 13 and 14 are abstract (Curve and Surface).
+    for code in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17):
+        wkb = point if code == 1 else struct.pack('<BII', 1, code, 0)
+        kind = assert_type(EwkbGeometry(wkb).geometry_type, GeometryType)
+        geometry.add(kind)
+        if code <= 7:
+            shared = assert_type(EwkbGeography(wkb).geometry_type, GeographyType)
+            assert shared == kind
+            geography.add(shared)
+        else:
+            with pytest.raises(ValueError, match='geography'):
+                EwkbGeography(wkb)
+    assert geometry == set(get_args(GeometryType))
+    assert geography == set(get_args(GeographyType))
 
 
 def test_late_geoarrow_is_one_copy(
@@ -1545,10 +1575,12 @@ def test_exact_scalar_selects_postgis_carrier(postgres: Postgres) -> None:
             import gometry
 
             assert isinstance(second, gometry.Point)
-            with pytest.raises(errors.DecodingError):
+            with pytest.raises(errors.DecodingError) as failed:
                 await db.fetch_one(
                     sql, row=tuple[EwkbGeometry], decoding=Decoding(geometry='gometry')
                 )
+            assert failed.value.phase == 'decode'
+            assert isinstance(failed.value.__cause__, TypeError)
             async with db.prepare(sql, row=scalar(EwkbGeometry)) as statement:
                 assert await statement.fetch_one() == geometry
             async with db.stream(sql, row=scalar(EwkbGeometry)) as rows:
@@ -1557,7 +1589,7 @@ def test_exact_scalar_selects_postgis_carrier(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
-def test_exact_scalar_rejects_other_postgis_family(postgres: Postgres) -> None:
+def test_exact_scalar_constructs_from_other_postgis_family(postgres: Postgres) -> None:
     async def run() -> None:
         exact = Decoding(geometry='exact')
         async with postgres.connect() as db:
@@ -1565,10 +1597,10 @@ def test_exact_scalar_rejects_other_postgis_family(postgres: Postgres) -> None:
                 'CREATE SCHEMA IF NOT EXISTS spatial; CREATE EXTENSION IF NOT EXISTS postgis SCHEMA spatial; SET search_path=pg_catalog,spatial'
             )
             sql = 'SELECT ST_Point(1,2,4326)::geography'
-            with pytest.raises(
-                errors.DecodingError, match=r'EwkbGeography.*EwkbGeometry.*cast in SQL'
-            ):
-                await db.fetch_one(sql, row=scalar(EwkbGeometry), decoding=exact)
+            source = await db.fetch_one(sql, row=scalar(), decoding=exact)
+            assert type(source) is EwkbGeography
+            geometry = await db.fetch_one(sql, row=scalar(EwkbGeometry), decoding=exact)
+            assert type(geometry) is EwkbGeometry and geometry == EwkbGeometry(source)
 
     asyncio.run(run())
 

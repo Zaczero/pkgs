@@ -609,6 +609,9 @@ impl ArrayCodec {
 
 #[pymethods]
 impl ArrayCodec {
+    #[classattr]
+    const MAX_DIMENSIONS: usize = MAX_DIMENSIONS;
+
     #[getter]
     const fn json_elements(&self) -> bool {
         self.codec.json_document()
@@ -691,10 +694,14 @@ impl ArrayCodec {
         let count = view.count;
         check_bounds(exact, bounds)?;
         let mut values = Vec::with_capacity(count);
+        let json = crate::json::JsonDecoder::for_field(self.codec, convert);
         view.elements(
             |item| -> PyResult<()> {
                 let v = match item {
                     None => null_item(py, reject_null)?,
+                    Some(b) if let Some((format, decoder)) = json => {
+                        decoder.parse(py, format.text(b).map_err(|e| e.python(true, true))?)?
+                    },
                     Some(b) => {
                         let v = self
                             .codec

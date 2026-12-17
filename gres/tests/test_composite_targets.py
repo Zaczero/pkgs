@@ -188,7 +188,7 @@ class PricedSale:
 
 
 @dataclass(frozen=True)
-class WrongLine:
+class TextLine:
     units: str
     label: str
 
@@ -219,18 +219,51 @@ def test_named_composite_child_admission(postgres: Postgres) -> None:
 
             await db.execute('CREATE TEMP TABLE writes (v pg_temp.line_data)')
             sql = "INSERT INTO writes VALUES (ROW('tea',5)::pg_temp.line_data) RETURNING v"
-            with pytest.raises(errors.DecodingError, match='units') as err:
-                await db.fetch_one(sql, row=scalar(WrongLine))
-            assert (err.value.phase, err.value.dispatch_state) == (
-                'describe',
-                'not_sent',
-            )
             with pytest.raises(errors.QueryShapeError, match='UnmatchedLine') as err:
                 await db.fetch_one(sql, row=scalar(UnmatchedLine))
             assert err.value.dispatch_state == 'not_sent'
             assert (
                 await db.fetch_one('SELECT count(*) FROM writes', row=scalar(int)) == 0
             )
+            line = await db.fetch_one(sql, row=scalar(TextLine))
+            assert line == TextLine(units='5', label='tea')
+            assert await db.fetch_one('SELECT (v).units FROM writes', row=scalar()) == 5
+
+    asyncio.run(run())
+
+
+def test_column_constructor_errors_include_named_records(postgres: Postgres) -> None:
+    @dataclass
+    class Limit:
+        amount: int
+
+        def __post_init__(self) -> None:
+            if self.amount > 10:
+                raise OverflowError('over limit')
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute('CREATE TYPE pg_temp.cost AS (amount int)')
+            for sql in ('SELECT 11 AS cost', 'SELECT ROW(11)::pg_temp.cost AS cost'):
+                with pytest.raises(errors.DecodingError) as failed:
+                    await db.fetch_one(sql, row=scalar(Limit))
+                error = failed.value
+                assert isinstance(error.__cause__, OverflowError)
+                assert (error.column_name, error.phase, error.dispatch_state) == (
+                    'cost',
+                    'decode',
+                    'possibly_sent',
+                )
+            # An explicitly supplied factory owns its exceptions.
+            with pytest.raises(OverflowError, match='over limit'):
+                await db.fetch_one('SELECT 11 AS amount', row=Limit)
+            binding = CompositeBinding(Identifier('pg_temp', 'cost'), Limit)
+            with pytest.raises(OverflowError, match='over limit'):
+                await db.fetch_one(
+                    'SELECT ROW(11)::pg_temp.cost',
+                    row=scalar(Limit),
+                    adapters=[binding],
+                )
 
     asyncio.run(run())
 

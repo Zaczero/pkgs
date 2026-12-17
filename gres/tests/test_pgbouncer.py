@@ -191,6 +191,35 @@ def test_backend_reassignment(proxy: tuple[Postgres, bool]) -> None:
                 finally:
                     await contender.execute('ROLLBACK; DROP TABLE public.shadow_target')
 
+                # A conversion learned inside a transaction must not bind on a
+                # new idle backend after Sync released the described session.
+                async with client.transaction() as tx:
+                    assert await tx.fetch_one("SELECT '42' AS n", row=scalar(int)) == 42
+                await arrange(
+                    'CREATE TABLE plan_target(n int); CREATE TEMP TABLE plan_target(n text)'
+                )
+                try:
+                    with pytest.raises(errors.QueryShapeError) as changed:
+                        await client.fetch_one(
+                            "INSERT INTO plan_target VALUES ('7') RETURNING n",
+                            row=scalar(int),
+                        )
+                    assert not armed and changed.value.dispatch_state == 'not_sent'
+                    assert (
+                        await client.fetch_one(
+                            'SELECT count(*) FROM public.plan_target', row=scalar(int)
+                        )
+                        == 0
+                    )
+                    assert (
+                        await contender.fetch_one(
+                            'SELECT count(*) FROM pg_temp.plan_target', row=scalar(int)
+                        )
+                        == 0
+                    )
+                finally:
+                    await contender.execute('ROLLBACK; DROP TABLE public.plan_target')
+
                 # Both type expressions describe bytea storage and the INSERT returns no
                 # columns. Only the declared domain OID reveals this backend switch.
                 await arrange(

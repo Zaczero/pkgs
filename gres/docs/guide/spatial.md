@@ -1,10 +1,10 @@
 ---
-description: Use PostGIS from Python with Gres and gometry — geometry and geography columns, SRIDs and CRSs, spatial indexes, ST_Extent bounding boxes, GeoArrow and COPY, and exact EWKB transport.
+description: Query PostGIS with Gres and gometry, match CRSs to database SRIDs, use spatial indexes, and transfer GeoArrow or EWKB data.
 ---
 
 # PostGIS
 
-Gres reads and writes [PostGIS](https://postgis.net/documentation/) `geometry` and `geography` values in binary format without text round trips. With the `postgis` extra, rows decode into [gometry](https://gometry.monicz.dev/) objects carrying the database's CRS and edge model; without `gometry`, use `Decoding(geometry='exact')` for [EWKB carriers](#exact-ewkb-transport).
+Gres transfers [PostGIS](https://postgis.net/documentation/) `geometry` and `geography` in binary. The `postgis` extra decodes them as [gometry](https://gometry.monicz.dev/) objects with the database's CRS and edge model. For [raw EWKB](#exact-ewkb-transport) without `gometry`, use `Decoding(geometry='exact')`.
 
 === "uv"
 
@@ -74,7 +74,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-`here` is spherical and binds to the `geography` parameter; the stored points are planar and bind to `geometry(Point, 4326)`. `ST_DWithin` on `geography` takes meters, and the expression index accelerates both the filter and `<->` ordering.
+The table stores planar points. Casting `location` to `geography` matches the spherical `here` parameter and gives `ST_DWithin` a radius in meters. The GiST index on that cast supports both the radius filter and `<->` ordering.
 
 ## `geometry`, `geography`, and gometry models
 
@@ -83,24 +83,24 @@ asyncio.run(main())
 | `geometry` | `planar` | Straight lines in the stored coordinates | The CRS's units: degrees for EPSG:4326, meters for most projected CRSs |
 | `geography` | `spherical` | Great-circle arcs | Meters and square meters |
 
-Values bind only to their matching family (`planar` -> `geometry`, `spherical` -> `geography`); mismatches raise `EncodingError`. gometry's [`chart` model](https://gometry.monicz.dev/mental-model/) has no PostGIS counterpart — reinterpret it explicitly with `with_space(...)` before binding. See PostGIS's [Geography documentation](https://postgis.net/docs/using_postgis_dbmanagement.html#PostGIS_Geography) for trade-offs between `geography` and `geometry`.
+A model mismatch raises `EncodingError`. The gometry [`chart` model](https://gometry.monicz.dev/mental-model/) has no PostGIS counterpart. Reinterpret it with `with_space(...)` before binding. See the [PostGIS geography guide](https://postgis.net/docs/using_postgis_dbmanagement.html#PostGIS_Geography) for the trade-offs between `geography` and `geometry`.
 
 ## SRIDs and coordinate reference systems
 
-An SRID keys a row in the database's `spatial_ref_sys` table and is not necessarily an EPSG code. Gres maps SRIDs to gometry CRSs using the database's definitions (which requires `SELECT` on `spatial_ref_sys`; [exact EWKB transport](#exact-ewkb-transport) does not):
+An SRID identifies a row in `spatial_ref_sys`, not necessarily an EPSG code. Resolving a gometry CRS requires `SELECT` on that table. [Exact EWKB transport](#exact-ewkb-transport) bypasses the lookup.
 
 - **Reading:** nonzero SRIDs resolve to the authority code (`EPSG:4326`) when known to gometry, or the stored WKT/PROJ definition. SRID 0 produces a CRS-less value; missing SRIDs raise `DecodingError`.
 - **Writing:** Gres checks CRS equivalence in the X/Y order used by Gometry. An authority match alone does not establish equivalence, even at confidence 100. Without a declared destination SRID, zero matches raise `EncodingError`; multiple matches require [`SpatialParameter(value, srid)`][gres.SpatialParameter] for scalar values. Values without a CRS send SRID 0.
 - **No implicit reprojection:** Gres never transforms coordinates. Reproject with gometry's [`to_space`](https://gometry.monicz.dev/guide/crs/) or PostGIS's [`ST_Transform`](https://postgis.net/docs/ST_Transform.html). Binding a mismatched CRS to a typed column such as `geometry(Point, 4326)` raises `DataError`.
 
-Prefer typed columns (`geometry(Point, 4326)`, `geography(Polygon, 4326)`): PostGIS enforces kind and SRID, and Gres reads one CRS definition. On `INSERT`, PostgreSQL does not report the column's SRID for parameters, so SRID 0 takes the column's SRID without transforming coordinates — attach a gometry `Space` when the source CRS matters. EWKB carries no coordinate epoch; store epochs in a separate column if needed.
+Typed columns such as `geometry(Point, 4326)` enforce kind and SRID and let Gres read a single CRS definition.
+
+On `INSERT`, PostgreSQL does not report the column's SRID for parameters. A value with SRID 0 takes the column's SRID **without transforming coordinates**. Attach a gometry `Space` to specify the source CRS. Store coordinate epochs separately: EWKB has no epoch field.
 
 ## Query with spatial indexes
 
-Bind gometry values wherever SQL expects `geometry` or `geography`:
-
 - A [GiST index](https://postgis.net/workshops/postgis-intro/indexing.html) stores bounding boxes; `&&` returns bounding-box candidates, not exact intersections.
-- Indexable predicates such as [`ST_Intersects`](https://postgis.net/docs/ST_Intersects.html) and [`ST_DWithin`](https://postgis.net/docs/ST_DWithin.html) use the index to prefilter candidates before exact refinement. Prefer `ST_DWithin(a, b, r)` over `ST_Distance(a, b) < r`, which cannot use an index.
+- [`ST_Intersects`](https://postgis.net/docs/ST_Intersects.html) and [`ST_DWithin`](https://postgis.net/docs/ST_DWithin.html) can use the index to narrow the search before checking exact matches. For a radius search, use `ST_DWithin(a, b, r)` instead of `ST_Distance(a, b) < r`, which cannot use the index.
 - Queries casting `location::geography` need an expression index on that cast, as in the example above.
 
 ## Extents: `box2d` and `box3d`
@@ -134,7 +134,7 @@ coverage = gm.box(*extent, space=WGS84)
 | Curves, surfaces, geometry collections, or untyped columns | `geoarrow.wkb` |
 
 - **CRS:** Gres resolves the column's SRID via `spatial_ref_sys` and gometry. For expressions without a declared SRID (such as `ST_Transform(geom, 3857)`), Gres uses the first non-`NULL` value it sees during read-ahead.
-- **Read-ahead:** to fix the schema at context entry, Gres reads batches until each CRS is known, the result ends, or the batches total at least 64 MiB. It replays those batches in order and continues streaming. Unresolved `geometry` fields have no CRS; unresolved `geography` fields use WGS 84. A later value in a different CRS raises `DecodingError`. For long `NULL` prefixes, provide the CRS in `schema=` or use `geometry='exact'`.
+- **Read-ahead:** before exposing the schema at context entry, Gres reads batches until all CRSs resolve, the result ends, or the batches total at least 64 MiB. It then replays those batches in order. Unresolved `geometry` fields have no CRS; unresolved `geography` fields default to WGS 84. A later CRS mismatch raises `DecodingError`. For long runs of leading `NULL`s, specify the CRS in `schema=` or use `geometry='exact'`.
 - **Edges:** `geometry` uses planar edges; `geography` uses spherical edges (polygon interiors on the left of rings).
 - **Overrides and nested fields:** pass a GeoArrow field in `schema=` (e.g. `geoarrow.wkb`) to override one column. PostGIS arrays and composite fields stay exact EWKB unless overridden in `schema=`.
 - **Layout:** native output uses separated coordinate arrays and 32-bit list offsets (interleaved coordinates and 64-bit offsets are accepted on import); WKB supports 32-bit and 64-bit binary offsets.
@@ -154,16 +154,19 @@ coverage = gm.box(*extent, space=WGS84)
 
 Use [`Decoding(geometry='exact')`][gres.Decoding] for [`EwkbGeometry`][gres.EwkbGeometry] and [`EwkbGeography`][gres.EwkbGeography] row values. These carriers preserve EWKB bytes (including SRID and Z/M ordinates), require neither `gometry` nor `SELECT` on `spatial_ref_sys`, and bind only to their own family. For Arrow's binary representation, use `stream_arrow(..., geometry='exact')` instead.
 
-A column typed `EwkbGeometry` or `EwkbGeography` selects exact decoding unless the connection or call sets a geometry mode. This works in `scalar(T)` and in a typed row, without changing how other columns decode. Match the target to the SQL type; to change families, cast the column explicitly in SQL.
+To select exact decoding for just one column, request `scalar(EwkbGeometry)` or `scalar(EwkbGeography)`, or annotate the corresponding field in a typed row. An explicit geometry mode on the connection or call takes precedence. A [column constructor](queries.md#column-conversions) can rewrap the bytes in the other carrier, but that doesn't perform a PostGIS cast. Use `::geometry` or `::geography` in SQL to change families on the server.
+
+Read `value.geometry_type` to identify the shape without parsing the bytes. `EwkbGeometry` returns a [`GeometryType`][gres.GeometryType] name such as `'Point'`, `'CircularString'` or `'TIN'`. `EwkbGeography` returns the narrower [`GeographyType`][gres.GeographyType]: points, lines, polygons, their multi forms and geometry collections.
 
 ## Curves and surfaces
 
-PostGIS curve and surface kinds decode to gometry's `CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`, `PolyhedralSurface`, `TIN`, and `Triangle` and round-trip byte for byte with SRID and Z/M ordinates:
+Gres preserves SRID and Z/M ordinates in byte-for-byte round trips of gometry's `CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`, `PolyhedralSurface`, `TIN`, and `Triangle`:
 
 ```python
 # Partial: continues the example above.
 arc = await db.fetch_one(
-    "SELECT 'CIRCULARSTRING(0 0, 1 1, 2 0)'::geometry", row=scalar(gm.CircularString)
+    "SELECT 'CIRCULARSTRING(0 0, 1 1, 2 0)'::geometry",
+    row=scalar(gm.CircularString),
 )
 print(arc.length)  # 3.141592653589793
 print(type(arc.linearize()).__name__)  # LineString

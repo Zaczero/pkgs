@@ -9,11 +9,11 @@ from weakref import WeakKeyDictionary
 
 from gres import errors
 from gres._adapters import (
-    Binding,
     BindingsByType,
-    ColumnBindings,
+    ColumnAdapters,
     FieldBinding,
     Transform,
+    TypeBinding,
     check_column_types,
     column_bindings,
     compose,
@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from gres._decoding import Decoding
     from gres._lib import Entry, RowChecks
     from gres._rows import RowCheck
+    from gres._types import TemporalMode
 
 CatalogRow: TypeAlias = 'tuple[RowChecks | None, list[Transform | None] | None]'
 
@@ -65,7 +66,7 @@ async def _fields(
     oids: list[int],
     unknown: list[int],
     slots: list[int],
-    columns: dict[int, Binding],
+    columns: dict[int, TypeBinding],
     row_output: bool,
 ) -> _Fields:
     needed = set(unknown).union(oids[i] for i in slots)
@@ -135,7 +136,7 @@ class TypePlan:
         json_oids: set[int],
         records: Records | None,
         record_outputs: dict[int, bool],
-        columns: dict[int, Binding],
+        columns: dict[int, TypeBinding],
         bindings: BindingsByType,
         wire: WirePlan,
         model_columns: set[int] | None,
@@ -152,12 +153,12 @@ class TypePlan:
         self.bindings = bindings
         self.wire = wire
         self.model_columns = model_columns
-        self.row_checks: dict[tuple[RowCheck, Decoding], CatalogRow] = {}
+        self.row_checks: dict[tuple[RowCheck, bool, bool, bool, bool], CatalogRow] = {}
         self._decoders: dict[
             tuple[bool, bool, object, bool], list[Callable[[object], object] | None]
         ] = {}
         # Arrow output by (temporal, geoarrow) for streams without a caller schema.
-        self.arrow: dict[tuple[str, bool], ArrowResult] = {}
+        self.arrow: dict[tuple[TemporalMode, bool], ArrowResult] = {}
 
     def row_classes(
         self,
@@ -166,8 +167,8 @@ class TypePlan:
         oid: int,
         policy: Decoding,
         result: RecordResult | None = None,
-    ) -> tuple[bool, tuple[type, ...]]:
-        """Return exact classes, a nominal application carrier, or no known class."""
+    ) -> tuple[type, ...]:
+        """Known classes after decoding, or an empty tuple for a dynamic result."""
         from gres._json import json_classes
         from gres._lib import EwkbGeography, EwkbGeometry
 
@@ -185,28 +186,18 @@ class TypePlan:
                 result,
             )
         if field:
-            if field.whole is not None:
-                cls = field.output_type
-                return False, () if cls is None or cls is object else (cls,)
-            if field.wire is not None:
-                cls = field.wire.codec.python_type
-                if field.wire.element is not None:
-                    return True, (array,)
-                return False, () if cls is object else (cls,)
+            return field.result_classes(array)
         if oid in self.arrays or oid in self.text_arrays:
-            return True, (array,)
+            return (array,)
         if oid in self.opaque:
-            return True, (PgValue,)
+            return (PgValue,)
         if oid in self.json_oids:
-            return True, json_classes(policy.json == 'document')
+            return json_classes(policy.json == 'document')
         if self.spatial and (family := self.spatial.families.get(oid)) is not None:
             if self.geometry_is_exact(index, policy.geometry == 'exact'):
-                return True, (EwkbGeography if family == 'geography' else EwkbGeometry,)
-            assert self.spatial.gm is not None
-            return False, (self.spatial.gm.Geometry,)
-        return True, tuple(
-            desc.row_classes(index, self.wire, policy.temporal == 'exact', ())
-        )
+                return (EwkbGeography if family == 'geography' else EwkbGeometry,)
+            return ()
+        return tuple(desc.row_classes(index, self.wire, policy.temporal == 'exact', ()))
 
     def geometry_is_exact(self, index: int, exact: bool) -> bool:
         return exact or (
@@ -224,9 +215,15 @@ class TypePlan:
         records: dict[int, RecordResult] | None = None,
     ) -> list[Callable[[object], object] | None]:
         """Column decoders for these options, built once per plan."""
+        # Record constructors belong to the row target, not the policy cache.
         if records:
             return self._build_decoders(
-                desc, exact, exact_arrays, json_decoder, temporal_exact, records
+                desc,
+                exact,
+                exact_arrays,
+                json_decoder,
+                temporal_exact,
+                records,
             )
         key = (exact, exact_arrays, json_decoder, temporal_exact)
         if (cached := self._decoders.get(key)) is not None:
@@ -327,12 +324,12 @@ class TypePlan:
         arrow_output: bool = False,
         geo_columns: set[int] | None = None,
         geoarrow: bool = False,
-        overrides: ColumnBindings | None = None,
+        overrides: ColumnAdapters | None = None,
         row_check: RowCheck | None = None,
     ) -> tuple[TypePlan | None, Sequence[object]]:
         results = row_output or arrow_output
         admission = desc.discovery(
-            params, PgValue, results, bool(bindings.by_name or overrides)
+            params, PgValue, results, bool(bindings.by_name) or overrides is not None
         )
         if admission is None:
             return None, params
@@ -362,7 +359,10 @@ class TypePlan:
             session = _plans.get(backend)
             if session is not None:
                 candidate = session.get(key)
-                if candidate is not None and candidate.bindings is bindings:
+                if candidate is not None and (
+                    candidate.bindings is bindings
+                    or candidate.bindings.same_adapters(bindings)
+                ):
                     if isinstance(candidate, TypePlan):
                         return candidate, params
                     cached = candidate
@@ -371,7 +371,9 @@ class TypePlan:
         )
         carriers = {i: cast('PgValue', params[i]) for i in slots}
         try:
-            columns = column_bindings(overrides, desc.names) if overrides else {}
+            columns = (
+                column_bindings(overrides, desc.names) if overrides is not None else {}
+            )
             fields = (
                 cached
                 if cached is not None
@@ -533,12 +535,13 @@ class TypePlan:
                     if (
                         i not in carriers
                         and v is not None
-                        and (f := inputs.get(oid))
+                        and (f := inputs.get(oid)) is not None
                         and (
                             transform := f.whole
                             if oid in inline_leaves
                             else f.input(catalog[oid])
                         )
+                        is not None
                     ):
                         try:
                             lowered[i] = transform(v)

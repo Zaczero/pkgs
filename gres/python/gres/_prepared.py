@@ -18,11 +18,11 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
     from types import EllipsisType
 
-    from gres._adapters import Binding, BindingsByType, ColumnBindings
+    from gres._adapters import BindingsByType, ColumnAdapters, TypeBinding
     from gres._decoding import Decoding
     from gres._executor import _SessionExecutor
     from gres._lib import Description, Projection, RowBatch, SessionHandle
-    from gres._query import Bindings, Query, Source
+    from gres._query import Query, QueryParams, SQLSource
     from gres._rows import RowTarget
     from gres._type_plan import TypePlan
 
@@ -42,9 +42,9 @@ class _Scope:
         row: Any,
         policy: Decoding,
         bindings: BindingsByType,
-        columns: ColumnBindings | None,
+        columns: ColumnAdapters | None,
         target: RowTarget,
-        sql: Source | Query,
+        sql: SQLSource | Query,
         parameterized: bool,
     ) -> None:
         self.actor = actor
@@ -54,7 +54,7 @@ class _Scope:
         self.bindings = bindings
         self.columns = columns
         self.target = target
-        self.sql: Source | Query = sql
+        self.sql: SQLSource | Query = sql
         self.parameterized = parameterized
         # Policies and signature belong to this statement. Parameter encodings and
         # input CRS lookups are per call; they never invalidate a result projection.
@@ -66,14 +66,14 @@ class _Scope:
         self,
         stmt: PreparedStatement[Any],
         name: str,
-        params: Bindings | None,
-        timeout: float | EllipsisType | None,
+        params: QueryParams | None,
+        timeout: float | InheritType | EllipsisType | None,
     ) -> Any:
         stmt._check_open()
         actor = self.actor
         with actor._observe(name, self.sql, parameterized=self.parameterized):
             async with actor._connection._use(
-                actor, INHERIT if timeout is ... else timeout
+                INHERIT if timeout is ... else timeout
             ) as (_, backend):
                 value = await stmt._exchange(backend, name, params)
                 return (
@@ -81,7 +81,7 @@ class _Scope:
                 )
 
     def begin_conversion(self) -> float | None:
-        return self.actor._connection._begin_conversion(self.actor, self.backend)
+        return self.actor._connection._begin_conversion(self.backend)
 
     def check_deadline(self, end: float) -> None:
         self.actor._check_conversion_deadline(end, self.backend)
@@ -119,9 +119,9 @@ class _Scope:
             result_wire = None if output is None else output.wire
             make = self.make if cached else None
             if make is None:
-                rules = self.target.rules(output, self.policy, desc)
+                rules, decoders = self.target.rules(output, self.policy, desc)
                 make = self.target.projection(
-                    self.row, desc, output, self.policy, rules
+                    self.row, desc, output, self.policy, rules, decoders
                 )
                 if not self.backend.transaction_writes:
                     self.generation, self.output, self.make = generation, output, make
@@ -143,11 +143,11 @@ class _Scope:
 @asynccontextmanager
 async def prepare_query(
     actor: _SessionExecutor,
-    sql: Source | Query,
+    sql: SQLSource | Query,
     row: Any,
     decoding: Decoding | None,
-    adapters: Sequence[Binding] | None,
-    columns: ColumnBindings | None,
+    adapters: Sequence[TypeBinding] | None,
+    columns: ColumnAdapters | None,
     timeout: float | InheritType | None,
 ) -> AsyncGenerator[PreparedStatement[Any], None]:
     db = actor._connection
@@ -161,7 +161,7 @@ async def prepare_query(
     primary = None
     statement = None
     try:
-        async with db._use(actor, timeout) as (_, backend):
+        async with db._use(timeout) as (_, backend):
             text, slots, checks, origins = await compile_batch(backend, sql, bindings)
             desc = await backend.prepare(
                 text,
@@ -171,6 +171,8 @@ async def prepare_query(
             )
             cleanup = backend, desc
             policy = db._decoding._with(decoding)
+            if columns is not None:
+                columns = dict(columns) or None
             builtin = not (desc.unknown or bindings.by_name or columns)
             scope = _Scope(
                 actor,
@@ -178,7 +180,7 @@ async def prepare_query(
                 row,
                 policy,
                 bindings,
-                dict(columns) if columns is not None else None,
+                columns,
                 target,
                 sql,
                 slots.parameterized,
@@ -195,17 +197,17 @@ async def prepare_query(
                     db._max_value_bytes,
                     columns,
                 )
-                rules = target.rules(plan, policy, desc)
                 if not backend.transaction_writes:
                     scope.output = plan
                     scope.generation = generation
-            else:
-                rules = target.rules(plan, policy, desc)
+            rules, decoders = target.rules(plan, policy, desc)
             statement = prepared_statement(
                 backend,
                 desc,
                 slots,
-                target.projection(row, desc, plan, policy, rules) if builtin else None,
+                target.projection(row, desc, plan, policy, rules, decoders)
+                if builtin
+                else None,
                 scope,
                 PgValue,
             )
@@ -229,7 +231,7 @@ async def prepare_query(
                             and not backend.retiring
                         ):
                             async with db._use(
-                                db._owner or db, None, cleanup=True, control=True
+                                None, cleanup=True, control=db._owner or db
                             ):
                                 await backend.close_prepared(desc)
                 except BaseException as exc:

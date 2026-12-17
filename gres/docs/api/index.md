@@ -4,7 +4,7 @@ description: Public Python API reference for Gres.
 
 # API reference
 
-Everything documented here is importable from `gres`; exception classes live in `gres.errors`. Names beginning with an underscore are private.
+Import classes, functions and type aliases such as [`TransactionOutcome`][gres.TransactionOutcome] from `gres`, and exceptions from `gres.errors`.
 
 | Page | Use it for |
 | --- | --- |

@@ -1,6 +1,5 @@
 //! Startup and simple-query completion on an exclusively owned backend session.
 use crate::auth::Authentication;
-use crate::completion::Completion;
 use crate::failure::Failure;
 use crate::startup::Startup;
 use crate::transport::{Destination, Peer};
@@ -158,16 +157,10 @@ impl Session {
     pub(crate) fn canceller(&self) -> std::sync::Arc<Canceller> {
         std::sync::Arc::clone(&self.cancel)
     }
-    pub(crate) async fn execute(
-        &mut self,
-        query: &[u8],
-        receipt: Option<&Completion>,
-    ) -> Result<String, Failure> {
-        self.wire.send_target(query).await?;
-        if let Some(r) = receipt {
-            r.sent();
-        }
-        self.completion::<true>(receipt).await
+    pub(crate) async fn execute(&mut self, query: &[u8]) -> Result<String, (Failure, bool)> {
+        self.wire.admit_target().map_err(|e| (e, false))?;
+        self.wire.send(query).await.map_err(|e| (e, true))?;
+        self.completion::<true>().await.map_err(|e| (e, true))
     }
     /// Roll back while the backend is attached, then clear session state for the next borrower.
     ///
@@ -214,7 +207,7 @@ impl Session {
         tag: &str,
     ) -> Result<(), Failure> {
         self.wire.send(&packet(Some(b'Q'), &[sql])?).await?;
-        if self.completion::<OBSERVE_TAGS>(None).await? != tag {
+        if self.completion::<OBSERVE_TAGS>().await? != tag {
             return Err(Failure::Protocol("unexpected session reset command tag"));
         }
         if self.wire.in_transaction() {
@@ -224,10 +217,7 @@ impl Session {
         }
         Ok(())
     }
-    async fn completion<const OBSERVE_TAGS: bool>(
-        &mut self,
-        receipt: Option<&Completion>,
-    ) -> Result<String, Failure> {
+    async fn completion<const OBSERVE_TAGS: bool>(&mut self) -> Result<String, Failure> {
         let mut failure = None;
         let mut command = None;
         loop {
@@ -251,9 +241,6 @@ impl Session {
                     } else {
                         self.wire.read_command_tag(len).await?
                     };
-                    if let Some(r) = receipt {
-                        r.observe(&tag);
-                    }
                     command = Some(tag);
                 },
                 b'E' => {
@@ -273,13 +260,7 @@ impl Session {
                     ));
                 },
                 b'Z' if len == 1 => {
-                    let status = self.wire.read_status(len).await?;
-                    if status == b'I'
-                        && matches!(failure, Some(Failure::Server { .. }))
-                        && let Some(r) = receipt
-                    {
-                        r.observe("ROLLBACK");
-                    }
+                    self.wire.read_status(len).await?;
                     return failure.map_or_else(
                         || command.ok_or(Failure::Protocol("missing command completion")),
                         Err,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import AsyncExitStack
 from itertools import islice
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.engine.interfaces import AdaptedConnection
 from sqlalchemy.util.concurrency import await_
@@ -12,15 +12,15 @@ from sqlalchemy.util.concurrency import await_
 from gres import Codec, Command, Connection, Identifier, raw_sql
 from gres._batch import execute_batch
 from gres._deadline import INHERIT
-from gres._lib import Completion
-from gres._transaction import begin_sql, finish_transaction
-from gres.errors import Error, InterfaceError, TransactionLostError
+from gres._lib import TransactionControl
+from gres._transaction import finish_transaction
+from gres.errors import Error, InterfaceError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 
     from gres._lib import Description
-    from gres._query import Bindings
+    from gres._query import QueryParams
 
 __all__ = ['Binary', 'Error', 'InterfaceError', 'connect', 'paramstyle']
 
@@ -54,7 +54,7 @@ class Cursor:
         )
         self.rows: Iterator[tuple[Any, ...]] = iter(())
 
-    def execute(self, statement: str, parameters: Bindings = ()) -> None:
+    def execute(self, statement: str, parameters: QueryParams = ()) -> None:
         desc, tag, rows = await_(
             self.db._fetch(
                 raw_sql(statement, parameters),
@@ -72,7 +72,7 @@ class Cursor:
         self.rowcount = -1 if count is None else count
         self.rows = iter(rows)
 
-    def executemany(self, statement: str, parameters: Sequence[Bindings]) -> None:
+    def executemany(self, statement: str, parameters: Sequence[QueryParams]) -> None:
         async def run() -> int:
             sql = raw_sql(statement)
             with self.db._observe('execute_many', sql) as observation:
@@ -115,7 +115,7 @@ class StreamCursor(Cursor):
         self.scope: AsyncExitStack | None = None
         self.source: AsyncIterator[Any] | None = None
 
-    def execute(self, statement: str, parameters: Bindings = ()) -> None:
+    def execute(self, statement: str, parameters: QueryParams = ()) -> None:
         self.close()
         scope = self.db._stream_rows(
             raw_sql(statement, parameters), row=tuple, fetch_size=self.fetch_size
@@ -192,33 +192,23 @@ class Session(AdaptedConnection):
                 else self.isolation.lower().replace(' ', '_')
             )
             await_(
-                self._connection.execute(
-                    raw_sql(
-                        begin_sql(
-                            cast('Any', isolation), self.readonly, self.deferrable
-                        )
-                    )
+                self._begin_transaction(
+                    TransactionControl(isolation, self.readonly, self.deferrable)
                 )
             )
 
-    async def _finish_transaction(self, *, rollback: bool) -> None:
+    async def _begin_transaction(self, control: TransactionControl) -> None:
         db = self._connection
-        backend = db._backend
-        if backend is None or db._closed or backend.retiring:
-            lost = TransactionLostError('connection lost before transaction completion')
-            lost._dispatch_state = 'not_sent'
-            lost._connection_invalidated = True
-            raise lost
-        if backend.in_transaction:
-            await finish_transaction(db, rollback, Completion())
+        async with db._use(INHERIT, control=db) as (_, backend):
+            await backend.begin_transaction(control)
 
     def commit(self) -> None:
         self._close_stream()
-        await_(self._finish_transaction(rollback=False))
+        await_(finish_transaction(self._connection, rollback=False))
 
     def rollback(self) -> None:
         self._close_stream()
-        await_(self._finish_transaction(rollback=True))
+        await_(finish_transaction(self._connection, rollback=True))
 
     def reset(self) -> None:
         """Return a reusable session to its declared baseline, not just to an idle transaction."""

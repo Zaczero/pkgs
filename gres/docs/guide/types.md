@@ -1,19 +1,21 @@
 ---
-description: How Gres maps PostgreSQL types to Python and Arrow, exact Decoding options, custom adapters and codecs, and refreshing type metadata after migrations.
+description: PostgreSQL type mappings for Python and Arrow, exact decoding, custom adapters and codecs, and type metadata after migrations.
 ---
 
 # Types and adapters
 
-Gres converts PostgreSQL values with native binary codecs. PostgreSQL selects each parameter's type from SQL context and Gres encodes the Python value for that type, including inside arrays, composites, and [Arrow batches](bulk.md).
+PostgreSQL infers each parameter's type from the SQL. Gres uses native binary codecs to encode Python values for that type, including values inside arrays, composites, and [Arrow batches](bulk.md).
 
 ## Everyday types
+
+The Python result is the default decoded value, before [typed column conversions](queries.md#column-conversions). A result annotation doesn't change how Gres binds parameters.
 
 | PostgreSQL | Python result | Also accepted as a parameter |
 | --- | --- | --- |
 | `boolean` | `bool` | |
 | `smallint`, `integer`, `bigint` | `int` | whole `float` such as `3.0` (fractions are rejected) |
 | `real`, `double precision` | `float` | `int` |
-| `numeric` | `decimal.Decimal` (exact digits, never rounded to the active decimal context) | `int`; `float` as its shortest decimal form, matching PostgreSQL's cast |
+| `numeric` | `decimal.Decimal` (exact digits, never rounded to the active decimal context) | `int`, `str`, or `float` in its shortest decimal form, which can differ from PostgreSQL's `float8` to `numeric` cast |
 | `text`, `varchar`, `char` | `str` | |
 | `bytea` | `bytes` | any byte buffer |
 | `uuid` | `uuid.UUID` | 16 `bytes` (`UUID.bytes`) |
@@ -34,9 +36,9 @@ Gres converts PostgreSQL values with native binary codecs. PostgreSQL selects ea
 
 ## Exact representations
 
-When a PostgreSQL value cannot fit in the default Python type, Gres raises `DecodingError` rather than clipping or rounding. Pass [`Decoding`](../api/types.md#gres.Decoding) to `Connection`, `Pool`, or an individual call to opt into lossless representations; unset fields inherit the connection policy.
+If the default decoder cannot represent a value, such as a date in year 10000, it raises `DecodingError` before a column constructor can run. Set [`Decoding`](../api/types.md#gres.Decoding) on a `Connection`, `Pool`, or individual call. Unset fields inherit the connection policy.
 
-| `Decoding` field | Default | Exact alternative | Use for |
+| `Decoding` field | Default | Alternative | Use for |
 | --- | --- | --- | --- |
 | `temporal` | `'standard'` (`datetime` types) | `'exact'` (`PgDate`, `PgTimestamp`, `PgTime`, `Infinity`) | BC dates, years > 9999, infinity, `24:00` |
 | `arrays` | `'list'` (nested lists) | `'exact'` (`Array` with dimensions and lower bounds) | lower bounds other than `1` |
@@ -52,8 +54,9 @@ Gres binds and decodes `json` and `jsonb` identically:
 
 - Dictionaries, lists, booleans, and finite numbers (including `Decimal` with full precision) bind directly.
 - A `str` or UTF-8 `bytes` value is treated as JSON source text parsed by PostgreSQL (invalid JSON raises `DataError`).
-- Wrap strings and `null` in [`Json`](../api/types.md#gres.Json) when the bare value would mean something else: `Json('text')` binds the JSON string `"text"`, and `Json(None)` binds JSON `null` (whereas bare `None` sends SQL `NULL`).
-- With `Decoding(json='document')`, JSON columns return `JsonDocument` while SQL `NULL` stays `None`. `JsonDocument.text` holds the server's text and `decode(numbers='decimal')` parses non-integers as `Decimal` (note `jsonb` discards whitespace and duplicate keys on storage).
+- Use [`Json`](../api/types.md#gres.Json) to bind `Json('text')` as the JSON string `"text"` or `Json(None)` as JSON `null`. Bare `None` sends SQL `NULL`.
+- On read, integer tokens become `int`; tokens with a decimal point or exponent become `float`. Overflow and underflow to zero raise `DecodingError`. For duplicate object keys, the last value wins. [Collection annotations](queries.md#collections-and-nullable-fields) leave JSON contents unchanged: `scalar(list[int])` reads `["2"]` as `['2']`, not `[2]`.
+- `Decoding(json='document')` returns `JsonDocument` for JSON values and `None` for SQL `NULL`. `scalar(JsonDocument)` alone doesn't recover the original text from a parsed value. Use `decode(numbers='decimal')` to parse fractional and exponent tokens as `Decimal`. `JsonDocument.text` holds the server's text: `jsonb` can rewrite numbers and discards whitespace and duplicate keys on storage.
 - `jsonpath` binds and returns as `str`.
 
 ## Arrays
@@ -67,14 +70,16 @@ from gres import Array, Decoding
 sql = 'SELECT $1::integer[]'
 print(await db.fetch_one(sql, ([11, None],), row=tuple))  # ([11, None],)
 source = Array([11, None], lower_bounds=(0,))
-(value,) = await db.fetch_one(sql, (source,), row=tuple, decoding=Decoding(arrays='exact'))
+(value,) = await db.fetch_one(
+    sql, (source,), row=tuple, decoding=Decoding(arrays='exact')
+)
 print(value.lower_bounds)  # (0,)
 ```
 
 - For multiple dimensions, use rectangular nested lists (up to six axes). `None` marks a SQL `NULL` element, not a null subarray. Any zero-length dimension becomes an empty array with no axes. The same shape rules apply to literals and row-based COPY.
 - Use lists for axes if tuples are valid elements, such as tuples representing composites or `tid`. Wrap list-valued JSON elements in `Json`, or use flat elements with explicit `dimensions=` on `Array`.
-- An outer object such as a NumPy array can bind through `tolist()`. For other iterables, use `Array` or convert to a list. Preserve order explicitly when it matters.
-- The default decoding returns nested lists and rejects non-1 lower bounds. `Array.to_list()` deliberately discards lower bounds.
+- NumPy arrays and other top-level objects with `tolist()` bind directly. For other iterables, use `Array` or convert to a list in the desired order.
+- List decoding rejects lower bounds other than 1. `Array.to_list()` discards lower bounds.
 - For arrays containing `None`, bind a parameter instead of using `Literal` when `array_nulls=off`.
 - Enum elements use labels and domain elements use their base type. Elements without a native codec return `PgValue`; to bind them, use one format per array (binary for `copy_from_rows`). PostGIS array elements can each have their own SRID; use `Decoding(geometry='exact')` for EWKB.
 
@@ -93,10 +98,14 @@ class Phase(enum.Enum):
 
 async def main() -> None:
     phase = EnumBinding(
-        Identifier('pg_temp', 'phase'), Phase, labels={Phase.NEW: 'new', Phase.DONE: 'done'}
+        Identifier('pg_temp', 'phase'),
+        Phase,
+        labels={Phase.NEW: 'new', Phase.DONE: 'done'},
     )
     async with Connection() as db:
-        await db.execute("CREATE TYPE pg_temp.phase AS ENUM ('new', 'done')")
+        await db.execute(
+            "CREATE TYPE pg_temp.phase AS ENUM ('new', 'done')"
+        )
         label = await db.fetch_one(
             "SELECT 'done'::pg_temp.phase", row=scalar()
         )
@@ -117,18 +126,17 @@ asyncio.run(main())
 - Named composites return `dict`s unless you request a matching dataclass or register a binding. `CompositeBinding(Identifier('app', 'line_item'), Item, fields={'label': 'title'})` maps SQL attribute `label` to Python keyword or attribute `title`; pass `encode=` returning `{sql_attr: value}` to customize encoding. Explicit bindings take precedence over automatic construction.
 - A `NULL` composite returns `None`, distinct from a composite whose fields are all `NULL`. Domains over composites preserve the composite layout, including in arrays.
 - Pass bindings to `Connection(adapters=...)` or `Pool(adapters=...)`. Per-call `adapters=` replaces that set (`adapters=()` disables bindings for one call).
-- Binding identifiers have two exact name parts; `search_path` does not select a schema for them. `Identifier('pg_temp', name)` matches a type in that connection’s own temporary schema. With a session-mode pool, create and use the type on the same connection lease; returning the connection clears temporary types. Behind a [transaction pooler](pools.md#pgbouncer-transaction-pooling), a lease alone does not pin a backend.
+- Bindings match schema and type names exactly, independent of `search_path`. `Identifier('pg_temp', name)` matches the connection's temporary schema. In a session-mode pool, create and use temporary types on the same lease: returning the connection clears them. Behind a [transaction pooler](pools.md#pgbouncer-transaction-pooling), a lease alone does not pin a backend.
 - Composite SQL constants work via `Literal(value, type=Identifier('app', 'line_item'))` when all fields have text encoders.
 
 ### Round-trip nested dataclasses
 
-When a parameter has a known named composite type, bind a dataclass instance directly. To read one composite column, use `scalar(YourClass)` or annotate its field in a typed row. Match Python constructor keywords to SQL attribute names; order does not matter. Gres follows the PostgreSQL types of nested attributes, so it does not treat a JSON object as a composite.
+Bind a dataclass directly to a named composite parameter. Constructor keywords must match SQL attribute names, in any order. Gres uses the SQL type of each nested attribute to distinguish composites from JSON objects. To read a composite column, use `scalar(YourClass)` or annotate its field in a typed row.
 
 ```python
-# Partial: db is an open connection.
+import asyncio
 from dataclasses import dataclass
-
-from gres import scalar
+from gres import Connection, scalar
 
 
 @dataclass(frozen=True)
@@ -143,17 +151,32 @@ class Order:
     line: Line | None
 
 
-await db.execute('''
-    CREATE TYPE pg_temp.line_data AS (label text, quantity integer);
-    CREATE TYPE pg_temp.order_data AS (line pg_temp.line_data, reference text)
-''')
-order = Order('A1', Line('tea', 5))
-assert await db.fetch_one(
-    'SELECT $1::pg_temp.order_data', (order,), row=scalar(Order)
-) == order
+async def main() -> None:
+    async with Connection() as db:
+        await db.execute('''
+            CREATE TYPE pg_temp.line_data AS (label text, quantity integer);
+            CREATE TYPE pg_temp.order_data AS (
+                line pg_temp.line_data, reference text
+            )
+        ''')
+        order = Order('A1', Line('tea', 5))
+        assert await db.fetch_one(
+            'SELECT $1::pg_temp.order_data', (order,), row=scalar(Order)
+        ) == order
+        orders = await db.fetch_one(
+            'SELECT $1::pg_temp.order_data[]',
+            ([order, None],),
+            row=scalar(list[Order | None]),
+        )
+        assert orders == [order, None]
+
+
+asyncio.run(main())
 ```
 
-Use `row=Order` instead of `scalar(Order)` when the query returns separate `line` and `reference` columns. Nested dataclass fields use the same [column conversion rules](queries.md#column-conversions) as the outer row. For an array of named composites, annotate `list[Order | None]` with ordinary array decoding or `Array[Order | None]` with `Decoding(arrays='exact')` to retain dimensions and lower bounds. The element's `| None` admits NULL elements, independently of whether the array column itself admits NULL.
+Use `row=Order` for separate `line` and `reference` columns. The attributes of a named composite follow the same [column conversion rules](queries.md#column-conversions) as the outer row, even inside a PostgreSQL array. A JSON array of objects has no SQL attributes, so Gres doesn't construct `Order` instances from it.
+
+Use `Array[Order | None]` with `Decoding(arrays='exact')` to retain dimensions and lower bounds. When decoding records as dataclasses, the inner `| None` is required to accept null elements. To accept a null column, put `| None` outside the collection type.
 
 ## Dates, times, and intervals
 
@@ -171,7 +194,8 @@ Use `row=Order` instead of `scalar(Order)` when the query returns separate `line
 from gres import Decoding, Infinity
 
 row = await db.fetch_one(
-    "SELECT 'infinity'::timestamptz AS until, '4713-01-01 BC'::date AS origin",
+    "SELECT 'infinity'::timestamptz AS until, "
+    "'4713-01-01 BC'::date AS origin",
     decoding=Decoding(temporal='exact'),
 )
 assert row['until'] is Infinity.POSITIVE
@@ -185,7 +209,7 @@ print(row['origin'])  # PgDate(-4712, 1, 1)
 
 ## Ranges and multiranges
 
-- `Range(lower, upper, bounds='[)')` binds to range columns or explicitly cast parameters. PostgreSQL canonicalizes discrete subtypes (`Range(1, 3, bounds='[]')` -> `Range(1, 4)` for `int4range`); Gres never reorders endpoints or merges `MultiRange` entries.
+- Bind `Range(lower, upper, bounds='[)')` to a range column or explicitly cast the parameter. PostgreSQL canonicalizes discrete ranges: for `int4range`, `Range(1, 3, bounds='[]')` becomes `Range(1, 4)`. Gres does not reorder endpoints or merge `MultiRange` entries.
 - `Range.empty()`, `Range()` (unbounded), and `None` (SQL `NULL`) are distinct; inside a `Range`, `None` marks an unbounded endpoint. `MultiRange` preserves element order and distinguishes empty from `NULL`.
 
 ## Network addresses and bit strings
@@ -206,14 +230,14 @@ PostgreSQL's built-in 2D types (`point`, `line`, `lseg`, `box`, `path`, `polygon
 
 - Every geometric value is immutable and hashable, matches positionally (`case PgCircle(PgPoint(x, y), radius):`, `case PgPath(points, closed=True):`), and supports `copy.replace()`, which applies the constructor's checks again.
 - Values whose fields share a type unpack in that order: `x, y = point`, `a, b, c = line`, `start, end = segment`, `lower, upper = box`. A circle mixes a point and a radius, so read `.center` and `.radius` or match it.
-- `PgPath` and `PgPolygon` are sequences of `PgPoint`; a slice is a `tuple` of points, because part of a closed path is not closed and a run of vertices is not a polygon. Only a `PgPoint` is found by `in`, `count()` and `index()`.
+- `PgPath` and `PgPolygon` are sequences of `PgPoint`. Slicing returns a tuple of points. `in`, `count()`, and `index()` match only `PgPoint` values.
 - `PgBox` orders each axis independently (with `NaN` above finite ordinates). `PgPath` stays open unless `closed=True` even when endpoints repeat; paths and polygons require at least one point. `PgCircle` rejects negative radii; `PgLine` rejects `abs(a) <= 1e-6 and abs(b) <= 1e-6`.
 
 ## Extension types
 
 ### hstore
 
-- Recognized by catalog identity in any schema. Binds `Mapping[str, str | None]` and decodes to `dict[str, str | None]`. Absent keys, `None` values, and `'NULL'` strings remain distinct; `{}` and SQL `NULL` remain distinct.
+Gres recognizes `hstore` by catalog identity in any schema. It accepts `Mapping[str, str | None]` and returns `dict[str, str | None]`. A missing key differs from a key containing `None` or the string `'NULL'`. An empty mapping differs from SQL `NULL`.
 
 ### pgvector
 
@@ -275,11 +299,13 @@ SQL `NULL` bypasses all adapter/codec callbacks. Arrow output uses its schema, n
 
 ## Refresh type metadata after a migration
 
-Gres caches custom type catalog metadata per session and refreshes automatically after DDL executed on that same session.
+Gres caches custom type metadata per session. DDL issued directly on that session triggers an automatic refresh.
 
-After an external migration **commits** (or after DDL hidden inside a function like `SELECT migrate()`), call `pool.invalidate_types()` on each worker's event loop (or `db.invalidate_types()` on a `Connection`). The call is synchronous, sends no SQL, does not interrupt active queries, and marks idle and checked-out connections in that pool to refresh on their next dependent operation (also dropping stale automatic statement signatures on session-affine connections; see [PgBouncer transaction pooling](pools.md#pgbouncer-transaction-pooling) for tracked proxies).
+After an external migration **commits**, call `pool.invalidate_types()` on each worker's event loop or `db.invalidate_types()` on a standalone connection. Do the same for DDL inside a function such as `SELECT migrate()`.
 
-- Gres detects `SET` commands, including `SET ROLE`, and parameter changes PostgreSQL reports, such as `search_path` on PostgreSQL 18 and later. Use `SET ROLE` to switch roles, or call `invalidate_types()` after switching roles with `set_config()`: Gres does not detect that role switch. Also invalidate after a function changes `search_path` on a server that does not report it (for example, PostgreSQL 17).
+Invalidation is synchronous. It sends no SQL and leaves active queries running. Idle and checked-out connections refresh on their next operation that needs the metadata. Session-affine connections also drop stale automatic statement signatures. For tracked proxies, see [PgBouncer transaction pooling](pools.md#pgbouncer-transaction-pooling).
+
+- Gres detects `SET` commands (including `SET ROLE`) and changes PostgreSQL reports, such as `search_path` on PostgreSQL 18 and later. Invalidate manually if `set_config()` changes the role or a function changes `search_path` on a server that does not report it (such as PostgreSQL 17).
 - Invalidation does not alter an active transaction snapshot, explicit `PreparedStatement` handles, or already-returned values. If invalidation races with encoding a modified composite, Gres raises `QueryShapeError` (`dispatch_state == 'not_sent'`).
 
 ## Arrow column types

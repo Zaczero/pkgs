@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import (
     Any,
     Generic,
-    Literal,
     Self,
     SupportsIndex,
-    TypeAlias,
-    TypeVar,
     overload,
 )
 
-_T_co = TypeVar('_T_co', covariant=True)
+from gres._types import RangeBounds  # ruff: ignore[typing-only-first-party-import] - get_type_hints(Range)
+
+if sys.version_info >= (3, 13):
+    from typing import TypeVar
+else:
+    from typing_extensions import TypeVar
+
+_T_co = TypeVar('_T_co', covariant=True, default=object)
 _T = TypeVar('_T')
-_Bounds: TypeAlias = Literal['()', '(]', '[)', '[]']
 _KEEP: Any = object()
 """Marks a `__replace__` argument as omitted; `None` is a meaningful unbounded endpoint."""
 
@@ -29,7 +33,7 @@ class Range(Generic[_T_co]):
     __match_args__ = ('lower', 'upper')
     lower: _T_co | None
     upper: _T_co | None
-    bounds: _Bounds
+    bounds: RangeBounds
     is_empty: bool
 
     def __init__(
@@ -37,7 +41,7 @@ class Range(Generic[_T_co]):
         lower: _T_co | None = None,
         upper: _T_co | None = None,
         *,
-        bounds: _Bounds = '[)',
+        bounds: RangeBounds = '[)',
     ) -> None:
         if bounds not in ('()', '(]', '[)', '[]'):
             raise ValueError("bounds must be '()', '(]', '[)', or '[]'")
@@ -68,7 +72,7 @@ class Range(Generic[_T_co]):
         *,
         lower: _T | None = _KEEP,
         upper: _T | None = _KEEP,
-        bounds: _Bounds = _KEEP,
+        bounds: RangeBounds = _KEEP,
     ) -> Range[_T]:
         """Return a copy with new endpoints or bounds, normalized as the constructor does.
 

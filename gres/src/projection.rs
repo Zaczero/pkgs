@@ -3,7 +3,8 @@ mod checks;
 
 use std::sync::Arc;
 
-pub(crate) use checks::{RowChecks, ValueCheck};
+use checks::Direct;
+pub(crate) use checks::{Column, ColumnSpec, RowChecks, column_constructor};
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::exceptions::{PyStopIteration, PyValueError};
 use pyo3::prelude::*;
@@ -11,6 +12,7 @@ use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 use crate::columnar::eager::{Compact, Finished, Page as TypedPage};
 use crate::failure::Failure;
+use crate::json::JsonDecoder;
 use crate::query::{Description, Signature};
 use crate::rows::{Codec, Layout, Value};
 
@@ -390,15 +392,26 @@ impl Projection {
 /// Cell storage produces the driver's ordinary Python value. Adapter invocation and error
 /// attribution are shared regardless of where the wire value was stored.
 trait ProjectCell {
-    fn numeric_text(&self) -> Option<&str> {
-        None
-    }
+    fn text(&self) -> Option<&str>;
+    fn direct<'py>(&self, py: Python<'py>, target: Direct) -> Option<PyResult<Bound<'py, PyAny>>>;
     fn project_cell(self, py: Python<'_>, exact: bool) -> PyResult<Option<Bound<'_, PyAny>>>;
 }
 impl ProjectCell for Option<Value> {
-    fn numeric_text(&self) -> Option<&str> {
+    fn text(&self) -> Option<&str> {
         match self {
-            Some(Value::Decimal(d)) => Some(&d.0),
+            Some(Value::Text(text)) => Some(text),
+            _ => None,
+        }
+    }
+    fn direct<'py>(&self, py: Python<'py>, target: Direct) -> Option<PyResult<Bound<'py, PyAny>>> {
+        match self {
+            Some(Value::Text(s)) => target.text(py, s),
+            Some(Value::Bytes(b)) => target.bytes(py, b),
+            Some(Value::Decimal(d)) => target.numeric(py, &d.0),
+            Some(Value::Int(n)) => target.integer(py, *n),
+            Some(Value::UInt(n)) => target.integer(py, i64::try_from(*n).ok()?),
+            Some(Value::Bool(b)) => target.boolean(py, *b),
+            Some(Value::Float(n)) => target.float(py, *n),
             _ => None,
         }
     }
@@ -407,6 +420,30 @@ impl ProjectCell for Option<Value> {
     }
 }
 impl ProjectCell for (&Finished, usize) {
+    fn text(&self) -> Option<&str> {
+        let Finished::Text(column) = self.0 else {
+            return None;
+        };
+        (!self.0.is_null(self.1)).then(|| column.value(self.1))
+    }
+    fn direct<'py>(&self, py: Python<'py>, target: Direct) -> Option<PyResult<Bound<'py, PyAny>>> {
+        let (column, row) = *self;
+        if column.is_null(row) {
+            return None;
+        }
+        match column {
+            Finished::Text(c) => target.text(py, c.value(row)),
+            Finished::Int2(c) => target.integer(py, c.value(row).into()),
+            Finished::Int4(c) => target.integer(py, c.value(row).into()),
+            Finished::Int8(c) => target.integer(py, c.value(row)),
+            Finished::U32(c) => target.integer(py, c.value(row).into()),
+            Finished::U64(c) => target.integer(py, i64::try_from(c.value(row)).ok()?),
+            Finished::Bool(c) => target.boolean(py, c.value(row)),
+            Finished::Float4(c) => target.float(py, c.value(row).into()),
+            Finished::Float8(c) => target.float(py, c.value(row)),
+            Finished::Bytes(c) => target.bytes(py, c.value(row)),
+        }
+    }
     fn project_cell(self, py: Python<'_>, _exact: bool) -> PyResult<Option<Bound<'_, PyAny>>> {
         self.0.value(py, self.1)
     }
@@ -421,17 +458,34 @@ impl<'py, V: ProjectCell> IntoPyObject<'py> for Cell<'_, V> {
     type Output = Bound<'py, PyAny>;
     type Error = PyErr;
     fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
-        let projected = self
-            .value
-            .project_cell(py, self.plan.temporal_exact)
-            .and_then(|v| match v {
-                None => Ok(py.None().into_bound(py)),
-                Some(v) => match self.plan.decoders.get(self.index).and_then(Option::as_ref) {
-                    Some(f) => f.bind(py).call1((v,)),
-                    None => Ok(v),
-                },
-            });
-        self.plan.column_result(py, self.index, projected)
+        let decoder = self.decoder();
+        self.plan
+            .column_result(py, self.index, self.decode(py, decoder))
+    }
+}
+impl<'a, V: ProjectCell> Cell<'a, V> {
+    fn decoder(&self) -> Option<&'a Py<PyAny>> {
+        self.plan.decoders.get(self.index).and_then(Option::as_ref)
+    }
+
+    fn decode<'py>(
+        self,
+        py: Python<'py>,
+        decoder: Option<&Py<PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(f) = decoder
+            && let Some(text) = self.value.text()
+            && let Ok(json) = f.bind(py).cast_exact::<JsonDecoder>()
+        {
+            return json.get().parse(py, text);
+        }
+        let Some(value) = self.value.project_cell(py, self.plan.temporal_exact)? else {
+            return Ok(py.None().into_bound(py));
+        };
+        match decoder {
+            Some(f) => f.bind(py).call1((value,)),
+            None => Ok(value),
+        }
     }
 }
 impl Projection {
@@ -537,18 +591,21 @@ impl<'py, V: ProjectCell> IntoPyObject<'py> for CheckedCell<'_, V> {
 
     fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
         let Self(cell, check) = self;
-        let (plan, index) = (cell.plan, cell.index);
         let Some(check) = check else {
             return cell.into_pyobject(py);
         };
-        if plan.decoders.get(index).is_none_or(Option::is_none)
-            && let Some(text) = cell.value.numeric_text()
-            && let Some(result) = check.numeric_float(py, text)
+        let (plan, index) = (cell.plan, cell.index);
+        let decoder = cell.decoder();
+        if decoder.is_none()
+            && let Some(target) = check.direct()
+            && let Some(result) = cell.value.direct(py, target)
         {
             return plan.column_result(py, index, result);
         }
-        let value = cell.into_pyobject(py)?;
-        plan.column_result(py, index, check.apply(value))
+        let result = cell
+            .decode(py, decoder)
+            .and_then(|value| check.apply(value));
+        plan.column_result(py, index, result)
     }
 }
 

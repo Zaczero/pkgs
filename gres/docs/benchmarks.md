@@ -10,14 +10,14 @@ hide:
 
 ## Measurement method {#measurement-method}
 
-Each block runs the drivers in fresh processes. Every round uses all six driver
-orders. Each process warms up once, then times three batches. Batch results show
-the median of the block medians; individual-read latency is measured separately.
+Each round covers all six driver orders. Each block starts fresh processes.
+Each process warms up once and times three batches. Batch results show
+the median of the block medians. We measure individual-read latency separately.
 Setup and correctness checks are outside the timer. Ratios divide peer time by
 Gres time within a block; intervals apply to individual comparisons.
 
-The eight clients share the same CPU allocation as the one-process run. See
-[Test environment](#environment) for the recorded placement. Each eight-process
+Eight clients share the CPU allocation of the one-process run. See
+[Test environment](#environment) for CPU placement. Each eight-process
 block includes 24 batch timings per driver. The results are per-batch times
 under contention, not aggregate throughput.
 
@@ -31,8 +31,7 @@ under contention, not aggregate throughput.
 
 ### Data and reproduction
 
-Run the [Gres benchmark harness](https://github.com/Zaczero/pkgs/tree/main/gres/bench)
-against a disposable local PostgreSQL database. Follow its setup to install the
-measurement wheels and configure the database socket, then run `benchmark.py
-collect` and `benchmark.py report` from the repository root as shown there.
-The harness also gives the commands for the PgBouncer and eight-process runs.
+Use a disposable local PostgreSQL database. The [Gres benchmark harness](https://github.com/Zaczero/pkgs/tree/main/gres/bench)
+documents the measurement wheels, socket configuration, and commands for
+PgBouncer and eight-process runs. From the repository root, run
+`benchmark.py collect` followed by `benchmark.py report`.

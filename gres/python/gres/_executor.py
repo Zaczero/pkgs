@@ -6,7 +6,6 @@ from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
     AsyncIterator,
-    Callable,
     Iterable,
     Mapping,
     Sequence,
@@ -21,12 +20,12 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Literal,
-    Protocol,
     overload,
 )
 
+import gres
 from gres import errors
-from gres._adapters import Binding, ColumnBindings
+from gres._adapters import ColumnAdapters, TypeBinding
 from gres._arrow import ArrowStream, Prefetched
 from gres._arrow_schema import (
     GeoArrowDefaults,
@@ -36,13 +35,14 @@ from gres._arrow_schema import (
     spatial_columns,
 )
 from gres._batch import run_batch
+from gres._buffer import Buffer
 from gres._command import BatchResult, Command
-from gres._copy import _Buffer, transfer
+from gres._copy import transfer
 from gres._copy_arrow import copy_from_arrow
 from gres._copy_rows import copy_from_rows
 from gres._deadline import INHERIT, InheritType, duration, expires_after, remaining
 from gres._decoding import Decoding
-from gres._identifier import Identifier
+from gres._identifier import Identifier, column_names
 from gres._lib import (
     ArrowPortal,
     CopyOutput,
@@ -55,13 +55,21 @@ from gres._lib import (
     SessionHandle,
 )
 from gres._prepared import prepare_query
-from gres._query import Bindings, Query, Source, compile_copy, compile_query
+from gres._query import Query, QueryParams, SQLSource, compile_copy, compile_query
 from gres._resource import SessionResource
 from gres._rows import RowTarget, _Scalar, row_target
 from gres._stream import Rows, fetch_count, open_stream
 from gres._type_plan import TypePlan
+from gres._types import ArrowGeometryMode, IsolationLevel, TemporalMode
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    if sys.version_info >= (3, 15):
+        from typing import TypeForm
+    else:
+        from typing_extensions import TypeForm
+
     from arro3.core import Table
     from arro3.core.types import (
         ArrowArrayExportable,
@@ -69,26 +77,25 @@ if TYPE_CHECKING:
         ArrowStreamExportable,
     )
 
+    from gres._adapters import Transform
     from gres._connection import Connection
+    from gres._rows import DictRow, NamedRow, TupleRow
     from gres._telemetry import Observation, Telemetry
-    from gres._transaction import Transaction, _Scope
+    from gres._transaction import Transaction
 
 if sys.version_info >= (3, 13):
-    from typing import TypeVar, TypeVarTuple, Unpack
+    from typing import TypeVar
 else:
-    from typing_extensions import TypeVar, TypeVarTuple, Unpack
+    from typing_extensions import TypeVar
 
-_Ts = TypeVarTuple('_Ts', default=Unpack[tuple[object, ...]])
 _T = TypeVar('_T', default=object)
 
-
-class _NamedRow(Protocol):
-    """A `NamedTuple` row class. Matched before plain tuples so its own type is preserved."""
-
-    def _asdict(self) -> dict[str, Any]: ...
-
-
-_N = TypeVar('_N', bound=_NamedRow)
+# Match named tuples first. TypeForm preserves the arity of tuple[T] and
+# the keys of a TypedDict that a generic constructor can erase. For other
+# factories prefer the return type of the call (including custom __new__)
+# before matching non-callable aliases and Annotated.
+_N = TypeVar('_N', bound='NamedRow')
+_R = TypeVar('_R', bound=tuple[object, ...] | Mapping[str, object])
 
 
 _NO_OBSERVATION = nullcontext()
@@ -100,33 +107,26 @@ _FETCH_OPERATION = {
 }
 
 
-IsolationLevel = Literal[
-    'read_uncommitted', 'read_committed', 'repeatable_read', 'serializable'
-]
-"""Transaction isolation levels accepted by `transaction(isolation=...)`."""
-
-
 class Executor(SessionResource):
-    """SQL execution interface shared by pools, connections, and transactions.
+    """Common interface for queries on a `Pool`, `Connection` or `Transaction`.
 
-    Type a query helper's parameter as `Executor` so callers can pass a pool,
-    connection, or transaction. Do not construct `Executor` directly.
+    Pass [`SQLSource`][gres.SQLSource] or a [`Query`][gres.Query]. Bind
+    `$1`, `$2`, … with a sequence and `$name` with a mapping.
+    Templates and helpers such as `insert()` capture their values. For direct
+    calls, omit `params` or pass `None`.
 
-    Positional parameters use `$1`, `$2`, ... and named parameters use `$name`
-    with a mapping. Common keyword options across query methods:
+    Query options:
 
-    - `row`: Result shape — `dict` (default), `tuple`, a typed `tuple[...]` /
-      `TypedDict` / `NamedTuple` / dataclass, `scalar(...)`, or a callable.
-    - `prepare`: Override automatic statement preparation (`True` / `False`);
+    - `row`: `dict` by default, `tuple[...]` by position, or a dataclass,
+      `NamedTuple` or `TypedDict` by name. For one column per row, use
+      [`scalar(T)`][gres.scalar]. Other row factories receive `**columns`.
+    - `prepare`: Enable or disable automatic preparation for this statement.
       `None` uses the connection's `auto_prepare` setting.
-    - `decoding`: Per-call `Decoding` overrides; unspecified fields inherit the
-      connection policy.
-    - `adapters`: Sequence of `EnumBinding`, `CompositeBinding`, `Adapter`, or
-      `Codec` overrides replacing the connection's adapters for this call.
-    - `column_adapters`: Mapping of result column name or zero-based index to a
-      decoding binding for this call.
-    - `timeout`: Monotonic budget in seconds. `INHERIT` (default) uses the
-      connection or pool `operation_timeout`; `None` disables the deadline.
+    - `decoding`: Override individual fields of the connection's `Decoding` policy.
+    - `adapters`: Replace the connection's [type bindings][gres.TypeBinding] for this call.
+    - `column_adapters`: Select a decoder by result column name or zero-based index.
+    - `timeout`: Seconds for the operation. `INHERIT` uses the connection or
+      pool's `operation_timeout`; `None` disables the operation deadline.
     """
 
     _signals: 'Telemetry | None' = None
@@ -134,7 +134,7 @@ class Executor(SessionResource):
     def _observe(
         self,
         name: str,
-        sql: Source | Query | None = None,
+        sql: SQLSource | Query | None = None,
         *,
         parameterized: bool = False,
     ) -> AbstractContextManager['Observation | None']:
@@ -150,7 +150,7 @@ class Executor(SessionResource):
         raise NotImplementedError
 
     @property
-    def _active_scope(self) -> '_Scope | None':
+    def _active_scope(self) -> 'Transaction | None':
         """The open transaction that a transaction entered on this handle nests in."""
         return None
 
@@ -177,11 +177,11 @@ class Executor(SessionResource):
 
     async def execute(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        adapters: Sequence[Binding] | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> Command:
         """Execute trusted SQL and discard result rows; return the last command."""
@@ -230,42 +230,40 @@ class Executor(SessionResource):
         read_only: bool | None = None,
         deferrable: bool | None = None,
         timeout: float | None = None,
-    ) -> 'Transaction':
-        """Create a transaction context; `BEGIN` runs on entry, not construction.
+    ) -> 'gres.Transaction':
+        """Start a transaction on context entry. A pool checks out a session for the block.
 
-        Entered on a connection or transaction that already has a transaction open,
-        this creates a savepoint of the innermost open transaction: it can roll back
-        alone and commits with the enclosing transaction. A savepoint keeps the
-        enclosing isolation level and access mode, so passing `isolation`,
-        `read_only`, or `deferrable` raises `ConfigurationError`.
+        On a session with an active transaction, the block creates a savepoint.
+        It can roll back independently but commits with the outer transaction.
+        Passing `isolation`, `read_only` or `deferrable` to a savepoint raises
+        `ConfigurationError`.
 
-        `timeout` sets a monotonic deadline in seconds for the whole transaction;
-        `None` (default) sets no transaction deadline and does not inherit
-        `operation_timeout`. A savepoint's `timeout` can only shorten the enclosing
-        deadline. A pool's transaction checks out its own session.
+        `timeout` covers the whole block in seconds. The default (`None`) sets
+        no transaction deadline, regardless of `operation_timeout`. A savepoint
+        can shorten the outer deadline but can't extend it.
         """
-        from gres._transaction import Transaction
-
-        return Transaction(
+        return gres.Transaction(
             self, isolation, read_only, deferrable, duration(timeout, 'timeout')
         )
 
     async def execute_many(
         self,
-        sql: Source | Query,
-        parameter_sets: Iterable[Bindings] | AsyncIterable[Bindings],
+        sql: SQLSource | Query,
+        parameter_sets: Iterable[QueryParams] | AsyncIterable[QueryParams],
         *,
         prepare: bool | None = None,
-        adapters: Sequence[Binding] | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> BatchResult:
-        """Run one statement once per parameter set, discarding any rows.
+        """Execute a statement for each parameter set and discard any returned rows.
 
-        The batch is atomic. Outside a transaction it runs in its own transaction, which
-        commits only if every execution succeeds. Inside a transaction it runs in that
-        transaction; a failure after the first execution was sent leaves the transaction
-        to be rolled back. Lazy producers advance only after the previous execution is
-        acknowledged. `prepare` overrides automatic statement preparation for this batch.
+        Each parameter set is a mapping or positional sequence. For one
+        execution with one positional value, use `[(value,)]`.
+
+        A standalone batch commits as a unit. In an existing transaction, a
+        failure after the first execution was sent requires a rollback. For an
+        iterator or async iterator, Gres waits for each execution to finish
+        before requesting the next parameter set.
         """
         with self._observe('execute_many', sql) as observation:
             expires = self._operation_deadline(timeout)
@@ -285,65 +283,76 @@ class Executor(SessionResource):
         table: str | Identifier,
         source: 'ArrowStreamExportable | ArrowArrayExportable | Iterable[ArrowArrayExportable] | AsyncIterable[ArrowArrayExportable]',
         *,
-        columns: Sequence[str] | None = None,
+        columns: list[str] | tuple[str, ...] | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> Command:
-        """Write Arrow columns into a table with binary COPY; a standalone call commits its own transaction.
+        """Load Arrow batches with binary COPY. A standalone call commits before returning.
 
-        The source is a record batch, a table or reader exporting an Arrow C stream, an
-        iterable of record batches such as a list, or an async iterable of record batches
-        such as an open `stream_arrow` result. A synchronous iterable is consumed on a
-        worker thread, one batch at a time. Keep each batch's buffers unchanged until
-        Gres requests the next batch or the transfer ends.
+        Pass a record batch, an Arrow C stream provider, or a sync or async
+        iterable of batches. Gres reads synchronous iterables on a worker thread.
+        Keep each batch's buffers unchanged until Gres requests the next batch
+        or the transfer ends.
 
-        Each source field fills the table column of the same name. `columns` selects
-        which fields to write; by default every field of the source is written. An
-        empty source that advertises no schema writes nothing and reports `COPY 0`.
+        Each source field fills the table column of the same name. Pass `columns`
+        as a list or tuple of names to select fields; by default every field is written.
+        Without explicit `columns`, an empty source with no schema reports `COPY 0`.
         """
         with self._observe('copy_from_arrow', 'COPY'):
             expires = self._operation_deadline(timeout)
+            selected = None if columns is None else column_names(columns)
             async with self._borrow(expires) as actor:
-                return await copy_from_arrow(
-                    actor, table, source, columns, remaining(expires)
-                )
+                return await copy_from_arrow(actor, table, source, selected, expires)
 
     async def copy_from_rows(
         self,
         table: str | Identifier,
         rows: Iterable[object] | AsyncIterable[object],
         *,
-        columns: Sequence[str],
-        adapters: Sequence[Binding] | None = None,
+        columns: list[str] | tuple[str, ...],
+        adapters: Sequence[TypeBinding] | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> Command:
-        """Stream rows into the selected columns with binary COPY; a standalone call commits its own transaction.
+        """Load rows with binary COPY. A standalone call commits before returning.
 
-        A tuple, list or other sequence supplies values by position, and a mapping by key.
-        Any other record, such as a NamedTuple, dataclass, attrs class, pydantic model or
-        msgspec struct, supplies them by attribute name, so its field order does not matter.
+        Pass `columns` as a list or tuple of names. Gres reads sequences in that
+        order, mappings by key, and named records such as `NamedTuple` and
+        dataclass instances by attribute name. Use `[(value,)]` for one row
+        with a single field.
+
+        When copying from another connection's [`stream`][gres.Executor.stream],
+        pass `decoding=Decoding(json='document', arrays='exact')` to the reader
+        to preserve JSON documents and array bounds. `None` writes SQL NULL.
         """
         with self._observe('copy_from_rows', 'COPY'):
             expires = self._operation_deadline(timeout)
+            selected = column_names(columns)
             async with self._borrow(expires) as actor:
                 return await copy_from_rows(
                     actor,
                     table,
                     rows,
-                    columns,
+                    selected,
                     remaining(expires),
                     actor._connection._adapters.select(adapters),
                 )
 
     async def copy_in(
         self,
-        sql: Source | Query,
-        chunks: Iterable[_Buffer] | AsyncIterable[_Buffer],
+        sql: SQLSource | Query,
+        chunks: Iterable[Buffer] | AsyncIterable[Buffer],
         *,
-        params: Bindings | None = None,
-        adapters: Sequence[Binding] | None = None,
+        params: QueryParams | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> Command:
-        """Feed buffers to one COPY FROM STDIN statement. The producer starts only after the server requests data."""
+        """Feed raw buffers to one COPY FROM STDIN statement.
+
+        Pass `[data]` for a single buffer or use another connection's
+        [`copy_out`][gres.Executor.copy_out] stream with a matching COPY format.
+        Chunks may split rows. The producer starts only after the server requests data.
+        For Python records use [`copy_from_rows`][gres.Executor.copy_from_rows];
+        for Arrow batches use [`copy_from_arrow`][gres.Executor.copy_from_arrow].
+        """
         with self._observe('copy_in', sql):
             if isinstance(chunks, (bytes, bytearray, memoryview)):
                 error = errors.EncodingError(
@@ -363,10 +372,10 @@ class Executor(SessionResource):
     @asynccontextmanager
     async def copy_out(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
-        adapters: Sequence[Binding] | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> AsyncGenerator[AsyncIterator[bytes], None]:
         """Stream raw bytes from one COPY TO STDOUT statement within an async context.
@@ -392,80 +401,111 @@ class Executor(SessionResource):
     @overload
     async def fetch_all(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
+        row: 'DictRow[str]' = ...,
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
     ) -> list[dict[str, object]]: ...
     @overload
     async def fetch_all(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: type[_N],
+        row: '_Scalar[_T]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
+        timeout: float | InheritType | None = ...,
+    ) -> list[_T]: ...
+    @overload
+    async def fetch_all(
+        self,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
+        *,
+        prepare: bool | None = None,
+        row: 'type[_N]',
+        decoding: Decoding | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
     ) -> list[_N]: ...
     @overload
     async def fetch_all(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: type[tuple[*_Ts]],
+        row: 'TupleRow',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
-    ) -> list[tuple[*_Ts]]: ...
+    ) -> list[tuple[object, ...]]: ...
     @overload
     async def fetch_all(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: type[dict[str, _T]],
+        row: 'TypeForm[_R]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
-    ) -> list[dict[str, _T]]: ...
+    ) -> list[_R]: ...
     @overload
     async def fetch_all(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: _Scalar[_T] | Callable[..., _T],
+        row: 'Callable[..., _T]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
+        timeout: float | InheritType | None = ...,
+    ) -> list[_T]: ...
+    @overload
+    async def fetch_all(
+        self,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
+        *,
+        prepare: bool | None = None,
+        row: 'TypeForm[_T]',
+        decoding: Decoding | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
     ) -> list[_T]: ...
     async def fetch_all(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
         row: Any = dict,
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> list[Any]:
-        """Return every row in server order."""
+        """Return every row in server order.
+
+        Rows default to dictionaries. Use `row=Station` for a named model,
+        `row=tuple[int, str]` by position, or `row=scalar(int)` for a single column.
+        """
         return await self._fetch(
             sql,
             params,
@@ -481,80 +521,112 @@ class Executor(SessionResource):
     @overload
     async def fetch_one(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
+        row: 'DictRow[str]' = ...,
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
     ) -> dict[str, object]: ...
     @overload
     async def fetch_one(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: type[_N],
+        row: '_Scalar[_T]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
+        timeout: float | InheritType | None = ...,
+    ) -> _T: ...
+    @overload
+    async def fetch_one(
+        self,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
+        *,
+        prepare: bool | None = None,
+        row: 'type[_N]',
+        decoding: Decoding | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
     ) -> _N: ...
     @overload
     async def fetch_one(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: type[tuple[*_Ts]],
+        row: 'TupleRow',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
-    ) -> tuple[*_Ts]: ...
+    ) -> tuple[object, ...]: ...
     @overload
     async def fetch_one(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: type[dict[str, _T]],
+        row: 'TypeForm[_R]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
-    ) -> dict[str, _T]: ...
+    ) -> _R: ...
     @overload
     async def fetch_one(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: _Scalar[_T] | Callable[..., _T],
+        row: 'Callable[..., _T]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
+        timeout: float | InheritType | None = ...,
+    ) -> _T: ...
+    @overload
+    async def fetch_one(
+        self,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
+        *,
+        prepare: bool | None = None,
+        row: 'TypeForm[_T]',
+        decoding: Decoding | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
     ) -> _T: ...
     async def fetch_one(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
         row: Any = dict,
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> Any:
-        """Return exactly one row after command completion, or raise `CardinalityError`."""
+        """Return exactly one row. Zero or multiple rows raise `CardinalityError`.
+
+        `row` works as in [`fetch_all`][gres.Executor.fetch_all]. For a write
+        with `RETURNING`, both row construction and the row count check happen
+        after execution.
+        """
         return await self._fetch(
             sql,
             params,
@@ -570,85 +642,111 @@ class Executor(SessionResource):
     @overload
     async def fetch_optional(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
+        row: 'DictRow[str]' = ...,
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
     ) -> dict[str, object] | None: ...
     @overload
     async def fetch_optional(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: type[_N],
+        row: '_Scalar[_T]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
+        timeout: float | InheritType | None = ...,
+    ) -> _T | None: ...
+    @overload
+    async def fetch_optional(
+        self,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
+        *,
+        prepare: bool | None = None,
+        row: 'type[_N]',
+        decoding: Decoding | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
     ) -> _N | None: ...
     @overload
     async def fetch_optional(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: type[tuple[*_Ts]],
+        row: 'TupleRow',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
-    ) -> tuple[*_Ts] | None: ...
+    ) -> tuple[object, ...] | None: ...
     @overload
     async def fetch_optional(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: type[dict[str, _T]],
+        row: 'TypeForm[_R]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
-    ) -> dict[str, _T] | None: ...
+    ) -> _R | None: ...
     @overload
     async def fetch_optional(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: _Scalar[_T] | Callable[..., _T],
+        row: 'Callable[..., _T]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
+        timeout: float | InheritType | None = ...,
+    ) -> _T | None: ...
+    @overload
+    async def fetch_optional(
+        self,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
+        *,
+        prepare: bool | None = None,
+        row: 'TypeForm[_T]',
+        decoding: Decoding | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
     ) -> _T | None: ...
     async def fetch_optional(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
         row: Any = dict,
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> Any:
         """Return the only row, or `None` when the query returns no rows.
 
-        Multiple rows raise `CardinalityError`. With `row=scalar(T | None)`,
-        a row whose column decodes to `None` also returns `None`. To tell the
-        cases apart, use `fetch_one` if a row is required, or keep the value in
-        its row with e.g. `row=tuple[T | None]`.
+        Multiple rows raise `CardinalityError`. With `row=tuple[int | None]`,
+        a SQL `NULL` returns `(None,)`, distinct from a missing row. With
+        `row=scalar(int | None)`, both return `None`.
         """
         return await self._fetch(
             sql,
@@ -665,87 +763,124 @@ class Executor(SessionResource):
     @overload
     def stream(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
+        row: 'DictRow[str]' = ...,
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         fetch_size: int | None = None,
         timeout: float | InheritType | None = ...,
     ) -> AbstractAsyncContextManager[AsyncIterator[dict[str, object]]]: ...
     @overload
     def stream(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: type[_N],
+        row: '_Scalar[_T]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
+        fetch_size: int | None = None,
+        timeout: float | InheritType | None = ...,
+    ) -> AbstractAsyncContextManager[AsyncIterator[_T]]: ...
+    @overload
+    def stream(
+        self,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
+        *,
+        prepare: bool | None = None,
+        row: 'type[_N]',
+        decoding: Decoding | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         fetch_size: int | None = None,
         timeout: float | InheritType | None = ...,
     ) -> AbstractAsyncContextManager[AsyncIterator[_N]]: ...
     @overload
     def stream(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: type[tuple[*_Ts]],
+        row: 'TupleRow',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         fetch_size: int | None = None,
         timeout: float | InheritType | None = ...,
-    ) -> AbstractAsyncContextManager[AsyncIterator[tuple[*_Ts]]]: ...
+    ) -> AbstractAsyncContextManager[AsyncIterator[tuple[object, ...]]]: ...
     @overload
     def stream(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: type[dict[str, _T]],
+        row: 'TypeForm[_R]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         fetch_size: int | None = None,
         timeout: float | InheritType | None = ...,
-    ) -> AbstractAsyncContextManager[AsyncIterator[dict[str, _T]]]: ...
+    ) -> AbstractAsyncContextManager[AsyncIterator[_R]]: ...
     @overload
     def stream(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        row: _Scalar[_T] | Callable[..., _T],
+        row: 'Callable[..., _T]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
+        fetch_size: int | None = None,
+        timeout: float | InheritType | None = ...,
+    ) -> AbstractAsyncContextManager[AsyncIterator[_T]]: ...
+    @overload
+    def stream(
+        self,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
+        *,
+        prepare: bool | None = None,
+        row: 'TypeForm[_T]',
+        decoding: Decoding | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         fetch_size: int | None = None,
         timeout: float | InheritType | None = ...,
     ) -> AbstractAsyncContextManager[AsyncIterator[_T]]: ...
     @asynccontextmanager
     async def stream(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
         row: Any = dict,
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         fetch_size: int | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> AsyncGenerator[AsyncIterator[Any], None]:
-        """Iterate a query inside an async context. A positive `fetch_size` requests a resumable portal."""
+        """Iterate a query inside an async context. A positive `fetch_size` requests a resumable portal.
+
+        `row` works as in `fetch_all`: `row=scalar(int)` streams one integer per row.
+
+        To feed [`copy_from_rows`][gres.Executor.copy_from_rows] on another connection,
+        use `decoding=Decoding(json='document', arrays='exact')` when JSON values or
+        array bounds matter. By default JSON null and SQL NULL both become `None`,
+        and Python lists do not retain PostgreSQL lower bounds.
+        """
         async with self._stream_rows(
             sql,
             params,
@@ -762,14 +897,14 @@ class Executor(SessionResource):
     @asynccontextmanager
     async def _stream_rows(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
         row: Any = dict,
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         fetch_size: int | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> AsyncGenerator[tuple[Description, Rows], None]:
@@ -787,6 +922,7 @@ class Executor(SessionResource):
                     target,
                     policy,
                     check,
+                    decoders,
                     _,
                 ) = await actor._prepare_rows(
                     backend,
@@ -799,7 +935,7 @@ class Executor(SessionResource):
                     prepare=prepare,
                     observation=observation,
                 )
-                make = target.projection(row, desc, plan, policy, check)
+                make = target.projection(row, desc, plan, policy, check, decoders)
                 return await backend.stream(
                     desc, encoded, None if plan is None else plan.wire, count
                 ), (desc, make)
@@ -815,22 +951,21 @@ class Executor(SessionResource):
 
     async def fetch_arrow(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        temporal: Literal['standard', 'exact'] = 'standard',
-        geometry: Literal['geoarrow', 'exact'] = 'geoarrow',
+        temporal: TemporalMode = 'standard',
+        geometry: ArrowGeometryMode = 'geoarrow',
         schema: 'ArrowSchemaExportable | Mapping[str, ArrowSchemaExportable] | None' = None,
-        adapters: Sequence[Binding] | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> 'Table':
-        """Fetch all result rows as an owning `arro3.core.Table`.
+        """Return all rows as an `arro3.core.Table` that outlives the connection.
 
-        The table keeps the [Arrow stream][gres.Executor.stream_arrow]'s schema
-        (even for an empty result) and batch buffers without joining chunks.
-        It remains valid after the connection closes. Use `stream_arrow` to
-        process results without retaining the whole table in memory.
+        The table preserves the schema of an empty result and keeps batch
+        buffers without joining chunks. For incremental processing, use
+        [`stream_arrow`][gres.Executor.stream_arrow].
 
         An explicit `timeout` in seconds bounds the query through its final
         batch; `INHERIT` applies `operation_timeout` to startup and each read,
@@ -854,28 +989,29 @@ class Executor(SessionResource):
     @asynccontextmanager
     async def stream_arrow(
         self,
-        sql: Source | Query,
-        params: Bindings | None = None,
+        sql: SQLSource | Query,
+        params: QueryParams | None = None,
         *,
         prepare: bool | None = None,
-        temporal: Literal['standard', 'exact'] = 'standard',
-        geometry: Literal['geoarrow', 'exact'] = 'geoarrow',
+        temporal: TemporalMode = 'standard',
+        geometry: ArrowGeometryMode = 'geoarrow',
         schema: 'ArrowSchemaExportable | Mapping[str, ArrowSchemaExportable] | None' = None,
-        adapters: Sequence[Binding] | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
         fetch_size: int | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> AsyncGenerator[ArrowStream, None]:
         """Read Arrow record batches that remain valid after the stream closes.
 
-        The schema is available when you enter the context. PostGIS columns
-        arrive as GeoArrow: a column declared with one geometry kind uses
-        that kind's native layout, any other column `geoarrow.wkb`. For columns
-        without a declared SRID, Gres uses the first non-NULL value seen during
-        read-ahead. Once batches total 64 MiB or the result ends, unresolved
+        The schema is available on entry. Pass `schema` to override the whole
+        result or a mapping to override individual columns.
+
+        Top-level PostGIS columns declared as Point, LineString, Polygon or
+        their multi forms use native GeoArrow layouts. Other kinds use
+        `geoarrow.wkb`. Without a declared SRID, Gres reads ahead for the first
+        non-NULL value. At 64 MiB of batches or end of result, unresolved
         `geometry` fields have no CRS and `geography` fields use WGS 84.
-        A value in another CRS raises `DecodingError`. `geometry='exact'` keeps each
-        value's EWKB and SRID and needs neither gometry nor `spatial_ref_sys`. `schema`
-        replaces the whole result schema or, as a mapping, individual columns.
+        A different CRS later raises `DecodingError`. `geometry='exact'` keeps
+        each value's EWKB and SRID without Gometry or `spatial_ref_sys`.
         """
         with self._observe('stream_arrow', sql) as observation:
             from arro3.core import Schema
@@ -974,6 +1110,7 @@ class Executor(SessionResource):
                     result,
                     conversion,
                     None if observation is None else observation.first_result,
+                    None if reader.expires is None else reader.check_deadline,
                 )
                 try:
                     yield stream
@@ -982,13 +1119,13 @@ class Executor(SessionResource):
 
     async def _fetch(
         self,
-        sql: Source | Query,
-        params: Bindings | None,
+        sql: SQLSource | Query,
+        params: QueryParams | None,
         row: Any,
         timeout: float | InheritType | None,
         decoding: Decoding | None,
-        adapters: Sequence[Binding] | None,
-        column_adapters: ColumnBindings | None,
+        adapters: Sequence[TypeBinding] | None,
+        column_adapters: ColumnAdapters | None,
         *,
         prepare: bool | None = None,
         mode: Literal['all', 'one', 'optional', 'cursor'],
@@ -1009,6 +1146,7 @@ class Executor(SessionResource):
                     target,
                     policy,
                     check,
+                    decoders,
                     completed,
                 ) = await actor._prepare_rows(
                     backend,
@@ -1024,14 +1162,14 @@ class Executor(SessionResource):
                     observation=observation,
                 )
                 if singular and completed is not None:
-                    end = actor._connection._begin_conversion(actor, backend)
+                    end = actor._connection._begin_conversion(backend)
                     result = target.project_one(
                         row, completed[1], desc, policy, mode == 'one', check
                     )
                     if end is not None:
                         actor._check_conversion_deadline(end, backend)
                     return result
-                make = target.projection(row, desc, plan, policy, check)
+                make = target.projection(row, desc, plan, policy, check, decoders)
                 wire = None if plan is None else plan.wire
                 tag, values = (
                     completed
@@ -1069,7 +1207,7 @@ class _SessionExecutor(Executor):
     def _operation(
         self, timeout: float | InheritType | None
     ) -> AbstractAsyncContextManager[tuple['_SessionExecutor', SessionHandle]]:
-        return self._connection._use(self, timeout)
+        return self._connection._use(timeout)
 
     def invalidate_types(self) -> None:
         """Discard cached type metadata for this session without interrupting an active result."""
@@ -1082,68 +1220,95 @@ class _SessionExecutor(Executor):
     @overload
     def prepare(
         self,
-        sql: Source | Query,
+        sql: SQLSource | Query,
         *,
+        row: 'DictRow[str]' = ...,
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
     ) -> AbstractAsyncContextManager[PreparedStatement[dict[str, object]]]: ...
     @overload
     def prepare(
         self,
-        sql: Source | Query,
+        sql: SQLSource | Query,
         *,
-        row: type[_N],
+        row: '_Scalar[_T]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
+        timeout: float | InheritType | None = ...,
+    ) -> AbstractAsyncContextManager[PreparedStatement[_T]]: ...
+    @overload
+    def prepare(
+        self,
+        sql: SQLSource | Query,
+        *,
+        row: 'type[_N]',
+        decoding: Decoding | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
     ) -> AbstractAsyncContextManager[PreparedStatement[_N]]: ...
     @overload
     def prepare(
         self,
-        sql: Source | Query,
+        sql: SQLSource | Query,
         *,
-        row: type[tuple[*_Ts]],
+        row: 'TupleRow',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
-    ) -> AbstractAsyncContextManager[PreparedStatement[tuple[*_Ts]]]: ...
+    ) -> AbstractAsyncContextManager[PreparedStatement[tuple[object, ...]]]: ...
     @overload
     def prepare(
         self,
-        sql: Source | Query,
+        sql: SQLSource | Query,
         *,
-        row: type[dict[str, _T]],
+        row: 'TypeForm[_R]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
-    ) -> AbstractAsyncContextManager[PreparedStatement[dict[str, _T]]]: ...
+    ) -> AbstractAsyncContextManager[PreparedStatement[_R]]: ...
     @overload
     def prepare(
         self,
-        sql: Source | Query,
+        sql: SQLSource | Query,
         *,
-        row: _Scalar[_T] | Callable[..., _T],
+        row: 'Callable[..., _T]',
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
+        timeout: float | InheritType | None = ...,
+    ) -> AbstractAsyncContextManager[PreparedStatement[_T]]: ...
+    @overload
+    def prepare(
+        self,
+        sql: SQLSource | Query,
+        *,
+        row: 'TypeForm[_T]',
+        decoding: Decoding | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = ...,
     ) -> AbstractAsyncContextManager[PreparedStatement[_T]]: ...
     def prepare(
         self,
-        sql: Source | Query,
+        sql: SQLSource | Query,
         *,
         row: Any = dict,
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] | None = None,
-        column_adapters: ColumnBindings | None = None,
+        adapters: Sequence[TypeBinding] | None = None,
+        column_adapters: ColumnAdapters | None = None,
         timeout: float | InheritType | None = INHERIT,
     ) -> AbstractAsyncContextManager[PreparedStatement[Any]]:
-        """Prepare one fixed-signature query on this held session. The context closes its server statement."""
+        """Prepare one fixed-signature query on this held session.
+
+        `row` works as in `fetch_one` and applies to all fetches. Entering the
+        context checks the declared row shape; leaving closes the server statement.
+        """
         return prepare_query(
             self, sql, row, decoding, adapters, column_adapters, timeout
         )
@@ -1151,7 +1316,7 @@ class _SessionExecutor(Executor):
     def _single(
         self, backend: SessionHandle, values: RowBatch, make: Projection, required: bool
     ) -> Any:
-        end = self._connection._begin_conversion(self, backend)
+        end = self._connection._begin_conversion(backend)
         result = values.single(make, required)
         if end is not None:
             self._check_conversion_deadline(end, backend)
@@ -1178,7 +1343,7 @@ class _SessionExecutor(Executor):
         self, backend: SessionHandle, values: RowBatch, make: Projection
     ) -> list[Any]:
         """Run user factories on the caller task after wire completion, within the operation deadline."""
-        end = self._connection._begin_conversion(self, backend)
+        end = self._connection._begin_conversion(backend)
         result: list[Any] = []
         while True:
             more = values.extend(make, result)
@@ -1192,12 +1357,12 @@ class _SessionExecutor(Executor):
     async def _prepare_rows(
         self,
         backend: SessionHandle,
-        sql: Source | Query,
-        params: Bindings | None,
+        sql: SQLSource | Query,
+        params: QueryParams | None,
         row: Any,
         decoding: Decoding | None,
-        adapters: Sequence[Binding] | None,
-        column_adapters: ColumnBindings | None,
+        adapters: Sequence[TypeBinding] | None,
+        column_adapters: ColumnAdapters | None,
         *,
         prepare: bool | None = None,
         allow_command: bool = False,
@@ -1210,6 +1375,7 @@ class _SessionExecutor(Executor):
         RowTarget,
         Decoding,
         RowChecks | None,
+        list['Transform | None'] | None,
         tuple[str, RowBatch] | None,
     ]:
         target = row_target(row)
@@ -1221,11 +1387,13 @@ class _SessionExecutor(Executor):
         policy = db._decoding._with(decoding)
         completed = None
         rules = None
+        if column_adapters is not None and len(column_adapters) == 0:
+            column_adapters = None
         if (
             fetch_singular is not None
             and not allow_command
             and not selected.by_name
-            and not column_adapters
+            and column_adapters is None
             and checks is None
         ):
             # A native fetch executes only an already accepted signature. On a
@@ -1260,7 +1428,7 @@ class _SessionExecutor(Executor):
                 db._max_value_bytes,
                 column_adapters,
             )
-            rules = target.rules(plan, policy, desc)
+            rules, decoders = target.rules(plan, policy, desc)
         else:
-            plan, values = None, bound
-        return desc, values, plan, target, policy, rules, completed
+            plan, values, decoders = None, bound, None
+        return desc, values, plan, target, policy, rules, decoders, completed

@@ -15,7 +15,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Literal, Self
 
 from gres import errors
-from gres._adapters import Binding, BindingsByType
+from gres._adapters import BindingsByType, TypeBinding
 from gres._authentication import (
     AuthOptions,
     CredentialDispatch,
@@ -24,24 +24,42 @@ from gres._authentication import (
     PasswordProvider,
 )
 from gres._conninfo import Conninfo, nonnegative_int, protocol_minor, switch
-from gres._deadline import InheritType, deadline, duration, observe_cleanup
+from gres._deadline import INHERIT, InheritType, deadline, duration, observe_cleanup
 from gres._decoding import Decoding
 from gres._endpoints import endpoints
 from gres._executor import _SessionExecutor
 from gres._lib import Parameters, Route, SessionHandle, TcpOptions
 from gres._listener import _ListenSource
-from gres._resource import close_context
+from gres._resource import close_context, start_resource_task
 from gres._tls import resolve_tls
-from gres._transaction import _Scope
+from gres._transaction import OperationTransaction, Transaction
+from gres._types import (
+    ChannelBinding,
+    GSSLib,
+    LoadBalanceHosts,
+    PoolMode,
+    ProtocolVersion,
+    SessionMode,
+    SSLCertMode,
+    SSLMode,
+    SSLNegotiation,
+    TargetSessionAttrs,
+    TLSVersion,
+)
 
 if TYPE_CHECKING:
+    from contextlib import AbstractAsyncContextManager
+
     from opentelemetry.metrics import MeterProvider
     from opentelemetry.trace import TracerProvider
 
     from gres._copy_arrow import ProducerLease
     from gres._telemetry import Telemetry
 
-PoolMode = Literal['session', 'transaction']
+if sys.version_info >= (3, 15):
+    from typing import TypedDict
+else:
+    from typing_extensions import TypedDict
 
 
 _NOTICE_LOG = logging.getLogger('gres.notice')
@@ -86,6 +104,64 @@ async def wait_closed(backend: SessionHandle, signals: 'Telemetry | None') -> No
     """Wait for the worker before draining diagnostics it may have received during retirement."""
     await backend.closed()
     report_observations(backend, signals)
+
+
+class ConnectionSettings(TypedDict, total=False, closed=True):
+    """Keyword arguments shared by `Connection(**settings)` and `Pool(**settings)`.
+
+    Pass `dsn`, `Connection`'s `sequential` flag and pool sizing options separately.
+    """
+
+    service: str | None
+    servicefile: str | Path | None
+    host: str | Sequence[str] | None
+    hostaddr: str | Sequence[str] | None
+    port: int | str | Sequence[int] | None
+    target_session_attrs: TargetSessionAttrs | None
+    load_balance_hosts: LoadBalanceHosts | None
+    connect_timeout: float | None
+    keepalives: bool | None
+    keepalives_idle: int | None
+    keepalives_interval: int | None
+    keepalives_count: int | None
+    tcp_user_timeout: int | None
+    user: str | None
+    dbname: str | None
+    password: str | PasswordProvider | None
+    oauth_token: str | OAuthProvider | None
+    krbsrvname: str | None
+    gsslib: GSSLib | None
+    passfile: str | Path | None
+    sslmode: SSLMode | None
+    sslrootcert: str | Path | None
+    sslcert: str | Path | None
+    sslkey: str | Path | None
+    sslpassword: str | bytes | KeyPasswordProvider | None
+    sslcertmode: SSLCertMode | None
+    sslnegotiation: SSLNegotiation | None
+    sslsni: bool | None
+    ssl_min_protocol_version: TLSVersion | None
+    ssl_max_protocol_version: TLSVersion | Literal[''] | None
+    sslcrl: str | Path | None
+    channel_binding: ChannelBinding | None
+    require_auth: str | None
+    min_protocol_version: ProtocolVersion | None
+    max_protocol_version: ProtocolVersion | None
+    application_name: str | None
+    options: str | None
+    client_encoding: str | None
+    server_settings: Mapping[str, str] | None
+    pool_mode: PoolMode
+    auto_prepare: bool | None
+    decoding: Decoding | None
+    adapters: Sequence[TypeBinding]
+    open_timeout: float | None
+    operation_timeout: float | None
+    max_value_bytes: int | None
+    cleanup_timeout: float
+    tracer_provider: 'TracerProvider | None'
+    meter_provider: 'MeterProvider | None'
+    trace_query_text: bool
 
 
 class Connection(_SessionExecutor, _ListenSource):
@@ -149,7 +225,7 @@ class Connection(_SessionExecutor, _ListenSource):
         ssl_min_protocol_version: Lowest TLS version accepted
             (`PGSSLMINPROTOCOLVERSION`).
         ssl_max_protocol_version: Highest TLS version accepted
-            (`PGSSLMAXPROTOCOLVERSION`).
+            (`PGSSLMAXPROTOCOLVERSION`). Use `''` to clear an inherited maximum.
         sslcrl: PEM certificate revocation list for a file CA (`PGSSLCRL`).
         channel_binding: SCRAM channel binding policy (`PGCHANNELBINDING`).
             `require` refuses any authentication not bound to this TLS
@@ -186,11 +262,13 @@ class Connection(_SessionExecutor, _ListenSource):
             `execute()` calls outside a transaction can reuse built-in parameter types.
             Set `True` there only if every pooler tracks named statements
             (PgBouncer's `max_prepared_statements`).
-        sequential: Run short individual lookups on the calling event loop instead
-            of Gres's background I/O thread, over a Unix socket without a
-            transaction pooler. Defaults to `False`. A managed transaction, bulk
-            operation, or large transfer moves the connection to the background
-            thread for the rest of its life; TCP always uses that thread.
+        sequential: Let a dedicated event loop drive short lookups and managed
+            transactions, including savepoints, to reduce thread handoffs.
+            Keep the default `False` if the loop has other work. Gres detects
+            the selected socket: only a Unix connection without a transaction
+            pooler can use this path. TCP always uses background I/O. General
+            commands, bulk work or large transfers move the session to background
+            I/O for the rest of its life.
         decoding: Default result representations, overridable per call.
         adapters: Type bindings applied to every operation on this resource.
         open_timeout: Seconds allowed for opening, across all hosts. `None`
@@ -212,9 +290,11 @@ class Connection(_SessionExecutor, _ListenSource):
     _backend: SessionHandle | None = None
     _opening = False
     _retiring_startup: SessionHandle | None = None
-    _owner: _Scope | None = None
+    _owner: Transaction | None = None
     _clock: asyncio.Timeout | None = None
-    _phase: Literal['wire', 'conversion', 'cleanup'] | None = None
+    _phase: Literal['discovery', 'wire', 'conversion', 'cleanup', 'settled'] | None = (
+        None
+    )
     _idle_waiter: asyncio.Event | None = None
     _producer: 'ProducerLease | None' = None
     _closed = False
@@ -229,11 +309,8 @@ class Connection(_SessionExecutor, _ListenSource):
         host: str | Sequence[str] | None = None,
         hostaddr: str | Sequence[str] | None = None,
         port: int | str | Sequence[int] | None = None,
-        target_session_attrs: Literal[
-            'any', 'read-write', 'read-only', 'primary', 'standby', 'prefer-standby'
-        ]
-        | None = None,
-        load_balance_hosts: Literal['disable', 'random'] | None = None,
+        target_session_attrs: TargetSessionAttrs | None = None,
+        load_balance_hosts: LoadBalanceHosts | None = None,
         connect_timeout: float | None = None,
         keepalives: bool | None = None,
         keepalives_idle: int | None = None,
@@ -245,26 +322,23 @@ class Connection(_SessionExecutor, _ListenSource):
         password: str | PasswordProvider | None = None,
         oauth_token: str | OAuthProvider | None = None,
         krbsrvname: str | None = None,
-        gsslib: Literal['gssapi', 'sspi'] | None = None,
+        gsslib: GSSLib | None = None,
         passfile: str | Path | None = None,
-        sslmode: Literal[
-            'disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full'
-        ]
-        | None = None,
+        sslmode: SSLMode | None = None,
         sslrootcert: str | Path | None = None,
         sslcert: str | Path | None = None,
         sslkey: str | Path | None = None,
         sslpassword: str | bytes | KeyPasswordProvider | None = None,
-        sslcertmode: Literal['allow', 'disable', 'require'] | None = None,
-        sslnegotiation: Literal['postgres', 'direct'] | None = None,
+        sslcertmode: SSLCertMode | None = None,
+        sslnegotiation: SSLNegotiation | None = None,
         sslsni: bool | None = None,
-        ssl_min_protocol_version: Literal['TLSv1.2', 'TLSv1.3'] | None = None,
-        ssl_max_protocol_version: Literal['TLSv1.2', 'TLSv1.3'] | None = None,
+        ssl_min_protocol_version: TLSVersion | None = None,
+        ssl_max_protocol_version: TLSVersion | Literal[''] | None = None,
         sslcrl: str | Path | None = None,
-        channel_binding: Literal['disable', 'prefer', 'require'] | None = None,
+        channel_binding: ChannelBinding | None = None,
         require_auth: str | None = None,
-        min_protocol_version: Literal['3.0', '3.2', 'latest'] | None = None,
-        max_protocol_version: Literal['3.0', '3.2', 'latest'] | None = None,
+        min_protocol_version: ProtocolVersion | None = None,
+        max_protocol_version: ProtocolVersion | None = None,
         application_name: str | None = None,
         options: str | None = None,
         client_encoding: str | None = None,
@@ -273,7 +347,7 @@ class Connection(_SessionExecutor, _ListenSource):
         auto_prepare: bool | None = None,
         sequential: bool = False,
         decoding: Decoding | None = None,
-        adapters: Sequence[Binding] = (),
+        adapters: Sequence[TypeBinding] = (),
         open_timeout: float | None = None,
         operation_timeout: float | None = None,
         max_value_bytes: int | None = None,
@@ -338,7 +412,7 @@ class Connection(_SessionExecutor, _ListenSource):
         self._encoding = client_encoding
         self._settings = server_settings
         self._adapters = BindingsByType(adapters)
-        self._decoding = decoding or Decoding()
+        self._decoding = Decoding() if decoding is None else decoding
         self._open_timeout = duration(open_timeout, 'open_timeout')
         if max_value_bytes is not None and (
             type(max_value_bytes) is not int or max_value_bytes < 0
@@ -600,7 +674,7 @@ class Connection(_SessionExecutor, _ListenSource):
             self._auto_prepare,
         )
 
-    def _session_mode(self) -> str:
+    def _session_mode(self) -> SessionMode:
         # The worker never reuses a named statement across backend changes unless
         # the pooler declares that it tracks them.
         if self._pool_mode == 'transaction':
@@ -630,32 +704,23 @@ class Connection(_SessionExecutor, _ListenSource):
         return self
 
     @property
-    def _active_scope(self) -> _Scope | None:
+    def _active_scope(self) -> Transaction | None:
         return self._owner
 
-    @asynccontextmanager
-    async def _use(
-        self,
-        actor: _SessionExecutor,
-        timeout: float | InheritType | None,
-        *,
-        control: bool = False,
-        expires: float | None = None,
-        cleanup: bool = False,
-    ) -> AsyncGenerator[tuple[_SessionExecutor, SessionHandle], None]:
+    def _check_idle(self) -> None:
         self._check_loop()
-        if actor is not (owner := self._owner or self):
-            # A statement on any handle of this session runs in its innermost open
-            # transaction, under that scope's deadline and failure state. Starting or
-            # ending a scope still requires the scope's own handle.
-            if control:
-                raise errors.InterfaceError(
-                    'an inner transaction is still open on this session'
-                )
-            actor = owner
-        if isinstance(actor, _Scope):
-            actor._check_expiry()
-            if actor._batch_failure is not None and not cleanup:
+        if self._phase is not None:
+            raise errors.InterfaceError(
+                'another operation is in progress on this connection'
+            )
+
+    def _check_available(self, *, cleanup: bool = False) -> SessionHandle:
+        """Check exclusive access before touching the wire or pulling input."""
+        self._check_idle()
+        if (scope := self._owner) is not None:
+            if scope._expires is not None:
+                scope._check_expiry(self)
+            if scope._batch_failure is not None and not cleanup:
                 failure = errors.InterfaceError(
                     'incomplete batch: scope requires rollback'
                 )
@@ -668,82 +733,23 @@ class Connection(_SessionExecutor, _ListenSource):
             raise errors.InterfaceError('connection is closed')
         if self._opening or backend is None:
             raise errors.InterfaceError('connection is not open')
-        if self._phase is not None:
-            raise errors.InterfaceError(
-                'another operation is in progress on this connection'
-            )
-        budget = (
-            self._operation_timeout
-            if isinstance(timeout, InheritType)
-            else duration(timeout, 'timeout')
-        )
-        if isinstance(actor, _Scope) and actor._expires is not None:
-            expires = (
-                actor._expires if expires is None else min(expires, actor._expires)
-            )
-        if expires is not None and not cleanup:
-            remaining = max(0.0, expires - asyncio.get_running_loop().time())
-            budget = remaining if budget is None else min(budget, remaining)
-        async with deadline(
-            self._cleanup_timeout if cleanup else budget, backend=backend
-        ) as clock:
-            backend.begin_operation()
-            self._clock = clock
-            self._phase = 'cleanup' if cleanup else 'wire'
-            try:
-                yield actor, backend
-                if (
-                    not control
-                    and isinstance(actor, _Scope)
-                    and (backend.transaction_end or not backend.in_transaction)
-                ):
-                    actor._unexpected(backend)
-            except asyncio.CancelledError:
-                # The caller stopped waiting, often because its deadline expired. For a
-                # statement, the worker cancels it on the server and reads the exchange to
-                # completion; wait for that within the cleanup budget, so the session is
-                # either ready for the next operation or retired before the cancellation
-                # propagates. Transaction control is never resumed: a BEGIN that completes
-                # late must not leave the session in a transaction, and a COMMIT's
-                # acknowledgment is collected by retirement cleanup without blocking here.
-                if self._phase != 'conversion' and (  # pyright: ignore[reportUnnecessaryComparison] - the operation can change phase during yield.
-                    control or not await self._settle(backend)
-                ):
-                    self._retire()
-                raise
-            except errors.Error as exc:
-                if self._phase == 'conversion' and exc.dispatch_state is None:  # pyright: ignore[reportUnnecessaryComparison] - row materialization changes phase.
-                    exc._dispatch_state = 'possibly_sent'
-                    exc._connection_invalidated = backend.retiring
-                if (
-                    not control
-                    and isinstance(actor, _Scope)
-                    and backend.transaction_end
-                    and not self._closed
-                ):
-                    actor._unexpected(backend)
-                if exc.connection_invalidated:
-                    self._closed = True
-                    if isinstance(actor, _Scope):
-                        if exc.sqlstate == '25P03':
-                            actor._record_loss('rolled_back')
-                        if not control:
-                            exc._transaction_outcome = actor._lost_outcome or 'unknown'
-                        actor._check_expiry(sent=backend.possibly_sent)
-                elif not control and isinstance(actor, _Scope):
-                    exc._transaction_aborted = (
-                        actor._batch_failure is not None or backend.transaction_failed
-                    )
-                raise
-            finally:
-                report_observations(backend, self._signals)
-                self._clock = None
-                self._phase = None
-                if self._idle_waiter is not None:
-                    self._idle_waiter.set()
-                    self._idle_waiter = None
-                if self._closed:
-                    backend.retire()
+        return backend
+
+    def _end_operation(self) -> None:
+        self._phase = None
+        if self._idle_waiter is not None:
+            self._idle_waiter.set()
+            self._idle_waiter = None
+
+    def _use(
+        self,
+        timeout: float | InheritType | None,
+        *,
+        control: _SessionExecutor | None = None,
+        expires: float | None = None,
+        cleanup: bool = False,
+    ) -> '_Operation':
+        return _Operation(self, timeout, control, expires, cleanup)
 
     async def _wait_idle(self) -> None:
         """Wait for the admitted operation, not for its whole application task to finish."""
@@ -752,39 +758,53 @@ class Connection(_SessionExecutor, _ListenSource):
                 self._idle_waiter = asyncio.Event()
             await self._idle_waiter.wait()
 
-    def _begin_conversion(
-        self, actor: _SessionExecutor, backend: SessionHandle
-    ) -> float | None:
-        """ReadyForQuery ended wire work. Keep the exclusive lease and its deadline for user factories."""
-        if isinstance(actor, _Scope) and (
-            backend.transaction_end or not backend.in_transaction
-        ):
-            actor._unexpected(backend)
+    def _begin_conversion(self, backend: SessionHandle) -> float | None:
+        """Keep the lease and deadline for factories after ReadyForQuery.
+
+        Even a statement prepared outside this scope runs under the current
+        owner. Check before exposing results or resuming a batch producer.
+        """
+        if self._owner is not None and (ended := backend.transaction_end) is not None:
+            self._owner._unexpected(ended)
         self._phase = 'conversion'
         return None if self._clock is None else self._clock.when()
+
+    def _cleanup_budget(self) -> float:
+        if isinstance(self._owner, OperationTransaction):
+            return self._owner._cleanup_budget()
+        return self._cleanup_timeout
 
     @asynccontextmanager
     async def _cleanup(self) -> AsyncGenerator[None, None]:
         """Transfer an active operation from its work budget to its bounded cleanup budget."""
         clock = self._clock
-        if clock is not None:
+        # A work timeout may itself have initiated cleanup. An expired asyncio
+        # timer cannot be rescheduled and still owns the cancellation on exit.
+        if clock is not None and not clock.expired():
             clock.reschedule(None)
         self._phase = 'cleanup'
         try:
-            async with asyncio.timeout(self._cleanup_timeout):
+            async with asyncio.timeout(self._cleanup_budget()):
                 yield
         finally:
             self._phase = 'wire'
 
     async def _settle(self, backend: SessionHandle) -> bool:
+        if self._phase in ('conversion', 'settled'):
+            return True
         try:
-            async with asyncio.timeout(self._cleanup_timeout):
+            async with asyncio.timeout(self._cleanup_budget()):
                 return await backend.settle()
         except (TimeoutError, asyncio.CancelledError):
             return False
 
+    @property
+    def _wire_idle(self) -> bool:
+        """No SQL in flight, even if an operation already reserved this session."""
+        return self._phase in (None, 'discovery')
+
     def _record_idle_loss(self) -> None:
-        if not self._closed and self._phase is None and self._owner is not None:
+        if not self._closed and self._wire_idle and self._owner is not None:
             # No wire exchange is in flight: the managed scope cannot have committed.
             self._owner._record_loss('rolled_back')
 
@@ -822,7 +842,7 @@ class Connection(_SessionExecutor, _ListenSource):
                     await release
                     self._producer = None
 
-            self._close_task = asyncio.create_task(
+            self._close_task = start_resource_task(
                 finish(), name='gres connection close'
             )
         action = 'arrow_producer' if lease is not None else 'connection'
@@ -841,3 +861,131 @@ class Connection(_SessionExecutor, _ListenSource):
         traceback: TracebackType | None,
     ) -> None:
         await close_context(self.aclose, 'connection', exc)
+
+
+class _Operation:
+    """One exclusive use on the caller's event loop, not a second transaction.
+
+    Resolve ownership on entry. Only timed operations create a task timer;
+    only interrupted statements suspend during cleanup. The worker owns the
+    dispatch fence and transaction evidence until completion or retirement.
+    """
+
+    __slots__ = (
+        'backend',
+        'cleanup',
+        'control',
+        'db',
+        'expires',
+        'scope',
+        'timeout',
+        'timer',
+    )
+
+    def __init__(
+        self,
+        db: Connection,
+        timeout: float | InheritType | None,
+        control: _SessionExecutor | None,
+        expires: float | None,
+        cleanup: bool,
+    ) -> None:
+        self.db = db
+        self.timeout = timeout
+        self.control = control
+        self.expires = expires
+        self.cleanup = cleanup
+        self.timer: AbstractAsyncContextManager[asyncio.Timeout | None] | None = None
+
+    async def __aenter__(self) -> tuple[_SessionExecutor, SessionHandle]:
+        db = self.db
+        scope = db._owner
+        if self.control is not None and self.control is not (scope or db):
+            raise errors.InterfaceError(
+                'an inner transaction is still open on this session'
+            )
+        backend = db._check_available(cleanup=self.cleanup)
+        if self.timeout is INHERIT:
+            budget = db._operation_timeout
+        elif self.timeout is None:
+            budget = None
+        else:
+            budget = duration(self.timeout, 'timeout')
+        expires = self.expires
+        if scope is not None and scope._expires is not None:
+            expires = (
+                scope._expires if expires is None else min(expires, scope._expires)
+            )
+        if self.cleanup:
+            budget = db._cleanup_budget()
+        elif expires is not None:
+            remaining = max(0.0, expires - asyncio.get_running_loop().time())
+            budget = remaining if budget is None else min(budget, remaining)
+        if budget is not None:
+            self.timer = deadline(
+                budget,
+                backend=backend,
+                scope=None if self.control is not None else scope,
+            )
+            db._clock = await self.timer.__aenter__()
+        # Timer entry does not yield to another task. An expired deadline
+        # must not reset dispatch evidence for an operation it never admitted.
+        self.scope = scope
+        self.backend = backend
+        backend.begin_operation()
+        db._phase = 'cleanup' if self.cleanup else 'wire'
+        return scope or db, backend
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        db = self.db
+        backend = self.backend
+        scope = self.scope
+        try:
+            # A statement can resynchronize. Never resume a cancelled
+            # BEGIN or COMMIT: retirement collects any late receipt.
+            if isinstance(exc, asyncio.CancelledError) and (
+                self.control is not None or not await db._settle(backend)
+            ):
+                db._retire()
+            # Always check the last synchronized exchange, even when the
+            # waiter left early. Conversion already did so before callbacks;
+            # a batch switches back to wire phase for each new exchange.
+            if (
+                scope is not None
+                and self.control is None
+                and db._phase != 'conversion'
+                and db._owner is scope
+                and (ended := backend.transaction_end) is not None
+            ):
+                scope._unexpected(ended, primary=exc)
+            if isinstance(exc, errors.Error):
+                if db._phase == 'conversion' and exc.dispatch_state is None:
+                    exc._dispatch_state = 'possibly_sent'
+                    exc._connection_invalidated = backend.retiring
+                if exc.connection_invalidated:
+                    db._closed = True
+                    if scope is not None:
+                        if exc.sqlstate == '25P03':
+                            scope._record_loss('rolled_back')
+                        if self.control is None:
+                            exc._transaction_outcome = scope._lost_outcome or 'unknown'
+                        scope._check_expiry(db, sent=backend.possibly_sent)
+                elif scope is not None and self.control is None:
+                    exc._transaction_aborted = scope._requires_rollback()
+        finally:
+            try:
+                # Keep the lease exclusive while invoking log/metric callbacks.
+                if backend.has_observations:
+                    report_observations(backend, db._signals)
+            finally:
+                db._end_operation()
+                if db._closed:
+                    backend.retire()
+                if self.timer is not None:
+                    db._clock = None
+                    await self.timer.__aexit__(exc_type, exc, traceback)

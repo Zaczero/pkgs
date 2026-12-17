@@ -4,15 +4,16 @@ use crate::bytea;
 use crate::pgvector::SparseVector;
 use crate::temporal::Date;
 
+pub(super) fn scalar_text(bytes: &[u8]) -> Result<&str, Failure> {
+    str::from_utf8(bytes).map_err(|_| Failure::Protocol("invalid UTF-8 in PostgreSQL text scalar"))
+}
+
 impl Codec {
     /// Decode PostgreSQL's rendered output, not SQL literal syntax. The storage OID is
     /// only needed when text forms differ despite sharing a binary representation.
     pub(crate) fn decode_text(self, oid: u32, bytes: &[u8]) -> Result<Value, Failure> {
         let invalid = || Failure::Decoding("invalid PostgreSQL text scalar");
-        let text = || {
-            str::from_utf8(bytes)
-                .map_err(|_| Failure::Protocol("invalid UTF-8 in PostgreSQL text scalar"))
-        };
+        let text = || scalar_text(bytes);
         Ok(match self {
             Self::Geometry(kind) => Value::Geometry(kind.parse(bytes)?),
             Self::Sparse => Value::Sparse(SparseVector::parse(bytes)?),

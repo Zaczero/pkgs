@@ -1,5 +1,5 @@
 ---
-description: Overview of the Gres guides — connections, queries, SQL composition, errors, types, pools and PgBouncer, Arrow and COPY, LISTEN/NOTIFY, PostGIS, web apps, observability, and SQLAlchemy.
+description: Connect to PostgreSQL, query typed data, stream Arrow batches, and run Gres in production.
 ---
 
 # User guide
@@ -9,7 +9,7 @@ For signatures and defaults, see the [API reference](../api/index.md).
 ## Connect and query
 
 - [Connections](connections.md) — configuration precedence, TLS, multi-host routing, authentication, and session defaults.
-- [Queries and transactions](queries.md) — fetching rows, binding parameters, prepared statements, transactions, and retries.
+- [Queries and transactions](queries.md) — binding parameters, choosing row shapes, preparing statements, and nesting transactions.
 - [SQL composition](composition.md) — dynamic statements from `Query`, `Identifier`, optional predicates, and `Literal`.
 - [Errors and retries](errors.md) — exception hierarchy, server and local diagnostics, and retry safety.
 - [LISTEN and NOTIFY](notifications.md) — subscriptions, pattern matching, and reconnect catch-up.
@@ -27,5 +27,5 @@ For signatures and defaults, see the [API reference](../api/index.md).
 
 ## Integrate with your stack
 
-- [Web apps and testing](applications.md) — ASGI lifespan management and rolled-back pytest fixtures.
+- [Web apps and testing](applications.md) — pool lifetimes in ASGI apps and transaction rollback in pytest fixtures.
 - [SQLAlchemy and Alembic](sqlalchemy.md) — the async dialect and migrations.

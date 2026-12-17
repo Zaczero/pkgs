@@ -4,7 +4,7 @@ description: Install Gres from PyPI with uv or pip, add optional extras, and che
 
 # Installation
 
-Install Gres from [PyPI](https://pypi.org/project/gres/). Gres uses `asyncio` and does not provide a synchronous client.
+Gres is an `asyncio` driver with no synchronous API. Install it from [PyPI](https://pypi.org/project/gres/):
 
 === "uv"
 
@@ -33,7 +33,7 @@ See [Compatibility](about/compatibility.md) for wheel families, PostgreSQL proto
 | Extra | Installs | Enables |
 | --- | --- | --- |
 | `postgis`{ .nowrap } | [gometry](https://gometry.monicz.dev/) | [Computational geometry and geography](guide/spatial.md). Exact EWKB transfer needs no extra. |
-| `sqlalchemy`{ .nowrap } | [SQLAlchemy](https://www.sqlalchemy.org/) 2.1 with asyncio | The [`postgresql+gres` dialect](guide/sqlalchemy.md). |
+| `sqlalchemy`{ .nowrap } | [SQLAlchemy](https://www.sqlalchemy.org/) 2.1+ with asyncio | The [`postgresql+gres` dialect](guide/sqlalchemy.md). |
 | `opentelemetry`{ .nowrap } | [`opentelemetry-api`](https://opentelemetry.io/docs/languages/python/) | [Spans and metrics](guide/observability.md). |
 | `kerberos`{ .nowrap } | `gssapi`, or `sspilib` on Windows | [Kerberos and SSPI authentication](guide/connections.md#kerberos-and-sspi). |
 
@@ -49,11 +49,11 @@ See [Compatibility](about/compatibility.md) for wheel families, PostgreSQL proto
     pip install 'gres[postgis,sqlalchemy]'
     ```
 
-Arrow interchange uses [`arro3-core`](https://kylebarron.dev/arro3/latest/), which is always installed. PyArrow, Polars, and other Arrow libraries are optional and exchange data via the [Arrow PyCapsule interface](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html).
+Gres installs [`arro3-core`](https://kylebarron.dev/arro3/latest/) by default. Optional libraries such as PyArrow and Polars exchange data via the [Arrow PyCapsule interface](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html).
 
 ## Verify
 
-Check that Gres imports and print the installed version. This does not connect to a database.
+Check the import and version without connecting to PostgreSQL:
 
 === "uv"
 
@@ -69,14 +69,13 @@ Check that Gres imports and print the installed version. This does not connect t
 
 ## Build from source
 
-If no wheel matches your platform, install the build tools below and retry
-your `uv` or `pip` command. On x86-64, source builds target the same
-`x86-64-v2` CPU baseline as the wheels.
+If no wheel matches your platform, `uv` or `pip` builds Gres from source.
+You need Rust nightly (via rustup), a C/C++ toolchain, Make and CMake
+(`build-essential` and `cmake` on Debian or Ubuntu). Neither PostgreSQL nor
+`libpq` is required. On x86-64, source builds target the same `x86-64-v2`
+CPU baseline as the wheels.
 
-Install Rust nightly with rustup, a C/C++ toolchain, Make and CMake. On
-Debian or Ubuntu, install `build-essential` and `cmake`. You don't need a
-PostgreSQL installation or `libpq` to build the driver. In a fresh virtual
-environment, request source for Gres only:
+To force a source build for Gres alone in a fresh virtual environment:
 
 ```bash
 rustup toolchain install nightly --profile minimal

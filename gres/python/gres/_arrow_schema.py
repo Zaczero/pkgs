@@ -28,13 +28,14 @@ if TYPE_CHECKING:
     from gres._lib import Description
     from gres._postgis import SpatialPlan
     from gres._type_plan import TypePlan
+    from gres._types import TemporalMode
 
 
 def arrow_result(
     desc: Description,
     plan: TypePlan | None,
     requested: Schema | Mapping[str, DataType | Field] | None,
-    temporal: str,
+    temporal: TemporalMode,
     geoarrow: bool,
 ) -> ArrowResult:
     """Plan a stream's Arrow output; a reused plan keeps this for callers without a schema."""

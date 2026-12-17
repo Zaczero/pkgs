@@ -12,7 +12,7 @@ from gres._identifier import Identifier
 from gres._lib import CopyTarget
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator
 
     from gres._executor import _SessionExecutor
     from gres._lib import Entry, SessionHandle
@@ -56,16 +56,13 @@ class Destination:
 async def destination(
     actor: _SessionExecutor,
     table: str | Identifier,
-    columns: Sequence[str],
+    columns: tuple[str, ...],
     timeout: float | InheritType | None,
     *,
     qualified_values: bool = False,
 ) -> AsyncGenerator[tuple[_SessionExecutor, SessionHandle, Destination], None]:
-    if isinstance(columns, (str, bytes)):
-        raise TypeError('columns must be a sequence of distinct column names')
-    selected = tuple(columns)
     name = table if isinstance(table, Identifier) else Identifier(table)
-    target = CopyTarget(name.parts, selected)
+    target = CopyTarget(name.parts, columns)
     db = actor._connection
     db._check_loop()
     budget = (
@@ -77,10 +74,10 @@ async def destination(
 
     async with (
         implicit_transaction(actor, budget) as owner,
-        db._use(owner, timeout) as (_, backend),
+        db._use(timeout) as (_, backend),
     ):
         desc = await backend.describe(target.describe_sql, False, False, auto=False)
         oids = desc.params
         needed = sorted(set(oids)) if qualified_values else desc.unknown
         catalog = await describe_types(backend, needed) if needed else {}
-        yield owner, backend, Destination(name, selected, target, oids, catalog)
+        yield owner, backend, Destination(name, columns, target, oids, catalog)
