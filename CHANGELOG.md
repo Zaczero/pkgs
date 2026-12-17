@@ -174,6 +174,30 @@
 
 ## gres
 
+### gres 3.0.0
+
+- **Check writes:** Some `RETURNING` conversions no longer block execution. `INSERT … RETURNING 4` with `row=scalar(complex | float)` now runs and returns `4.0`. `RETURNING 'oops'::bytea` with `row=scalar(int)` can commit despite `errors.DecodingError`. Let the error escape `transaction()` to roll back.
+- **Check writes:** Direct queries, prepared calls, `execute_many()` and row COPY now unpack text, bytes, bytearrays and Gres sequences such as `BitString` as [positional rows](gres/docs/guide/queries.md#parameter-binding). Direct queries now unpack `memoryview` too. `'US'` supplies two fields; use `('US',)` for one.
+- **Check writes:** A [prepared positional `Query`](gres/docs/guide/queries.md#prepared-statements) now runs with its bound values when you omit `params` or pass `None`. To override them, pass all outer data values in `$n` order, skipping identifiers and SQL fragments.
+- **Check writes:** Gres fixed skipped conversions and swapped composite fields. Check earlier parameter writes and row COPY if an `Adapter` encoder, a `CompositeBinding` or its encoder can be falsy.
+- **Breaking:** [Typed columns](gres/docs/guide/queries.md#column-conversions) now use Python constructors for built-in conversions. For `bool`, text `'off'` becomes `True` instead of `False`. Use `::boolean` in SQL. Select `bytea` for `bytes`: `bytes(n)` allocates `n` zero bytes.
+- **Breaking:** Converting `float` to `Decimal` now preserves the exact binary value. Select `numeric` for exact amounts. With `InvalidOperation` disabled, malformed text can produce `NaN`. Converting text or `numeric` to `float` can now yield infinity or zero instead of raising.
+- **Breaking:** Unions keep matches, then widen to the nearest requested type along `int → float → complex`. `4.5::float8` with `scalar(int | str)` now raises `errors.DecodingError` instead of returning `4`. Use `scalar(int)` to truncate.
+- **Breaking:** Gres now wraps `ArithmeticError` from column constructors in `errors.DecodingError`; inspect `__cause__`.
+- **Breaking:** Dataclass, `NamedTuple` and `TypedDict` fields now use [generic type arguments](gres/docs/guide/queries.md#models-and-type-aliases). With `Box[int]`, `quantity: T` can return `7` instead of `'7'`.
+- **Breaking (typing):** `scalar(list)` and `scalar(dict)` now infer `list[object]` and `dict[object, object]`. Specify element types for narrower results.
+- **Breaking:** Pass explicit `columns` as a list or tuple to `insert()`, `copy_from_rows()` and `copy_from_arrow()`: `columns=['id']`, not `columns='id'`.
+- **Breaking:** `values()` now matches named tuples by name and requires sequences for positional rows. Use `tuple(row)` for positional order. `Query` and `values()` now read sequences by index, not iteration order. SQL helpers honor overridden mapping lookups.
+- **Breaking:** Prepared calls and `execute_many()` now reject keys that supplied SQL structure instead of silently using the original table. To change `$table`, bind a new query before preparing it. Remove unused positional arguments from nested and prepared queries.
+- **Breaking:** Raw `SAVEPOINT` and `RELEASE` inside `transaction()` now close the session. Nest `transaction()` blocks instead. After `await tx.rollback()`, `tx` and its prepared statements can no longer write outside the transaction.
+- **Breaking:** `copy_from_arrow()` now reserves the destination connection during column inference and counts that time against the timeout. Use a separate source connection. Zero-field schemas now raise `ValueError`.
+- Fixed partial commits when an `execute_many()` or [COPY](gres/docs/guide/bulk.md#copy-input-and-output) producer caught cancellation and returned while Gres was waiting for input.
+- Fixed cases where Gres ignored falsy column adapters or returned the wrong type with a custom `Decoding` subclass.
+- In managed transactions, [`errors.TimeoutError.transaction_aborted`](gres/docs/guide/errors.md#retry-safety) now reports when an interrupted batch requires rollback. `False` doesn’t rule out execution.
+- `stream()` and `stream_arrow()` now raise a timeout instead of yielding results converted past the deadline.
+- Fixed transaction leaks and pools exceeding `max_size` when an asyncio task factory refused cleanup.
+- Fetching large JSONB lists and PostgreSQL arrays of JSON documents uses less client CPU than in 2.0.1.
+
 ### gres 2.0.1
 
 - `gres[postgis]` now installs alongside Gometry 3 and still supports Gometry 2. The SQLAlchemy and OpenTelemetry extras also keep their minimum versions without blocking newer releases.
@@ -217,6 +241,23 @@
 - Use connection pools, PgBouncer transaction mode, `LISTEN`/`NOTIFY`, OpenTelemetry or the async `postgresql+gres` SQLAlchemy dialect. TCP connections verify the server certificate and hostname by default.
 
 ## h2corn
+
+### h2corn 7.0.0
+
+- **Breaking:** Replace standalone `h2corn.serve(app, config)` with `h2corn.run(app, config)`. For factories, use `run(factory=create_app, config=config)`.
+- **Breaking:** Replace `Server(create_app, config, factory=True)` with `Server(factory=create_app, config=config)`. Read the factory from `server.factory`, not `server.app`. Both are read-only.
+- **Breaking:** Replace `Config(host="127.0.0.1", port=9000)` with `Config(bind="127.0.0.1:9000")`. Change a single TCP listener’s port with `cfg = cfg.with_tcp(port=9000)`.
+- **Breaking:** Nonempty `root_path` must start with `/`. h2corn strips trailing slashes, treats `/` as no mount and ignores relative `X-Forwarded-Prefix` values.
+- **Breaking:** On POSIX, catch `RuntimeError` instead of `SystemExit` for fatal supervisor errors. Worker import and factory failures now stop initial startup or abort a [rolling replacement](h2corn/docs/guide/operations.md#startup-failures) without retrying.
+- For POSIX code reloads on `SIGHUP`, use `run("shop:app")` or `run(factory="shop:create_app")` without importing the app in the parent.
+- `Config.load()` combines TOML with `H2CORN_*` server settings. The CLI now accepts related options across sources, such as `max_requests_jitter` in TOML and `--max-requests` on the command line.
+- Use `--stripped-prefix` or the `stripped-prefix` forwarded field to [restore a prefix removed by a proxy](h2corn/docs/guide/proxy.md#mount-paths) to `path` and `root_path`.
+- Forwarded clients no longer inherit the proxy’s port. Missing ports become `0` in ASGI and are omitted from access logs. Forwarded `wss` now gives HTTP requests `https` and WebSockets `wss`.
+- PROXY protocol now rejects empty `trusted_peers` at configuration time instead of refusing every connection.
+- In `auto` mode, h2corn can now skip lifespan if the app raises before returning an awaitable. Set `lifespan="on"` to require startup.
+- Supervised workers shut down lifespans concurrently across loops. After startup fails, all loops share one `timeout_lifespan_shutdown` window for cleanup.
+- With `timeout_graceful_shutdown=0`, embedded `serve()` no longer waits indefinitely after `shutdown()`. It raises `RuntimeError` if requests outlive cancellation cleanup.
+- Fixed startup and shutdown hangs when asyncio hooks read `server.addresses`.
 
 ### h2corn 6.0.0
 
