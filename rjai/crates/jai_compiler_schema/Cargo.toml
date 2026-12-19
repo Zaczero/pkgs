@@ -1,0 +1,27 @@
+[package]
+name = "jai_compiler_schema"
+edition.workspace = true
+publish.workspace = true
+
+[features]
+schema-gen = ["dep:ron", "dep:serde", "dep:jai_parse"]
+
+[[bin]]
+name = "update-compiler-schema"
+required-features = ["schema-gen"]
+
+[dependencies]
+jai_codetree = { path = "../jai_codetree" }
+jai_base = { path = "../jai_base" }
+jai_parse = { path = "../jai_parse", optional = true }
+ron = { version = "0.8", optional = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+ron = "0.8"
+serde.workspace = true
+jai_parse = { path = "../jai_parse" }
+jai_test_support = { path = "../jai_test_support" }
+
+[lints]
+workspace = true

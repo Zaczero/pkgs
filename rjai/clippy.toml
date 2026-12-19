@@ -1,0 +1,26 @@
+ignore-interior-mutability = [
+    "..",
+    # Equality, ordering and hashing use only the immutable root and path.
+    # The retained graph contains a version allocator and lazy line indexes.
+    "jai_semantic_model::GeneratedGraphOccurrence",
+    "jai_semantic_model::identity::generated_graph::GeneratedGraphOccurrence",
+]
+
+disallowed-methods = [
+    { path = "std::path::Path::exists", reason = "use try_exists or metadata to distinguish missing files from I/O errors" },
+    { path = "std::path::Path::is_file", reason = "use try_exists or metadata to distinguish missing files from I/O errors" },
+    { path = "std::path::Path::is_dir", reason = "use try_exists or metadata to distinguish missing files from I/O errors" },
+    { path = "core::result::Result::unwrap_or_default", reason = "handle the error instead of silently substituting a default" },
+]
+
+disallowed-types = [
+    { path = "std::collections::BTreeMap", reason = "sort canonical output at the boundary, not semantic IDs" },
+    { path = "std::collections::BTreeSet", reason = "sort canonical output at the boundary, not semantic IDs" },
+    { path = "imbl::OrdMap", reason = "semantic stores are append-only, not persistent ordered copies" },
+    { path = "imbl::OrdSet", reason = "semantic stores are append-only, not persistent ordered copies" },
+    { path = "imbl::HashMap", reason = "semantic stores are append-only, not persistent copies" },
+    { path = "imbl::HashSet", reason = "semantic stores are append-only, not persistent copies" },
+    { path = "imbl::Vector", reason = "use contiguous storage or a write-once slab" },
+    { path = "std::rc::Rc", reason = "published semantic data must be shareable across workers" },
+    { path = "std::cell::RefCell", reason = "keep mutable state worker-local or use write-once publication" },
+]

@@ -1,0 +1,28 @@
+[package]
+name = "jai_semantic_model"
+edition.workspace = true
+publish.workspace = true
+
+[features]
+test-fixtures = []
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+blake3.workspace = true
+imbl.workspace = true
+jai_base = { path = "../jai_base" }
+jai_runtime_abi = { path = "../jai_runtime_abi" }
+jai_module_libraries = { path = "../jai_module_libraries" }
+jai_codetree = { path = "../jai_codetree" }
+jai_parse = { path = "../jai_parse" }
+jai_telemetry = { path = "../jai_telemetry" }
+num-bigint = "0.4.6"
+num-traits = "0.2.19"
+rustc_apfloat = "0.2.3"
+
+[dev-dependencies]
+jai_test_allocator = { path = "../jai_test_allocator" }
+
+[lints]
+workspace = true

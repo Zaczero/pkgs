@@ -19,7 +19,8 @@ members = [
   "wkb",
   "zid",
 ]
-exclude = ["vendor"]
+# RJAI has its own Cargo profiles, lockfile and nightly artifact dependencies.
+exclude = ["vendor", "rjai"]
 
 [workspace.package]
 edition = "2024"
@@ -44,6 +45,7 @@ exclude = [
   "h2corn/python",
   "h2corn/site",
   "h2corn/tests",
+  "rjai",
 ]
 
 [workspace.dependencies]

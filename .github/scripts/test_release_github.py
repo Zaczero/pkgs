@@ -210,3 +210,34 @@ def test_archive_only_after_successful_publish() -> None:
         and attest['with']['subject-path'] == 'dist/*'
     )
     assert attest['if'] == publish['if'] == "steps.archive.outputs.pending == 'true'"
+
+
+def test_rjai_publication_requires_a_tag_push_and_the_complete_matrix() -> None:
+    workflow = Path(__file__).resolve().parents[1] / 'workflows/rjai-candidates.yaml'
+    spec = yaml.safe_load(workflow.read_text())
+    jobs = spec['jobs']
+    assert spec['permissions'] == {'contents': 'read'}
+    assert spec['concurrency']['cancel-in-progress'] is False
+    assert 'github.ref' in spec['concurrency']['group']
+    candidate = jobs['candidate']
+    assert candidate['needs'] == 'preflight'
+    matrix = candidate['strategy']['matrix']['include']
+    assert len(matrix) == 6
+    assert {(item['os'], item['arch']) for item in matrix} == {
+        (system, arch)
+        for system in ('linux', 'macos', 'windows')
+        for arch in ('x64', 'arm64')
+    }
+    rehearsal, publish = jobs['rehearsal'], jobs['github-release']
+    assert rehearsal['needs'] == publish['needs'] == 'candidate'
+    assert rehearsal['if'] == "github.event_name == 'workflow_dispatch'"
+    assert publish['if'] == (
+        "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rjai-')"
+    )
+    assert all(
+        'permissions' not in job for job in (jobs['preflight'], candidate, rehearsal)
+    )
+    assert 'environment' not in publish
+    assert publish['steps'][:-1] == rehearsal['steps']
+    assert publish['steps'][-2]['run'].endswith('rjai/tools/collect_release.py')
+    assert publish['steps'][-1] == {'uses': './.github/actions/github-release'}

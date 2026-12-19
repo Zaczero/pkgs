@@ -19,6 +19,7 @@ For archived wheels and source distributions, find the `package/version` tag in
 | [osm-shortlink](osm-shortlink/README.md) | Encode and decode OpenStreetMap shortlinks. |
 | [polyline-rs](polyline-rs/README.md) | Encode and decode Google polylines. |
 | [pyo3stubs](pyo3stubs/README.md) | Keep PyO3 typing stubs, runtime APIs, and docstrings in sync. |
+| [rjai](rjai/README.md) | Unofficial Jai compiler and standard library for Linux, Windows and macOS. |
 | [sizestr](sizestr/README.md) | Human-readable byte counts. |
 | [starlette-compress](starlette-compress/README.md) | Zstandard, Brotli, and Gzip compression for ASGI responses. |
 | [totp-rs](totp-rs/README.md) | Generate and verify time-based one-time passwords. |

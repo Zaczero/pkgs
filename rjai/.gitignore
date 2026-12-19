@@ -1,0 +1,36 @@
+# Build output.
+/target/
+/bin/lld-linux
+/bin/llvm-ar
+/bin/lld
+/bin/lld.exe
+/bin/llvm-ar.exe
+/out/
+.build/
+
+# Generated native bindings (Linux and wasm64 ship in source).
+/modules/X11/candidate.jai
+/modules/ImGui/windows_*.jai
+/modules/ImGui/macos_*.jai
+/modules/freetype/windows_*.jai
+/modules/freetype/macos_*.jai
+
+# Profiling captures.
+/perf.data
+/perf.data.old
+/jai-corpus.xml
+/jai-corpus.xml.gz
+
+# Local qualification evidence and external test data.
+/artifacts/
+/examples/
+/spec/
+
+# These source inputs share names with ignored build or local files.
+!/Cargo.lock
+!/tools/setup_windows.cmd
+!/crates/jai_codegen_llvm/src/debug/
+!/crates/jai_native_providers/build/
+!/crates/jai_session/src/build/
+!/modules/ImGui/linux-*/libImGuiBridge.a
+!/vendor/freetype/**/Makefile

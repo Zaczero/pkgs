@@ -1,0 +1,4 @@
+SDL2_InitForOpenGL|1
+SDL2_ProcessEvent|1
+OpenGL3_Init|1
+OpenGL3_RenderDrawData|1

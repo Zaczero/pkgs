@@ -1,0 +1,27 @@
+[package]
+name = "jai_ffi"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+jai_memory = { path = "../jai_memory" }
+jai_module_libraries = { path = "../jai_module_libraries" }
+libc = "0.2"
+jai_base = { path = "../jai_base" }
+jai_abi = { path = "../jai_abi" }
+jai_semantic_model = { path = "../jai_semantic_model" }
+libloading = "0.9.0"
+
+[dev-dependencies]
+jai_semantic_model = { path = "../jai_semantic_model", features = ["test-fixtures"] }
+jai_test_allocator = { path = "../jai_test_allocator" }
+jai_native_providers = { path = "../jai_native_providers", default-features = false, features = ["stb-image"] }
+jai_test_support = { path = "../jai_test_support" }
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

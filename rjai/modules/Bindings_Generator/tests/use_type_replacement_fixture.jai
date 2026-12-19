@@ -1,0 +1,55 @@
+// Exercises generated enum replacement across C arrays, typedefs, records, and callbacks.
+#import "Basic";
+#load "generated.jai";
+
+main :: () {
+    enum_result := replacement_value(Replacement_Mode.READY);
+    alias_result := replacement_alias_value();
+    integer_result := replacement_plain(3);
+    record: Replacement_Record;
+    record.mode = Replacement_Mode.READY;
+    values: [3] Replacement_Mode;
+    values[0] = Replacement_Mode.READY;
+    values[1] = Replacement_Mode.WAITING;
+    values[2] = Replacement_Mode.READY;
+    array_result := replacement_array_value(*values);
+    buffer: [9] Replacement_Mode;
+    buffer[0] = .READY;
+    buffer[1] = .WAITING;
+    buffer[2] = .READY;
+    buffer[3] = .WAITING;
+    buffer[4] = .READY;
+    buffer[5] = .WAITING;
+    buffer[6] = .READY;
+    buffer[7] = .WAITING;
+    buffer[8] = .READY;
+    elements: *Replacement_Mode = buffer.data;
+    rows: *[3] Replacement_Mode = cast(*[3] Replacement_Mode) buffer.data;
+    assert(cast(u64) (elements + 1) - cast(u64) elements == 4);
+    assert(cast(u64) (rows + 1) - cast(u64) rows == 12);
+    assert(elements[2] == .READY && rows[1][2] == .WAITING);
+    assert(replacement_adjusted_stride(elements, 2) == 7);
+    assert(replacement_adjusted_stride(elements + 1, 1) == 7);
+    assert(replacement_array_stride(rows, 1, 2) == 11);
+    assert(replacement_array_stride(rows + 1, 1, 0) == 7);
+    assert(replacement_matrix_stride(rows, 2, 1) == 11);
+    assert(replacement_typedef_stride(elements, 4) == 7);
+    assert(replacement_qualified_stride(elements, 5) == 11);
+    record.fixed_values[0] = 13;
+    record.fixed_values[1] = 17;
+    record.fixed_values[2] = 19;
+    assert(replacement_record_stride(*record, 2) == 19);
+    callback: Replacement_Array_Callback = replacement_get_callback();
+    callback_values: [9] s32;
+    callback_values[0] = 21;
+    callback_values[1] = 22;
+    callback_values[2] = 23;
+    callback_values[3] = 24;
+    callback_values[4] = 25;
+    callback_values[5] = 26;
+    callback_values[6] = 27;
+    callback_values[7] = 28;
+    callback_values[8] = 29;
+    assert(callback(callback_values.data, 4) == 25);
+    print("enum replacement % % % % %\n", enum_result, alias_result, record.mode, integer_result, array_result);
+}

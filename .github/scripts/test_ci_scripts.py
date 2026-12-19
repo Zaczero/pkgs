@@ -265,7 +265,7 @@ def test_changelog_checks_release_prep_and_tag_ci(
         encoding='utf-8',
     )
     subprocess.run(check, check=True)
-    assert plan._resolve_ci_selection()[-1] == package
+    assert plan._resolve_ci_selection().release_package == package
 
 
 def test_changelog_only_push_checks_structure_without_builds(
@@ -276,7 +276,9 @@ def test_changelog_only_push_checks_structure_without_builds(
     monkeypatch.setenv('EVENT_NAME', 'push')
     monkeypatch.setattr(plan, '_ensure_commit', lambda _sha: True)
     monkeypatch.setattr(plan, '_git_changed_paths', lambda *_args: ['CHANGELOG.md'])
-    assert plan._resolve_ci_selection() == ([], False, False, False, '')
+    assert plan._resolve_ci_selection() == plan.CiSelection(
+        [], lint_python=False, lint_rust=False, check_tooling=False
+    )
     monkeypatch.setattr(plan, 'list_packages', lambda _kind: [])
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit, match=r'CHANGELOG\.md is missing'):
@@ -317,6 +319,110 @@ def test_pure_rust_routing_and_indirect_native_propagation() -> None:
     assert 'gres' in native_routed
 
 
+def test_rjai_checks_do_not_schedule_unrelated_crates_or_wheels() -> None:
+    paths = ['rjai/crates/jai_driver/src/lib.rs', 'rjai/web/page.ts']
+    assert ci_lib.route_paths(paths) == []
+    assert ci_lib.classify_paths(paths) == {
+        'rjai': True,
+        'python': False,
+        'rust': False,
+        'tooling': False,
+    }
+    assert ci_lib.route_paths([*paths, 'fast/src/main.rs']) == ['fast']
+    assert ci_lib.classify_paths([*paths, 'fast/src/main.rs'])['rust']
+    assert ci_lib.classify_paths(['rjai/tools/stage_dist.py'])['python']
+    assert ci_lib.classify_paths(['rustfmt.toml'])['rjai']
+    assert ci_lib.classify_paths(['.cargo/config.toml'])['rjai']
+    assert ci_lib.classify_paths(['.github/workflows/ci.yaml'])['rjai']
+    for workflow in (
+        '.github/workflows/rjai.yaml',
+        '.github/workflows/rjai-candidates.yaml',
+    ):
+        flags = ci_lib.classify_paths([workflow])
+        assert flags['tooling'] and flags['rjai'] and not flags['rust']
+        assert ci_lib.route_paths([workflow]) == []
+        assert ci_lib.route_paths([workflow, 'githead/src/lib.py']) == ['githead']
+    assert plan.select_nightly_targets(ci_lib.list_packages('test'), paths) == (
+        ['javascript-typescript', 'rust'],
+        set(),
+        set(),
+        set(),
+    )
+
+
+@pytest.mark.parametrize(
+    ('path', 'language'),
+    [
+        ('rjai/Cargo.lock', 'rust'),
+        ('rjai/rust-toolchain.toml', 'rust'),
+        ('rjai/.cargo/config.toml', 'rust'),
+        ('rjai/clippy.toml', 'rust'),
+        ('rjai/crates/jai_driver/Cargo.toml', 'rust'),
+        ('rjai/web/bun.lock', 'javascript-typescript'),
+        ('rjai/playground/tsconfig.json', 'javascript-typescript'),
+        (
+            'rjai/crates/jai_driver_test_support/src/native/wasm_browser.html',
+            'javascript-typescript',
+        ),
+        ('rjai/modules/GL/generate.py', 'python'),
+        ('.github/workflows/rjai.yaml', 'actions'),
+    ],
+)
+def test_rjai_codeql_inputs_do_not_schedule_package_checks(
+    path: str, language: str
+) -> None:
+    assert plan.select_nightly_targets(ci_lib.list_packages('test'), [path]) == (
+        [language],
+        set(),
+        set(),
+        set(),
+    )
+
+
+def test_rjai_unicode_path_in_pr(monkeypatch: pytest.MonkeyPatch) -> None:
+    def diff(args: list[str]) -> bytes:
+        assert '-z' in args
+        return 'rjai/modules/d3d_compiler/tests/色 🟢.hlsl\0'.encode()
+
+    monkeypatch.setenv('GITHUB_REF', 'refs/pull/42/merge')
+    monkeypatch.setenv('EVENT_NAME', 'pull_request')
+    monkeypatch.setattr(plan, '_git_commit_exists', lambda _rev: True)
+    monkeypatch.setattr(subprocess, 'check_output', diff)
+    assert plan._resolve_ci_selection() == plan.CiSelection(
+        [], lint_python=False, lint_rust=False, check_tooling=False, check_rjai=True
+    )
+
+
+def test_rjai_dispatch_only_runs_its_checks(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv('EVENT_NAME', 'workflow_dispatch')
+    monkeypatch.setenv('GITHUB_REF', 'refs/heads/main')
+    monkeypatch.setenv('DISPATCH_PACKAGE', 'rjai')
+    monkeypatch.delenv('GITHUB_OUTPUT', raising=False)
+    plan.run_ci()
+    outputs = dict(line.split('=', 1) for line in capsys.readouterr().out.splitlines())
+    assert outputs['check-rjai'] == 'true'
+    assert outputs['lint-python'] == 'true'
+    assert outputs['packages'] == outputs['rust-checks'] == '[]'
+    assert not outputs['release-package']
+
+
+def test_rjai_is_not_a_wheel_or_a_python_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert 'rjai' not in ci_lib.list_packages('test')
+    monkeypatch.setenv('EVENT_NAME', 'workflow_dispatch')
+    monkeypatch.setenv('GITHUB_REF', 'refs/heads/main')
+    monkeypatch.setenv('DISPATCH_PACKAGE', '')
+    assert plan._resolve_ci_selection().check_rjai
+    monkeypatch.setenv('DISPATCH_PACKAGE', 'fast')
+    assert not plan._resolve_ci_selection().check_rjai
+    monkeypatch.setenv('GITHUB_REF', 'refs/tags/rjai/1.0.0')
+    with pytest.raises(SystemExit, match='not a release package'):
+        plan._resolve_ci_selection()
+
+
 def test_route_vendored_markdown_compiled_by_rust() -> None:
     # Both files are read with include_str! even though their suffix is .md.
     for crate, name in [
@@ -334,6 +440,7 @@ def test_path_classification_and_codeql_languages_stay_in_sync() -> None:
     assert ci_lib.classify_paths(['gres/pyproject.toml'])['tooling'] is True
     assert ci_lib.classify_paths(['vendor/pyo3/src/lib.rs'])['rust'] is True
     assert ci_lib.classify_paths(['gometry/docs/index.md']) == {
+        'rjai': False,
         'python': False,
         'rust': False,
         'tooling': True,

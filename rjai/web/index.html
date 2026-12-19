@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RJAI — An unofficial Jai compiler in Rust</title>
+  <meta name="description" content="RJAI is an unofficial compiler and standard library for Jai 0.2, written in Rust. Try it in the browser or get it for Linux, Windows or macOS.">
+  <link rel="canonical" href="https://rjai.monicz.dev/">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <meta property="og:url" content="https://rjai.monicz.dev/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="RJAI — An unofficial Jai compiler in Rust">
+  <meta property="og:description" content="RJAI is an unofficial compiler and standard library for Jai 0.2, written in Rust. Try it in the browser or get it for Linux, Windows or macOS.">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./page.ts"></script>
+</head>
+<body>
+  <header>
+    <nav><strong>jai(1)</strong> <a href="{{source}}">Source ↗</a></nav>
+    <h1>
+      <svg viewBox="0 0 32 7" role="img" aria-label="RJAI" fill="currentColor" fill-rule="evenodd">
+        <path d="M0 0h5v1h1v3H5v1h1v2H4V5H2v2H0zm2 1v3h2V1zM8 0h5v6h-1v1H8V6H7V4h2v2h2V1H8zM15 1h1V0h4v1h1v6h-2V5h-2v2h-2zm2 0v3h2V1zM22 0h6v1h-2v5h2v1h-6V6h2V1h-2z"/>
+        <path fill="#bf491d" d="M29 6h3v1h-3z"/>
+      </svg>
+      <span>An unofficial Jai compiler and standard library, written in Rust <small>by <a href="https://monicz.dev/">Kamil Monicz</a></small></span>
+    </h1>
+  </header>
+  <main>
+    <section id="playground">
+      <h2>Playground</h2>
+      <p id="compilation">Edits compile automatically on our server. If the compiler fails internally, we send your exact source code to Sentry.</p>
+      <noscript>Enable JavaScript for the playground.</noscript>
+      <div id="bench">
+        <div class="toolbar" inert>
+          <select id="examples" aria-label="Example" autocomplete="off">[[options]]</select>
+          <div id="actions">
+            <select id="opt" aria-label="Build mode"><option value="debug">Debug</option><option value="release">Release</option></select>
+            <button id="run" title="Run WebAssembly in this browser (Ctrl+Enter)" aria-keyshortcuts="Control+Enter Meta+Enter">Run</button>
+          </div>
+        </div>
+        <div class="panes">
+          <div>
+            <label for="source">main.jai</label>
+            <div class="editor">
+              <div id="bands" aria-hidden="true"></div>
+              <pre id="numbers" aria-hidden="true">[[numbers]]</pre>
+              <pre id="paint" aria-hidden="true"><code>[[paint]]</code></pre>
+              <textarea id="source" aria-describedby="compilation editing" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" rows="6" wrap="off" readonly>
+[[source]]</textarea>
+              <span id="editing" hidden>Tab indents. Press Escape then Tab to move focus.</span>
+            </div>
+          </div>
+          <div id="split" inert role="separator" tabindex="0" aria-label="Editor width" aria-controls="source"
+               aria-orientation="vertical" aria-valuemin="32" aria-valuemax="68" aria-valuenow="50"></div>
+          <div class="terminal">
+            <div class="result" inert>
+              <div role="group" aria-label="View">
+                <button id="view-output" aria-pressed="true" aria-controls="output">Output</button>
+                <button id="view-asm" aria-pressed="false" aria-controls="listing">Assembly</button>
+              </div>
+              <select id="target" aria-label="Assembly target" hidden>
+                <option value="linux-x64">Linux x64</option>
+                <option value="linux-arm64">Linux ARM64</option>
+                <option value="wasm64">Wasm64</option>
+              </select>
+            </div>
+            <pre id="output" tabindex="0" role="region" aria-label="Output"><span class="screen">[[output]]</span></pre>
+            <pre id="listing" tabindex="0" role="region" aria-label="Assembly" hidden></pre>
+          </div>
+        </div>
+        <div class="bar">
+          <span id="status" role="status">Ready</span>
+          <div id="metrics"></div>
+          <div id="grow" inert role="separator" tabindex="0" aria-label="Playground height" aria-controls="source"
+               aria-orientation="horizontal" aria-valuemin="12" aria-valuemax="60" aria-valuenow="24">
+            <svg viewBox="0 0 12 12" stroke="currentColor" aria-hidden="true"><path d="M11 1 1 11M11 5 5 11M11 9 9 11"/></svg>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section id="download" data-version="{{version}}" data-pin="{{pin}}">
+      <div class="download-heading">
+        <h2>Download</h2>
+        <div class="platform" role="radiogroup" aria-label="Installation platform">
+          <label><input type="radio" name="platform" value="linux" checked>Linux</label>
+          <label><input type="radio" name="platform" value="windows">Windows</label>
+          <label><input type="radio" name="platform" value="macos">macOS</label>
+        </div>
+      </div>
+      <div data-host="linux">
+        {{linux}}
+        <p>For native builds, install a C toolchain. LLVM and LLD are included.</p>
+        <table aria-label="Linux packages">
+          <tr><th>Ubuntu, Debian</th><td><code><span class="keyword">apt</span> install <span class="arg">build-essential</span> zlib1g libstdc++6 <span class="arg">xz-utils</span></code></td></tr>
+          <tr><th>Fedora</th><td><code><span class="keyword">dnf</span> install gcc</code></td></tr>
+          <tr><th>Arch</th><td><code><span class="keyword">pacman</span> -S gcc</code></td></tr>
+          <tr><th>Void</th><td><code><span class="keyword">xbps-install</span> gcc xz</code></td></tr>
+        </table>
+        <pre><span class="keyword">tar</span> -xf <span class="filename">{{linuxFile}}</span>
+<span class="keyword">export</span> PATH=<wbr><span class="string">"<span class="directive">$PWD</span>/<span class="folder">rjai-{{version}}</span>/bin:<span class="directive">$PATH</span>"</span></pre>
+        {{hello}}
+        <h2>Platforms</h2>
+        <p>Both downloads require glibc 2.35 or newer. The Linux x64 download requires <code>x86-64-v2</code>. The linker uses zlib and libstdc++ (<code>GLIBCXX_3.4.30</code>).</p>
+        <table aria-label="Linux compiler targets">
+          <tr><th>Target</th><th>Flag</th><th>Ubuntu packages</th></tr>
+          <tr><td>Linux x64</td><td><code>-target linux-x64</code></td><td><code>build-essential</code></td></tr>
+          <tr><td>Linux ARM64</td><td><code>-target linux-arm64</code></td><td><code>build-essential</code></td></tr>
+          <tr><td>x64 → ARM64</td><td><code>-target linux-arm64</code></td><td><code>gcc-aarch64-linux-gnu</code> <code>libc6-dev-arm64-cross</code></td></tr>
+          <tr><td>Wasm64</td><td><code>-target wasm64</code></td><td><code>zlib1g libstdc++6</code></td></tr>
+        </table>
+        {{wasmNote}}
+        <h2>Build from source</h2>
+        <p>Use nightly Rust, a C toolchain and LLVM 20 or newer with LLD. On Ubuntu 26.04:</p>
+        <pre><span class="keyword">apt</span> install <span class="arg">build-essential</span> <span class="arg">ca-certificates</span> git <span class="arg">lld-22</span> rustup
+{{build}}
+<span class="keyword">target/release/jai</span> run crates/jai_driver/<wbr>tests/hello.jai <span class="arg">-o target/hello</span></pre>
+        <p>For static archives, install <code>llvm-22</code> to get <code>llvm-ar</code>. <a href="{{guide}}#linux-packages">Other Linux distributions</a></p>
+      </div>
+      <div data-host="windows">
+        {{windows}}
+        <p>Install LLVM 20 or newer with LLD. Native builds also need the MSVC build tools and Windows SDK.</p>
+        <table aria-label="Windows packages">
+          <tr><th>WinGet</th><td><code><span class="keyword">winget</span> install -e LLVM.LLVM <span class="arg">-s winget</span>
+<span class="keyword">winget</span> install -e <span class="arg">vs2022-buildtools</span> <span class="arg">-s winget</span> <span class="arg">--override</span> <span class="string">"--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"</span></code></td></tr>
+        </table>
+        <p>Unpack RJAI in Developer PowerShell:</p>
+        <pre><span class="keyword">Expand-Archive</span> <span class="arg">.\<span class="filename">{{windowsFile}}</span> .</span>
+<span class="directive">$env:Path</span> = <span class="string">"<span class="directive">$PWD</span>\<span class="folder">rjai-{{version}}</span>\bin;<span class="directive">$env:Path</span>"</span></pre>
+        {{hello}}
+        <h2>Platforms</h2>
+        <table aria-label="Windows compiler targets">
+          <tr><th>Target</th><th>Flag</th><th>Build requirements</th></tr>
+          <tr><td>Windows x64</td><td><code>-target windows-x64</code></td><td>MSVC and Windows SDK</td></tr>
+          <tr><td>Windows ARM64</td><td><code>-target windows-arm64</code></td><td>ARM64 MSVC and Windows SDK</td></tr>
+          <tr><td>x64 → ARM64</td><td><code>-target windows-arm64</code></td><td>ARM64 MSVC, Windows SDK and <a href="{{guide}}#cross-compiling-from-source">Jai runtime</a></td></tr>
+          <tr><td>Linux x64</td><td><code>-target linux-x64</code></td><td><a href="{{guide}}#cross-compiling-from-source">Linux sysroot and Jai runtime</a></td></tr>
+          {{wasmDesktop}}
+        </table>
+        {{wasmNote}}
+        <h2>Build from source</h2>
+        <p>Install Git and nightly Rust for MSVC. Put <code>clang-cl</code> on <code>PATH</code>.</p>
+        <pre>{{build}}
+<span class="keyword">.\target\release\jai.exe</span> run crates/jai_driver/<wbr>tests/hello.jai <span class="arg">-o target/hello.exe</span></pre>
+        <p><a href="{{guide}}#source-compiler-inputs">Windows setup instructions</a> for FreeType, STB and generated bindings.</p>
+      </div>
+      <div data-host="macos">
+        {{macos}}
+        <p>Install LLVM 20 or newer with LLD. Native builds also need the Xcode Command Line Tools.</p>
+        <table aria-label="macOS packages">
+          <tr><th>Apple Silicon</th><td><code><span class="keyword">brew</span> install lld</code></td></tr>
+          <tr><th>Intel Mac</th><td><code><span class="keyword">pixi</span> exec -s llvmdev -s lld <span class="arg">-- zsh</span></code></td></tr>
+        </table>
+        <pre><span class="keyword">tar</span> -xf <span class="arg filename">{{macosFile}}</span>
+<span class="keyword">export</span> PATH=<wbr><span class="string">"<span class="directive">$PWD</span>/<span class="folder">rjai-{{version}}</span>/bin:<span class="directive">$PATH</span>"</span></pre>
+        {{hello}}
+        <h2>Platforms</h2>
+        <table aria-label="macOS compiler targets">
+          <tr><th>Target</th><th>Flag</th><th>Build requirements</th></tr>
+          <tr><td>Apple Silicon</td><td><code>-target macos-arm64</code></td><td>macOS SDK</td></tr>
+          <tr><td>Intel Mac</td><td><code>-target macos-x64</code></td><td>macOS SDK</td></tr>
+          <tr><td>Linux x64</td><td><code>-target linux-x64</code></td><td><a href="{{guide}}#cross-compiling-from-source">Linux sysroot and Jai runtime</a></td></tr>
+          {{wasmDesktop}}
+        </table>
+        <p>Cross-compiling between Intel and Apple Silicon requires the <a href="{{guide}}#cross-compiling-from-source">target’s Jai runtime</a>.</p>
+        {{wasmNote}}
+        <h2>Build from source</h2>
+        <p>Install nightly Rust with rustup.</p>
+        <pre>{{build}}
+<span class="keyword">target/release/jai</span> run crates/jai_driver/<wbr>tests/hello.jai <span class="arg">-o target/hello</span></pre>
+        <p><a href="{{guide}}#source-compiler-inputs">macOS setup instructions</a> for Intel Macs, static libraries and bindings.</p>
+      </div>
+    </section>
+    <section>
+      <h2>About</h2>
+      <p>Jai is the programming language designed by Jonathan Blow. Its compiler is in a closed beta and isn’t publicly available. RJAI is a hobby project that lets you try the language anyway.</p>
+      <p>RJAI includes a compiler and standard library for Jai <strong>0.2</strong>.</p>
+      <p>Expect gaps: a module may be missing, and some behavior may differ from the official compiler. If a valid Jai program fails here, it’s an RJAI bug. <a href="https://github.com/Zaczero/pkgs/issues">Report it</a>.</p>
+    </section>
+    <section>
+      <h2>Compiler</h2>
+      <p>RJAI has its own parser and type checker. A single typed IR feeds both the bytecode VM for compile-time execution and the LLVM backend for the final program.</p>
+      <p>Type checking and code generation run in parallel across independent tasks. The compiler applies the effects of <code>#run</code> and metaprograms serially, respecting their dependencies. One ABI planner covers x86-64, ARM64 and Wasm64.</p>
+      <p>The VM reserves 64 GiB of virtual address space. A pointer inside <code>#run</code> is a host pointer, so the VM can pass it directly to C through hand-written call trampolines.</p>
+    </section>
+  </main>
+  <footer>RJAI is not affiliated with or endorsed by Jonathan Blow or Thekla. <a href="[[notices]]" rel="license">Playground notices</a></footer>
+</body>
+</html>

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AutoVisualizer xmlns="http://schemas.microsoft.com/vstudio/debugger/natvis/2010">
+  <Type Name="Jai::string" Inheritable="false">
+    <DisplayString Condition="count == 0">""</DisplayString>
+    <DisplayString Condition="count &lt; 0 || !data">invalid string (count={count,d})</DisplayString>
+    <DisplayString Condition="count == 1">{(const char*)data,[1]s8} (1 byte)</DisplayString>
+    <DisplayString Condition="count &gt; 256">{(const char*)data,[256]s8}... ({count,d} bytes)</DisplayString>
+    <DisplayString>{(const char*)data,[count]s8} ({count,d} bytes)</DisplayString>
+    <!-- Preserve every preview byte even on engines that stop rendering text at NUL. -->
+    <Expand>
+      <ArrayItems Condition="data &amp;&amp; count &gt; 0">
+        <Size>count &gt; 256 ? 256 : count</Size>
+        <ValuePointer>data</ValuePointer>
+      </ArrayItems>
+    </Expand>
+  </Type>
+  <Type Name="Jai::ArrayView&lt;*&gt;" Inheritable="false">
+    <AlternativeType Name="Jai::ResizableArray&lt;*&gt;"/>
+    <DisplayString Condition="count &lt; 0 || (count != 0 &amp;&amp; !data)">invalid array (count={count,d})</DisplayString>
+    <DisplayString Condition="count &gt; 256">count={count,d} (first 256)</DisplayString>
+    <DisplayString>count={count,d}</DisplayString>
+    <Expand>
+      <ArrayItems Condition="data &amp;&amp; count &gt; 0">
+        <Size>count &gt; 256 ? 256 : count</Size>
+        <ValuePointer>data</ValuePointer>
+      </ArrayItems>
+    </Expand>
+  </Type>
+</AutoVisualizer>

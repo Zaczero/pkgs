@@ -1,0 +1,65 @@
+name: RJAI Linux ARM64 generated programs
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_url:
+        description: Public HTTPS URL of the trusted Linux x64 tar.xz matching VERSION
+        type: string
+        required: true
+      sha256:
+        description: Independently verified SHA-256 of that exact archive (lowercase hex)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cross-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      programs: ${{ steps.transfer.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Verify and use the exact Linux x64 distribution
+        working-directory: rjai
+        env:
+          ARCHIVE_URL: ${{ inputs.archive_url }}
+          SHA256: ${{ inputs.sha256 }}
+        run: |
+          curl --proto '=https' --fail --location --output "$RUNNER_TEMP/rjai.tar.xz" -- "$ARCHIVE_URL"
+          tools/linux-arm64/build.sh "$RUNNER_TEMP/rjai.tar.xz" "$SHA256" "$RUNNER_TEMP/programs"
+      - id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-arm64-programs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/programs/
+          if-no-files-found: error
+          retention-days: 1
+
+  native:
+    needs: cross-build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: rjai/tools/linux-arm64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.cross-build.outputs.programs }}
+          path: ${{ runner.temp }}/programs
+          digest-mismatch: error
+      - run: rjai/tools/linux-arm64/run.sh "$RUNNER_TEMP/programs"

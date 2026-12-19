@@ -1,0 +1,16 @@
+[package]
+name = "jai_check"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+jai_asm_x64 = { path = "../jai_asm_x64" }
+jai_base = { path = "../jai_base" }
+jai_core = { path = "../jai_core" }
+jai_intern = { path = "../jai_intern" }
+jai_ir = { path = "../jai_ir" }
+rustc-hash.workspace = true
+smallvec.workspace = true
+
+[lints]
+workspace = true

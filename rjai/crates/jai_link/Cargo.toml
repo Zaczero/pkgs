@@ -1,0 +1,26 @@
+[package]
+name = "jai_link"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+jai_base = { path = "../jai_base" }
+jai_runtime_abi = { path = "../jai_runtime_abi" }
+jai_semantic_model = { path = "../jai_semantic_model" }
+jai_module_libraries = { path = "../jai_module_libraries" }
+serde_json.workspace = true
+thiserror.workspace = true
+object = { version = "0.39", default-features = false, features = ["archive", "read_core", "elf", "coff", "pe", "macho", "wasm", "std"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.5", default-features = false, features = ["event", "fs", "process", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+jai_process = { path = "../jai_process" }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[dev-dependencies]
+jai_test_support = { path = "../jai_test_support" }
+
+[lints]
+workspace = true

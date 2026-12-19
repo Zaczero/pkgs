@@ -1,0 +1,19 @@
+[package]
+name = "jai_comptime_protocol"
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bitflags.workspace = true
+serde.workspace = true
+jai_base = { path = "../jai_base" }
+jai_codetree = { path = "../jai_codetree" }
+jai_semantic_model = { path = "../jai_semantic_model" }
+
+[dev-dependencies]
+jai_codetree = { path = "../jai_codetree", features = ["test-fixtures"] }
+jai_parse = { path = "../jai_parse" }
+postcard.workspace = true

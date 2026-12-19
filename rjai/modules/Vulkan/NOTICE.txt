@@ -1,0 +1,9 @@
+Vulkan-Headers sdk-1.1.85.0
+Copyright (c) 2015-2018 The Khronos Group Inc.
+Licensed under the Apache License, Version 2.0 (see LICENSE.txt).
+
+The Jai declarations and defaults are generated adaptations of the Vulkan
+headers and registry, not the original headers or a Vulkan implementation.
+
+macos_wsi.jai also adapts extension declarations from Vulkan-Headers 1.4.363.
+Copyright 2015-2026 The Khronos Group Inc. Licensed under Apache-2.0.

@@ -1,0 +1,9 @@
+#include <freetype/freetype.h>
+#include <freetype/tttables.h>
+#include <freetype/ftlcdfil.h>
+#include <freetype/ftmodapi.h>
+#include <freetype/ftoutln.h>
+#include <freetype/ftbitmap.h>
+#include <freetype/ftglyph.h>
+#include <freetype/ftmm.h>
+#include <freetype/ftcolor.h>

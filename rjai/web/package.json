@@ -1,0 +1,20 @@
+{
+  "name": "rjai-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "release": "bun update.ts",
+    "deploy:static": "bun run build && wrangler deploy",
+    "dev": "bun --bun vite --host 127.0.0.1 --strictPort",
+    "test:browser": "bun browser.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "bun run typecheck && bun --bun vite build",
+    "build:ci": "bun run typecheck && bun --bun vite build --mode ci",
+    "preview": "bun --bun vite preview --host 127.0.0.1 --strictPort"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "typescript": "7.0.2",
+    "vite": "8.4.0"
+  }
+}

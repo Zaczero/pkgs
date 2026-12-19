@@ -358,7 +358,9 @@ jobs:
           enable-cache: false
 
       - name: Audit Rust dependencies
-        run: cargo-audit audit --deny unsound --deny yanked
+        run: |
+          cargo-audit audit --deny unsound --deny yanked
+          cargo-audit audit --file rjai/Cargo.lock --deny unsound --deny yanked
 
       - name: Audit Python dependencies
         run: |

@@ -1,0 +1,5 @@
+[
+  "struct", "union", "enum", "enum_flags", "interface", "operator", "using",
+  "for", "while", "if", "ifx", "then", "else", "case", "return", "defer",
+  "break", "continue", "remove", "cast", "push_context", "true", "false", "null"
+]

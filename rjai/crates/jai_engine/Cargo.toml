@@ -1,0 +1,17 @@
+[package]
+name = "jai_engine"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+jai_base = { path = "../jai_base" }
+jai_comptime_protocol = { path = "../jai_comptime_protocol" }
+jai_codetree = { path = "../jai_codetree" }
+jai_parse = { path = "../jai_parse" }
+jai_semantic_model = { path = "../jai_semantic_model" }
+jai_telemetry = { path = "../jai_telemetry" }
+
+[lints]
+workspace = true

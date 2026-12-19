@@ -216,9 +216,30 @@ def release_notes(package: str, version: str, repository: str, sha: str) -> str:
 
 
 def command_check_changelog(args: argparse.Namespace) -> None:
-    require_release_package(args.package)
+    if args.package != 'rjai':
+        require_release_package(args.package)
     validate_version(args.version)
     require_changelog_entry(args.package, args.version)
+
+
+def command_check_rjai(args: argparse.Namespace) -> None:
+    path = Path('rjai/VERSION')
+    if not path.is_file():
+        fail(f'{path} is missing')
+    version = path.read_text(encoding='utf-8').rstrip()
+    validate_version(version)
+    # jai_base/build.rs embeds three canonical decimal u32 components.
+    for part in version.split('.'):
+        if (
+            (len(part) > 1 and part.startswith('0'))
+            or len(part) > 10
+            or int(part) >= 2**32
+        ):
+            fail(f'{path}: invalid version component {part!r}')
+    tag = f'rjai-{version}'
+    if args.tag is not None and args.tag != tag:
+        fail(f'{path}: expected tag {tag}, got {args.tag!r}')
+    require_changelog_entry('rjai', version)
 
 
 def set_rust_version(path: Path, version: str) -> None:
@@ -352,7 +373,9 @@ def command_check_api(args: argparse.Namespace) -> None:
             and change.obj.name == '__init__'
             and isinstance(change.obj.parent, griffe.Class)
         ):
-            new_parent = new.get_member(change.obj.parent.path.removeprefix(f'{new.name}.'))
+            new_parent = new.get_member(
+                change.obj.parent.path.removeprefix(f'{new.name}.')
+            )
             if isinstance(new_parent, griffe.Class) and '__new__' in new_parent.members:
                 continue
         if (
@@ -433,6 +456,12 @@ def main() -> None:
     notes_parser.add_argument('package')
     notes_parser.add_argument('version')
     notes_parser.set_defaults(func=command_check_changelog)
+
+    rjai_parser = subparsers.add_parser(
+        'check-rjai', help='Check rjai/VERSION and the matching release notes'
+    )
+    rjai_parser.add_argument('--tag', help='Require this exact rjai-X.Y.Z tag')
+    rjai_parser.set_defaults(func=command_check_rjai)
 
     api_parser = subparsers.add_parser('check-api')
     api_parser.add_argument('package')

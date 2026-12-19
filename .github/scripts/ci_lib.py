@@ -20,7 +20,7 @@ PYREFLY_VERSION = '1.5.2'
 
 CODEQL_LANGUAGES = ('actions', 'javascript-typescript', 'python', 'rust')
 ROOT_RUST_PATHS = frozenset({'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'})
-JS_TS_SUFFIXES = ('.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts')
+JS_TS_SUFFIXES = ('.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts', '.html')
 JS_TS_NAMES = frozenset({'package.json', 'bun.lock', 'tsconfig.json'})
 
 IGNORED_PATHS = re.compile(
@@ -546,11 +546,20 @@ def submodule_consumers(*, source_uv: bool = False) -> set[str]:
     return required
 
 
+def _rjai_path(path: str) -> bool:
+    # Separate workspace, not a root crate or a wheel provider.
+    return path.startswith('rjai/') or bool(
+        re.fullmatch(r'\.github/workflows/rjai(?:-[^/]+)?\.yaml', path)
+    )
+
+
 def filter_changed_paths(paths: Iterable[str]) -> list[str]:
-    """Normalize changed paths and skip locally validated documentation/tooling."""
+    """Normalize paths for the package matrix, excluding separately checked inputs."""
     filtered: list[str] = []
     for raw in paths:
         path = raw.strip()
+        if _rjai_path(path):
+            continue
         # Vendored crates use include_str! on Markdown, including their README.
         if path and (path.startswith('vendor/') or not IGNORED_PATHS.search(path)):
             filtered.append(path)
@@ -576,15 +585,28 @@ def classify_paths(paths: Sequence[str]) -> dict[str, bool]:
     """Classify changed paths into push/PR lint & tooling triggers."""
     normalized = [raw.strip() for raw in paths if raw.strip()]
     return {
+        'rjai': any(
+            _rjai_path(path)
+            or path
+            in {'rustfmt.toml', '.cargo/config.toml', '.github/workflows/ci.yaml'}
+            for path in normalized
+        ),
         'python': any(
-            _is_python_path(path) or path.startswith('.github/workflows/')
+            _is_python_path(path)
+            or path == 'rjai/ruff.toml'
+            or path.startswith('.github/workflows/')
             for path in normalized
         ),
         'rust': any(
             _is_rust_path(path) or path.startswith('.github/workflows/')
             for path in normalized
+            if not _rjai_path(path)
         ),
-        'tooling': any(TOOLING_PATHS.search(path) for path in normalized),
+        'tooling': any(
+            TOOLING_PATHS.search(path)
+            for path in normalized
+            if not path.startswith('rjai/')
+        ),
     }
 
 
@@ -599,13 +621,20 @@ def codeql_languages_for_paths(paths: Sequence[str]) -> list[str]:
             return list(CODEQL_LANGUAGES)
         if path.startswith(('.github/workflows/', '.github/actions/')):
             selected.add('actions')
-        if path.endswith(JS_TS_SUFFIXES) or Path(path).name in JS_TS_NAMES:
+        source = Path(path)
+        if path.endswith(JS_TS_SUFFIXES) or source.name in JS_TS_NAMES:
             selected.add('javascript-typescript')
         if (_is_python_path(path) and path != 'ruff.toml') or path.startswith(
             '.github/codeql/python/'
         ):
             selected.add('python')
-        if _is_rust_path(path) or path.startswith('.github/codeql/rust/'):
+        # CodeQL spans independent Cargo workspaces, unlike the root package matrix.
+        if (
+            _is_rust_path(path)
+            or source.name in ROOT_RUST_PATHS | {'clippy.toml'}
+            or '.cargo' in source.parts
+            or path.startswith('.github/codeql/rust/')
+        ):
             selected.add('rust')
     return [lang for lang in CODEQL_LANGUAGES if lang in selected]
 

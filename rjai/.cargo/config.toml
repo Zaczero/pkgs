@@ -1,0 +1,13 @@
+# Lets the `profiling` profile ask for frame pointers without imposing
+# them on the builds that do not need to be sampled.
+[unstable]
+profile-rustflags = true
+# Artifact dependencies give the compiler the exact path of the runtime
+# staticlib it links (`CARGO_STATICLIB_FILE_JAI_RUNTIME`).
+bindeps = true
+
+# Cargo builds the runtime linked into user programs together with the compiler.
+# Override the parent workspace's v2 default: `jai -target-cpu x86-64` must
+# also work on machines without POPCNT. Tune only the release driver separately.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64"]

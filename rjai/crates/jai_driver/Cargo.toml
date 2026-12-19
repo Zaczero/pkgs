@@ -1,0 +1,77 @@
+[package]
+name = "jai_driver"
+edition.workspace = true
+publish.workspace = true
+
+default-run = "jai"
+
+[package.metadata.cargo-shear]
+# Cargo exposes the archive through CARGO_STATICLIB_FILE_JAI_RUNTIME_STATICLIB.
+ignored = ["jai_runtime_staticlib"]
+
+[[bin]]
+name = "jai"
+path = "src/bin/jai.rs"
+
+[[test]]
+name = "wasm_providers"
+required-features = ["provider-qualification"]
+
+[[test]]
+name = "math_numerics"
+required-features = ["math-acceptance"]
+
+[features]
+math-acceptance = ["dep:rug"]
+provider-qualification = ["dep:jai_native_providers"]
+static-llvm = ["jai_codegen_llvm/static-llvm"]
+
+[dependencies]
+# Independent GMP/MPFR oracle, only for the numerical acceptance target.
+rug = { optional = true, version = "1.30.0", default-features = false, features = ["float", "integer", "std"] }
+jai_native_providers = { path = "../jai_native_providers", optional = true, default-features = false, features = ["stb-image", "stb-image-write", "stb-image-resize"] }
+jai_session = { path = "../jai_session" }
+thiserror.workspace = true
+mimalloc = "0.1"
+tempfile = "3"
+blake3.workspace = true
+jai_runtime_abi = { path = "../jai_runtime_abi" }
+jai_base = { path = "../jai_base" }
+jai_engine = { path = "../jai_engine" }
+jai_codegen_llvm = { path = "../jai_codegen_llvm" }
+jai_jir = { path = "../jai_jir" }
+jai_link = { path = "../jai_link" }
+jai_module_libraries = { path = "../jai_module_libraries" }
+jai_parse = { path = "../jai_parse" }
+jai_runtime = { path = "../jai_runtime" }
+jai_runtime_staticlib = { path = "../jai_runtime_staticlib", artifact = "staticlib" }
+jai_semantic_model = { path = "../jai_semantic_model" }
+jai_telemetry = { path = "../jai_telemetry" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+jai_process = { path = "../jai_process" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.5", default-features = false, features = ["fs", "std", "stdio"] }
+
+[dev-dependencies]
+jai_process = { path = "../jai_process" }
+jai_vm = { path = "../jai_vm" }
+wasmparser = { version = "0.247", default-features = false }
+object = { version = "0.39", default-features = false, features = ["read"] }
+rustix = { version = "1.1.5", default-features = false, features = ["event", "fs", "net", "pipe", "process", "rand", "std", "stdio"] }
+jai_test_support = { path = "../jai_test_support" }
+
+[[bench]]
+name = "release"
+harness = false
+
+[[bench]]
+name = "type_info_registry"
+harness = false
+
+[lints]
+workspace = true

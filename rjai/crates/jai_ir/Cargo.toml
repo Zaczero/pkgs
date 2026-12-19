@@ -1,0 +1,16 @@
+[package]
+name = "jai_ir"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+jai_core = { path = "../jai_core" }
+jai_intern = { path = "../jai_intern" }
+jai_parse = { path = "../jai_parse" }
+jai_base = { path = "../jai_base" }
+rustc-hash.workspace = true
+smallvec.workspace = true
+bitflags.workspace = true
+
+[lints]
+workspace = true

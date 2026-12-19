@@ -1,0 +1,15 @@
+{
+  "name": "rjai",
+  "main": "edge.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "rjai.monicz.dev", "custom_domain": true }],
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "none",
+    "run_worker_first": ["/api/*"]
+  },
+  "vars": { "API_ORIGIN": "https://rjai-api.monicz.dev" },
+  "secrets": { "required": ["PROXY_SECRET"] }
+}

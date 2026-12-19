@@ -1,0 +1,19 @@
+[package]
+name = "jai_runtime_staticlib"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+# A test harness links std, whose panic handler and personality would
+# duplicate this crate's.
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+libc = { version = "0.2", default-features = false }
+jai_runtime = { path = "../jai_runtime" }
+
+[lints]
+workspace = true

@@ -1,0 +1,29 @@
+// Generated from schema/compiler.ron; ABI version 1.
+
+pub(super) const IS_EQUAL: u32 = 131;
+pub(super) const IS_NOT_EQUAL: u32 = 132;
+pub(super) const LOGICAL_AND: u32 = 133;
+pub(super) const LOGICAL_OR: u32 = 134;
+pub(super) const LESS_OR_EQUAL: u32 = 135;
+pub(super) const GREATER_OR_EQUAL: u32 = 136;
+pub(super) const SHIFT_LEFT: u32 = 137;
+pub(super) const SHIFT_RIGHT: u32 = 138;
+pub(super) const ROTATE_LEFT: u32 = 139;
+pub(super) const ROTATE_RIGHT: u32 = 140;
+pub(super) const PLUS_ASSIGN: u32 = 145;
+pub(super) const MINUS_ASSIGN: u32 = 146;
+pub(super) const TIMES_ASSIGN: u32 = 147;
+pub(super) const DIV_ASSIGN: u32 = 148;
+pub(super) const MOD_ASSIGN: u32 = 149;
+pub(super) const SHIFT_LEFT_ASSIGN: u32 = 150;
+pub(super) const SHIFT_RIGHT_ASSIGN: u32 = 151;
+pub(super) const ROTATE_LEFT_ASSIGN: u32 = 152;
+pub(super) const ROTATE_RIGHT_ASSIGN: u32 = 153;
+pub(super) const BITWISE_AND_ASSIGN: u32 = 154;
+pub(super) const BITWISE_OR_ASSIGN: u32 = 155;
+pub(super) const BITWISE_XOR_ASSIGN: u32 = 156;
+pub(super) const LOGICAL_AND_ASSIGN: u32 = 157;
+pub(super) const LOGICAL_OR_ASSIGN: u32 = 158;
+pub(super) const POINTER_DEREFERENCE: u32 = 168;
+pub(super) const POSTFIX_DEREFERENCE: u32 = 169;
+pub(super) const ARRAY_SUBSCRIPT: u32 = 500;

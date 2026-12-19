@@ -1,0 +1,33 @@
+RJAI third-party notices: Windows and macOS releases
+
+Third-party material retains its own terms. See inventory.json for compiler
+and host runtime hashes, Rust revision and registry crate checksums. See
+crates.json for license expressions and crates/NAME-VERSION.txt for notices.
+
+The unmodified Source Code Form of imbl 7.0.2 and imbl-sized-chunks 0.2.0 is
+provided under the Mozilla Public License 2.0 or later. Extract the .crate
+archives in crates/ with tar -xzf. See the accompanying .txt notices.
+
+See rust/COPYRIGHT-library.html, rust/licenses/, rust/Cargo.lock, rust/vendor/
+and rust/compiler-builtins/ for the Rust standard library, compiler-builtins,
+libm and dependency notices.
+
+Relative to the installation root:
+
+* modules/freetype/notices/ covers FreeType (FTL), dlg (Boost Software
+  License 1.0) and contributed code. See modules/stb_*/notices/ for stb.
+  Each of these directories includes wasm-math-COPYRIGHT for the musl
+  math code in the Wasm64 archives.
+* See modules/ImGui/bridge/LICENSE*.txt for Dear Bindings and Dear ImGui
+  (MIT), modules/GetRect/assets/LICENSE.txt for Inter (OFL),
+  modules/SDL/LICENSE.txt for adapted SDL declarations, modules/Curl/COPYING
+  for curl, modules/X11/NOTICES.txt for X11, and modules/GL/ and
+  modules/Vulkan/ for Khronos notices. Module sources and headers contain
+  additional notices, including Sun Microsystems' in modules/Math/cephes.jai.
+
+LLVM.txt and Clang.txt cover LLVM Project C API declarations adapted in
+the compiler and modules/Bindings_Generator/libclang.jai, respectively
+(Apache 2.0 with LLVM exceptions and legacy notices). The operating
+system SDK, LLVM, Clang and LLD remain external prerequisites.
+If redistributing program outputs that incorporate third-party components,
+review the terms for those components.

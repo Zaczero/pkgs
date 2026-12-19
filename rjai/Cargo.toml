@@ -1,0 +1,166 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/jai_abi",
+  "crates/jai_asm_x64",
+  "crates/jai_base",
+  "crates/jai_check",
+  "crates/jai_codegen_llvm",
+  "crates/jai_codetree",
+  "crates/jai_compiler_schema",
+  "crates/jai_comptime_protocol",
+  "crates/jai_core",
+  "crates/jai_driver",
+  "crates/jai_driver_test_support",
+  "crates/jai_engine",
+  "crates/jai_ffi",
+  "crates/jai_intern",
+  "crates/jai_ir",
+  "crates/jai_jir",
+  "crates/jai_link",
+  "crates/jai_llvm",
+  "crates/jai_lower_jir",
+  "crates/jai_memory",
+  "crates/jai_module_libraries",
+  "crates/jai_native_providers",
+  "crates/jai_packaging",
+  "crates/jai_parse",
+  "crates/jai_process",
+  "crates/jai_runtime",
+  "crates/jai_runtime_abi",
+  "crates/jai_runtime_foreign_abi_tests",
+  "crates/jai_runtime_staticlib",
+  "crates/jai_semantic_model",
+  "crates/jai_session",
+  "crates/jai_telemetry",
+  "crates/jai_test_allocator",
+  "crates/jai_test_support",
+  "crates/jai_vm",
+]
+# The compiler uses native delivery, VM and backend crates as dependencies;
+# their focused test suites and native producers remain explicit package selections.
+default-members = [
+  "crates/jai_abi",
+  "crates/jai_asm_x64",
+  "crates/jai_base",
+  "crates/jai_check",
+  "crates/jai_codetree",
+  "crates/jai_compiler_schema",
+  "crates/jai_comptime_protocol",
+  "crates/jai_core",
+  "crates/jai_driver",
+  "crates/jai_engine",
+  "crates/jai_ffi",
+  "crates/jai_intern",
+  "crates/jai_ir",
+  "crates/jai_jir",
+  "crates/jai_link",
+  "crates/jai_llvm",
+  "crates/jai_lower_jir",
+  "crates/jai_memory",
+  "crates/jai_module_libraries",
+  "crates/jai_parse",
+  "crates/jai_process",
+  "crates/jai_runtime_abi",
+  "crates/jai_semantic_model",
+  "crates/jai_session",
+  "crates/jai_telemetry",
+  "crates/jai_test_support",
+]
+
+[workspace.metadata.build-offload]
+exclude = ["artifacts", "examples", "spec", "web", "playground"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+anstyle = "1"
+bitflags = "2.13.1"
+blake3 = "1"
+hashbrown = { version = "0.17", default-features = false }
+imbl = "7.0.2"
+memchr = "2.8.3"
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+rustc-hash = "2"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+smallvec = "1.15.2"
+thiserror = "2"
+
+[workspace.lints.rust]
+warnings = "warn"
+unfulfilled_lint_expectations = "warn"
+
+[workspace.lints.clippy]
+allow_attributes_without_reason = "warn"
+collection_is_never_read = "warn"
+debug_assert_with_mut_call = "warn"
+disallowed_methods = "warn"
+disallowed_types = "allow"
+undocumented_unsafe_blocks = "warn"
+let_underscore_must_use = "warn"
+significant_drop_in_scrutinee = "warn"
+# Primitive values have no distinct payload whose tie order needs preserving.
+stable_sort_primitive = "warn"
+# Compiler operations legitimately take their full context; a wrapper that
+# bundles parameters only to satisfy a count is worse.
+too_many_arguments = "allow"
+# Token scanners walk `start..limit` while indexing parallel token, range, and
+# role arrays; the suggested enumerate/take/skip chains obscure the range.
+needless_range_loop = "allow"
+
+# The allocator ships as C built by the `cc` crate, which follows the profile:
+# an unoptimized build of it costs more than the allocator it replaces. Cargo
+# reports any debug level to `cc` as `DEBUG=true`, which `cc` turns into full
+# `-g`, so a line-tables profile would still give every hosted Jai program a
+# megabyte of the allocator's location lists; its frames symbolize by name
+# without them.
+[profile.dev.package.libmimalloc-sys]
+opt-level = 3
+debug = false
+
+[profile.release.package.libmimalloc-sys]
+debug = false
+
+# These crates are linked into hosted Jai programs, not just the compiler.
+[profile.release.package.jai_runtime]
+debug = 0
+
+[profile.release.package.jai_runtime_staticlib]
+debug = 0
+
+# The edit loop. Unoptimized with no DWARF sidecars so warm rebuilds avoid
+# writing/syncing .dwo files while keeping demangled function names in panics.
+# Use `--profile debug` when launching GDB/LLDB.
+[profile.dev]
+debug = 0
+
+# Full debuginfo on demand for GDB/LLDB sessions.
+[profile.debug]
+inherits = "dev"
+debug = "full"
+strip = "none"
+
+# Integration tests repeatedly compile Jai programs. Optimize the compiler
+# while retaining debug assertions and line numbers for failures.
+[profile.gate]
+inherits = "dev"
+opt-level = 1
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+# What ships: line tables and nothing more, so a crash backtrace names file
+# and line.
+[profile.release]
+debug = "line-tables-only"
+
+# What a performance measurement runs on: the compiler optimized the way it
+# ships, plus what a sampling profiler needs to attribute a sample. Frame
+# pointers because DWARF unwinding truncates these stacks, and symbols because
+# `perf` cannot name a function without them.
+[profile.profiling]
+inherits = "release"
+split-debuginfo = "unpacked"
+rustflags = ["-C", "force-frame-pointers=yes"]

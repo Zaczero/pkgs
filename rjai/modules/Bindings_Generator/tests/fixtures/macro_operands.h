@@ -1,0 +1,4 @@
+#define PRIVATE_SENSOR current_sensor
+#define PRIVATE_ARGUMENT 99
+#define PRIVATE_OFFSET 13
+#define PRIVATE_SUM(x) ((x) + PRIVATE_OFFSET + PUBLIC_BIAS + RAW_ENUM)

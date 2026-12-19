@@ -1,0 +1,94 @@
+name: RJAI Windows ARM64 generated programs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cross-build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: rjai
+        shell: pwsh
+    outputs:
+      programs: ${{ steps.transfer.outputs.artifact-id }}
+      debug: ${{ steps.build.outputs.debug }}
+      release: ${{ steps.build.outputs.release }}
+      freetype: ${{ steps.build.outputs.freetype }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: rjai
+      - name: Locate Visual Studio with both toolchains
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (!$vs) { throw 'Missing MSVC cross tools' }
+          "DEV_SHELL=$vs\Common7\Tools\Launch-VsDevShell.ps1" >> $env:GITHUB_ENV
+      - name: Locate ARM64 libraries without changing the host environment
+        run: |
+          & $env:DEV_SHELL -Arch arm64 -HostArch amd64 -SkipAutomaticLocation
+          "JAI_WINDOWS_ARM64_LIB=$env:LIB" >> $env:GITHUB_ENV
+      - name: Build the x64 compiler and cross-compile the ARM64 runtime
+        run: |
+          & $env:DEV_SHELL -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install nightly --profile minimal --target aarch64-pc-windows-msvc
+          rustc -vV
+          if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') { throw 'Expected an x64 developer shell' }
+          $bin = "$env:ProgramFiles\LLVM\bin"
+          foreach ($file in 'clang.exe','clang-cl.exe','lld-link.exe','llvm-ar.exe','llvm-lib.exe','libclang.dll','LLVM-C.dll') {
+            Get-Item -LiteralPath "$bin\$file" -ErrorAction Stop
+          }
+          $env:PATH = "$bin;$env:PATH"
+          clang-cl --version
+          python tools/setup_source.py --windows-arm64
+          python tools/install_cross_runtime.py aarch64-pc-windows-msvc
+      - id: build
+        name: Build the ARM64 MSVC peer and Jai programs
+        run: |
+          & $env:DEV_SHELL -Arch arm64 -HostArch amd64 -SkipAutomaticLocation
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:VSCMD_ARG_TGT_ARCH -ne 'arm64') { throw 'Expected an ARM64 developer shell' }
+          Get-Command cl.exe,lib.exe -ErrorAction Stop
+          $env:PATH = "$env:ProgramFiles\LLVM\bin;$env:PATH"
+          .\target\debug\jai.exe check modules/ImGui/tests/target_binding.jai -target windows-arm64
+          python tools/windows-arm64/check.py build "$env:RUNNER_TEMP/programs" --github-output $env:GITHUB_OUTPUT
+      - id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-arm64-programs-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/programs/debug.exe
+            ${{ runner.temp }}/programs/release.exe
+            ${{ runner.temp }}/programs/freetype.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  native:
+    needs: cross-build
+    runs-on: windows-11-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /rjai/tools/windows-arm64/check.py
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.cross-build.outputs.programs }}
+          path: ${{ runner.temp }}/programs
+          digest-mismatch: error
+      - name: Verify and execute all images natively
+        env:
+          DEBUG_SHA: ${{ needs.cross-build.outputs.debug }}
+          RELEASE_SHA: ${{ needs.cross-build.outputs.release }}
+          FREETYPE_SHA: ${{ needs.cross-build.outputs.freetype }}
+        run: |
+          if ($env:RUNNER_ARCH -ne 'ARM64') { throw 'Expected an ARM64 runner' }
+          python rjai/tools/windows-arm64/check.py run "$env:RUNNER_TEMP/programs" $env:DEBUG_SHA $env:RELEASE_SHA $env:FREETYPE_SHA

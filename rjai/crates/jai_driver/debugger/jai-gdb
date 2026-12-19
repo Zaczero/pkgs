@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Pass a path as data, never debugger command text. Resolve links in the
+# debugger's own Python; no external Python or GNU readlink required.
+case $0 in
+    /*) export JAI_DEBUG_LAUNCHER="$0" ;;
+    *)  export JAI_DEBUG_LAUNCHER="$PWD/$0" ;;
+esac
+loader='import os, pathlib; '
+loader+='d = pathlib.Path(os.environ.pop("JAI_DEBUG_LAUNCHER")).resolve().parent; '
+loader+='p = (d.parent / "lib/jai" if d.name == "bin" else d) / "jai_gdb.py"; '
+loader+='exec(compile(p.read_bytes(), str(p), "exec"), {"__name__": "jai_gdb", "__file__": str(p)})'
+exec gdb -iex "python $loader" "$@"

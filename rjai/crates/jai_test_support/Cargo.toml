@@ -1,0 +1,11 @@
+[package]
+name = "jai_test_support"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+jai_base = { path = "../jai_base" }
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

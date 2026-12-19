@@ -1,0 +1,14 @@
+[package]
+name = "jai_core"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+hashbrown.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+serde_json.workspace = true
+jai_base = { path = "../jai_base" }
+
+[lints]
+workspace = true

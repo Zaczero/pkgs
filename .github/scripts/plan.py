@@ -714,13 +714,11 @@ def _ensure_commit(sha: str) -> bool:
 
 
 def _git_changed_paths(base: str, head: str = 'HEAD') -> list[str]:
-    result = subprocess.run(
-        ['git', 'diff', '--name-only', '--no-renames', base, head],
-        check=True,
-        capture_output=True,
-        text=True,
+    # Without -z, Git quotes non-ASCII names, hiding even the package prefix.
+    names = subprocess.check_output(
+        ['git', 'diff', '--name-only', '--no-renames', '-z', base, head],
     )
-    return [line for line in result.stdout.splitlines() if line.strip()]
+    return [os.fsdecode(name) for name in names.split(b'\0') if name]
 
 
 def _append_summary(line: str) -> None:
@@ -738,6 +736,7 @@ def plan_ci(
     lint_python: bool,
     lint_rust: bool,
     check_tooling: bool,
+    check_rjai: bool = False,
     release_package: str = '',
     catalog: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -866,13 +865,24 @@ def plan_ci(
         'lint-python': lint_python,
         'lint-rust': lint_rust,
         'check-tooling': check_tooling,
+        'check-rjai': check_rjai,
     }
 
 
-def _resolve_ci_selection() -> tuple[list[str], bool, bool, bool, str]:
-    """Resolve (selected_packages, lint_python, lint_rust, check_tooling, release_pkg)."""
+@dataclass(frozen=True, slots=True)
+class CiSelection:
+    packages: list[str]
+    lint_python: bool = True
+    lint_rust: bool = True
+    check_tooling: bool = True
+    check_rjai: bool = False
+    release_package: str = ''
+
+
+def _resolve_ci_selection() -> CiSelection:
     ref = os.environ.get('GITHUB_REF', '')
     event_name = os.environ.get('EVENT_NAME', '')
+
     if ref.startswith('refs/tags/'):
         tag = ref.removeprefix('refs/tags/')
         if '/' not in tag:
@@ -887,16 +897,19 @@ def _resolve_ci_selection() -> tuple[list[str], bool, bool, bool, str]:
             )
         require_changelog_entry(package, version)
         lint_rust = (Path(package) / 'Cargo.toml').is_file()
-        return [package], True, lint_rust, True, package
+        return CiSelection([package], lint_rust=lint_rust, release_package=package)
 
-    all_test = list_packages('test')
     if event_name == 'workflow_dispatch':
         dispatch_pkg = os.environ.get('DISPATCH_PACKAGE', '').strip()
         if dispatch_pkg:
+            if dispatch_pkg == 'rjai':
+                return CiSelection(
+                    [], lint_rust=False, check_tooling=False, check_rjai=True
+                )
             package_path(dispatch_pkg)
             lint_rust = (Path(dispatch_pkg) / 'Cargo.toml').is_file()
-            return [dispatch_pkg], True, lint_rust, True, ''
-        return all_test, True, True, True, ''
+            return CiSelection([dispatch_pkg], lint_rust=lint_rust)
+        return CiSelection(list_packages('test'), check_rjai=True)
 
     changed: list[str] | None = None
     if event_name == 'pull_request':
@@ -912,27 +925,31 @@ def _resolve_ci_selection() -> tuple[list[str], bool, bool, bool, str]:
             changed = _git_changed_paths(base, 'HEAD')
 
     if changed is None:
-        return all_test, True, True, True, ''
+        return CiSelection(list_packages('test'), check_rjai=True)
 
     if 'CHANGELOG.md' in changed:
         changelog_releases()
     flags = classify_paths(changed)
-    selected = route_paths(changed)
-    return selected, flags['python'], flags['rust'], flags['tooling'], ''
+    return CiSelection(
+        route_paths(changed),
+        lint_python=flags['python'],
+        lint_rust=flags['rust'],
+        check_tooling=flags['tooling'],
+        check_rjai=flags['rjai'],
+    )
 
 
 def run_ci() -> None:
-    selected, lint_python, lint_rust, check_tooling, release_package = (
-        _resolve_ci_selection()
-    )
+    selection = _resolve_ci_selection()
     outputs = plan_ci(
-        selected_packages=selected,
+        selected_packages=selection.packages,
         ref=os.environ.get('GITHUB_REF', ''),
         full_wheel_matrix=os.environ.get('FULL_WHEEL_MATRIX') == 'true',
-        lint_python=lint_python,
-        lint_rust=lint_rust,
-        check_tooling=check_tooling,
-        release_package=release_package,
+        lint_python=selection.lint_python,
+        lint_rust=selection.lint_rust,
+        check_tooling=selection.check_tooling,
+        check_rjai=selection.check_rjai,
+        release_package=selection.release_package,
     )
     write_outputs(outputs)
 

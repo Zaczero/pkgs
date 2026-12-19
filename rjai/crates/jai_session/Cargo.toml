@@ -1,0 +1,31 @@
+[package]
+name = "jai_session"
+edition.workspace = true
+publish.workspace = true
+
+[features]
+compiler-wait-fixture = []
+
+[dependencies]
+jai_codetree = { path = "../jai_codetree" }
+jai_base = { path = "../jai_base" }
+jai_core = { path = "../jai_core" }
+jai_intern = { path = "../jai_intern" }
+jai_ir = { path = "../jai_ir" }
+jai_parse = { path = "../jai_parse" }
+jai_check = { path = "../jai_check" }
+jai_compiler_schema = { path = "../jai_compiler_schema" }
+jai_comptime_protocol = { path = "../jai_comptime_protocol" }
+jai_engine = { path = "../jai_engine" }
+jai_lower_jir = { path = "../jai_lower_jir" }
+jai_module_libraries = { path = "../jai_module_libraries" }
+jai_semantic_model = { path = "../jai_semantic_model" }
+jai_jir = { path = "../jai_jir" }
+jai_vm = { path = "../jai_vm" }
+hashbrown.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

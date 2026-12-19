@@ -1,0 +1,120 @@
+name: RJAI Linux qualification
+
+on:
+  # Ordinary CI calls only the source smoke test on the oldest supported LLVM.
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Linux build to qualify (does not publish)
+        type: choice
+        options: [source, distribution, both]
+        required: true
+        default: source
+
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+    working-directory: rjai
+jobs:
+  source-build:
+    if: inputs.build != 'distribution'
+    name: System LLVM ${{ matrix.llvm }}
+    strategy:
+      fail-fast: false
+      matrix:
+        llvm: ${{ fromJSON(inputs.build && '[22,20]' || '[20]') }}
+    runs-on: ${{ matrix.llvm == 20 && 'ubuntu-24.04' || 'ubuntu-26.04' }}
+    env:
+      LLVM_MAJOR: ${{ matrix.llvm }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential "llvm-$LLVM_MAJOR-dev" "lld-$LLVM_MAJOR" bubblewrap
+          rustup toolchain install nightly --profile minimal
+          rustc -vV
+          config="llvm-config-$LLVM_MAJOR"
+          "$config" --version
+          "$config" --bindir >> "$GITHUB_PATH"
+          libllvm=$("$config" --link-shared --libfiles)
+          test -f "$libllvm"
+          echo "JAI_LIBLLVM=$libllvm" >> "$GITHUB_ENV"
+          cargo build --locked -p jai_driver --bin jai --message-format=json-render-diagnostics > "$RUNNER_TEMP/jai-source.jsonl"
+          jai=$(python3 tools/cargo_artifacts.py "$RUNNER_TEMP/jai-source.jsonl" jai)
+          echo "JAI_BIN=$jai" >> "$GITHUB_ENV"
+      - name: Emit and run with the distro DSO
+        run: |
+          jai="$JAI_BIN"
+          cp crates/jai_driver/tests/hello.jai "$RUNNER_TEMP/hello.jai"
+          cd "$RUNNER_TEMP"
+          if JAI_LIBLLVM="$PWD/absent.so" "$jai" build hello.jai --quiet -o absent 2>error; then
+            echo 'compiler ignored the explicit LLVM provider' >&2; exit 1
+          fi
+          grep -F "$PWD/absent.so" error
+          env -u JAI_LIBLLVM "$jai" run hello.jai --quiet -o discovered > actual
+          printf 'Hello, world!\n' | cmp - actual
+          "$jai" build hello.jai --quiet -o hello
+          ./hello > actual
+          printf 'Hello, world!\n' | cmp - actual
+      - name: Compiler diagnostics and packaging checks
+        run: |
+          python3 -B -m unittest discover -s tools -p 'test_*.py'
+  universal:
+    if: inputs.build == 'distribution' || inputs.build == 'both'
+    name: Jammy / static LLVM / GLIBC 2.35
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake zstd zlib1g-dev libzstd-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user gdb bubblewrap patchelf xxhash
+          rustup toolchain install nightly --profile minimal --component rust-src --target aarch64-unknown-linux-gnu
+          rustc -vV
+          release=$(python3 tools/release_name.py)
+          echo "JAI_INSTALL=$RUNNER_TEMP/jai-release/qualification/unpack/$release" >> "$GITHUB_ENV"
+          # A standalone unpack check can report missing cross tools as skips.
+          # This job must qualify both ARM64 generation and execution.
+          command -v aarch64-linux-gnu-gcc
+          command -v qemu-aarch64
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          tools/linux-ci/jammy.sh "$RUNNER_TEMP/jai-release"
+      - name: Run desktop tests against the qualified archive
+        timeout-minutes: 20
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config fontconfig fonts-dejavu-core xvfb xauth xclip \
+            libx11-dev libxtst-dev libxcursor-dev libxrandr-dev libxfixes-dev \
+            libgl-dev libglx-mesa0 libgl1-mesa-dri libsdl2-dev libvulkan-dev mesa-vulkan-drivers
+          tools/linux-ci/desktop.sh "$JAI_INSTALL"
+      - name: Set up playground test tools
+        run: |
+          sudo apt-get install -y --no-install-recommends libcap-dev meson ninja-build pkg-config unzip
+          tools/linux-ci/setup-playground.sh "$RUNNER_TEMP/jai-playground-tools"
+          echo "$RUNNER_TEMP/jai-playground-tools/bin" >> "$GITHUB_PATH"
+      - name: Run playground against the qualified archive
+        working-directory: rjai/playground
+        env:
+          # Use the runner's installed browser, including its stock sandbox.
+          CHROMIUM_BIN: /usr/bin/google-chrome
+        run: |
+          export JAI_BIN="$JAI_INSTALL/bin/jai"
+          bun --version
+          node --version
+          "$CHROMIUM_BIN" --version
+          bwrap --version
+          bun test --no-env-file

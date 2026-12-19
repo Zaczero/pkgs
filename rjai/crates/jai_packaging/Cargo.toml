@@ -1,0 +1,23 @@
+[package]
+name = "jai_packaging"
+edition.workspace = true
+publish.workspace = true
+
+[package.metadata.cargo-shear]
+# Cargo exposes the archive through CARGO_STATICLIB_FILE_JAI_RUNTIME_STATICLIB.
+ignored = ["jai_runtime_staticlib"]
+
+[dependencies]
+blake3.workspace = true
+jai_base = { path = "../jai_base" }
+jai_module_libraries = { path = "../jai_module_libraries" }
+jai_process = { path = "../jai_process" }
+jai_native_providers = { path = "../jai_native_providers", default-features = false, features = ["stb-image", "stb-image-write", "stb-image-resize", "stb-vorbis", "freetype"] }
+jai_runtime = { path = "../jai_runtime" }
+jai_runtime_staticlib = { path = "../jai_runtime_staticlib", artifact = "staticlib" }
+
+[dev-dependencies]
+jai_test_support = { path = "../jai_test_support" }
+
+[lints]
+workspace = true

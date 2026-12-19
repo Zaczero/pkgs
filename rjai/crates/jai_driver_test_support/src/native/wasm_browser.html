@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Jai memory64 browser host</title>
+<canvas id="canvas"></canvas>
+<button id="interact">Draw</button>
+<pre id="stdout"></pre>
+<pre id="stderr"></pre>
+<output id="result" data-status="loading"></output>
+<script>
+{{HOST_JS}}
+const result = document.getElementById("result");
+const canvas = document.getElementById("canvas");
+let debugBreaks = 0;
+try {
+  const instance = instantiateWasm64(new Uint8Array([{{MODULE_BYTES}}]), {
+    canvas,
+    write(bytes, toStandardError) {
+      document.getElementById(toStandardError ? "stderr" : "stdout").textContent +=
+        new TextDecoder().decode(bytes);
+    },
+    debugBreak() { debugBreaks += 1; },
+  });
+  result.dataset.initial = instance.exports.run(21n).toString();
+  let interactionError;
+  document.getElementById("interact").addEventListener("click", () => {
+    try {
+      result.dataset.interaction = instance.exports.interact(5n).toString();
+      result.dataset.pixel = canvas.getContext("2d").getImageData(3, 4, 1, 1).data.join(",");
+    } catch (error) {
+      interactionError = error;
+    }
+  });
+  document.getElementById("interact").click();
+  if (interactionError) throw interactionError;
+  if (instance.exports.exercise) {
+    result.dataset.exercise = instance.exports.exercise().toString();
+  }
+  result.dataset.debugBreaks = debugBreaks.toString();
+  result.dataset.status = "passed";
+} catch (error) {
+  result.dataset.status = "failed";
+  result.textContent = error.message;
+}
+</script>
+</html>

@@ -4,7 +4,7 @@
 [gres](#gres) · [h2corn](#h2corn) · [httpx-secure](#httpx-secure) ·
 [jinja2-htmlmin](#jinja2-htmlmin) · [lrucache-rs](#lrucache-rs) ·
 [osm-shortlink](#osm-shortlink) · [polyline-rs](#polyline-rs) ·
-[sizestr](#sizestr) · [starlette-compress](#starlette-compress) ·
+[rjai](#rjai) · [sizestr](#sizestr) · [starlette-compress](#starlette-compress) ·
 [totp-rs](#totp-rs) · [zid](#zid)
 
 ## blurhash-rs
@@ -675,6 +675,13 @@
 ### polyline-rs 1.0.0
 
 - Encode and decode Google Encoded Polyline strings in Python, with separate functions for latitude-first and longitude-first coordinate pairs and adjustable precision.
+
+## rjai
+
+### rjai 1.0.0
+
+- Initial release of RJAI, an unofficial Jai 0.2 compiler and standard library. Build native programs for Linux, Windows and macOS, or target Wasm64.
+- [Install the compiler](rjai/README.md#install-a-release) and run your first program with `jai run hello.jai`.
 
 ## sizestr
 

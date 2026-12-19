@@ -1,0 +1,5 @@
+extend = "../ruff.toml"
+
+[lint.extend-per-file-ignores]
+# Release qualification runs with python3 -m unittest, without pytest.
+"test_*.py" = ["pytest-unittest-assertion", "pytest-unittest-raises-assertion"]

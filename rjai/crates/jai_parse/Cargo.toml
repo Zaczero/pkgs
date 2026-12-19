@@ -1,0 +1,18 @@
+[package]
+name = "jai_parse"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+jai_base = { path = "../jai_base" }
+jai_core = { path = "../jai_core" }
+unicode-ident = "1"
+bitflags.workspace = true
+smallvec.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+jai_test_support = { path = "../jai_test_support" }
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "jai_llvm"
+edition.workspace = true
+publish.workspace = true
+
+[features]
+static-llvm = []
+
+[dependencies]
+thiserror.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+libloading = "0.9.0"
+jai_semantic_model = { path = "../jai_semantic_model" }
+
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))'.dependencies]
+libc = "0.2.189"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[dev-dependencies]
+jai_test_support = { path = "../jai_test_support" }
+
+[lints]
+workspace = true

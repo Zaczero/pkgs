@@ -1,0 +1,62 @@
+nextest-version = { required = "0.9.130" }
+
+[profile.default]
+# The default collection is nextest's all() set: every non-ignored default-host
+# unit, integration and native correctness test runs here.
+# Timeouts bound stalled execution; they are not performance assertions.
+slow-timeout = { period = "5s", terminate-after = 6, grace-period = "1s" }
+leak-timeout = { period = "1s", result = "fail" }
+fail-fast = false
+
+[[profile.default.overrides]]
+filter = 'package(jai_parse) & binary(corpus) & test(=syntax_pool_observes_reserved_width_and_visits_every_item)'
+threads-required = 2
+
+[[profile.default.overrides]]
+filter = 'package(jai_codegen_llvm) & binary(corpus_differential) & test(=file_sample::differential_parser_pool_observes_width_and_completes_every_item)'
+threads-required = 2
+
+[[profile.default.overrides]]
+filter = 'package(jai_codegen_llvm) & binary(corpus_differential) & test(=differential_scan_pool_observes_width_and_completes_every_item)'
+threads-required = 2
+
+[[profile.default.overrides]]
+# Math oracles compile and execute complete programs through CTFE and native
+# paths; the unoptimized scalar cases take about 90 seconds individually.
+filter = 'package(=jai_driver) & binary(=math_numerics)'
+slow-timeout = { period = "60s", terminate-after = 10, grace-period = "2s" }
+
+[[profile.default.overrides]]
+# These end-to-end fixtures run the binding generator in the debug compiler.
+# Full callback observation routinely takes 50–80s even on a healthy run.
+filter = 'package(=jai_driver) & binary(=stdlib) & test(/^iprof_bindings_gen::(callback_observation_preserves_saved_edits_and_reachable_edges|existing_native_binding_recipe)$/)'
+slow-timeout = { period = "30s", terminate-after = 6, grace-period = "1s" }
+
+# Corpus sweeps resolve their outer pool from the reserved invocation capacity;
+# each per-file compiler child is limited separately to one worker.
+[[profile.default.overrides]]
+filter = 'package(jai_parse) & binary(corpus) & test(=corpus_test_syntax)'
+threads-required = "num-test-threads"
+slow-timeout = { period = "60s", terminate-after = 30, grace-period = "1s" }
+
+[[profile.default.overrides]]
+# These selected corpus runs reserve the invocation budget; their nested pools
+# consume only the worker width passed by the test harness.
+filter = 'package(jai_codegen_llvm) & binary(corpus_differential) & test(/^corpus_test_vm_and_llvm_backend_(smoke|broad)$/)'
+threads-required = "num-test-threads"
+
+[profile.corpus]
+# Only the explicit sweeps need external input. Use --run-ignored only.
+default-filter = "test(/^corpus_test_(syntax|vm_and_llvm_backend_(smoke|broad))$/)"
+slow-timeout = { period = "60s", terminate-after = 30, grace-period = "1s" }
+
+[profile.avx2]
+# Run AVX2 controls on a compatible host with --run-ignored all.
+default-filter = "test(/inline_assembly_ctfe_preserves_original_and_ymm_upper_lanes|inline_assembly_executes_a_ymm_plan_and_returns_all_lanes|vsib_gather_keeps_masked_destination_and_mask_dependencies/)"
+slow-timeout = { period = "30s", terminate-after = 2, grace-period = "1s" }
+
+[profile.census]
+# Longer containment for full-suite and integration runs.
+inherits = "default"
+slow-timeout = { period = "60s", terminate-after = 10, grace-period = "2s" }
+leak-timeout = { period = "10s", result = "fail" }

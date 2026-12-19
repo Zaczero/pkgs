@@ -1,0 +1,60 @@
+#ifndef JAI_VULKAN_PROVIDER_FIXTURE_H
+#define JAI_VULKAN_PROVIDER_FIXTURE_H
+
+#include <stdint.h>
+
+enum Fixture_Command {
+    FIXTURE_ENUMERATE_PHYSICAL_DEVICES,
+    FIXTURE_QUEUE_FAMILY_PROPERTIES,
+    FIXTURE_INSTANCE_EXTENSIONS,
+    FIXTURE_DEVICE_EXTENSIONS,
+    FIXTURE_INSTANCE_LAYERS,
+    FIXTURE_DEVICE_LAYERS,
+    FIXTURE_IMAGE_SPARSE_REQUIREMENTS,
+    FIXTURE_SPARSE_FORMAT_PROPERTIES,
+    FIXTURE_PHYSICAL_DEVICE_GROUPS,
+    FIXTURE_IMAGE_SPARSE_REQUIREMENTS2,
+    FIXTURE_QUEUE_FAMILY_PROPERTIES2,
+    FIXTURE_SPARSE_FORMAT_PROPERTIES2,
+    FIXTURE_SURFACE_FORMATS,
+    FIXTURE_PRESENT_MODES,
+    FIXTURE_SWAPCHAIN_IMAGES,
+    FIXTURE_PRESENT_RECTANGLES,
+    FIXTURE_DISPLAY_PROPERTIES,
+    FIXTURE_DISPLAY_PLANE_PROPERTIES,
+    FIXTURE_PLANE_DISPLAYS,
+    FIXTURE_DISPLAY_MODE_PROPERTIES,
+    FIXTURE_QUEUE_FAMILY_PROPERTIES2_KHR,
+    FIXTURE_SPARSE_FORMAT_PROPERTIES2_KHR,
+    FIXTURE_PHYSICAL_DEVICE_GROUPS_KHR,
+    FIXTURE_DISPLAY_PROPERTIES2_KHR,
+    FIXTURE_DISPLAY_PLANE_PROPERTIES2_KHR,
+    FIXTURE_DISPLAY_MODE_PROPERTIES2_KHR,
+    FIXTURE_IMAGE_SPARSE_REQUIREMENTS2_KHR,
+    FIXTURE_PAST_PRESENTATION_TIMING,
+    FIXTURE_QUEUE_CHECKPOINT_DATA,
+    FIXTURE_SURFACE_FORMATS2,
+    FIXTURE_COMMAND_COUNT,
+};
+
+enum Fixture_Mode {
+    FIXTURE_NORMAL,
+    FIXTURE_QUERY_ZERO,
+    FIXTURE_QUERY_ERROR,
+    FIXTURE_FILL_ERROR,
+    FIXTURE_FILL_ZERO,
+    FIXTURE_GROWTH,
+};
+
+void vulkan_fixture_set_mode(int32_t mode);
+uint32_t vulkan_fixture_call_count(uint32_t command);
+uint32_t vulkan_fixture_inputs_valid(void);
+uint32_t vulkan_fixture_validate(uint32_t command, const void *data, uint32_t count, uint64_t stride);
+uint64_t vulkan_fixture_layout_count(void);
+uint64_t vulkan_fixture_expected_layout_count(void);
+uint64_t vulkan_fixture_layout_value(uint64_t index);
+void vulkan_fixture_corrupt_layout_value(uint64_t index, uint64_t delta);
+uint64_t vulkan_fixture_enum_count(void);
+int64_t vulkan_fixture_enum_value(uint64_t index);
+
+#endif
