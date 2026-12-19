@@ -1,7 +1,6 @@
 /** The release record is public. Validate before writing it and before rendering static HTML. */
 import { basename } from "node:path";
 import { readFileSync } from "node:fs";
-import { createHash } from "node:crypto";
 import { archiveName, archiveSize, checkAssetUrl, downloads, hosts, repository as repo, validDate, validVersion, type Host } from "./github.ts";
 
 export const version = readFileSync(new URL("../VERSION", import.meta.url), "utf8").trimEnd();
@@ -33,13 +32,11 @@ function validateRecord(host: Host, r: Release) {
   checkAssetUrl(r.url, `rjai-${r.version}`, archiveName(host, r.version));
 }
 
-export function validate(releases: Staging, mode: "build" | "serve" = "build") {
+export function validate(releases: Staging): asserts releases is Releases {
   if (!releases || typeof releases !== "object" || Array.isArray(releases)) throw Error("Invalid release record");
-  if (mode === "serve" && !Object.keys(releases).length) return;
   for (const host of Object.keys(releases)) checkHost(host);
   for (const host of hosts) {
     const record = releases[host];
-    if (mode === "serve" && host.endsWith("-arm64") && !Object.hasOwn(releases, host)) continue;
     if (!record) throw Error(`Missing ${host} release`);
     validateRecord(host, record);
     const primary = releases.linux;
@@ -52,35 +49,31 @@ export function validate(releases: Staging, mode: "build" | "serve" = "build") {
 const source = `${repo}/tree/HEAD/rjai`;
 const guide = `${repo}/blob/HEAD/rjai/BUILD.md`;
 
-function download(host: Host, release: Release | undefined) {
+function download(host: Host, release: Release) {
   const { platform } = downloads[host];
-  if (!release) return `<div class="release"><div class="toolbar">
-          <button class="fetch" disabled>${platform}</button>
-          <span>Awaiting build</span>
-        </div></div>`;
   const { version, bytes, url } = release;
   return `<div class="release">
         <div class="toolbar">
-          <a class="fetch" data-archive="${host}" href="${url}">
+          <a class="fetch" href="${url}">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 1v9M4 6.5 8 10.5l4-4M2 14.5h12"/></svg>
             <span>${archiveName(host, version)}</span>
           </a>
           <dl>
             <div><dt>Platform</dt><dd>${platform}</dd></div>
-            <div><dt>Size</dt><dd class="size">${archiveSize(bytes)}</dd></div>
+            <div><dt>Size</dt><dd>${archiveSize(bytes)}</dd></div>
           </dl>
         </div>
       </div>`;
 }
 
 /** Render the guides statically, including for visitors without JavaScript. */
-export function render(html: string, releases: Staging, mode: "build" | "serve" = "build") {
-  validate(releases, mode);
-  const latest = releases.linux;
-  const current = latest?.version ?? version;
-  const details = latest ? `<p class="release-info" aria-live="polite">
-    <a href="${repo}/releases/tag/rjai-${latest.version}">RJAI ${latest.version} on GitHub</a> · <time>${latest.date}</time>
-  </p>` : "";
+export function render(html: string, releases: Staging) {
+  validate(releases);
+  const release = releases.linux;
+  const tag = `rjai-${release.version}`;
+  const details = `<p class="release-info">
+    <a href="${repo}/releases/tag/${tag}">RJAI ${release.version} on GitHub</a> · <time datetime="${release.date}">${release.date}</time>
+  </p>`;
   const pair = (primary: Host, secondary: Host) =>
     download(primary, releases[primary]) + download(secondary, releases[secondary]) + details;
   const values: Record<string, string> = {
@@ -102,11 +95,10 @@ main :: () {
 }</pre></figure>
         <pre><span class="keyword">jai</span> run hello.jai
 <span class="keyword">jai</span> help</pre>`,
-    source, guide, version: current,
-    // A changed fallback must not reuse a browser response checked against an older one.
-    pin: mode === "build" ? createHash("sha256").update(JSON.stringify(releases)).digest("hex").slice(0, 20) : "",
-    linuxFile: archiveName("linux", current), windowsFile: archiveName("windows", current),
-    macosFile: archiveName("macos-arm64", current),
+    source, guide, tag,
+    linuxFile: archiveName("linux", release.version),
+    windowsFile: archiveName("windows", release.version),
+    macosFile: archiveName("macos-arm64", release.version),
     linux: pair("linux", "linux-arm64"),
     windows: pair("windows", "windows-arm64"),
     macos: pair("macos-arm64", "macos-x64"),

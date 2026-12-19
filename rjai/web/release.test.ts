@@ -4,7 +4,8 @@ import keywords from "../crates/jai_parse/src/keywords.json" with { type: "json"
 import { tokens } from "./highlight.ts";
 import { artifactPath, buildExamples } from "./prebuild.ts";
 import { platform } from "./platform.ts";
-import { render, validate } from "./release.ts";
+import { render } from "./release.ts";
+import { releaseFixture } from "./release.fixture.ts";
 
 const html = await Bun.file(`${import.meta.dir}/index.html`).text();
 const base = "https://github.com/Zaczero/pkgs/releases/download/rjai-1.0.0/rjai-1.0.0";
@@ -13,29 +14,32 @@ const release = {
   sha256: "a".repeat(64), commit: "b".repeat(40),
 };
 const windowsRelease = {
-  ...release, url: base + "-windows-x64.zip", sha256: "c".repeat(64),
+  ...release, bytes: 2 * 1048576, url: base + "-windows-x64.zip", sha256: "c".repeat(64),
 };
 const macosRelease = {
-  ...release, url: base + "-macos-x64.tar.xz", sha256: "d".repeat(64),
+  ...release, bytes: 3 * 1048576, url: base + "-macos-x64.tar.xz", sha256: "d".repeat(64),
 };
-const armRelease = { ...release, url: base + "-macos-arm64.tar.xz", sha256: "e".repeat(64) };
+const armRelease = { ...release, bytes: 4 * 1048576, url: base + "-macos-arm64.tar.xz", sha256: "e".repeat(64) };
 const staged = { linux: release, windows: windowsRelease, "macos-x64": macosRelease };
 const releases = { ...staged, "macos-arm64": armRelease,
-  "linux-arm64": { ...release, url: base + "-linux-arm64.tar.xz", sha256: "f".repeat(64) },
-  "windows-arm64": { ...release, url: base + "-windows-arm64.zip", sha256: "1".repeat(64) },
+  "linux-arm64": { ...release, bytes: 5 * 1048576, url: base + "-linux-arm64.tar.xz", sha256: "f".repeat(64) },
+  "windows-arm64": { ...release, bytes: 6 * 1048576, url: base + "-windows-arm64.zip", sha256: "1".repeat(64) },
 };
 
 test("the page renders each archive and links to GitHub for release details", () => {
   const page = render(html, releases);
   expect(page).not.toContain("{{");
   for (const record of Object.values(releases)) {
-    expect(page.split(`href="${record.url}"`)).toHaveLength(2);
+    const [_, card, duplicate] = page.split(`href="${record.url}"`);
+    expect(duplicate).toBeUndefined();
+    expect(card?.split("</dl>")[0]).toContain(`<dd>${(record.bytes / 1048576).toFixed(1)} MiB</dd>`);
     expect(page).not.toContain(record.sha256);
   }
   expect(page).not.toContain(release.commit.slice(0, 12));
   expect(page).not.toContain("SHA-256");
-  expect(page).toMatch(/data-pin="[0-9a-f]{20}"/);
-  for (const field of [release.date, "1.0 MiB", "MSVC build tools",
+  expect(page).not.toMatch(/data-(pin|version)=/);
+  expect(page.match(/<p class="release-info">/g)).toHaveLength(3);
+  for (const field of [`<time datetime="${release.date}">${release.date}</time>`, "MSVC build tools",
       "Xcode Command Line Tools", 'href="https://github.com/Zaczero/pkgs/tree/HEAD/rjai"',
       'href="https://github.com/Zaczero/pkgs/blob/HEAD/rjai/BUILD.md',
       'href="https://github.com/Zaczero/pkgs/releases/tag/rjai-1.0.0"']) {
@@ -86,28 +90,12 @@ test("each install guide separates shell setup, Jai source and run commands", ()
   }
 });
 
-test("local previews reserve all six slots without inventing downloads", async () => {
-  const page = render(html, {}, "serve");
-  const version = (await Bun.file(`${import.meta.dir}/../VERSION`).text()).trim();
-  expect(page).toContain('data-pin=""');
-  expect(page).toContain(`rjai-${version}.tar.xz`);
-  expect(page).not.toContain("/releases/");
-  for (const label of ["Linux x64", "Linux ARM64", "Windows x64", "Windows ARM64", "Apple Silicon", "Intel Mac"]) {
-    expect(page).toContain(`disabled>${label}`);
-  }
+test("the renderer needs all six archives and uses the same guides with a local fixture", () => {
   expect(() => render(html, {})).toThrow("linux");
-  const preview = render(html, staged, "serve");
-  expect(preview).toContain("/releases/tag/rjai-1.0.0");
-  for (const record of Object.values(staged)) {
-    expect(preview).toContain(record.url);
-    expect(preview).not.toContain(record.sha256);
-  }
-  expect(preview).not.toContain(release.commit.slice(0, 12));
-  expect(preview).toContain("disabled>Apple Silicon");
-  expect(preview).not.toContain(armRelease.url);
-  expect(() => render(html, { ...staged, "macos-arm64": macosRelease }, "serve")).toThrow();
   expect(() => render(html, staged)).toThrow("linux-arm64");
-  validate(await Bun.file(`${import.meta.dir}/release.json`).json(), "serve");
+  const preview = render(html, releaseFixture);
+  expect(preview.match(/class="fetch" href=/g)).toHaveLength(6);
+  expect(preview.match(/class="[^"]*filename">rjai-0\.0\.0/g)).toHaveLength(3);
 });
 
 test("reject inconsistent or malformed publication data", () => {

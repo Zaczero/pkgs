@@ -88,6 +88,13 @@ function layout() {
 
 async function examples() {
   const initial = layout();
+  const section = element("download");
+  const guides = () => Array.from(section.querySelectorAll("[data-host]"), guide => guide.innerHTML);
+  const staticGuides = guides();
+  check(section.querySelectorAll("a.fetch[href]").length === 6 && !section.querySelector("[aria-busy]"),
+    "Expected all six downloads in the initial HTML");
+  check(source.getAttribute("aria-describedby") === "editing" && !!document.getElementById("editing"),
+    "Editor description should cover only its keyboard affordance");
   const barHeight = element("status").parentElement!.getBoundingClientRect().height;
   const controls = ["examples", "opt", "run", "view-output", "view-asm", "split", "grow"];
   check(source.readOnly && controls.every(id => element(id).closest("[inert]")), "Controls live before initialization");
@@ -111,29 +118,18 @@ async function examples() {
   check(!element("metrics").textContent && output.classList.contains("previous"), "Draft still claims the preview as its output");
   edit(draft);
   check(!output.classList.contains("previous") && output.textContent === preview, "Lost preview after undo");
-  const section = element("download");
-  check(section.querySelectorAll("a.fetch[href]").length === 6 && section.querySelector(".release-info[aria-busy=true]"),
-    "Expected the fallback downloads while checking for updates");
+  check(guides().every((guide, index) => guide === staticGuides[index]) && !section.querySelector("[aria-busy]"),
+    "Page startup changed the static downloads");
   section.querySelector<HTMLInputElement>("[value=windows]")!.click();
-  function guideLayout() {
-    const guide = section.querySelector('[data-host="windows"]')!;
-    const commands = guide.querySelector("pre")!;
-    const bounds = ["288px", "324px", ""].map(width => {
-      section.style.width = width;
-      check(commands.scrollWidth === commands.clientWidth, "Install command overflow");
-      return [guide.querySelector("table")!.getBoundingClientRect().top, commands.getBoundingClientRect().bottom];
-    });
-    return JSON.stringify(bounds);
+  const commands = section.querySelector('[data-host="windows"] pre')!;
+  for (const width of ["288px", "324px", ""]) {
+    section.style.width = width;
+    check(commands.scrollWidth === commands.clientWidth, "Install command overflow");
   }
-  const before = guideLayout();
   const link = document.querySelector<HTMLAnchorElement>('footer a[rel="license"]');
   check(link?.checkVisibility(), "Missing Playground notices link");
   const notices = await fetch(link!.href);
   check(notices.ok && (await notices.text()).includes("Developed at SunSoft"), "Missing FDLIBM notices");
-  await fetch("/publish");
-  await until("updated downloads", () => !section.querySelector("[aria-busy]"));
-  await expectDownloads("/api/release");
-  check(guideLayout() === before, "Release refresh moved the installation guide");
   for (const [platform, expected] of [["windows", "Developer PowerShell"], ["macos", "Xcode"], ["linux", "Ubuntu"]]) {
     const choice = document.querySelector<HTMLInputElement>(`input[name=platform][value=${platform}]`)!;
     choice.click();
@@ -162,23 +158,30 @@ async function examples() {
     check(links.length === labels.length && links.every((link, index) => {
       const card = link.closest(".release")!;
       return link.pathname.endsWith("/" + link.textContent.trim()) && card.querySelector("dd")?.textContent === labels[index] &&
-        card.textContent.includes("42.0 MiB");
+        /\d+\.\d MiB/.test(card.textContent);
     }), `Wrong downloads for ${platform}`);
     const tags = visible[0].querySelectorAll<HTMLAnchorElement>('a[href*="/releases/tag/"]');
     const tag = links[0].pathname.split("/").at(-2)!;
     const install = visible[0].querySelector("pre")!;
-    check(tag === "rjai-100.10.0" && visible[0].querySelector("time")?.textContent === "2026-12-10" &&
-      install.textContent.includes(links[0].textContent.trim()) && install.querySelector(".folder")?.textContent === tag,
-      `Installation guide did not follow release for ${platform}`);
+    const time = visible[0].querySelector("time");
+    check(/^rjai-\d+\.\d+\.\d+$/.test(tag) && time?.textContent === time?.dateTime && /^\d{4}-\d\d-\d\d$/.test(time?.dateTime ?? "") &&
+      install.querySelector(".filename")?.textContent === links[0].textContent.trim() && install.textContent.includes(tag),
+      `Installation guide did not match the baked release for ${platform}`);
+    const hrefs = links.map(link => link.href);
     links[1].addEventListener("click", e => e.preventDefault(), { once: true });
     links[1].click();
-    check(install.textContent.includes(links[1].textContent.trim()), `Wrong alternate archive for ${platform}`);
+    check(install.querySelector(".filename")?.textContent === links[1].textContent.trim(), `Wrong alternate archive for ${platform}`);
+    links[0].addEventListener("auxclick", e => e.preventDefault(), { once: true });
+    links[0].dispatchEvent(new MouseEvent("auxclick", { button: 1, cancelable: true }));
+    check(install.querySelector(".filename")?.textContent === links[0].textContent.trim() &&
+      links.every((link, index) => link.href === hrefs[index]), `Wrong middle-click archive for ${platform}`);
     check(tags.length === 1 && tags[0].pathname.endsWith("/" + tag) && tags[0].textContent.includes(tag.slice(5)),
       `Expected a single release link for ${platform}`);
     check(links[0].getBoundingClientRect().bottom < links[1].getBoundingClientRect().top,
       `Expected stacked downloads for ${platform}`);
     check(source.value === draft && !listing.clientWidth, "Platform choice changed the playground");
   }
+  await expectDownloads();
   element("run").click();
   await until("Worker exit", () => element("status").textContent.includes("Exit 0"));
   check(element("status").parentElement!.getBoundingClientRect().height === barHeight, "Timings resized the status bar");

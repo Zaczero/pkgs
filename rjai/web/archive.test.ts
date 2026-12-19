@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { inspect, validate, version, type Releases } from "./release.ts";
-import { newerRelease, publicationAssets } from "./github.ts";
 import { latest, update } from "./update.ts";
 
 const root = `rjai-${version}`;
@@ -24,8 +23,6 @@ test("all published hosts require matching source, version and host-specific fil
     const partial: Partial<Releases> = { ...all };
     delete partial[host];
     expect(() => validate(partial)).toThrow(host);
-    if (host.endsWith("-arm64")) validate(partial, "serve");
-    else expect(() => validate(partial, "serve")).toThrow(host);
   }
   for (const change of [{ url: linux.url }, { sha256: "" }, { commit: "c".repeat(40) },
     { date: "2026-01-01" }, { version: "0.1.0", url: windows.url.replaceAll(root, "rjai-0.1.0") }]) {
@@ -52,19 +49,6 @@ test("select the highest numeric public standalone version across pages", async 
     return Response.json(page === 1 ? first : second);
   });
   expect(selected.tag_name).toBe("rjai-1.10.0");
-});
-
-test("switch all six links together, never downgrade or redirect an archive", () => {
-  const assets = [...Object.values(archives), "SHA256SUMS"].map(name => ({ name, state: "uploaded",
-    size: 1024, digest: "sha256:" + "a".repeat(64), browser_download_url: base + name }));
-  const info = { version, ...publicationAssets({ ...publication, assets }) };
-  expect(newerRelease(info, "0.0.0")?.get("windows")?.url).toBe(url("windows"));
-  expect(newerRelease(info, version)).toBeUndefined();
-  expect(newerRelease(info, "4294967295.0.0")).toBeUndefined();
-  const files = info.archives;
-  expect(newerRelease({ ...info, archives: [...files.slice(1), files[1]] }, "0.0.0")).toBeUndefined();
-  files.at(-1)!.url = "https://example.org/archive.zip";
-  expect(() => newerRelease(info, "0.0.0")).toThrow("GitHub Release asset");
 });
 
 test("replace the download table only after verifying all six attested archives", async () => {

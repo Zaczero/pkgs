@@ -6,6 +6,7 @@ import { expectedStdout } from "../playground/tests/fixtures.ts";
 import { prebuild, type Entry } from "./prebuild.ts";
 import { highlight, lineNumbers } from "./highlight.ts";
 import { render, validate, version } from "./release.ts";
+import { releaseFixture } from "./release.fixture.ts";
 import { browserReporting } from "./reporting.ts";
 
 function playground(html: string, entries: Entry[]) {
@@ -33,10 +34,15 @@ const target = process.env.LOCAL_API ?? "http://127.0.0.1:3000";
 export default defineConfig(async ({ command, mode }): Promise<UserConfig> => {
   // Bundle the live-API site for CI, never into Wrangler's deployment directory.
   const check = command === "build" && mode === "ci";
-  const rendering = check ? "serve" : command;
-  const release = await Bun.file("release.json").json();
-  validate(release, rendering);
-  const built = rendering === "build" ? await prebuild(release.linux) : undefined;
+  const production = command === "build" && !check;
+  const records = check ? releaseFixture : await Bun.file("release.json").json();
+  const release = command === "serve" && records && typeof records === "object" &&
+    !Array.isArray(records) && !Object.keys(records).length ? releaseFixture : records;
+  validate(release);
+  if (production && release.linux.version !== version) {
+    throw Error(`Expected RJAI ${version} in release.json; got ${release.linux.version}`);
+  }
+  const built = production ? await prebuild(release.linux) : undefined;
   const entries: Entry[] = built?.manifest ?? examples.map(({ id, title, source }) => ({ id, title, example: { source } }));
   // Inline just the opening example’s recorded output. Run still loads its Wasm on demand.
   entries[0].preview = expectedStdout[entries[0].id];
@@ -52,16 +58,30 @@ export default defineConfig(async ({ command, mode }): Promise<UserConfig> => {
     },
     plugins: [{
       name: "release",
-      transformIndexHtml: (html: string) => playground(render(html, release, rendering), entries),
+      transformIndexHtml: (html: string) => playground(render(html, release), entries),
       buildStart() {
         for (const file of built?.files ?? []) this.emitFile(file);
       },
-      async generateBundle() {
+      async generateBundle(_, bundle) {
         this.emitFile({ type: "asset", fileName: "_headers", source: await Bun.file("public/_headers").bytes() });
         this.emitFile({ type: "asset", fileName: noticesPath.slice(1), source: notices });
         // Vite injects runtime helpers even when no browser dependencies are imported.
         const license = Bun.file("node_modules/vite/LICENSE.md");
         this.emitFile({ type: "asset", fileName: "vite-LICENSE.md", source: await license.bytes() });
+        // Include notices for the SDK packages that survive tree shaking.
+        const sdkPackages = new Set<string>();
+        for (const chunk of Object.values(bundle)) {
+          if (chunk.type !== "chunk") continue;
+          for (const [id, module] of Object.entries(chunk.modules)) {
+            const name = /\/node_modules\/(@sentry\/[\w-]+)\//.exec(id)?.[1];
+            if (name && module.renderedLength > 0) sdkPackages.add(name);
+          }
+        }
+        if (sdkPackages.size) {
+          const licenses = await Promise.all([...sdkPackages].sort().map(async name =>
+            `${name}\n\n${(await Bun.file(`node_modules/${name}/LICENSE`).text()).trimEnd()}\n`));
+          this.emitFile({ type: "asset", fileName: "sentry-LICENSE.txt", source: licenses.join("\n-----\n\n") });
+        }
       },
     }],
     build: { outDir: check ? "dist-ci" : "dist", modulePreload: false, assetsInlineLimit: 0 },

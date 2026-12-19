@@ -28,7 +28,6 @@
   <main>
     <section id="playground">
       <h2>Playground</h2>
-      <p id="compilation">Edits compile automatically on our server. If the compiler fails internally, we send your exact source code to Sentry.</p>
       <noscript>Enable JavaScript for the playground.</noscript>
       <div id="bench">
         <div class="toolbar" inert>
@@ -45,7 +44,7 @@
               <div id="bands" aria-hidden="true"></div>
               <pre id="numbers" aria-hidden="true">[[numbers]]</pre>
               <pre id="paint" aria-hidden="true"><code>[[paint]]</code></pre>
-              <textarea id="source" aria-describedby="compilation editing" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" rows="6" wrap="off" readonly>
+              <textarea id="source" aria-describedby="editing" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" rows="6" wrap="off" readonly>
 [[source]]</textarea>
               <span id="editing" hidden>Tab indents. Press Escape then Tab to move focus.</span>
             </div>
@@ -78,7 +77,7 @@
         </div>
       </div>
     </section>
-    <section id="download" data-version="{{version}}" data-pin="{{pin}}">
+    <section id="download">
       <div class="download-heading">
         <h2>Download</h2>
         <div class="platform" role="radiogroup" aria-label="Installation platform">
@@ -97,7 +96,7 @@
           <tr><th>Void</th><td><code><span class="keyword">xbps-install</span> gcc xz</code></td></tr>
         </table>
         <pre><span class="keyword">tar</span> -xf <span class="filename">{{linuxFile}}</span>
-<span class="keyword">export</span> PATH=<wbr><span class="string">"<span class="directive">$PWD</span>/<span class="folder">rjai-{{version}}</span>/bin:<span class="directive">$PATH</span>"</span></pre>
+<span class="keyword">export</span> PATH=<wbr><span class="string">"<span class="directive">$PWD</span>/{{tag}}/bin:<span class="directive">$PATH</span>"</span></pre>
         {{hello}}
         <h2>Platforms</h2>
         <p>Both downloads require glibc 2.35 or newer. The Linux x64 download requires <code>x86-64-v2</code>. The linker uses zlib and libstdc++ (<code>GLIBCXX_3.4.30</code>).</p>
@@ -125,7 +124,7 @@
         </table>
         <p>Unpack RJAI in Developer PowerShell:</p>
         <pre><span class="keyword">Expand-Archive</span> <span class="arg">.\<span class="filename">{{windowsFile}}</span> .</span>
-<span class="directive">$env:Path</span> = <span class="string">"<span class="directive">$PWD</span>\<span class="folder">rjai-{{version}}</span>\bin;<span class="directive">$env:Path</span>"</span></pre>
+<span class="directive">$env:Path</span> = <span class="string">"<span class="directive">$PWD</span>\{{tag}}\bin;<span class="directive">$env:Path</span>"</span></pre>
         {{hello}}
         <h2>Platforms</h2>
         <table aria-label="Windows compiler targets">
@@ -151,7 +150,7 @@
           <tr><th>Intel Mac</th><td><code><span class="keyword">pixi</span> exec -s llvmdev -s lld <span class="arg">-- zsh</span></code></td></tr>
         </table>
         <pre><span class="keyword">tar</span> -xf <span class="arg filename">{{macosFile}}</span>
-<span class="keyword">export</span> PATH=<wbr><span class="string">"<span class="directive">$PWD</span>/<span class="folder">rjai-{{version}}</span>/bin:<span class="directive">$PATH</span>"</span></pre>
+<span class="keyword">export</span> PATH=<wbr><span class="string">"<span class="directive">$PWD</span>/{{tag}}/bin:<span class="directive">$PATH</span>"</span></pre>
         {{hello}}
         <h2>Platforms</h2>
         <table aria-label="macOS compiler targets">

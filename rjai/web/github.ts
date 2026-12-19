@@ -1,4 +1,4 @@
-/** GitHub release contract shared by the site build, edge cache and download controls. */
+/** GitHub release contract shared by the release verifier and static site build. */
 export const repo = "Zaczero/pkgs";
 export const repository = `https://github.com/${repo}`;
 
@@ -13,9 +13,6 @@ export const downloads = {
 export type Host = keyof typeof downloads;
 export const hosts = Object.keys(downloads) as Host[];
 
-/** A published tag is present, but its downloads do not match the release contract. */
-export class InvalidAssets extends Error {}
-
 export function archiveName(host: Host, version: string) {
   return `rjai-${version}${downloads[host].suffix}`;
 }
@@ -26,7 +23,7 @@ export function archiveSize(bytes: number) {
 
 export function checkAssetUrl(url: string, tag: string, name: string) {
   if (url !== `${repository}/releases/download/${tag}/${name}`) {
-    throw new InvalidAssets(`Expected GitHub Release asset ${name} for ${tag}`);
+    throw Error(`Expected GitHub Release asset ${name} for ${tag}`);
   }
 }
 
@@ -86,12 +83,12 @@ export function publicationAssets({ tag_name: tag, published_at, assets }: Publi
     throw Error(`Invalid publication date for ${tag}`);
   }
   if (!Array.isArray(assets)) throw Error(`Missing asset list for ${tag}`);
-  if (assets.length !== hosts.length + 1) throw new InvalidAssets(`Unexpected asset count for ${tag}`);
+  if (assets.length !== hosts.length + 1) throw Error(`Unexpected asset count for ${tag}`);
   function asset(name: string) {
     const metadata = assets.find(item => item.name === name);
     if (!metadata || metadata.state !== "uploaded" || !Number.isSafeInteger(metadata.size) || metadata.size <= 0 ||
         typeof metadata.digest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(metadata.digest)) {
-      throw new InvalidAssets(`Missing or invalid asset: ${name}`);
+      throw Error(`Missing or invalid asset: ${name}`);
     }
     checkAssetUrl(metadata.browser_download_url, tag, name);
     return { name, url: metadata.browser_download_url, bytes: metadata.size, sha256: metadata.digest.slice(7) };
@@ -99,21 +96,4 @@ export function publicationAssets({ tag_name: tag, published_at, assets }: Publi
   const archives = hosts.map(host => ({ host, ...asset(archiveName(host, tag.slice(5))) }));
   const sums = asset("SHA256SUMS");
   return { tag, date, archives, sums };
-}
-
-export type ReleaseInfo = { version: string; date: string; archives: ReturnType<typeof publicationAssets>["archives"] };
-
-/** Validate every destination before changing any of the six links. */
-export function newerRelease(info: ReleaseInfo, current: string) {
-  const { version, date, archives } = info;
-  if (!validVersion(version) || compareVersions(version, current) <= 0 || !validDate(date) ||
-      !Array.isArray(archives) || archives.length !== hosts.length) return;
-  const files = new Map(archives.map(file => [file.host, file]));
-  for (const host of hosts) {
-    const file = files.get(host);
-    if (!file || file.name !== archiveName(host, version) || !Number.isSafeInteger(file.bytes) || file.bytes <= 0 ||
-        typeof file.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(file.sha256)) return;
-    checkAssetUrl(file.url, `rjai-${version}`, file.name);
-  }
-  return files;
 }

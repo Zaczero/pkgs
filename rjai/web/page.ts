@@ -4,7 +4,7 @@ import { supportsMemory64 } from "../playground/runtime/memory64.ts";
 
 import type { startAudio } from "./audio.ts";
 import { selectPlatform } from "./platform.ts";
-import { refreshDownloads } from "./downloads.ts";
+import { selectArchive } from "./downloads.ts";
 import { installReporting } from "./reporting.ts";
 import type { DiagnosticMark } from "./diagnostics.ts";
 import { installEditing } from "./editor.ts";
@@ -20,7 +20,7 @@ const examples = __EXAMPLES__;
 selectPlatform();
 
 const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
-void refreshDownloads(byId("download"));
+selectArchive(byId("download"));
 const editor = byId<HTMLTextAreaElement>("source");
 const numbers = byId("numbers");
 const paint = byId("paint").firstElementChild as HTMLElement;

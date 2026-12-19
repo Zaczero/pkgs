@@ -42,18 +42,10 @@ p strong { font: bold .94em var(--mono); color: var(--rust) }
 #download:has([value=windows]:checked) [data-host]:not([data-host=windows]),
 #download:has([value=macos]:checked) [data-host]:not([data-host=macos]) { display: none }
 .release-info { font: .85rem/1.55 var(--mono); color: #536359 }
-/* A cache hit should not flash a spinner or move the install commands. */
-.release-info time { display: inline-block; position: relative }
-.release-info[aria-busy] time::after {
-  content: "Checking…"; position: absolute; inset: 0; background: #faf8ef;
-  visibility: hidden; animation: checking 0s .4s forwards;
-}
-@keyframes checking { to { visibility: visible } }
 .release { container-type: inline-size; margin: .9rem 0; font: .88rem/1.55 var(--mono); border: 1px solid var(--ink); background: #fffef9 }
 .release .toolbar { display: grid; grid-template-columns: 1fr auto; gap: .8rem 1.5rem; border: 0; background: none; padding-block: .85rem }
 .fetch { display: flex; justify-self: start; box-sizing: border-box; max-width: 100%; align-items: center; gap: .6rem; padding: .55rem 1.1rem; font-weight: bold; font-size: 1.15em; color: white; background: var(--green); text-decoration: none }
-button.fetch:disabled, a.fetch:not([href]) { background: var(--wash); color: var(--ink); cursor: default }
-a.fetch[href]:hover { color: white; background: var(--ink) }
+.fetch:hover { color: white; background: var(--ink) }
 .fetch svg { flex: none; width: 1em }
 dl, dd { margin: 0 }
 /* Reserve space for the longest host and size, not the current selection. */
@@ -82,7 +74,6 @@ th { font: bold .9em/1.75 var(--mono); color: var(--green) }
 h2 { margin: 1.8rem 0 .6rem; color: var(--green); text-transform: uppercase; font: bold 1.1rem/1.4 var(--mono); letter-spacing: .07em }
 h2::after { content: ""; flex: 1; border-top: 1px dashed var(--rule) }
 [hidden] { display: none !important }
-#compilation { margin-top: 0; max-width: none; font-size: .85rem; color: #536359 }
 #bench { font: .88rem/1.55 var(--mono); border: 1px solid var(--ink); background: #fffef9 }
 .toolbar { background: var(--wash); padding: .6rem .95rem; border-bottom: 1px solid var(--rule); justify-content: space-between }
 select, button { font: inherit; border: 1px solid #536359; color: inherit; border-radius: 0; background: #fffef9; min-height: 2.2rem; padding: .25rem .55rem; cursor: pointer; max-width: 100% }

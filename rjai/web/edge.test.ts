@@ -1,7 +1,5 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import edge from "./edge.ts";
-import { downloads, hosts, publicationAssets, type Publication } from "./github.ts";
-import { releaseResponse } from "./release-cache.ts";
 
 const env = { API_ORIGIN: "https://compiler.test", PROXY_SECRET: crypto.randomUUID() };
 const site = "https://site.test";
@@ -11,7 +9,7 @@ afterEach(() => mock.restore());
 
 test("unpublished routes never go upstream, and a redirect is not followed", async () => {
   const origin = spyOn(http, "fetch").mockImplementation(async () => Response.redirect(site));
-  for (const [path, status] of [["/assets/missing.js", 404], ["/api/compile", 405], ["/api/other", 404]] as const) {
+  for (const [path, status] of [["/assets/missing.js", 404], ["/api/compile", 405], ["/api/other", 404], ["/api/release?pin=old", 404]] as const) {
     const response = await edge.fetch(new Request(site + path, { headers }), env);
     expect(response.status).toBe(status);
     expect(response.headers.get("Cache-Control")).toBe("no-store");
@@ -112,122 +110,4 @@ test("the edge preserves gzip requests and the origin's flushed response encodin
   expect(response.headers.get("Vary")).toBe("Accept-Encoding");
   expect(response.headers.get("Cache-Control")).toBe("no-store, no-transform");
   expect(new Uint8Array(await response.arrayBuffer())).toEqual(body);
-});
-
-function publication(version: string): Publication {
-  const tag = `rjai-${version}`;
-  const names = hosts.map(host => tag + downloads[host].suffix).concat("SHA256SUMS");
-  return {
-    tag_name: tag, draft: false, prerelease: false, published_at: "2026-12-01T10:00:00Z",
-    assets: names.map(name => ({ name, state: "uploaded", size: 1024, digest: "sha256:" + "a".repeat(64),
-      browser_download_url: `https://github.com/Zaczero/pkgs/releases/download/${tag}/${name}` })),
-  };
-}
-
-// Keep stale entries to exercise the Worker's absolute expiry check too.
-function releaseCache() {
-  const store = new Map<string, Response>();
-  const cache = {
-    async match(key: string) { return store.get(key)?.clone(); },
-    async put(key: string, value: Response) { store.set(key, value); },
-  };
-  Reflect.set(globalThis, "caches", { default: cache });
-  let now = Date.now();
-  spyOn(Date, "now").mockImplementation(() => now);
-  return { store, advance(seconds: number) { now += seconds * 1000; } };
-}
-afterEach(() => { Reflect.deleteProperty(globalThis, "caches"); });
-
-const endpoint = `${site}/api/release`;
-const github = "https://api.github.com/repos/Zaczero/pkgs/releases?per_page=100&page=";
-
-test("GET release caches one complete publication per origin for a day, including time already spent at the edge", async () => {
-  const { store, advance } = releaseCache();
-  const entry = publication("10.0.0");
-  const first = Array(99).fill({ draft: true }).concat(publication("9.9.9"));
-  const upstream = spyOn(http, "fetch").mockImplementation(async url => Response.json(
-    String(url) === github + "1" ? first : [entry, { ...publication("11.0.0"), prerelease: true }],
-  ));
-  const get = (query: string, init?: RequestInit) => edge.fetch(new Request(endpoint + query, init), env);
-  expect((await get("", { method: "POST" })).status).toBe(405);
-  expect((await get("", { headers: { Origin: "https://elsewhere.test" } })).status).toBe(403);
-  expect(upstream).not.toHaveBeenCalled();
-  const response = await get("?pin=old", { headers: { Cookie: "test", Authorization: "client", Origin: site } });
-  expect(await response.json()).toEqual({ version: "10.0.0", date: "2026-12-01", archives: publicationAssets(entry).archives });
-  expect(upstream.mock.calls.map(([url]) => String(url))).toEqual([github + "1", github + "2"]);
-  for (const [, init] of upstream.mock.calls) {
-    expect(init).toMatchObject({ redirect: "manual", cache: "no-store" });
-    expect(init.signal).toBeInstanceOf(AbortSignal);
-    expect([...new Headers(init.headers).keys()].sort()).toEqual(["accept", "user-agent"]);
-  }
-  expect(store.get(endpoint)?.headers.get("Cache-Control")).toBe("public, max-age=86400");
-  advance(86399);
-  expect((await get("?pin=new")).headers.get("Cache-Control")).toBe("private, max-age=1");
-  expect(upstream).toHaveBeenCalledTimes(2);
-  advance(1);
-  upstream.mockResolvedValueOnce(Response.json([publication("11.0.0")]));
-  expect(await (await get("")).json()).toMatchObject({ version: "11.0.0" });
-});
-
-test("a failed page cannot publish a partial selection; back off internally on GitHub rate limits", async () => {
-  const { advance } = releaseCache();
-  const first = Array(99).fill({ draft: true }).concat(publication("1.0.0"));
-  const upstream = spyOn(http, "fetch").mockResolvedValueOnce(Response.json(first))
-    .mockResolvedValueOnce(new Response(null, { status: 403, headers: {
-      "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": String(Math.ceil(Date.now() / 1000) + 600),
-    } })).mockImplementation(async () => Response.json(first));
-  for (const seconds of [0, 599]) {
-    advance(seconds);
-    const response = await releaseResponse(site, {});
-    expect(response.status).toBe(503);
-    expect(response.headers.get("Cache-Control")).toBe("no-store");
-    expect(upstream).toHaveBeenCalledTimes(2);
-  }
-  advance(2);
-  expect((await releaseResponse(site, {})).status).toBe(503);
-  expect(upstream).toHaveBeenCalledTimes(12);
-});
-
-test("recheck cached assets against the deployment pins; only same-tag changes disable the fallback", async () => {
-  const { advance } = releaseCache();
-  const entry = publication("1.0.0");
-  const pins = Object.fromEntries(publicationAssets(entry).archives.map(a => [a.host, { ...a, version: "1.0.0" }]));
-  const upstream = spyOn(http, "fetch").mockImplementation(async () => Response.json([entry]));
-  expect(await (await releaseResponse(site, pins)).json()).toMatchObject({ version: "1.0.0" });
-  pins["macos-x64"].sha256 = "f".repeat(64);
-  expect(await (await releaseResponse(site, pins)).json()).toEqual({ unavailable: "1.0.0" });
-  expect(upstream).toHaveBeenCalledTimes(1);
-  advance(86400);
-  entry.assets.shift();
-  expect(await (await releaseResponse(site, pins)).json()).toEqual({ unavailable: "1.0.0" });
-  advance(300);
-  upstream.mockResolvedValueOnce(Response.json([{ ...entry, published_at: "invalid" }]));
-  expect((await releaseResponse(site, pins)).status).toBe(503);
-  advance(300);
-  const newer = publication("2.0.0");
-  newer.assets.shift();
-  upstream.mockResolvedValueOnce(Response.json([entry, newer]));
-  expect(await (await releaseResponse(site, pins)).json()).toEqual({ unavailable: "1.0.0" });
-});
-
-test("an incomplete higher version does not hide a complete update", async () => {
-  releaseCache();
-  const incomplete = publication("3.0.0");
-  incomplete.assets.pop();
-  spyOn(http, "fetch").mockImplementation(async () => Response.json([incomplete, publication("2.0.0"), publication("1.0.0")]));
-  expect(await (await releaseResponse(site, {})).json()).toMatchObject({ version: "2.0.0" });
-});
-
-test("concurrent rate limiting never replaces a successful refresh with backoff", async () => {
-  releaseCache();
-  const late = Promise.withResolvers<Response>();
-  const limited = spyOn(http, "fetch").mockImplementationOnce(() => late.promise)
-    .mockResolvedValueOnce(Response.json([publication("2.0.0")]));
-  const first = releaseResponse(site, {});
-  const second = await releaseResponse(site, {});
-  late.resolve(new Response(null, { status: 429 }));
-  await first;
-  expect(second.status).toBe(200);
-  expect((await releaseResponse(site, {})).status).toBe(200);
-  expect(limited).toHaveBeenCalledTimes(2);
 });

@@ -1,7 +1,6 @@
 /** Cloudflare Worker for same-origin site requests. Matching static files bypass it. */
 import { examples } from "../playground/examples.ts";
 import { noticesLink } from "../playground/wire.ts";
-import { releaseResponse } from "./release-cache.ts";
 
 interface Env {
   API_ORIGIN: string;
@@ -19,12 +18,11 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const { pathname, origin } = new URL(request.url);
     const method = pathname === "/api/compile" ? "POST" :
-      pathname === "/api/examples" || pathname === "/api/health" || pathname === "/api/release" ? "GET" : null;
+      pathname === "/api/examples" || pathname === "/api/health" ? "GET" : null;
     if (!method) return reject(404);
     if (request.method !== method) return reject(405);
     const caller = request.headers.get("Origin");
     if (caller && caller !== origin) return reject(403);
-    if (pathname === "/api/release") return releaseResponse(origin);
     if (pathname === "/api/examples") {
       return Response.json(examples, { headers: {
         "Cache-Control": "public, max-age=300", "Vary": "Origin, Accept-Encoding", "X-Content-Type-Options": "nosniff",
