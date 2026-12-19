@@ -7,6 +7,10 @@ const script = new Bun.Transpiler({ loader: "ts" }).transformSync(await Bun.file
 // Even when exercising a release build, no report may leave the loopback fixture.
 const policy = (await Bun.file("dist/_headers").text()).match(/Content-Security-Policy: (.+)/)![1]
   .replace(" https://sentry.monicz.dev", "");
+if (!policy.split(";").some(directive => directive.trim().startsWith("connect-src ") &&
+  directive.trim().split(/\s+/).includes("https://rjai-api.monicz.dev"))) {
+  throw Error("Missing compiler origin in the production connect-src policy");
+}
 const requests: string[] = [];
 const report = Promise.withResolvers<{ error?: string }>();
 const fixture = Bun.serve({

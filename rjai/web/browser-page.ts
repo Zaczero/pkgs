@@ -6,6 +6,17 @@ const source = element("source") as HTMLTextAreaElement;
 const output = element("output");
 const listing = element("listing");
 const frame = () => new Promise(requestAnimationFrame);
+const compileUrl = "https://rjai-api.monicz.dev/api/compile";
+const unexpectedRequests: string[] = [];
+
+// Installed before the page module runs. Only the test's compile mock may
+// receive cross-origin compiler requests; never let the fixture contact it.
+window.fetch = new Proxy(window.fetch, { async apply(fn, receiver, args) {
+  const url = new URL(args[0] instanceof Request ? args[0].url : args[0], location.href);
+  if (url.origin === location.origin) return Reflect.apply(fn, receiver, args);
+  if (url.origin !== "https://sentry.monicz.dev") unexpectedRequests.push(url.href);
+  throw new Error("External fetch blocked by the browser fixture");
+} });
 
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw new Error(`${message} (${element("status").textContent})`);
@@ -372,13 +383,20 @@ function edit(value: string) {
 async function edits() {
   // Hold replies past cancellation, as if their bytes were already queued for delivery.
   type Reply = string | number | Diagnostic[] | { timingFixture: "check" | "asm" };
-  const calls: { input: CompileInput; signal: AbortSignal; reply: (message: Reply) => void }[] = [];
+  const calls: { input: CompileInput; request: Request; signal: AbortSignal; reply: (message: Reply) => void }[] = [];
   window.fetch = new Proxy(window.fetch, { async apply(fn, receiver, args) {
     const [url, init] = args;
-    if (url !== "/api/compile") return Reflect.apply(fn, receiver, args);
-    const input: CompileInput = JSON.parse(init.body);
+    if (url !== compileUrl) return Reflect.apply(fn, receiver, args);
+    const request = new Request(url, init);
+    check(request.method === "POST" && request.credentials === "omit" && request.redirect === "error" &&
+      request.headers.get("Content-Type") === "application/json" &&
+      [...request.headers.keys()].every(name => name === "content-type" || name === "content-encoding"),
+      "Expected a direct compile POST without client credentials or proxy headers");
+    const compressed = request.headers.get("Content-Encoding") === "gzip";
+    const input: CompileInput = await (compressed ?
+      new Response(request.body!.pipeThrough(new DecompressionStream("gzip"))).json() : request.json());
     const pending = Promise.withResolvers<Reply>();
-    calls.push({ input, signal: init.signal, reply: pending.resolve });
+    calls.push({ input, request, signal: request.signal, reply: pending.resolve });
     const answer = await pending.promise;
     if (typeof answer === "number") return new Response(null, { status: answer });
     const body: CompileResult = { mode: input.mode, target: input.target, ok: false, elapsedMs: 1,
@@ -509,7 +527,7 @@ async function edits() {
   check(calls.length === timingCall + 1, "Restored timings started a new compile");
 
   const diagnosticCall = calls.length;
-  const prefix = `\t/*${"long ".repeat(160)}🙂*/ `;
+  const prefix = `\t/*${"long ".repeat(240)}🙂*/ `;
   const token = "pritn", short = "again";
   const draft = `${prefix}${token}();\n${short}();`;
   const bytes = new TextEncoder();
@@ -528,7 +546,8 @@ async function edits() {
   check(!element("metrics").querySelector("details"), "Prior timings survived a source edit");
   await until("check of the diagnostic draft", () => calls[diagnosticCall]);
   const report = calls[diagnosticCall];
-  check(report.input.mode === "check" && report.input.source === draft, "Expected a check of the diagnostic draft");
+  check(report.input.mode === "check" && report.input.source === draft &&
+    report.request.headers.get("Content-Encoding") === "gzip", "Expected a compressed check of the diagnostic draft");
   report.reply(diagnostics);
   await until("source diagnostic links", () => output.querySelectorAll("button").length === 2);
   check(output.innerText.includes("modules/Example/module.jai: Note: candidate declaration — expects an integer") &&
@@ -561,6 +580,7 @@ async function edits() {
   edit(draft.replace(token, "print"));
   check(!paint.querySelector("[data-severity]"), "Stale marks after source edit");
   await expectDownloads();
+  check(!unexpectedRequests.length, `Unexpected external requests: ${unexpectedRequests.join(", ")}`);
 }
 
 void examples().then(navigate).then(edits).then(() => ({}), error => ({ error: error.stack ?? String(error) }))

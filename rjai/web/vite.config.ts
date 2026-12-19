@@ -29,6 +29,8 @@ function playground(html: string, entries: Entry[]) {
   });
 }
 
+const compilerOrigin = "https://rjai-api.monicz.dev";
+const compilePath = "/api/compile";
 // Development only. The local API accepts this origin without a CORS setting.
 const target = process.env.LOCAL_API ?? "http://127.0.0.1:3000";
 export default defineConfig(async ({ command }): Promise<UserConfig> => {
@@ -52,6 +54,7 @@ export default defineConfig(async ({ command }): Promise<UserConfig> => {
     // Never copy unversioned public files into that namespace.
     publicDir: false,
     define: {
+      __COMPILE_URL__: JSON.stringify(production ? compilerOrigin + compilePath : compilePath),
       __EXAMPLES__: JSON.stringify(entries),
       __REPORTING__: JSON.stringify(command === "build" ? browserReporting(process.env.VITE_SENTRY_DSN, version) : null),
     },
@@ -85,7 +88,7 @@ export default defineConfig(async ({ command }): Promise<UserConfig> => {
     }],
     build: { modulePreload: false, assetsInlineLimit: 0 },
     server: {
-      proxy: { [noticesPath]: target, "/api/": { target, changeOrigin: true, headers: { Origin: target } } },
+      proxy: { [noticesPath]: target, [compilePath]: { target, changeOrigin: true, headers: { Origin: target } } },
     },
   };
 });

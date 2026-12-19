@@ -14,6 +14,7 @@ import type { Entry, Example } from "./prebuild.ts";
 import type { CompileInput, CompileResult } from "../playground/compile.ts";
 
 declare const __EXAMPLES__: Entry[];
+declare const __COMPILE_URL__: string;
 declare const __REPORTING__: Parameters<typeof installReporting>[0];
 const reportFailure = installReporting(__REPORTING__, window);
 const examples = __EXAMPLES__;
@@ -272,7 +273,7 @@ async function request(input: CompileInput, signal: AbortSignal) {
       });
       if (signal.aborted) return;
     }
-    const response = await fetch("/api/compile", { ...init, signal });
+    const response = await fetch(__COMPILE_URL__, { ...init, signal, credentials: "omit", redirect: "error" });
     const done = response.ok ? await readCompile(response, event => {
       if (!signal.aborted) status.textContent = event.state === "queued" ? `Queued · position ${event.position}` :
         input.mode === "check" ? "Checking…" : "Compiling…";
