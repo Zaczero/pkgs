@@ -57,7 +57,6 @@ pub enum ExecutionError {
     )]
     Runner {
         program: PathBuf,
-        layout: DistributionLayout,
         searched: Vec<PathBuf>,
         message: String,
     },
@@ -176,7 +175,7 @@ impl ExecutionHost {
                 .interpreter
                 .map(|path| Path::new(std::ffi::OsStr::from_bytes(path)));
             let options = options(interpreter.is_some())?;
-            let executable = resolve_runner(program, layout, &options)?;
+            let executable = resolve_runner(program, &options)?;
             let sysroot = interpreter
                 .map(|interpreter| resolve_sysroot(program, layout, &options, interpreter))
                 .transpose()?;
@@ -425,14 +424,9 @@ fn macos_image<'a>(data: impl ReadRef<'a>, slice: Option<(u32, u32)>) -> Inspect
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_runner(
-    program: &Path,
-    layout: DistributionLayout,
-    options: &ExecutionOptions,
-) -> Result<PathBuf, ExecutionError> {
+fn resolve_runner(program: &Path, options: &ExecutionOptions) -> Result<PathBuf, ExecutionError> {
     let fail = |searched, message| ExecutionError::Runner {
         program: program.to_owned(),
-        layout,
         searched,
         message,
     };
@@ -743,7 +737,7 @@ pub(crate) mod tests {
     fn runner_diagnostic_does_not_dump_path() {
         let mut options = options(Path::new("/absent"));
         options.path = vec!["/private/search/root".into(), "/another/root".into()];
-        let error = resolve_runner(Path::new("app"), DistributionLayout::Installed, &options)
+        let error = resolve_runner(Path::new("app"), &options)
             .unwrap_err()
             .to_string();
         assert!(
