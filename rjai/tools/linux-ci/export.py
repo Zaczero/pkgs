@@ -4,12 +4,65 @@ import json
 import os
 import platform
 import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_cargo import sha256
 from release_name import ARCHIVES, RELEASE, VERSION
+from stage_dist import (
+    BINDING_PARSER_INSTALLED_LIBRARY,
+    BINDING_PARSER_LIBRARY,
+    llvm_digests,
+)
+
+
+def stock_llvm_match(member, installed, llvm):
+    """Reproduce the exact release transformation on an authenticated input."""
+    sources = {
+        Path('bin/lld-linux'): 'bin/lld',
+        Path('bin/llvm-ar'): 'bin/llvm-ar',
+        BINDING_PARSER_INSTALLED_LIBRARY: BINDING_PARSER_LIBRARY,
+    }
+    if member not in sources:
+        return False
+    tools, parser = llvm_digests(llvm)
+    expected = (
+        parser if member == BINDING_PARSER_INSTALLED_LIBRARY else tools[member.name]
+    )
+    original = llvm / sources[member]
+    if sha256(original) != expected:
+        return False
+    with tempfile.TemporaryDirectory(dir=llvm.parent) as temp:
+        stripped = Path(temp) / 'stripped'
+        subprocess.run(
+            [llvm / 'bin/llvm-objcopy', '--strip-all', original, stripped],
+            check=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+            env={'LC_ALL': 'C'},
+        )
+        return sha256(installed) == sha256(stripped)
+
+
+def check_local_paths(prefix, llvm, home, workspace):
+    """Reject runner paths; LLVM's own runner may have the same home name."""
+    home = os.fsencode(home) + b'/'
+    workspace = os.fsencode(workspace) + b'/'
+    for path in prefix.rglob('*'):
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        member = path.relative_to(prefix)
+        # A match for our checkout is always a failure. For a home match,
+        # confirm that the exact shipped bytes were derived from stock LLVM
+        # before attributing the match to LLVM's upstream release machines.
+        if workspace in data or (
+            home in data and not stock_llvm_match(member, path, llvm)
+        ):
+            raise ValueError(f'embedded local path in {member}')
 
 
 def export(work, destination):
@@ -26,16 +79,9 @@ def export(work, destination):
     prefix = work / 'qualification/unpack' / RELEASE
     if not (prefix / 'bin/jai').is_file():
         raise ValueError('missing qualified installation')
-    # Anonymous temporary build names are OK, not the runner's home or checkout.
-    roots = (
-        os.fsencode(Path.home()) + b'/',
-        os.fsencode(os.environ['GITHUB_WORKSPACE']) + b'/',
+    check_local_paths(
+        prefix, work / 'llvm', Path.home(), os.environ['GITHUB_WORKSPACE']
     )
-    for path in prefix.rglob('*'):
-        if path.is_file():
-            data = path.read_bytes()
-            if any(root in data for root in roots):
-                raise ValueError(f'embedded local path in {path.relative_to(prefix)}')
     record = {
         'archive': name,
         'version': VERSION,

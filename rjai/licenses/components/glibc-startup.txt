@@ -1,8 +1,11 @@
-GNU C Library startup files, Linux compiler
+GNU C Library startup and nonshared files, Linux compiler
 
 The compiler links Scrt1.o, crti.o and crtn.o from Ubuntu's libc6-dev.
+On ARM64 the glibc linker script may also select members of libc_nonshared.a
+from libc6-dev 2.35-0ubuntu3.19. Only the members listed below are admitted.
 See jammy/libc6-dev.txt and jammy/LGPL-2.1.txt. These notices concern
-compiled startup code, not standalone distribution of the objects.
+compiled code linked into the compiler, not standalone distribution of the
+objects or archive.
 
 GNU C Library 2.35, Free Software Foundation, Inc. (LGPL 2.1 or later)
   sysdeps/x86_64/start.S       Copyright (C) 2001-2022
@@ -10,10 +13,17 @@ GNU C Library 2.35, Free Software Foundation, Inc. (LGPL 2.1 or later)
   sysdeps/aarch64/start.S, crti.S, crtn.S    1995-2022
   csu/abi-note.c and csu/init.c               1997-2022
 
+ARM64 libc_nonshared.a members and their glibc 2.35 source files:
+  atexit.oS                stdlib/atexit.c                 1991-2022
+  at_quick_exit.oS         stdlib/at_quick_exit.c          1991-2022
+  pthread_atfork.oS        sysdeps/pthread/pthread_atfork.c 2002-2022
+  stack_chk_fail_local.oS  debug/stack_chk_fail_local.c     2005-2022
+
 Scrt1.o combines the entry point, ABI note and a compatibility constant
 (csu/init.c, which carries no special exception).
 
-The following additional permission appears in start.S, crti.S and crtn.S.
+The following additional permission appears in start.S, crti.S, crtn.S and
+each of the four libc_nonshared.a source files listed above.
 For AArch64 start.S it is from upstream glibc commit
 06d4381dd81eaab16b538017adc5854033f44b6d, not the Ubuntu 2.35 source
 header. That revision has the same AArch64 startup code.

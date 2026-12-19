@@ -87,3 +87,47 @@ class ReleaseNotices(unittest.TestCase):
                 work,
                 'amd64',
             )
+
+    def test_arm_link_admits_only_reviewed_nonshared_archive_and_members(self):
+        work = Path('/release build')
+        archive = notices.ARM64_GLIBC_NONSHARED
+        lines = [
+            f' {work}/static-libs/{lib}(member.o):(.text)' for lib in notices.STATIC
+        ] + [f' /usr/lib/{name}:(.text)' for name in notices.GLIBC_STARTUP['arm64']]
+        selected = [
+            f' {archive}(atexit.oS) main.o (atexit)',
+            f' .text 0x00000000 0x04 {archive}(pthread_atfork.oS)',
+        ]
+
+        def exact_input_digest(path):
+            if path == archive:
+                return notices.ARM64_GLIBC_NONSHARED_SHA256
+            return notices.GLIBC_STARTUP['arm64'][path.name]
+
+        with patch.object(notices, 'sha256', side_effect=exact_input_digest) as digest:
+            notices.verify_link_map([*lines, *selected], work, 'arm64')
+            self.assertEqual(
+                sum(call.args == (archive,) for call in digest.call_args_list), 1
+            )
+            for entry, error in (
+                (f'{archive}(unreviewed.oS)', 'unreviewed static link member'),
+                (f'{archive}(atexit.oS', 'unreviewed static link member'),
+                (
+                    f'/elsewhere/{archive.name}(atexit.oS)',
+                    'unreviewed static link input',
+                ),
+            ):
+                with (
+                    self.subTest(entry=entry),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    notices.verify_link_map([*lines, entry], work, 'arm64')
+            with self.assertRaisesRegex(ValueError, 'unreviewed static link input'):
+                notices.verify_link_map([*lines, *selected], work, 'amd64')
+            digest.side_effect = lambda path: (
+                '0' * 64 if path == archive else exact_input_digest(path)
+            )
+            with self.assertRaisesRegex(
+                ValueError, 'unreviewed static link input digest'
+            ):
+                notices.verify_link_map([*lines, *selected], work, 'arm64')

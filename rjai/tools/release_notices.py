@@ -32,6 +32,19 @@ GLIBC_STARTUP = {
         'crtn.o': '1c741c1f9499461b6f1e531e21fc5f86a216cc5d0c49d18bdcf97d7d922342d5',
     },
 }
+# Jammy libc6-dev 2.35-0ubuntu3.19 (arm64). The linker script may select
+# members of this archive; each member has been reviewed individually.
+# See components/glibc-startup.txt for the source files and permissions.
+ARM64_GLIBC_NONSHARED = Path('/usr/lib/aarch64-linux-gnu/libc_nonshared.a')
+ARM64_GLIBC_NONSHARED_SHA256 = (
+    '95e4876cf6e9c5f96025694548ffd081cefe8415628fada365fd5ab0187a78f3'
+)
+ARM64_GLIBC_NONSHARED_MEMBERS = frozenset({
+    'atexit.oS',
+    'at_quick_exit.oS',
+    'pthread_atfork.oS',
+    'stack_chk_fail_local.oS',
+})
 # Ubuntu 22.04 amd64/arm64 package owners and upstream source packages. Do not
 # silently change license families when upgrading the stock LLVM recipe.
 STATIC = {
@@ -179,6 +192,7 @@ def verify_link_map(lines, work, architecture):
     private = {str(work / 'static-libs' / name) for name in STATIC}
     seen = set()
     startup = set()
+    checked_nonshared = False
     crt = re.compile(r'(?:^|\s)(\S*/[A-Za-z]*crt\w*\.o):\(')
     member = re.compile(
         r'(?:^|\s)(?:(' + re.escape(str(work)) + r'/[^()]*?\.a)|([^\s()]+\.a))\('
@@ -188,13 +202,24 @@ def verify_link_map(lines, work, architecture):
             startup.add(Path(match[1]))
         if '.a(' not in line:
             continue
-        for work_path, external in member.findall(line):
+        for match in member.finditer(line):
+            work_path, external = match.groups()
             path = work_path or external
             if path in private:
                 seen.add(path)
                 continue
             item = Path(path)
             if item.parent == work / 'llvm/lib' and item.name.startswith('libLLVM'):
+                continue
+            if architecture == 'arm64' and item == ARM64_GLIBC_NONSHARED:
+                obj = re.match(r'([^()\s]+)\)', line[match.end() :])
+                name = obj[1] if obj else '<malformed>'
+                if name not in ARM64_GLIBC_NONSHARED_MEMBERS:
+                    raise ValueError(f'unreviewed static link member: {item}({name})')
+                if not checked_nonshared:
+                    if sha256(item) != ARM64_GLIBC_NONSHARED_SHA256:
+                        raise ValueError(f'unreviewed static link input digest: {item}')
+                    checked_nonshared = True
                 continue
             if item.name not in {'libgcc.a', 'libgcc_eh.a'}:
                 raise ValueError(f'unreviewed static link input: {path}')

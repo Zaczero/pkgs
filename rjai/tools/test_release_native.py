@@ -3,6 +3,7 @@
 import json
 import os
 import runpy
+import shlex
 import shutil
 import tempfile
 import unittest
@@ -94,6 +95,58 @@ class NativeInputs(unittest.TestCase):
                 json.loads(metadata)['sha256'],
                 native.digest(destination / archive.name),
             )
+
+    def test_export_attributes_shared_runner_home_only_to_verified_stock_llvm(self):
+        helper = runpy.run_path(str(Path(__file__).parent / 'linux-ci/export.py'))
+        check = helper['check_local_paths']
+        official_bytes = b'/home/runner/work/llvm-project/llvm-project/lld/Driver.cpp\0'
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            llvm = work / 'llvm'
+            source = llvm / 'bin/lld'
+            source.parent.mkdir(parents=True)
+            source.write_bytes(official_bytes)
+            pinned = native.digest(source)
+            strip = llvm / 'bin/llvm-objcopy'
+            cat = shlex.quote(shutil.which('cat'))
+            strip.write_text(f'#!/bin/sh\nexec {cat} "$2" > "$3"\n')
+            strip.chmod(0o755)
+            prefix = work / 'unpacked'
+            lld = prefix / 'bin/lld-linux'
+            lld.parent.mkdir(parents=True)
+            lld.write_bytes(official_bytes)
+
+            with patch.dict(
+                check.__globals__,
+                llvm_digests=lambda _: ({'lld-linux': pinned}, ''),
+            ):
+                home = '/home/runner'
+                workspace = '/home/runner/work/rjai/rjai'
+                check(prefix, llvm, home, workspace)
+                with self.assertRaisesRegex(
+                    ValueError, 'embedded local path.*lld-linux'
+                ):
+                    check(
+                        prefix,
+                        llvm,
+                        home,
+                        '/home/runner/work/llvm-project/llvm-project',
+                    )
+                lld.write_bytes(official_bytes + b'tampered')
+                with self.assertRaisesRegex(
+                    ValueError, 'embedded local path.*lld-linux'
+                ):
+                    check(prefix, llvm, home, workspace)
+                source.write_bytes(lld.read_bytes())
+                with self.assertRaisesRegex(
+                    ValueError, 'embedded local path.*lld-linux'
+                ):
+                    check(prefix, llvm, home, workspace)
+                source.write_bytes(official_bytes)
+                lld.write_bytes(official_bytes)
+                (prefix / 'bin/jai').write_bytes(b'/home/runner/private/source\0')
+                with self.assertRaisesRegex(ValueError, 'embedded local path.*bin/jai'):
+                    check(prefix, llvm, home, workspace)
 
     def test_record_selected_and_relocated_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
