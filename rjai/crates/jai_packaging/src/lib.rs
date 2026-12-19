@@ -21,26 +21,6 @@ pub use release::{
     stage_release_candidate,
 };
 
-pub fn stage_distribution(destination: &Path, compiler: &Path) -> Result<PathBuf, String> {
-    stage_distribution_with_tools(destination, compiler, None, None)
-}
-
-/// Selected linker, when the caller resolved it before Cargo work.
-pub fn stage_distribution_with_tools(
-    destination: &Path,
-    compiler: &Path,
-    lld_source: Option<&Path>,
-    archive: Option<&Path>,
-) -> Result<PathBuf, String> {
-    stage_distribution_with_options(
-        destination,
-        compiler,
-        lld_source,
-        archive,
-        &ProviderTargetOptions::default(),
-    )
-}
-
 /// Explicit target inputs for generating and staging bundled provider artifacts.
 #[derive(Default)]
 pub struct ProviderTargetOptions {
@@ -53,7 +33,7 @@ pub struct ProviderTargetOptions {
 }
 
 /// Stage with explicit target sysroots and an optional provider-catalog census.
-pub fn stage_distribution_with_options(
+pub fn stage_distribution(
     destination: &Path,
     compiler: &Path,
     lld_source: Option<&Path>,

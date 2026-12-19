@@ -63,7 +63,6 @@ fn usage_error(error: &options::UsageError) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Executable entry point for `jai`.
 fn main() -> ExitCode {
     let result = match parse(std::env::args_os().collect()) {
         Ok(Invocation::Compile(args)) => run(*args),
@@ -209,22 +208,14 @@ fn report_error(
     error: &(dyn std::error::Error + 'static),
     workspace: Option<&jai_base::DiagnosticWorkspace>,
 ) -> io::Result<()> {
-    if matches!(
-        error.downcast_ref::<SessionError>(),
-        Some(SessionError::Reported)
-    ) {
+    let session = error.downcast_ref::<SessionError>();
+    if matches!(session, Some(SessionError::Reported)) {
         return Ok(());
     }
-    if let Some((report, workspaces)) = error
-        .downcast_ref::<SessionError>()
-        .and_then(SessionError::callback_report)
-    {
+    if let Some((report, workspaces)) = session.and_then(SessionError::callback_report) {
         return reports.diagnostics(args, report, &workspaces);
     }
-    if let Some(report) = error
-        .downcast_ref::<SessionError>()
-        .and_then(SessionError::lowering_report)
-    {
+    if let Some(report) = session.and_then(SessionError::lowering_report) {
         let report = jai_driver::DriverDiagnostic {
             workspace_by_group: vec![workspace.cloned(); report.groups().len()],
             report: Box::new(report),

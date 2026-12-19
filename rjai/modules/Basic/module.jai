@@ -816,9 +816,7 @@ array_reallocate_storage :: (array: *Resizable_Array, desired_items: s64,
     }
     // Zero-sized owning arrays retain one physical byte as an anchor.
     new_size := ifx element_size == 0 then 1 else desired_items * element_size;
-    old_size := ifx element_size == 0 && array.data != null
-        then 1
-        else array.allocated * element_size;
+    old_size := array.allocated * element_size;
     data: *void;
     if alignment > 16 {
         data = typed_alloc(new_size, alignment, owner);

@@ -56,7 +56,7 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    match jai_packaging::stage_distribution_with_options(
+    match jai_packaging::stage_distribution(
         &arguments[0],
         &arguments[1],
         arguments.get(2).map(|path| path.as_path()),

@@ -533,9 +533,7 @@ string_region_equal :: (haystack: string, offset: int, needle: string) -> bool #
     return region == needle;
 }
 
-// The local descriptor starts empty and is changed only by checked reserve,
-// checked growth, and this append. The allocator may have changed the input
-// between passes, so the count is not guaranteed to match the reservation.
+// The allocator can change the input after the counting pass, so append may still grow.
 line_split_append :: (parts: *[..]string, piece: string) {
     if parts.count == parts.allocated {
         array_add(parts, piece);
