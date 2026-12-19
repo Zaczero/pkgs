@@ -18,6 +18,11 @@ SHA = 'a' * 40
 
 
 class CollectRelease(unittest.TestCase):
+    def test_archive_names_include_host(self):
+        for host, archive in ARCHIVES.items():
+            extension = 'zip' if host.startswith('windows-') else 'tar.xz'
+            self.assertEqual(archive, f'{RELEASE}-{host}.{extension}')
+
     def setUp(self):
         self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
         self.enterContext(

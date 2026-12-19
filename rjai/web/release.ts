@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 export const repository = "https://github.com/Zaczero/pkgs";
 
 const downloads = {
-  linux: { platform: "Linux x64", suffix: ".tar.xz" },
+  linux: { platform: "Linux x64", suffix: "-linux-x64.tar.xz" },
   windows: { platform: "Windows x64", suffix: "-windows-x64.zip" },
   "linux-arm64": { platform: "Linux ARM64", suffix: "-linux-arm64.tar.xz" },
   "windows-arm64": { platform: "Windows ARM64", suffix: "-windows-arm64.zip" },

@@ -18,7 +18,7 @@ the extracted `rjai-1.0.0/` directory.
 
 ### Linux
 
-- x64: `rjai-1.0.0.tar.xz`
+- x64: `rjai-1.0.0-linux-x64.tar.xz`
 - ARM64: `rjai-1.0.0-linux-arm64.tar.xz`
 
 LLVM and LLD are included. Install a C toolchain and the
@@ -35,7 +35,7 @@ Install the Xcode Command Line Tools and
 On Linux or macOS, extract the archive and add `bin` to `PATH` (Linux x64 example):
 
 ```sh
-tar -xf rjai-1.0.0.tar.xz
+tar -xf rjai-1.0.0-linux-x64.tar.xz
 export PATH="$PWD/rjai-1.0.0/bin:$PATH"
 ```
 

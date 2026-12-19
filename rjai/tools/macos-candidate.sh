@@ -26,11 +26,8 @@ cd "$work"
 curl -fsSL --retry 3 "https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-$platform" -o micromamba
 echo "$digest  micromamba" | shasum -a 256 -c -
 chmod +x micromamba
-export MAMBA_ROOT_PREFIX=$work/mamba
 llvm=$work/llvm
-./micromamba create -y -p "$llvm" -c conda-forge --override-channels \
-    llvmdev=23.1.7 libllvm23=23.1.7 clang=23.1.7 libclang=23.1.7 lld=23.1.7 \
-    python=3.13 cmake
+bash src/tools/macos-toolchain/install.sh "$platform"
 unset CARGO_TARGET_DIR RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER PYTHONPATH
 export RUSTUP_HOME=$work/rustup CARGO_HOME=$work/cargo
 export RUSTUP_TOOLCHAIN=nightly-2026-12-15
@@ -39,6 +36,8 @@ rust=$(rustup which rustc)
 normal=/usr/bin:/bin:/usr/sbin:/sbin:$llvm/bin
 export HOME=$work/home TMPDIR=$work LANG=en_US.UTF-8 PATH=${rust%/*}:$normal
 export JAI_CLANG=$llvm/bin/clang JAI_LIBLLVM=$llvm/lib/libLLVM.dylib LIBCLANG_PATH=$llvm/lib/libclang.dylib
+export CMAKE=$llvm/bin/cmake
+py=$llvm/bin/python3
 export MACOSX_DEPLOYMENT_TARGET=11.0 CARGO_BUILD_JOBS=2 PYTHONDONTWRITEBYTECODE=1
 SDKROOT=$(xcrun --show-sdk-path)
 export SDKROOT
@@ -50,11 +49,11 @@ cargo -vV
 for tool in llvm-config ld64.lld llvm-ar; do
     [[ $(command -v "$tool") == "$llvm/bin/$tool" ]]
 done
-shasum -a 256 "$rust" "$JAI_LIBLLVM" "$LIBCLANG_PATH" "$JAI_CLANG" "$llvm/bin/ld64.lld" "$llvm/bin/llvm-ar"
+shasum -a 256 "$rust" "$JAI_LIBLLVM" "$LIBCLANG_PATH" "$JAI_CLANG" \
+    "$llvm/bin/ld64.lld" "$llvm/bin/llvm-ar" "$CMAKE" "$py"
 "$JAI_CLANG" --version
 ld64.lld --version
 cd src
-py=$llvm/bin/python3
 "$py" -u tools/setup_source.py --wasm64
 export "CFLAGS_${triple//-/_}=-ffile-prefix-map=$work=/rjai" "CXXFLAGS_${triple//-/_}=-ffile-prefix-map=$work=/rjai"
 unset CARGO_ENCODED_RUSTFLAGS

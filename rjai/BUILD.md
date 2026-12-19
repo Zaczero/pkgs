@@ -8,7 +8,7 @@ For Linux x64, with `COMMIT` set to the full commit ID from a trusted copy of
 the `rjai-1.0.0` tag:
 
 ```sh
-gh attestation verify rjai-1.0.0.tar.xz --repo Zaczero/pkgs \
+gh attestation verify rjai-1.0.0-linux-x64.tar.xz --repo Zaczero/pkgs \
   --signer-workflow Zaczero/pkgs/.github/workflows/rjai-candidates.yaml \
   --source-ref refs/tags/rjai-1.0.0 --source-digest "$COMMIT"
 ```
@@ -60,6 +60,15 @@ Only metaprograms that invoke tools directly in the download’s
 `.\setup.cmd` on Windows or `sh setup.sh` on macOS with LLD, `llvm-ar` and
 (on macOS) `llvm-config` on `PATH`. Keep LLVM installed. Remove the resulting
 copies (Windows) or symlinks (macOS) before switching versions.
+
+## Compiler resource limits
+
+Set these environment variables to unsigned decimal counts:
+
+- `JAI_SOURCE_BYTES`: physical source bytes per workspace, counting each file once (default 256 MiB).
+- `JAI_CODE_RENDER_BYTES`: bytes per rendered `Code` value (default 64 MiB).
+- `JAI_CODE_RENDER_OCCURRENCES`: syntax nodes visited per render, counting repeated uses of shared nodes (default 1,048,576).
+- `JAI_LINK_OUTPUT_BYTES`: diagnostic bytes retained per tool output stream (default 8 MiB). Truncation does not change the tool's exit status.
 
 ## Source compiler inputs
 

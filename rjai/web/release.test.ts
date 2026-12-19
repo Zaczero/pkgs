@@ -10,7 +10,7 @@ import { releaseFixture } from "./release.fixture.ts";
 const html = await Bun.file(`${import.meta.dir}/index.html`).text();
 const base = "https://github.com/Zaczero/pkgs/releases/download/rjai-1.0.0/rjai-1.0.0";
 const release = {
-  version: "1.0.0", date: "2026-12-13", url: base + ".tar.xz", bytes: 1048576,
+  version: "1.0.0", date: "2026-12-13", url: base + "-linux-x64.tar.xz", bytes: 1048576,
   sha256: "a".repeat(64), commit: "b".repeat(40),
 };
 const windowsRelease = {
@@ -50,6 +50,33 @@ test("the page renders each archive and links to GitHub for release details", ()
   expect(() => render("{{typo}}", releases)).toThrow("typo");
 });
 
+test("the initial HTML identifies the canonical page and organizes its download guides", async () => {
+  const rewriter = new HTMLRewriter();
+  const read = (selector: string, attribute: string) => {
+    const values: (string | null)[] = [];
+    rewriter.on(selector, { element: element => { values.push(element.getAttribute(attribute)); } });
+    return values;
+  };
+  const canonical = read('head link[rel="canonical"]', "href");
+  const previewUrl = read('head meta[property="og:url"]', "content");
+  const description = read('head meta[name="description"]', "content");
+  const previewDescription = read('head meta[property="og:description"]', "content");
+  const peerHeadings = read('#download [data-host] h2', "id");
+  const guideSubheadings = read('#download [data-host] h3', "id");
+  const tableHeaders = read("#download table th", "scope");
+  await rewriter.transform(new Response(render(html, releases))).text();
+
+  expect(canonical).toEqual(["https://rjai.monicz.dev/"]);
+  expect(previewUrl).toEqual(canonical);
+  expect(description).toEqual([expect.stringContaining("unofficial compiler")]);
+  expect(previewDescription).toEqual(description);
+  expect(peerHeadings).toHaveLength(0);
+  expect(guideSubheadings).toHaveLength(6);
+  expect(tableHeaders.filter(scope => scope === "row")).toHaveLength(7);
+  expect(tableHeaders.filter(scope => scope === "col")).toHaveLength(9);
+  expect(tableHeaders).toHaveLength(16);
+});
+
 test("requirements cover Linux, Windows and macOS downloads and source builds", () => {
   const page = render(html, releases).replace(/<[^>]+>/g, "");
   for (const text of ["apt install build-essential zlib1g libstdc++6 xz-utils", "gcc-aarch64-linux-gnu libc6-dev-arm64-cross",
@@ -74,7 +101,7 @@ test("requirements cover Linux, Windows and macOS downloads and source builds", 
 test("each install guide separates shell setup, Jai source and run commands", () => {
   const page = render(html, releases);
   for (const host of ["linux", "windows", "macos"] as const) {
-    const guide = page.split(`data-host="${host}"`)[1].split("<h2>")[0];
+    const guide = page.split(`data-host="${host}"`)[1].split("<h3>")[0];
     const blocks = Array.from(guide.matchAll(/<pre>(.*?)<\/pre>/gs), m => m[1].replace(/<[^>]+>/g, ""));
     expect(blocks).toHaveLength(3);
     const primary = host === "macos" ? "macos-arm64" : host;
@@ -103,7 +130,7 @@ test("the renderer needs all six archives and uses the same guides with a local 
 });
 
 test("reject inconsistent or malformed publication data", () => {
-  for (const change of [{ url: "http://example.org/rjai-1.0.0.tar.xz" }, { url: base + ".tar.gz" },
+  for (const change of [{ url: "http://example.org/rjai-1.0.0-linux-x64.tar.xz" }, { url: base + ".tar.xz" }, { url: base + "-linux-x64.tar.gz" },
     { date: "2026-02-29" }, { sha256: "abc" }, { bytes: -1 }, { commit: "main" }]) {
     expect(() => render(html, { ...releases, linux: { ...release, ...change } })).toThrow();
   }
@@ -217,10 +244,10 @@ test("platform hints are local defaults, never stronger than a reader’s choice
 test("each platform lists its targets and only its own downloads", () => {
   const page = render(html, releases);
   for (const host of ["windows", "macos", "linux"] as const) {
-    const part = page.split(`data-host="${host}"`)[1].split("<h2>Build from source")[0];
+    const part = page.split(`data-host="${host}"`)[1].split("<h3>Build from source")[0];
     expect(part).toContain('<span class="directive">$PWD</span>');
-    expect(part).toContain("<h2>Platforms</h2>");
-    const targets = part.split("<h2>Platforms</h2>")[1].split("</table>")[0];
+    expect(part).toContain("<h3>Platforms</h3>");
+    const targets = part.split("<h3>Platforms</h3>")[1].split("</table>")[0];
     const wasm = targets.split("-target wasm64")[1];
     expect(wasm).toContain(host === "linux" ? "zlib1g libstdc++6" : "LLVM and LLD");
     expect(targets).not.toContain("Memory64");

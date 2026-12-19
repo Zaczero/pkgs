@@ -5,7 +5,6 @@ from pathlib import Path
 
 VERSION = (Path(__file__).resolve().parents[1] / 'VERSION').read_text().strip()
 RELEASE = f'rjai-{VERSION}'
-ARCHIVE = f'{RELEASE}.tar.xz'
 DESKTOP_ARCHIVES = {
     'windows-arm64': f'{RELEASE}-windows-arm64.zip',
     'windows-x64': f'{RELEASE}-windows-x64.zip',
@@ -14,7 +13,7 @@ DESKTOP_ARCHIVES = {
 }
 
 ARCHIVES = {
-    'linux-x64': ARCHIVE,
+    'linux-x64': f'{RELEASE}-linux-x64.tar.xz',
     'linux-arm64': f'{RELEASE}-linux-arm64.tar.xz',
     **DESKTOP_ARCHIVES,
 }
