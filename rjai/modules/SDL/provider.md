@@ -28,7 +28,7 @@ Use SDL2 2.32.10.
 ## Binding sources
 
 The Linux headers come from Nixpkgs’ SDL2 alias, `sdl2-compat` 2.32.68
-(NixOS 26.05.11150, revision `825e2028c29b`, `nix/pinned-native-runtime.nix`).
+(NixOS 26.05.11150, revision `825e2028c29b`).
 The combined header digest (SHA-256 of the `sha256sum` output for
 `SDL2/*.h` in filename order under `include`, C locale) is
 `4e83a8ce713df3744f1b2f8096d5228492fc5bce8a153c1117e271efdbfccadc`.

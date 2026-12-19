@@ -27,7 +27,7 @@ layouts in cross-build `#run` calls.
 ## Binding sources
 
 The bindings use libclang 21.1.8, glibc 2.44 and the public curl 8.23.0 headers
-from the x86-64 development package in `nix/pinned-native-runtime.nix`.
+from the x86-64 development package in NixOS 26.05.11150 (`825e2028c29b`).
 The combined header digest (SHA-256 of the `sha256sum` output for
 `curl/*.h` in filename order under `include`, C locale) is
 `bd9afb07d8a699e614d8e9c79688672ae393437ecb1d430fd1e1e0b458d41aee`.

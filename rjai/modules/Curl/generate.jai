@@ -1,6 +1,4 @@
-// Generate the Linux libcurl C declarations using the repository's
-// Bindings_Generator and the libcurl headers selected by shell.nix.
-// See provider.md for the two target SDK inputs.
+// Generate Linux libcurl declarations from the SDK headers listed in provider.md.
 
 #import "Basic";
 #import "String";
