@@ -53,7 +53,8 @@ Downloads and source builds use shared **LLVM 20+ and matching LLD**.
   On Intel, use
   `pixi exec -s llvmdev -s lld -- zsh`.
 
-Set `JAI_LIBLLVM` to select a specific shared library. Static archives need
+Set `JAI_LIBLLVM` to select a specific shared library.
+Creating static libraries requires
 `llvm-ar` (Homebrew: `export PATH="$(brew --prefix llvm)/bin:$PATH"`).
 Only metaprograms that invoke tools directly in the download’s
 `bin` directory need extra setup. From the extracted directory, run

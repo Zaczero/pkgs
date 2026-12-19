@@ -58,6 +58,7 @@ test("the initial HTML identifies the canonical page and organizes its download 
     return values;
   };
   const canonical = read('head link[rel="canonical"]', "href");
+  const homeLinks = read('header a[rel="home"]', "href");
   const previewUrl = read('head meta[property="og:url"]', "content");
   const description = read('head meta[name="description"]', "content");
   const previewDescription = read('head meta[property="og:description"]', "content");
@@ -68,6 +69,7 @@ test("the initial HTML identifies the canonical page and organizes its download 
 
   expect(canonical).toEqual(["https://rjai.monicz.dev/"]);
   expect(previewUrl).toEqual(canonical);
+  expect(homeLinks).toEqual([canonical[0], canonical[0]]);
   expect(description).toEqual([expect.stringContaining("unofficial compiler")]);
   expect(previewDescription).toEqual(description);
   expect(peerHeadings).toHaveLength(0);
@@ -81,7 +83,7 @@ test("requirements cover Linux, Windows and macOS downloads and source builds", 
   const page = render(html, releases).replace(/<[^>]+>/g, "");
   for (const text of ["apt install build-essential zlib1g libstdc++6 xz-utils", "gcc-aarch64-linux-gnu libc6-dev-arm64-cross",
       "-target wasm64", "LLVM 20 or newer with LLD", "On Ubuntu 26.04:",
-      "git lld-22 rustup", "For static archives, install llvm-22",
+      "git lld-22 rustup", "To create static libraries, install llvm-22",
       "clone --depth 1 https://github.com/Zaczero/pkgs", "pkgs/rjai", "run crates/jai_driver/tests/hello.jai",
       "Linux x64 download", "glibc 2.35", "GLIBCXX_3.4.30", "zlib and libstdc++",
       "Developer PowerShell", "-target windows-arm64", "Windows SDK", "Xcode Command Line Tools", "brew install lld",

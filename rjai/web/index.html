@@ -16,12 +16,14 @@
 </head>
 <body>
   <header>
-    <nav><strong>jai(1)</strong> <a href="{{source}}">Source ↗</a></nav>
+    <nav><a rel="home" href="https://rjai.monicz.dev/"><strong>jai(1)</strong></a> <a href="{{source}}">Source ↗</a></nav>
     <h1>
-      <svg viewBox="0 0 32 7" role="img" aria-label="RJAI" fill="currentColor" fill-rule="evenodd">
-        <path d="M0 0h5v1h1v3H5v1h1v2H4V5H2v2H0zm2 1v3h2V1zM8 0h5v6h-1v1H8V6H7V4h2v2h2V1H8zM15 1h1V0h4v1h1v6h-2V5h-2v2h-2zm2 0v3h2V1zM22 0h6v1h-2v5h2v1h-6V6h2V1h-2z"/>
-        <path fill="#bf491d" d="M29 6h3v1h-3z"/>
-      </svg>
+      <a rel="home" href="https://rjai.monicz.dev/">
+        <svg viewBox="0 0 32 7" role="img" aria-label="RJAI" fill="currentColor" fill-rule="evenodd">
+          <path d="M0 0h5v1h1v3H5v1h1v2H4V5H2v2H0zm2 1v3h2V1zM8 0h5v6h-1v1H8V6H7V4h2v2h2V1H8zM15 1h1V0h4v1h1v6h-2V5h-2v2h-2zm2 0v3h2V1zM22 0h6v1h-2v5h2v1h-6V6h2V1h-2z"/>
+          <path fill="#bf491d" d="M29 6h3v1h-3z"/>
+        </svg>
+      </a>
       <span>An unofficial Jai compiler and standard library, written in Rust <small>by <a href="https://monicz.dev/">Kamil Monicz</a></small></span>
     </h1>
   </header>
@@ -113,7 +115,7 @@
         <pre><span class="keyword">apt</span> install <span class="arg">build-essential</span> <span class="arg">ca-certificates</span> git <span class="arg">lld-22</span> rustup
 {{build}}
 <span class="keyword">target/release/jai</span> run crates/jai_driver/<wbr>tests/hello.jai <span class="arg">-o target/hello</span></pre>
-        <p>For static archives, install <code>llvm-22</code> to get <code>llvm-ar</code>. <a href="{{guide}}#linux-packages">Other Linux distributions</a></p>
+        <p>To create static libraries, install <code>llvm-22</code> to get <code>llvm-ar</code>. <a href="{{guide}}#linux-packages">Other Linux distributions</a></p>
       </div>
       <div data-host="windows">
         {{windows}}
