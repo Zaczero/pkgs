@@ -11,23 +11,21 @@ use jai_session::{BuildOptions, OutputType, SessionConfig, Target, WorkspaceId};
 
 const ROOT: &str = "RJAI — Jai compiler
 
-Usage: jai FILE.jai ... [options]           Same as jai build
-       jai build FILE.jai ... [options]     Build one workspace by default
-       jai run FILE.jai ... [options]       Build and run an executable
+Usage: jai FILE.jai ... [options]            Same as jai build
+       jai build FILE.jai ... [options]      Build one workspace by default
+       jai run FILE.jai ... [options]        Build and run an executable
        jai check FILE.jai [options]         Check without native output
-       jai inspect VIEW FILE.jai ...        Layout, expansions, assembly or IR
+       jai inspect VIEW FILE.jai [SELECTOR]  See jai help inspect for each view
        jai eval CODE [options]              Run trusted Jai code at compile time
        jai meta BUILD.jai [options]         Run a build metaprogram
        jai -meta NAME [FILE.jai ...]        Select a custom metaprogram
        jai doc [MODULE[.NAME]]              Browse exported declarations
-       jai help [COMMAND]                   jai help build covers debugging
-       jai help check                       Static checks and suppression notes
+       jai doc [MODULE] --search TEXT        Find exported names
+       jai help [COMMAND]                   Show command help
 
   jai main.jai                              Build main (main.exe on Windows)
   jai run main.jai -- input.txt             Pass input.txt to the program
   jai main.jai --release -o app             Optimize without runtime checks
-  jai main.jai +Autorun                     Build and run via the stock plugin
-  jai run main.jai - fast --- -q -- data    Build with fast; run with data
 
 Keep bin/, modules/ and lib/ together. Add bin/ to PATH or use bin/jai.
 Commands come first. Use a .jai file, not stdin. Even check may run code.
@@ -91,7 +89,8 @@ the program looks for input.txt in src/. Use -no_cwd for the invoking directory.
 
 Run native outputs only, except linux-arm64 on Linux x86-64 via QEMU.
 Install qemu-aarch64 or set JAI_QEMU_AARCH64 for that case.
-Hosted programs also need an AArch64 runtime; see JAI_AARCH64_SYSROOT.
+Hosted programs need an AArch64 glibc guest sysroot. Set JAI_AARCH64_SYSROOT
+to select it explicitly.
 Build wasm64 modules with `jai build`, then load them in a wasm64 host
 that provides their required imports.
 Child exit codes 0 to 127 pass through. Other codes, signals and launch
@@ -213,7 +212,7 @@ Compilation
                                     from invocation (both limits off by default)
   -check NAME=MODE                  Set a static check to off, warning or error
   -no_check                         Skip automatic Check, not runtime checks
-  -no_check_bindings                Skip binding checks (already off)
+  -no_check_bindings                Compatibility no-op
   -no_dce                           Also check unused imported declarations
 
   JAI_CHECK_UNUSED=1 checks unused nested procedures and types in concrete
@@ -241,10 +240,10 @@ const OUTPUT: &str = "  The last output name wins. For Linux ARM64 cross builds,
   --output, -o, -exe NAME           Set an exact output name or path
   --output-path, -output_path DIR   Base directory for relative output names
   -meta NAME                        Select a metaprogram by name or path
-  -llvm, --llvm, -x64               Compatibility only; do not change target
+  -llvm, --llvm, -x64               Compatibility no-ops; use --target
 
-Without --output-path, a bare -o name in a default build goes beside the
-first source. Relative paths with a directory start where you invoked jai.
+In a default build without --output-path, -o app writes beside the first
+source; -o ./app writes where you invoked jai.
 -o adds no suffix. A workspace executable name without an extension gains
 .exe for Windows or .wasm for wasm64 if append_executable_filename_extension
 is set. Both run and +Autorun keep the executable.
@@ -254,9 +253,8 @@ Default build only (build and run)
   -add SOURCE                       Add Jai source text to the build
   -run CODE                         Execute setup code at compile time
 
-  By default -o app writes beside the first file; -o ./app writes in the
-  invoking directory. A custom metaprogram receives the files as inputs;
-  only the default build automatically applies -add, -run and plugins.
+  A custom metaprogram receives the files as inputs; only the default build
+  automatically applies -add, -run and plugins.
   Relative directives (#load in -add, #import,file in -run) use the initial
   build directory: the first file's directory unless you specify -no_cwd.
 ";
@@ -335,15 +333,6 @@ Native debugging
 Basic memory diagnostics (independent of runtime checks)
   #import "Basic"()(MEMORY_DEBUGGER = true);
   report_memory_leaks() lists outstanding tracked allocations on stdout.
-  TEMP_ALLOCATOR_POISON_FREED_MEMORY stamps released temporary storage;
-  TEMP_ALLOCATOR_OVERWRITE_MEMORY stamps both allocation and release.
-  The native default heap quarantine detects double frees, realloc after free
-  and changed bytes at eviction or normal exit. Reads do not trap.
-  Unmapping_Allocator.get_unmapping_allocator() adds a guard page after the
-  allocation size rounded up to 16 bytes.
-  Live view: call memory_visualizer_per_frame_update() each frame with tracking
-  enabled. From a writable directory (DIR is the installed modules directory):
-    jai run "DIR/Protocol_For_Memory_Visualization/viewer.jai" --output-path .
 "#;
 
 pub(crate) fn help(topic: Option<Mode>) -> String {

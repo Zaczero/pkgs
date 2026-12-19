@@ -15,10 +15,14 @@ For native builds, install a C toolchain:
 | Arch | `pacman -S gcc` |
 | Void | `xbps-install gcc xz` |
 
-To build with `-target linux-arm64` on Linux x64, install your distribution’s cross toolchain
+For Linux x64 to ARM64 cross-compilation, the **Linux x64 download** already
+includes the Jai ARM64 runtime archives, but not an ARM64 glibc sysroot.
+Install your distribution’s cross toolchain and glibc development files
 (`gcc-aarch64-linux-gnu` and `libc6-dev-arm64-cross` on Ubuntu). The compiler
 looks for `aarch64-linux-gnu-gcc` on `PATH`; set `JAI_AARCH64_CROSS_PREFIX`
-to another tool prefix, including the trailing dash, to override it.
+to another tool prefix, including the trailing dash, to override it. Use
+`jai build main.jai --target linux-arm64`. To run hosted output, see
+[Run Linux ARM64 output](#run-linux-arm64-output).
 
 ## Windows and macOS
 
@@ -51,6 +55,9 @@ shared LLVM 20+ and matching LLD. On [Windows and macOS](#windows-and-macos)
 use the same tools as for downloads. Windows also needs `clang-cl` on `PATH`
 and the MSVC Rust toolchain.
 
+After installing the prerequisites, [build the compiler](README.md#build-from-source).
+If LLVM discovery selects the wrong version, set `JAI_LIBLLVM` to the shared library path.
+
 ### Linux packages
 
 On Ubuntu 26.04 LTS, choose LLVM 22 explicitly: the unversioned packages
@@ -70,19 +77,9 @@ library and linker without LLVM headers, `llvm-config` or a `PATH` change.
 Install `llvm-22` as well for `llvm-ar` and `llvm-config-22`. On Fedora and
 Arch, install `llvm` for `llvm-ar`.
 
-### Build the compiler
-
-```sh
-git clone --depth 1 https://github.com/Zaczero/pkgs
-cd pkgs/rjai
-rustup toolchain install nightly --profile minimal
-cargo build --release --locked -p jai_driver --bin jai
-```
-
-[Run the compiler from the build directory](README.md#build-from-source).
-If LLVM discovery selects the wrong version, set `JAI_LIBLLVM` to the shared library path.
-
 ### Optional libraries
+
+The native compiler build does not require `tools/setup_source.py` or external providers.
 
 For binding generation also install the matching shared **libclang** and Clang
 resource headers (Ubuntu with LLVM 22: `clang-22 libclang-22-dev`; Fedora: `clang clang-devel`;
@@ -97,8 +94,8 @@ On Windows and macOS also install Clang, matching libclang and resource headers
 for the FreeType and ImGui generators. Set `JAI_CLANG` and `LIBCLANG_PATH` to
 select them. Windows needs `llvm-lib`. Keep `target` and `modules` on the same
 filesystem. Run `python tools/setup_source.py` on Windows or
-`python3 tools/setup_source.py` on macOS. ImGui and SDL2
-remain external dependencies.
+`python3 tools/setup_source.py` on macOS. Set up [ImGui](modules/ImGui/provider.md)
+and [SDL2](modules/SDL/provider.md) separately if needed.
 
 **On Linux**, put LLVM's
 `bin` directory on `PATH` so setup can find `ld.lld` and `llvm-ar`. On Ubuntu
@@ -115,10 +112,11 @@ these links before switching LLVM installations.
 ## Cross-compiling from source
 
 Start with the native compiler and Python 3.10+. Run these commands from `rjai/`.
-For a desktop download, use matching sources and add `--prefix PATH` to
-`install_cross_runtime.py` to install into the writable archive root. The
-installer needs hard links and installs only the runtime, not SDKs or providers. Use
-`jai build` rather than `jai run` when the host cannot run the target binary.
+For a Windows or macOS download, use matching sources and add `--prefix PATH`
+to `install_cross_runtime.py` to install into the writable archive root. The
+installer needs hard links and will not replace existing runtime files. It
+does not install SDKs or providers. Use `jai build` rather than `jai run` when
+the host cannot run the target binary.
 
 **Windows x64 to ARM64:** install the ARM64 MSVC tools alongside x64. In
 x64 Developer PowerShell, keep the host `LIB` for Cargo and generators:
@@ -149,7 +147,7 @@ and `ld.lld`, then run `rustup target add x86_64-unknown-linux-gnu`. Set
 path. Run `python3 tools/install_cross_runtime.py x86_64-unknown-linux-gnu`
 (`python` on Windows) and build with `-target linux-x64`.
 
-**Linux x64 to ARM64:** set up the [host LLVM tools](#optional-libraries),
+**Linux x64 to ARM64 from source:** set up the [host LLVM tools](#optional-libraries),
 then install an AArch64 GNU/Linux cross GCC, binutils,
 glibc development files, `xxhsum` and the matching nightly Rust target. For
 example, on Ubuntu:
@@ -160,16 +158,23 @@ rustup target add aarch64-unknown-linux-gnu
 python3 tools/setup_source.py --aarch64
 ```
 
-`qemu-aarch64` is only needed to **run** the result. Setup queries
-`aarch64-linux-gnu-gcc` for its link inputs; use `--cross-prefix PREFIX` for
-an alternative GCC/binutils prefix. The cross kit must include glibc headers
+Setup queries `aarch64-linux-gnu-gcc` for its link inputs; use `--cross-prefix PREFIX`
+for an alternative GCC/binutils prefix. The cross kit must include glibc headers
 in `include/` beside its startup object directory. A compiler for bare metal
-or Linux kernel builds alone is not enough.
+or Linux kernel builds alone is not enough. After setup, pass `--target linux-arm64`
+to `jai build`.
 
 Each `setup_source.py` run selects host libraries **plus the flags given**, replacing the
 previous selection. Rerun with all desired flags after changing compiler,
 SDK or provider inputs, moving the source tree or cleaning build outputs.
 Keep the source and build outputs together.
+
+### Run Linux ARM64 output
+
+On Linux x64, `jai run main.jai --target linux-arm64` uses `qemu-aarch64`.
+Install it on `PATH` or set `JAI_QEMU_AARCH64` to its executable path. Hosted
+output also needs an AArch64 glibc guest sysroot. If RJAI cannot discover one,
+set `JAI_AARCH64_SYSROOT` to its path. Building alone does not require QEMU.
 
 ## Wasm64
 

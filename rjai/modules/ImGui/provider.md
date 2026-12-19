@@ -13,8 +13,7 @@ Windows and macOS bindings omit the demo APIs.
 ## Linux (Bash)
 
 Set `CXX` and `AR` to the target compiler and archiver. Make the target’s
-`sdl2.pc` available to pkg-config. Add the build directory to the Jai linker
-search path with `-L`.
+`sdl2.pc` available to pkg-config.
 
 ```bash
 set -eu
@@ -25,6 +24,8 @@ for src in "$IMGUI_SRC"/{imgui,imgui_demo,imgui_draw,imgui_tables,imgui_widgets}
 done
 "$AR" crs libimgui.a imgui*.o
 ```
+
+Then [add the archive directory to the linker search path](#link-on-linux-and-macos).
 
 ## Windows (MSVC Developer PowerShell)
 
@@ -52,8 +53,7 @@ with `-target windows-arm64`. Keep host DLLs separate for `#run`.
 ## macOS (Xcode Command Line Tools, Bash)
 
 Set `cpu` to `arm64` or `x86_64`, and `SDL_INCLUDE` to the directory containing
-`SDL.h`. Add the build directory and the directory containing `libSDL2.dylib`
-to the Jai linker search path with `-L`.
+`SDL.h`.
 
 ```bash
 set -eu
@@ -63,6 +63,27 @@ xcrun clang++ -arch "$cpu" -std=c++11 -O2 -c -I"$i" -I"$i/backends" -I"$SDL_INCL
     "$i"/backends/imgui_impl_{sdl2,opengl3}.cpp
 xcrun libtool -static -o libimgui.a imgui*.o
 ```
+
+Then [add the archive and SDL2 library directories to the linker search path](#link-on-linux-and-macos).
+
+## Link on Linux and macOS
+
+Set `Build_Options.additional_linker_arguments` in your Jai source, not on
+the `jai build` command line. Use the absolute directory containing
+`libimgui.a` in place of `/path/to/imgui-build`:
+
+```jai
+#import "Compiler";
+#run {
+    options := get_build_options();
+    options.additional_linker_arguments = string.["-L/path/to/imgui-build"];
+    set_build_options(options);
+}
+```
+
+On macOS add `"-L/path/to/sdl2-lib"` to the array for the directory containing
+`libSDL2.dylib`. Keep any other linker arguments your build already sets.
+These flags do not change the host loader’s search path for `#run` (see [SDL2](../SDL/provider.md)).
 
 ## Adapter sources
 

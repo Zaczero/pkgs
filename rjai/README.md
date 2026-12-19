@@ -11,49 +11,64 @@ RJAI is not affiliated with or endorsed by Jonathan Blow or Thekla.
 
 ## Install a release
 
-Download the archive for your platform from [GitHub Releases](https://github.com/Zaczero/pkgs/releases?q=rjai-).
-Keep the extracted directory together. After adding `bin` to `PATH`, run `jai --version`
-to check the installation and `jai help` for compiler options.
+Download the archive for your host from [GitHub Releases](https://github.com/Zaczero/pkgs/releases?q=rjai-).
+The examples use RJAI 1.0.0. Keep `bin/`, `modules/` and `lib/` together in
+the extracted `rjai-1.0.0/` directory.
 
-### Linux x64
+### Linux
 
-Linux downloads include LLVM and LLD. Install a C toolchain for native builds.
-On Ubuntu or Debian:
+- x64: `rjai-1.0.0.tar.xz`
+- ARM64: `rjai-1.0.0-linux-arm64.tar.xz`
+
+LLVM and LLD are included. Install a C toolchain and the
+[Linux runtime dependencies](BUILD.md#use-the-linux-download).
+
+### macOS
+
+- Intel: `rjai-1.0.0-macos-x64.tar.xz`
+- Apple Silicon: `rjai-1.0.0-macos-arm64.tar.xz`
+
+Install the Xcode Command Line Tools and
+[LLVM with LLD](BUILD.md#windows-and-macos).
+
+On Linux or macOS, extract the archive and add `bin` to `PATH` (Linux x64 example):
 
 ```sh
-apt install build-essential zlib1g libstdc++6 xz-utils
 tar -xf rjai-1.0.0.tar.xz
 export PATH="$PWD/rjai-1.0.0/bin:$PATH"
 ```
 
-See [Linux requirements and other distributions](BUILD.md#use-the-linux-download).
+### Windows
 
-### Windows x64
+- x64: `rjai-1.0.0-windows-x64.zip`
+- ARM64: `rjai-1.0.0-windows-arm64.zip`
 
 Install [MSVC, the Windows SDK and LLVM with LLD](BUILD.md#windows-and-macos).
-In Developer PowerShell:
+In Developer PowerShell for your architecture (x64 example):
 
 ```powershell
 Expand-Archive .\rjai-1.0.0-windows-x64.zip .
 $env:Path = "$PWD\rjai-1.0.0\bin;$env:Path"
 ```
 
-### macOS on Apple Silicon
+### Compile and run
 
-Install the [Xcode Command Line Tools](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/).
-With [Homebrew](https://formulae.brew.sh/formula/lld):
+Save this as `hello.jai`:
 
-```sh
-brew install lld
-tar -xf rjai-1.0.0-macos-arm64.tar.xz
-export PATH="$PWD/rjai-1.0.0/bin:$PATH"
+```jai
+#import "Basic";
+main :: () {
+    print("Hello, world!\n");
+}
 ```
+
+Run `jai run hello.jai` to build the executable and print `Hello, world!`.
+See `jai help` for compiler options.
 
 ## Build from source
 
-Install [nightly Rust](https://rustup.rs/), a C toolchain and shared LLVM 20+
-with matching LLD. See [platform packages](BUILD.md#source-compiler-inputs)
-for your system. From `rjai/` in the source archive or checkout:
+Install the [source build prerequisites](BUILD.md#source-compiler-inputs).
+From `rjai/` in the source archive or checkout:
 
 ```sh
 cargo build --release --locked -p jai_driver --bin jai
@@ -62,6 +77,7 @@ cargo build --release --locked -p jai_driver --bin jai
 Run `target/release/jai` (`.\target\release\jai.exe` on Windows) or add
 `target/release` to `PATH`. Keep the source tree and build outputs in place:
 the compiler uses `modules/` from the source and runtime libraries built by Cargo.
+Try the [hello.jai example](#compile-and-run) with this compiler.
 
 ## Third-party components
 
