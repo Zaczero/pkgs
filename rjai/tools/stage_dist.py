@@ -22,6 +22,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
+# Direct staging and preflight must not cache imports in the source tree.
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+
+from tool_lookup import find_executable
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
@@ -141,18 +147,10 @@ def development_layout() -> HostLayout:
 
 
 def find_tool(requested: str) -> str | None:
-    if sys.platform != 'win32':
-        return requested if '/' in requested else shutil.which(requested)
-    # No implicit working directory or PATHEXT script lookup on Windows.
-    name = requested if requested.lower().endswith('.exe') else requested + '.exe'
-    for entry in ('',) if os.path.dirname(name) else os.get_exec_path():
-        candidate = Path(entry) / name
-        try:
-            candidate.stat()
-        except FileNotFoundError:
-            continue
-        return str(candidate.absolute())
-    return None
+    # Validate explicit POSIX paths in the tool probe for a more specific error.
+    if sys.platform != 'win32' and '/' in requested:
+        return requested
+    return find_executable(requested)
 
 
 def resolve_lld_source() -> Path:

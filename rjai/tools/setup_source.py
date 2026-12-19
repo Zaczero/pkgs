@@ -21,26 +21,20 @@ if __name__ == '__main__':
 
 import stage_dist
 from cargo_artifacts import binary, capture, provider_receipt
+from tool_lookup import find_executable
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / 'target'
 
 
 def tool(name, hint):
-    # Older shutil.which on Windows implicitly searches the working directory
-    # before PATH and may select a batch file instead of the native executable.
+    found = find_executable(name)
+    if found is not None:
+        return str(Path(found).absolute())
     if sys.platform == 'win32':
         executable = name if name.lower().endswith('.exe') else name + '.exe'
-        entries = ('',) if os.path.dirname(executable) else os.get_exec_path()
-        for entry in entries:
-            candidate = Path(entry) / executable
-            if candidate.is_file():
-                return str(candidate.absolute())
         raise ValueError(f'cannot find {executable}; install {hint}')
-    found = shutil.which(name)
-    if not found:
-        raise ValueError(f'cannot find {name} on PATH; install {hint}')
-    return str(Path(found).absolute())
+    raise ValueError(f'cannot find {name} on PATH; install {hint}')
 
 
 def target_tool(triple, variable, default, hint):

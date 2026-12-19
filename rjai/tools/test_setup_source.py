@@ -25,14 +25,23 @@ class SourceSetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tools = Path(tmp) / 'tools'
             tools.mkdir()
-            for name in ('setup_source.py', 'cargo_artifacts.py', 'stage_dist.py'):
+            for name in (
+                'setup_source.py',
+                'cargo_artifacts.py',
+                'stage_dist.py',
+                'tool_lookup.py',
+            ):
                 shutil.copyfile(
                     Path(setup_source.__file__).with_name(name), tools / name
                 )
             before = set(tools.iterdir())
-            for flag, status in (('--help', 0), ('--invalid', 2)):
+            for script, flag, status in (
+                ('setup_source.py', '--help', 0),
+                ('setup_source.py', '--invalid', 2),
+                ('stage_dist.py', '--invalid', 2),
+            ):
                 result = subprocess.run(
-                    [sys.executable, '-E', '-S', 'tools/setup_source.py', flag],
+                    [sys.executable, '-E', '-S', str(Path('tools') / script), flag],
                     cwd=tmp,
                     check=False,
                     capture_output=True,
@@ -135,6 +144,59 @@ class SourceSetupTests(unittest.TestCase):
                     setup_source.link_tools(root)
                 setup_source.link_tools(root)
                 self.assertEqual((root / 'bin/lld.exe').read_bytes(), b'lld-link')
+
+    def test_windows_tool_search_skips_directories_and_batch_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            shadow = root / 'shadow'
+            shadow.mkdir()
+            tools = root / 'LLVM bin'
+            tools.mkdir()
+            for name in ('lld-link', 'llvm-ar'):
+                (shadow / f'{name}.exe').mkdir()
+                (shadow / f'{name}.cmd').write_bytes(b'not a native executable')
+                (tools / f'{name}.exe').write_bytes(name.encode())
+                (tools / f'{name}.exe').chmod(0o700)
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        'PATH': os.pathsep.join(map(str, (shadow, tools))),
+                        'PATHEXT': '.CMD;.EXE',
+                    },
+                    clear=True,
+                ),
+                patch.object(sys, 'platform', 'win32'),
+                patch.object(subprocess, 'run', side_effect=probe),
+            ):
+                setup_source.link_tools(root)
+            self.assertEqual((root / 'bin/lld.exe').read_bytes(), b'lld-link')
+            self.assertEqual((root / 'bin/llvm-ar.exe').read_bytes(), b'llvm-ar')
+
+    def test_windows_tool_search_requires_explicit_current_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'clang.exe'
+            path.touch()
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    '-I',
+                    '-B',
+                    '-c',
+                    'import sys; sys.path.insert(0, sys.argv[1]); '
+                    'from tool_lookup import find_executable; '
+                    "sys.platform = 'win32'; "
+                    "assert find_executable('clang') is None; "
+                    "assert find_executable('./clang') is not None",
+                    str(Path(setup_source.__file__).resolve().parent),
+                ],
+                cwd=tmp,
+                env=os.environ | {'PATH': ''},
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_unicode_receipt_in_cargo_json_line(self):
         with tempfile.TemporaryDirectory() as tmp:
