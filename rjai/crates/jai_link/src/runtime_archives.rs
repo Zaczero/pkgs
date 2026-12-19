@@ -364,7 +364,7 @@ pub(crate) fn runtime_setup(target: Target, layout: DistributionLayout) -> Strin
                 "reinstall the compiler with its matching AArch64 runtime".into()
             },
             DistributionLayout::Development => {
-                "rerun tools/setup-aarch64.sh or `python3 tools/setup_source.py --aarch64`".into()
+                "rerun `python3 tools/setup_source.py --aarch64`".into()
             },
         };
     }

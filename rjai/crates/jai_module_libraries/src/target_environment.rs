@@ -60,7 +60,7 @@ pub enum RuntimeEnvironmentError {
     },
     #[error("AArch64 sysroot {} selected by JAI_AARCH64_SYSROOT is invalid: {message}; correct or unset JAI_AARCH64_SYSROOT", path.display())]
     InvalidSysroot { path: PathBuf, message: String },
-    #[error("AArch64 runtime set at {} for checkout {} is stale (receipt source hash {recorded}, current source hash {current}); rerun tools/setup-aarch64.sh for Nix or `python3 tools/setup_source.py --aarch64` for a distro cross GCC", directory.display(), distribution_root.display())]
+    #[error("AArch64 runtime set at {} for checkout {} is stale (receipt source hash {recorded}, current source hash {current}); rerun `python3 tools/setup_source.py --aarch64`", directory.display(), distribution_root.display())]
     Stale {
         directory: PathBuf,
         distribution_root: PathBuf,
@@ -86,7 +86,7 @@ fn missing_runtime<'a>(
         } else {
             write!(
                 f,
-                "AArch64 runtime set is missing or incomplete at {}: {message}; install an AArch64 GNU cross compiler and glibc development files, then run `python3 tools/setup_source.py --aarch64` (Nix: run tools/setup-aarch64.sh)",
+                "AArch64 runtime set is missing or incomplete at {}: {message}; install an AArch64 GNU cross compiler and glibc development files, then run `python3 tools/setup_source.py --aarch64`",
                 directory.display()
             )
         }
@@ -110,7 +110,7 @@ fn invalid_receipt<'a>(
         } else {
             write!(
                 f,
-                "AArch64 runtime receipt {} is invalid: {message}; install an AArch64 GNU cross compiler and glibc development files, then run `python3 tools/setup_source.py --aarch64` (Nix: run tools/setup-aarch64.sh)",
+                "AArch64 runtime receipt {} is invalid: {message}; install an AArch64 GNU cross compiler and glibc development files, then run `python3 tools/setup_source.py --aarch64`",
                 path.display()
             )
         }
@@ -831,7 +831,9 @@ mod tests {
         assert!(matches!(error, RuntimeEnvironmentError::Stale { .. }));
         validate_checkout_hash(root.path(), &directory, "1111111111111111", &xxhsum).unwrap();
         assert!(
-            error.to_string().contains("rerun tools/setup-aarch64.sh"),
+            error
+                .to_string()
+                .contains("rerun `python3 tools/setup_source.py --aarch64`"),
             "{error}"
         );
         assert!(

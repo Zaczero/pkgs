@@ -52,9 +52,8 @@ pub enum ExecutionError {
     #[error("cannot execute {} output on {}; use a host for that target", target.name(), Target::HOST.name())]
     Unsupported { target: Target },
     #[error(
-        "built linux-arm64 output `{}`, but {message}; {} or set `JAI_QEMU_AARCH64` to its executable path",
+        "built linux-arm64 output `{}`, but {message}; install qemu-aarch64 (qemu-user) or set `JAI_QEMU_AARCH64` to its executable path",
         program.display(),
-        if *layout == DistributionLayout::Installed { "install qemu-aarch64" } else { "install qemu-aarch64 (qemu-user) or run tools/setup-aarch64.sh" },
     )]
     Runner {
         program: PathBuf,
@@ -65,7 +64,7 @@ pub enum ExecutionError {
     #[error(
         "built linux-arm64 output {}, but cannot execute it with sysroot {}: {message}; {}set JAI_AARCH64_SYSROOT to a complete AArch64 sysroot",
         program.display(), path.display(),
-        if *layout == DistributionLayout::Installed { "" } else { "run `python3 tools/setup_source.py --aarch64`, tools/setup-aarch64.sh or " },
+        if *layout == DistributionLayout::Installed { "" } else { "install an AArch64 GNU cross toolchain with glibc or " },
     )]
     Sysroot {
         program: PathBuf,
@@ -717,7 +716,7 @@ pub(crate) mod tests {
             ] {
                 assert!(error.contains(expected), "{error}");
             }
-            assert!(!error.contains("tools/setup-aarch64.sh"), "{error}");
+            assert!(!error.contains("setup_source.py"), "{error}");
             return;
         }
         let root = jai_test_support::TestRoot::new("installed-static-arm");
@@ -769,7 +768,7 @@ pub(crate) mod tests {
         );
         assert!(error.to_string().contains("JAI_QEMU_AARCH64"), "{error}");
         assert!(
-            error.to_string().contains("tools/setup-aarch64.sh"),
+            error.to_string().contains("install qemu-aarch64"),
             "{error}"
         );
     }

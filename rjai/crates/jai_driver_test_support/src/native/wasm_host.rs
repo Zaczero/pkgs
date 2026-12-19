@@ -87,14 +87,13 @@ impl ExecutionHost {
     }
 
     fn prerequisite(self, detail: String) -> String {
-        let host = match self {
-            Self::Node => "node >= 24",
-            Self::Wasmtime => "wasmtime with memory64 support",
+        let (host, variable) = match self {
+            Self::Node => ("Node.js 24 or newer", "JAI_WASM_NODE"),
+            Self::Wasmtime => ("Wasmtime with Memory64 support", "JAI_WASMTIME"),
         };
         format!(
-            "wasm host {host} is required: {detail}. Run the test in \
-             `nix-shell --arg offloaded true`, or set JAI_WASM_NODE / JAI_WASMTIME \
-             to the installed host executable."
+            "wasm host {host} is required: {detail}. Install it on PATH or set {variable} \
+             to its executable path."
         )
     }
 
@@ -182,13 +181,20 @@ mod tests {
     }
 
     #[test]
-    fn missing_wasm_hosts_explain_the_shell_and_override() {
+    fn missing_wasm_hosts_explain_installation_and_override() {
         let root = jai_test_support::TestRoot::new("missing-wasm-hosts");
-        for host in [ExecutionHost::Node, ExecutionHost::Wasmtime] {
+        for (host, requirement, variable) in [
+            (ExecutionHost::Node, "Node.js 24 or newer", "JAI_WASM_NODE"),
+            (
+                ExecutionHost::Wasmtime,
+                "Wasmtime with Memory64 support",
+                "JAI_WASMTIME",
+            ),
+        ] {
             let error = host.check_program(&root.join("absent")).unwrap_err();
-            assert!(error.contains("wasm host"), "{error}");
-            assert!(error.contains("nix-shell --arg offloaded true"), "{error}");
-            assert!(error.contains("JAI_WASM_NODE / JAI_WASMTIME"), "{error}");
+            assert!(error.contains(requirement), "{error}");
+            assert!(error.contains("Install it on PATH"), "{error}");
+            assert!(error.contains(variable), "{error}");
         }
     }
 }

@@ -3,6 +3,7 @@
 
 //! Execution-seam fixtures produced by Clang, independent of Jai's ABI planner.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -11,7 +12,9 @@ use jai_driver_test_support::native::{
     NativeChildCause, NativeChildOperation, run_child_with_timeout_named,
     run_command_builder_with_timeout, spawn_native_child,
 };
-use jai_link::{Aarch64Environment, DevelopmentArchives, ExecutionHost, ExecutionOptions};
+use jai_link::{
+    AARCH64_LINUX_TRIPLE, Aarch64Environment, DevelopmentArchives, ExecutionHost, ExecutionOptions,
+};
 use jai_test_support::TestRoot;
 
 enum Linkage {
@@ -19,23 +22,27 @@ enum Linkage {
     Dynamic,
 }
 
-// Match tools/setup-aarch64.py without changing native Clang fixtures.
-fn aarch64_clang() -> Command {
-    let compiler = ["JAI_CLANG", "JAI_AARCH64_CLANG"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .find(|value| !value.is_empty())
-        .unwrap_or_else(|| "clang".into());
-    Command::new(jai_test_support::resolve_external_tool(compiler).unwrap())
+fn aarch64_clang(distribution: &jai_base::CompilerDistribution) -> Command {
+    let environment =
+        Aarch64Environment::resolve(distribution).unwrap_or_else(|error| panic!("{error}"));
+    let headers = environment
+        .headers
+        .expect("development SDK records its target headers");
+    let mut sysroot = OsString::from("--sysroot=");
+    sysroot.push(&environment.sysroot);
+    let mut gcc_toolchain = OsString::from("--gcc-toolchain=");
+    gcc_toolchain.push(environment.sysroot.join("usr"));
+    let mut clang = Command::new(jai_test_support::require_cross_clang());
+    clang
+        .arg(format!("--target={AARCH64_LINUX_TRIPLE}"))
+        .arg(sysroot)
+        .arg(gcc_toolchain)
+        .arg("-isystem")
+        .arg(headers);
+    clang
 }
 
 fn build_fixture(root: &Path, linkage: Linkage) -> PathBuf {
-    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/aarch64-environment");
-    assert!(
-        sdk.join("sysroot/lib/ld-linux-aarch64.so.1").is_file(),
-        "AArch64 SDK missing at {}; run tools/setup-aarch64.sh (set JAI_CLANG to an unwrapped Clang if its probe rejects host headers)",
-        sdk.display()
-    );
     let source = root.join("execution.c");
     let code = match linkage {
         Linkage::Static => {
@@ -139,13 +146,8 @@ int main(int argc, char **argv) {
     };
     std::fs::write(&source, code).unwrap();
     let program = root.join("program with spaces");
-    let sysroot = sdk.join("sysroot");
-    let mut clang = aarch64_clang();
-    clang
-        .arg("--target=aarch64-unknown-linux-gnu")
-        .arg(format!("--sysroot={}", sysroot.display()))
-        .arg(format!("--gcc-toolchain={}", sysroot.join("usr").display()))
-        .args(["-fuse-ld=lld", "-O0", "-g"]);
+    let mut clang = aarch64_clang(&compiler_distribution());
+    clang.args(["-fuse-ld=lld", "-O0", "-g"]);
     match linkage {
         Linkage::Static => {
             clang.args(["-nostdlib", "-static", "-fno-stack-protector"]);
@@ -166,7 +168,7 @@ int main(int argc, char **argv) {
     .unwrap();
     assert!(
         output.status.success(),
-        "AArch64 fixture compiler failed; set JAI_CLANG to an unwrapped AArch64-capable Clang: {}",
+        "AArch64 fixture compiler failed; set JAI_TEST_CROSS_CLANG to an AArch64-capable Clang: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     program
@@ -184,26 +186,12 @@ fn compiler_distribution() -> jai_base::CompilerDistribution {
 
 fn build_aarch64_runtime_probe(root: &Path, source: &str, hosted: bool) -> PathBuf {
     let distribution = compiler_distribution();
-    let environment = Aarch64Environment::resolve(&distribution)
-        .expect("setup-aarch64.sh publishes the target runtime before these controls");
-    let headers = environment
-        .headers
-        .as_ref()
-        .expect("development SDK records its immutable target headers");
     let source_path = root.join("runtime-probe.c");
     let object = root.join("runtime-probe.o");
     let executable = root.join("runtime-probe");
     std::fs::write(&source_path, source).unwrap();
-    let mut command = aarch64_clang();
+    let mut command = aarch64_clang(&distribution);
     command
-        .arg("--target=aarch64-unknown-linux-gnu")
-        .arg(format!("--sysroot={}", environment.sysroot.display()))
-        .arg(format!(
-            "--gcc-toolchain={}",
-            environment.sysroot.join("usr").display()
-        ))
-        .arg("-isystem")
-        .arg(headers)
         .args(["-O0", "-g", "-fno-stack-protector", "-c"])
         .arg(&source_path)
         .arg("-o")
@@ -221,7 +209,7 @@ fn build_aarch64_runtime_probe(root: &Path, source: &str, hosted: bool) -> PathB
     .expect("spawn AArch64 target C compiler");
     assert!(
         output.status.success(),
-        "AArch64 target C compilation failed; use the unwrapped Clang from SDK setup: {}",
+        "AArch64 target C compilation failed; set JAI_TEST_CROSS_CLANG to an AArch64-capable Clang: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 
@@ -255,10 +243,7 @@ fn static_arm_execution_preserves_arguments_streams_and_nonzero_status() {
     let root = TestRoot::new("arm-static-command");
     let program = build_fixture(root.path(), Linkage::Static);
     let mut options = ExecutionOptions::capture();
-    options.managed_qemu = Some(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/aarch64-environment/bin/qemu-aarch64"),
-    );
+    options.managed_qemu = Aarch64Environment::managed_qemu_for(&compiler_distribution());
     options.aarch64_sysroot = Some(root.join("deliberately-absent"));
     let host = ExecutionHost::resolve_with(&program, &options).unwrap();
     let output = run_command_builder_with_timeout(
@@ -279,8 +264,8 @@ fn static_arm_execution_preserves_arguments_streams_and_nonzero_status() {
 #[test]
 fn aarch64_runtime_receipt_matches_current_checkout_sources() {
     let distribution = compiler_distribution();
-    let environment = Aarch64Environment::resolve(&distribution)
-        .expect("setup-aarch64.sh publishes a current source-hashed runtime set");
+    let environment =
+        Aarch64Environment::resolve(&distribution).unwrap_or_else(|error| panic!("{error}"));
     assert!(environment.runtime.runtime.is_file());
     assert!(environment.runtime.foreign_support.is_file());
     assert!(environment.runtime.i128_builtins.is_file());

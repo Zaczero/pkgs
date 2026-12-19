@@ -39,7 +39,7 @@ Required (all input paths absolute):
   --notices DIR                Same-build notices and covered sources
   --lld FILE                   Stock multicall LLD executable
   --llvm-ar FILE               Stock archiver executable
-  --aarch64-runtime DIR        x64 hosts only: target runtime from setup-aarch64
+  --aarch64-runtime DIR        x64 only: ARM64 runtime archives and receipt
   --receipt FILE               Native provider build receipt (repeatable)
   --provider-sysroot ABI DIR   Producer SDK with matching contents (repeatable)
   --host-cc FILE               Host SDK C compiler for generator linking
@@ -48,7 +48,7 @@ Required (all input paths absolute):
   --scratch DIR                Existing private scratch parent
 
 Optional: --epoch SECONDS (default: 0).
-  --hosted-providers          x64 qualification only: omit wasm64 providers.
+  --hosted-providers           x64 qualification only: omit wasm64 providers.
 ARM64 hosts require Linux ARM64 and wasm64 providers and linux-arm64.sha256
 from the authenticated extraction in --llvm-root. No cross runtime is needed.
 This only stages a candidate; it neither runs Cargo nor publishes a release.

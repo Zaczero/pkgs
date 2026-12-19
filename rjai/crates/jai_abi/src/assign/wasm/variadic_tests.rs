@@ -108,24 +108,7 @@ unsigned long consume(int tag, ...) {
 "#,
     )
     .unwrap();
-    let clang = jai_test_support::require_llvm_tool("clang");
-    let clang = if std::env::var_os("JAI_CLANG").is_none() {
-        // Nix's host wrapper injects flags that the wasm backend cannot accept.
-        let original = clang
-            .parent()
-            .and_then(std::path::Path::parent)
-            .map(|root| root.join("nix-support/orig-cc"));
-        match original.filter(|path| path.is_file()) {
-            Some(path) => {
-                let original =
-                    std::fs::read_to_string(path).expect("read wrapped Clang's original compiler");
-                std::path::PathBuf::from(original.trim()).join("bin/clang")
-            },
-            None => clang,
-        }
-    } else {
-        clang
-    };
+    let clang = jai_test_support::require_cross_clang();
     let compiled = Command::new(clang)
         .args([
             "--target=wasm64-unknown-unknown",
