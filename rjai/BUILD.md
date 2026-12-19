@@ -2,6 +2,19 @@
 
 [Install a release](README.md#install-a-release) · [Build from source](#source-compiler-inputs) · [Cross-compile](#cross-compiling-from-source)
 
+## Verify a download
+
+For Linux x64, with `COMMIT` set to the full commit ID from a trusted copy of
+the `rjai-1.0.0` tag:
+
+```sh
+gh attestation verify rjai-1.0.0.tar.xz --repo Zaczero/pkgs \
+  --signer-workflow Zaczero/pkgs/.github/workflows/rjai-candidates.yaml \
+  --source-ref refs/tags/rjai-1.0.0 --source-digest "$COMMIT"
+```
+
+For other hosts, substitute the [archive filename](README.md#install-a-release).
+
 ## Use the Linux download
 
 Both archives include LLVM and LLD. They require glibc 2.35+, zlib and

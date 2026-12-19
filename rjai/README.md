@@ -11,7 +11,8 @@ RJAI is not affiliated with or endorsed by Jonathan Blow or Thekla.
 
 ## Install a release
 
-Download the archive for your host from [GitHub Releases](https://github.com/Zaczero/pkgs/releases?q=rjai-).
+Download the archive for your host from [GitHub Releases](https://github.com/Zaczero/pkgs/releases?q=rjai-)
+and [verify it](BUILD.md#verify-a-download).
 The examples use RJAI 1.0.0. Keep `bin/`, `modules/` and `lib/` together in
 the extracted `rjai-1.0.0/` directory.
 

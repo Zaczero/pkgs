@@ -32,7 +32,7 @@ checks the tagged copy before scheduling builds. Ordinary development needs no
 release entry. Review the content yourself: the check cannot tell whether an
 upgrade step is missing.
 
-## Publish a Python package
+## Publish a package
 
 Push the approved `package/X.Y.Z` tag, or use **Release** to prepare the tag
 and dispatch **CI**. Both paths use the tagged workflow and changelog. Use
@@ -63,7 +63,7 @@ cleanup, check the corresponding GitHub downloads; older tags aren't backfilled.
 
 ## Verify downloads
 
-Use the named release assets, **not** GitHub's automatic
+Use the named wheel or `.tar.gz` distribution, **not** GitHub's automatic
 “Source code” archives of the entire repository. For a Python release, set
 `TAG` to `package/X.Y.Z`, `FILE` to the downloaded filename and `COMMIT` to
 the full commit ID from a trusted copy of the release tag. With the GitHub CLI:
@@ -73,9 +73,6 @@ gh attestation verify "$FILE" --repo Zaczero/pkgs \
   --signer-workflow Zaczero/pkgs/.github/workflows/ci.yaml \
   --source-ref "refs/tags/$TAG" --source-digest "$COMMIT"
 ```
-
-For RJAI, use `TAG=rjai-X.Y.Z`, the `.tar.xz` or `.zip` filename and the
-same verification command with `--signer-workflow Zaczero/pkgs/.github/workflows/rjai-candidates.yaml`.
 
 To check a batch, verify `SHA256SUMS` with the same command, then run
 `sha256sum --check SHA256SUMS` alongside all the named files. A checksum
