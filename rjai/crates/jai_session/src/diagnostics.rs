@@ -16,7 +16,7 @@ pub(crate) fn write<W: Write>(
     report.write_annotated(out, color, &[])
 }
 
-pub(crate) const PRIMARY_ERROR_LIMIT: usize = 16;
+pub(crate) use jai_check::PRIMARY_ERROR_LIMIT;
 
 /// Warnings and related notes do not consume the workspace's primary budget.
 #[derive(Default)]

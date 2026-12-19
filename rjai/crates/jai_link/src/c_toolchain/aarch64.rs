@@ -5,8 +5,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::{
-    Aarch64Environment, Aarch64Sysroot, LinkControl, LinkError, ToolResolution,
-    invoke_captured_tool,
+    Aarch64Environment, Aarch64Sysroot, LinkControl, LinkError, ToolResolution, invoke_query,
 };
 
 const PREFIX: &str = "JAI_AARCH64_CROSS_PREFIX";
@@ -70,7 +69,7 @@ fn probe(cc: &Path, mut control: LinkControl<'_>) -> Result<Aarch64Sysroot, Link
         ))
     };
     let mut query = |argument: &str| {
-        invoke_captured_tool(cc, &[argument.into()], control.reborrow(), |output| {
+        invoke_query(cc, &[argument.into()], control.reborrow(), |output| {
             if !output.status.success() {
                 return Err(incomplete(&format!("GCC query `{argument}` failed")));
             }

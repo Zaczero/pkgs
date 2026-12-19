@@ -14,8 +14,8 @@ pub(super) fn capture(
     process: &Child,
     stdout: &mut Option<ChildStdout>,
     stderr: &mut Option<ChildStderr>,
-    stdout_bytes: &mut Vec<u8>,
-    stderr_bytes: &mut Vec<u8>,
+    stdout_bytes: &mut CapturedStream,
+    stderr_bytes: &mut CapturedStream,
     files: &FileCustody,
     tool: &Path,
     read_chunk: &mut impl FnMut(Stream, &mut dyn Read, &mut [u8]) -> io::Result<usize>,
@@ -81,7 +81,7 @@ fn available(pipe: &impl AsRawHandle) -> io::Result<Option<usize>> {
 fn drain<R: Read + AsRawHandle>(
     stream: Stream,
     pipe: &mut Option<R>,
-    output: &mut Vec<u8>,
+    output: &mut CapturedStream,
     read_chunk: &mut impl FnMut(Stream, &mut dyn Read, &mut [u8]) -> io::Result<usize>,
 ) -> io::Result<bool> {
     let Some(reader) = pipe.as_mut() else {
@@ -101,7 +101,7 @@ fn drain<R: Read + AsRawHandle>(
                 return Ok(ready);
             },
             Ok(count) => {
-                output.extend_from_slice(&buffer[..count]);
+                output.append(&buffer[..count]);
                 remaining -= count;
             },
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,

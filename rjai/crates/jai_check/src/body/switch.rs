@@ -309,7 +309,7 @@ impl BodyChecker<'_, '_> {
                             }
                         }
                         if runtime && let Some(body) = body {
-                            self.stmt(body)?;
+                            self.nested_statement(body)?;
                         }
                     },
                     StmtView::Directive { directive }
@@ -321,7 +321,7 @@ impl BodyChecker<'_, '_> {
                     },
                     _ if arm => {
                         if runtime {
-                            self.stmt(stmt)?;
+                            self.nested_statement(stmt)?;
                         }
                     },
                     StmtView::Empty => {},

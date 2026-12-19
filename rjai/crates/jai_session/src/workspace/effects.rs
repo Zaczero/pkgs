@@ -1446,7 +1446,7 @@ impl Workspace {
         };
         let operand = match &site.operand {
             Ok(operand) => operand.as_ref(),
-            Err(diag) => return Outcome::Error(diag.clone()).into(),
+            Err(diag) => return Outcome::error((**diag).clone()).into(),
         };
         let qualifier = match operand {
             Some(ModuleDirectiveOperand::Path(path))
@@ -2022,7 +2022,7 @@ impl Workspace {
             guarded,
         } = self
             .argument_slots(task.file, target, module, groups, kind)
-            .map_err(|diag| Box::new(Report::from(Outcome::Error(diag))))?;
+            .map_err(|diag| Box::new(Report::from(Outcome::error(*diag))))?;
         let mut guarded = guarded.then(|| parameters::Overrides::new(task.file, kind));
         let through = parameters
             .iter()

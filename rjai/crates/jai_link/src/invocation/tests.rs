@@ -251,6 +251,24 @@ fn invoke_starting_custody_case(
 }
 
 #[test]
+#[cfg(unix)]
+fn oversized_query_is_not_parsed_as_a_path() {
+    let root = jai_test_support::TestRoot::new("oversized-tool-query");
+    let script = executable_script(&root, "query.sh", "printf '%131073s' ''");
+    let error = invoke_query(
+        &script,
+        &[],
+        LinkControl::default(),
+        |_| -> Result<(), LinkError> { panic!("a truncated result must not reach the consumer") },
+    )
+    .unwrap_err();
+    assert!(matches!(error.primary(), LinkError::Driver {
+        operation: "read tool query result",
+        ..
+    }));
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn linker_child_drains_beyond_default_pipe_capacity_on_both_streams() {
     let root = jai_test_support::TestRoot::new("linker-child-dual-streams");
@@ -274,12 +292,17 @@ fn linker_child_drains_beyond_default_pipe_capacity_on_both_streams() {
     let admission = control.prepare_group().unwrap();
     let child = spawn_prepared_tool(&script, &[], Stdio::null()).unwrap();
 
-    let output = LinkerChild::new(child, admission, control.files.clone())
-        .collect(&script, read_pipe_chunk)
+    let mut child = LinkerChild::new(child, admission, control.files.clone());
+    // The host pipe ceiling can exceed the default diagnostic budget.
+    child.output_limit = byte_count;
+    let output = child
+        .collect(&script, StdoutRole::Diagnostic, read_pipe_chunk)
         .unwrap();
     assert!(output.status.success());
-    assert_eq!(output.stdout, vec![b' '; byte_count]);
-    assert_eq!(output.stderr, vec![b' '; byte_count]);
+    for stream in [output.stdout, output.stderr] {
+        assert_eq!(stream.len(), byte_count);
+        assert!(stream.iter().all(|byte| *byte == b' '));
+    }
 }
 
 #[test]

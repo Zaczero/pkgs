@@ -64,6 +64,14 @@ pub enum QualifierSource {
     Pending(FileId, TextRange),
 }
 
+/// A missing qualifier cannot be repaired by importing its member bare.
+/// For a bare name, prefer an exact qualification or import to a spelling guess.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ImportSearch {
+    QualifierOnly,
+    Unqualified { spelling: Option<&'static str> },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DiagNoteKind {
     Note,
@@ -76,8 +84,7 @@ pub enum DiagNoteKind {
     /// or drops it after the primary error budget and source merge.
     FindImport {
         qualifiers: Box<[ImportQualifier]>,
-        /// A missing qualifier is not a request for a new unqualified name.
-        qualifier_only: bool,
+        search: ImportSearch,
         use_kind: ImportUse,
     },
 }
@@ -95,13 +102,13 @@ impl DiagNote {
     pub fn find_import(
         name: crate::SymId,
         qualifiers: Vec<ImportQualifier>,
-        qualifier_only: bool,
+        search: ImportSearch,
         use_kind: ImportUse,
     ) -> Self {
         Self {
             kind: DiagNoteKind::FindImport {
                 qualifiers: qualifiers.into_boxed_slice(),
-                qualifier_only,
+                search,
                 use_kind,
             },
             ..Self::help(name.as_str())

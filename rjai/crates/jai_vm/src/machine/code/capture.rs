@@ -58,6 +58,23 @@ impl EdgeTarget {
     }
 }
 
+// A foreign callback can enter on a thread without a compiler stack. Keep
+// unfinished parents on the heap until their children have been reconciled.
+struct PendingSyntax {
+    node: CodeNode,
+    source: Option<OwnedCodeReference>,
+    edges: std::vec::IntoIter<(Role, EdgeTarget)>,
+    expected_edges: BTreeMap<Role, EdgeIdentity>,
+    actual_edges: BTreeMap<Role, EdgeIdentity>,
+    modifiers: BTreeMap<Role, jai_codetree::CodeArgumentModifier>,
+    modifiers_changed: bool,
+    syntax_references: Vec<(
+        jai_codetree::CodeNodeReferenceField,
+        Option<ResolvedPlace>,
+        bool,
+    )>,
+}
+
 struct Capture<'m, 'i> {
     machine: &'m mut Machine,
     image: Image<'i>,
@@ -718,12 +735,41 @@ impl Capture<'_, '_> {
 
     /// # Safety
     /// `id` belongs to the retained live ABI graph supplied to the capture.
-    unsafe fn syntax(&mut self, id: CodeNodeId) -> Result<CodeNodeId, Fault> {
-        match &self.entries[id.0 as usize].visit {
-            Visit::Active => return Err(Fault::new("Code syntax contains a child cycle")),
-            Visit::Complete { .. } => return Ok(id),
-            Visit::Reserved { .. } => {},
+    unsafe fn syntax(&mut self, id: CodeNodeId) -> Result<(), Fault> {
+        if jai_base::stack_floor_is_configured() && jai_base::stack_exhausted() {
+            return Err(Fault::compiler_stack());
         }
+        // SAFETY: the root and every selected child remain in the caller's graph.
+        let mut pending = vec![unsafe { self.begin_syntax(id)? }];
+        while let Some(parent) = pending.last_mut() {
+            let Some((role, target)) = parent.edges.next() else {
+                // SAFETY: the same retained records supply the non-owning links.
+                unsafe { self.finish_syntax(pending.pop().expect("active parent"))? };
+                continue;
+            };
+            let child = match target {
+                // SAFETY: syntax fields retain typed pointers under the caller's ABI contract.
+                EdgeTarget::Pointer(pointer) => unsafe { self.reserve(pointer)? },
+                EdgeTarget::Introduced(node) => node,
+            };
+            parent.node.child_edges.push(CodeNodeChild {
+                modifier: parent.modifiers[&role],
+                role,
+                node: child,
+            });
+            match self.entries[child.0 as usize].visit {
+                Visit::Active => return Err(Fault::new("Code syntax contains a child cycle")),
+                Visit::Complete { .. } => {},
+                // SAFETY: this edge belongs to the retained input graph.
+                Visit::Reserved { .. } => pending.push(unsafe { self.begin_syntax(child)? }),
+            }
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// The reserved record belongs to the live ABI graph supplied to the capture.
+    unsafe fn begin_syntax(&mut self, id: CodeNodeId) -> Result<PendingSyntax, Fault> {
         let Visit::Reserved {
             pointer,
             kind,
@@ -1003,7 +1049,7 @@ impl Capture<'_, '_> {
                     CodeNodeKind::BinaryOperator
                 };
         }
-        let mut actual_edges = edges
+        let actual_edges = edges
             .iter()
             .map(|(role, target)| (*role, target.identity()))
             .collect::<BTreeMap<_, _>>();
@@ -1011,23 +1057,33 @@ impl Capture<'_, '_> {
             .iter()
             .map(|(role, _)| (*role, modifiers.get(role).copied().unwrap_or_default()))
             .collect::<BTreeMap<_, _>>();
-        let mut children = Vec::with_capacity(edges.len());
-        for (role, target) in edges {
-            let child = match target {
-                // SAFETY: syntax fields retain typed pointers under the caller's ABI contract.
-                EdgeTarget::Pointer(pointer) => unsafe { self.reserve(pointer)? },
-                EdgeTarget::Introduced(node) => node,
-            };
-            // SAFETY: this is a recursively owned syntax edge in the caller's
-            // retained input. Active visits reject cycles; complete visits alias.
-            unsafe { self.syntax(child)? };
-            children.push(CodeNodeChild {
-                modifier: modifiers.get(&role).copied().unwrap_or_default(),
-                role,
-                node: child,
-            });
-        }
-        node.child_edges = children;
+        node.child_edges.clear();
+        Ok(PendingSyntax {
+            node,
+            source,
+            edges: edges.into_iter(),
+            expected_edges,
+            actual_edges,
+            modifiers_changed: expected_modifiers != modifiers,
+            modifiers,
+            syntax_references,
+        })
+    }
+
+    /// # Safety
+    /// The grammatical references still belong to the retained live ABI graph.
+    unsafe fn finish_syntax(&mut self, parent: PendingSyntax) -> Result<(), Fault> {
+        let PendingSyntax {
+            mut node,
+            source,
+            expected_edges,
+            mut actual_edges,
+            modifiers_changed,
+            syntax_references,
+            ..
+        } = parent;
+        let id = node.id;
+        let original = source.as_ref().map(original_node).transpose()?;
         if node.kind == CodeNodeKind::Declaration
             && actual_edges.get(&Role::DeclarationType)
                 == expected_edges.get(&Role::DeclarationType)
@@ -1058,7 +1114,7 @@ impl Capture<'_, '_> {
                 || before.flags != node.flags
                 || before.operator_type != node.operator_type
                 || expected_edges != actual_edges
-                || expected_modifiers != modifiers
+                || modifiers_changed
                 || before.metadata.syntax_differs(&node.metadata)
                 || syntax_references.iter().any(|(_, _, changed)| *changed)
         }) || node.child_edges.iter().any(|edge| {
@@ -1106,13 +1162,13 @@ impl Capture<'_, '_> {
                 before.kind != node.kind
                     || before.metadata.requires_new_spelling(&node.metadata)
                     || expected_edges.keys().ne(actual_edges.keys())
-                    || expected_modifiers != modifiers
+                    || modifiers_changed
             })
         {
             node.presentation = CodePresentation::Synthesized;
         }
         self.entries[id.0 as usize].visit = self.complete(node, changed, identity_changed);
-        Ok(id)
+        Ok(())
     }
 }
 
@@ -1267,6 +1323,13 @@ mod tests {
                 jai_codetree::CodeRunMode::Host,
                 "editing and recapturing the ordinary view leaves its source snapshot unchanged"
             );
+            // Exercise the refusal without depending on the profile's frame size.
+            jai_base::initialize_stack_floor_with_size(0);
+            // SAFETY: the same valid, retained graph as the last capture above.
+            let refused = unsafe {
+                machine.capture_code_pointer(image, ResolvedPlace::Storage(root.clone()), None)
+            };
+            assert_eq!(refused.unwrap_err().kind, Fault::compiler_stack().kind);
         });
     }
 }

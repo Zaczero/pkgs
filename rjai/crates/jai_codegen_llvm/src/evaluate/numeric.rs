@@ -174,7 +174,7 @@ fn float_to_integer(value: FloatBits, target: IntRepr) -> Option<u128> {
         signed: target.signed,
     })
     .ok()?;
-    // Even with checks off, an out-of-range fptosi/fptoui can be poison.
+    // A frozen out-of-range conversion need not agree with the residue.
     result.fits.then_some(result.bits)
 }
 

@@ -222,6 +222,7 @@ enum SignatureValue {
 
 #[derive(Clone)]
 enum LocalName {
+    Poisoned,
     Forward {
         container: Option<StmtRef>,
         stmt: LocalStmtId,
@@ -1382,6 +1383,8 @@ pub(crate) enum CheckError {
     },
     Wait(WaitTarget, TextRange),
     Failed(DiagId),
+    /// A read of a binding whose declaration already failed in this body.
+    Poisoned,
     Lexical(Box<Diag>),
     Invalid(TextRange, CheckReason, Option<Box<ErrorDetails>>),
 }
@@ -1540,7 +1543,11 @@ impl CheckError {
                 *span = caller.1;
                 return self;
             },
-            Self::OpenTemplate | Self::Forward { .. } | Self::Wait(..) | Self::Failed(_) => {
+            Self::Poisoned
+            | Self::OpenTemplate
+            | Self::Forward { .. }
+            | Self::Wait(..)
+            | Self::Failed(_) => {
                 return self;
             },
         };
@@ -1577,6 +1584,7 @@ pub(crate) fn outcome<T>(
 ) -> CheckOutcome<T> {
     match result {
         Ok(result) => CheckOutcome::Ready(result),
+        Err(CheckError::Poisoned) => unreachable!("poison escaped its failed body"),
         Err(CheckError::OpenTemplate) => unreachable!("open binder escaped its template"),
         Err(CheckError::Forward { .. }) => unreachable!("local demand escaped its block"),
         Err(CheckError::Failed(diag)) => CheckOutcome::Failed(diag),
@@ -1645,6 +1653,8 @@ pub enum BodyKind {
 }
 
 impl BodyKind {
+    /// On local failure, the returned ID names the first new diagnostic.
+    /// Further independent statement errors follow it in the same sink.
     pub fn check(
         self,
         world: &dyn CheckWorld,
@@ -1754,16 +1764,26 @@ fn check_body_inner(
     // Even an executable run can stop during body checking, before the VM
     // starts. Its already consumed children then belong to the same probe.
     check.track_inputs = kind == BodyKind::Run && world.tracks_default_inputs(input.fragment_id);
+    // Only the owning procedure can commit statement failures. Inline checks,
+    // trials and probes still return their error to the enclosing operation.
+    if kind == BodyKind::Procedure && !world.intercepting_source() {
+        check.recovery = Some(BodyRecovery {
+            sink: diagnostics,
+            reported: Vec::new(),
+            first: None,
+        });
+    }
     let result = check.check_result(input).and_then(|result| {
         let mut body = check.draft.finish(input, result);
         body.publish_expansion_inputs(world, input.fragment, check.ambient_context)?;
         Ok(body)
     });
+    drop(check);
     outcome(
         world,
         diagnostics,
         input.fragment.file(),
-        &mut check.draft.bypasses,
+        &mut draft.bypasses,
         result,
     )
 }
@@ -2147,6 +2167,20 @@ impl EvaluationContext {
 
 pub(crate) type SignatureExtents = FxHashMap<jai_intern::PolyExtent, ParameterExtent>;
 
+// Recovery sites outlive lexical rollback: a forward read can replay
+// an entire child scope, even after it has already reported an error.
+#[derive(PartialEq, Eq)]
+enum RecoverySite {
+    Statement(LocalStmtId),
+    ReturnValue(LocalExprId),
+}
+
+struct BodyRecovery<'d> {
+    sink: &'d mut DiagSink,
+    reported: Vec<RecoverySite>,
+    first: Option<DiagId>,
+}
+
 pub(crate) struct BodyChecker<'a, 'd> {
     pub(crate) world: &'a dyn CheckWorld,
     pub(crate) fragment: &'a Fragment,
@@ -2155,6 +2189,7 @@ pub(crate) struct BodyChecker<'a, 'd> {
     consumer: FacetKey,
     requests: &'a [LexicalRequest],
     draft: &'d mut BodyDraft,
+    recovery: Option<BodyRecovery<'d>>,
     default_inference: Option<&'d DefaultInference<'d>>,
     signature_owner: Option<SignatureOwner>,
     signature_extents: Option<SignatureExtents>,
@@ -2195,6 +2230,7 @@ impl<'a, 'd> BodyChecker<'a, 'd> {
             consumer,
             requests: world.lexical_requests(fragment_id),
             draft,
+            recovery: None,
             default_inference: None,
             signature_owner: None,
             signature_extents: None,
@@ -2521,7 +2557,19 @@ impl<'a, 'd> BodyChecker<'a, 'd> {
         match root {
             FragmentRoot::Statement(id) => {
                 if let StmtView::Block { statements } = self.fragment.stmt(id) {
-                    self.check_blocks(statements)?;
+                    let result = self.check_blocks(statements);
+                    // A terminal error outside a statement (e.g. resolving a
+                    // demand in an ancestor) is independent of prior failures.
+                    // A wait, however, cannot revive a failed procedure.
+                    if let Some(first) = self.recovery.as_ref().and_then(|r| r.first) {
+                        if let Err(error @ (CheckError::Invalid(..) | CheckError::Lexical(_))) =
+                            result
+                        {
+                            self.recover_statement(id, error)?;
+                        }
+                        return Err(CheckError::Failed(first));
+                    }
+                    result?;
                     self.check_fallthrough(id)?;
                 } else {
                     self.transaction(|this| this.stmt(id))?;
@@ -3299,6 +3347,7 @@ impl<'a, 'd> BodyChecker<'a, 'd> {
             };
             Ok(Some((symbol, lhs, rhs)))
         };
+        let mut failed = false;
         let mut operands = fragment.list(values).enumerate();
         while let Some((i, expr)) = operands.next() {
             let (position, value) = if let Some((symbol, lhs, rhs)) = labeled(expr)? {
@@ -3351,41 +3400,59 @@ impl<'a, 'd> BodyChecker<'a, 'd> {
                 (i, expr)
             };
             if !checked_single_call {
-                let ty = returns[position];
-                // An authored null returned directly to Code is the literal syntax,
-                // not an absent capture. Existing Code values still pass through.
-                let checked = if ty == TypeId::CODE
-                    && matches!(self.fragment.expr(value), ExprView::Literal {
-                        kind: jai_ir::LiteralKind::Null,
-                        ..
-                    }) {
-                    self.code_actual(value)
-                } else {
-                    // Only the conversion belongs to this result. A failure
-                    // inside the expression belongs to its own declaration.
-                    let expected = ExpectedType::Concrete(ty);
-                    let operand = self.expr(value, expected)?;
-                    self.coerce(value, operand, expected)
-                };
-                checked.map_err(|error| {
-                    if let Some(def) =
-                        procedure.and_then(|p| self.world.procedure_declaration(p.proc))
-                        && let Some((file, _)) = self.world.declaration_location(def)
-                        && let Some(result) = self
-                            .world
-                            .procedure_source(def)
-                            .and_then(|(_, _, p)| p.returns.get(position))
-                    {
-                        error.with_note(jai_core::DiagNote::note(
-                            Some((file, result.span)),
-                            "result type declared here",
-                        ))
+                let check = |this: &mut Self| {
+                    let ty = returns[position];
+                    // An authored null returned directly to Code is the literal syntax,
+                    // not an absent capture. Existing Code values still pass through.
+                    let checked = if ty == TypeId::CODE
+                        && matches!(this.fragment.expr(value), ExprView::Literal {
+                            kind: jai_ir::LiteralKind::Null,
+                            ..
+                        }) {
+                        this.code_actual(value)
                     } else {
-                        error
+                        // Only the conversion belongs to this result. A failure
+                        // inside the expression belongs to its own declaration.
+                        let expected = ExpectedType::Concrete(ty);
+                        let operand = this.expr(value, expected)?;
+                        this.coerce(value, operand, expected)
+                    };
+                    checked
+                        .map_err(|error| {
+                            if let Some(def) =
+                                procedure.and_then(|p| this.world.procedure_declaration(p.proc))
+                                && let Some((file, _)) = this.world.declaration_location(def)
+                                && let Some(result) = this
+                                    .world
+                                    .procedure_source(def)
+                                    .and_then(|(_, _, p)| p.returns.get(position))
+                            {
+                                error.with_note(jai_core::DiagNote::note(
+                                    Some((file, result.span)),
+                                    "result type declared here",
+                                ))
+                            } else {
+                                error
+                            }
+                        })
+                        .map(|_| ())
+                };
+                // Result slots have independent expected types. Discard a failed
+                // operand before checking its siblings, then unwind the return
+                // as a whole rather than publishing a partial plan.
+                if count > 1 && self.recovery.is_some() {
+                    if let Err(error) = self.transaction(check) {
+                        self.recover_error(RecoverySite::ReturnValue(value), error)?;
+                        failed = true;
                     }
-                })?;
+                } else {
+                    check(self)?;
+                }
             }
             supplied.push((position, value));
+        }
+        if failed {
+            return Err(CheckError::Poisoned);
         }
         if !modify && (positions.is_some() || count < returns.len()) {
             let mut defaults = Vec::new();

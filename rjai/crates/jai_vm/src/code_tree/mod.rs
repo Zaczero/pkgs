@@ -16,6 +16,10 @@ pub type CodeSourceSpan = (jai_base::FileId, i64, i64, i64, i64);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CodeTreeRuntimeError {
+    CompilerStack,
+    RenderLimit {
+        variable: &'static str,
+    },
     InvalidValue,
     BorrowUnavailable {
         owner: jai_semantic_model::MetadataOwnerId,
@@ -64,6 +68,10 @@ pub(crate) fn kind_mismatch(
 impl std::fmt::Display for CodeTreeRuntimeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::CompilerStack => jai_codetree::CodeTreeError::CompilerStack.fmt(formatter),
+            Self::RenderLimit { variable } => {
+                jai_codetree::CodeTreeError::RenderLimit { variable }.fmt(formatter)
+            },
             Self::InvalidValue => formatter.write_str("the value is not a Compiler Code value"),
             Self::BorrowUnavailable { .. } => {
                 formatter.write_str("the owning Compiler Code tree is currently unavailable")
@@ -203,6 +211,10 @@ pub(crate) fn map_code_tree_error(error: jai_codetree::CodeTreeError) -> CodeTre
         },
         jai_codetree::CodeTreeError::InvalidOperatorType { value, .. } => {
             CodeTreeRuntimeError::InvalidOperatorType { value }
+        },
+        jai_codetree::CodeTreeError::CompilerStack => CodeTreeRuntimeError::CompilerStack,
+        jai_codetree::CodeTreeError::RenderLimit { variable } => {
+            CodeTreeRuntimeError::RenderLimit { variable }
         },
         jai_codetree::CodeTreeError::Empty
         | jai_codetree::CodeTreeError::InvalidNodeId { .. }

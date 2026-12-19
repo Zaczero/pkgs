@@ -65,7 +65,7 @@ pub enum LinkError {
         command: String,
         stderr: String,
     },
-    /// Keep producer output intact even when a cause matches a source site.
+    /// Keep the retained output even when a cause matches a source site.
     Failed {
         tool: String,
         command: String,
@@ -518,8 +518,8 @@ impl LinkError {
         }
     }
 
-    /// LLD's individual error lines, without the tool prefix. Unknown output
-    /// is still available in full via `stderr`.
+    /// LLD's retained error lines, without the tool prefix. `stderr` also
+    /// includes unrecognized output and an omitted-byte count on truncation.
     pub fn linker_causes(&self) -> impl Iterator<Item = LinkerCause<'_>> {
         let output = match self.primary() {
             Self::Failed { stderr, .. } => stderr.as_str(),

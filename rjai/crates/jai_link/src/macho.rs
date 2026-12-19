@@ -64,7 +64,7 @@ impl Sdk {
 fn sdk_path(name: Option<OsString>, control: LinkControl<'_>) -> Result<PathBuf, LinkError> {
     use std::os::unix::ffi::OsStrExt;
 
-    use crate::invocation::{invoke_captured_tool, require_success};
+    use crate::invocation::{invoke_query, require_success};
 
     let tool = Path::new("/usr/bin/xcrun");
     let args = [
@@ -72,7 +72,7 @@ fn sdk_path(name: Option<OsString>, control: LinkControl<'_>) -> Result<PathBuf,
         name.unwrap_or_else(|| "macosx".into()),
         "--show-sdk-path".into(),
     ];
-    invoke_captured_tool(tool, &args, control, |output| {
+    invoke_query(tool, &args, control, |output| {
         require_success(tool, &args, &output, None)?;
         let bytes = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
         let path = Path::new(std::ffi::OsStr::from_bytes(bytes));

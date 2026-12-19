@@ -826,8 +826,10 @@ impl NativeActivation {
             let thread = match std::thread::Builder::new()
                 .name("jai-ctfe".into())
                 .stack_size(jai_base::COMPILER_STACK_SIZE)
-                .spawn(move || worker.run(incoming, publisher))
-            {
+                .spawn(move || {
+                    jai_base::initialize_stack_floor();
+                    worker.run(incoming, publisher);
+                }) {
                 Ok(thread) => thread,
                 Err(error) => {
                     return Err(jai_engine::Refused::new(

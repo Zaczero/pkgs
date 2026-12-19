@@ -127,7 +127,7 @@ pub(crate) enum Outcome<V> {
     /// A prerequisite of an immutable inference probe, not executable output.
     InferenceInput(jai_check::ScopeId, jai_core::SymId),
     Failed(DiagId),
-    Error(Box<Diag>),
+    Error(Box<[Diag]>),
     Blocked(WaitTarget, TextRange),
     VmWait(RunWait),
     ImportWait(MutatorId),
@@ -138,7 +138,7 @@ pub(crate) enum Outcome<V> {
 
 impl<V> Outcome<V> {
     pub(crate) fn error(diag: Diag) -> Self {
-        Self::Error(Box::new(diag))
+        Self::Error(Box::new([diag]))
     }
 }
 
@@ -882,8 +882,14 @@ impl SchedulerState {
                 self.complete(table, id, FacetSlot::InferenceInput(owner, name))
             },
             Outcome::Failed(diag) => self.complete(table, id, FacetSlot::Failed(diag)),
-            Outcome::Error(error) => {
-                let diag = self.issue_diagnostic(*error);
+            Outcome::Error(errors) => {
+                // Dependents inherit one cause, but all independent errors
+                // compete for the same workspace budget.
+                let mut errors = errors.into_vec().into_iter();
+                let diag = self.issue_diagnostic(errors.next().expect("primary diagnostic"));
+                for error in errors {
+                    self.issue_diagnostic(error);
+                }
                 self.complete(table, id, FacetSlot::Failed(diag));
             },
             Outcome::Blocked(target, span) => {

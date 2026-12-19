@@ -213,10 +213,13 @@ impl<'m, 'ctx> FunctionBuilderState<'_, '_, '_, 'm, 'ctx> {
         } else {
             Cast::FloatToUnsigned
         };
-        // OFF requires representability. i128 still needs bit lowering to avoid
+        // OFF leaves unrepresentable results unspecified. Freeze confines poison
+        // to an arbitrary integer without adding a range branch or requiring
+        // saturation. i128 still needs bit lowering to avoid
         // __fix*ti libcalls in freestanding links.
         if mode == RuntimeCheckMode::OFF && bits <= 64 {
-            return Ok(self.builder.build_cast(op, value, dest, c"")?);
+            let converted = self.builder.build_cast(op, value, dest, c"")?;
+            return Ok(self.builder.build_freeze(&converted, c"")?);
         }
         let format = width.ieee_format();
         let word = self.types.int(u32::from(format.total_bits))?;

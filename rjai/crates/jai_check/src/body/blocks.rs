@@ -630,7 +630,7 @@ impl BodyChecker<'_, '_> {
                 && container.fragment == self.fragment_id
                 && let Some(end) = self.current_block().replay_end(container.id)
             {
-                self.produce_prefix(PrefixDemand::Procedure(key), end)?;
+                self.project_prefix(PrefixDemand::Procedure(key), end)?;
             }
         }
         Ok(())
@@ -736,6 +736,15 @@ impl BodyChecker<'_, '_> {
         )
     }
 
+    // Prefix projection also uses the forward initializer walk, but its
+    // bindings are temporary. Only its final error can reach the source.
+    fn project_prefix(&mut self, demand: PrefixDemand, end: usize) -> Checked<()> {
+        let recovery = self.recovery.take();
+        let result = self.produce_prefix(demand, end);
+        self.recovery = recovery;
+        result
+    }
+
     /// Retry the consumer only after checking each required initializer in
     /// the owning scope. Rolling back first keeps trial arguments, inner
     /// shadows and nested loops out of the initializer's environment.
@@ -752,7 +761,9 @@ impl BodyChecker<'_, '_> {
             self.publish_prefix(self.prefix_key(stmt), None)?;
         }
         let before = self.draft.import_scope;
-        self.check_block_statement(stmt, StatementMode::Source(switch))?;
+        if let Err(error) = self.check_block_statement(stmt, StatementMode::Source(switch)) {
+            self.recover_statement(stmt, error)?;
+        }
         if before != self.draft.import_scope {
             self.current_block().previous = Some(self.import_layer());
         }
@@ -761,6 +772,67 @@ impl BodyChecker<'_, '_> {
         block.suspended = None;
         if block.next_contribution() == Some(stmt) {
             block.cursor += 1;
+        }
+        Ok(())
+    }
+
+    pub(super) fn recover_error(&mut self, site: RecoverySite, error: CheckError) -> Checked<()> {
+        let Some(recovery) = &mut self.recovery else {
+            return Err(error);
+        };
+        if self.projection {
+            return Err(error);
+        }
+        match error {
+            CheckError::Poisoned => {},
+            CheckError::Invalid(..) | CheckError::Lexical(_)
+                if recovery.reported.contains(&site) => {},
+            CheckError::Invalid(..) | CheckError::Lexical(_) => {
+                let CheckOutcome::Failed(id) = outcome::<()>(
+                    self.world,
+                    recovery.sink,
+                    self.fragment.file(),
+                    &mut self.draft.bypasses,
+                    Err(error),
+                ) else {
+                    unreachable!("recovery is disabled during source interception")
+                };
+                recovery.reported.push(site);
+                let first = *recovery.first.get_or_insert(id);
+                if recovery.reported.len() >= crate::PRIMARY_ERROR_LIMIT {
+                    return Err(CheckError::Failed(first));
+                }
+            },
+            // Waits, forward reads and dependency failures have other owners.
+            _ => return Err(error),
+        }
+        Ok(())
+    }
+
+    /// Only after the statement transaction has unwound. A failed binding
+    /// still shadows outer names, but cannot supply a value, type or callable.
+    /// A dependent declaration propagates the poison without another primary.
+    pub(super) fn recover_statement(
+        &mut self,
+        stmt: LocalStmtId,
+        error: CheckError,
+    ) -> Checked<()> {
+        self.recover_error(RecoverySite::Statement(stmt), error)?;
+        let decl = match self.fragment.stmt(stmt) {
+            StmtView::Decl { decl } => decl,
+            StmtView::Using { using } => match self.fragment.using(using).operand {
+                jai_ir::UsingOperand::Declaration(decl) => decl,
+                _ => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        for target in &self.fragment.declaration(decl).targets {
+            if let jai_ir::DeclTarget::Bind { name, .. } = target
+                && !matches!(name.symbol, SymId::EMPTY | SymId::UNDERSCORE)
+                && name.backticks == 0
+            {
+                self.draft.bind_name(name.symbol, LocalName::Poisoned);
+            }
         }
         Ok(())
     }
@@ -787,13 +859,13 @@ impl BodyChecker<'_, '_> {
                 && (!this.requests.is_empty() || matches!(mode, StatementMode::Prefix(_)))
             {
                 if let Some(((key, name), end)) = this.requested_prefix() {
-                    return this.produce_prefix(PrefixDemand::Read(key, name), end);
+                    return this.project_prefix(PrefixDemand::Read(key, name), end);
                 }
                 if let StatementMode::Prefix(projection) = &mut mode {
                     return this.transaction(|this| this.prefix_statement(stmt, projection));
                 }
                 if let Some((request, end)) = this.current_selection() {
-                    this.produce_prefix(PrefixDemand::Constant(request.site), end)?;
+                    this.project_prefix(PrefixDemand::Constant(request.site), end)?;
                 }
             }
             if demand {
@@ -810,7 +882,10 @@ impl BodyChecker<'_, '_> {
                     }
                 });
                 this.draft.import_scope = prior;
-                return result;
+                // Poison the initializer in its owning scope, not just its
+                // first reader. As with success, mark it early and retry the
+                // reader, which now sees the poison instead of a new demand.
+                return result.or_else(|error| this.recover_statement(current, error));
             }
             if early {
                 if let Some((decl, using)) = this.using_constant(current) {
@@ -875,37 +950,38 @@ impl BodyChecker<'_, '_> {
                     stmt: needed,
                     name,
                 }) if frame == self.frames.len() && block == self.draft.local_blocks.len() => {
-                    if needed == stmt || !active.insert(needed) {
-                        return Err(invalid(
-                            self.fragment.stmt_span(current),
-                            format!("cyclic local constant initializer involving {name}"),
-                        )
-                        .with_note(jai_core::DiagNote::note(
-                            Some((self.fragment.file(), self.fragment.stmt_span(needed))),
-                            "constant declared here",
-                        )));
+                    if needed != stmt && active.insert(needed) {
+                        stack.push(current);
+                        current = needed;
+                        continue;
                     }
-                    stack.push(current);
-                    current = needed;
+                    let cycle = invalid(
+                        self.fragment.stmt_span(current),
+                        format!("cyclic local constant initializer involving {name}"),
+                    )
+                    .with_note(jai_core::DiagNote::note(
+                        Some((self.fragment.file(), self.fragment.stmt_span(needed))),
+                        "constant declared here",
+                    ));
+                    self.recover_statement(current, cycle)?;
                 },
-                Ok(()) => {
-                    let Some(parent) = stack.pop() else {
-                        return Ok(());
-                    };
-                    self.current_block().early.insert(current);
-                    // Projected work can enter this same loop, but its tail
-                    // is rolled back rather than committed to the owner.
-                    if self.draft.progress.len() == self.draft.local_blocks.len()
-                        && self.frames.is_empty()
-                        && self.draft.identity.is_some()
-                        && source_mode
-                    {
-                        self.commit_names();
-                    }
-                    current = parent;
-                },
+                Ok(()) => {},
                 Err(error) => return Err(error),
             }
+            let Some(parent) = stack.pop() else {
+                return Ok(());
+            };
+            self.current_block().early.insert(current);
+            // Projected work can enter this same loop, but its tail
+            // is rolled back rather than committed to the owner.
+            if self.draft.progress.len() == self.draft.local_blocks.len()
+                && self.frames.is_empty()
+                && self.draft.identity.is_some()
+                && source_mode
+            {
+                self.commit_names();
+            }
+            current = parent;
         }
     }
 
@@ -1003,14 +1079,14 @@ impl BodyChecker<'_, '_> {
             self.draft.rollback(child.entry);
             let Some(needed) = needed else {
                 if let Some(((key, name), end)) = self.requested_prefix() {
-                    return self.produce_prefix(PrefixDemand::Read(key, name), end);
+                    return self.project_prefix(PrefixDemand::Read(key, name), end);
                 }
                 return self.requested_procedure();
             };
             if let Some((request, end)) = self.current_selection()
                 && request.owner.container.unwrap_or(request.site).id == needed
             {
-                match self.produce_prefix(PrefixDemand::Constant(request.site), end) {
+                match self.project_prefix(PrefixDemand::Constant(request.site), end) {
                     Ok(()) => return Ok(()),
                     Err(next) => {
                         error = next;
@@ -1094,6 +1170,16 @@ impl BodyChecker<'_, '_> {
         None
     }
 
+    // The iterative walk and switch arms bypass block_statement for plain
+    // nested statements. Give them the same rollback point during checking.
+    pub(super) fn nested_statement(&mut self, id: LocalStmtId) -> Checked<()> {
+        if self.recovery.is_none() {
+            return self.stmt(id);
+        }
+        self.transaction(|this| this.stmt(id))
+            .or_else(|error| self.recover_statement(id, error))
+    }
+
     pub(super) fn statements(&mut self, root: LocalStmtId) -> Checked<()> {
         enum Work {
             Stmt(LocalStmtId),
@@ -1167,7 +1253,15 @@ impl BodyChecker<'_, '_> {
                             let cond = node
                                 .condition
                                 .ok_or_else(|| invalid(span, "missing if condition"))?;
-                            let val = self.check_expected(cond, ExpectedType::BooleanCondition)?;
+                            let val = match self.transaction(|this| {
+                                this.check_expected(cond, ExpectedType::BooleanCondition)
+                            }) {
+                                Ok(val) => val,
+                                Err(error) => {
+                                    self.recover_statement(id, error)?;
+                                    continue;
+                                },
+                            };
                             let known = val
                                 .known()
                                 .and_then(|id| const_eval::truthy(self.pool().const_view(id)));
@@ -1186,7 +1280,7 @@ impl BodyChecker<'_, '_> {
                             }
                         }
                     },
-                    _ => self.stmt(id)?,
+                    _ => self.nested_statement(id)?,
                 },
             }
         }

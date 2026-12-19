@@ -534,6 +534,7 @@ pub(crate) struct Workspace {
     sources: Vec<Source>,
     paths: Map<PathBuf, FileId>,
     protected_sources: Option<crate::InvocationSources>,
+    remaining_source_bytes: usize,
     physical: Map<(u64, u64), FileId>,
     groups: Map<(ScopeFileId, Option<BranchId>), admission::Group>,
     branches: BranchLookup,
@@ -775,6 +776,7 @@ impl Workspace {
             sources: Vec::new(),
             paths: Map::default(),
             protected_sources: config.protected_sources.clone(),
+            remaining_source_bytes: admission::SOURCE_LIMIT.configured(),
             physical: Map::default(),
             groups: Map::default(),
             branches: Map::default(),
@@ -4508,8 +4510,10 @@ impl Executor for Workspace {
         }
         if let Outcome::Ready(value) = result {
             self.publish_typechecked(task.key, value);
-        } else if let Outcome::Error(diag) = result {
-            self.explain_specialization(task.key, failed.as_ref(), diag);
+        } else if let Outcome::Error(errors) = result {
+            for diag in errors.iter_mut() {
+                self.explain_specialization(task.key, failed.as_ref(), diag);
+            }
         }
     }
     fn permit_cyclic_read(

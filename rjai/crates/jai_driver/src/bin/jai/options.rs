@@ -21,7 +21,9 @@ Usage: jai FILE.jai ... [options]            Same as jai build
        jai -meta NAME [FILE.jai ...]         Select a custom metaprogram
        jai doc [MODULE[.NAME]]               Browse exported declarations
        jai doc [MODULE] --search TEXT        Find exported names
-       jai help [COMMAND]                    Show command help
+       jai help [COMMAND]                    Command reference
+       jai help build                        Toolchain and native debugging
+       jai help check                        Static checks and suppression
 
   jai main.jai                               Build main (main.exe on Windows)
   jai run main.jai -- input.txt              Pass input.txt to the program
@@ -333,6 +335,14 @@ Native debugging
 Basic memory diagnostics (independent of runtime checks)
   #import "Basic"()(MEMORY_DEBUGGER = true);
   report_memory_leaks() lists outstanding tracked allocations on stdout.
+  TEMP_ALLOCATOR_POISON_FREED_MEMORY stamps released temporary storage.
+  TEMP_ALLOCATOR_OVERWRITE_MEMORY stamps allocations and releases.
+  The default heap quarantine checks freed blocks at eviction and exit.
+  Unmapping_Allocator.get_unmapping_allocator() guards the 16-byte aligned end.
+
+  Live view: call memory_visualizer_per_frame_update() each frame.
+  DIR = installed modules directory
+    jai run "DIR/Protocol_For_Memory_Visualization/viewer.jai" --output-path .
 "#;
 
 pub(crate) fn help(topic: Option<Mode>) -> String {

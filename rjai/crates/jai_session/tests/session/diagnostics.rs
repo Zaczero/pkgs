@@ -273,7 +273,7 @@ fn suggestions_follow_local_file_import_and_module_namespaces() {
         &fixture,
         "point :: (s: string) #no_context {}\nmain :: () #no_context { print(\"hello\"); }",
         "undeclared name print",
-        "did you mean `point`?",
+        "add `#import \"Basic\";`",
     );
 }
 
@@ -1268,6 +1268,117 @@ fn complete_switch_reports_exact_missing_values_not_aliases() {
     );
     let checked = fixture.check("Color :: enum { RED :: 1; ALSO_RED :: 1; BLUE :: 2; }\nsee :: (c: Color) #no_context { if #complete c == { case .RED; case .BLUE; } }");
     assert!(checked.is_ok(), "{checked:?}");
+}
+
+#[test]
+fn independent_errors_in_a_loop_body_survive_a_later_wait() {
+    // The particle initialization in Lava Fountain without the Math import.
+    let source = "main :: () #no_context {
+        particles: [120] struct { vx, vy: float; };
+        for *p, i: particles {
+            p.vx = 0.85 * sin(cast(float) (i * 37));
+            p.vy = 1.0 + 0.25 * cos(cast(float) i);
+        }
+        later := #run 42;
+    }";
+    let result = Fixture::new().check(source);
+    let [sine, cosine] = result.diagnostics() else {
+        panic!("{result:?}")
+    };
+    assert_eq!(sine.message, "undeclared name sin");
+    assert_eq!(cosine.message, "undeclared name cos");
+    assert_eq!(result.diagnostic_report().unwrap().groups().len(), 2);
+}
+
+#[test]
+fn failed_declarations_poison_dependent_bindings_but_not_sibling_scopes() {
+    let source = "main :: () #no_context {
+        {
+            broken := absent;
+            dependent := broken.field;
+            dependent();
+            other: u8 = 256;
+            derived := other + 1;
+        }
+        broken: u8 = -1;
+    }";
+    let result = Fixture::new().check(source);
+    let [missing, too_large, negative] = result.diagnostics() else {
+        panic!("{result:?}")
+    };
+    assert_eq!(missing.message, "undeclared name absent");
+    assert!(
+        too_large
+            .message
+            .contains("`256` is outside the range of `u8`")
+    );
+    assert!(
+        negative
+            .message
+            .contains("`-1` is outside the range of `u8`")
+    );
+}
+
+#[test]
+fn failed_forward_constant_costs_one_error_regardless_of_reader_count() {
+    let readers: String = (0..16).map(|i| format!("x{i} := BAD;\n")).collect();
+    for (definitions, message) in [
+        ("BAD :: absent;", "undeclared name absent"),
+        (
+            "BAD :: OTHER; OTHER :: BAD;",
+            "cyclic local constant initializer",
+        ),
+    ] {
+        let result = Fixture::new().check(&format!(
+            "main :: () #no_context {{ {readers} {definitions} last := unrelated; }}"
+        ));
+        let [initializer, later] = result.diagnostics() else {
+            panic!("{result:?}")
+        };
+        assert!(initializer.message.starts_with(message), "{initializer:?}");
+        assert_eq!(later.message, "undeclared name unrelated");
+        assert!(
+            !result
+                .diagnostics()
+                .iter()
+                .flat_map(|d| &d.notes)
+                .any(|n| n.message.contains("limit of 16 errors"))
+        );
+    }
+}
+
+#[test]
+fn ancestor_initializer_and_replayed_child_keep_their_own_errors() {
+    // Each successful ancestor demand rewinds the child to its first statement.
+    // Rechecking that statement must not exhaust the budget before BAD is read.
+    for count in [0, 16] {
+        let reads: String = (0..count).map(|i| format!("x{i} := GOOD_{i};\n")).collect();
+        let constants: String = (0..count).map(|i| format!("GOOD_{i} :: {i};\n")).collect();
+        let result = Fixture::new().check(&format!(
+            "main :: () #no_context {{ {{ a := absent; {reads} b := BAD; }} {constants} BAD :: other_missing; }}"
+        ));
+        let [child, ancestor] = result.diagnostics() else {
+            panic!("{result:?}")
+        };
+        assert_eq!(child.message, "undeclared name absent");
+        assert_eq!(ancestor.message, "undeclared name other_missing");
+    }
+}
+
+#[test]
+fn independent_errors_in_one_body_share_the_workspace_limit() {
+    let body: String = (0..20).map(|i| format!("x{i} := missing_{i};\n")).collect();
+    let result = Fixture::new().check(&format!(
+        "main :: () #no_context {{ for 0..1 {{ {body} }} later := missing_later; }}"
+    ));
+    assert_eq!(result.diagnostics().len(), 16, "{result:?}");
+    let last = result.diagnostics().last().unwrap();
+    assert_eq!(last.message, "undeclared name missing_15");
+    assert!(
+        last.notes
+            .iter()
+            .any(|note| note.message.contains("limit of 16 errors"))
+    );
 }
 
 #[test]
@@ -2963,4 +3074,24 @@ main :: () -> s32 {
             "{source}: {result:?}"
         );
     }
+}
+
+#[test]
+fn named_return_values_recover_after_a_dependent_operand() {
+    let result = Fixture::new().check(
+        "pair :: () -> (x: u8, y: u8, z: u8) #no_context {
+        bad := missing;
+        return y = bad, z = 256, x = unknown;
+    }",
+    );
+    let [missing, conversion, unknown] = result.diagnostics() else {
+        panic!("{result:?}")
+    };
+    assert_eq!(missing.message, "undeclared name missing");
+    assert!(
+        conversion
+            .message
+            .contains("`256` is outside the range of `u8`")
+    );
+    assert_eq!(unknown.message, "undeclared name unknown");
 }

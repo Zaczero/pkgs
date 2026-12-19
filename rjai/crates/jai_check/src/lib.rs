@@ -4,6 +4,9 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types)]
 
+/// Maximum number of primary errors, shared by local recovery and publication.
+pub const PRIMARY_ERROR_LIMIT: usize = 16;
+
 pub mod body;
 pub mod checked_body;
 pub mod context;

@@ -752,6 +752,40 @@ fn native_descriptor_checks_every_pointed_to_element() {
 }
 
 #[test]
+fn typed_native_admission_preserves_execution_termination() {
+    let mut fixture = Fixture::new();
+    let ty = fixture.primitive(PrimitiveType::S64);
+    let machine = Machine::new().unwrap();
+    let cell = allocate_i64(&machine.memory, 173);
+    let cancelled = crate::VmExecutionBudget::unlimited();
+    cancelled.cancel();
+    let expired = crate::VmExecutionBudget::with_limits(None, Some(std::time::Instant::now()));
+    for budget in [cancelled, expired] {
+        let root = crate::machine::foreign::TypedNativeRoot {
+            reference: cell.clone(),
+            target: crate::machine::foreign::NativeStorageTarget::Typed(ty),
+            argument: 0,
+            count: None,
+        };
+        let fault = machine
+            .memory
+            .prepare_typed_native_visibility(
+                Vec::new(),
+                vec![root],
+                &[],
+                &fixture.image(),
+                Some(&budget),
+            )
+            .err()
+            .expect("interrupted before native custody");
+        assert_eq!(
+            fault.kind,
+            crate::machine::Fault::execution_budget(budget.poll().unwrap_err()).kind
+        );
+    }
+}
+
+#[test]
 fn native_overlapping_suffix_views_visit_distinct_typed_storage_linearly() {
     fn visits(count: u64) -> usize {
         let mut fixture = Fixture::new();
@@ -783,7 +817,7 @@ fn native_overlapping_suffix_views_visit_distinct_typed_storage_linearly() {
         crate::machine::memory::take_typed_native_visits();
         let prepared = machine
             .memory
-            .prepare_typed_native_visibility(Vec::new(), roots, &[], &fixture.image())
+            .prepare_typed_native_visibility(Vec::new(), roots, &[], &fixture.image(), None)
             .unwrap();
         assert!(matches!(
             prepared,
@@ -1257,6 +1291,7 @@ fn callback_result_admission_checks_the_pointed_to_source_storage() {
             &reference.pointer_representation(),
             vec![reference],
             &[],
+            None,
         )
         .err()
         .expect("an incompatible callback result must not be returned to native code");

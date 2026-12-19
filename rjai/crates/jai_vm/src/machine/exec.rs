@@ -2362,6 +2362,7 @@ fn execute(
                             &source,
                             Vec::new(),
                             run_stack.allocations(),
+                            budget,
                         )
                         .map_err(|mut fault| {
                             fault.message = format!(
@@ -3370,6 +3371,7 @@ fn execute(
                                     &native.call,
                                     slots,
                                     super::foreign::NativeCaller {
+                                        budget,
                                         frames,
                                         allocations: run_stack.allocations(),
                                     },
@@ -3589,6 +3591,7 @@ fn execute(
                     errno,
                     slots,
                     super::foreign::NativeCaller {
+                        budget,
                         frames,
                         allocations: run_stack.allocations(),
                     },

@@ -100,6 +100,7 @@ pub enum ExecutionTermination {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionLimit {
     CompilerStack,
+    CodeRendering,
     Deadline,
     InstructionBudget,
 }
@@ -377,6 +378,24 @@ impl Fault {
         let mut fault = Self::new(message);
         fault.compiler_report = Some(Box::new(report));
         fault
+    }
+
+    pub(in crate::machine) fn compiler_stack() -> Self {
+        Self::with_kind(
+            "Code syntax exceeds the compiler stack budget",
+            FaultKind::Terminated(ExecutionTermination::ResourceLimit {
+                kind: ExecutionLimit::CompilerStack,
+            }),
+        )
+    }
+
+    pub(in crate::machine) fn code_render_limit(variable: &'static str) -> Self {
+        Self::with_kind(
+            jai_codetree::CodeTreeError::RenderLimit { variable }.to_string(),
+            FaultKind::Terminated(ExecutionTermination::ResourceLimit {
+                kind: ExecutionLimit::CodeRendering,
+            }),
+        )
     }
 
     pub(crate) fn execution_budget(error: crate::VmExecutionBudgetError) -> Self {

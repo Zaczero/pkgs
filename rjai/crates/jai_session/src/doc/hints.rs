@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use jai_core::diag::ImportUse;
+use jai_core::diag::{ImportSearch, ImportUse};
 use jai_core::{Diag, DiagNote, DiagNoteKind};
 use jai_parse::{NodeId, NodeView as V, OwnedParsed, TokenKind as K};
 use jai_semantic_model::TargetSpec;
@@ -247,7 +247,17 @@ pub(crate) fn add_hints(
         }
     });
     for request in requests.into_values().flatten() {
-        if let Some((_, note)) = request.fallback {
+        // Only a usable exact export outranks the visible spelling. A
+        // conditional or parameterized provider is not a definite repair.
+        if let DiagNoteKind::FindImport {
+            search: ImportSearch::Unqualified {
+                spelling: Some(name),
+            },
+            ..
+        } = &request.note.kind
+        {
+            *request.note = DiagNote::help(format!("did you mean `{name}`?"));
+        } else if let Some((_, note)) = request.fallback {
             *request.note = note;
         }
     }
@@ -278,7 +288,7 @@ mod tests {
                 notes: vec![DiagNote::find_import(
                     SymId::intern(name),
                     Vec::new(),
-                    false,
+                    ImportSearch::Unqualified { spelling: None },
                     ImportUse::Callee(None),
                 )],
             });

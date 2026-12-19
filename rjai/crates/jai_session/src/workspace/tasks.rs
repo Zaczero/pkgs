@@ -22,8 +22,9 @@ pub(super) fn report<T>(
         CheckOutcome::Ready(value) => Outcome::Ready(map(value)),
         CheckOutcome::Failed(id) => diags
             .as_slice()
-            .get(id.index())
-            .map_or(Outcome::Failed(id), |diag| Outcome::error(diag.clone())),
+            .get(id.index()..)
+            .filter(|errors| !errors.is_empty())
+            .map_or(Outcome::Failed(id), |errors| Outcome::Error(errors.into())),
         CheckOutcome::Blocked {
             target,
             span,

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use jai_module_libraries::Aarch64Sysroot;
 use jai_semantic_model::{FrozenTarget, Target, TripleEnv};
 
-use crate::invocation::{command_string, invoke_captured_tool, require_success};
+use crate::invocation::{command_string, invoke_query, require_success};
 use crate::tool_resolution::ToolResolution;
 use crate::{Aarch64Environment, LinkControl, LinkError};
 
@@ -281,7 +281,7 @@ impl CompilerInvocation {
     fn query(&self, name: &str, control: LinkControl<'_>) -> Result<PathBuf, LinkError> {
         let mut arguments = self.arguments.clone();
         arguments.push(OsString::from(format!("-print-file-name={name}")));
-        invoke_captured_tool(&self.executable, &arguments, control, |output| {
+        invoke_query(&self.executable, &arguments, control, |output| {
             require_success(&self.executable, &arguments, &output, self.target_sysroot.is_none().then_some(name))?;
             let path = PathBuf::from(compiler_output(output.stdout)?);
             // GCC and Clang echo the input on a miss. Never resolve that
@@ -429,9 +429,13 @@ mod tests {
         }
 
         // The same executable used as a linker is not a host compiler probe.
-        let linker =
-            invoke_captured_tool(&driver.executable, &[], LinkControl::default(), |_| Ok(()))
-                .unwrap_err();
+        let linker = crate::invocation::invoke_captured_tool(
+            &driver.executable,
+            &[],
+            LinkControl::default(),
+            |_| Ok(()),
+        )
+        .unwrap_err();
         assert!(matches!(linker, LinkError::Spawn { .. }));
         assert!(!linker.message().contains("build-essential"));
     }
@@ -556,6 +560,10 @@ if [ -f "system/$file" ]; then echo "$PWD/system/$file"; else echo "$file"; fi
                 .current_dir(root.path())
                 .env("CC", &cc)
                 .env("JAI_CC_CONTROL_MODE", mode)
+                .env(
+                    "JAI_LINK_OUTPUT_BYTES",
+                    if mode == "lookup" { "1" } else { "1024" },
+                )
                 .env("JAI_CC_EXPECTED_DIRECTORY", root.path())
                 .output()
                 .unwrap();

@@ -534,7 +534,7 @@ impl Machine {
         let value = reference.value();
         let runtime = CodeTreeRuntime::from_graph(reference.captured().graph());
         let answers = query_answers(&runtime, reference.source_name.as_deref(), query, value)
-            .map_err(|error| Fault::new(format!("Code query {query:?} failed: {error}")))?;
+            .map_err(|error| code_query_fault(query, error))?;
         let answers = if matches!(query, CodeQuery::GetNodes) {
             self.code_view_answers(image, program, reference, answers, checked)?
         } else {
@@ -620,9 +620,13 @@ impl Machine {
             // validated by the capture's ordinary memory operations.
             let tree = unsafe { self.capture_code_pointer(&product.image(), pointer, donor)? };
             let encoded = if matches!(op, CodeOp::Query(CodeQuery::NodeToString)) {
-                let rendered = tree
-                    .render_bytes(tree.root)
-                    .map_err(|error| Fault::new(format!("cannot stringify Code node: {error}")))?;
+                let rendered = tree.render_bytes(tree.root).map_err(|error| match error {
+                    jai_codetree::CodeTreeError::CompilerStack => Fault::compiler_stack(),
+                    jai_codetree::CodeTreeError::RenderLimit { variable } => {
+                        Fault::code_render_limit(variable)
+                    },
+                    _ => Fault::new(format!("cannot stringify Code node: {error}")),
+                })?;
                 self.encode_code_answers(
                     &product.image(),
                     product.as_ref(),
@@ -927,6 +931,14 @@ fn member_answer(
             Answer::TypeInfo(runtime.type_instantiation_result(value)?)
         },
     })
+}
+
+fn code_query_fault(query: &CodeQuery, error: CodeTreeRuntimeError) -> Fault {
+    match error {
+        CodeTreeRuntimeError::CompilerStack => Fault::compiler_stack(),
+        CodeTreeRuntimeError::RenderLimit { variable } => Fault::code_render_limit(variable),
+        _ => Fault::new(format!("Code query {query:?} failed: {error}")),
+    }
 }
 
 fn query_answers(

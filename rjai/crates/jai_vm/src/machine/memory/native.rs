@@ -73,6 +73,13 @@ enum NativeVisibilityDraft {
     BinderInput(Arc<StorageInputDemand>),
 }
 
+fn poll_admission(budget: Option<&crate::VmExecutionBudget>) -> Result<(), Fault> {
+    if let Some(budget) = budget {
+        budget.poll().map_err(Fault::execution_budget)?;
+    }
+    Ok(())
+}
+
 impl MemoryTransaction<'_> {
     fn mark_foreign(&mut self) {
         self.state.observations = None;
@@ -102,10 +109,12 @@ impl MemoryTransaction<'_> {
     fn prepare_native_visibility(
         &mut self,
         mut references: Vec<StorageReference>,
+        budget: Option<&crate::VmExecutionBudget>,
     ) -> Result<NativeVisibilityDraft, Fault> {
         let mut roots: Vec<StorageReference> = Vec::new();
         let mut visited = std::collections::BTreeSet::new();
         while let Some(reference) = references.pop() {
+            poll_admission(budget)?;
             if reference.domain != self.owner.identity {
                 return Err(Fault::new(
                     "a native call cannot borrow storage from another execution world",
@@ -205,6 +214,7 @@ impl MemoryTransaction<'_> {
         roots: Vec<super::super::foreign::TypedNativeRoot>,
         frames: &[StorageReference],
         custody: &mut Vec<StorageReference>,
+        budget: Option<&crate::VmExecutionBudget>,
     ) -> Result<Option<Arc<StorageInputDemand>>, Fault> {
         enum Pending {
             Bytes(StorageReference, u64),
@@ -241,6 +251,7 @@ impl MemoryTransaction<'_> {
         let mut source_layouts = jai_semantic_model::LayoutStore::new();
         let mut pointer_slots = std::collections::BTreeMap::new();
         while let Some(item) = pending.pop() {
+            poll_admission(budget)?;
             #[cfg(test)]
             TYPED_NATIVE_VISITS.with(|visits| visits.set(visits.get() + 1));
             let (reference, ty, argument, expand_view, explicit_count) = match item {
@@ -374,6 +385,7 @@ impl MemoryTransaction<'_> {
             let mut demand = None;
             for shape in slots.iter() {
                 shape.for_each(&mut |pointer, guards| {
+                    poll_admission(budget)?;
                     if demand.is_some() {
                         return Ok(false);
                     }
@@ -564,7 +576,9 @@ impl MemoryDomain {
         &self,
         references: Vec<StorageReference>,
     ) -> Result<NativeVisibilityPreparation, Fault> {
-        match self.transact(|transaction| transaction.prepare_native_visibility(references))? {
+        match self
+            .transact(|transaction| transaction.prepare_native_visibility(references, None))?
+        {
             NativeVisibilityDraft::BinderInput(demand) => {
                 Ok(NativeVisibilityPreparation::BinderInput(demand))
             },
@@ -591,14 +605,19 @@ impl MemoryDomain {
         typed: Vec<super::super::foreign::TypedNativeRoot>,
         frames: &[StorageReference],
         image: &super::super::Image<'_>,
+        budget: Option<&crate::VmExecutionBudget>,
     ) -> Result<NativeVisibilityPreparation, Fault> {
         match self.transact(|transaction| {
-            if let Some(demand) =
-                transaction.validate_typed_native_storage(image, typed, frames, &mut references)?
-            {
+            if let Some(demand) = transaction.validate_typed_native_storage(
+                image,
+                typed,
+                frames,
+                &mut references,
+                budget,
+            )? {
                 return Ok(NativeVisibilityDraft::BinderInput(demand));
             }
-            transaction.prepare_native_visibility(references)
+            transaction.prepare_native_visibility(references, budget)
         })? {
             NativeVisibilityDraft::BinderInput(demand) => {
                 Ok(NativeVisibilityPreparation::BinderInput(demand))

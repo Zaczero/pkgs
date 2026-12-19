@@ -125,10 +125,34 @@ pub struct CodeRenderedOrigins {
 
 // A revision needs syntax, not the donor's bindings. Display rendering
 // needs no syntax annotations, even if a tool asks for lookup ranges.
-#[derive(Default)]
 struct RenderAnchors<'a> {
+    remaining_occurrences: usize,
+    byte_limit: usize,
     origins: Option<&'a mut CodeRenderedOrigins>,
     roles: Option<&'a mut Vec<jai_parse::GeneratedRole>>,
+}
+
+/// Per render, count syntax occurrences, not unique nodes: even empty
+/// spellings can cause exponential work when children are shared.
+const RENDER_OCCURRENCES: jai_base::ResourceLimit = jai_base::ResourceLimit {
+    variable: "JAI_CODE_RENDER_OCCURRENCES",
+    default: 1024 * 1024,
+};
+/// Rendered source bytes per operation, within the TextRange coordinate domain.
+const RENDER_BYTES: jai_base::ResourceLimit = jai_base::ResourceLimit {
+    variable: "JAI_CODE_RENDER_BYTES",
+    default: 64 * 1024 * 1024,
+};
+
+impl Default for RenderAnchors<'_> {
+    fn default() -> Self {
+        Self {
+            remaining_occurrences: RENDER_OCCURRENCES.configured(),
+            byte_limit: RENDER_BYTES.configured().min(u32::MAX as usize),
+            origins: None,
+            roles: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -214,6 +238,10 @@ pub struct CodeTree {
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CodeTreeError {
+    #[error("Code syntax exceeds the compiler stack budget.")]
+    CompilerStack,
+    #[error("Code rendering exceeds the {variable} limit.")]
+    RenderLimit { variable: &'static str },
     #[error("The Code syntax is empty.")]
     Empty,
     #[error("The referenced Code node does not exist.")]
@@ -572,6 +600,7 @@ impl CodeTree {
         let bytes = self.render_node_inner::<false>(id, &mut RenderAnchors {
             origins,
             roles: Some(&mut roles),
+            ..Default::default()
         })?;
         Ok(jai_parse::GeneratedSource {
             bytes: bytes.into(),
@@ -586,7 +615,7 @@ impl CodeTree {
         let mut origins = CodeRenderedOrigins::default();
         let rendered = self.render_node_inner::<UTF8>(id, &mut RenderAnchors {
             origins: Some(&mut origins),
-            roles: None,
+            ..Default::default()
         })?;
         origins.providers.sort_by_key(|anchor| {
             (

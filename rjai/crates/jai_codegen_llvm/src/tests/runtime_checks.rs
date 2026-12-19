@@ -43,7 +43,7 @@ fn disabled_float_cast_checks_emit_direct_signed_conversion() {
     .emit_module(&[("cast", &function)])
     .unwrap();
     assert!(
-        ir.contains("fptosi double ") && ir.contains(" to i32"),
+        ir.contains("fptosi double ") && ir.contains(" to i32") && ir.contains("freeze i32 "),
         "{ir}"
     );
     assert!(!ir.contains("br i1 ") && !ir.contains("llvm.trap"), "{ir}");

@@ -9,6 +9,8 @@ mod ctfe_storage;
 mod diagnostics;
 #[path = "session/guest_edit.rs"]
 mod guest_edit;
+#[path = "session/import_priority.rs"]
+mod import_priority;
 #[path = "session/inspect.rs"]
 mod inspect;
 #[path = "session/level_detach.rs"]

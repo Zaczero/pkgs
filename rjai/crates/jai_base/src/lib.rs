@@ -143,3 +143,20 @@ pub type HashSet<T> = std::collections::HashSet<T, rustc_hash::FxBuildHasher>;
 #[cfg(test)]
 #[path = "build_metadata.rs"]
 mod build_metadata;
+
+/// A compiler resource ceiling read at the start of the owning operation.
+/// Values are unsigned decimal counts; absent or malformed settings use the default.
+#[derive(Clone, Copy)]
+pub struct ResourceLimit {
+    pub variable: &'static str,
+    pub default: usize,
+}
+
+impl ResourceLimit {
+    pub fn configured(self) -> usize {
+        std::env::var(self.variable)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(self.default)
+    }
+}

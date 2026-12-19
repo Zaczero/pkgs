@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::*;
 use crate::{
     CodeChildRole as Role, CodeProcedureFlags, CodeReturnFlags, CodeTypeInstantiationFlags,
@@ -21,6 +23,17 @@ pub(super) enum RenderingRole {
     SpreadElement,
     StructArguments,
     TypeOperand,
+}
+
+impl RenderAnchors<'_> {
+    fn check_bytes(&self, end: usize) -> Result<(), CodeTreeError> {
+        if end > self.byte_limit {
+            return Err(CodeTreeError::RenderLimit {
+                variable: RENDER_BYTES.variable,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl RenderingRole {
@@ -94,7 +107,10 @@ impl CodeTree {
         id: CodeNodeId,
         anchors: &mut RenderAnchors<'_>,
     ) -> Result<Vec<u8>, CodeTreeError> {
-        self.render_occurrence_inner::<UTF8>(id, anchors, 0, RenderingRole::Syntax)
+        jai_base::try_run_on_compiler_stack(|| {
+            self.render_occurrence_inner::<UTF8>(id, anchors, 0, RenderingRole::Syntax)
+        })
+        .map_err(|_| CodeTreeError::CompilerStack)?
     }
 
     pub(super) fn render_occurrence_inner<const UTF8: bool>(
@@ -104,6 +120,17 @@ impl CodeTree {
         output_offset: usize,
         role: RenderingRole,
     ) -> Result<Vec<u8>, CodeTreeError> {
+        // A shared subtree may be reached by a longer path than during capture.
+        if jai_base::stack_exhausted() {
+            return Err(CodeTreeError::CompilerStack);
+        }
+        anchors.remaining_occurrences =
+            anchors
+                .remaining_occurrences
+                .checked_sub(1)
+                .ok_or(CodeTreeError::RenderLimit {
+                    variable: RENDER_OCCURRENCES.variable,
+                })?;
         let node = self.node(id)?;
         let (rendered, spelling) = if let crate::CodePresentation::GroupedToken(token) =
             node.presentation
@@ -112,6 +139,13 @@ impl CodeTree {
                 .source_location(id)
                 .ok_or(CodeTreeError::MissingPresentationSource(id))?
                 .range;
+            let spelling_len = node
+                .text
+                .as_ref()
+                .map_or_else(|| token.len(), |text| text.len());
+            anchors.check_bytes(
+                output_offset + outer.len().saturating_sub(token.len()) + spelling_len,
+            )?;
             let mut bytes = self
                 .source_render_bytes::<UTF8>(id, TextRange {
                     start: outer.start,
@@ -139,6 +173,8 @@ impl CodeTree {
             let spelling = 0..rendered.len();
             (rendered, spelling)
         };
+        // The child's offset includes the complete prefix in every ancestor.
+        anchors.check_bytes(output_offset + rendered.len())?;
         let range = TextRange::new(output_offset + spelling.start, output_offset + spelling.end);
         if node.kind == CodeNodeKind::Ident
             && let Some(roles) = anchors.roles.as_mut()
@@ -286,8 +322,10 @@ impl CodeTree {
                 .as_deref()
                 .filter(|_| binder.is_none() && member_value.is_none())
             {
+                anchors.check_bytes(output_offset + rendered.len() + text.len())?;
                 rendered.extend_from_slice(text.as_bytes());
             } else {
+                anchors.check_bytes(output_offset + rendered.len() + source_range.len())?;
                 rendered.extend_from_slice(&self.source_render_bytes::<UTF8>(id, source_range));
             }
         } else {
@@ -332,6 +370,7 @@ impl CodeTree {
                     rendered =
                         self.source_text_range_with_name::<UTF8>(id, source_range, range, &name)?;
                 } else {
+                    anchors.check_bytes(output_offset + rendered.len() + source_range.len())?;
                     rendered.extend_from_slice(&self.source_render_bytes::<UTF8>(id, source_range));
                 }
             } else {
@@ -356,8 +395,9 @@ impl CodeTree {
                             .get(index)
                             .map_or(source_range.end, |child| child.range.start),
                     };
-                    gaps[index] =
-                        self.source_text_range_with_name::<UTF8>(id, gap, range, &name)?;
+                    gaps[index] = self
+                        .source_text_range_with_name::<UTF8>(id, gap, range, &name)?
+                        .into();
                 }
                 if operator {
                     let value = node
@@ -368,9 +408,9 @@ impl CodeTree {
                     let gap_ranges = self.render_child_gap_ranges(id)?;
                     if node.kind == CodeNodeKind::Subscript {
                         if value != jai_parse::COMPILER_OPERATOR_TYPE_ARRAY_SUBSCRIPT {
-                            gaps[0].clear();
-                            gaps[1] = format!(" {spelling} ").into_bytes();
-                            gaps[2].clear();
+                            gaps[0] = Cow::Borrowed(&[]);
+                            gaps[1] = format!(" {spelling} ").into_bytes().into();
+                            gaps[2] = Cow::Borrowed(&[]);
                         } else {
                             let spans = self.operator_token_spans(id, node)?;
                             let mut by_gap = BTreeMap::<usize, Vec<(usize, usize)>>::new();
@@ -407,6 +447,37 @@ impl CodeTree {
                         }
                     }
                 }
+                let spread = if matches!(&node.metadata, crate::CodeNodeData::Declaration {
+                    formal: Some(crate::CodeFormalSyntax {
+                        spread: Some(_),
+                        ..
+                    }),
+                    ..
+                }) {
+                    children
+                        .iter()
+                        .position(|edge| edge.role == Role::DeclarationType)
+                } else {
+                    None
+                };
+                if let Some(index) = spread
+                    && !self.node(children[index].node)?.is_varargs_type()
+                {
+                    // Remove only the marker, never `..` in a comment or
+                    // a using filter. A rename may have shifted its offset.
+                    let gap = gaps[index].to_mut();
+                    let lexed = jai_parse::lex(jai_base::FileId(0), gap);
+                    let tokens = lexed.tokens();
+                    let marker = tokens
+                        .ids()
+                        .rfind(|&token| tokens.kind(token) == jai_parse::TokenKind::DotDot)
+                        .ok_or(CodeTreeError::MissingOperatorToken(id))?;
+                    let range = tokens.span(marker);
+                    gap.drain(range.start as usize..range.end as usize);
+                }
+                // Count suffixes while descending: otherwise each active ancestor
+                // could hold another full budget of pending source spelling.
+                let mut pending_bytes = gaps.iter().map(|gap| gap.len()).sum::<usize>();
                 // Gaps belong to the parent, including grouping collapsed
                 // by Code projection. Only a group that owns an opener can
                 // keep a modifier after replacing its first child. Leave
@@ -429,46 +500,29 @@ impl CodeTree {
                     )));
                 }
                 for (index, edge) in children.into_iter().enumerate() {
-                    let role = if edge.role == Role::DeclarationType
-                        && matches!(&node.metadata, crate::CodeNodeData::Declaration {
-                            formal: Some(crate::CodeFormalSyntax {
-                                spread: Some(_),
-                                ..
-                            }),
-                            ..
-                        }) {
-                        if !self.node(edge.node)?.is_varargs_type() {
-                            // Remove only the marker, never `..` in a comment or
-                            // a using filter. A rename may have shifted its offset.
-                            let gap = &mut gaps[index];
-                            let lexed = jai_parse::lex(jai_base::FileId(0), gap);
-                            let tokens = lexed.tokens();
-                            let marker = tokens
-                                .ids()
-                                .rfind(|&token| tokens.kind(token) == jai_parse::TokenKind::DotDot)
-                                .ok_or(CodeTreeError::MissingOperatorToken(id))?;
-                            let range = tokens.span(marker);
-                            gap.drain(range.start as usize..range.end as usize);
-                        }
+                    pending_bytes -= gaps[index].len();
+                    let role = if Some(index) == spread {
                         RenderingRole::SpreadElement
                     } else if edge.role == Role::CompoundProperties {
                         RenderingRole::CompoundProperties(alignment)
                     } else {
                         RenderingRole::for_child(edge.role)
                     };
-                    rendered.extend_from_slice(&gaps[index]);
-                    let child_offset = output_offset + rendered.len();
+                    let child_offset = output_offset + rendered.len() + gaps[index].len();
+                    anchors.check_bytes(child_offset + pending_bytes)?;
+                    let gap = std::mem::take(&mut gaps[index]);
+                    rendered.extend_from_slice(&gap);
+                    drop(gap);
                     let child = if edge.role == Role::ProcedureHeaderBody {
                         self.procedure_body_spelling(node, edge.node)?
                     } else {
                         edge.node
                     };
-                    rendered.extend_from_slice(&self.render_occurrence_inner::<UTF8>(
-                        child,
-                        anchors,
-                        child_offset,
-                        role,
-                    )?);
+                    anchors.byte_limit -= pending_bytes;
+                    let bytes =
+                        self.render_occurrence_inner::<UTF8>(child, anchors, child_offset, role)?;
+                    anchors.byte_limit += pending_bytes;
+                    rendered.extend_from_slice(&bytes);
                 }
                 rendered.extend_from_slice(gaps.last().expect("child gaps include a suffix"));
             }
@@ -532,7 +586,7 @@ impl CodeTree {
         id: CodeNodeId,
         parent: TextRange,
         children: &[SourceChild],
-    ) -> Result<Vec<Vec<u8>>, CodeTreeError> {
+    ) -> Result<Vec<Cow<'_, [u8]>>, CodeTreeError> {
         let mut gaps = Vec::with_capacity(children.len() + 1);
         let mut cursor = parent.start;
         for child in children {
@@ -542,36 +596,27 @@ impl CodeTree {
                     child: child.node,
                 });
             }
-            gaps.push(
-                self.source_render_bytes::<UTF8>(id, TextRange {
-                    start: cursor,
-                    end: child.range.start,
-                })
-                .into_owned(),
-            );
+            gaps.push(self.source_render_bytes::<UTF8>(id, TextRange {
+                start: cursor,
+                end: child.range.start,
+            }));
             cursor = child.range.end;
         }
-        gaps.push(
-            self.source_render_bytes::<UTF8>(id, TextRange {
-                start: cursor,
-                end: parent.end,
-            })
-            .into_owned(),
-        );
+        gaps.push(self.source_render_bytes::<UTF8>(id, TextRange {
+            start: cursor,
+            end: parent.end,
+        }));
         Ok(gaps)
     }
 
     pub(super) fn render_child_gaps<const UTF8: bool>(
         &self,
         id: CodeNodeId,
-    ) -> Result<Vec<Vec<u8>>, CodeTreeError> {
+    ) -> Result<Vec<Cow<'_, [u8]>>, CodeTreeError> {
         Ok(self
             .render_child_gap_ranges(id)?
             .into_iter()
-            .map(|(start, end)| {
-                self.source_render_bytes::<UTF8>(id, TextRange::new(start, end))
-                    .into_owned()
-            })
+            .map(|(start, end)| self.source_render_bytes::<UTF8>(id, TextRange::new(start, end)))
             .collect())
     }
 
@@ -672,7 +717,7 @@ impl CodeTree {
         gap: (usize, usize),
         spans: Vec<(usize, usize)>,
         spelling: &str,
-    ) -> Vec<u8> {
+    ) -> Cow<'_, [u8]> {
         let source = &self
             .source_backing(id)
             .expect("validated presentation backing")[gap.0..gap.1];
@@ -686,14 +731,13 @@ impl CodeTree {
             cursor = end;
         }
         output.extend_from_slice(&render_bytes_for::<UTF8>(&source[cursor..]));
-        output
+        Cow::Owned(output)
     }
 }
 
 /// Text callers request UTF-8 before offsets are recorded, not after. Byte
 /// callers borrow every source gap without validating or transcoding it.
 pub(super) fn render_bytes_for<const UTF8: bool>(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    use std::borrow::Cow;
     if UTF8 && let Cow::Owned(text) = String::from_utf8_lossy(bytes) {
         return Cow::Owned(text.into_bytes());
     }

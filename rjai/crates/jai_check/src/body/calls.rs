@@ -568,6 +568,7 @@ impl<'a> BodyChecker<'a, '_> {
                             promoted.push(a);
                             promoted.push(b);
                         },
+                        LocalName::Poisoned => return Err(CheckError::Poisoned),
                         LocalName::Namespace => break,
                         LocalName::Forward { stmt, block, .. } => {
                             // The initializer may declare a callable alias. Resolve it

@@ -165,6 +165,7 @@ fn invoke_process_with_spawn(
         executable,
         arguments,
         control,
+        StdoutRole::Diagnostic,
         spawn_child,
         read_chunk,
         |output| validate_output(executable, output_path, arguments, output),
@@ -223,6 +224,29 @@ pub(crate) fn require_success(
     })
 }
 
+enum StdoutRole {
+    Diagnostic,
+    Query,
+}
+
+/// Query stdout is one path or target spelling, never a partial diagnostic.
+pub(crate) fn invoke_query<T>(
+    executable: &Path,
+    arguments: &[OsString],
+    control: LinkControl<'_>,
+    complete: impl FnOnce(Output) -> Result<T, LinkError>,
+) -> Result<T, LinkError> {
+    invoke_captured_tool_with_spawn(
+        executable,
+        arguments,
+        control,
+        StdoutRole::Query,
+        spawn_process,
+        read_pipe_chunk,
+        complete,
+    )
+}
+
 pub(crate) fn invoke_captured_tool<T>(
     executable: &Path,
     arguments: &[OsString],
@@ -233,6 +257,7 @@ pub(crate) fn invoke_captured_tool<T>(
         executable,
         arguments,
         control,
+        StdoutRole::Diagnostic,
         spawn_process,
         read_pipe_chunk,
         complete,
@@ -243,6 +268,7 @@ fn invoke_captured_tool_with_spawn<T>(
     executable: &Path,
     arguments: &[OsString],
     mut control: LinkControl<'_>,
+    role: StdoutRole,
     spawn_child: impl FnOnce(&Path, &[OsString]) -> io::Result<PreparedChild>,
     mut read_chunk: impl FnMut(Stream, &mut dyn io::Read, &mut [u8]) -> io::Result<usize>,
     complete: impl FnOnce(Output) -> Result<T, LinkError>,
@@ -266,7 +292,7 @@ fn invoke_captured_tool_with_spawn<T>(
         }
 
         let process_result = child
-            .collect(executable, &mut read_chunk)
+            .collect(executable, role, &mut read_chunk)
             .and_then(|output| {
                 if child.was_force_terminated(output.status) {
                     return Err(LinkError::Cancelled);

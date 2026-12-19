@@ -1066,6 +1066,7 @@ impl Machine {
                             value,
                             references.clone(),
                             &frames,
+                            budget.as_ref(),
                         ) {
                             Ok(super::memory::NativeVisibilityPreparation::Ready(uses)) => {
                                 break uses;

@@ -2,7 +2,7 @@
 //! Probe published facts and authored signatures only. A hint must never
 //! select an overload, check another declaration or run a metaprogram.
 
-use jai_core::diag::{ImportUse, ValueHint};
+use jai_core::diag::{ImportSearch, ImportUse, ValueHint};
 use jai_core::spelling::closest_matching;
 use jai_ir::DeclKind;
 
@@ -202,7 +202,12 @@ impl BodyChecker<'_, '_> {
             return if qualifiers.is_empty() {
                 error
             } else {
-                error.with_note(DiagNote::find_import(member, qualifiers, true, usage))
+                error.with_note(DiagNote::find_import(
+                    member,
+                    qualifiers,
+                    ImportSearch::QualifierOnly,
+                    usage,
+                ))
             };
         }
         let intent = self.import_use(usage);
@@ -223,7 +228,7 @@ impl BodyChecker<'_, '_> {
                 names.extend(SymId::reserved().filter(|&name| self.builtin_type(name).is_some()));
             }
         }
-        if let Some(name) = closest_matching(
+        let spelling = closest_matching(
             symbol.as_str(),
             names.into_iter().map(SymId::as_str),
             |text| {
@@ -298,14 +303,20 @@ impl BodyChecker<'_, '_> {
                     builtin,
                 )
             },
-        ) {
-            return error.with_note(DiagNote::help(format!("did you mean `{name}`?")));
-        }
+        );
         if backticks != 0 || matches!(usage, NameUse::Place) {
-            return error;
+            return match spelling {
+                Some(name) => error.with_note(DiagNote::help(format!("did you mean `{name}`?"))),
+                None => error,
+            };
         }
         let qualifiers = self.visible_qualifiers(req, node, None, &intent);
-        error.with_note(DiagNote::find_import(req.symbol, qualifiers, false, intent))
+        error.with_note(DiagNote::find_import(
+            req.symbol,
+            qualifiers,
+            ImportSearch::Unqualified { spelling },
+            intent,
+        ))
     }
 
     #[cold]

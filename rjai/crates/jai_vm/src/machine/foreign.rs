@@ -139,6 +139,7 @@ pub(super) struct NativeCustody {
 /// Borrow both views of the live caller until native admission takes custody.
 #[derive(Default)]
 pub(super) struct NativeCaller<'a> {
+    pub budget: Option<&'a crate::VmExecutionBudget>,
     pub frames: &'a [Frame],
     pub allocations: &'a [super::memory::StorageReference],
 }
@@ -276,14 +277,20 @@ impl Machine {
         value: &jai_memory::Representation<ReferenceInterpretation>,
         mut references: Vec<super::memory::StorageReference>,
         frames: &[super::memory::StorageReference],
+        budget: Option<&crate::VmExecutionBudget>,
     ) -> Result<NativeVisibilityPreparation, Fault> {
         let mut selected = self.native_value_references(image, ty, value, 0, frames)?;
         references.append(&mut selected.storage);
         if references.is_empty() && selected.typed.is_empty() {
             return Ok(NativeVisibilityPreparation::Ready(Vec::new()));
         }
-        self.memory
-            .prepare_typed_native_visibility(references, selected.typed, frames, image)
+        self.memory.prepare_typed_native_visibility(
+            references,
+            selected.typed,
+            frames,
+            image,
+            budget,
+        )
     }
 
     pub(super) fn prepare_foreign(
@@ -312,8 +319,7 @@ impl Machine {
             slots,
             references,
             image,
-            caller.allocations,
-            exec::trace_frames(caller.frames),
+            caller,
             format!("`{}`", site.target.symbol),
         )
         .map_err(|failure| failure.describe(|| format!("`{}`", site.target.symbol)))
@@ -351,8 +357,7 @@ impl Machine {
             slots,
             references,
             image,
-            caller.allocations,
-            exec::trace_frames(caller.frames),
+            caller,
             format!("native code at {address:#x}"),
         )
         .map_err(|failure| failure.describe(|| format!("native code at {address:#x}")))
@@ -487,8 +492,7 @@ impl Machine {
         slots: &mut SlotWindow<'_>,
         references: NativeReferences,
         image: &Image<'_>,
-        frames: &[super::memory::StorageReference],
-        caller_trace: Vec<ExecutionSite>,
+        caller: NativeCaller<'_>,
         description: String,
     ) -> Result<NativePreparation, CallFailure> {
         let argument_storage = native
@@ -540,7 +544,13 @@ impl Machine {
         // hidden from that closure retains ordinary unsafe-native limits.
         let memory_uses = match self
             .memory
-            .prepare_typed_native_visibility(references.storage, references.typed, frames, image)
+            .prepare_typed_native_visibility(
+                references.storage,
+                references.typed,
+                caller.allocations,
+                image,
+                caller.budget,
+            )
             .map_err(CallFailure::Fault)?
         {
             NativeVisibilityPreparation::Ready(uses) => uses,
@@ -556,7 +566,7 @@ impl Machine {
                 arguments: argument_storage,
                 errno,
                 result: native.result,
-                caller_trace,
+                caller_trace: exec::trace_frames(caller.frames),
                 description,
             },
             custody: NativeCustody {

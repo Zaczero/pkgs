@@ -21,6 +21,7 @@ struct Writer<'a, 'b, 'c, const UTF8: bool> {
     anchors: &'b mut RenderAnchors<'c>,
     offset: usize,
     text: Vec<u8>,
+    overflow: bool,
 }
 
 impl<const UTF8: bool> Writer<'_, '_, '_, UTF8> {
@@ -32,7 +33,7 @@ impl<const UTF8: bool> Writer<'_, '_, '_, UTF8> {
             self.node(path)?;
         } else if !name.is_empty() || !node.has_omitted_module_path() {
             self.push(" ");
-            self.push(&jai_parse::quote_string_literal(name));
+            self.quoted(name)?;
         }
         self.optional(node, Role::DirectiveModuleParameters, "")?;
         self.optional(node, Role::DirectiveProgramParameters, "")
@@ -102,7 +103,26 @@ impl<const UTF8: bool> Writer<'_, '_, '_, UTF8> {
     }
 
     fn push(&mut self, text: &str) {
-        self.text.extend_from_slice(text.as_bytes());
+        if self.offset + self.text.len() + text.len() > self.anchors.byte_limit {
+            self.overflow = true;
+        } else if !self.overflow {
+            self.text.extend_from_slice(text.as_bytes());
+        }
+    }
+
+    fn check_capacity(&self, additional: usize) -> Result<(), CodeTreeError> {
+        if self.overflow || self.offset + self.text.len() + additional > self.anchors.byte_limit {
+            return Err(CodeTreeError::RenderLimit {
+                variable: RENDER_BYTES.variable,
+            });
+        }
+        Ok(())
+    }
+
+    fn quoted(&mut self, bytes: &[u8]) -> Result<(), CodeTreeError> {
+        self.check_capacity(bytes.len() + 2)?;
+        self.push(&jai_parse::quote_string_literal(bytes));
+        self.check_capacity(0)
     }
 
     fn node(&mut self, node: CodeNodeId) -> Result<(), CodeTreeError> {
@@ -110,6 +130,7 @@ impl<const UTF8: bool> Writer<'_, '_, '_, UTF8> {
     }
 
     fn occurrence(&mut self, node: CodeNodeId, role: RenderingRole) -> Result<(), CodeTreeError> {
+        self.check_capacity(0)?;
         self.text
             .extend_from_slice(&self.tree.render_occurrence_inner::<UTF8>(
                 node,
@@ -272,6 +293,7 @@ impl CodeTree {
             anchors,
             offset: output_offset,
             text: Vec::new(),
+            overflow: false,
         };
         let name = || {
             if let Some(text) = node.text.as_deref() {
@@ -294,12 +316,10 @@ impl CodeTree {
                 CodeLiteralValue::Number { text, .. } | CodeLiteralValue::Other(text) => {
                     out.push(text)
                 },
-                CodeLiteralValue::String(bytes) => {
-                    out.push(&jai_parse::quote_string_literal(bytes))
-                },
+                CodeLiteralValue::String(bytes) => out.quoted(bytes)?,
                 CodeLiteralValue::Character(bytes) => {
                     out.push("#char ");
-                    out.push(&jai_parse::quote_string_literal(bytes));
+                    out.quoted(bytes)?;
                 },
                 CodeLiteralValue::Null => out.push("null"),
                 CodeLiteralValue::StructLiteral => {
@@ -907,6 +927,7 @@ impl CodeTree {
         {
             out.push(";");
         }
+        out.check_capacity(0)?;
         Ok(out.text)
     }
 }

@@ -65,6 +65,63 @@ pub(super) fn spawn_prepared_tool(
     })
 }
 
+/// JAI_LINK_OUTPUT_BYTES bounds each tool stream independently. Keep draining
+/// after the prefix fills: diagnostic volume must not alter process status.
+const OUTPUT_LIMIT: jai_base::ResourceLimit = jai_base::ResourceLimit {
+    variable: "JAI_LINK_OUTPUT_BYTES",
+    default: 8 * 1024 * 1024,
+};
+
+struct CapturedStream {
+    bytes: Vec<u8>,
+    limit: usize,
+    omitted: u64,
+}
+
+impl CapturedStream {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+            omitted: 0,
+        }
+    }
+
+    fn append(&mut self, chunk: &[u8]) {
+        let keep = chunk.len().min(self.limit - self.bytes.len());
+        self.bytes.extend_from_slice(&chunk[..keep]);
+        self.omitted = self.omitted.saturating_add((chunk.len() - keep) as u64);
+    }
+
+    fn finish_stderr(mut self) -> Vec<u8> {
+        // LLD diagnostics name symbols and paths. Never publish a partial
+        // line as a complete cause, including when a UTF-8 token was split.
+        if self.omitted != 0 {
+            let end = self
+                .bytes
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |i| i + 1);
+            self.omitted = self.omitted.saturating_add((self.bytes.len() - end) as u64);
+            self.bytes.truncate(end);
+        }
+        self.finish()
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.omitted != 0 {
+            self.bytes.extend_from_slice(
+                format!(
+                    "\n[{} bytes omitted; {}={}]\n",
+                    self.omitted, OUTPUT_LIMIT.variable, self.limit
+                )
+                .as_bytes(),
+            );
+        }
+        self.bytes
+    }
+}
+
 pub(super) struct LinkerChild {
     child: Option<Child>,
     #[cfg(unix)]
@@ -79,6 +136,7 @@ pub(super) struct LinkerChild {
     group: GroupAuthority,
     files: FileCustody,
     forced_delivery: bool,
+    pub(super) output_limit: usize,
 }
 
 impl LinkerChild {
@@ -109,6 +167,7 @@ impl LinkerChild {
             group,
             files,
             forced_delivery: false,
+            output_limit: OUTPUT_LIMIT.configured(),
         }
     }
 
@@ -123,6 +182,7 @@ impl LinkerChild {
     pub(super) fn collect(
         &mut self,
         executable: &Path,
+        role: StdoutRole,
         mut read_chunk: impl FnMut(Stream, &mut dyn Read, &mut [u8]) -> io::Result<usize>,
     ) -> Result<Output, LinkError> {
         let result = (|| {
@@ -159,8 +219,13 @@ impl LinkerChild {
                     error,
                 ));
             }
-            let mut stdout_bytes = Vec::new();
-            let mut stderr_bytes = Vec::new();
+            // Accommodate even a full 32K Windows path transcoded to UTF-8.
+            const QUERY_BYTES: usize = 128 * 1024;
+            let mut stdout_bytes = CapturedStream::new(match role {
+                StdoutRole::Diagnostic => self.output_limit,
+                StdoutRole::Query => QUERY_BYTES,
+            });
+            let mut stderr_bytes = CapturedStream::new(self.output_limit);
             let mut stdout = Some(stdout);
             let mut stderr = Some(stderr);
             self.capture(
@@ -184,10 +249,17 @@ impl LinkerChild {
             let status = self.settle().map_err(|error| {
                 process_operation_error(executable, "wait for linker process", error)
             })?;
+            if matches!(role, StdoutRole::Query) && status.success() && stdout_bytes.omitted != 0 {
+                return Err(process_operation_error(
+                    executable,
+                    "read tool query result",
+                    format!("stdout exceeds {QUERY_BYTES} bytes"),
+                ));
+            }
             Ok(Output {
                 status,
-                stdout: stdout_bytes,
-                stderr: stderr_bytes,
+                stdout: stdout_bytes.finish(),
+                stderr: stderr_bytes.finish_stderr(),
             })
         })();
         if result.is_err() {
@@ -200,8 +272,8 @@ impl LinkerChild {
         &mut self,
         stdout: &mut Option<ChildStdout>,
         stderr: &mut Option<ChildStderr>,
-        stdout_bytes: &mut Vec<u8>,
-        stderr_bytes: &mut Vec<u8>,
+        stdout_bytes: &mut CapturedStream,
+        stderr_bytes: &mut CapturedStream,
         read_chunk: &mut impl FnMut(Stream, &mut dyn Read, &mut [u8]) -> io::Result<usize>,
     ) -> Result<(), (Option<Stream>, io::Error)> {
         #[cfg(target_os = "linux")]
@@ -347,8 +419,8 @@ impl LinkerChild {
                 drop(stdout.take());
                 drop(stderr.take());
             } else {
-                let mut stdout_bytes = Vec::new();
-                let mut stderr_bytes = Vec::new();
+                let mut stdout_bytes = CapturedStream::new(0);
+                let mut stderr_bytes = CapturedStream::new(0);
                 if let Err((stream, error)) = self.capture(
                     &mut stdout,
                     &mut stderr,
@@ -406,7 +478,7 @@ fn set_nonblocking<Fd: rustix::fd::AsFd>(fd: &Fd) -> io::Result<()> {
 fn drain_pipe<R: Read>(
     stream: Stream,
     pipe: &mut Option<R>,
-    output: &mut Vec<u8>,
+    output: &mut CapturedStream,
     read_chunk: &mut impl FnMut(Stream, &mut dyn Read, &mut [u8]) -> io::Result<usize>,
 ) -> io::Result<bool> {
     let Some(pipe) = pipe.as_mut() else {
@@ -416,7 +488,7 @@ fn drain_pipe<R: Read>(
     loop {
         match read_chunk(stream, pipe, &mut buffer) {
             Ok(0) => return Ok(true),
-            Ok(count) => output.extend_from_slice(&buffer[..count]),
+            Ok(count) => output.append(&buffer[..count]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(error) => return Err(error),
@@ -429,8 +501,8 @@ fn poll_capture(
     pidfd: &rustix::fd::OwnedFd,
     stdout: &mut Option<ChildStdout>,
     stderr: &mut Option<ChildStderr>,
-    stdout_bytes: &mut Vec<u8>,
-    stderr_bytes: &mut Vec<u8>,
+    stdout_bytes: &mut CapturedStream,
+    stderr_bytes: &mut CapturedStream,
     files: &FileCustody,
     tool: &Path,
     read_chunk: &mut impl FnMut(Stream, &mut dyn Read, &mut [u8]) -> io::Result<usize>,
@@ -610,6 +682,42 @@ mod tests {
     }
 
     #[test]
+    fn truncation_never_reports_a_partial_symbol() {
+        let prefix = b"error: undefined symbol: whole\nerror: undefined symbol: part";
+        let mut stream = CapturedStream::new(prefix.len());
+        stream.append(prefix);
+        stream.append(b"ial\n");
+        let error = LinkError::Failed {
+            tool: "lld".into(),
+            command: "lld".into(),
+            stderr: String::from_utf8(stream.finish_stderr()).unwrap(),
+        };
+        assert!(matches!(
+            error.linker_causes().collect::<Vec<_>>().as_slice(),
+            [crate::LinkerCause::UndefinedSymbol("whole")]
+        ));
+    }
+
+    #[test]
+    fn truncation_preserves_the_real_exit_status_and_omitted_counts() {
+        let root = jai_test_support::TestRoot::new("bounded-tool-output");
+        let (mut child, tool) = finite_child(&root, &LinkControl::default());
+        child.output_limit = 6;
+        let output = child
+            .collect(&tool, StdoutRole::Diagnostic, read_pipe_chunk)
+            .unwrap();
+        assert_eq!(output.status.code(), Some(73));
+        assert_eq!(
+            output.stdout,
+            b"stdout\n[3 bytes omitted; JAI_LINK_OUTPUT_BYTES=6]\n"
+        );
+        assert_eq!(
+            output.stderr,
+            b"\n[9 bytes omitted; JAI_LINK_OUTPUT_BYTES=6]\n"
+        );
+    }
+
+    #[test]
     fn normal_capture_consumes_the_actual_wait_before_withdrawing_authority() {
         let root = jai_test_support::TestRoot::new("grouped-normal-consumed-wait");
         let (canceller, mut cancellation) = crate::link_cancellation();
@@ -619,7 +727,9 @@ mod tests {
         };
         let (mut child, tool) = finite_child(&root, &control);
         let pid = child.pid;
-        let output = child.collect(&tool, read_pipe_chunk).unwrap();
+        let output = child
+            .collect(&tool, StdoutRole::Diagnostic, read_pipe_chunk)
+            .unwrap();
         assert_eq!(output.status.code(), Some(73));
         assert_eq!(output.stdout, b"stdout-37");
         assert_eq!(output.stderr, b"stderr-61");

@@ -1166,6 +1166,12 @@ impl<'a> BodyChecker<'a, '_> {
             }
         }
         let local = self.probe_local(name, ticks, node);
+        if matches!(local, LocalRead::Bound {
+            binding: LocalName::Poisoned,
+            ..
+        }) {
+            return Err(CheckError::Poisoned);
+        }
         if let LocalRead::Bound {
             binding: &LocalName::PendingProcedure(site, owner),
             ..

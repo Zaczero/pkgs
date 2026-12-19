@@ -2415,6 +2415,27 @@ fn subgraph_extraction_preserves_shared_identity_and_distinct_occurrence_slots()
             materialized.render_node(materialized.root).unwrap(),
             "1 + 1"
         );
+        let render = |remaining_occurrences, byte_limit| {
+            materialized.render_node_inner::<false>(materialized.root, &mut RenderAnchors {
+                remaining_occurrences,
+                byte_limit,
+                origins: None,
+                roles: None,
+            })
+        };
+        assert_eq!(render(3, 5).unwrap(), b"1 + 1");
+        assert_eq!(
+            render(2, 5),
+            Err(CodeTreeError::RenderLimit {
+                variable: RENDER_OCCURRENCES.variable
+            })
+        );
+        assert_eq!(
+            render(3, 4),
+            Err(CodeTreeError::RenderLimit {
+                variable: RENDER_BYTES.variable
+            })
+        );
     });
 }
 
@@ -3068,6 +3089,16 @@ fn code_tree_errors_display_specific_public_causes_without_internal_ids() {
                 role: CodeChildRole::DeclarationType,
             },
             "Only a comma-separated argument occurrence can declare or assign its target.",
+        ),
+        (
+            CodeTreeError::CompilerStack,
+            "Code syntax exceeds the compiler stack budget.",
+        ),
+        (
+            CodeTreeError::RenderLimit {
+                variable: RENDER_BYTES.variable,
+            },
+            "Code rendering exceeds the JAI_CODE_RENDER_BYTES limit.",
         ),
         (CodeTreeError::Empty, "The Code syntax is empty."),
         (

@@ -21,6 +21,24 @@ fn literal_store(source: &[u8], unit: u32) -> (CodeTreeStore, jai_codetree::Code
 }
 
 #[test]
+fn snapshot_stringification_preserves_resource_failures() {
+    jai_base::run_on_compiler_stack(|| {
+        let (store, handle) = literal_store(b"42", 17);
+        let value = CodeValue::Code(OwnedCode {
+            owner: store.owner().into(),
+            handle,
+        });
+        let runtime = CodeTreeRuntime::new(&store);
+        assert_eq!(runtime.stringify_bytes(value).unwrap(), b"42");
+        jai_base::initialize_stack_floor_with_size(0);
+        assert_eq!(
+            runtime.stringify_bytes(value),
+            Err(CodeTreeRuntimeError::CompilerStack)
+        );
+    });
+}
+
+#[test]
 fn captured_syntax_publication_rolls_back_missing_dependencies_and_retries_with_their_owner() {
     use std::cell::RefCell;
     use std::rc::Rc;

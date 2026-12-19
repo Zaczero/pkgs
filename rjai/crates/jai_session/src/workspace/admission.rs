@@ -242,6 +242,13 @@ impl BasicResources {
     }
 }
 
+/// Physical source bytes retained per workspace (one charge per file identity),
+/// or per standalone driver/documentation read outside a workspace.
+pub(super) const SOURCE_LIMIT: jai_base::ResourceLimit = jai_base::ResourceLimit {
+    variable: "JAI_SOURCE_BYTES",
+    default: 256 * 1024 * 1024,
+};
+
 const MAX_SOURCE_BYTES: u64 = u32::MAX as u64;
 
 pub(super) fn check_source_size(path: &Path, len: usize) -> Result<(), SessionError> {
@@ -307,18 +314,35 @@ impl PhysicalSource {
     }
 
     pub(crate) fn read(&self, path: &Path) -> Result<Vec<u8>, SessionError> {
+        self.read_with_budget(path, SOURCE_LIMIT.configured())
+    }
+
+    fn read_with_budget(&self, path: &Path, remaining: usize) -> Result<Vec<u8>, SessionError> {
+        let probe = MAX_SOURCE_BYTES.min(remaining as u64) + 1;
         // Metadata is a reservation hint, not an assertion about what a read
         // returns. Cap eager allocation for sparse or concurrently grown files.
         const MAX_RESERVATION: u64 = 16 * 1024 * 1024;
-        let capacity = self.len.saturating_add(1).min(MAX_RESERVATION) as usize;
+        let capacity = self.len.saturating_add(1).min(MAX_RESERVATION).min(probe) as usize;
         let mut bytes = Vec::with_capacity(capacity);
         // Use the reader adapter rather than File::read_to_end, which would
         // query file metadata again. Reject only an observed oversized source.
         (&self.input)
-            .take(MAX_SOURCE_BYTES + 1)
+            .take(probe)
             .read_to_end(&mut bytes)
             .map_err(|error| SessionError::source(path, error))?;
         check_source_size(path, bytes.len())?;
+        if bytes.len() > remaining {
+            return Err(SessionError::source(
+                path,
+                io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!(
+                        "physical source byte budget exceeded ({}; {remaining} bytes remaining)",
+                        SOURCE_LIMIT.variable
+                    ),
+                ),
+            ));
+        }
         Ok(bytes)
     }
 
@@ -365,8 +389,9 @@ impl Workspace {
             self.admit_physical_path(path, id)?;
             return Ok(Some(id));
         }
-        let bytes = source.read(path)?;
+        let bytes = source.read_with_budget(path, self.remaining_source_bytes)?;
         let installed = self.installed_plugin_module(path, physical, &bytes)?;
+        self.remaining_source_bytes -= bytes.len();
         let file = self.admit_source(path, bytes.into());
         if let Some(stock) = installed {
             self.plugins.module = Some(file);
@@ -677,7 +702,7 @@ impl Workspace {
     /// parameterized) imports. Never start a check to improve a diagnostic.
     #[cold]
     pub(crate) fn add_import_hints(&self, diagnostics: &mut [Diag]) {
-        use jai_core::diag::QualifierSource;
+        use jai_core::diag::{ImportSearch, QualifierSource};
         use jai_core::{DiagNote, DiagNoteKind};
         let aliases = std::cell::OnceCell::new();
         for diag in diagnostics.iter_mut() {
@@ -685,7 +710,7 @@ impl Workspace {
                 let DiagNoteKind::FindImport {
                     qualifiers,
                     use_kind,
-                    qualifier_only,
+                    search,
                 } = &note.kind
                 else {
                     return true;
@@ -724,7 +749,7 @@ impl Workspace {
                 // Sorted by rank, then spelling. Equal repairs from different
                 // spellings are one answer; distinct equal-ranked repairs tie.
                 let Some(best) = valid.next() else {
-                    return !qualifier_only;
+                    return matches!(search, ImportSearch::Unqualified { .. });
                 };
                 if valid
                     .take_while(|q| q.rank == best.rank)
@@ -1756,6 +1781,38 @@ mod tests {
         name: SymId::MAIN,
         startup: RuntimeStartupIntent::Hosted,
     };
+
+    #[test]
+    fn physical_source_budget_charges_each_identity_once() {
+        jai_base::run_on_compiler_stack(|| {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules/Basic");
+            let first = root.join(BASIC_RESOURCES[0].0);
+            let second = root.join(BASIC_RESOURCES[1].0);
+            let mut workspace = Workspace::new(
+                &first,
+                &SessionConfig::default(),
+                &crate::BuildOptions::default(),
+            )
+            .unwrap();
+            workspace.remaining_source_bytes =
+                BASIC_RESOURCES[0].1.len() + BASIC_RESOURCES[1].1.len() - 1;
+            let file = workspace.acquire(&first).unwrap().unwrap();
+            assert_eq!(
+                workspace
+                    .acquire(&root.join("../Basic").join(BASIC_RESOURCES[0].0))
+                    .unwrap(),
+                Some(file)
+            );
+            let SessionError::Source { error, .. } = workspace.acquire(&second).unwrap_err() else {
+                panic!("expected a source error")
+            };
+            assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+            assert!(error.to_string().contains(SOURCE_LIMIT.variable));
+            workspace.remaining_source_bytes += 1;
+            assert!(workspace.acquire(&second).unwrap().is_some());
+            assert_eq!(workspace.remaining_source_bytes, 0);
+        });
+    }
 
     #[test]
     fn build_string_requires_the_issuing_snapshot() {
