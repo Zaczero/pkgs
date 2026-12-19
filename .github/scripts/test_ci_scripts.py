@@ -319,6 +319,18 @@ def test_pure_rust_routing_and_indirect_native_propagation() -> None:
     assert 'gres' in native_routed
 
 
+def test_rjai_services_are_checked_locally() -> None:
+    paths = ['rjai/web/bun.lock', 'rjai/playground/tsconfig.json', 'rjai/web/test.py']
+    assert not any(ci_lib.classify_paths(paths).values())
+    assert ci_lib.route_paths(paths) == []
+    assert plan.select_nightly_targets(ci_lib.list_packages('test'), paths) == (
+        [],
+        set(),
+        set(),
+        set(),
+    )
+
+
 def test_rjai_checks_do_not_schedule_unrelated_crates_or_wheels() -> None:
     paths = ['rjai/crates/jai_driver/src/lib.rs', 'rjai/web/page.ts']
     assert ci_lib.route_paths(paths) == []
@@ -343,7 +355,7 @@ def test_rjai_checks_do_not_schedule_unrelated_crates_or_wheels() -> None:
         assert ci_lib.route_paths([workflow]) == []
         assert ci_lib.route_paths([workflow, 'githead/src/lib.py']) == ['githead']
     assert plan.select_nightly_targets(ci_lib.list_packages('test'), paths) == (
-        ['javascript-typescript', 'rust'],
+        ['rust'],
         set(),
         set(),
         set(),
@@ -358,8 +370,6 @@ def test_rjai_checks_do_not_schedule_unrelated_crates_or_wheels() -> None:
         ('rjai/.cargo/config.toml', 'rust'),
         ('rjai/clippy.toml', 'rust'),
         ('rjai/crates/jai_driver/Cargo.toml', 'rust'),
-        ('rjai/web/bun.lock', 'javascript-typescript'),
-        ('rjai/playground/tsconfig.json', 'javascript-typescript'),
         (
             'rjai/crates/jai_driver_test_support/src/native/wasm_browser.html',
             'javascript-typescript',

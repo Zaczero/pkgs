@@ -546,6 +546,14 @@ def submodule_consumers(*, source_uv: bool = False) -> set[str]:
     return required
 
 
+# These services are tested and deployed locally, not by hosted runners.
+RJAI_SERVICES = (
+    'rjai/web/',
+    'rjai/playground/',
+    'rjai/tools/linux-ci/setup-playground.sh',
+)
+
+
 def _rjai_path(path: str) -> bool:
     # Separate workspace, not a root crate or a wheel provider.
     return path.startswith('rjai/') or bool(
@@ -583,7 +591,11 @@ def _is_rust_path(path: str) -> bool:
 
 def classify_paths(paths: Sequence[str]) -> dict[str, bool]:
     """Classify changed paths into push/PR lint & tooling triggers."""
-    normalized = [raw.strip() for raw in paths if raw.strip()]
+    normalized = [
+        path
+        for path in map(str.strip, paths)
+        if path and not path.startswith(RJAI_SERVICES)
+    ]
     return {
         'rjai': any(
             _rjai_path(path)
@@ -615,7 +627,7 @@ def codeql_languages_for_paths(paths: Sequence[str]) -> list[str]:
     selected: set[str] = set()
     for raw in paths:
         path = raw.strip()
-        if not path:
+        if not path or path.startswith(RJAI_SERVICES):
             continue
         if path in {'.github/codeql.yaml', '.github/workflows/nightly.yaml'}:
             return list(CODEQL_LANGUAGES)

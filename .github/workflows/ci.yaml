@@ -13,7 +13,7 @@ on:
         type: boolean
         default: false
       package:
-        description: Optional single package to validate (rjai for compiler and homepage checks; empty runs all)
+        description: Optional single package to validate (rjai for compiler checks; empty runs all)
         type: string
         default: ""
 
@@ -96,7 +96,7 @@ jobs:
     uses: ./.github/workflows/rjai.yaml # zizmor: ignore[self-repository] -- actionlint requires ./ for the same revision
 
   check-rjai:
-    name: RJAI / audit and homepage
+    name: RJAI / dependency audit
     needs: detect
     if: needs.detect.outputs.check-rjai == 'true'
     runs-on: ubuntu-26.04
@@ -113,21 +113,6 @@ jobs:
 
       - name: Audit RJAI dependencies
         run: cargo-audit audit --file rjai/Cargo.lock --deny unsound --deny yanked
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          no-cache: true
-
-      - name: Type-check the playground, test and build the homepage without publishing
-        working-directory: rjai/web
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zip unzip tar xz-utils
-          (cd ../playground && bun install --frozen-lockfile --ignore-scripts)
-          bun install --frozen-lockfile --ignore-scripts
-          ./node_modules/.bin/tsc -p ../playground --noEmit
-          bun test
-          bun run build:ci
 
   check-tooling:
     name: Tooling / workflows / docs

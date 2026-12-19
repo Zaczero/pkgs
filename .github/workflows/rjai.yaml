@@ -101,20 +101,3 @@ jobs:
             libx11-dev libxtst-dev libxcursor-dev libxrandr-dev libxfixes-dev \
             libgl-dev libglx-mesa0 libgl1-mesa-dri libsdl2-dev libvulkan-dev mesa-vulkan-drivers
           tools/linux-ci/desktop.sh "$JAI_INSTALL"
-      - name: Set up playground test tools
-        run: |
-          sudo apt-get install -y --no-install-recommends libcap-dev meson ninja-build pkg-config unzip
-          tools/linux-ci/setup-playground.sh "$RUNNER_TEMP/jai-playground-tools"
-          echo "$RUNNER_TEMP/jai-playground-tools/bin" >> "$GITHUB_PATH"
-      - name: Run playground against the qualified archive
-        working-directory: rjai/playground
-        env:
-          # Use the runner's installed browser, including its stock sandbox.
-          CHROMIUM_BIN: /usr/bin/google-chrome
-        run: |
-          export JAI_BIN="$JAI_INSTALL/bin/jai"
-          bun --version
-          node --version
-          "$CHROMIUM_BIN" --version
-          bwrap --version
-          bun test --no-env-file

@@ -19,6 +19,8 @@ packs:
     - codeql/rust-queries:codeql-suites/rust-security-extended.qls
 
 paths-ignore:
+  - rjai/web
+  - rjai/playground
   - .github/codeql/**/test
   - "**/.cache"
   - "**/.git"
