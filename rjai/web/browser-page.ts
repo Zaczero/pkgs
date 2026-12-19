@@ -85,6 +85,37 @@ async function expectDownloads(...suffixes: string[]) {
     `Expected only ${JSON.stringify(suffixes)}, saw ${JSON.stringify(paths)}`);
 }
 
+async function runExample(streaming: boolean) {
+  const compileStreaming = WebAssembly.compileStreaming;
+  const Worker = window.Worker;
+  const events: string[] = [];
+  check(typeof compileStreaming === "function", "Expected native Wasm streaming in Chromium");
+  if (streaming) {
+    WebAssembly.compileStreaming = new Proxy(compileStreaming, { async apply(fn, receiver, args) {
+      events.push("compileStreaming");
+      const module = await Reflect.apply(fn, receiver, args);
+      events.push("compiled");
+      return module;
+    } });
+  } else {
+    check(Reflect.deleteProperty(WebAssembly, "compileStreaming"), "Could not disable Wasm streaming");
+  }
+  window.Worker = new Proxy(Worker, { construct(target, args, newTarget) {
+    events.push("worker");
+    return Reflect.construct(target, args, newTarget);
+  } });
+  try {
+    element("run").click();
+    await until(streaming ? "streamed Wasm Worker exit" : "buffered Wasm Worker exit", () =>
+      element("status").textContent === "Exit 0");
+    const expected = streaming ? "compileStreaming,compiled,worker" : "worker";
+    check(events.join(",") === expected, `Expected ${expected}, saw ${events.join(",")}`);
+  } finally {
+    WebAssembly.compileStreaming = compileStreaming;
+    window.Worker = Worker;
+  }
+}
+
 function select(name: string, value: string) {
   const control = element(name) as HTMLSelectElement;
   control.value = value;
@@ -193,8 +224,7 @@ async function examples() {
     check(source.value === draft && !listing.clientWidth, "Platform choice changed the playground");
   }
   await expectDownloads();
-  element("run").click();
-  await until("Worker exit", () => element("status").textContent.includes("Exit 0"));
+  await runExample(true);
   check(element("status").parentElement!.getBoundingClientRect().height === barHeight, "Timings resized the status bar");
   check(output.textContent === preview, `Preview differs from actual output ${JSON.stringify(output.textContent)}`);
   expectTimings(prebuiltRunTimings, { ...recordedCompilation, wasm: true });
@@ -239,8 +269,7 @@ async function examples() {
   select("examples", "stack");
   await until("Tiny Language source", () => !source.disabled && source.value.includes("#insert EXPR"));
   await expectDownloads(".json");
-  element("run").click();
-  await until("Tiny Language Worker exit", () => element("status").textContent === "Exit 0");
+  await runExample(false);
   check(output.textContent.includes("f(5) = 30"), "Unexpected Tiny Language output");
   expectTimings({ ...prebuiltRunTimings, "Compile-time VM": timingUnit }, { ...recordedCompilation, wasm: true });
   await expectDownloads(".wasm", "worker");
@@ -380,7 +409,7 @@ function edit(value: string) {
   });
 }
 
-async function edits() {
+function mockCompiler() {
   // Hold replies past cancellation, as if their bytes were already queued for delivery.
   type Reply = string | number | Diagnostic[] | { timingFixture: "check" | "asm" };
   const calls: { input: CompileInput; request: Request; signal: AbortSignal; reply: (message: Reply) => void }[] = [];
@@ -412,6 +441,11 @@ async function edits() {
     }
     return new Response(JSON.stringify({ state: "done", status: 200, body }) + "\n");
   } });
+  return calls;
+}
+
+async function edits() {
+  const calls = mockCompiler();
   const asmDelay = edit("main :: () { missing(); }");
   check(!element("bands").childElementCount && !listing.querySelector("button")?.checkVisibility({ visibilityProperty: true }),
     "Stale source links after edit");
@@ -583,5 +617,36 @@ async function edits() {
   check(!unexpectedRequests.length, `Unexpected external requests: ${unexpectedRequests.join(", ")}`);
 }
 
-void examples().then(navigate).then(edits).then(() => ({}), error => ({ error: error.stack ?? String(error) }))
-  .then(result => fetch("/result", { method: "POST", body: JSON.stringify(result) }));
+async function withoutWasm() {
+  // Remove the API before the deferred page module is evaluated.
+  Reflect.deleteProperty(window, "WebAssembly");
+  await until("WebAssembly notice", () => element("runtime-notice"));
+  const notice = element("runtime-notice");
+  check(notice.innerText.includes("WebAssembly") && !source.readOnly && element("run").hidden,
+    "Only execution should be disabled without WebAssembly");
+  select("examples", "stack");
+  await until("recording", () => output.textContent.includes("f(5) = 30"));
+  element("view-asm").click();
+  await until("prebuilt assembly without Wasm", () => listing.querySelector(".procedure"));
+  check(notice.checkVisibility() && !unexpectedRequests.length, "Lost runtime notice or requested live build");
+  const calls = mockCompiler();
+  edit("main :: () {}");
+  await until("edited assembly without Wasm", () => calls[0]);
+  check(calls[0].input.mode === "asm", "Expected assembly");
+  calls[0].reply({ timingFixture: "asm" });
+  await until("assembly ready", () => listing.textContent.includes("ret") && element("status").textContent === "Ready");
+  element("view-output").click();
+  await until("check without Wasm", () => calls[1]);
+  check(calls[1].input.mode === "check", "Expected a check");
+  calls[1].reply({ timingFixture: "check" });
+  await until("draft checked", () => element("status").textContent === "Check passed");
+  source.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true }));
+  check(notice.checkVisibility() && element("status").textContent === "Check passed", "Shortcut started Run");
+}
+
+const noWasm = location.search === "?no-wasm";
+const exercise = noWasm ? withoutWasm() : examples().then(navigate).then(edits);
+void exercise.then(() => ({}), error => ({ error: error.stack ?? String(error) })).then(result => {
+  if (!noWasm && !("error" in result)) location.search = "?no-wasm";
+  else return fetch("/result", { method: "POST", body: JSON.stringify(result) });
+});

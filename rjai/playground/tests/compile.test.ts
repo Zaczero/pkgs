@@ -39,3 +39,20 @@ test("the final newline can share a chunk with arbitrary binary; exact length re
   await expect(readCompile(response(bytes.subarray(0, 7)), () => {})).rejects.toThrow("Incomplete");
   await expect(readCompile(response(Uint8Array.of(...bytes, 10)), () => {})).rejects.toThrow("Unexpected");
 });
+
+test("streamed Wasm accepts a split header and publishes only an exact, complete tail", async () => {
+  const line = new TextEncoder().encode('{"state":"done","status":200,"body":{"mode":"run","ok":true,"wasmBytes":8}}\n');
+  const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+  function read(tail: Uint8Array) {
+    const response = new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(Uint8Array.of(...line, ...tail.subarray(0, 3)));
+      controller.enqueue(tail.subarray(3));
+      controller.close();
+    } }));
+    return readCompile(response, () => {}, { source: "", mode: "run", opt: "debug" }, true);
+  }
+  await expect(read(wasm.subarray(0, 7))).rejects.toThrow();
+  await expect(read(Uint8Array.of(...wasm, 0))).rejects.toThrow();
+  const result = await read(wasm);
+  expect(result.body).toMatchObject({ wasm: expect.any(WebAssembly.Module) });
+});

@@ -2,7 +2,7 @@
 import { constants, existsSync, realpathSync } from "node:fs";
 import { mkdtemp, open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { asmLimit, decodeAssembly, type Target } from "./assembly.ts";
 import { isAssemblyTarget, wasmLimit } from "./wire.ts";
 import { delegate, jobGroup } from "./cgroup.ts";
@@ -21,7 +21,6 @@ export interface CompilerConfig {
   systemLibs?: string;
   /** Existing host directory for job scratch; defaults to the process temp directory. */
   scratchRoot?: string;
-  cgroup?: boolean;
   /** Optional compiler-side deadline; the external wall timer still bounds native calls. */
   ctfeTimeoutMs?: number;
   timeoutMs: number;
@@ -93,19 +92,22 @@ type JobOutcome = ChildFailure | { kind: "compiler"; exit: number } |
   ({ kind: "completed" | "rejected"; compileMs: number; diagnostics: Diagnostic[]; stderr: string } &
     Pick<CompileResult, "phasesMs" | "compilerTimingsMs" | "wasm" | "wasmBytes" | "asm" | "asmBytes">);
 
-function sandbox(config: CompilerConfig) {
+function sandbox(config: CompilerConfig, trusted?: "trusted-site-examples") {
+  const root = trusted === "trusted-site-examples" ? undefined : delegate();
   const bwrap = Bun.which("bwrap");
   const prlimit = Bun.which("prlimit");
   const sh = Bun.which("sh");
-  if (!bwrap || !prlimit || !sh) throw new Error("Compilation requires Bubblewrap, prlimit and sh");
-  const root = config.cgroup ? delegate() : undefined;
+  const dd = Bun.which("dd");
+  if (!bwrap || !prlimit || !sh || !dd) throw new Error("Compilation requires Bubblewrap, prlimit, sh and GNU dd");
+  const scratchRoot = realpathSync(config.scratchRoot ?? tmpdir());
   const jai = realpathSync(config.jaiBin);
   const lld = realpathSync(join(dirname(jai), "lld-linux"));
   const modules = realpathSync(config.modulesDir);
   // RJAI reserves a sparse 64 GiB arena. Leave room for code, stacks and heap;
-  // this address-space guard cannot replace the service memory cgroup.
-  const args = [prlimit, `--fsize=${wasmLimit}`, "--core=1", "--nofile=256",
-    `--as=${66 * 1024 ** 3}`, "--rtprio=0", "--memlock=0", `--cpu=${Math.ceil(config.timeoutMs / 1000) + 1}`, "--", bwrap,
+  // this address-space guard cannot replace the job memory cgroup.
+  const limits = [prlimit, `--fsize=${wasmLimit}`, "--core=1", "--nofile=256",
+    `--as=${66 * 1024 ** 3}`, "--rtprio=0", "--memlock=0", `--cpu=${Math.ceil(config.timeoutMs / 1000) + 1}`, "--"];
+  const args = [bwrap,
     "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--clearenv",
     "--hostname", "playground", "--seccomp", "3",
     // RJAI locates its installation via readlink; it needs no real procfs.
@@ -130,15 +132,44 @@ function sandbox(config: CompilerConfig) {
   return {
     hostPaths,
     ctfeTimeoutMs: config.ctfeTimeoutMs,
-    async invoke(command: string[], timeoutMs: number, signal?: AbortSignal) {
+    async scratch<T>(job: (dir: string) => Promise<T>) {
+      const dir = await mkdtemp(join(scratchRoot, "jai-playground-"));
+      try {
+        return await job(dir);
+      } finally {
+        try {
+          await rm(dir, { recursive: true, force: true });
+        } catch (cause) {
+          // A secondary cleanup failure must not replace the compiler verdict.
+          console.error("Playground scratch cleanup failed:", dir, cause);
+        }
+      }
+    },
+    async invoke(dir: string, command: string[], input?: CompileInput, signal?: AbortSignal) {
       if (signal?.aborted) return { kind: "cancelled" } as const;
       const group = root ? jobGroup(root) : undefined;
       try {
-        // Move the launcher itself before exec; even the first fork is accounted.
-        // No source or paths interpolated into shell code. Bubblewrap consumes
-        // the policy from fd 3; compiler stdin remains /dev/null.
-        const script = 'if [ -n "$1" ]; then printf "%s" "$$" > "$1" || exit 1; fi; shift; exec "$@" 3<&0 </dev/null';
-        return await invoke([sh, "-c", script, "sh", group?.procs ?? "", ...args, ...command], timeoutMs, signal, group);
+        // Move before the first fork. No paths or source interpolated into shell code.
+        const enter = 'if [ -n "$1" ]; then printf "%s" "$$" > "$1" || exit 1; fi; shift; exec "$@"';
+        // RJAI publishes by rename. Keep /work on a private tmpfs until the
+        // inner PID namespace exits, then export only the Wasm under the same
+        // hard file limit. Only the trusted launcher sees the host tree.
+        const build = `
+          dd=$1; output=$2; shift 2
+          "$@" 3<&0 </dev/null || exit $?
+          if [ -n "$output" ]; then
+            exec "$dd" if=work/program.wasm of="$output" iflag=nofollow,nonblock bs=64K status=none
+          fi`;
+        const work = join(dir, "work");
+        return await invoke([sh, "-c", enter, "sh", group?.procs ?? "", ...limits,
+          bwrap, "--unshare-user", "--unshare-pid", "--die-with-parent", "--ro-bind", "/", "/",
+          "--dev-bind", "/dev/null", "/dev/null", "--proc", "/proc", "--bind", dir, dir, "--chdir", dir,
+          "--size", String(128 * 1024 ** 2), "--tmpfs", work, "--",
+          sh, "-c", build, "sh", dd, input?.mode === "run" ? "program.wasm" : "",
+          ...args, "--bind", work, "/work",
+          ...(input ? ["--ro-bind", join(dir, "main.jai"), guestSource] : []),
+          "--chdir", "/work", "--remount-ro", "/", "--", "/tool/bin/jai", ...command,
+        ], config.timeoutMs, signal, group);
       } finally {
         await group?.dispose();
       }
@@ -290,7 +321,7 @@ async function readWasm(path: string) {
   }
 }
 
-async function runJob(box: ReturnType<typeof sandbox>, dir: string, input: CompileInput, timeoutMs: number,
+async function runJob(box: ReturnType<typeof sandbox>, dir: string, input: CompileInput,
   signal?: AbortSignal): Promise<JobOutcome> {
   await Bun.write(join(dir, "main.jai"), input.source);
   const run = input.mode === "run";
@@ -304,8 +335,7 @@ async function runJob(box: ReturnType<typeof sandbox>, dir: string, input: Compi
        "--diagnostics-jsonl-v1", ...(run && input.opt === "release" ? ["-release"] : []),
        ...(run ? ["-no_debug_info", "--timings", "-o", "program.wasm"] : ["--timings"])];
   const started = performance.now();
-  const output = await box.invoke(["--bind", dir, "/work", "--chdir", "/work", "--remount-ro", "/", "--",
-    "/tool/bin/jai", ...build], timeoutMs, signal);
+  const output = await box.invoke(dir, build, input, signal);
   const compileMs = performance.now() - started;
   if (output.kind !== "exited") return output;
   if (output.stderr.startsWith("bwrap:") || output.stderr.startsWith("prlimit:") ||
@@ -368,8 +398,11 @@ function settledJob(outcome: JobOutcome, input: CompileInput, elapsedMs: number,
 }
 
 export async function compilerVersion(config: CompilerConfig) {
-  const box = sandbox(config);
-  const version = await box.invoke(["--remount-ro", "/", "--", "/tool/bin/jai", "--version"], config.timeoutMs);
+  return versionOf(sandbox(config));
+}
+
+async function versionOf(box: ReturnType<typeof sandbox>) {
+  const version = await box.scratch(dir => box.invoke(dir, ["--version"]));
   if (version.kind === "failed") throw new Error("RJAI sandbox startup failed", { cause: version.cause });
   if (version.kind !== "exited") throw new Error(`RJAI sandbox startup failed: ${version.kind}`);
   const compilerVersion = version.stdout.toString().trim();
@@ -384,34 +417,21 @@ export async function compileOnce(config: CompilerConfig, input: CompileInput, s
   return launch(config)(input, signal);
 }
 
-function launch(config: CompilerConfig) {
-  const box = sandbox(config);
-  const scratchRoot = resolve(config.scratchRoot ?? tmpdir());
+function launch(config: CompilerConfig, box = sandbox(config)) {
   return async function compile(input: CompileInput, signal?: AbortSignal): Promise<Job> {
     const started = performance.now();
-    let dir: string | undefined;
     let outcome: JobOutcome;
     try {
-      if (signal?.aborted) {
-        outcome = { kind: "cancelled" };
-      } else {
-        dir = await mkdtemp(join(scratchRoot, "jai-playground-"));
-        outcome = await runJob(box, dir, input, config.timeoutMs, signal);
-      }
+      outcome = signal?.aborted ? { kind: "cancelled" }
+        : await box.scratch(dir => runJob(box, dir, input, signal));
     } catch (cause) {
       outcome = { kind: "failed", cause };
-    } finally {
-      try {
-        if (dir) await rm(dir, { recursive: true, force: true });
-      } catch (cause) {
-        // A secondary cleanup failure must not replace the compiler verdict.
-        console.error("Playground scratch cleanup failed:", dir, cause);
-      }
     }
     return settledJob(outcome, input, performance.now() - started, config.timeoutMs);
   };
 }
 
-export async function makeCompiler(config: CompilerConfig) {
-  return { compilerVersion: await compilerVersion(config), compile: launch(config) };
+export async function makeCompiler(config: CompilerConfig, trusted?: "trusted-site-examples") {
+  const box = sandbox(config, trusted);
+  return { compilerVersion: await versionOf(box), compile: launch(config, box) };
 }

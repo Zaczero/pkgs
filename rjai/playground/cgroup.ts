@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 // never silently pick another unit or fall back to an unbounded launch.
 export function delegate() {
   const path = readFileSync("/proc/self/cgroup", "utf8").match(/^0::(\/.*)$/m)?.[1];
-  if (!path?.endsWith("/api")) throw new Error("PLAYGROUND_CGROUP requires DelegateSubgroup=api");
+  if (!path?.endsWith("/api")) throw new Error("Direct compilation requires DelegateSubgroup=api");
   const root = join("/sys/fs/cgroup", dirname(path));
   writeFileSync(join(root, "cgroup.subtree_control"), "+cpu +memory +pids");
   return root;

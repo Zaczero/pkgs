@@ -36,7 +36,7 @@ const wallMs = Number(process.env.PLAYGROUND_TIMEOUT_MS);
 if (!Number.isSafeInteger(wallMs) || wallMs < 8000 || wallMs > 120000) throw new Error("Invalid slot budget");
 const config = {
   jaiBin: root + "/bin/jai", modulesDir: root + "/modules", systemLibs: root + "/system-libs",
-  timeoutMs: wallMs - 5000, ctfeTimeoutMs: wallMs - 7000, scratchRoot: "/tmp", cgroup: true,
+  timeoutMs: wallMs - 5000, ctfeTimeoutMs: wallMs - 7000, scratchRoot: "/tmp",
 };
 if (request === null) send({ compilerVersion: await compilerVersion(config) });
 else {

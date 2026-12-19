@@ -11,6 +11,14 @@ test("queue defaults admit only batches that can start before expiry", () => {
   expect(readConfig({}).maxQueue).toBe(4);
 });
 
+test("a public socket cannot disable job accounting or default to an unaccounted compiler", async () => {
+  const env = { PLAYGROUND_SOCKET: "/run/playground.sock" };
+  expect(() => readConfig({ ...env, PLAYGROUND_CGROUP: "0" })).toThrow("PLAYGROUND_CGROUP");
+  if (!/^0::\/.*\/api$/m.test(await Bun.file("/proc/self/cgroup").text())) {
+    await expect(startCompiler(readConfig(env))).rejects.toThrow("DelegateSubgroup=api");
+  }
+});
+
 test("a missing slot pool never falls back to local compilation", async () => {
   expect(() => readConfig({ PLAYGROUND_SLOTS: "" })).toThrow("PLAYGROUND_SLOTS");
   await expect(startCompiler(readConfig({ PLAYGROUND_SLOTS: "/does-not-exist" }))).rejects.toThrow();

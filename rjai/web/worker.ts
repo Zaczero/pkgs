@@ -1,4 +1,5 @@
 /** One guest per Worker. The page enforces wall time even during synchronous main. */
+import type { Program } from "../playground/runtime/artifact.ts";
 import { OutputLimitError, runJaiWasm64, UnsupportedImport } from "../playground/runtime/memory64.ts";
 
 import { ScreenFull, Terminal, type Run } from "../playground/runtime/terminal.ts";
@@ -7,7 +8,7 @@ import { noteSender, type Note } from "./audio.ts";
 export type Update = { runs: Run[] } | Note | { status: string; detail?: string; runMs?: number };
 const maxOutputBytes = 1024 * 1024;
 
-self.onmessage = async ({ data }: MessageEvent<Uint8Array<ArrayBuffer>>) => {
+self.onmessage = async ({ data }: MessageEvent<Program>) => {
   const send = (update: Update) => self.postMessage(update);
   const screen = new Terminal();
   // Private to this Worker. No cross-origin isolation or sharing with the page.

@@ -2,8 +2,16 @@
 
 // Header followed by one memory (limits flag 0x04 = i64, zero initial pages).
 const probe = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 0);
+export function wasmUnavailable(): string | undefined {
+  try {
+    if (globalThis.WebAssembly?.validate(probe)) return;
+    if (globalThis.WebAssembly?.validate(probe.subarray(0, 8))) return "This browser lacks WebAssembly Memory64 support.";
+  } catch { /* Browser policy may deny the probe itself. */ }
+  return "WebAssembly is disabled or unavailable in this browser.";
+}
+
 export function supportsMemory64(): boolean {
-  return typeof WebAssembly !== "undefined" && WebAssembly.validate(probe);
+  return !wasmUnavailable();
 }
 
 export interface RunOptions {
@@ -29,7 +37,7 @@ export interface RunResult {
 }
 
 export class OutputLimitError extends RangeError {}
-export class UnsupportedImport extends WebAssembly.LinkError {}
+export class UnsupportedImport extends (globalThis.WebAssembly?.LinkError ?? Error) {}
 
 class GuestExit {
   readonly status: number;
@@ -107,7 +115,8 @@ export async function prepareJaiBuild(source: string, opt: "debug" | "release", 
  * `main` runs synchronously; use a dedicated Worker to bound untrusted runs.
  */
 export async function runJaiWasm64(wasm: Uint8Array | WebAssembly.Module, options: RunOptions = {}): Promise<RunResult> {
-  if (!supportsMemory64()) throw new Error("This WebAssembly engine does not support Memory64");
+  const issue = wasmUnavailable();
+  if (issue) throw new Error(issue);
   const started = performance.now();
   let remaining = options.maxOutputBytes ?? Infinity;
   const stdout = output(options.onStdout);

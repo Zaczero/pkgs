@@ -5,7 +5,7 @@ import { examples } from "../playground/examples.ts";
 import { expectedStdout } from "../playground/tests/fixtures.ts";
 import { prebuild, type Entry } from "./prebuild.ts";
 import { highlight, lineNumbers } from "./highlight.ts";
-import { render, validate, version } from "./release.ts";
+import { render, validate, version, type Releases } from "./release.ts";
 import { releaseFixture } from "./release.fixture.ts";
 import { browserReporting } from "./reporting.ts";
 
@@ -19,6 +19,8 @@ function playground(html: string, entries: Entry[]) {
   });
   const fields: Record<string, string> = {
     options: entries.map(({ id, title }) => `<option value="${escape(id)}">${escape(title)}</option>`).join(""),
+    // Recorded timings and example URLs belong to the document, not the reusable JS bundle.
+    examples: escape(JSON.stringify(entries)),
     notices: noticesPath,
     numbers: lineNumbers(example.source.split("\n").length),
     source: escape(example.source), paint, output: escape(preview),
@@ -43,7 +45,10 @@ export default defineConfig(async ({ command }): Promise<UserConfig> => {
   if (production && release.linux.version !== version) {
     throw Error(`Expected RJAI ${version} in release.json; got ${release.linux.version}`);
   }
-  const built = production ? await prebuild(release.linux) : undefined;
+  return siteConfig(release, production ? await prebuild(release.linux) : undefined);
+});
+
+export function siteConfig(release: Releases, built?: Awaited<ReturnType<typeof prebuild>>): UserConfig {
   const entries: Entry[] = built?.manifest ?? examples.map(({ id, title, source }) => ({ id, title, example: { source } }));
   // Inline just the opening example’s recorded output. Run still loads its Wasm on demand.
   entries[0].preview = expectedStdout[entries[0].id];
@@ -54,9 +59,8 @@ export default defineConfig(async ({ command }): Promise<UserConfig> => {
     // Never copy unversioned public files into that namespace.
     publicDir: false,
     define: {
-      __COMPILE_URL__: JSON.stringify(production ? compilerOrigin + compilePath : compilePath),
-      __EXAMPLES__: JSON.stringify(entries),
-      __REPORTING__: JSON.stringify(command === "build" ? browserReporting(process.env.VITE_SENTRY_DSN, version) : null),
+      __COMPILE_URL__: JSON.stringify(built ? compilerOrigin + compilePath : compilePath),
+      __REPORTING__: JSON.stringify(built ? browserReporting(process.env.VITE_SENTRY_DSN, version) : null),
     },
     plugins: [{
       name: "release",
@@ -65,10 +69,10 @@ export default defineConfig(async ({ command }): Promise<UserConfig> => {
         for (const file of built?.files ?? []) this.emitFile(file);
       },
       async generateBundle(_, bundle) {
-        this.emitFile({ type: "asset", fileName: "_headers", source: await Bun.file("public/_headers").bytes() });
+        this.emitFile({ type: "asset", fileName: "_headers", source: await Bun.file(new URL("./public/_headers", import.meta.url)).bytes() });
         this.emitFile({ type: "asset", fileName: noticesPath.slice(1), source: notices });
         // Vite injects runtime helpers even when no browser dependencies are imported.
-        const license = Bun.file("node_modules/vite/LICENSE.md");
+        const license = Bun.file(new URL("./node_modules/vite/LICENSE.md", import.meta.url));
         this.emitFile({ type: "asset", fileName: "vite-LICENSE.md", source: await license.bytes() });
         // Include notices for the SDK packages that survive tree shaking.
         const sdkPackages = new Set<string>();
@@ -81,7 +85,7 @@ export default defineConfig(async ({ command }): Promise<UserConfig> => {
         }
         if (sdkPackages.size) {
           const licenses = await Promise.all([...sdkPackages].sort().map(async name =>
-            `${name}\n\n${(await Bun.file(`node_modules/${name}/LICENSE`).text()).trimEnd()}\n`));
+            `${name}\n\n${(await Bun.file(new URL(`./node_modules/${name}/LICENSE`, import.meta.url)).text()).trimEnd()}\n`));
           this.emitFile({ type: "asset", fileName: "sentry-LICENSE.txt", source: licenses.join("\n-----\n\n") });
         }
       },
@@ -91,4 +95,4 @@ export default defineConfig(async ({ command }): Promise<UserConfig> => {
       proxy: { [noticesPath]: target, [compilePath]: { target, changeOrigin: true, headers: { Origin: target } } },
     },
   };
-});
+}

@@ -18,6 +18,7 @@ test("headless Chromium fetches, builds and executes every example using the sit
     "/browser.ts": await script("browser.ts"),
     "/wire.ts": await script("../wire.ts"),
     "/runtime/compile.ts": await script("../runtime/compile.ts"),
+    "/runtime/artifact.ts": await script("../runtime/artifact.ts"),
     "/runtime/memory64.ts": memory64,
     "/playground/runtime/memory64.ts": memory64,
     "/playground/runtime/terminal.ts": await script("../runtime/terminal.ts"),

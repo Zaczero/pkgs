@@ -31,7 +31,7 @@
       <noscript>Enable JavaScript for the playground.</noscript>
       <div id="bench">
         <div class="toolbar" inert>
-          <select id="examples" aria-label="Example" autocomplete="off">[[options]]</select>
+          <select id="examples" aria-label="Example" autocomplete="off" data-examples="[[examples]]">[[options]]</select>
           <div id="actions">
             <select id="opt" aria-label="Build mode"><option value="debug">Debug</option><option value="release">Release</option></select>
             <button id="run" title="Run WebAssembly in this browser (Ctrl+Enter)" aria-keyshortcuts="Control+Enter Meta+Enter">Run</button>
@@ -90,25 +90,25 @@
         {{linux}}
         <p>For native builds, install a C toolchain. LLVM and LLD are included.</p>
         <table aria-label="Linux packages">
-          <tr><th>Ubuntu, Debian</th><td><code><span class="keyword">apt</span> install <span class="arg">build-essential</span> zlib1g libstdc++6 <span class="arg">xz-utils</span></code></td></tr>
-          <tr><th>Fedora</th><td><code><span class="keyword">dnf</span> install gcc</code></td></tr>
-          <tr><th>Arch</th><td><code><span class="keyword">pacman</span> -S gcc</code></td></tr>
-          <tr><th>Void</th><td><code><span class="keyword">xbps-install</span> gcc xz</code></td></tr>
+          <tr><th scope="row">Ubuntu, Debian</th><td><code><span class="keyword">apt</span> install <span class="arg">build-essential</span> zlib1g libstdc++6 <span class="arg">xz-utils</span></code></td></tr>
+          <tr><th scope="row">Fedora</th><td><code><span class="keyword">dnf</span> install gcc</code></td></tr>
+          <tr><th scope="row">Arch</th><td><code><span class="keyword">pacman</span> -S gcc</code></td></tr>
+          <tr><th scope="row">Void</th><td><code><span class="keyword">xbps-install</span> gcc xz</code></td></tr>
         </table>
         <pre><span class="keyword">tar</span> -xf <span class="filename">{{linuxFile}}</span>
 <span class="keyword">export</span> PATH=<wbr><span class="string">"<span class="directive">$PWD</span>/{{tag}}/bin:<span class="directive">$PATH</span>"</span></pre>
         {{hello}}
-        <h2>Platforms</h2>
+        <h3>Platforms</h3>
         <p>Both downloads require glibc 2.35 or newer. The Linux x64 download requires <code>x86-64-v2</code>. The linker uses zlib and libstdc++ (<code>GLIBCXX_3.4.30</code>).</p>
         <table aria-label="Linux compiler targets">
-          <tr><th>Target</th><th>Flag</th><th>Ubuntu packages</th></tr>
+          <tr><th scope="col">Target</th><th scope="col">Flag</th><th scope="col">Ubuntu packages</th></tr>
           <tr><td>Linux x64</td><td><code>-target linux-x64</code></td><td><code>build-essential</code></td></tr>
           <tr><td>Linux ARM64</td><td><code>-target linux-arm64</code></td><td><code>build-essential</code></td></tr>
           <tr><td>x64 → ARM64</td><td><code>-target linux-arm64</code></td><td><code>gcc-aarch64-linux-gnu</code> <code>libc6-dev-arm64-cross</code></td></tr>
           <tr><td>Wasm64</td><td><code>-target wasm64</code></td><td><code>zlib1g libstdc++6</code></td></tr>
         </table>
         {{wasmNote}}
-        <h2>Build from source</h2>
+        <h3>Build from source</h3>
         <p>Use nightly Rust, a C toolchain and LLVM 20 or newer with LLD. On Ubuntu 26.04:</p>
         <pre><span class="keyword">apt</span> install <span class="arg">build-essential</span> <span class="arg">ca-certificates</span> git <span class="arg">lld-22</span> rustup
 {{build}}
@@ -119,16 +119,16 @@
         {{windows}}
         <p>Install LLVM 20 or newer with LLD. Native builds also need the MSVC build tools and Windows SDK.</p>
         <table aria-label="Windows packages">
-          <tr><th>WinGet</th><td><code><span class="keyword">winget</span> install -e LLVM.LLVM <span class="arg">-s winget</span>
+          <tr><th scope="row">WinGet</th><td><code><span class="keyword">winget</span> install -e LLVM.LLVM <span class="arg">-s winget</span>
 <span class="keyword">winget</span> install -e <span class="arg">vs2022-buildtools</span> <span class="arg">-s winget</span> <span class="arg">--override</span> <span class="string">"--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"</span></code></td></tr>
         </table>
         <p>Unpack RJAI in Developer PowerShell:</p>
         <pre><span class="keyword">Expand-Archive</span> <span class="arg">.\<span class="filename">{{windowsFile}}</span> .</span>
 <span class="directive">$env:Path</span> = <span class="string">"<span class="directive">$PWD</span>\{{tag}}\bin;<span class="directive">$env:Path</span>"</span></pre>
         {{hello}}
-        <h2>Platforms</h2>
+        <h3>Platforms</h3>
         <table aria-label="Windows compiler targets">
-          <tr><th>Target</th><th>Flag</th><th>Build requirements</th></tr>
+          <tr><th scope="col">Target</th><th scope="col">Flag</th><th scope="col">Build requirements</th></tr>
           <tr><td>Windows x64</td><td><code>-target windows-x64</code></td><td>MSVC and Windows SDK</td></tr>
           <tr><td>Windows ARM64</td><td><code>-target windows-arm64</code></td><td>ARM64 MSVC and Windows SDK</td></tr>
           <tr><td>x64 → ARM64</td><td><code>-target windows-arm64</code></td><td>ARM64 MSVC, Windows SDK and <a href="{{guide}}#cross-compiling-from-source">Jai runtime</a></td></tr>
@@ -136,7 +136,7 @@
           {{wasmDesktop}}
         </table>
         {{wasmNote}}
-        <h2>Build from source</h2>
+        <h3>Build from source</h3>
         <p>Install Git and nightly Rust for MSVC. Put <code>clang-cl</code> on <code>PATH</code>.</p>
         <pre>{{build}}
 <span class="keyword">.\target\release\jai.exe</span> run crates/jai_driver/<wbr>tests/hello.jai <span class="arg">-o target/hello.exe</span></pre>
@@ -146,15 +146,15 @@
         {{macos}}
         <p>Install LLVM 20 or newer with LLD. Native builds also need the Xcode Command Line Tools.</p>
         <table aria-label="macOS packages">
-          <tr><th>Apple Silicon</th><td><code><span class="keyword">brew</span> install lld</code></td></tr>
-          <tr><th>Intel Mac</th><td><code><span class="keyword">pixi</span> exec -s llvmdev -s lld <span class="arg">-- zsh</span></code></td></tr>
+          <tr><th scope="row">Apple Silicon</th><td><code><span class="keyword">brew</span> install lld</code></td></tr>
+          <tr><th scope="row">Intel Mac</th><td><code><span class="keyword">pixi</span> exec -s llvmdev -s lld <span class="arg">-- zsh</span></code></td></tr>
         </table>
         <pre><span class="keyword">tar</span> -xf <span class="arg filename">{{macosFile}}</span>
 <span class="keyword">export</span> PATH=<wbr><span class="string">"<span class="directive">$PWD</span>/{{tag}}/bin:<span class="directive">$PATH</span>"</span></pre>
         {{hello}}
-        <h2>Platforms</h2>
+        <h3>Platforms</h3>
         <table aria-label="macOS compiler targets">
-          <tr><th>Target</th><th>Flag</th><th>Build requirements</th></tr>
+          <tr><th scope="col">Target</th><th scope="col">Flag</th><th scope="col">Build requirements</th></tr>
           <tr><td>Apple Silicon</td><td><code>-target macos-arm64</code></td><td>macOS SDK</td></tr>
           <tr><td>Intel Mac</td><td><code>-target macos-x64</code></td><td>macOS SDK</td></tr>
           <tr><td>Linux x64</td><td><code>-target linux-x64</code></td><td><a href="{{guide}}#cross-compiling-from-source">Linux sysroot and Jai runtime</a></td></tr>
@@ -162,7 +162,7 @@
         </table>
         <p>Cross-compiling between Intel and Apple Silicon requires the <a href="{{guide}}#cross-compiling-from-source">target’s Jai runtime</a>.</p>
         {{wasmNote}}
-        <h2>Build from source</h2>
+        <h3>Build from source</h3>
         <p>Install nightly Rust with rustup.</p>
         <pre>{{build}}
 <span class="keyword">target/release/jai</span> run crates/jai_driver/<wbr>tests/hello.jai <span class="arg">-o target/hello</span></pre>

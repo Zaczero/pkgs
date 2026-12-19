@@ -1,6 +1,7 @@
 /** Embedded playground: highlighted editor, compile requests and guest execution in a Worker. */
+import { readArtifact, type Program } from "../playground/runtime/artifact.ts";
 import { isAssemblyTarget } from "../playground/wire.ts";
-import { supportsMemory64 } from "../playground/runtime/memory64.ts";
+import { wasmUnavailable } from "../playground/runtime/memory64.ts";
 
 import type { startAudio } from "./audio.ts";
 import { selectPlatform } from "./platform.ts";
@@ -11,13 +12,12 @@ import { installEditing } from "./editor.ts";
 import { highlight, lineNumbers } from "./highlight.ts";
 import type { Update } from "./worker.ts";
 import type { Entry, Example } from "./prebuild.ts";
-import type { CompileInput, CompileResult } from "../playground/compile.ts";
+import type { BrowserResult } from "../playground/runtime/compile.ts";
+import type { CompileInput } from "../playground/compile.ts";
 
-declare const __EXAMPLES__: Entry[];
 declare const __COMPILE_URL__: string;
 declare const __REPORTING__: Parameters<typeof installReporting>[0];
 const reportFailure = installReporting(__REPORTING__, window);
-const examples = __EXAMPLES__;
 selectPlatform();
 
 const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -26,6 +26,7 @@ const editor = byId<HTMLTextAreaElement>("source");
 const numbers = byId("numbers");
 const paint = byId("paint").firstElementChild as HTMLElement;
 const picker = byId<HTMLSelectElement>("examples");
+const examples: Entry[] = JSON.parse(picker.dataset.examples!);
 const run = byId<HTMLButtonElement>("run");
 const viewOutput = byId<HTMLButtonElement>("view-output");
 const viewAsm = byId<HTMLButtonElement>("view-asm");
@@ -112,7 +113,7 @@ function appendTiming(list: Element, label: string, ms: number) {
 }
 
 // Keep each clock with its owner. Worker spans can overlap; none is a remainder.
-function showTimings(result: CompileResult, prebuilt: boolean, requestMs: number) {
+function showTimings(result: BrowserResult, prebuilt: boolean, requestMs: number) {
   const details = document.createElement("details");
   const summary = document.createElement("summary");
   summary.textContent = "Timings";
@@ -178,7 +179,7 @@ async function openAudio(signal: AbortSignal) {
   } catch { /* Missing audio must not prevent execution. */ }
 }
 
-function execute(wasm: Uint8Array<ArrayBuffer>, signal: AbortSignal, browserTimes: Element, play?: ReturnType<typeof startAudio>) {
+function execute(wasm: Program, signal: AbortSignal, browserTimes: Element, play?: ReturnType<typeof startAudio>) {
   const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
   const screen = document.createElement("span");
   screen.className = "screen";
@@ -220,7 +221,7 @@ function execute(wasm: Uint8Array<ArrayBuffer>, signal: AbortSignal, browserTime
       end(data.status, data.runMs);
     }
   };
-  worker.postMessage(wasm, [wasm.buffer]);
+  worker.postMessage(wasm, wasm instanceof Uint8Array ? [wasm.buffer] : []);
 }
 
 // Run already has a button. A failed background request should not require a dummy edit.
@@ -277,10 +278,10 @@ async function request(input: CompileInput, signal: AbortSignal) {
     const done = response.ok ? await readCompile(response, event => {
       if (!signal.aborted) status.textContent = event.state === "queued" ? `Queued · position ${event.position}` :
         input.mode === "check" ? "Checking…" : "Compiling…";
-    }, input) : { status: response.status, body: await response.json().catch(() => null),
+    }, input, true) : { status: response.status, body: await response.json().catch(() => null),
       retryAfter: Number(response.headers.get("Retry-After")) };
     if (signal.aborted) return;
-    if (done.status === 200) return done.body as CompileResult;
+    if (done.status === 200) return done.body as BrowserResult;
     if (done.status !== 429) return reject(done.status, done.body, response.headers);
     const seconds = Number.isSafeInteger(done.retryAfter) && done.retryAfter! > 0 ? done.retryAfter! : 2;
     busyUntil = Date.now() + seconds * 1000;
@@ -289,7 +290,7 @@ async function request(input: CompileInput, signal: AbortSignal) {
 }
 
 async function compile(mode: CompileInput["mode"]) {
-  if (editor.disabled || (editor.readOnly && mode !== "asm")) return;
+  if (editor.disabled || (issue && mode === "run")) return;
   cancel();
   const source = editor.value;
   const { example } = examples[picker.selectedIndex];
@@ -313,14 +314,25 @@ async function compile(mode: CompileInput["mode"]) {
     // Acquire audio on the Run gesture, never on a background check or an assembly request.
     const audio = mode === "run" && (!asset || example?.audio) ? openAudio(signal) : undefined;
     const started = performance.now();
-    let prebuilt: CompileResult | undefined;
+    let prebuilt: BrowserResult | undefined;
     if (asset) {
       const response = await fetch(asset.url, { signal });
       if (response.ok) {
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        if (signal.aborted) return;
-        if (bytes.length !== (asset.build.wasmBytes ?? asset.build.asmBytes)) throw Error("Incomplete example");
-        prebuilt = { ...asset.build, [mode === "run" ? "wasm" : "asm"]: bytes };
+        if (!response.body) throw Error("Missing example");
+        const reader = response.body.getReader();
+        try {
+          const first = new Uint8Array();
+          const length = mode === "run" ? asset.build.wasmBytes : asset.build.asmBytes;
+          if (length === undefined) throw Error("Missing example length");
+          prebuilt = mode === "run"
+            ? { ...asset.build, wasm: await readArtifact(reader, length, first, true) }
+            : { ...asset.build, asm: await readArtifact(reader, length, first, false) };
+        } catch (error) {
+          await reader.cancel().catch(() => undefined);
+          throw error;
+        } finally {
+          reader.releaseLock();
+        }
       } else {
         // A stale tab may outlive its static asset after a new deployment.
         await response.body?.cancel();
@@ -358,8 +370,10 @@ async function compile(mode: CompileInput["mode"]) {
     if (log) output.append("\n\nProgram\n");
     const play = await audio;
     if (!signal.aborted) execute(result.wasm, signal, browserTimes, play);
-  } catch {
-    if (!signal.aborted) unavailable("Request failed");
+  } catch (error) {
+    if (signal.aborted) return;
+    if (globalThis.WebAssembly?.CompileError && error instanceof WebAssembly.CompileError) return finish("Runtime error", error.message);
+    unavailable("Request failed");
   } finally {
     clearTimeout(timer);
   }
@@ -399,10 +413,10 @@ function refresh(delay = 0) {
   if (editor.disabled) return;
   cancel();
   if (listing.hidden) runProfile = undefined;
-  if (listing.hidden && (editor.readOnly || !drafts.has(picker.value))) {
+  if (listing.hidden && !drafts.has(picker.value)) {
     const preview = examples[picker.selectedIndex].preview;
     if (preview !== undefined) showRecording(preview);
-    else if (editor.readOnly) void recorded();
+    else if (issue) void recorded();
     else show("Ready");
     return;
   }
@@ -436,7 +450,7 @@ function changeView(assembly: boolean) {
 }
 
 function runProgram() {
-  if (editor.readOnly || editor.disabled || composing) return;
+  if (issue || editor.disabled || composing) return;
   changeView(false);
   void compile("run");
 }
@@ -474,7 +488,7 @@ async function selectExample() {
 }
 
 function showRecording(text: string) {
-  show(editor.readOnly ? "Recorded · Exit 0" : "Ready");
+  show(issue ? "Recorded · Exit 0" : "Ready");
   const screen = document.createElement("span");
   screen.className = "screen";
   screen.textContent = text;
@@ -612,10 +626,16 @@ editor.onkeydown = event => {
   }
 };
 // Enhance the rendered example in place. Don't clear it or enter the loading state.
-editor.readOnly = !supportsMemory64();
-if (editor.readOnly) {
+const issue = wasmUnavailable();
+editor.readOnly = false;
+if (issue) {
   run.hidden = true;
   status.textContent = "Recorded · Exit 0";
-  metrics.textContent = "Read-only · No Memory64";
+  const notice = document.createElement("p");
+  notice.id = "runtime-notice";
+  notice.setAttribute("role", "status");
+  byId("bench").before(notice);
+  notice.textContent = `Run unavailable: ${issue}`;
+  editor.setAttribute("aria-describedby", `editing ${notice.id}`);
 }
 byId("bench").querySelectorAll<HTMLElement>("[inert]").forEach(control => control.inert = false);

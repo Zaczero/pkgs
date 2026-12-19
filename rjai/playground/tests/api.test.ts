@@ -325,10 +325,10 @@ function expectResponse(response: Response, status: number, allowedOrigin: strin
 }
 
 const blocking = `libc :: #system_library "c";
-fopen :: (path: *u8, mode: *u8) -> *void #c_call #foreign libc;
-fclose :: (file: *void) -> s32 #c_call #foreign libc;
+open :: (path: *u8, flags: s32) -> s32 #c_call #foreign libc;
+flock :: (fd: s32, operation: s32) -> s32 #c_call #foreign libc;
 sleep :: (seconds: u32) -> u32 #foreign libc;
-#run { fclose(fopen("started", "w")); sleep(20); }
+#run { flock(open("main.jai", 0), 1); sleep(20); }
 main :: () {}
 `;
 
@@ -342,28 +342,29 @@ async function waitFor<T>(observe: () => Promise<T | undefined>): Promise<T> {
   }
 }
 
+// Observe the shared lock taken by #run without a writable host directory.
+async function started(dir: string) {
+  const source = join(dir, "main.jai");
+  if (!await Bun.file(source).exists()) return false;
+  return Bun.spawnSync(["flock", "-n", "-E", "42", source, "true"]).exitCode === 42;
+}
+
 function admitted(root: string) {
   return waitFor(async () => {
     const [job] = await readdir(root);
-    return job && await Bun.file(join(root, job, "started")).exists() ? job : undefined;
+    return job && await started(join(root, job)) ? job : undefined;
   });
 }
 
-test("job accounting is opt-in and rejects invalid settings", () => {
-  expect(readConfig({}).cgroup).toBe(false);
-  expect(readConfig({ PLAYGROUND_CGROUP: "1" }).cgroup).toBe(true);
-  expect(() => readConfig({ PLAYGROUND_CGROUP: "true" })).toThrow("PLAYGROUND_CGROUP");
-});
-
-test("delegation is required when configured; jobs have independent limits and cleanup", async () => {
+test("direct socket jobs require delegation and have independent limits and cleanup", async () => {
+  const socket = join(jobRoot, "api.sock");
+  const config = readConfig({ ...process.env, PORT: undefined, PLAYGROUND_SLOTS: undefined,
+    PLAYGROUND_SOCKET: socket, PLAYGROUND_CGROUP: undefined, TMPDIR: jobRoot });
   const path = (await readFile("/proc/self/cgroup", "utf8")).match(/^0::(\/.*)$/m)?.[1];
-  if (!path?.endsWith("/api")) {
-    await expect(makeCompiler({ ...readConfig(), cgroup: true })).rejects.toThrow("DelegateSubgroup=api");
-    return;
-  }
+  if (!path?.endsWith("/api")) throw new Error("Direct compiler tests require DelegateSubgroup=api");
   const root = join("/sys/fs/cgroup", dirname(path));
   const groups = async () => (await readdir(root)).filter(name => name.startsWith("compiler-"));
-  const compiler = await makeCompiler({ ...readConfig(), cgroup: true, scratchRoot: jobRoot });
+  const compiler = await startCompiler(config);
   const controller = new AbortController();
   const jobs = (["check", "run"] as const).map(mode => compiler.compile({
     source: blocking, mode, opt: "debug",
@@ -372,7 +373,7 @@ test("delegation is required when configured; jobs have independent limits and c
     await waitFor(async () => {
       const dirs = await readdir(jobRoot);
       if (dirs.length !== 2) return;
-      for (const dir of dirs) if (!await Bun.file(join(jobRoot, dir, "started")).exists()) return;
+      for (const dir of dirs) if (!await started(join(jobRoot, dir))) return;
       return true;
     });
     const running = await groups();
@@ -668,6 +669,18 @@ core_limit_fixed :: () -> bool {
 // AF_UNIX sockets need no network connectivity: the syscall filter is required.
 #assert #run socket(1, 1, 0) == -1;
 main :: () {}`, "check", "debug");
+});
+
+test("the compiler work directory has a per-job tmpfs capacity", async () => {
+  await compile(`libc :: #system_library "c";
+statfs :: (path: *u8, info: *u64) -> s32 #c_call #foreign libc;
+work_capacity :: () -> bool {
+    info: [15] u64; // Linux x86-64 statfs: type, block size, block count
+    if statfs("/work", *info[0]) != 0 return false;
+    return info[0] == 0x01021994 && info[1] * info[2] == 128 * 1024 * 1024;
+}
+#assert #run work_capacity();
+main :: () {}`, "run", "debug");
 });
 
 test("oversize address-space and file requests fail without consuming the resources", async () => {

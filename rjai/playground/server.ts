@@ -50,6 +50,8 @@ function permitMs({ slots, timeoutMs }: Pick<ServerConfig, "slots" | "timeoutMs"
 /** Use PLAYGROUND_SOCKET and an exact PLAYGROUND_CORS_ORIGIN behind the public
  * proxy. Expose only compile and notices there; query /api/health directly on
  * the socket with no headers. Without the socket, listen on loopback for dev.
+ * Without slots both listeners need delegated cpu, memory and pids controllers
+ * (e.g. systemd-run --user -p Delegate=yes -p DelegateSubgroup=api).
  */
 export function readConfig(env = process.env): ServerConfig {
   const jaiBin = resolve(env.JAI_BIN ?? Bun.which("jai") ?? resolve(import.meta.dir, "../bin/jai"));
@@ -66,6 +68,9 @@ export function readConfig(env = process.env): ServerConfig {
     throw new Error("PLAYGROUND_REPORT_SOCKET requires an absolute Unix socket path (at most 107 bytes)");
   }
   const slots = env.PLAYGROUND_SLOTS;
+  if (env.PLAYGROUND_CGROUP !== undefined && env.PLAYGROUND_CGROUP !== "1") {
+    throw new Error("PLAYGROUND_CGROUP cannot disable per-job accounting");
+  }
   if (slots !== undefined && !isAbsolute(slots)) throw new Error("PLAYGROUND_SLOTS must be absolute");
   if (socket !== undefined && (!isAbsolute(socket) || env.PORT !== undefined || Buffer.byteLength(socket) > 107)) {
     throw new Error("PLAYGROUND_SOCKET requires an absolute Unix socket path (at most 107 bytes) and no PORT");
@@ -91,7 +96,6 @@ export function readConfig(env = process.env): ServerConfig {
     modulesDir: resolve(env.JAI_MODULES_DIR ?? resolve(dirname(jaiBin), "../modules")),
     systemLibs: env.PLAYGROUND_SYSTEM_LIBS,
     scratchRoot: env.TMPDIR || undefined,
-    cgroup: integer(env, "PLAYGROUND_CGROUP", 0, 0, 1) === 1,
     port: integer(env, "PORT", 3000, 0, 65535),
     maxSourceBytes: integer(env, "PLAYGROUND_MAX_SOURCE_BYTES", 64 * 1024, 1, 1024 * 1024),
     timeoutMs,

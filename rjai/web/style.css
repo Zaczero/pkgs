@@ -10,7 +10,7 @@
   background: #faf8ef;
 }
 body { margin: auto; max-width: 54rem; padding: 1.25rem 5% 3rem; overflow-wrap: anywhere }
-nav, footer, h1, h2, .toolbar, #actions, .result {
+nav, footer, h1, h2, h3, .toolbar, #actions, .result {
   display: flex;
   align-items: center;
   gap: .6rem;
@@ -18,7 +18,7 @@ nav, footer, h1, h2, .toolbar, #actions, .result {
 }
 nav, footer { font: .9rem/1.6 var(--mono); border-bottom: 3px double; padding-bottom: .5rem }
 footer { margin-top: 2rem; border: 0; border-top: 3px double; padding-top: .5rem; font-size: .8rem }
-nav a { margin-left: auto }
+nav a, footer a { margin-left: auto }
 a { color: var(--green); text-underline-offset: .18em }
 a:hover { color: var(--rust) }
 h1 { margin: 2rem 0 1.25rem; gap: 1.5rem; color: var(--green); font: bold 1.4rem/1.25 var(--mono); letter-spacing: -.04em }
@@ -41,8 +41,8 @@ p strong { font: bold .94em var(--mono); color: var(--rust) }
 #download:has([value=linux]:checked) [data-host]:not([data-host=linux]),
 #download:has([value=windows]:checked) [data-host]:not([data-host=windows]),
 #download:has([value=macos]:checked) [data-host]:not([data-host=macos]) { display: none }
-.release-info { font: .85rem/1.55 var(--mono); color: #536359 }
-.release { container-type: inline-size; margin: .9rem 0; font: .88rem/1.55 var(--mono); border: 1px solid var(--ink); background: #fffef9 }
+.release-info { margin-block: .55rem 1.05rem; max-width: none; text-align: right; font: .85rem/1.55 var(--mono); color: #536359 }
+.release { container-type: inline-size; margin-top: .9rem; font: .88rem/1.55 var(--mono); border: 1px solid var(--ink); background: #fffef9 }
 .release .toolbar { display: grid; grid-template-columns: 1fr auto; gap: .8rem 1.5rem; border: 0; background: none; padding-block: .85rem }
 .fetch { display: flex; justify-self: start; box-sizing: border-box; max-width: 100%; align-items: center; gap: .6rem; padding: .55rem 1.1rem; font-weight: bold; font-size: 1.15em; color: white; background: var(--green); text-decoration: none }
 .fetch:hover { color: white; background: var(--ink) }
@@ -71,8 +71,8 @@ th:last-child, td:last-child { padding-right: 0 }
 th + td code { white-space: pre-wrap; overflow-wrap: anywhere }
 tr > :first-child, td:nth-child(2):not(:last-child) { white-space: nowrap }
 th { font: bold .9em/1.75 var(--mono); color: var(--green) }
-h2 { margin: 1.8rem 0 .6rem; color: var(--green); text-transform: uppercase; font: bold 1.1rem/1.4 var(--mono); letter-spacing: .07em }
-h2::after { content: ""; flex: 1; border-top: 1px dashed var(--rule) }
+h2, h3 { margin: 1.8rem 0 .6rem; color: var(--green); text-transform: uppercase; font: bold 1.1rem/1.4 var(--mono); letter-spacing: .07em }
+h2::after, h3::after { content: ""; flex: 1; border-top: 1px dashed var(--rule) }
 [hidden] { display: none !important }
 #bench { font: .88rem/1.55 var(--mono); border: 1px solid var(--ink); background: #fffef9 }
 .toolbar { background: var(--wash); padding: .6rem .95rem; border-bottom: 1px solid var(--rule); justify-content: space-between }
@@ -255,7 +255,7 @@ textarea:focus-visible, pre:focus-visible { outline-offset: -3px }
   body { padding-top: .75rem }
   #actions, #examples { width: 100% }
   #actions > *, #examples { flex: auto; min-height: 2.6rem }
-  h2, .download-heading { margin-top: 1.2rem }
+  h2, h3, .download-heading { margin-top: 1.2rem }
   #bench { font-size: .94rem }
   #actions { gap: .35rem }
   #actions #run { flex: 1 1 5rem }

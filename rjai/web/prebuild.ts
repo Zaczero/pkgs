@@ -40,7 +40,7 @@ export async function prebuild(release: Release) {
   if (await generateNotices(config.modulesDir, process.cwd()) !== notices) {
     throw Error("Stale Playground notices: regenerate with bun ../playground/generate-notices.ts /path/to/sdk/modules");
   }
-  const compiler = await makeCompiler(config);
+  const compiler = await makeCompiler(config, "trusted-site-examples");
   if (compiler.compilerVersion.split(",")[0] !== `RJAI ${release.version}`) {
     throw Error(`Expected RJAI ${release.version} from release.json; got ${compiler.compilerVersion}`);
   }
