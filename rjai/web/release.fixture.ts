@@ -1,6 +1,5 @@
 /** Complete download metadata for local preview and tests, never a deployment input. */
-import { archiveName, hosts, repository } from "./github.ts";
-import type { Releases } from "./release.ts";
+import { archiveName, hosts, repository, type Releases } from "./release.ts";
 
 const version = "0.0.0";
 export const releaseFixture = Object.fromEntries(hosts.map((host, i) => [host, {

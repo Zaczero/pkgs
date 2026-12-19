@@ -31,13 +31,12 @@ function playground(html: string, entries: Entry[]) {
 
 // Development only. The local API accepts this origin without a CORS setting.
 const target = process.env.LOCAL_API ?? "http://127.0.0.1:3000";
-export default defineConfig(async ({ command, mode }): Promise<UserConfig> => {
-  // Bundle the live-API site for CI, never into Wrangler's deployment directory.
-  const check = command === "build" && mode === "ci";
-  const production = command === "build" && !check;
-  const records = check ? releaseFixture : await Bun.file("release.json").json();
-  const release = command === "serve" && records && typeof records === "object" &&
-    !Array.isArray(records) && !Object.keys(records).length ? releaseFixture : records;
+export default defineConfig(async ({ command }): Promise<UserConfig> => {
+  const production = command === "build";
+  const metadata = Bun.file("release.json");
+  const hasMetadata = await metadata.exists();
+  if (production && !hasMetadata) throw Error("Missing release.json: supply verified release metadata before building the site");
+  const release = hasMetadata ? await metadata.json() : releaseFixture;
   validate(release);
   if (production && release.linux.version !== version) {
     throw Error(`Expected RJAI ${version} in release.json; got ${release.linux.version}`);
@@ -84,7 +83,7 @@ export default defineConfig(async ({ command, mode }): Promise<UserConfig> => {
         }
       },
     }],
-    build: { outDir: check ? "dist-ci" : "dist", modulePreload: false, assetsInlineLimit: 0 },
+    build: { modulePreload: false, assetsInlineLimit: 0 },
     server: {
       proxy: { [noticesPath]: target, "/api/": { target, changeOrigin: true, headers: { Origin: target } } },
     },

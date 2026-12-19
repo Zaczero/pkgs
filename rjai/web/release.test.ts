@@ -4,7 +4,7 @@ import keywords from "../crates/jai_parse/src/keywords.json" with { type: "json"
 import { tokens } from "./highlight.ts";
 import { artifactPath, buildExamples } from "./prebuild.ts";
 import { platform } from "./platform.ts";
-import { render } from "./release.ts";
+import { render, type Releases } from "./release.ts";
 import { releaseFixture } from "./release.fixture.ts";
 
 const html = await Bun.file(`${import.meta.dir}/index.html`).text();
@@ -92,52 +92,28 @@ test("each install guide separates shell setup, Jai source and run commands", ()
 
 test("the renderer needs all six archives and uses the same guides with a local fixture", () => {
   expect(() => render(html, {})).toThrow("linux");
-  expect(() => render(html, staged)).toThrow("linux-arm64");
+  for (const host of Object.keys(releases) as (keyof Releases)[]) {
+    const incomplete: Partial<Releases> = { ...releases };
+    delete incomplete[host];
+    expect(() => render(html, incomplete)).toThrow(`Missing ${host} release`);
+  }
   const preview = render(html, releaseFixture);
   expect(preview.match(/class="fetch" href=/g)).toHaveLength(6);
   expect(preview.match(/class="[^"]*filename">rjai-0\.0\.0/g)).toHaveLength(3);
 });
 
 test("reject inconsistent or malformed publication data", () => {
-  for (const change of [{ url: "http://example.org/rjai-1.0.0.tar.xz" }, { url: "https://example.org/rjai-0.1.0.tar.xz" },
-    { url: "https://example.org/rjai-1.0.0.tar.xz" }, { url: base + ".tar.gz" },
+  for (const change of [{ url: "http://example.org/rjai-1.0.0.tar.xz" }, { url: base + ".tar.gz" },
     { date: "2026-02-29" }, { sha256: "abc" }, { bytes: -1 }, { commit: "main" }]) {
     expect(() => render(html, { ...releases, linux: { ...release, ...change } })).toThrow();
   }
-  expect(() => render(html, { linux: release, "macos-x64": macosRelease })).toThrow("windows");
-  const { "macos-x64": _, ...withoutIntel } = releases;
-  expect(() => render(html, withoutIntel)).toThrow("macos-x64");
-});
-
-test("the release command checks archive layout and hashes the actual tarball", async () => {
-  const { mkdtemp, mkdir, rm } = await import("node:fs/promises");
-  const { tmpdir } = await import("node:os");
-  const { inspect } = await import("./release.ts");
-  const scratch = await mkdtemp(`${tmpdir()}/rjai-release-`);
-  try {
-    const root = `rjai-${release.version}`;
-    await mkdir(`${scratch}/${root}/bin`, { recursive: true });
-    const elf = Buffer.alloc(64);
-    elf.set([0x7f, 69, 76, 70, 2, 1, 1]);
-    elf.writeUInt16LE(3, 16);
-    elf.writeUInt16LE(62, 18);
-    elf.writeUInt32LE(1, 20);
-    elf.writeUInt16LE(64, 52);
-    await Bun.write(`${scratch}/${root}/bin/jai`, elf);
-    const archive = `${scratch}/${root}.tar.xz`;
-    expect(Bun.spawnSync(["tar", "-cJf", archive, "-C", scratch, root]).success).toBeTrue();
-    const record = await inspect(archive, release.url, release.commit, release.date);
-    const bytes = await Bun.file(archive).arrayBuffer();
-    expect(record.bytes).toBe(bytes.byteLength);
-    expect(record.sha256).toBe(Buffer.from(await crypto.subtle.digest("SHA-256", bytes)).toString("hex"));
-    const other = `${scratch}/rjai-2.0.0.tar.xz`;
-    await Bun.write(other, bytes);
-    await expect(inspect(other, release.url, release.commit, release.date)).rejects.toThrow("distribution");
-    expect(Bun.spawnSync(["tar", "-cf", archive, "-C", scratch, root]).success).toBeTrue();
-    await expect(inspect(archive, release.url, release.commit, release.date)).rejects.toThrow("distribution");
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
+  for (const change of [{ url: release.url }, { version: "0.1.0", url: windowsRelease.url.replaceAll("1.0.0", "0.1.0") },
+    { date: "2026-01-01" }, { commit: "c".repeat(40) }]) {
+    expect(() => render(html, { ...releases, windows: { ...windowsRelease, ...change } })).toThrow();
   }
+  expect(() => render(html, { ...releases, "macos-arm64": macosRelease })).toThrow();
+  const unknownHost = { ...releases, win: windowsRelease };
+  expect(() => render(html, unknownHost)).toThrow("Unknown release host: win");
 });
 
 test("the editor classifies Jai tokens, nested comments and here-strings", () => {

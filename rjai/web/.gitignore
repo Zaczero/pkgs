@@ -1,6 +1,4 @@
 /node_modules/
 /dist/
-/dist-ci/
-/.wrangler/
-/.dev.vars*
+/release.json
 /.env*

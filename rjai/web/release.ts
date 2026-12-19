@@ -1,7 +1,44 @@
-/** The release record is public. Validate before writing it and before rendering static HTML. */
-import { basename } from "node:path";
+/** Validate download metadata supplied to the static renderer; this module does not fetch releases. */
 import { readFileSync } from "node:fs";
-import { archiveName, archiveSize, checkAssetUrl, downloads, hosts, repository as repo, validDate, validVersion, type Host } from "./github.ts";
+
+export const repository = "https://github.com/Zaczero/pkgs";
+
+const downloads = {
+  linux: { platform: "Linux x64", suffix: ".tar.xz" },
+  windows: { platform: "Windows x64", suffix: "-windows-x64.zip" },
+  "linux-arm64": { platform: "Linux ARM64", suffix: "-linux-arm64.tar.xz" },
+  "windows-arm64": { platform: "Windows ARM64", suffix: "-windows-arm64.zip" },
+  "macos-arm64": { platform: "Apple Silicon", suffix: "-macos-arm64.tar.xz" },
+  "macos-x64": { platform: "Intel Mac", suffix: "-macos-x64.tar.xz" },
+};
+type Host = keyof typeof downloads;
+export const hosts = Object.keys(downloads) as Host[];
+
+export function archiveName(host: Host, version: string) {
+  return `rjai-${version}${downloads[host].suffix}`;
+}
+
+function archiveSize(bytes: number) {
+  return `${(bytes / 1048576).toFixed(1)} MiB`;
+}
+
+function checkAssetUrl(url: string, tag: string, name: string) {
+  if (url !== `${repository}/releases/download/${tag}/${name}`) {
+    throw Error(`Expected GitHub Release asset ${name} for ${tag}`);
+  }
+}
+
+function validDate(day: string) {
+  return typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day) &&
+    Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0, 10) === day;
+}
+
+// VERSION and standalone release tags use three canonical decimal u32s.
+function validVersion(text: unknown): text is string {
+  if (typeof text !== "string") return false;
+  const parts = text.split(".");
+  return parts.length === 3 && parts.every(n => /^(0|[1-9]\d*)$/.test(n) && Number(n) <= 0xffffffff);
+}
 
 export const version = readFileSync(new URL("../VERSION", import.meta.url), "utf8").trimEnd();
 if (!validVersion(version)) throw Error("Invalid RJAI VERSION");
@@ -46,8 +83,8 @@ export function validate(releases: Staging): asserts releases is Releases {
   }
 }
 
-const source = `${repo}/tree/HEAD/rjai`;
-const guide = `${repo}/blob/HEAD/rjai/BUILD.md`;
+const source = `${repository}/tree/HEAD/rjai`;
+const guide = `${repository}/blob/HEAD/rjai/BUILD.md`;
 
 function download(host: Host, release: Release) {
   const { platform } = downloads[host];
@@ -72,7 +109,7 @@ export function render(html: string, releases: Staging) {
   const release = releases.linux;
   const tag = `rjai-${release.version}`;
   const details = `<p class="release-info">
-    <a href="${repo}/releases/tag/${tag}">RJAI ${release.version} on GitHub</a> · <time datetime="${release.date}">${release.date}</time>
+    <a href="${repository}/releases/tag/${tag}">RJAI ${release.version} on GitHub</a> · <time datetime="${release.date}">${release.date}</time>
   </p>`;
   const pair = (primary: Host, secondary: Host) =>
     download(primary, releases[primary]) + download(secondary, releases[secondary]) + details;
@@ -107,83 +144,4 @@ main :: () {
     if (!Object.hasOwn(values, name)) throw Error(`Unknown placeholder {{${name}}}`);
     return values[name];
   });
-}
-
-// Drain the extractor so CRC and exit failures count, retaining just the fixed
-// headers. PE's second header may follow a variable-length DOS stub.
-async function matchesCompiler(host: Host, command: string[]) {
-  const child = Bun.spawn(command, { stdout: "pipe", stderr: "ignore", timeout: 60000 });
-  const header = Buffer.alloc(64);
-  const pe = Buffer.alloc(26);
-  let bytes = 0;
-  for await (const chunk of child.stdout) {
-    if (bytes < header.length) header.set(chunk.subarray(0, header.length - bytes), bytes);
-    if (host.startsWith("windows") && bytes + chunk.length >= header.length) {
-      const offset = header.readUInt32LE(60) - bytes;
-      if (offset < chunk.length && offset > -pe.length) {
-        pe.set(chunk.subarray(Math.max(0, offset), offset + pe.length), Math.max(0, -offset));
-      }
-    }
-    bytes += chunk.length;
-  }
-  if (await child.exited !== 0) return false;
-  const arm = host.endsWith("-arm64");
-  if (host.startsWith("windows")) {
-    const offset = header.readUInt32LE(60);
-    const optionalSize = pe.readUInt16LE(20);
-    // PE32+ executable, not a DLL. The fixed optional header is 112 bytes before data directories.
-    return header.readUInt16LE(0) === 0x5a4d && offset >= 64 && bytes >= offset + 24 + optionalSize &&
-      pe.readUInt32LE(0) === 0x4550 && pe.readUInt16LE(4) === (arm ? 0xaa64 : 0x8664) &&
-      (pe.readUInt16LE(22) & 0x2002) === 2 && optionalSize >= 112 && pe.readUInt16LE(24) === 0x20b;
-  }
-  if (host.startsWith("linux")) {
-    // ELF64 little-endian, ET_EXEC or ET_DYN (PIE).
-    return bytes >= 64 && header.readUInt32LE(0) === 0x464c457f && header[4] === 2 &&
-      header[5] === 1 && header[6] === 1 && [2, 3].includes(header.readUInt16LE(16)) &&
-      header.readUInt16LE(18) === (arm ? 183 : 62) && header.readUInt32LE(20) === 1 && header.readUInt16LE(52) === 64;
-  }
-  return bytes >= 32 && header.readUInt32LE(0) === 0xfeedfacf &&
-    header.readUInt32LE(4) === (arm ? 0x0100000c : 0x01000007) && header.readUInt32LE(12) === 2;
-}
-
-export async function fingerprint(archive: string) {
-  const hash = new Bun.CryptoHasher("sha256");
-  let bytes = 0;
-  for await (const chunk of Bun.file(archive).stream()) {
-    hash.update(chunk);
-    bytes += chunk.length;
-  }
-  return { bytes, sha256: hash.digest("hex") };
-}
-
-export async function inspect(archive: string, url: string, commit: string, date: string,
-    host: Host = "linux", expected?: Pick<Release, "bytes" | "sha256">): Promise<Release> {
-  checkHost(host);
-  const name = basename(archive);
-  const version = /^rjai-(\d+\.\d+\.\d+)/.exec(name)?.[1];
-  if (!version || name !== `rjai-${version}${downloads[host].suffix}`) throw Error(`Expected rjai-X.Y.Z${downloads[host].suffix}`);
-  const record = { version, date, url, commit, ...await fingerprint(archive) };
-  if (expected && (expected.bytes !== record.bytes || expected.sha256 !== record.sha256)) {
-    throw Error(`Size or digest mismatch: ${name}`);
-  }
-  const root = `rjai-${version}/`;
-  const windows = host.startsWith("windows");
-  const driver = root + (windows ? "bin/jai.exe" : "bin/jai");
-  const listing = Bun.spawnSync(windows ? ["unzip", "-Z1", archive] : ["tar", "-tJf", archive], { timeout: 60000 });
-  const files = listing.stdout.toString().trimEnd().split("\n");
-  if (!listing.success || files.filter(name => name === driver).length !== 1 || files.some(name =>
-      !name.startsWith(root) || name.includes("\\") || name.split("/").includes(".."))) {
-    throw Error(`Expected a distribution under ${root} containing ${driver}`);
-  }
-  const marker = root + "lib/jai/external-llvm";
-  if (!host.startsWith("linux") && !files.includes(marker)) {
-    throw Error(`Expected ${marker} for setup-free ${host} builds`);
-  }
-  const extract = windows ? ["unzip", "-p", archive, driver] : ["tar", "-xJOf", archive, driver];
-  if (!await matchesCompiler(host, extract) ||
-      (host.startsWith("macos") && !files.includes(`${root}modules/ImGui/${host}/libImGuiBridge.a`))) {
-    throw Error(`Expected ${host} compiler and native libraries`);
-  }
-  validateRecord(host, record);
-  return record;
 }
