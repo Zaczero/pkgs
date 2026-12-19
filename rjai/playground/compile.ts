@@ -94,6 +94,10 @@ type JobOutcome = ChildFailure | { kind: "compiler"; exit: number } |
 
 function sandbox(config: CompilerConfig, trusted?: "trusted-site-examples") {
   const root = trusted === "trusted-site-examples" ? undefined : delegate();
+  // The site builder masks parts of procfs. Its trusted launcher must keep
+  // the matching PID view; the inner compiler still unshares all namespaces.
+  const launcher = root ? ["--unshare-pid"] : [];
+  const proc = root ? ["--proc", "/proc"] : ["--bind", "/proc", "/proc"];
   const bwrap = Bun.which("bwrap");
   const prlimit = Bun.which("prlimit");
   const sh = Bun.which("sh");
@@ -162,8 +166,8 @@ function sandbox(config: CompilerConfig, trusted?: "trusted-site-examples") {
           fi`;
         const work = join(dir, "work");
         return await invoke([sh, "-c", enter, "sh", group?.procs ?? "", ...limits,
-          bwrap, "--unshare-user", "--unshare-pid", "--die-with-parent", "--ro-bind", "/", "/",
-          "--dev-bind", "/dev/null", "/dev/null", "--proc", "/proc", "--bind", dir, dir, "--chdir", dir,
+          bwrap, "--unshare-user", ...launcher, "--die-with-parent", "--ro-bind", "/", "/",
+          "--dev-bind", "/dev/null", "/dev/null", ...proc, "--bind", dir, dir, "--chdir", dir,
           "--size", String(128 * 1024 ** 2), "--tmpfs", work, "--",
           sh, "-c", build, "sh", dd, input?.mode === "run" ? "program.wasm" : "",
           ...args, "--bind", work, "/work",
