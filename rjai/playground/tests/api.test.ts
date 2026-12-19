@@ -511,44 +511,20 @@ test("rate limits refill continuously, charge atomically and retain outstanding 
   expect(many("extra", 5000)).toBe(0);
 });
 
-test("compile rate limits precede body validation and ignore untrusted identity headers", async () => {
-  for (const trusted of [true, false]) {
-    const api = await servePlayground({ ...readConfig(), port: 0, corsOrigin: origin,
-      clientHeader: trusted ? "X-Real-IP" : undefined, clientBurst: 1, globalBurst: 2, globalPerMinute: 6 });
-    const invalid = (identity: string) => fetch(new URL("/api/compile", api.url), {
-      method: "POST", headers: { Origin: origin, "X-Real-IP": identity, "Content-Type": "application/json" }, body: "{",
-    });
-    try {
-      expect((await invalid("A")).status).toBe(400);
-      const again = await invalid("A");
-      if (trusted) {
-        expectResponse(again, 429);
-        expect(again.headers.get("Retry-After")).toBe("5");
-        expect((await invalid("B")).status).toBe(400);
-      } else expect(again.status).toBe(400);
-      const busy = await invalid("C");
-      expectResponse(busy, 429);
-      expect(busy.headers.get("Access-Control-Expose-Headers")).toBe("Retry-After");
-      expect(busy.headers.get("Retry-After")).toBe("10");
-      expect(await busy.json()).toEqual({ error: "Compiler is busy" });
-    } finally {
-      await api.stop(true);
-    }
-  }
-});
-
 test("a bounded FIFO shares slots and removes disconnected waiters without starting jobs", async () => {
   const starts: string[] = [];
-  const api = await servePlayground({ ...localConfig(), port: 0, corsOrigin: origin, maxConcurrency: 1,
-    maxQueue: 2, clientHeader: "X-Real-IP", globalBurst: 20, scratchRoot: jobRoot }, async config => {
+  const dir = await mkdtemp(join(tmpdir(), "playground-queue-"));
+  const unix = join(dir, "api.sock");
+  const api = await servePlayground({ ...localConfig(), socket: unix, corsOrigin: origin, maxConcurrency: 1,
+    maxQueue: 2, globalBurst: 20, scratchRoot: jobRoot }, async config => {
     const compiler = await makeCompiler(config);
     return { ...compiler, compile(input, signal) {
       starts.push(input.source);
       return compiler.compile(input, signal);
     } };
-  });
-  const submit = (client: string, source: string, options?: { mode: "asm"; signal: AbortSignal }) => fetch(new URL("/api/compile", api.url), {
-    method: "POST", headers: { Origin: origin, "X-Real-IP": client, "Content-Type": "application/json" },
+  }).catch(async error => { await rm(dir, { recursive: true, force: true }); throw error; });
+  const submit = (client: number, source: string, options?: { mode: "asm"; signal: AbortSignal }) => fetch("http://localhost/api/compile", {
+    unix, method: "POST", headers: { Origin: origin, "X-Playground-Client": `192.0.2.${client}`, "Content-Type": "application/json" },
     body: JSON.stringify(options ? { source, mode: options.mode, target: "wasm64" } : { source }), signal: options?.signal,
   });
   const active = new AbortController();
@@ -561,17 +537,15 @@ test("a bounded FIFO shares slots and removes disconnected waiters without start
     return { progress, result };
   }
   try {
-    expectResponse(await post(api.url, { source: first }), 400);
-    expectResponse(await submit("A,B", first), 400);
-    const held = observe(await submit("A", blocking, { mode: "asm", signal: active.signal }));
+    const held = observe(await submit(1, blocking, { mode: "asm", signal: active.signal }));
     await admitted(jobRoot);
     await waitFor(async () => held.progress[0]);
     expect(held.progress).toEqual([{ state: "compiling" }]);
-    expectResponse(await submit("A", first), 429);
-    const dropped = observe(await submit("B", "never compiled", { mode: "asm", signal: queued.signal }));
-    expectResponse(await submit("B", first), 429);
-    const before = observe(await submit("C", first));
-    expectResponse(await submit("D", last), 429);
+    expectResponse(await submit(1, first), 429);
+    const dropped = observe(await submit(2, "never compiled", { mode: "asm", signal: queued.signal }));
+    expectResponse(await submit(2, first), 429);
+    const before = observe(await submit(3, first));
+    expectResponse(await submit(4, last), 429);
     await waitFor(async () => dropped.progress[0] && before.progress[0]);
     expect(dropped.progress).toEqual([{ state: "queued", position: 1 }]);
     expect(before.progress).toEqual([{ state: "queued", position: 2 }]);
@@ -579,7 +553,7 @@ test("a bounded FIFO shares slots and removes disconnected waiters without start
     await expect(dropped.result).rejects.toHaveProperty("name", "AbortError");
     await waitFor(async () => before.progress[1]);
     expect(before.progress[1]).toEqual({ state: "queued", position: 1 });
-    const after = observe(await submit("B", last));
+    const after = observe(await submit(2, last));
     await waitFor(async () => after.progress[0]);
     expect(after.progress).toEqual([{ state: "queued", position: 2 }]);
     active.abort();
@@ -593,6 +567,7 @@ test("a bounded FIFO shares slots and removes disconnected waiters without start
     expect(starts).toEqual([blocking, first, last]);
   } finally {
     await api.stop(true);
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
@@ -643,7 +618,7 @@ test("Unix listener reclaims a stale socket only, and has no implicit local orig
     const local = await fetch("http://localhost/api/health", { unix, headers: { Origin: "http://localhost:3000" } });
     expectResponse(local, 403, null);
     const response = await fetch("http://localhost/api/compile", {
-      unix, method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
+      unix, method: "POST", headers: { Origin: origin, "Content-Type": "application/json", "X-Playground-Client": "192.0.2.1" },
       body: JSON.stringify({ source: "main :: () {}" }),
     });
     expect(response.headers.get("Access-Control-Allow-Origin")).toBe(origin);
@@ -724,36 +699,6 @@ main :: () {}` });
   expectResponse(response, 200);
   expect(await completed(response, 500)).toMatchObject({ ok: false, stderr: "Compiler output exceeded its limit", limit: { kind: "bytes", max } });
   expect(await readdir(jobRoot)).toEqual([]);
-});
-
-test("the proxy credential protects every route before identity, rates or body validation", async () => {
-  const secretFile = join(jobRoot, "key");
-  const secret = crypto.randomUUID();
-  const config = readConfig({ ...process.env, PORT: "0", PLAYGROUND_SECRET_FILE: secretFile,
-    PLAYGROUND_CLIENT_HEADER: "X-Playground-Client", PLAYGROUND_GLOBAL_BURST: "1", PLAYGROUND_GLOBAL_PER_MINUTE: "1" });
-  let api: Awaited<ReturnType<typeof servePlayground>> | undefined;
-  try {
-    await Bun.write(secretFile, "short");
-    await expect(servePlayground(config)).rejects.toThrow("PLAYGROUND_SECRET_FILE");
-    await Bun.write(secretFile, ` ${secret}\n`);
-    api = await servePlayground(config);
-    await rm(secretFile);
-    const url = new URL("/api/compile", api.url);
-    for (const path of ["/api/health", "/api/examples", "/missing"]) {
-      expect((await fetch(new URL(path, api.url))).status).toBe(401);
-    }
-    for (const Authorization of ["", secret, `Bearer ${crypto.randomUUID()}`]) {
-      const response = await fetch(url, { method: "POST", headers: { Authorization }, body: "{" });
-      expect(response.status).toBe(401);
-      expect(await response.text()).toBe("");
-    }
-    const headers = { Authorization: `Bearer ${secret}`, "X-Playground-Client": "A", "Content-Type": "application/json" };
-    const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ source: "main :: () {}" }) });
-    expect(await completed(response)).toMatchObject({ ok: true });
-  } finally {
-    await api?.stop(true);
-    await rm(secretFile, { force: true });
-  }
 });
 
 test("reject unsupported, invalid, over-expanded and over-source-limit uploads before compiling", async () => {

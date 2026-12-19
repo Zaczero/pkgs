@@ -78,10 +78,9 @@ test("no source on unclassified failures, no report on ordinary errors or limits
 test.each(["check", "asm"])("classified %s failures attach only the bounded gateway input", async mode => {
   const check = mode === "check";
   const source = check ? "\0".repeat(65536) : "é".repeat(32769);
+  let responseTrace: string | null = null;
   const event = await captureReports(async path => {
-    const secret = "s".repeat(32);
-    await Bun.write(path + ".secret", secret);
-    const config = readConfig({ PLAYGROUND_REPORT_SOCKET: path, PORT: "0", PLAYGROUND_SECRET_FILE: path + ".secret",
+    const config = readConfig({ PLAYGROUND_REPORT_SOCKET: path, PORT: "0",
       PLAYGROUND_MAX_SOURCE_BYTES: "70000" });
     const api = await servePlayground(config, async () => ({
       compilerVersion: mode === "asm" ? "RJAI 1.2.3, built on 19 December 2026" : "RJAI 1.2.3",
@@ -93,10 +92,10 @@ test.each(["check", "asm"])("classified %s failures attach only the bounded gate
     }));
     try {
       const response = await fetch(new URL("/api/compile", api.url), {
-        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${secret}`,
-          "X-RJAI-Trace": check ? trace : trace.toUpperCase() },
+        method: "POST", headers: { "Content-Type": "application/json", "X-RJAI-Trace": trace },
         body: JSON.stringify(check ? { source } : { source, mode, target: "linux-arm64", opt: "release" }),
       });
+      responseTrace = response.headers.get("X-RJAI-Trace");
       const text = await response.text();
       expect(text).toContain('"status":500');
       expect(text).not.toContain('"failure"');
@@ -104,8 +103,10 @@ test.each(["check", "asm"])("classified %s failures attach only the bounded gate
       await api.stop(true);
     }
   });
+  expect(responseTrace).toMatch(/^[a-f0-9]{32}$/);
+  expect(responseTrace).not.toBe(trace);
   expect(event).toStrictEqual({ reason: "compiler", mode, active: 1, queued: 0, version: "1.2.3",
-    traceId: check ? trace : expect.stringMatching(/^[a-f0-9]{32}$/),
+    traceId: responseTrace,
     ...(check ? { source, opt: "debug", target: "wasm64" } : { opt: "release", target: "linux-arm64" }),
     queueMs: expect.any(Number), elapsedMs: expect.any(Number), rssMiB: expect.any(Number) });
 });

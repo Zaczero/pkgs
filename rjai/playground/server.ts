@@ -1,7 +1,7 @@
 /** Headless HTTP interface. This server does not serve a site or execute guest Wasm. */
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmod, lstat, readFile, unlink } from "node:fs/promises";
-import { createConnection } from "node:net";
+import { randomBytes } from "node:crypto";
+import { chmod, lstat, unlink } from "node:fs/promises";
+import { createConnection, isIP } from "node:net";
 import { Duplex } from "node:stream";
 import { constants, createBrotliCompress, createGzip, gunzipSync } from "node:zlib";
 import { dirname, isAbsolute, resolve } from "node:path";
@@ -15,7 +15,6 @@ interface ServerConfig extends CompilerConfig {
   port: number;
   socket?: string;
   slots?: string;
-  secretFile?: string;
   reportSocket?: string;
   globalPerMinute: number;
   globalBurst: number;
@@ -24,7 +23,6 @@ interface ServerConfig extends CompilerConfig {
   maxConcurrency: number;
   maxQueue: number;
   queueTimeoutMs: number;
-  clientHeader?: string;
   maxPerClient: number;
   maxSourceBytes: number;
   corsOrigin?: string;
@@ -42,24 +40,25 @@ function integer(env: NodeJS.ProcessEnv, name: string, fallback: number, min: nu
 
 const uploadMs = 5000;
 const drainMs = 5000;
+const compileHeaders = ["Content-Type", "Content-Encoding"];
 
 // A permit covers activation, execution, teardown and response delivery.
 function permitMs({ slots, timeoutMs }: Pick<ServerConfig, "slots" | "timeoutMs">) {
   return timeoutMs + (slots ? 2 * slotGraceMs : 0) + drainMs;
 }
 
+/** Use PLAYGROUND_SOCKET and an exact PLAYGROUND_CORS_ORIGIN behind the public
+ * proxy. Expose only compile and notices there; query /api/health directly on
+ * the socket with no headers. Without the socket, listen on loopback for dev.
+ */
 export function readConfig(env = process.env): ServerConfig {
   const jaiBin = resolve(env.JAI_BIN ?? Bun.which("jai") ?? resolve(import.meta.dir, "../bin/jai"));
   const corsOrigin = env.PLAYGROUND_CORS_ORIGIN || undefined;
-  if (corsOrigin && corsOrigin !== "*") {
-    const url = new URL(corsOrigin);
-    if (!/^https?:$/.test(url.protocol) || url.origin !== corsOrigin) {
-      throw new Error("PLAYGROUND_CORS_ORIGIN must be an HTTP(S) origin or *");
+  if (corsOrigin) {
+    const url = URL.parse(corsOrigin);
+    if (!url || !/^https?:$/.test(url.protocol) || url.origin !== corsOrigin) {
+      throw new Error("PLAYGROUND_CORS_ORIGIN must be an exact HTTP(S) origin");
     }
-  }
-  const clientHeader = env.PLAYGROUND_CLIENT_HEADER || undefined;
-  if (clientHeader && !/^[a-zA-Z0-9-]+$/.test(clientHeader)) {
-    throw new Error("PLAYGROUND_CLIENT_HEADER must be a header name");
   }
   const socket = env.PLAYGROUND_SOCKET;
   const reportSocket = env.PLAYGROUND_REPORT_SOCKET;
@@ -82,12 +81,10 @@ export function readConfig(env = process.env): ServerConfig {
     socket,
     reportSocket,
     slots,
-    secretFile: env.PLAYGROUND_SECRET_FILE,
     globalPerMinute: integer(env, "PLAYGROUND_GLOBAL_PER_MINUTE", 120, 1, 60_000),
     globalBurst: integer(env, "PLAYGROUND_GLOBAL_BURST", 8, 1, 1024),
     clientPerMinute: integer(env, "PLAYGROUND_CLIENT_PER_MINUTE", 12, 1, 60_000),
     clientBurst: integer(env, "PLAYGROUND_CLIENT_BURST", 3, 1, 1024),
-    clientHeader,
     maxQueue: integer(env, "PLAYGROUND_MAX_QUEUE", Math.min(64, batches * maxConcurrency), 0, 64),
     queueTimeoutMs,
     maxPerClient: integer(env, "PLAYGROUND_MAX_PER_CLIENT", 1, 1, 32),
@@ -164,7 +161,7 @@ function responseCoding(accept: string | null) {
 function codedStream(stream: ReadableStream<Uint8Array>, headers: Headers, coding: string) {
   headers.set("Content-Type", "application/vnd.rjai.compile");
   headers.set("Link", noticesLink);
-  headers.set("Access-Control-Expose-Headers", "Link");
+  headers.append("Access-Control-Expose-Headers", "Link");
   headers.set("Cache-Control", "no-store, no-transform");
   headers.append("Vary", "Accept-Encoding");
   if (coding === "identity") return stream;
@@ -425,18 +422,6 @@ async function clearStaleSocket(path: string) {
   await unlink(path);
 }
 
-function digest(value: string) {
-  return createHash("sha256").update(value).digest();
-}
-
-async function authorizationDigest(path: string) {
-  const secret = (await readFile(path, "utf8")).trim();
-  if (!/^[!-~]{32,}$/.test(secret)) {
-    throw new Error("PLAYGROUND_SECRET_FILE must contain at least 32 non-space printable ASCII characters");
-  }
-  return digest(`Bearer ${secret}`);
-}
-
 export function startCompiler(config: ServerConfig): Promise<Compiler> {
   return config.slots ? makeSlots(config.slots, config.maxConcurrency, config.timeoutMs) : makeCompiler(config);
 }
@@ -452,7 +437,6 @@ export async function servePlayground(config: ServerConfig, start = startCompile
 }
 
 async function listen(config: ServerConfig, start: typeof startCompiler, report: ReturnType<typeof failureReporter>) {
-  const expected = config.secretFile === undefined ? undefined : await authorizationDigest(config.secretFile);
   const compiler = await start(config);
   const version = /^RJAI ((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(compiler.compilerVersion.split(",", 1)[0])?.[1];
   if (compiler.unavailable) report("unavailable", { version });
@@ -473,35 +457,41 @@ async function listen(config: ServerConfig, start: typeof startCompiler, report:
     maxRequestBodySize: 2 * bodyLimit,
     development: false,
     async fetch(request, server) {
-      // Keep invalid traffic stateless: no identity lookup, token use or body reads.
-      if (expected && !timingSafeEqual(expected, digest(request.headers.get("Authorization") ?? ""))) {
-        return new Response(null, { status: 401, headers: { "Cache-Control": "no-store", "WWW-Authenticate": "Bearer" } });
-      }
-      const headers = new Headers({ "Cache-Control": "no-store" });
+      const headers = new Headers({ "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
       const origin = request.headers.get("Origin");
       // Make cross-site requests opt-in even if a browser can make one without
       // preflight. Compare against the actual listen port, not a mutable Host.
       const local = !config.socket &&
         (origin === `http://127.0.0.1:${server.port}` || origin === `http://localhost:${server.port}`);
-      const allowed = config.corsOrigin === "*" || (origin !== null && origin === config.corsOrigin);
+      const allowed = origin !== null && origin === config.corsOrigin;
       if (config.corsOrigin) headers.set("Vary", "Origin");
-      if (allowed && config.corsOrigin) headers.set("Access-Control-Allow-Origin", config.corsOrigin);
+      if (allowed) headers.set("Access-Control-Allow-Origin", origin);
       const json = (body: unknown, status = 200) => Response.json(body, { status, headers });
       const reject = (error: string, status: number) => json({ error }, status);
-      if (origin && !local && !allowed) return reject("Origin is not allowed", 403);
+      if (origin !== null && !local && !allowed) return reject("Origin is not allowed", 403);
 
-      // Only a credential-authenticated proxy can supply correlation IDs.
-      const trace = expected && request.headers.get("X-RJAI-Trace");
-      const context = { version, traceId: trace && /^[0-9a-f]{32}$/.test(trace) ? trace : undefined };
+      const context: FailureContext = { version };
       try {
         const { pathname } = new URL(request.url);
-        const methods = pathname === "/api/compile" ? "POST" :
+        const compiling = pathname === "/api/compile";
+        const methods = compiling ? "POST" :
           ["/api/health", "/api/examples", noticesPath].includes(pathname) ? "GET" : undefined;
         if (!methods) return reject("Not found", 404);
+        if (compiling) headers.set("Access-Control-Expose-Headers", "X-RJAI-Trace, Retry-After");
         if (request.method === "OPTIONS" && allowed) {
+          const names = request.headers.get("Access-Control-Request-Headers")?.split(",") ?? [];
+          const supported = compiling ? compileHeaders : [];
+          if (request.headers.get("Access-Control-Request-Method") !== methods ||
+              names.some(name => !supported.some(header => header.toLowerCase() === name.trim().toLowerCase()))) {
+            return reject("Preflight method or headers are not allowed", 403);
+          }
           headers.set("Access-Control-Allow-Methods", methods);
-          headers.set("Access-Control-Allow-Headers", "Content-Type, Content-Encoding");
+          if (compiling) headers.set("Access-Control-Allow-Headers", compileHeaders.join(", "));
           return new Response(null, { status: 204, headers });
+        }
+        if (compiling) {
+          context.traceId = randomBytes(16).toString("hex");
+          headers.set("X-RJAI-Trace", context.traceId);
         }
         if (request.method !== methods) {
           headers.set("Allow", methods);
@@ -509,20 +499,21 @@ async function listen(config: ServerConfig, start: typeof startCompiler, report:
         }
         if (pathname === noticesPath) {
           headers.set("Content-Type", "text/plain; charset=utf-8");
-          headers.set("X-Content-Type-Options", "nosniff");
           return new Response(notices, { headers });
         }
         if (compiler.unavailable && pathname !== "/api/examples") return reject("Compiler unavailable", 503);
         if (pathname === "/api/health") return json({ ok: true, target, compilerVersion: compiler.compilerVersion });
         if (pathname === "/api/examples") return json(examples);
 
-        const client = config.clientHeader ? request.headers.get(config.clientHeader) : null;
-        if (config.clientHeader && (!client || client.length > 128 || /[,\s]/.test(client))) {
-          return reject("Expected a single proxy client identity", 400);
+        // The socket directory and group grant access only to the local proxy,
+        // which must overwrite this header with the verified client IP. A TCP
+        // listener is for local development and never trusts a peer's header.
+        const client = config.socket ? request.headers.get("X-Playground-Client") : null;
+        if (config.socket && (!client || !isIP(client) || client.includes("%"))) {
+          return reject("Expected a single proxy client IP", 400);
         }
         const busy = (seconds: number) => {
           headers.set("Retry-After", String(seconds));
-          headers.set("Access-Control-Expose-Headers", "Retry-After");
           return json(busyBody, 429);
         };
         const retry = retrySeconds(client, performance.now());
