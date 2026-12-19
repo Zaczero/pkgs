@@ -2,23 +2,23 @@
 
 Requires Cargo with target std, a configured target C toolchain and SDK
 (clang-cl for MSVC). Does not install a linker or C sysroot.
-Destination filesystem must support hard links. Use setup-aarch64 instead for the managed Linux ARM64 SDK.
+Destination filesystem must support hard links. For Linux ARM64,
+use setup_source.py --aarch64 instead.
 """
 
 import argparse
 import hashlib
 import os
-import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+import cross_runtime
 from cargo_artifacts import capture
 
 ROOT = Path(__file__).resolve().parents[1]
-SDK = runpy.run_path(str(ROOT / 'tools/setup-aarch64.py'))
 TARGETS = (
     'x86_64-unknown-linux-gnu',
     'x86_64-pc-windows-msvc',
@@ -31,14 +31,14 @@ TARGETS = (
 def source_hash():
     # Detect edits during installation only. The compiler checks the archive
     # marker at link time, not this transient checksum.
-    return hashlib.sha256(SDK['runtime_source_payload'](ROOT)).digest()
+    return hashlib.sha256(cross_runtime.runtime_source_payload(ROOT)).digest()
 
 
 def publish(stage, destination, names):
     # Cargo owns other entries here. Hard links publish complete files without
     # replacing anything, even when two installers race. Receipt commits last.
-    receipt = SDK['runtime_receipt_path'](destination)
-    staged_receipt = SDK['runtime_receipt_path'](stage)
+    receipt = cross_runtime.runtime_receipt_path(destination)
+    staged_receipt = cross_runtime.runtime_receipt_path(stage)
     installed = []
     try:
         for name in names:
@@ -61,7 +61,7 @@ def install(triple, prefix=None):
         raise ValueError(f'unsupported runtime target: {triple}')
     parent = ROOT / 'target' if prefix is None else prefix / 'lib/jai'
     destination = parent / triple
-    names = SDK['RUNTIME_ARCHIVE_NAMES']
+    names = cross_runtime.RUNTIME_ARCHIVE_NAMES
     if triple.endswith('-msvc'):
         names = {key: f'jai_{key}.lib' for key in names}
     if parent.is_symlink() or destination.is_symlink():
@@ -92,14 +92,14 @@ def install(triple, prefix=None):
                 stdout=stream,
                 check=True,
             )
-        archives, identity, source_identity = SDK['runtime_artifacts'](
+        archives, identity, source_identity = cross_runtime.runtime_artifacts(
             capture(log), triple
         )
         for key, name in names.items():
             shutil.copyfile(archives[key], stage / name)
         if source_hash() != before:
             raise ValueError('runtime sources changed during build; retry installation')
-        SDK['write_runtime_receipt'](
+        cross_runtime.write_runtime_receipt(
             stage, triple, None, identity, source_identity, names
         )
         publish(stage, destination, names.values())
@@ -124,7 +124,7 @@ def main():
     except (
         OSError,
         ValueError,
-        SDK['SetupError'],
+        cross_runtime.SetupError,
         subprocess.CalledProcessError,
     ) as error:
         parser.exit(1, f'{error}\n')

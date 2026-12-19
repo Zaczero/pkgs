@@ -5,7 +5,6 @@ import argparse
 import filecmp
 import json
 import os
-import runpy
 import shutil
 import stat
 import subprocess
@@ -19,6 +18,7 @@ from typing import NamedTuple
 if __name__ == '__main__':
     sys.dont_write_bytecode = True
 
+import cross_runtime
 import stage_dist
 from cargo_artifacts import binary, capture, provider_receipt
 from tool_lookup import find_executable
@@ -128,7 +128,7 @@ def cross_input(cc, name):
     return path.resolve(strict=True)
 
 
-def link_sysroot(directory, cc, sdk):
+def link_sysroot(directory, cc):
     # Debian cross GCC reports '/' as its sysroot. Ask for the actual selected
     # files instead; never copy or pass the host root as a target SDK.
     libc = cross_input(cc, 'crt1.o').parent
@@ -154,12 +154,13 @@ def link_sysroot(directory, cc, sdk):
     ):
         (lib / name).symlink_to(cross_input(cc, name))
     # Distro linker scripts can name an absolute cross prefix outside the new root.
-    (lib / 'libc.so').write_text(sdk['LIBC_LINKER_SCRIPT'])
+    (lib / 'libc.so').write_text(cross_runtime.LIBC_LINKER_SCRIPT)
     (lib / 'libm.so').symlink_to('libm.so.6')
+    (lib / 'libgcc_s.so').symlink_to('libgcc_s.so.1')
     gcc = (
         directory
         / 'usr/lib/gcc'
-        / sdk['TARGET_TRIPLE']
+        / cross_runtime.AARCH64_TARGET
         / cross_input(cc, 'libgcc.a').parent.name
     )
     gcc.mkdir(parents=True)
@@ -175,14 +176,13 @@ def link_sysroot(directory, cc, sdk):
     return headers
 
 
-def setup_arm(work, prefix, sdk):
+def setup_arm(work, prefix, dest):
     cc = tool(prefix + 'gcc', 'gcc-aarch64-linux-gnu and libc6-dev-arm64-cross')
     ar = tool(prefix + 'ar', 'binutils-aarch64-linux-gnu')
     xxhsum = Path(tool('xxhsum', 'xxhash'))
     machine = subprocess.check_output([cc, '-dumpmachine'], text=True).strip()
     if not machine.startswith('aarch64-') or not machine.endswith('-linux-gnu'):
         raise ValueError(f'{cc} targets {machine}; expected AArch64 GNU/Linux')
-    dest = sdk['DEFAULT_DESTINATION']
     previous = dest.resolve() if dest.is_symlink() else None
     if previous and (
         previous.parent != TARGET or not previous.name.startswith('.source-arm-')
@@ -190,14 +190,11 @@ def setup_arm(work, prefix, sdk):
         raise ValueError(
             f'refusing to replace another SDK at {dest}; use a fresh checkout'
         )
-    headers = link_sysroot(work / 'sysroot', cc, sdk)
+    headers = link_sysroot(work / 'sysroot', cc)
     env = {'CC_aarch64_unknown_linux_gnu': cc, 'AR_aarch64_unknown_linux_gnu': ar}
-    target = ['--target', sdk['TARGET_TRIPLE']]
-    sdk['install_deadline'](60)
-    try:
-        source_id = sdk['runtime_source_hash'](ROOT, xxhsum, work)
-    finally:
-        sdk['clear_deadline']()
+    target = ['--target', cross_runtime.AARCH64_TARGET]
+    with cross_runtime.staging_deadline(60):
+        source_id = cross_runtime.runtime_source_hash(ROOT, xxhsum, work)
     runtime = build(
         work,
         *target,
@@ -208,16 +205,18 @@ def setup_arm(work, prefix, sdk):
         **env,
     )
     receipt = provider_receipt(runtime)
-    sdk['install_target_runtime'](
-        work, source_id, *sdk['runtime_artifacts'](runtime, sdk['TARGET_TRIPLE'])
+    cross_runtime.install_target_runtime(
+        work,
+        source_id,
+        *cross_runtime.runtime_artifacts(runtime, cross_runtime.AARCH64_TARGET),
     )
     (work / 'bin').mkdir()
     (work / 'bin/xxhsum').symlink_to(xxhsum)
-    sdk['write_manifest'](work, {'components': {'headers': str(headers)}})
+    cross_runtime.write_manifest(work, {'components': {'headers': str(headers)}})
     # Only the regular-file copy under the target triple is consumed by Jai.
     shutil.rmtree(work / 'sysroot')
     (work / 'cargo.jsonl').unlink()
-    sdk['publish'](dest, work, previous)
+    cross_runtime.publish(dest, work, previous)
     return receipt
 
 
@@ -544,15 +543,14 @@ def setup(args):
             )
             receipts.append(provider_receipt(guest))
         if args.aarch64:
-            # Linux-only SDK imports fcntl and uses POSIX signals.
-            sdk = runpy.run_path(str(ROOT / 'tools/setup-aarch64.py'))
+            dest = TARGET / 'aarch64-environment'
             arm = Path(tempfile.mkdtemp(prefix='.source-arm-', dir=TARGET))
             try:
-                receipts.append(setup_arm(arm, args.cross_prefix, sdk))
-            except sdk['SetupError'] as error:
+                receipts.append(setup_arm(arm, args.cross_prefix, dest))
+            except cross_runtime.SetupError as error:
                 raise ValueError(str(error)) from error
             finally:
-                if sdk['DEFAULT_DESTINATION'].resolve() != arm:
+                if dest.resolve() != arm:
                     shutil.rmtree(arm)
         if sys.platform in ('win32', 'darwin'):
             setup_desktop(work, receipts, args.macos_cross or args.windows_arm64)

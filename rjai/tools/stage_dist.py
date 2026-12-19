@@ -8,7 +8,6 @@ import lzma
 import os
 import platform
 import re
-import runpy
 import shlex
 import shutil
 import socket
@@ -26,6 +25,7 @@ from typing import TYPE_CHECKING
 if __name__ == '__main__':
     sys.dont_write_bytecode = True
 
+import cross_runtime
 from tool_lookup import find_executable
 
 if TYPE_CHECKING:
@@ -77,12 +77,8 @@ BINDING_PARSER_NOTICE_PATH = PurePosixPath('lib/jai/licenses/binding-parser')
 BINDING_PARSER_NOTICE_SHA256 = (
     'ebcd9bbf783a73d05c53ba4d586b8d5813dcdf3bbec50265860ccc885e606f47'
 )
-HOST_ARCHIVES = (
-    'libjai_runtime.a',
-    'libjai_foreign_support.a',
-    'libjai_i128_builtins.a',
-)
-AARCH64_TARGET = 'aarch64-unknown-linux-gnu'
+HOST_ARCHIVES = tuple(cross_runtime.RUNTIME_ARCHIVE_NAMES.values())
+AARCH64_TARGET = cross_runtime.AARCH64_TARGET
 AARCH64_PREFIX = f'lib/jai/{AARCH64_TARGET}'
 PROVIDER_INVENTORY = 'lib/jai/native-providers.json'
 PRELOAD_MODULE = 'modules/Preload/module.jai'
@@ -563,7 +559,7 @@ class ReleasePayloadSource:
     """All non-provider release inputs; nothing is discovered from overrides.
 
     On x64, aarch64_runtime names the immutable, already source-qualified hosted runtime
-    directory from setup-aarch64, not the managed SDK symlink or a cross recipe's
+    directory, not the SDK symlink or a cross recipe's
     build sysroot. tools names the preselected stock executables. All
     input trees must remain stable until admission and its consumers settle.
     """
@@ -847,8 +843,7 @@ def _capture_payload(
     )
     files.extend(capture(source, target) for source, target in specifications)
     if release and aarch64_runtime is not None:
-        # setup-aarch64 also prepares the producer's GNU sysroot. Only
-        # project archives and their receipt are redistributable here.
+        # Don't redistribute the producer's GNU sysroot.
         files.extend(
             capture(aarch64_runtime / name, f'{AARCH64_PREFIX}/{name}')
             for name in ('runtime.receipt', *HOST_ARCHIVES)
@@ -1714,8 +1709,7 @@ def preflight_release(home: Path) -> None:
 def _check_runtime_receipt(runtime: Path) -> None:
     receipt = runtime / 'runtime.receipt'
     regular_source(receipt)
-    sdk = runpy.run_path(str(Path(__file__).with_name('setup-aarch64.py')))
-    if not sdk['valid_runtime_receipt'](receipt):
+    if not cross_runtime.valid_runtime_receipt(receipt):
         raise StageError(
             f'invalid hosted AArch64 runtime receipt: {receipt}; rebuild the SDK'
         )

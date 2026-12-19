@@ -2,12 +2,12 @@
 
 import json
 import os
-import runpy
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
+import cross_runtime
 from cargo_artifacts import binary, capture
 from qualify_diagnostics import qualify
 
@@ -17,7 +17,6 @@ JAI = Path(os.environ.get('JAI_BIN', ROOT / 'target/debug/jai')).absolute()
 
 class CargoArtifactSelection(unittest.TestCase):
     def test_runtime_accepts_only_its_own_optional_sbom(self):
-        sdk = runpy.run_path(str(ROOT / 'tools/setup-aarch64.py'))
         triple = 'aarch64-unknown-linux-gnu'
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
@@ -59,7 +58,7 @@ class CargoArtifactSelection(unittest.TestCase):
                     }
                     for paths in records
                 )
-                return sdk['runtime_artifacts'](messages, triple)
+                return cross_runtime.runtime_artifacts(messages, triple)
 
             plain = select([archive])
             self.assertEqual(plain[1:], ('a' * 64, 'b' * 64))
@@ -78,7 +77,7 @@ class CargoArtifactSelection(unittest.TestCase):
             ):
                 with (
                     self.subTest(records=records),
-                    self.assertRaises(sdk['SetupError']),
+                    self.assertRaises(cross_runtime.SetupError),
                 ):
                     select(*records)
 
@@ -91,18 +90,18 @@ class CargoArtifactSelection(unittest.TestCase):
             self.assertEqual(select(paired)[0]['runtime'], artifact)
             other = artifact.with_name('libjai_runtime_staticlib-0123456789abcdef.a')
             other.write_bytes(b'data')
-            with self.assertRaisesRegex(sdk['SetupError'], 'Expected one'):
+            with self.assertRaisesRegex(cross_runtime.SetupError, 'Expected one'):
                 select([str(other)])
 
             # A different build-script record cannot supply the missing identity.
             build['env'].remove(['JAI_RUNTIME_SOURCE_IDENTITY', 'b' * 64])
             with self.assertRaisesRegex(
-                sdk['SetupError'], 'JAI_RUNTIME_SOURCE_IDENTITY'
+                cross_runtime.SetupError, 'JAI_RUNTIME_SOURCE_IDENTITY'
             ):
                 select([archive])
             build['env'].append(['JAI_RUNTIME_SOURCE_IDENTITY', 'B' * 64])
             with self.assertRaisesRegex(
-                sdk['SetupError'], 'JAI_RUNTIME_SOURCE_IDENTITY'
+                cross_runtime.SetupError, 'JAI_RUNTIME_SOURCE_IDENTITY'
             ):
                 select([archive])
 

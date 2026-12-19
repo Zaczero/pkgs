@@ -1,6 +1,5 @@
 tools/aarch64-runtime-inputs.txt
-tools/aarch64-environment.nix
-tools/setup-aarch64.py
+tools/cross_runtime.py
 Cargo.lock
 Cargo.toml
 .cargo/config.toml

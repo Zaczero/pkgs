@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import cross_runtime
 import install_cross_runtime as tool
 
 
@@ -121,10 +122,10 @@ class InstallRuntime(unittest.TestCase):
             self.assertEqual(other.read_bytes(), b'keep')
 
     def test_linux_arm64_still_requires_source_hash(self):
-        names = tool.SDK['RUNTIME_ARCHIVE_NAMES']
-        triple = tool.SDK['TARGET_TRIPLE']
-        write = tool.SDK['write_runtime_receipt']
-        with self.assertRaises(tool.SDK['SetupError']):
+        names = cross_runtime.RUNTIME_ARCHIVE_NAMES
+        triple = cross_runtime.AARCH64_TARGET
+        write = cross_runtime.write_runtime_receipt
+        with self.assertRaises(cross_runtime.SetupError):
             write(self.root, triple, None, 'a' * 64, 'b' * 64, names)
         write(self.root, triple, '1' * 16, 'a' * 64, 'b' * 64, names)
         receipt = (self.root / 'runtime.receipt').read_text().splitlines()
@@ -140,7 +141,7 @@ class InstallRuntime(unittest.TestCase):
         )
 
         path = self.root / 'runtime.receipt'
-        valid = tool.SDK['valid_runtime_receipt']
+        valid = cross_runtime.valid_runtime_receipt
         self.assertTrue(valid(path, '1' * 16))
         self.assertFalse(valid(path, '2' * 16))
         receipt.pop(3)
@@ -169,7 +170,7 @@ class InstallRuntime(unittest.TestCase):
         self.legacy_record = True
         triple = 'x86_64-unknown-linux-gnu'
         with self.assertRaisesRegex(
-            tool.SDK['SetupError'],
+            cross_runtime.SetupError,
             'JAI_RUNTIME_SOURCE_IDENTITY.*custom target.*fresh Cargo target',
         ):
             tool.install(triple)

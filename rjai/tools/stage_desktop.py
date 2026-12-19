@@ -17,10 +17,10 @@ import time
 import zipfile
 from pathlib import Path, PurePosixPath
 
+import cross_runtime
 import release_notices as notices
 import stage_dist as stage
 from cargo_artifacts import binary, capture, provider_receipt
-from install_cross_runtime import SDK
 from release_cargo import record_inputs, require_release, sha256
 from release_name import DESKTOP_ARCHIVES, RELEASE
 from setup_source import ROOT, desktop_inputs
@@ -210,7 +210,7 @@ def assemble(log, output):
         records, inputs.triple, ('jai', 'stage-dist', 'jai_native_providers')
     )
     compiler = binary(records, 'jai')
-    runtime, _, _ = SDK['runtime_artifacts'](records, inputs.triple)
+    runtime, _, _ = cross_runtime.runtime_artifacts(records, inputs.triple)
     destination, archive = stage._publication_paths(
         output / RELEASE, output / DESKTOP_ARCHIVES[inputs.target]
     )
@@ -279,7 +279,7 @@ if __name__ == '__main__':
         OSError,
         ValueError,
         stage.StageError,
-        SDK['SetupError'],
+        cross_runtime.SetupError,
         subprocess.CalledProcessError,
     ) as error:
         parser.exit(1, f'{error}\n')

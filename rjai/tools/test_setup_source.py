@@ -12,6 +12,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import cross_runtime
 import setup_source
 from cargo_artifacts import capture, provider_receipt
 
@@ -30,6 +31,7 @@ class SourceSetupTests(unittest.TestCase):
                 'cargo_artifacts.py',
                 'stage_dist.py',
                 'tool_lookup.py',
+                'cross_runtime.py',
             ):
                 shutil.copyfile(
                     Path(setup_source.__file__).with_name(name), tools / name
@@ -73,6 +75,28 @@ class SourceSetupTests(unittest.TestCase):
                 ):
                     setup_source.link_tools(checkout)
                     self.assertTrue((checkout / 'bin' / name).samefile(root / expected))
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux ARM64 cross toolchain')
+    def test_arm_sysroot_links_and_loads_the_same_unwinder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'include').mkdir()
+            (root / 'include/features.h').touch()
+            lib = root / 'lib'
+            lib.mkdir()
+
+            def gcc_file(_cc, name):
+                path = lib / name
+                path.write_bytes(name.encode())
+                return path
+
+            with patch.object(setup_source, 'cross_input', gcc_file):
+                setup_source.link_sysroot(root / 'build', 'gcc')
+            cross_runtime.copy_link_sysroot(root / 'build', root / 'staged')
+            shutil.rmtree(lib)
+            for name in ('libgcc_s.so', 'libgcc_s.so.1'):
+                path = root / 'staged/lib' / name
+                self.assertEqual(path.read_bytes(), b'libgcc_s.so.1')
 
     def test_windows_tools_need_neither_make_nor_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:

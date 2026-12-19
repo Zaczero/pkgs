@@ -3,26 +3,25 @@
 
 import os
 import platform
-import runpy
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import cross_runtime
 from cargo_artifacts import binary, capture, provider_receipt
 from release_cargo import record_inputs, require_release, sha256
 from release_name import ARCHIVES, RELEASE
 from release_notices import prepare as prepare_notices
 
 REPO = Path(__file__).resolve().parents[2]
-SDK = runpy.run_path(str(REPO / 'tools/setup-aarch64.py'))
 
 
 def release_runtime(records, triple):
     """Reject a development runtime even when its ABI and target match."""
     require_release(records, triple)
-    return SDK['runtime_artifacts'](records, triple)
+    return cross_runtime.runtime_artifacts(records, triple)
 
 
 def release_inputs(work, compiler, host_triple):
@@ -39,7 +38,7 @@ def release_inputs(work, compiler, host_triple):
         'host-runtime': (compiler, host['runtime'], host_triple, 'staticlib'),
     }
     arm_selection = None
-    triple = SDK['TARGET_TRIPLE']
+    triple = cross_runtime.AARCH64_TARGET
     if host_triple != triple:
         arm_runtime = capture(work / 'arm-runtime.jsonl')
         arm_selection = release_runtime(arm_runtime, triple)
@@ -57,18 +56,15 @@ def release_inputs(work, compiler, host_triple):
 
 def install_cross_runtime(work, arm_selection, hashes):
     sdk = work / 'sdk-arm64'
-    triple = SDK['TARGET_TRIPLE']
-    # Use the same receipt and source identity as the pinned SDK setup, but
-    # with archives from the AArch64 cross-build against Jammy's C headers.
-    SDK['install_deadline'](600)
-    try:
-        source_id = SDK['runtime_source_hash'](REPO, Path(shutil.which('xxhsum')), work)
-        SDK['install_target_runtime'](sdk, source_id, *arm_selection)
-        installed = sdk / triple / SDK['RUNTIME_ARCHIVE_NAMES']['runtime']
+    triple = cross_runtime.AARCH64_TARGET
+    with cross_runtime.staging_deadline(600):
+        source_id = cross_runtime.runtime_source_hash(
+            REPO, Path(shutil.which('xxhsum')), work
+        )
+        cross_runtime.install_target_runtime(sdk, source_id, *arm_selection)
+        installed = sdk / triple / cross_runtime.RUNTIME_ARCHIVE_NAMES['runtime']
         if sha256(installed) != hashes[arm_selection[0]['runtime']]:
             raise ValueError(f'{triple}: installed runtime differs from Cargo product')
-    finally:
-        SDK['clear_deadline']()
     return sdk / triple
 
 
