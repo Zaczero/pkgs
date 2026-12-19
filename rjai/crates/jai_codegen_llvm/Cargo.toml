@@ -35,7 +35,7 @@ jai_lower_jir = { path = "../jai_lower_jir" }
 jai_session = { path = "../jai_session" }
 jai_test_support = { path = "../jai_test_support" }
 jai_vm = { path = "../jai_vm" }
-object = "0.39"
+object = { version = "0.39", default-features = false, features = ["read", "std"] }
 
 [lints]
 workspace = true
