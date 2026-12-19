@@ -1710,6 +1710,7 @@ class FreshDistributionTests(unittest.TestCase):
         result = subprocess.run(
             [
                 sys.executable,
+                '-IB',
                 str(Path(__file__).with_name('stage_dist.py')),
                 *map(str, arguments),
             ],

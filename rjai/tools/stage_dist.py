@@ -24,6 +24,9 @@ from typing import TYPE_CHECKING
 # Direct staging and preflight must not cache imports in the source tree.
 if __name__ == '__main__':
     sys.dont_write_bytecode = True
+    # The release child runs with -I. Restore only its sibling tools directory.
+    if sys.flags.isolated:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cross_runtime
 from tool_lookup import find_executable
