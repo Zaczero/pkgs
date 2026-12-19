@@ -550,7 +550,6 @@ def submodule_consumers(*, source_uv: bool = False) -> set[str]:
 RJAI_SERVICES = (
     'rjai/web/',
     'rjai/playground/',
-    'rjai/tools/linux-ci/setup-playground.sh',
 )
 
 

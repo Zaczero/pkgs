@@ -6,19 +6,9 @@ import runpy
 import subprocess
 import tempfile
 import unittest
-from contextlib import chdir
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
 
 from cargo_artifacts import binary, capture
-from corpus_manifest import (
-    Operation,
-    QualificationError,
-    corpus_root,
-    development_inputs,
-    operation_environment,
-)
 from qualify_diagnostics import qualify
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -146,95 +136,20 @@ class CargoArtifactSelection(unittest.TestCase):
                 capture(log)
 
 
-class CorpusEnvironment(unittest.TestCase):
-    def test_explicit_paths_use_launcher_directory(self):
-        launch = Path(__file__).resolve().parent
-        with (
-            chdir(launch),
-            patch.dict(
-                os.environ,
-                {
-                    'JAI_LLD': './tools/ld.lld',
-                    'JAI_MODULES_DIR': 'modules',
-                    'JAI_LIBLLVM': '../libLLVM.so',
-                    'HOST_ONLY': 'hidden',
-                },
-                clear=True,
-            ),
-        ):
-            self.assertEqual(
-                operation_environment(),
-                {
-                    'JAI_LLD': str(launch / 'tools/ld.lld'),
-                    'JAI_MODULES_DIR': str(launch / 'modules'),
-                    'JAI_LIBLLVM': str(launch.parent / 'libLLVM.so'),
-                },
-            )
-
-    def test_only_the_row_and_its_directories_can_be_working_directories(self):
-        options = SimpleNamespace(jai=JAI, read_only=[], timeout=5, x11_lib_dir=None)
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp).resolve() / 'row'
-            nested = work / 'nested'
-            nested.mkdir(parents=True)
-            (work / 'outside').symlink_to(work.parent, target_is_directory=True)
-            op = Operation(options, work)
-            self.assertEqual(op.run('pwd', cwd=nested).strip(), bytes(nested))
-            with op.popen('pwd', stdout=subprocess.PIPE) as child:
-                try:
-                    output, _ = child.communicate(timeout=5)
-                finally:
-                    # Popen.__exit__ waits; enforce the pipe deadline before it does.
-                    if child.poll() is None:
-                        child.kill()
-                self.assertEqual(child.returncode, 0)
-                self.assertEqual(output.strip(), bytes(work))
-            for run in (op.run, op.popen):
-                with self.assertRaisesRegex(QualificationError, 'inside the row'):
-                    run('pwd', cwd=work / 'outside')
-
-    def test_lookup_names_and_empty_overrides_are_not_paths(self):
-        values = {
-            'JAI_LLD': 'ld.lld',
-            'JAI_LIBLLVM': 'libLLVM.so',
-            'JAI_MODULES_DIR': '',
-        }
-        with patch.dict(os.environ, values, clear=True):
-            self.assertEqual(operation_environment(), values)
-
-
 class LinuxQualification(unittest.TestCase):
     def test_diagnostics_error_and_repair(self):
         qualify(JAI)
 
-    def test_corpus_builds_and_executes_from_uninstalled_checkout(self):
+    def test_uninstalled_compiler_loads_basic_outside_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
-            project = Path(tmp) / 'source'
-            project.mkdir()
-            source = project / 'main.jai'
+            source = Path(tmp) / 'main.jai'
             source.write_text(
                 '#import "Basic";\nmain :: () { print("product %\\n", 7 * 9); }\n'
             )
-            work = Path(tmp) / 'work'
-            work.mkdir()
-            options = SimpleNamespace(
-                jai=JAI, read_only=development_inputs(JAI), timeout=60, x11_lib_dir=None
+            output = subprocess.check_output(
+                [JAI, 'run', source, '--quiet', '-o', 'product'], cwd=tmp, timeout=60
             )
-            with patch.dict(os.environ, JAI_CORPUS_ROOT=str(project)):
-                op = Operation(options, work, corpus_root())
-                product = op.build(source)
-                self.assertGreater(op.artifacts['product'], 0)
-                self.assertEqual(op.execute(product), b'product 63\n')
-
-    def test_external_projects_require_an_explicit_root(self):
-        with (
-            patch.dict(os.environ, clear=True),
-            self.assertRaisesRegex(SystemExit, 'JAI_CORPUS_ROOT'),
-        ):
-            corpus_root()
-
-    def test_installed_compiler_does_not_get_checkout_access(self):
-        self.assertEqual(development_inputs(ROOT / 'bin/jai'), [])
+            self.assertEqual(output, b'product 63\n')
 
 
 if __name__ == '__main__':

@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential "llvm-$LLVM_MAJOR-dev" "lld-$LLVM_MAJOR" bubblewrap
+          sudo apt-get install -y --no-install-recommends build-essential "llvm-$LLVM_MAJOR-dev" "lld-$LLVM_MAJOR"
           rustup toolchain install nightly --profile minimal
           rustc -vV
           config="llvm-config-$LLVM_MAJOR"
