@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
 # Run from the CI workspace; only the tested archive and its metadata leave the job.
 set -euo pipefail
-recipe=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
-[[ $(git -C "$recipe" rev-parse HEAD) == "$GITHUB_SHA" ]]
-[[ $(git -C source rev-parse HEAD) == "$SOURCE_SHA" ]]
-cmp "$recipe/rjai/VERSION" source/rjai/VERSION
+[[ $(git -C source rev-parse HEAD) == "$SOURCE_SHA" && $SOURCE_SHA == "$GITHUB_SHA" ]]
 case "$ARCH" in
 arm64)
     cpu=arm64 triple=aarch64-apple-darwin platform=osx-arm64
@@ -22,14 +19,9 @@ xcrun --show-sdk-version
 work=$(mktemp -d /private/tmp/rjai.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 handoff=$PWD/candidate
-mkdir "$handoff" "$work"/{src,out,home,recipe,consumer}
+mkdir "$handoff" "$work"/{src,out,home,consumer}
 # Keep products, compiler paths and dependencies outside the runner home.
 git -C source archive "$SOURCE_SHA:rjai" | tar -xf - -C "$work/src"
-# Packaging may be newer than the compiled source. Only archive selection and
-# assembly come from the workflow; all modules, licenses and build inputs come
-# from the selected source. Never edit that checkout or rename its binaries.
-cp "$recipe"/rjai/tools/{release_name,stage_desktop,desktop_metadata,qualify_host,qualify_platform}.py "$work/recipe/"
-cp "$recipe/rjai/VERSION" "$work/"
 cd "$work"
 curl -fsSL --retry 3 "https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-$platform" -o micromamba
 echo "$digest  micromamba" | shasum -a 256 -c -
@@ -39,7 +31,7 @@ llvm=$work/llvm
 ./micromamba create -y -p "$llvm" -c conda-forge --override-channels \
     llvmdev=23.1.7 libllvm23=23.1.7 clang=23.1.7 libclang=23.1.7 lld=23.1.7 \
     python=3.13 cmake
-unset CARGO_TARGET_DIR RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+unset CARGO_TARGET_DIR RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER PYTHONPATH
 export RUSTUP_HOME=$work/rustup CARGO_HOME=$work/cargo
 export RUSTUP_TOOLCHAIN=nightly-2026-12-15
 rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src
@@ -71,18 +63,18 @@ if [[ $cpu == x86_64 ]]; then export RUSTFLAGS="$RUSTFLAGS -C target-cpu=x86-64"
 cargo build -Zsbom --locked --release -p jai_driver -p jai_packaging --bin jai --bin stage-dist \
     --message-format=json-render-diagnostics >"$work/build.jsonl"
 # stage-dist calls python3 by name. Don't pick up Apple's system Python.
-PATH="$llvm/bin:$PATH" PYTHONPATH="$PWD/tools" "$py" -u "$work/recipe/stage_desktop.py" "$work/build.jsonl" "$work/out"
-version=$(cat VERSION)
-name=rjai-$version-macos-$ARCH.tar.xz
-archive=$work/out/$name
+PATH="$llvm/bin:$PATH" "$py" -u tools/stage_desktop.py "$work/build.jsonl" "$work/out"
+release=$("$py" tools/release_name.py)
+version=$(<VERSION)
+archive=$work/out/$("$py" tools/release_name.py --archive --host "macos-$ARCH")
 cp crates/jai_driver/tests/hello.jai "$work/consumer/hello.jai"
 cp crates/jai_native_providers/tests/fixtures/use_bundled.jai "$work/consumer/"
 cd "$work/consumer"
 shasum -a 256 "$archive" >candidate.sha256
 tar -xf "$archive"
 prefix="$PWD/Jai 雪"
-mv "rjai-$version" "$prefix"
-diff -qr "$work/out/rjai-$version" "$prefix"
+mv "$release" "$prefix"
+diff -qr "$work/out/$release" "$prefix"
 [[ -f $prefix/lib/jai/external-llvm && ! -e $prefix/bin/lld && ! -e $prefix/bin/llvm-ar ]]
 [[ $(lipo -archs "$prefix/bin/jai") == "$cpu" ]]
 otool -L "$prefix/bin/jai"
@@ -90,7 +82,7 @@ otool -L "$prefix/bin/jai"
 clean=(env -i HOME="$HOME" TMPDIR="$TMPDIR" LANG="$LANG" PATH="$prefix/bin:$normal")
 "${clean[@]}" jai --version | tee version.txt
 grep -Fx "RJAI $version" version.txt
-"${clean[@]}" "$py" "$work/recipe/qualify_host.py" "$prefix/bin/jai" --host "macos-$ARCH"
+"${clean[@]}" "$py" "$work/src/tools/qualify_host.py" "$prefix/bin/jai" --host "macos-$ARCH"
 "${clean[@]}" jai help >help.txt
 grep -F 'Usage: jai' help.txt
 printf 'Hello, world!\n' >expected
@@ -108,10 +100,10 @@ status=0
 [[ $status == 0 || $status == 77 ]] || exit "$status"
 # Leave the pristine tree intact for the archive inventory check.
 tar -xf "$archive"
-configured="$PWD/rjai-$version"
+configured="$PWD/$release"
 "${clean[@]}" "$configured/setup.sh"
 "${clean[@]}" "$configured/bin/jai" build hello.jai -j 1 -o configured-hello
 "${clean[@]}" ./configured-hello >actual
 cmp expected actual
 shasum -a 256 -c candidate.sha256
-PYTHONPATH="$work/src/tools" "$py" "$work/recipe/desktop_metadata.py" "$prefix" "$archive" "$triple" "$handoff" --metal "$status"
+"$py" "$work/src/tools/desktop_metadata.py" "$prefix" "$archive" "$triple" "$handoff" --metal "$status"
