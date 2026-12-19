@@ -14,18 +14,18 @@ const ROOT: &str = "RJAI — Jai compiler
 Usage: jai FILE.jai ... [options]            Same as jai build
        jai build FILE.jai ... [options]      Build one workspace by default
        jai run FILE.jai ... [options]        Build and run an executable
-       jai check FILE.jai [options]         Check without native output
+       jai check FILE.jai [options]          Check without native output
        jai inspect VIEW FILE.jai [SELECTOR]  See jai help inspect for each view
-       jai eval CODE [options]              Run trusted Jai code at compile time
-       jai meta BUILD.jai [options]         Run a build metaprogram
-       jai -meta NAME [FILE.jai ...]        Select a custom metaprogram
-       jai doc [MODULE[.NAME]]              Browse exported declarations
+       jai eval CODE [options]               Run trusted code at compile time
+       jai meta BUILD.jai [options]          Run a build metaprogram
+       jai -meta NAME [FILE.jai ...]         Select a custom metaprogram
+       jai doc [MODULE[.NAME]]               Browse exported declarations
        jai doc [MODULE] --search TEXT        Find exported names
-       jai help [COMMAND]                   Show command help
+       jai help [COMMAND]                    Show command help
 
-  jai main.jai                              Build main (main.exe on Windows)
-  jai run main.jai -- input.txt             Pass input.txt to the program
-  jai main.jai --release -o app             Optimize without runtime checks
+  jai main.jai                               Build main (main.exe on Windows)
+  jai run main.jai -- input.txt              Pass input.txt to the program
+  jai main.jai --release -o app              Optimize without runtime checks
 
 Keep bin/, modules/ and lib/ together. Add bin/ to PATH or use bin/jai.
 Commands come first. Use a .jai file, not stdin. Even check may run code.
@@ -193,7 +193,6 @@ const PLUGINS: &str = "  --- meta NAME   Select a metaprogram, as with -meta NAM
   +NAME ARG ...   Plugin arguments end at -, ---, -- or the next plugin.
                   Even --quiet goes to the plugin unless you first use ---.
                   The default build ignores +NAME inside - or -- arguments.
-  -plug NAME, -plugin NAME          Aliases for +NAME
 
   +Autorun runs the host build and takes no arguments. Put compiler flags
   after --- as in: jai main.jai +Autorun --- --release
@@ -240,6 +239,7 @@ const OUTPUT: &str = "  The last output name wins. For Linux ARM64 cross builds,
   --output, -o, -exe NAME           Set an exact output name or path
   --output-path, -output_path DIR   Base directory for relative output names
   -meta NAME                        Select a metaprogram by name or path
+  -plug NAME, -plugin NAME          Aliases for +NAME
   -llvm, --llvm, -x64               Compatibility no-ops; use --target
 
 In a default build without --output-path, -o app writes beside the first
@@ -1727,8 +1727,16 @@ fn help_covers_exactly_the_available_options_in_eighty_columns() {
             matches!(topic, Some(Mode::Build | Mode::Run)),
             "{topic:?}"
         );
-        for line in page.lines() {
-            assert!(line.chars().count() <= 80, "{topic:?}: {line}");
+        for block in page.split("\n\n") {
+            let mut column = None;
+            for line in block.lines() {
+                assert!(line.chars().count() <= 80, "{topic:?}: {line}");
+                // Ignore leading indentation; two or more spaces separate columns.
+                if let Some((_, description)) = line.trim_start().split_once("  ") {
+                    let start = line.len() - description.trim_start().len();
+                    assert_eq!(*column.get_or_insert(start), start, "{topic:?}: {line}");
+                }
+            }
         }
         let listed = page
             .lines()
