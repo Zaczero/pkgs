@@ -1,4 +1,4 @@
-name: RJAI Windows ARM64 generated programs
+name: RJAI Windows ARM64 cross-compilation tests
 
 on:
   workflow_dispatch:
@@ -8,6 +8,7 @@ permissions:
 
 jobs:
   cross-build:
+    name: Cross-compile on x64
     runs-on: windows-2025
     timeout-minutes: 45
     defaults:
@@ -70,6 +71,7 @@ jobs:
           retention-days: 1
 
   native:
+    name: Run on ARM64
     needs: cross-build
     runs-on: windows-11-arm
     timeout-minutes: 5

@@ -25,4 +25,4 @@ micromamba 2.10.0 and `jq`:
 )
 ```
 
-Review the artifact changes and rehearse both native candidates before release.
+Review the artifact changes and verify both macOS builds in the release workflow.

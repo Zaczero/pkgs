@@ -1,4 +1,8 @@
 name: CI
+run-name: >-
+  ${{ github.ref_type == 'tag' && format('Release {0}', github.ref_name)
+      || github.event_name == 'workflow_dispatch' && format('CI · {0} · {1}', inputs.package || 'all packages', github.ref_name)
+      || '' }}
 
 on:
   push:
@@ -236,6 +240,7 @@ jobs:
           python .github/scripts/check_rust.py clippy
 
   test:
+    name: ${{ matrix.package || 'Package tests' }}
     needs: detect
     if: needs.detect.outputs.packages != '' && needs.detect.outputs.packages != '[]'
 
@@ -250,6 +255,7 @@ jobs:
       plan: ${{ toJson(fromJson(needs.detect.outputs.plans)[matrix.package]) }}
 
   test-providers:
+    name: ${{ matrix.package && format('{0} (provider)', matrix.package) || 'Provider tests' }}
     needs: detect
     if: needs.detect.outputs.providers != '' && needs.detect.outputs.providers != '[]'
     strategy:
@@ -262,6 +268,7 @@ jobs:
       plan: ${{ toJson(fromJson(needs.detect.outputs.plans)[matrix.package]) }}
 
   test-consumers:
+    name: ${{ matrix.package && format('{0} (consumer)', matrix.package) || 'Consumer tests' }}
     needs: [detect, test-providers]
     if: needs.detect.outputs.consumers != '' && needs.detect.outputs.consumers != '[]'
     strategy:
@@ -274,7 +281,7 @@ jobs:
       plan: ${{ toJson(fromJson(needs.detect.outputs.plans)[matrix.package]) }}
 
   release:
-    name: Publish
+    name: Publish to PyPI
     needs: [detect, test, test-providers, test-consumers, lint-python, check-tooling, check-workspace, check-rust]
     if: >-
       !cancelled()
@@ -337,7 +344,7 @@ jobs:
           attestations: true
 
   github-release:
-    name: GitHub Release
+    name: Publish GitHub release
     needs: [detect, release]
     if: >-
       !cancelled() && startsWith(github.ref, 'refs/tags/')

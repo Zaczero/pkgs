@@ -365,6 +365,15 @@ def cpython_abi(runtime: str) -> str:
     return 'cp' + runtime.replace('.', '')
 
 
+def _python_batch_name(
+    runtimes: Sequence[dict[str, str | bool]], runner: str, build_runner: str
+) -> str:
+    versions = ', '.join(str(test['python-version']) for test in runtimes)
+    if runner == build_runner:
+        return versions
+    return f'{versions}, {NATIVE_BUILD_RUNNERS[runner]}'
+
+
 def resolve_matrix(
     package: str,
     *,
@@ -556,9 +565,8 @@ def resolve_matrix(
             batch_size = info['test-batch-size'] or len(runtimes)
             for start in range(0, len(runtimes), batch_size):
                 batch = runtimes[start : start + batch_size]
-                versions = ', '.join(str(test['python-version']) for test in batch)
                 batches.append({
-                    'name': f'{versions}, {NATIVE_BUILD_RUNNERS[runner]}',
+                    'name': _python_batch_name(batch, runner, cell['runner']),
                     'os': runner,
                     'runtimes': batch,
                     'primary': next((test for test in batch if test['primary']), None),
@@ -630,10 +638,9 @@ def validation_builds(
                 ]
                 if not runtimes:
                     continue
-                versions = ', '.join(str(test['python-version']) for test in runtimes)
                 filtered_batches.append({
                     **batch,
-                    'name': f'{versions}, {NATIVE_BUILD_RUNNERS[runner]}',
+                    'name': _python_batch_name(runtimes, batch['os'], runner),
                     'runtimes': runtimes,
                     'primary': next((t for t in runtimes if t['primary']), None),
                     'typecheck': next((t for t in runtimes if t['typecheck']), None),

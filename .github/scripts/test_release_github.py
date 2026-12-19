@@ -228,16 +228,16 @@ def test_rjai_publication_requires_a_tag_push_and_the_complete_matrix() -> None:
         for system in ('linux', 'macos', 'windows')
         for arch in ('x64', 'arm64')
     }
-    rehearsal, publish = jobs['rehearsal'], jobs['github-release']
-    assert rehearsal['needs'] == publish['needs'] == 'candidate'
-    assert rehearsal['if'] == "github.event_name == 'workflow_dispatch'"
+    dry_run, publish = jobs['dry-run'], jobs['github-release']
+    assert dry_run['needs'] == publish['needs'] == 'candidate'
+    assert dry_run['if'] == "github.event_name == 'workflow_dispatch'"
     assert publish['if'] == (
         "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rjai-')"
     )
     assert all(
-        'permissions' not in job for job in (jobs['preflight'], candidate, rehearsal)
+        'permissions' not in job for job in (jobs['preflight'], candidate, dry_run)
     )
     assert 'environment' not in publish
-    assert publish['steps'][:-1] == rehearsal['steps']
+    assert publish['steps'][:-1] == dry_run['steps']
     assert publish['steps'][-2]['run'].endswith('rjai/tools/collect_release.py')
     assert publish['steps'][-1] == {'uses': './.github/actions/github-release'}

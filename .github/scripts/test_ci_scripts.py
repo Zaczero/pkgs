@@ -507,6 +507,25 @@ def test_plan_ci_emits_lean_flat_build_and_batch_lists() -> None:
             assert isinstance(batch['name'], str) and batch['name']
 
 
+def test_python_batch_name_omits_the_build_platform() -> None:
+    info = ci_lib.package_info('githead')
+    package_plan = plan.resolve_matrix('githead', catalog=FAKE_UV_CATALOG)
+    (build,) = package_plan['builds']
+    batches = {batch['os']: batch for batch in build['tests']}
+    linux = batches[plan.LINUX_TEST_RUNNER]
+    assert linux['name'] == ', '.join(t['python-version'] for t in linux['runtimes'])
+
+    windows = batches[plan.WINDOWS_TEST_RUNNER]
+    assert windows['name'] == f'{package_plan["meta"]["primary-python"]}, windows-x64'
+
+    (validation_build,) = plan.validation_builds(info, package_plan, {})
+    (validation_batch,) = validation_build['tests']
+    assert len(validation_batch['runtimes']) < len(linux['runtimes'])
+    assert validation_batch['name'] == ', '.join(
+        t['python-version'] for t in validation_batch['runtimes']
+    )
+
+
 def test_plan_ci_docs_only_skips_uv_and_rust_queries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

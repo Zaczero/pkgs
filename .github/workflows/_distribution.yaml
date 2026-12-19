@@ -299,7 +299,7 @@ jobs:
 
   python:
     needs: build
-    name: ${{ matrix.batch.name }}
+    name: Python tests${{ matrix.batch.name && format(' ({0})', matrix.batch.name) || '' }}
     if: ${{ !cancelled() && needs.build.result == 'success' && toJson(fromJson(inputs.build).tests) != '[]' }}
     strategy:
       fail-fast: false

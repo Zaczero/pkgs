@@ -34,20 +34,20 @@ upgrade step is missing.
 
 ## Publish a package
 
-Push the approved `package/X.Y.Z` tag, or use **Release** to prepare the tag
-and dispatch **CI**. Both paths use the tagged workflow and changelog. Use
+Push the approved `package/X.Y.Z` tag, or use **Prepare package release**
+to create the tag and start **CI**. Both paths use the tagged workflow and changelog. Use
 inline links such as `[Guide](package/docs/guide.md)` in release notes; CI
 pins those paths to the released commit. Projects marked `Private ::` are
 not release candidates.
 
-1. **Publish** checks the full build matrix and sends only missing files to
+1. **Publish to PyPI** checks the full build matrix and sends only missing files to
    PyPI using Trusted Publishing. Existing files must match by size and SHA-256.
-2. **GitHub Release** independently checks every distribution against PyPI,
+2. **Publish GitHub release** independently checks every distribution against PyPI,
    attests the tested files and `SHA256SUMS`, then fills a draft. It checks
    the complete asset list and digests before making the release public. No
    rebuild, site deployment or repository-wide “Latest” selection is involved.
 
-**Retry the original tag CI run**, not the Release workflow or all jobs:
+**Retry the original tag CI run**, not **Prepare package release** or all jobs:
 `gh run rerun RUN_ID --failed`. Tag distributions are retained for 30 days.
 A PyPI failure blocks GitHub publication. A GitHub-only retry does not upload
 to PyPI. Matching draft uploads are reused and an identical public release

@@ -28,6 +28,7 @@ defaults:
 
 jobs:
   rust:
+    name: Rust tests${{ matrix.runner && format(' ({0})', matrix.runner) || '' }}
     if: fromJson(inputs.plan).meta.type == 'rust'
     strategy:
       fail-fast: false
@@ -198,7 +199,7 @@ jobs:
 
   wheels:
     needs: prepare-distributions
-    name: ${{ matrix.target.name }}
+    name: ${{ matrix.target.name || 'Distribution tests' }}
     if: fromJson(inputs.plan).meta.type != 'rust'
     strategy:
       fail-fast: false

@@ -1,4 +1,4 @@
-name: RJAI Linux ARM64 generated programs
+name: RJAI Linux ARM64 cross-compilation tests
 
 on:
   workflow_dispatch:
@@ -21,6 +21,7 @@ defaults:
 
 jobs:
   cross-build:
+    name: Cross-compile on x64
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -49,6 +50,7 @@ jobs:
           retention-days: 1
 
   native:
+    name: Run on ARM64
     needs: cross-build
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
