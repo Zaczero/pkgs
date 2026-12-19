@@ -251,7 +251,7 @@ fn compiler_status_acknowledgment_preserves_failed_product_and_terminal_null() {
         store.prepare_active_message_wait().unwrap()
     {
         let (commit, _) = (*delivery).into_parts();
-        store.commit_message_delivery(commit).unwrap();
+        store.admit_message_delivery(&commit).unwrap().commit();
     }
     let mut null = store.prepare_active_compiler_message().unwrap();
     let before = store.messages(workspace).unwrap().to_vec();

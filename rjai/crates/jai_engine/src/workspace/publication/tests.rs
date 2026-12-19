@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::workspace::test_helpers::take_intercept_message;
 use crate::{
     CompilerIntrinsicRequest as Request, CompilerIntrinsicResponse as Response,
     CompilerOperationOutcome as Outcome, CompilerOperationPrerequisite as Prerequisite,
@@ -174,12 +175,15 @@ fn foreign_message_commit_is_rejected_without_advancing_destination_cursor() {
     let b_before = b.clone();
     let generation_before = b.committed_generation();
     assert!(matches!(
-        b.commit_message_delivery(commit),
+        b.admit_message_delivery(&commit),
         Err(WorkspaceError::ForeignStoreAuthority)
     ));
     assert_eq!(b, b_before);
     assert_eq!(b.committed_generation(), generation_before);
-    assert_eq!(b.wait_message(bi).unwrap().unwrap().text(), "/b/main.jai");
+    assert_eq!(
+        take_intercept_message(&mut b, bi).unwrap().unwrap().text(),
+        "/b/main.jai"
+    );
 }
 
 #[test]

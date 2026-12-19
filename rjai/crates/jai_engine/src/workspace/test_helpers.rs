@@ -3,8 +3,36 @@ use std::cell::Cell;
 use super::*;
 use crate::{
     CompilerIntrinsicRequest, CompilerIntrinsicResponse, CompilerOperationOutcome,
-    CompilerOperationPrerequisite, CompilerOperationReply,
+    CompilerOperationPrerequisite, CompilerOperationReply, InterceptHandle,
+    PreparedActiveMessageWait, WorkspaceMessage,
 };
+
+pub(super) fn take_intercept_message(
+    store: &mut WorkspaceStore,
+    intercept: InterceptHandle,
+) -> Result<Option<WorkspaceMessage>, WorkspaceError> {
+    let wait = store.prepare_message_wait(intercept)?;
+    take_prepared_message(store, wait)
+}
+
+pub(super) fn take_active_intercept_message(
+    store: &mut WorkspaceStore,
+) -> Result<Option<WorkspaceMessage>, WorkspaceError> {
+    let wait = store.prepare_active_message_wait()?;
+    take_prepared_message(store, wait)
+}
+
+fn take_prepared_message(
+    store: &mut WorkspaceStore,
+    wait: PreparedActiveMessageWait,
+) -> Result<Option<WorkspaceMessage>, WorkspaceError> {
+    let PreparedActiveMessageWait::Message(delivery) = wait else {
+        return Ok(None);
+    };
+    let (commit, message) = delivery.into_parts();
+    store.admit_message_delivery(&commit)?.commit();
+    Ok(Some(message))
+}
 
 thread_local! {
     static SOURCE_PUBLICATION_WRITER_ACTIVE: Cell<bool> = const { Cell::new(false) };

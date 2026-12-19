@@ -40,9 +40,9 @@ pub use workspace::inputs::{
     GlobalDataHandle, WorkspaceSource, WorkspaceSourceIndex, WorkspaceSourceKind,
 };
 pub use workspace::intercepts::{
-    ActiveMessageWait, AdmittedMessageDelivery, CompilerMessageCursor, InterceptHandle,
-    PreparedActiveMessageWait, PreparedMessageCommit, PreparedMessageDelivery, PreparedMessageRead,
-    PreparedMessageWait, WorkspaceMessageIdentity,
+    AdmittedMessageDelivery, CompilerMessageCursor, InterceptHandle, PreparedActiveMessageWait,
+    PreparedMessageCommit, PreparedMessageDelivery, PreparedMessageRead, PreparedMessageWait,
+    WorkspaceMessageIdentity,
 };
 pub use workspace::intrinsics::{CompilerIntrinsicRequest, CompilerIntrinsicResponse};
 pub use workspace::lifecycle::{PreparedAdvance, WorkspaceState};

@@ -1,5 +1,10 @@
+use jai_comptime_protocol::CompilerMessageKind;
+
 use super::*;
-use crate::{CompilerIntrinsicRequest, CompilerOperationOutcome, CompilerReportMode};
+use crate::{
+    CompilerIntrinsicRequest, CompilerMessageObservation, CompilerOperationOutcome,
+    CompilerReportMode,
+};
 
 fn report(
     store: &mut WorkspaceStore,
@@ -119,40 +124,60 @@ fn two_intercepts_advance_independently_over_the_same_private_log() {
 fn genuine_failure_delivers_error_and_completion_before_terminal_null() {
     let mut store = WorkspaceStore::new();
     let workspace = store.create("failure-events").unwrap();
-    store.begin_intercept_with_flags(workspace, 0).unwrap();
+    let (intercept, mut cursor) = store.begin_intercept_with_cursor(workspace, 0).unwrap();
     report(
         &mut store,
         workspace,
         CompilerReportMode::Info,
         "private context",
     );
+    let observe = |store: &WorkspaceStore, cursor: &CompilerMessageCursor| {
+        let observation = store.resolve_compiler_message_cursor(cursor).unwrap();
+        let draft = store
+            .prepare_operation(CompilerIntrinsicRequest::WaitForMessage { intercept })
+            .unwrap();
+        assert_eq!(
+            draft.message_observation().unwrap().as_ref(),
+            Some(&observation)
+        );
+        observation
+    };
+    assert!(matches!(
+        observe(&store, &cursor),
+        CompilerMessageObservation::Pending(_)
+    ));
     store
         .publish_failure(workspace, "original compiler failure")
         .unwrap();
     let mut kinds = Vec::new();
     loop {
-        match store.prepare_active_message_wait().unwrap() {
-            PreparedActiveMessageWait::Message(delivery) => {
-                let (commit, message) = (*delivery).into_parts();
-                if message.kind() == WorkspaceMessageKind::Error {
-                    assert_eq!(message.text(), "original compiler failure");
+        let observation = observe(&store, &cursor);
+        match &observation {
+            CompilerMessageObservation::Selected { message, .. } => {
+                if message.kind == CompilerMessageKind::Error {
+                    assert_eq!(message.text, b"original compiler failure");
                 }
-                kinds.push(message.kind());
-                store.admit_message_delivery(&commit).unwrap().commit();
+                kinds.push(message.kind);
+                cursor = store
+                    .admit_compiler_message_observation(&observation)
+                    .unwrap()
+                    .unwrap()
+                    .commit_with_cursor();
             },
-            PreparedActiveMessageWait::Closed(read) => {
+            CompilerMessageObservation::Closed(read) => {
                 read.validate(&store).unwrap();
+                assert_eq!(store.active_intercept(), Some(intercept));
                 break;
             },
-            PreparedActiveMessageWait::Pending(_) => {
+            CompilerMessageObservation::Pending(_) => {
                 panic!("a completed failure stream cannot hang")
             },
         }
     }
     assert_eq!(kinds, [
-        WorkspaceMessageKind::Error,
-        WorkspaceMessageKind::Phase,
-        WorkspaceMessageKind::Complete
+        CompilerMessageKind::Error,
+        CompilerMessageKind::Phase,
+        CompilerMessageKind::Complete
     ]);
     assert_eq!(store.observation_receipt().end(), 1);
 }

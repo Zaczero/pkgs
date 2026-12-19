@@ -1,4 +1,5 @@
 use super::*;
+use crate::workspace::test_helpers::take_intercept_message;
 use crate::{
     ArgumentConversionPolicy, CommonlyPropagated, CompilerDataSegmentCharacteristics,
     CompilerDataSegmentIndex, CompilerIntrinsicRequest, CompilerIntrinsicResponse,
@@ -319,7 +320,11 @@ fn committed_generation_tracks_product_writes_not_drain_or_equality() {
         .report_debug_dump(handle, "test", "queued")
         .unwrap();
     let before = messages.committed_generation();
-    assert!(messages.wait_message(intercept).unwrap().is_some());
+    assert!(
+        take_intercept_message(&mut messages, intercept)
+            .unwrap()
+            .is_some()
+    );
     assert!(
         messages.committed_generation() > before,
         "intercept cursor must commit"
@@ -2070,7 +2075,7 @@ fn compiler_report_modes_remain_private_and_do_not_answer_public_waits() {
             )
             .is_err()
         );
-        assert_eq!(store.wait_message(intercept).unwrap(), None);
+        assert_eq!(take_intercept_message(&mut store, intercept).unwrap(), None);
         let expected_phase = match mode {
             jai_comptime_protocol::CompilerReportMode::Error
             | jai_comptime_protocol::CompilerReportMode::ErrorContinuable => WorkspacePhase::Failed,
@@ -2079,17 +2084,15 @@ fn compiler_report_modes_remain_private_and_do_not_answer_public_waits() {
         };
         store.complete_without_link(workspace).unwrap();
         assert_eq!(store.phase(workspace).unwrap(), expected_phase);
-        let phase = store
-            .wait_message(intercept)
+        let phase = take_intercept_message(&mut store, intercept)
             .unwrap()
             .expect("public PHASE");
         assert_eq!(phase.kind(), WorkspaceMessageKind::Phase);
-        let complete = store
-            .wait_message(intercept)
+        let complete = take_intercept_message(&mut store, intercept)
             .unwrap()
             .expect("public COMPLETE");
         assert_eq!(complete.kind(), WorkspaceMessageKind::Complete);
-        assert_eq!(store.wait_message(intercept).unwrap(), None);
+        assert_eq!(take_intercept_message(&mut store, intercept).unwrap(), None);
     }
 }
 

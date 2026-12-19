@@ -347,14 +347,12 @@ impl WorkspaceStore {
     pub fn prepare_active_compiler_message(
         &self,
     ) -> Result<PreparedCompilerOperation, WorkspaceError> {
-        Ok(self.prepared_message_operation(self.prepare_active_message_wait()?))
+        let wait = self.prepare_active_message_wait()?;
+        Ok(self.prepared_workspace_operation(Self::message_operation_kind(wait)))
     }
 
-    fn prepared_message_operation(
-        &self,
-        wait: PreparedActiveMessageWait,
-    ) -> PreparedCompilerOperation {
-        let kind = match wait {
+    fn message_operation_kind(wait: PreparedActiveMessageWait) -> PreparedCompilerOperationKind {
+        match wait {
             PreparedActiveMessageWait::Message(delivery) => {
                 let (commit, message) = (*delivery).into_parts();
                 PreparedCompilerOperationKind::Message {
@@ -375,10 +373,6 @@ impl WorkspaceStore {
                     reads: read.reads,
                 })
             },
-        };
-        PreparedCompilerOperation {
-            authority: self.authority.clone(),
-            kind: Some(kind),
         }
     }
 
@@ -548,27 +542,8 @@ impl WorkspaceStore {
                 },
                 reads: self.capture_read_set([])?,
             }),
-            Request::WaitForMessage { intercept } => match self.prepare_message_wait(intercept)? {
-                PreparedActiveMessageWait::Message(delivery) => {
-                    let (commit, message) = (*delivery).into_parts();
-                    PreparedCompilerOperationKind::Message {
-                        reply: CompilerOperationReply::Intrinsic(
-                            CompilerIntrinsicResponse::Message(Some(message)),
-                        ),
-                        commit,
-                    }
-                },
-                PreparedActiveMessageWait::Pending(wait) => PreparedCompilerOperationKind::Pending(
-                    CompilerOperationPrerequisite::Message(wait),
-                ),
-                PreparedActiveMessageWait::Closed(read) => {
-                    PreparedCompilerOperationKind::Read(PreparedWorkspaceRead {
-                        reply: CompilerOperationReply::Intrinsic(
-                            CompilerIntrinsicResponse::Message(None),
-                        ),
-                        reads: read.reads,
-                    })
-                },
+            Request::WaitForMessage { intercept } => {
+                Self::message_operation_kind(self.prepare_message_wait(intercept)?)
             },
         };
         Ok(self.prepared_workspace_operation(kind))

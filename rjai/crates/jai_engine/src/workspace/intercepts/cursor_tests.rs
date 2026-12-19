@@ -1,6 +1,7 @@
 use jai_comptime_protocol::{CompilerInterceptFlags as Flags, TypecheckedInterest as Interest};
 
 use super::*;
+use crate::workspace::test_helpers::{take_active_intercept_message, take_intercept_message};
 use crate::{WorkspaceMessageKind, WorkspacePhase};
 
 #[path = "tests/public_delivery.rs"]
@@ -25,14 +26,12 @@ fn intercept_after_setup_still_receives_file_and_debug_dump() {
     store
         .add_generated_build_string(workspace, b"main :: () -> s32 { return 1; }", None)
         .unwrap();
-    let first = store
-        .wait_active_message()
+    let first = take_active_intercept_message(&mut store)
         .unwrap()
         .expect("JIR DEBUG_DUMP after intercept");
     assert_eq!(first.kind(), WorkspaceMessageKind::DebugDump);
     assert!(first.text().starts_with("Disassembly of 'main'"));
-    let second = store
-        .wait_active_message()
+    let second = take_active_intercept_message(&mut store)
         .unwrap()
         .expect("FILE from add_build_string after intercept");
     assert_eq!(second.kind(), WorkspaceMessageKind::File);
@@ -44,8 +43,7 @@ fn intercept_after_setup_still_receives_file_and_debug_dump() {
     store
         .advance(workspace, WorkspacePhase::Typechecking)
         .unwrap();
-    let phase = store
-        .wait_active_message()
+    let phase = take_active_intercept_message(&mut store)
         .unwrap()
         .expect("PHASE after advance");
     assert_eq!(phase.kind(), WorkspaceMessageKind::Phase);
@@ -109,28 +107,28 @@ fn workspace_intercepts_skip_private_reports_and_end_cleanly() {
     store.report(workspace, "first").unwrap();
     let intercept = store.begin_intercept(workspace).unwrap();
     assert_eq!(store.active_intercept(), Some(intercept));
-    assert_eq!(store.wait_message(intercept).unwrap(), None);
+    assert_eq!(take_intercept_message(&mut store, intercept).unwrap(), None);
     store.report(workspace, "second").unwrap();
     assert_eq!(
-        store.wait_active_message().unwrap(),
+        take_active_intercept_message(&mut store).unwrap(),
         None,
         "private reports do not answer the live public wait"
     );
     store
         .report_debug_dump(workspace, "test", "public event")
         .unwrap();
-    let first = store.wait_active_message().unwrap().unwrap();
+    let first = take_active_intercept_message(&mut store).unwrap().unwrap();
     assert_eq!(first.workspace, workspace);
     assert_eq!(first.kind(), WorkspaceMessageKind::DebugDump);
     assert_eq!(first.text(), "public event");
-    assert_eq!(store.wait_message(intercept).unwrap(), None);
+    assert_eq!(take_intercept_message(&mut store, intercept).unwrap(), None);
     store.end_intercept(intercept).unwrap();
     assert_eq!(store.active_intercept(), None);
-    assert_eq!(store.wait_message(intercept).unwrap(), None);
+    assert_eq!(take_intercept_message(&mut store, intercept).unwrap(), None);
     assert!(matches!(store.end_intercept(intercept), Ok(())));
     store.destroy(workspace).unwrap();
     assert!(matches!(
-        store.wait_message(intercept),
+        take_intercept_message(&mut store, intercept),
         Err(WorkspaceError::DestroyedWorkspace(_))
     ));
 }
@@ -182,8 +180,7 @@ fn default_intercept_delivers_typechecked_payloads() {
         )
         .unwrap();
 
-    let message = store
-        .wait_message(intercept)
+    let message = take_intercept_message(&mut store, intercept)
         .unwrap()
         .expect("default interception delivers TYPECHECKED");
     assert_eq!(message.workspace, workspace);
@@ -224,7 +221,7 @@ fn intercept_flags_filter_typechecked_categories() {
                 vec!["struct"],
             )
             .unwrap();
-        let Some(message) = store.wait_message(intercept).unwrap() else {
+        let Some(message) = take_intercept_message(&mut store, intercept).unwrap() else {
             panic!("TYPECHECKED message missing")
         };
         let WorkspaceMessagePayload::Typechecked {
@@ -267,7 +264,10 @@ fn nested_intercepts_restore_the_outer_message_cursor() {
         .report_debug_dump(inner, "test", "inner complete")
         .unwrap();
     assert_eq!(
-        store.wait_active_message().unwrap().unwrap().workspace,
+        take_active_intercept_message(&mut store)
+            .unwrap()
+            .unwrap()
+            .workspace,
         inner
     );
     store.end_intercept(inner_intercept).unwrap();
@@ -276,7 +276,10 @@ fn nested_intercepts_restore_the_outer_message_cursor() {
         .report_debug_dump(outer, "test", "outer complete")
         .unwrap();
     assert_eq!(
-        store.wait_active_message().unwrap().unwrap().workspace,
+        take_active_intercept_message(&mut store)
+            .unwrap()
+            .unwrap()
+            .workspace,
         outer
     );
     store.end_intercept(outer_intercept).unwrap();
@@ -312,7 +315,10 @@ fn destroying_an_active_intercept_workspace_restores_the_live_outer_scope() {
         .report_debug_dump(outer_workspace, "test", "outer remains active")
         .unwrap();
     assert_eq!(
-        store.wait_active_message().unwrap().unwrap().text(),
+        take_active_intercept_message(&mut store)
+            .unwrap()
+            .unwrap()
+            .text(),
         "outer remains active"
     );
 }
@@ -337,13 +343,13 @@ fn nested_intercepts_keep_flags_and_workspace_provenance() {
             vec!["struct"],
         )
         .unwrap();
-    let inner_message = store.wait_active_message().unwrap().unwrap();
+    let inner_message = take_active_intercept_message(&mut store).unwrap().unwrap();
     assert_eq!(inner_message.workspace, workspace);
     assert!(
         matches!(inner_message.payload(), WorkspaceMessagePayload::Typechecked { procedure_bodies, structs, .. } if procedure_bodies.len() == 1 && structs.is_empty())
     );
     store.end_intercept(inner).unwrap();
-    let outer_message = store.wait_active_message().unwrap().unwrap();
+    let outer_message = take_active_intercept_message(&mut store).unwrap().unwrap();
     assert_eq!(outer_message.workspace, workspace);
     assert!(
         matches!(outer_message.payload(), WorkspaceMessagePayload::Typechecked { procedure_bodies, structs, .. } if procedure_bodies.is_empty() && structs.len() == 1)

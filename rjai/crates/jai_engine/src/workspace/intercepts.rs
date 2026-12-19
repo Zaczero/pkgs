@@ -58,19 +58,6 @@ impl CompilerMessageCursor {
         }
     }
 }
-/// Result of polling the active intercept without collapsing empty states.
-///
-/// - `Message` — a queued message was consumed (cursor advanced).
-/// - `Pending` — intercept is open but the cursor is at the end; a coordinator
-///   may pump more work and publish further messages.
-/// - `Closed` — no active intercept (or it has ended); `compiler_wait_for_message`
-///   returns a null `*Message`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ActiveMessageWait {
-    Message(WorkspaceMessage),
-    Pending,
-    Closed,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedMessageWait {
@@ -195,6 +182,7 @@ impl PreparedMessageCommit {
     }
 }
 
+/// A queued event, an open stream awaiting another event, or a terminal null reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreparedActiveMessageWait {
     Message(Box<PreparedMessageDelivery>),
@@ -548,11 +536,13 @@ impl WorkspaceStore {
     ) -> Result<PreparedActiveMessageWait, WorkspaceError> {
         let record = self.intercept(intercept)?;
         let workspace = self.record(record.workspace)?;
+        let phase = workspace.state.phase();
         let eligible = record.next_public_message(&workspace.messages);
+        // A terminal workspace still delivers queued events before returning null.
         if !record.active
             || eligible.is_none()
                 && matches!(
-                    workspace.state.phase(),
+                    phase,
                     WorkspacePhase::Complete | WorkspacePhase::Failed | WorkspacePhase::Cancelled
                 )
         {
@@ -570,7 +560,6 @@ impl WorkspaceStore {
                     .revision_stamp(WorkspaceRevisionOwner::Messages(record.workspace))?,
             }));
         };
-        let phase = self.phase(record.workspace)?;
         let public_workspace = self.public_handle(record.workspace)?;
         let projection_flags = if message.kind() == crate::WorkspaceMessageKind::Typechecked {
             record.flags
@@ -595,16 +584,7 @@ impl WorkspaceStore {
         )))
     }
 
-    /// Consume exactly the message previously prepared, after its caller has
-    /// successfully formed the reply that will resume the original Run.
-    pub fn commit_message_delivery(
-        &mut self,
-        delivery: PreparedMessageCommit,
-    ) -> Result<(), WorkspaceError> {
-        self.admit_message_delivery(&delivery)?.commit();
-        Ok(())
-    }
-
+    /// Validate the prepared message before consuming it to resume the waiting call.
     pub fn admit_message_delivery(
         &mut self,
         delivery: &PreparedMessageCommit,
@@ -650,48 +630,6 @@ impl WorkspaceStore {
         self.validate_authority(&wait.authority)?;
         self.validate_revision_stamp(&wait.cursor_revision)?;
         Ok(())
-    }
-
-    pub fn wait_active_message(&mut self) -> Result<Option<WorkspaceMessage>, WorkspaceError> {
-        match self.wait_active_message_status()? {
-            ActiveMessageWait::Message(message) => Ok(Some(message)),
-            ActiveMessageWait::Pending | ActiveMessageWait::Closed => Ok(None),
-        }
-    }
-
-    /// Distinguish a queued intercept message from "not ready yet" vs "no intercept".
-    ///
-    /// `wait_active_message` collapses Pending and Closed to `None`, which is right for
-    /// drivers that treat empty as "pump or error". The VM needs the three-way form so it
-    /// can resume Closed as a null `*Message` while still suspending on Pending for the
-    /// coordinator pump.
-    pub fn wait_active_message_status(&mut self) -> Result<ActiveMessageWait, WorkspaceError> {
-        let Some(intercept) = self.active_intercept else {
-            return Ok(ActiveMessageWait::Closed);
-        };
-        if !self.intercept(intercept)?.active {
-            return Ok(ActiveMessageWait::Closed);
-        }
-        Ok(match self.wait_message(intercept)? {
-            Some(message) => ActiveMessageWait::Message(message),
-            None => ActiveMessageWait::Pending,
-        })
-    }
-
-    pub fn wait_message(
-        &mut self,
-        intercept: InterceptHandle,
-    ) -> Result<Option<WorkspaceMessage>, WorkspaceError> {
-        match self.prepare_message_wait(intercept)? {
-            PreparedActiveMessageWait::Message(delivery) => {
-                let (commit, message) = (*delivery).into_parts();
-                self.commit_message_delivery(commit)?;
-                Ok(Some(message))
-            },
-            PreparedActiveMessageWait::Pending(_) | PreparedActiveMessageWait::Closed(_) => {
-                Ok(None)
-            },
-        }
     }
 
     pub fn end_intercept(&mut self, intercept: InterceptHandle) -> Result<(), WorkspaceError> {
