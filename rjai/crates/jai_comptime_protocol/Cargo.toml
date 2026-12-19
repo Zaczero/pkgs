@@ -8,12 +8,12 @@ workspace = true
 
 [dependencies]
 bitflags.workspace = true
+jai_base.workspace = true
+jai_codetree.workspace = true
+jai_semantic_model.workspace = true
 serde.workspace = true
-jai_base = { path = "../jai_base" }
-jai_codetree = { path = "../jai_codetree" }
-jai_semantic_model = { path = "../jai_semantic_model" }
 
 [dev-dependencies]
-jai_codetree = { path = "../jai_codetree", features = ["test-fixtures"] }
-jai_parse = { path = "../jai_parse" }
+jai_codetree = { workspace = true, features = ["test-fixtures"] }
+jai_parse.workspace = true
 postcard.workspace = true

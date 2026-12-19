@@ -4,11 +4,11 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-jai_asm_x64 = { path = "../jai_asm_x64" }
-jai_base = { path = "../jai_base" }
-jai_core = { path = "../jai_core" }
-jai_intern = { path = "../jai_intern" }
-jai_ir = { path = "../jai_ir" }
+jai_asm_x64.workspace = true
+jai_base.workspace = true
+jai_core.workspace = true
+jai_intern.workspace = true
+jai_ir.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
 

@@ -4,23 +4,23 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-serde.workspace = true
-thiserror.workspace = true
-jai_asm_x64 = { path = "../jai_asm_x64" }
-jai_abi = { path = "../jai_abi" }
-jai_base = { path = "../jai_base" }
-jai_codetree = { path = "../jai_codetree" }
-jai_comptime_protocol = { path = "../jai_comptime_protocol" }
-jai_semantic_model = { path = "../jai_semantic_model" }
-num-bigint = "0.4"
-num-traits = "0.2"
+jai_abi.workspace = true
+jai_asm_x64.workspace = true
+jai_base.workspace = true
+jai_codetree.workspace = true
+jai_comptime_protocol.workspace = true
+jai_semantic_model.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
 rustc-hash.workspace = true
+serde.workspace = true
 smallvec.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-jai_semantic_model = { path = "../jai_semantic_model", features = ["test-fixtures"] }
-jai_test_support = { path = "../jai_test_support" }
-jai_ir = { path = "../jai_ir" }
+jai_ir.workspace = true
+jai_semantic_model = { workspace = true, features = ["test-fixtures"] }
+jai_test_support.workspace = true
 
 [lints]
 workspace = true

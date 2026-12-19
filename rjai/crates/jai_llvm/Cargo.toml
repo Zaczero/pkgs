@@ -7,20 +7,20 @@ publish.workspace = true
 static-llvm = []
 
 [dependencies]
-thiserror.workspace = true
+jai_semantic_model.workspace = true
+libloading.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
-libloading = "0.9.0"
-jai_semantic_model = { path = "../jai_semantic_model" }
+thiserror.workspace = true
 
 [target.'cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))'.dependencies]
-libc = "0.2.189"
+libc = { workspace = true, features = ["default"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
-jai_test_support = { path = "../jai_test_support" }
+jai_test_support.workspace = true
 
 [lints]
 workspace = true

@@ -8,27 +8,27 @@ publish.workspace = true
 ignored = ["jai_runtime_staticlib"]
 
 [dependencies]
+jai_runtime_abi.workspace = true
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
-jai_runtime_abi = { path = "../jai_runtime_abi" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = { version = "0.2", default-features = false }
+libc.workspace = true
 # The same runtime archive serves executables and late-loaded libraries.
 # Let the executable linker relax the allocator's TLS accesses.
 libmimalloc-sys = { version = "0.1", features = ["local_dynamic_tls"] }
 
 [build-dependencies]
 blake3.workspace = true
-cc = "1.13"
-jai_runtime_abi = { path = "../jai_runtime_abi" }
+cc.workspace = true
+jai_runtime_abi.workspace = true
 
 [dev-dependencies]
-jai_runtime_staticlib = { path = "../jai_runtime_staticlib", artifact = "staticlib" }
-jai_base = { path = "../jai_base" }
-jai_codegen_llvm = { path = "../jai_codegen_llvm" }
-jai_link = { path = "../jai_link" }
-jai_test_support = { path = "../jai_test_support" }
-jai_semantic_model = { path = "../jai_semantic_model" }
+jai_base.workspace = true
+jai_codegen_llvm.workspace = true
+jai_link.workspace = true
+jai_runtime_staticlib.workspace = true
+jai_semantic_model.workspace = true
+jai_test_support.workspace = true
 
 [lints]
 workspace = true

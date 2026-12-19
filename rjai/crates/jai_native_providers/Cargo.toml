@@ -14,15 +14,15 @@ freetype = []
 
 [build-dependencies]
 blake3.workspace = true
-jai_module_libraries = { path = "../jai_module_libraries" }
+jai_module_libraries.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 blake3.workspace = true
-jai_base = { path = "../jai_base" }
-jai_module_libraries = { path = "../jai_module_libraries" }
+jai_base.workspace = true
+jai_module_libraries.workspace = true
 serde_json.workspace = true
-tempfile = "3.27.0"
+tempfile.workspace = true
 
 [lints]
 workspace = true

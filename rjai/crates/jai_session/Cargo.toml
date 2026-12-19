@@ -7,22 +7,22 @@ publish.workspace = true
 compiler-wait-fixture = []
 
 [dependencies]
-jai_codetree = { path = "../jai_codetree" }
-jai_base = { path = "../jai_base" }
-jai_core = { path = "../jai_core" }
-jai_intern = { path = "../jai_intern" }
-jai_ir = { path = "../jai_ir" }
-jai_parse = { path = "../jai_parse" }
-jai_check = { path = "../jai_check" }
-jai_compiler_schema = { path = "../jai_compiler_schema" }
-jai_comptime_protocol = { path = "../jai_comptime_protocol" }
-jai_engine = { path = "../jai_engine" }
-jai_lower_jir = { path = "../jai_lower_jir" }
-jai_module_libraries = { path = "../jai_module_libraries" }
-jai_semantic_model = { path = "../jai_semantic_model" }
-jai_jir = { path = "../jai_jir" }
-jai_vm = { path = "../jai_vm" }
 hashbrown.workspace = true
+jai_base.workspace = true
+jai_check.workspace = true
+jai_codetree.workspace = true
+jai_compiler_schema.workspace = true
+jai_comptime_protocol.workspace = true
+jai_core.workspace = true
+jai_engine.workspace = true
+jai_intern.workspace = true
+jai_ir.workspace = true
+jai_jir.workspace = true
+jai_lower_jir.workspace = true
+jai_module_libraries.workspace = true
+jai_parse.workspace = true
+jai_semantic_model.workspace = true
+jai_vm.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true

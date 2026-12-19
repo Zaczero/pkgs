@@ -5,9 +5,9 @@ publish.workspace = true
 
 [dependencies]
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "instr_info", "op_code_info", "intel"] }
-jai_base = { path = "../jai_base" }
-jai_parse = { path = "../jai_parse" }
-rustc_apfloat = "0.2.3"
+jai_base.workspace = true
+jai_parse.workspace = true
+rustc_apfloat.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

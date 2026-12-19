@@ -76,18 +76,54 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-anstyle = "1"
 bitflags = "2.13.1"
 blake3 = "1"
+cc = "1.13"
 hashbrown = { version = "0.17", default-features = false }
-imbl = "7.0.2"
-memchr = "2.8.3"
+jai_abi = { path = "crates/jai_abi" }
+jai_asm_x64 = { path = "crates/jai_asm_x64" }
+jai_base = { path = "crates/jai_base" }
+jai_check = { path = "crates/jai_check" }
+jai_codegen_llvm = { path = "crates/jai_codegen_llvm" }
+jai_codetree = { path = "crates/jai_codetree" }
+jai_compiler_schema = { path = "crates/jai_compiler_schema" }
+jai_comptime_protocol = { path = "crates/jai_comptime_protocol" }
+jai_core = { path = "crates/jai_core" }
+jai_engine = { path = "crates/jai_engine" }
+jai_intern = { path = "crates/jai_intern" }
+jai_ir = { path = "crates/jai_ir" }
+jai_jir = { path = "crates/jai_jir" }
+jai_link = { path = "crates/jai_link" }
+jai_lower_jir = { path = "crates/jai_lower_jir" }
+jai_memory = { path = "crates/jai_memory" }
+jai_module_libraries = { path = "crates/jai_module_libraries" }
+jai_native_providers = { path = "crates/jai_native_providers", default-features = false }
+jai_parse = { path = "crates/jai_parse" }
+jai_process = { path = "crates/jai_process" }
+jai_runtime = { path = "crates/jai_runtime" }
+jai_runtime_abi = { path = "crates/jai_runtime_abi" }
+jai_runtime_staticlib = { path = "crates/jai_runtime_staticlib", artifact = "staticlib" }
+jai_semantic_model = { path = "crates/jai_semantic_model" }
+jai_session = { path = "crates/jai_session" }
+jai_telemetry = { path = "crates/jai_telemetry" }
+jai_test_allocator = { path = "crates/jai_test_allocator" }
+jai_test_support = { path = "crates/jai_test_support" }
+jai_vm = { path = "crates/jai_vm" }
+libc = { version = "0.2.189", default-features = false }
+libloading = "0.9.0"
+num-bigint = "0.4.6"
+num-traits = "0.2.19"
+object = { version = "0.39", default-features = false }
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 rustc-hash = "2"
+rustc_apfloat = "0.2.3"
+rustix = { version = "1.1.5", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 smallvec = "1.15.2"
+tempfile = "3.27.0"
 thiserror = "2"
+windows-sys = "0.61"
 
 [workspace.lints.rust]
 warnings = "warn"

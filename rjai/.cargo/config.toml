@@ -3,7 +3,7 @@
 [unstable]
 profile-rustflags = true
 # Artifact dependencies give the compiler the exact path of the runtime
-# staticlib it links (`CARGO_STATICLIB_FILE_JAI_RUNTIME`).
+# staticlib it links (`CARGO_STATICLIB_FILE_JAI_RUNTIME_STATICLIB`).
 bindeps = true
 
 # Cargo builds the runtime linked into user programs together with the compiler.

@@ -7,22 +7,22 @@ publish.workspace = true
 test-fixtures = []
 
 [dependencies]
+blake3.workspace = true
+imbl = "7.0.2"
+jai_base.workspace = true
+jai_codetree.workspace = true
+jai_module_libraries.workspace = true
+jai_parse.workspace = true
+jai_runtime_abi.workspace = true
+jai_telemetry.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
+rustc_apfloat.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-blake3.workspace = true
-imbl.workspace = true
-jai_base = { path = "../jai_base" }
-jai_runtime_abi = { path = "../jai_runtime_abi" }
-jai_module_libraries = { path = "../jai_module_libraries" }
-jai_codetree = { path = "../jai_codetree" }
-jai_parse = { path = "../jai_parse" }
-jai_telemetry = { path = "../jai_telemetry" }
-num-bigint = "0.4.6"
-num-traits = "0.2.19"
-rustc_apfloat = "0.2.3"
 
 [dev-dependencies]
-jai_test_allocator = { path = "../jai_test_allocator" }
+jai_test_allocator.workspace = true
 
 [lints]
 workspace = true

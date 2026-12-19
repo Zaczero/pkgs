@@ -180,7 +180,12 @@ fn runtime_source_identity(manifest_dir: &Path) -> blake3::Hash {
         .parent()
         .and_then(Path::parent)
         .expect("runtime workspace");
-    let mut inputs = vec![workspace.join("Cargo.lock"), manifest_dir.join("build.rs")];
+    // Inherited dependency features can change without changing Cargo.lock.
+    let mut inputs = vec![
+        workspace.join("Cargo.toml"),
+        workspace.join("Cargo.lock"),
+        manifest_dir.join("build.rs"),
+    ];
     // The archive bundles these crates, and the ABI crate defines constants
     // generated code relies on.
     let crates = manifest_dir

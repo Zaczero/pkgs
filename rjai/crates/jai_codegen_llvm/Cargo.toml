@@ -11,31 +11,31 @@ ignored = ["jai_runtime_staticlib"]
 static-llvm = ["jai_llvm/static-llvm"]
 
 [dependencies]
-num-bigint = "0.4"
-jai_runtime_abi = { path = "../jai_runtime_abi" }
-jai_abi = { path = "../jai_abi" }
-jai_asm_x64 = { path = "../jai_asm_x64" }
-jai_base = { path = "../jai_base" }
-jai_jir = { path = "../jai_jir" }
-jai_semantic_model = { path = "../jai_semantic_model" }
+jai_abi.workspace = true
+jai_asm_x64.workspace = true
+jai_base.workspace = true
+jai_jir.workspace = true
 jai_llvm = { path = "../jai_llvm" }
+jai_runtime_abi.workspace = true
+jai_semantic_model.workspace = true
+num-bigint.workspace = true
 
 [dev-dependencies]
-jai_semantic_model = { path = "../jai_semantic_model", features = ["test-fixtures"] }
-jai_base = { path = "../jai_base" }
-jai_link = { path = "../jai_link" }
-jai_runtime = { path = "../jai_runtime" }
-jai_runtime_staticlib = { path = "../jai_runtime_staticlib", artifact = "staticlib" }
-jai_check = { path = "../jai_check" }
-jai_core = { path = "../jai_core" }
-jai_intern = { path = "../jai_intern" }
-jai_ir = { path = "../jai_ir" }
-jai_parse = { path = "../jai_parse" }
-jai_lower_jir = { path = "../jai_lower_jir" }
-jai_session = { path = "../jai_session" }
-jai_test_support = { path = "../jai_test_support" }
-jai_vm = { path = "../jai_vm" }
-object = { version = "0.39", default-features = false, features = ["read", "std"] }
+jai_base.workspace = true
+jai_check.workspace = true
+jai_core.workspace = true
+jai_intern.workspace = true
+jai_ir.workspace = true
+jai_link.workspace = true
+jai_lower_jir.workspace = true
+jai_parse.workspace = true
+jai_runtime.workspace = true
+jai_runtime_staticlib.workspace = true
+jai_semantic_model = { workspace = true, features = ["test-fixtures"] }
+jai_session.workspace = true
+jai_test_support.workspace = true
+jai_vm.workspace = true
+object = { workspace = true, features = ["read", "std"] }
 
 [lints]
 workspace = true

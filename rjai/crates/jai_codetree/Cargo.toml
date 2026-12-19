@@ -7,11 +7,11 @@ publish.workspace = true
 test-fixtures = []
 
 [dependencies]
-jai_parse = { path = "../jai_parse" }
-thiserror.workspace = true
-jai_ir = { path = "../jai_ir" }
+jai_base.workspace = true
+jai_ir.workspace = true
+jai_parse.workspace = true
 serde.workspace = true
-jai_base = { path = "../jai_base" }
+thiserror.workspace = true
 
 [lints]
 workspace = true

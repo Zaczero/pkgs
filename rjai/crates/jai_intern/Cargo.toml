@@ -4,11 +4,11 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-jai_base = { path = "../jai_base" }
-jai_core = { path = "../jai_core" }
+bitflags.workspace = true
+jai_base.workspace = true
+jai_core.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
-bitflags.workspace = true
 thiserror.workspace = true
 
 [lints]

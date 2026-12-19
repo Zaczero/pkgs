@@ -9,15 +9,15 @@ ignored = ["jai_runtime_staticlib"]
 
 [dependencies]
 blake3.workspace = true
-jai_base = { path = "../jai_base" }
-jai_module_libraries = { path = "../jai_module_libraries" }
-jai_process = { path = "../jai_process" }
-jai_native_providers = { path = "../jai_native_providers", default-features = false, features = ["stb-image", "stb-image-write", "stb-image-resize", "stb-vorbis", "freetype"] }
-jai_runtime = { path = "../jai_runtime" }
-jai_runtime_staticlib = { path = "../jai_runtime_staticlib", artifact = "staticlib" }
+jai_base.workspace = true
+jai_module_libraries.workspace = true
+jai_native_providers = { workspace = true, features = ["stb-image", "stb-image-write", "stb-image-resize", "stb-vorbis", "freetype"] }
+jai_process.workspace = true
+jai_runtime.workspace = true
+jai_runtime_staticlib.workspace = true
 
 [dev-dependencies]
-jai_test_support = { path = "../jai_test_support" }
+jai_test_support.workspace = true
 
 [lints]
 workspace = true

@@ -5,10 +5,10 @@ publish.workspace = true
 
 [dependencies]
 hashbrown.workspace = true
+jai_base.workspace = true
 rustc-hash.workspace = true
-smallvec.workspace = true
 serde_json.workspace = true
-jai_base = { path = "../jai_base" }
+smallvec.workspace = true
 
 [lints]
 workspace = true

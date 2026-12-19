@@ -4,19 +4,19 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-jai_codetree = { path = "../jai_codetree" }
-jai_asm_x64 = { path = "../jai_asm_x64" }
-jai_abi = { path = "../jai_abi" }
-jai_base = { path = "../jai_base" }
-jai_core = { path = "../jai_core" }
-jai_intern = { path = "../jai_intern" }
-jai_ir = { path = "../jai_ir" }
-jai_check = { path = "../jai_check" }
-jai_jir = { path = "../jai_jir" }
-jai_semantic_model = { path = "../jai_semantic_model" }
-jai_parse = { path = "../jai_parse" }
-jai_vm = { path = "../jai_vm" }
 hashbrown.workspace = true
+jai_abi.workspace = true
+jai_asm_x64.workspace = true
+jai_base.workspace = true
+jai_check.workspace = true
+jai_codetree.workspace = true
+jai_core.workspace = true
+jai_intern.workspace = true
+jai_ir.workspace = true
+jai_jir.workspace = true
+jai_parse.workspace = true
+jai_semantic_model.workspace = true
+jai_vm.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true

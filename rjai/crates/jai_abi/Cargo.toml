@@ -4,11 +4,11 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-jai_semantic_model = { path = "../jai_semantic_model" }
+jai_semantic_model.workspace = true
 
 [dev-dependencies]
-jai_semantic_model = { path = "../jai_semantic_model", features = ["test-fixtures"] }
-jai_test_support = { path = "../jai_test_support" }
+jai_semantic_model = { workspace = true, features = ["test-fixtures"] }
+jai_test_support.workspace = true
 
 [lints]
 workspace = true

@@ -11,17 +11,17 @@ name = "update-compiler-schema"
 required-features = ["schema-gen"]
 
 [dependencies]
-jai_codetree = { path = "../jai_codetree" }
-jai_base = { path = "../jai_base" }
-jai_parse = { path = "../jai_parse", optional = true }
+jai_base.workspace = true
+jai_codetree.workspace = true
+jai_parse = { workspace = true, optional = true }
 ron = { version = "0.8", optional = true }
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]
+jai_parse.workspace = true
+jai_test_support.workspace = true
 ron = "0.8"
 serde.workspace = true
-jai_parse = { path = "../jai_parse" }
-jai_test_support = { path = "../jai_test_support" }
 
 [lints]
 workspace = true

@@ -4,40 +4,40 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-jai_parse = { path = "../jai_parse" }
-thiserror.workspace = true
-jai_runtime_abi = { path = "../jai_runtime_abi" }
-serde.workspace = true
-jai_base = { path = "../jai_base" }
-jai_jir = { path = "../jai_jir" }
-jai_comptime_protocol = { path = "../jai_comptime_protocol" }
-jai_codetree = { path = "../jai_codetree" }
-jai_semantic_model = { path = "../jai_semantic_model" }
+jai_asm_x64.workspace = true
+jai_base.workspace = true
+jai_codetree.workspace = true
+jai_comptime_protocol.workspace = true
+jai_engine.workspace = true
 jai_ffi = { path = "../jai_ffi" }
-jai_memory = { path = "../jai_memory" }
-jai_engine = { path = "../jai_engine" }
-jai_module_libraries = { path = "../jai_module_libraries" }
-jai_asm_x64 = { path = "../jai_asm_x64" }
-libc = "0.2"
+jai_jir.workspace = true
+jai_memory.workspace = true
+jai_module_libraries.workspace = true
+jai_parse.workspace = true
+jai_runtime_abi.workspace = true
+jai_semantic_model.workspace = true
+libc = { workspace = true, features = ["default"] }
+num-bigint = { workspace = true, features = ["serde"] }
+num-traits.workspace = true
 postcard.workspace = true
-num-bigint = { version = "0.4.6", features = ["serde"] }
-num-traits = "0.2.19"
+serde.workspace = true
+thiserror.workspace = true
 
 [build-dependencies]
-cc = "1.13"
+cc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1.1.5", default-features = false, features = ["fs", "net", "std"] }
+rustix = { workspace = true, features = ["fs", "net", "std"] }
 
 [dev-dependencies]
-jai_codetree = { path = "../jai_codetree", features = ["test-fixtures"] }
-jai_semantic_model = { path = "../jai_semantic_model", features = ["test-fixtures"] }
-jai_compiler_schema = { path = "../jai_compiler_schema", features = ["schema-gen"] }
-jai_session = { path = "../jai_session", features = ["compiler-wait-fixture"] }
-jai_test_support = { path = "../jai_test_support" }
+jai_codetree = { workspace = true, features = ["test-fixtures"] }
+jai_compiler_schema = { workspace = true, features = ["schema-gen"] }
+jai_semantic_model = { workspace = true, features = ["test-fixtures"] }
+jai_session = { workspace = true, features = ["compiler-wait-fixture"] }
+jai_test_support.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_Memory"] }
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_Memory"] }
 
 [lints]
 workspace = true

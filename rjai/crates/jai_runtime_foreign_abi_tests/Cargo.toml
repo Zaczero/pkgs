@@ -5,7 +5,7 @@ publish.workspace = true
 autotests = false
 
 [build-dependencies]
-cc = "1.4"
+cc.workspace = true
 
 [[test]]
 name = "foreign_abi"
