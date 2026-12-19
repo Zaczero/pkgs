@@ -193,12 +193,16 @@ def verify_link_map(lines, work, architecture):
     seen = set()
     startup = set()
     checked_nonshared = False
-    crt = re.compile(r'(?:^|\s)(\S*/[A-Za-z]*crt\w*\.o):\(')
+    # LLD names inputs alongside sections; GNU ld lists them in LOAD records.
+    # A bare object at the end of a line can also be a discarded section.
+    crt = r'(\S*/[A-Za-z]*crt\w*\.o)'
+    lld_crt = re.compile(rf'(?:^|\s){crt}:\(')
+    gnu_crt = re.compile(rf'^LOAD\s+{crt}\s*$')
     member = re.compile(
         r'(?:^|\s)(?:(' + re.escape(str(work)) + r'/[^()]*?\.a)|([^\s()]+\.a))\('
     )
     for line in lines:
-        if 'crt' in line and (match := crt.search(line)):
+        if 'crt' in line and (match := gnu_crt.match(line) or lld_crt.search(line)):
             startup.add(Path(match[1]))
         if '.a(' not in line:
             continue

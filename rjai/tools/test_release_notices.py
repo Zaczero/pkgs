@@ -93,7 +93,9 @@ class ReleaseNotices(unittest.TestCase):
         archive = notices.ARM64_GLIBC_NONSHARED
         lines = [
             f' {work}/static-libs/{lib}(member.o):(.text)' for lib in notices.STATIC
-        ] + [f' /usr/lib/{name}:(.text)' for name in notices.GLIBC_STARTUP['arm64']]
+        ]
+        lib = '/usr/lib/gcc/aarch64-linux-gnu/11/../../../aarch64-linux-gnu'
+        lines += [f'LOAD {lib}/{name}\n' for name in ('Scrt1.o', 'crti.o', 'crtn.o')]
         selected = [
             f' {archive}(atexit.oS) main.o (atexit)',
             f' .text 0x00000000 0x04 {archive}(pthread_atfork.oS)',
@@ -109,6 +111,14 @@ class ReleaseNotices(unittest.TestCase):
             self.assertEqual(
                 sum(call.args == (archive,) for call in digest.call_args_list), 1
             )
+            with self.assertRaisesRegex(ValueError, 'lacks startup.*crtn'):
+                notices.verify_link_map(
+                    [*lines[:-1], f' .text 0x00000000 0x0 {lib}/crtn.o'], work, 'arm64'
+                )
+            with self.assertRaisesRegex(ValueError, 'unreviewed startup.*crt1'):
+                notices.verify_link_map([*lines, f'LOAD {lib}/crt1.o'], work, 'arm64')
+            with self.assertRaisesRegex(ValueError, 'unreviewed startup'):
+                notices.verify_link_map(lines, work, 'amd64')
             for entry, error in (
                 (f'{archive}(unreviewed.oS)', 'unreviewed static link member'),
                 (f'{archive}(atexit.oS', 'unreviewed static link member'),
