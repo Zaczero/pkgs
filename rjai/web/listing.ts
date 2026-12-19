@@ -1,5 +1,5 @@
 /** Source and assembly share one color and one navigation target per authored line. */
-import { decodeAssembly, type Target } from "../playground/assembly.ts";
+import { type Assembly, decodeAssembly, type Target } from "../playground/assembly.ts";
 
 function instruction(text: string) {
   const row = document.createElement("span");
@@ -26,6 +26,41 @@ function instruction(text: string) {
   return row;
 }
 
+/** Optimizers reorder and repeat lines. Avoid touching colors in both panes,
+ * prioritizing source neighbors if a line meets every tint in the listing. */
+export function lineTints(functions: Assembly["functions"]) {
+  const palette = ["tint3", "tint4", "tint5", "tint0", "tint1", "tint2"];
+  const neighbors = new Map<number, Set<number>>();
+  for (const fn of functions) {
+    let last = 0;
+    for (const [line] of fn.lines) {
+      if (line === last) continue;
+      if (line && !neighbors.has(line)) neighbors.set(line, new Set());
+      if (line && last) {
+        neighbors.get(line)!.add(last);
+        neighbors.get(last)!.add(line);
+      }
+      last = line;
+    }
+  }
+  const tints = new Map<number, string>();
+  for (const [line, adjacent] of neighbors) {
+    const used = new Set(Array.from(adjacent, n => tints.get(n)));
+    let fallback: string | undefined;
+    for (let i = 0; i < palette.length; i++) {
+      const tint = palette[(tints.size + i) % palette.length];
+      if (tint === tints.get(line - 1) || tint === tints.get(line + 1)) continue;
+      fallback ??= tint;
+      if (!used.has(tint)) {
+        fallback = tint;
+        break;
+      }
+    }
+    tints.set(line, fallback!);
+  }
+  return tints;
+}
+
 /** One assembly run per contiguous source range. A line can have several disjoint runs. */
 export function renderListing(pane: HTMLElement, editor: HTMLTextAreaElement, bands: HTMLElement,
   bytes: Uint8Array, target: Target, source: string) {
@@ -42,7 +77,7 @@ export function renderListing(pane: HTMLElement, editor: HTMLTextAreaElement, ba
   const starts = [0];
   for (let i = 0; i < source.length; i++) if (source.charCodeAt(i) === 10) starts.push(i + 1);
   listing.style.setProperty("--gutter", `${Math.max(3, String(starts.length).length + 1)}ch`);
-  const palette = ["tint3", "tint4", "tint5", "tint0", "tint1", "tint2"];
+  const tints = lineTints(functions);
   for (const fn of functions) {
     const section = document.createElement("span");
     section.className = "procedure";
@@ -63,7 +98,7 @@ export function renderListing(pane: HTMLElement, editor: HTMLTextAreaElement, ba
           let group = groups.get(line);
           if (!group) {
             const band = document.createElement("span");
-            band.className = palette[groups.size % palette.length];
+            band.className = tints.get(line)!;
             band.style.top = `${line - 1}lh`;
             colors.append(band);
             groups.set(line, group = { band, runs: [] });
