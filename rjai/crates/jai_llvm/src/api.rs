@@ -6,7 +6,7 @@ macro_rules! llvm_api {
         /// The required LLVM C interface, bound to one process-lifetime provider.
         pub(crate) struct Api {
             #[cfg(not(feature = "static-llvm"))]
-            _library: ::libloading::Library,
+            pub(crate) library: ::libloading::Library,
             $(pub(crate) $opt: Option<unsafe extern "C" fn($($ty2),*) $(-> $ret2)?>,)*
             $($name: unsafe extern "C" fn($($ty),*) $(-> $ret)?,)*
         }
@@ -56,7 +56,7 @@ macro_rules! llvm_api {
                             concat!(stringify!($opt), "\0").as_bytes(),
                         ) }.ok().map(|symbol| *symbol),
                     )*
-                    _library: library,
+                    library,
                     $($name: $name.expect("all LLVM symbols resolved"),)*
                 })
             }

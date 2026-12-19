@@ -157,7 +157,7 @@ impl TargetMachine {
         optimization_level: CodeGenLevel,
         relocation: RelocationModel,
     ) -> Result<Self, LlvmError> {
-        let llvm = &process.llvm;
+        let llvm = Llvm::load()?;
         let physical = target.physical();
         let triple = target.codegen_triple();
         let triple_c = c_string(triple, "target triple")?;
@@ -199,7 +199,7 @@ impl TargetMachine {
             )));
         }
         Ok(Self {
-            llvm: llvm.clone(),
+            llvm,
             mode: process.mode,
             raw,
             target: physical,
@@ -604,7 +604,6 @@ pub enum CodegenMode {
 /// Keep this on the coordinator and share it with codegen workers.
 #[derive(Clone)]
 pub struct CodegenProcess {
-    llvm: Llvm,
     mode: CodegenMode,
 }
 
@@ -653,13 +652,13 @@ impl CodegenProcess {
             api.LLVMInitializeWebAssemblyAsmPrinter();
             api.LLVMInitializeWebAssemblyAsmParser();
         }
-        let process = Self { llvm, mode };
+        let process = Self { mode };
         *applied = Some((process.clone(), options.to_vec()));
         Ok(process)
     }
 
     pub fn context(&self) -> Result<crate::Context, LlvmError> {
-        crate::Context::new(self.llvm.clone())
+        crate::Context::new(Llvm::load()?)
     }
 
     fn parse_options(llvm: &Llvm, mode: CodegenMode, options: &[String]) -> Result<(), LlvmError> {

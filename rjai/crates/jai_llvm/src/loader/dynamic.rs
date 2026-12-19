@@ -12,6 +12,9 @@ use super::{LlvmError, LlvmSource, bindings, provider_version};
 #[cfg_attr(not(any(windows, target_os = "macos")), path = "elf.rs")]
 mod host;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(super) use host::prepare_thread;
+
 const MINIMUM_LLVM_MAJOR: u32 = 20;
 
 /// Library candidates in discovery order, without opening any of them.

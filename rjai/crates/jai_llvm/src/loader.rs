@@ -2,7 +2,7 @@
 
 use std::ffi::{CStr, c_char};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use crate::bindings;
 
@@ -86,25 +86,34 @@ impl std::fmt::Display for LlvmSource {
     }
 }
 
+/// Access to the process provider on a thread prepared to call it.
 #[derive(Clone)]
 pub struct Llvm {
-    loaded: Arc<LoadedLlvm>,
+    loaded: &'static LoadedLlvm,
+    _thread: std::marker::PhantomData<*mut ()>,
 }
 
 impl Llvm {
     /// Initialize the configured LLVM provider once per process. Its function table
     /// is shared; contexts and modules remain owned by their callers.
     pub fn load() -> Result<Self, LlvmError> {
-        static LLVM: OnceLock<Result<Arc<LoadedLlvm>, LlvmError>> = OnceLock::new();
-        LLVM.get_or_init(|| {
-            #[cfg(not(feature = "static-llvm"))]
-            let (api, source) = dynamic::load_configured()?;
-            #[cfg(feature = "static-llvm")]
-            let (api, source) = (bindings::Api::linked(), LlvmSource::Linked);
-            Ok(Arc::new(LoadedLlvm::initialize(api, source)))
+        static LLVM: OnceLock<Result<LoadedLlvm, LlvmError>> = OnceLock::new();
+        let loaded = LLVM
+            .get_or_init(|| {
+                #[cfg(not(feature = "static-llvm"))]
+                let (api, source) = dynamic::load_configured()?;
+                #[cfg(feature = "static-llvm")]
+                let (api, source) = (bindings::Api::linked(), LlvmSource::Linked);
+                Ok(LoadedLlvm::initialize(api, source))
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        #[cfg(all(not(feature = "static-llvm"), target_os = "linux", target_env = "gnu"))]
+        dynamic::prepare_thread(&loaded.api.library)?;
+        Ok(Self {
+            loaded,
+            _thread: std::marker::PhantomData,
         })
-        .clone()
-        .map(|loaded| Self { loaded })
     }
 
     /// Identify the provider used by this process.
@@ -131,7 +140,7 @@ impl Llvm {
     }
 
     pub(crate) fn same_provider(&self, other: &Llvm) -> bool {
-        Arc::ptr_eq(&self.loaded, &other.loaded)
+        std::ptr::eq(self.loaded, other.loaded)
     }
 }
 

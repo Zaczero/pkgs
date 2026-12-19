@@ -131,6 +131,32 @@ pub(super) fn open(path: &Path) -> Result<libloading::Library, Box<dyn std::erro
     Ok(unsafe { libloading::Library::new(path) }?)
 }
 
+// Rust workers start through the base libc, which initializes only its own
+// ctype tables. Install the default locale in the isolated libc as well.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(in crate::loader) fn prepare_thread(
+    library: &'static libloading::Library,
+) -> Result<(), super::LlvmError> {
+    use libc::locale_t;
+    type UseLocale = unsafe extern "C" fn(locale_t) -> locale_t;
+    const LC_GLOBAL_LOCALE: locale_t = std::ptr::without_provenance_mut(usize::MAX);
+    thread_local! {
+        static READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !READY.get() {
+        // SAFETY: this is glibc's public uselocale ABI. Resolve through the
+        // process-lifetime LLVM handle, not the compiler's own libc.
+        let use_locale = unsafe { library.get::<UseLocale>(c"uselocale") }.map_err(|error| {
+            super::LlvmError::missing_symbols(format!("LLVM provider lacks uselocale: {error}"))
+        })?;
+        // SAFETY: glibc defines LC_GLOBAL_LOCALE as (locale_t)-1. It always
+        // installs this locale, even if the previous TLS slot was null.
+        unsafe { use_locale(LC_GLOBAL_LOCALE) };
+        READY.set(true);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +197,25 @@ mod tests {
                 .unwrap();
             assert_ne!(native_identity(), compiler_identity());
         }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn isolated_ctype_tables_are_ready_on_codegen_workers() {
+        let process = crate::CodegenProcess::claim(crate::CodegenMode::Normal, &[]).unwrap();
+        std::thread::spawn(move || {
+            let context = process.context().unwrap();
+            let library = &context.llvm().api().library;
+            type CtypeTable = unsafe extern "C" fn() -> *const *const u16;
+            // SAFETY: glibc's <ctype.h> accessor returns the address of the
+            // calling thread's table pointer, which can itself be null.
+            unsafe {
+                let table = library.get::<CtypeTable>(c"__ctype_b_loc").unwrap();
+                assert!(!(*table()).is_null());
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
