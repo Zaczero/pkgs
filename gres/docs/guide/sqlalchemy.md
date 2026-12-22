@@ -6,17 +6,9 @@ description: Use Gres's async SQLAlchemy 2.1 dialect (postgresql+gres) and run m
 
 Gres ships an asyncio dialect for [SQLAlchemy 2.1+](https://docs.sqlalchemy.org/en/21/orm/extensions/asyncio.html) under the `postgresql+gres` URL scheme.
 
-=== "uv"
-
-    ```bash
-    uv add 'gres[sqlalchemy]'
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install 'gres[sqlalchemy]'
-    ```
+```bash
+uv add 'gres[sqlalchemy]'
+```
 
 ```python
 import asyncio

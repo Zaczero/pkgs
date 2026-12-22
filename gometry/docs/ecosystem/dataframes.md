@@ -136,7 +136,7 @@ import gometry as gm
 
 points = gm.points([21.0, 22.0], [52.0, 52.5], space=gm.Space(crs=4326))
 geometries = points.buffer(500)
-series = geometries.to_polars(name="geometry")
+series = geometries.to_polars()
 geometry = gm.from_polars(series)
 areas = geometry.area
 

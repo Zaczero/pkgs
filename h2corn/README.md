@@ -63,7 +63,6 @@ pip install h2corn
 Run your ASGI 3 app with `uv run h2corn module:app` (or `h2corn module:app` with pip). To try [FastAPI](https://fastapi.tiangolo.com/), save this as `hello.py`:
 
 ```python
-# hello.py
 from fastapi import FastAPI
 
 app = FastAPI()
@@ -74,17 +73,9 @@ async def index():
     return {'message': 'hello from h2corn'}
 ```
 
-With uv:
-
 ```bash
-uv run --with fastapi h2corn hello:app
-```
-
-Or with pip:
-
-```bash
-pip install fastapi
-h2corn hello:app
+uv add fastapi
+uv run h2corn hello:app
 ```
 
 Visit <http://127.0.0.1:8000/> to see `{"message":"hello from h2corn"}`. Add `--reload` for local development.

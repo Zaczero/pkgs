@@ -56,12 +56,12 @@
 ## Installation
 
 ```bash
-uv add gometry # or: pip install gometry
+uv add gometry
 ```
 
 On x86_64, wheels require an x86-64-v2 CPU (roughly 2009 or newer); arm64
 wheels target native arm64. The [installation guide](https://gometry.monicz.dev/installation/)
-covers requirements and extras for [PyArrow](https://arrow.apache.org/docs/python/),
+covers pip, requirements, and extras for [PyArrow](https://arrow.apache.org/docs/python/),
 [pandas](https://pandas.pydata.org/), [Polars](https://pola.rs/),
 [GeoPandas](https://geopandas.org/), and [lonboard](https://developmentseed.org/lonboard/)
 notebook maps.
@@ -93,8 +93,10 @@ Arrays return NumPy ndarrays instead of Python-object lists:
 
 ```python
 import gometry as gm
-area = gm.box(20.0, 51.0, 22.0, 53.0, space=gm.Space(crs=4326))
-points = gm.points([21.0, 30.0], [52.0, 52.0], space=gm.Space(crs=4326))
+
+space = gm.Space(crs=4326)
+area = gm.box(20.0, 51.0, 22.0, 53.0, space=space)
+points = gm.points([21.0, 30.0], [52.0, 52.0], space=space)
 mask = gm.contains(area, points)
 print(type(mask).__name__, mask.tolist())  # ndarray [True, False]
 ```

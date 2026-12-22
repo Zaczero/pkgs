@@ -219,7 +219,7 @@ await `server.wait_closed()` before reusing the server.
 
 `lifespan.shutdown` arrives **after** requests drain. To end long-running
 requests when draining starts, share `h2corn.drain`'s `wait` callback via
-lifespan state. Run this `app.py` with `h2corn app:app --lifespan on`.
+lifespan state. Run `h2corn app:app --lifespan on` to enable the drain extension.
 Each HTTP request ends on drain or after 20 seconds, whichever comes first.
 
 ```python title="app.py"
@@ -262,8 +262,8 @@ Startup rollback, for example, can run cleanup without any drain notice.
 
 ## Constant GET responses
 
-With `--lifespan on`, the **top-level** ASGI callable can offer constant
-`200` responses through the optional `h2corn.http.static` extension.
+Use `--lifespan on` to enable `h2corn.http.static`: the **top-level** ASGI
+callable can offer constant `200` responses.
 Only offer in-memory representations that are the same for every host
 and client making a matching request. A hit skips the HTTP application
 entirely, including authentication, middleware, request IDs, metrics and

@@ -13,8 +13,8 @@ import asyncio
 from gres import Pool, scalar
 
 
-async def main() -> None:
-    async with Pool(max_size=10) as pool:
+async def main():
+    async with Pool() as pool:
         await pool.execute(
             'CREATE TABLE station(id int PRIMARY KEY, name text NOT NULL)'
         )

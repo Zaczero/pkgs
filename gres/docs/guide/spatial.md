@@ -6,17 +6,9 @@ description: Query PostGIS with Gres and gometry, match CRSs to database SRIDs, 
 
 Gres transfers [PostGIS](https://postgis.net/documentation/) `geometry` and `geography` in binary. The `postgis` extra decodes them as [gometry](https://gometry.monicz.dev/) objects with the database's CRS and edge model. For [raw EWKB](#exact-ewkb-transport) without `gometry`, use `Decoding(geometry='exact')`.
 
-=== "uv"
-
-    ```bash
-    uv add 'gres[postgis]'
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install 'gres[postgis]'
-    ```
+```bash
+uv add 'gres[postgis]'
+```
 
 The target database needs `CREATE EXTENSION postgis` with its types and functions on the session's `search_path`.
 

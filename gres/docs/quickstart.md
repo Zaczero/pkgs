@@ -13,7 +13,7 @@ connections, Gres [verifies the server certificate](guide/connections.md#tls-and
 
 ## Fetch a typed row
 
-Run this on Python 3.14 or newer. The query selects literal values so you can run it against an empty database.
+This example uses Python 3.14 template strings.
 
 ```{.python data-min-python="3.14"}
 import asyncio
@@ -28,7 +28,7 @@ class Station:
     name: str
 
 
-async def main() -> None:
+async def main():
     station_id = 1
     async with Pool() as pool:
         station = await pool.fetch_one(
@@ -41,9 +41,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Save it as `stations.py` and run `uv run python stations.py`. `Pool()` reads
-your connection settings on entry and opens more sessions as needed. Run
-independent queries directly on the pool.
+Save it as `stations.py` and run `uv run python stations.py`.
 
 `row=Station` takes the named `id` and `name` columns. Without `row=`, Gres
 returns a dictionary. For one column, use `row=scalar(int)` or the appropriate
@@ -86,7 +84,7 @@ class Account:
     balance: int
 
 
-async def main() -> None:
+async def main():
     async with Pool() as pool:
         async with pool.connection() as db:
             async with db.transaction() as tx:
@@ -127,7 +125,7 @@ import asyncio
 from gres import Connection, scalar
 
 
-async def main() -> None:
+async def main():
     async with Connection() as db:
         await db.execute(
             'CREATE TEMP TABLE reading(sensor int, value float8)'

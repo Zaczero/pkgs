@@ -390,10 +390,12 @@ geometry and let the factory transform it first.
 ```python exec="on" source="block" result="text"
 import gometry as gm
 area = gm.box(20.0, 51.0, 22.0, 53.0, space=gm.Space(crs=4326, model='chart'))
-projected = area.to_space(gm.Space(crs=3857, model="planar"))
+web_mercator = gm.Space(crs=3857)
+projected = area.to_space(web_mercator)
+point = gm.Point(21.0, 52.0, space=area.space).to_space(web_mercator)
 cov = gm.h3_cover(projected, resolution=5)
 print('# cells:', len(cov))
-print('projected candidate:', gm.covers(projected, gm.Point(21.0, 52.0, space=area.space).to_space(gm.Space(crs=3857, model="planar"))))
+print('projected candidate:', gm.covers(projected, point))
 
 ```
 
@@ -651,7 +653,7 @@ point = gm.Point(13.4, 52.5, space=gm.Space(crs=4326, model='chart'))
 print('geohash:', gm.GeohashCell(point, precision=6).token)
 print('tile:', gm.Tile(point, zoom=12).token)
 area = gm.box(13.2, 52.4, 13.6, 52.6, space=gm.Space(crs=4326, model='chart'))
-cov = gm.geohash_cover(area, precision=5, cell_rule='overlap')
+cov = gm.geohash_cover(area, precision=5)
 print('# geohash cells:', len(cov))
 print('covers a point:', gm.covers(area, gm.Point(13.4, 52.5, space=gm.Space(crs=4326, model='chart'))))
 tiles = gm.tile_cover(area, zoom=10)

@@ -108,7 +108,7 @@ unreferenced coordinates uses Cartesian measurement.
     b = gm.Point(22.0, 52.0, space=geographic)
     print("ellipsoidal area (m²):", round(area.area))
     print("geodesic distance (m):", round(gm.distance(a, b)))
-    print("projected area (m²):", round(area.to_space(gm.Space(crs=area.estimate_local_crs(), model="planar")).area))
+    print("projected area (m²):", round(area.to_space(gm.Space(crs=area.estimate_local_crs())).area))
     ```
 
 ### STRtree and prepare → SpatialIndex

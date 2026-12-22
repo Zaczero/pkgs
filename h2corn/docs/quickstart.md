@@ -4,8 +4,8 @@ description: Run an ASGI application with h2corn, test cleartext HTTP/2, and ena
 
 # Quickstart
 
-After [installing h2corn](installation.md), run your ASGI 3 app with
-`uv run h2corn module:app` or `h2corn module:app` in an active environment.
+[Install h2corn](installation.md) to serve an ASGI application. If you already
+have one, run `uv run h2corn module:app`.
 
 ## Run your first server
 
@@ -38,7 +38,7 @@ By default h2corn binds [`127.0.0.1:8000`](configuration.md#option-bind). Visiti
 Test cleartext HTTP/2 (`h2c`) on the same listener from another terminal:
 
 ```bash
-curl --http2-prior-knowledge --fail http://127.0.0.1:8000/
+curl --http2-prior-knowledge http://127.0.0.1:8000/
 ```
 
 ## Hot reload

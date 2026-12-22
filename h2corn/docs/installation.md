@@ -77,7 +77,7 @@ virtual environment, request source for h2corn only:
 
 ```bash
 rustup toolchain install nightly --profile minimal
-python -m pip install --no-binary=h2corn h2corn
+pip install --no-binary=h2corn h2corn
 ```
 
 ## Next steps

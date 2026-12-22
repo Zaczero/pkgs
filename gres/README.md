@@ -49,10 +49,10 @@
 ## Installation
 
 ```bash
-pip install gres
+uv add gres
 ```
 
-Requires CPython 3.11+. Tested with [PostgreSQL 19.0](https://gres.monicz.dev/about/compatibility/#postgresql). See [Installation](https://gres.monicz.dev/installation/) for optional extras.
+Requires CPython 3.11+. Tested with [PostgreSQL 19.0](https://gres.monicz.dev/about/compatibility/#postgresql). See [Installation](https://gres.monicz.dev/installation/) for pip and optional extras.
 
 ## Example
 
@@ -68,12 +68,10 @@ class Station:
     name: str
 
 
-async def main() -> None:
+async def main():
     async with Pool() as db:
         station = await db.fetch_one(
-            "SELECT id, name FROM (VALUES (1, 'Harbour'), (2, 'Airport'))"
-            ' AS s(id, name) WHERE id = $1',
-            (1,),
+            "SELECT 1 AS id, 'Harbour' AS name",
             row=Station,
         )
         print(station)  # Station(id=1, name='Harbour')

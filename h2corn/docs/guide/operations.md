@@ -47,12 +47,11 @@ and four workers, with worker recycling enabled. For ordinary local runs,
 no file is needed.
 
 ```toml title="h2corn.toml"
---8<-- "h2corn.toml"
+--8<-- "h2corn.toml:1:11"
 ```
 
 ```bash
 h2corn hello:app --config h2corn.toml
-# or: H2CORN_CONFIG=h2corn.toml h2corn hello:app
 ```
 
 ### Worker pool and event loop
@@ -61,9 +60,7 @@ h2corn hello:app --config h2corn.toml
 h2corn hello:app --workers 4
 ```
 
-Workers share the listeners opened by the supervisor and accept connections directly.
-
-[`--loop`](../configuration.md#option-loop) selects the app's Python event loop (`asyncio` or [uvloop](../installation.md#optional-uvloop-extra)). Rust handles protocol framing and socket I/O with either loop.
+To choose a Python event loop, set [`--loop`](../configuration.md#option-loop).
 
 ### Application factories
 
@@ -79,7 +76,6 @@ replacement workers. Acquire async resources in the returned app's lifespan.
 h2corn factory:create_app --factory
 ```
 
-On the CLI, use [`--factory`](../configuration.md#command-factory) or `H2CORN_FACTORY=true`.
 In the [Python launcher](../quickstart.md#start-from-python),
 pass the constructor itself or its import string as `factory=`:
 `run(factory='factory:create_app', config=Config.load())`.
@@ -92,7 +88,7 @@ On free-threaded CPython, `--loop-threads` sets the number of Python event loops
 h2corn hello:app --loop-threads 4
 ```
 
-h2corn assigns requests round-robin. Each request stays on one loop. Each loop has its own ASGI lifespan and state dictionary, so startup side effects run once per loop. Use an [application factory](#application-factories) for loop-bound state. Otherwise all loops in a worker share the app object.
+Each loop has its own ASGI lifespan and state. Use an [application factory](#application-factories) if loops also need separate app objects.
 
 Secondary loops require the built-in `asyncio` or `uvloop` factory. Embedding in an unrecognized custom loop rules out secondary loops. [`--runtime-threads`](../configuration.md#option-runtime_threads) sets the size of the Rust I/O pool independently.
 
@@ -100,11 +96,7 @@ Secondary loops require the built-in `asyncio` or `uvloop` factory. Embedding in
 
 `await send(...)` waits for h2corn to accept the bytes, not for the client to read them. A download can therefore advance several chunks before the application sees backpressure. If the client resets the stream, stop sending and [release the download resources](#cleanup-after-a-client-disconnect). Do not retry an interrupted write.
 
-Streams on a connection share 2 MiB of response credit. Of that, h2corn reserves 32 KiB for the first 16 KiB of each HTTP response. A short reply can still make progress while a download is waiting for stream credit, even if the reply arrives in several ASGI body events. The allowance is shared, not a buffer allocated for every stream.
-
-HTTP/2 WebSockets use the same connection budget. A paused stream queues its frames in order without holding the writer slots that short HTTP replies need. Tiny frames have a minimum charge to bound queue overhead. A second WebSocket still competes for ordinary credit; the short-response allowance is for HTTP bodies.
-
-This is not a memory cap or a latency guarantee. A single ASGI body larger than the budget takes all the credit until it finishes or is discarded. Use bounded chunks for large downloads. Other stalled replies, a depleted connection window or a blocked socket can still delay a short response. Use [the response stall timeout](../configuration.md#option-timeout_h2_response_stall) to bound a flow-control stall and [the write timeout](../configuration.md#option-timeout_h2_write) for a blocked connection.
+HTTP/2 streams share a connection-wide budget. h2corn leaves room for short HTTP replies even when a download or WebSocket stalls; a blocked connection can still delay those replies. Send large downloads in bounded chunks. Use the [response stall timeout](../configuration.md#option-timeout_h2_response_stall) to bound a flow-control stall and the [write timeout](../configuration.md#option-timeout_h2_write) for a blocked socket.
 
 After the [WebSocket closing handshake](websockets.md#closing-handshake), the server ends the HTTP/2 stream, not the connection. A client can wait to see `END_STREAM` before sending its own. If its half is still open one second after the server flushes `END_STREAM` (or sooner with a shorter `timeout_graceful_shutdown`), h2corn cancels only that stream. Neither this timeout nor a client reset after the flush cancels application cleanup. The normal shutdown deadline still applies.
 

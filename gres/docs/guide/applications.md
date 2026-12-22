@@ -32,11 +32,11 @@ Save this as `app.py`:
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
-from gres import Executor, Pool
+from gres import Pool
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app):
     async with Pool() as pool:
         app.state.pool = pool
         yield
@@ -45,15 +45,11 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
-async def find_station(db: Executor, station_id: int) -> dict | None:
-    return await db.fetch_optional(
+@app.get('/stations/{station_id}')
+async def get_station(station_id: int, request: Request):
+    row = await request.app.state.pool.fetch_optional(
         t'SELECT id, name FROM station WHERE id = {station_id}'
     )
-
-
-@app.get('/stations/{station_id}')
-async def get_station(station_id: int, request: Request) -> dict:
-    row = await find_station(request.app.state.pool, station_id)
     if row is None:
         raise HTTPException(status_code=404, detail='Station not found')
     return row
@@ -69,8 +65,6 @@ The server opens one pool per event loop through `lifespan`.
 Use the pool directly for independent queries. For writes that must succeed
 together, use [`pool.transaction()`](queries.md#transactions-and-savepoints)
 inside the handler so a commit failure occurs before it returns the response.
-Helpers typed against [`Executor`](../api/queries.md#gres.Executor), like
-`find_station`, can take a pool, a connection, or a transaction.
 
 If all pool sessions are busy and the waiting queue is full, the pool raises
 `PoolBusyError`. Map it to HTTP 503 rather than treating it as a missing row.

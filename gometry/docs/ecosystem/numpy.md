@@ -200,7 +200,7 @@ Install scikit-learn for the clustering example:
 === "pip"
 
     ```bash
-    python -m pip install scikit-learn
+    pip install scikit-learn
     ```
 
 ```python exec="on" source="block" result="text"
@@ -211,7 +211,7 @@ from sklearn.cluster import DBSCAN
 lons = [13.35, 13.36, 13.37, 13.50, 13.51, 13.52]
 lats = [52.48, 52.49, 52.50, 52.51, 52.52, 52.53]
 pts = gm.points(lons, lats, space=gm.Space(crs=4326))
-local = gm.Space(crs=pts.estimate_local_crs(), model="planar")
+local = gm.Space(crs=pts.estimate_local_crs())
 xy = np.asarray(pts.to_space(local).coords, dtype=np.float64)
 labels = DBSCAN(eps=1500, min_samples=3, algorithm="kd_tree").fit_predict(xy)
 print("labels:", labels.tolist())

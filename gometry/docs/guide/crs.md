@@ -476,7 +476,7 @@ This graticule is a visual comparison based on samples every 2°. Use
 import gometry as gm
 from _figures import panels
 
-sample_space = gm.Space(crs=4326, model='planar')
+sample_space = gm.Space(crs=4326)
 meridians = [
     gm.LineString([(lon, lat) for lat in range(0, 91, 2)], space=sample_space)
     for lon in range(-180, 181, 30)
@@ -489,8 +489,8 @@ graticule = gm.GeometryArray([*meridians, *parallels])
 
 print(panels(
     [
-        ('North-polar orthographic', graticule.to_space_vertices(gm.Space(crs='ESRI:102035', model='planar'))),
-        ('Mollweide equal-area', graticule.to_space_vertices(gm.Space(crs='ESRI:54009', model='planar'))),
+        ('North-polar orthographic', graticule.to_space_vertices(gm.Space(crs='ESRI:102035'))),
+        ('Mollweide equal-area', graticule.to_space_vertices(gm.Space(crs='ESRI:54009'))),
     ],
     caption='The same northern-hemisphere coordinates take different planar shapes in each projection.',
     alt='In the orthographic projection, meridians converge at the centered north pole and the equator forms an outer circle. In the Mollweide projection, the same graticule spans a half-ellipse above the straight equator.',
@@ -509,7 +509,7 @@ when the ellipsoidal result is intended.
 import gometry as gm
 
 city = gm.box(2, 48, 3, 49, space=gm.Space(crs=4326, model="chart"))
-projected = city.to_space(gm.Space(crs=32631, model='planar'))
+projected = city.to_space(gm.Space(crs=32631))
 
 print("crs:", projected.crs)
 print(f"area: {projected.area/1e6:.0f} km²")
@@ -525,8 +525,8 @@ print(f"area: {projected.area/1e6:.0f} km²")
     city = gm.box(2, 48, 3, 49, space=gm.Space(crs=4326, model="chart"))
 
     geo = city.area / 1e6
-    web = city.to_space(gm.Space(crs=3857, model='planar')).area / 1e6
-    utm = city.to_space(gm.Space(crs=32631, model='planar')).area / 1e6
+    web = city.to_space(gm.Space(crs=3857)).area / 1e6
+    utm = city.to_space(gm.Space(crs=32631)).area / 1e6
 
     print(f"ellipsoidal chart-edge area: {geo:.0f} km²")
     print(f"Web Mercator: {web:.0f} km²")
@@ -684,7 +684,7 @@ warsaw = gm.box(20.0, 51.0, 22.0, 53.0, space=gm.Space(crs=4326, model="chart"))
 local = warsaw.estimate_local_crs()
 print("local:", local)
 print("ellipsoidal chart-edge area m²:", round(warsaw.area))
-print("projected area m²:", round(warsaw.to_space(gm.Space(crs=local, model='planar')).area))
+print("projected area m²:", round(warsaw.to_space(gm.Space(crs=local)).area))
 
 ```
 
@@ -704,7 +704,7 @@ import gometry as gm
 area = gm.box(2.3, 48.84, 2.39, 48.89, space=gm.Space(crs=4326, model="chart"))
 
 local = area.estimate_local_crs()
-projected = area.to_space(gm.Space(crs=local, model='planar'))
+projected = area.to_space(gm.Space(crs=local))
 
 print('local CRS:', local.to_authority())
 print('planar area m²:', round(projected.area))
@@ -715,7 +715,7 @@ print('planar area m²:', round(projected.area))
 import gometry as gm
 
 area = gm.box(2.3, 48.84, 2.39, 48.89, space=gm.Space(crs=4326, model="chart"))
-projected = area.to_space(gm.Space(crs=area.estimate_local_crs(), model='planar'))
+projected = area.to_space(gm.Space(crs=area.estimate_local_crs()))
 
 ring = projected.buffer(500)
 print('500 m buffer area m²:', round(ring.area))
@@ -727,7 +727,7 @@ from _figures import before_after
 import gometry as gm
 
 area = gm.box(2.3, 48.84, 2.39, 48.89, space=gm.Space(crs=4326, model="chart"))
-projected = area.to_space(gm.Space(crs=area.estimate_local_crs(), model='planar'))
+projected = area.to_space(gm.Space(crs=area.estimate_local_crs()))
 print(before_after(
     projected, projected.buffer(500),
     before_caption="projected input", after_caption="buffer(500 m)",
@@ -803,20 +803,20 @@ it through unchanged. The full Z/M behavior is explained in the
 import gometry as gm
 
 flat = gm.Point(21.0, 52.0, space=gm.Space(crs=4326, model="chart")).to_space(
-    gm.Space(crs=3857, model='planar')
+    gm.Space(crs=3857)
 )
 print("XY →", flat.coordinate_axes, "| has_z:", flat.has_z)
 
 elev = gm.Point(
     21.0, 52.0, z=100.0, space=gm.Space(crs=4979, model='chart')
 ).to_space(
-    gm.Space(crs=3857, model='planar')
+    gm.Space(crs=3857)
 )
 print("XYZ →", elev.coordinate_axes, "| has_z:", elev.has_z)
 
 trace = gm.Point(
     21.0, 52.0, m=1700000000.0, space=gm.Space(crs=4326, model="chart")
-).to_space(gm.Space(crs=3857, model='planar'))
+).to_space(gm.Space(crs=3857))
 print(trace.coordinate_axes, "| m unchanged:", trace.m)
 
 ```

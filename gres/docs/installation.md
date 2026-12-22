@@ -53,18 +53,18 @@ Gres installs [`arro3-core`](https://kylebarron.dev/arro3/latest/) by default. O
 
 ## Verify
 
-Check the import and version without connecting to PostgreSQL:
+Check that Gres imports without connecting to PostgreSQL:
 
 === "uv"
 
     ```bash
-    uv run python -c "import gres; from importlib.metadata import version; print(version('gres'))"
+    uv run python -c "import gres"
     ```
 
 === "pip"
 
     ```bash
-    python -c "import gres; from importlib.metadata import version; print(version('gres'))"
+    python -c "import gres"
     ```
 
 ## Build from source
@@ -79,7 +79,7 @@ To force a source build for Gres alone in a fresh virtual environment:
 
 ```bash
 rustup toolchain install nightly --profile minimal
-python -m pip install --no-binary=gres gres
+pip install --no-binary=gres gres
 ```
 
 If you install `gres[postgis]` and pip also builds gometry, you'll need Git

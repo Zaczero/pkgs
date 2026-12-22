@@ -5,9 +5,8 @@ description: Find blocks within 500 meters of a station, then cover the area wit
 # Quickstart
 
 Find which blocks intersect a station's 500-meter radius, then cover the area
-with [H3](https://h3geo.org/) cells. Requires **CPython 3.11 or newer** — see
-[Installation](installation.md) to install `gometry` (`uv add gometry` or
-`pip install gometry`).
+with [H3](https://h3geo.org/) cells. [Install gometry](installation.md) to follow
+along locally.
 
 ## 1. Create a station
 
@@ -72,14 +71,12 @@ print(figure(
 
 ## 4. Query with `SpatialIndex`
 
-Build a [`SpatialIndex`][gometry.SpatialIndex] over the blocks and query with
-`predicate='intersects'`. [`query`][gometry.SpatialIndex.query] runs a
-bounding-box prefilter followed by exact refinement (use
-[`candidates`][gometry.SpatialIndex.candidates] for prefilter row indices only):
+Build a [`SpatialIndex`][gometry.SpatialIndex] over the blocks and
+[`query`][gometry.SpatialIndex.query] it for intersections with the service area:
 
 ```python exec="on" source="block" result="text" session="catchment"
 idx = gm.SpatialIndex(blocks)
-reachable = idx.query(service_area, predicate="intersects")
+reachable = idx.query(service_area)
 print("rows intersecting:", reachable.tolist(), "| matched:", [names[i] for i in reachable])
 ```
 

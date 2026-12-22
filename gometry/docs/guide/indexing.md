@@ -27,7 +27,7 @@ viewport in EPSG:3857 map units (meters), not ground distances.
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-space = gm.Space(crs=3857, model="planar")
+space = gm.Space(crs=3857)
 places = gm.Features.from_columns(
     gm.points([200, 800, 1400], [300, 700, 500], space=space),
     columns={"name": ["Station", "Museum", "Library"]},
@@ -35,7 +35,7 @@ places = gm.Features.from_columns(
 )
 index = gm.SpatialIndex(places.geometries)
 viewport = gm.box(0, 0, 1000, 1000, space=space)
-rows = index.query(viewport, predicate="intersects")
+rows = index.query(viewport)
 visible = places[rows]
 print(rows.tolist())
 print(list(visible.ids))
@@ -154,9 +154,9 @@ alias = gm.Point(200.0, pole, space=chart)
 index = gm.SpatialIndex([source])
 
 print("periodic candidates:", index.candidates(alias).tolist())
-print("exact intersects:", index.query(alias, predicate="intersects").tolist())
+print("exact intersects:", index.query(alias).tolist())
 assert index.candidates(alias).tolist() == [0]
-assert index.query(alias, predicate="intersects").tolist() == [0]
+assert index.query(alias).tolist() == [0]
 
 ```
 
@@ -417,7 +417,7 @@ geoms = gm.GeometryArray([
 idx = gm.SpatialIndex(geoms)
 
 candidate_count = len(idx.candidates(q))
-refined_count = len(idx.query(q, predicate="intersects"))
+refined_count = len(idx.query(q))
 print(f"candidates: {candidate_count} → refined intersects: {refined_count}")
 
 ```

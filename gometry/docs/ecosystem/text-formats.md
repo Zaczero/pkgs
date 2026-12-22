@@ -335,7 +335,7 @@ from tempfile import TemporaryFile
 import gometry as gm
 
 pages = (gm.Features([gm.Point(lon, 52.0)]) for lon in (21.0, 22.0))
-with TemporaryFile(mode="w+b") as output:
+with TemporaryFile() as output:
     output.writelines(gm.to_geojson(pages, stream=True))
     output.seek(0)
     print(len(gm.from_geojson(output.read(), as_features=True)))

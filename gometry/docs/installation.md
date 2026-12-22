@@ -94,7 +94,7 @@ fresh Python virtual environment active:
 ```bash
 sudo apt-get install build-essential cmake git sqlite3
 rustup toolchain install nightly --profile minimal
-python -m pip install --no-binary=gometry gometry
+pip install --no-binary=gometry gometry
 ```
 
 The first build downloads Python build tools and Rust dependencies, then

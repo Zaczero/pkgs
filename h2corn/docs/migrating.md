@@ -5,14 +5,15 @@ description: Move an ASGI application from Uvicorn, Hypercorn, or Gunicorn to h2
 # Migrating to h2corn
 
 Keep your `module:app` import target. Translate the server options and check
-how h2corn handles proxy trust, timeouts, and worker shutdown.
+how h2corn handles proxy trust, timeouts, and worker shutdown. All examples
+use the default listener, `127.0.0.1:8000`.
 
 ## From [Uvicorn](https://uvicorn.dev/settings/)
 
 ```bash
 uvicorn myapp:app --host 127.0.0.1 --port 8000 --workers 4
 
-h2corn myapp:app --bind 127.0.0.1:8000 --workers 4
+h2corn myapp:app --workers 4
 ```
 
 Use [`--loop`](configuration.md#option-loop) to choose `asyncio` or
@@ -40,7 +41,7 @@ If you already own the event loop, [embed `Server`](guide/embedding.md) instead.
 ```bash
 hypercorn myapp:app --bind 127.0.0.1:8000 --workers 4
 
-h2corn myapp:app --bind 127.0.0.1:8000 --workers 4
+h2corn myapp:app --workers 4
 ```
 
 For cleartext HTTP/2, configure your client or [reverse proxy](guide/proxy.md)
@@ -52,7 +53,7 @@ to use prior knowledge rather than an HTTP/1.1 upgrade.
 gunicorn myapp:app --worker-class asgi --workers 4 \
   --bind 127.0.0.1:8000
 
-h2corn myapp:app --bind 127.0.0.1:8000 --workers 4
+h2corn myapp:app --workers 4
 ```
 
 h2corn does not load Gunicorn worker classes or configuration files.
