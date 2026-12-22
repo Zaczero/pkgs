@@ -296,9 +296,8 @@ def test_native_crs_survives_a_stored_schema_without_frame_metadata(
 
 def test_geoparquet_spherical_edges_retain_spherical_space(tmp_path: Path) -> None:
     path = tmp_path / 'geography.parquet'
-    pq.write_table(
-        pa.table({'geometry': _foreign_geometry({'edges': 'spherical'})}), path
-    )
+    column = _foreign_geometry({'edges': 'spherical', 'crs': 'OGC:CRS84'})
+    pq.write_table(pa.table({'geometry': column}), path)
     restored = gm.from_geoparquet(path)
     assert restored.geometries.space.model == 'spherical'
 

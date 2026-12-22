@@ -40,8 +40,11 @@ def finalize(archive: Path) -> None:
             (root,) = dest.iterdir()
             lock = root / 'Cargo.lock'
             original = lock.read_bytes()
-            if original != (ROOT / 'Cargo.lock').read_bytes():
-                raise ValueError('source archive does not carry the workspace lockfile')
+            # Maturin ships the workspace lock, or since 1.17 only this package's part.
+            if identities(original) - identities((ROOT / 'Cargo.lock').read_bytes()):
+                raise ValueError(
+                    'source archive locks a dependency that the workspace does not'
+                )
             config_path = root / '.cargo/config.toml'
             if config_path.exists() and config_path.read_bytes() != config:
                 raise ValueError('archive contains a different Cargo configuration')
