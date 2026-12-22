@@ -250,7 +250,7 @@ PAGES: tuple[Page, ...] = (
     Page(
         'geometry-array',
         'GeometryArray',
-        'The immutable columnar geometry container, with NumPy-native results and the same operation names as Geometry.',
+        'Immutable geometry arrays: vectorized operations, NumPy results, and conversion to GeoJSON, WKB, and Arrow.',
         (section('GeometryArray'),),
         (('Arrays & performance', '../guide/arrays.md'),),
     ),

@@ -381,7 +381,7 @@ in the same projected CRS with meter units. Cartesian
 distances on longitude and latitude would be in degrees. Store each edge's
 full `(u, v, key)` tuple from the MultiIndex to distinguish parallel edges:
 
-```python title="partial: match projected stops to OSMnx edges"
+```{.python .partial}
 import gometry as gm
 import osmnx as ox
 import pandas as pd

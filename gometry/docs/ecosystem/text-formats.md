@@ -486,7 +486,7 @@ With Rasterio installed and a georeferenced raster open as `src`, use the
 same transform when extracting and burning the mask. Rasterio can read
 gometry polygons directly:
 
-```python exec="off" title="partial: round-trip the mask of an open Rasterio dataset"
+```{.python .partial exec="off"}
 import gometry as gm
 from rasterio.features import rasterize, shapes
 

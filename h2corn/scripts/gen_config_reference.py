@@ -101,7 +101,7 @@ def _intro_section() -> str:
     return (
         '---\n'
         'title: Configuration\n'
-        'description: Every h2corn server option with its CLI flag, environment variable, TOML key, default, precedence, and operational conditions.\n'
+        'description: Look up h2corn flags, environment variables, and TOML settings for listeners, workers, timeouts, and request limits, including defaults and precedence.\n'
         '---\n\n'
         '# Configuration\n\n'
         'Set server options with `h2corn` flags, `H2CORN_*` environment '

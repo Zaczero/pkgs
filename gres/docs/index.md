@@ -25,15 +25,10 @@ uv add gres
 </div>
 <div class="hero-panel" markdown>
 
-```python title="app.py"
+```{.python data-min-python="3.14" title="app.py"}
 import asyncio
 from dataclasses import dataclass
 from gres import Pool
-
-SQL = """
-    SELECT $1::int AS id,
-           'Harbour' AS name
-"""
 
 @dataclass
 class Station:
@@ -41,9 +36,12 @@ class Station:
     name: str
 
 async def main() -> None:
+    station_id = 1
     async with Pool() as db:
         row = await db.fetch_one(
-            SQL, (1,), row=Station
+            t"SELECT {station_id}::int AS id, "
+            t"'Harbour' AS name",
+            row=Station,
         )
         print(row.name)  # Harbour
 
@@ -51,6 +49,8 @@ asyncio.run(main())
 ```
 
 `Pool()` reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment.
+The [quickstart](quickstart.md) shows how to run this on Python 3.14+ and
+how to [pass parameters on older Python](quickstart.md#positional-placeholders).
 
 </div>
 </div>
@@ -68,9 +68,8 @@ asyncio.run(main())
 
     ---
 
-    A dedicated I/O thread handles the wire protocol, type codecs and bulk
-    transfers. Gres automatically prepares repeated statements and pipelines
-    batched writes.
+    Rust handles the wire protocol and type conversion. Gres automatically
+    prepares repeated statements and pipelines batched writes.
 
     [:octicons-arrow-right-24: Queries and transactions](guide/queries.md)
 

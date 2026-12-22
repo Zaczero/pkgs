@@ -107,8 +107,9 @@ On `INSERT`, PostgreSQL does not report the column's SRID for parameters. A valu
 
 [`ST_Extent`](https://postgis.net/docs/ST_Extent.html) and [`ST_3DExtent`](https://postgis.net/docs/ST_3DExtent.html) return `box2d` and `box3d` values as float tuples in [GeoJSON `bbox`](https://datatracker.ietf.org/doc/html/rfc7946#section-5) / gometry `bounds` order:
 
-```python
-# Partial: continues the example above.
+Continue with `db` from the preceding example:
+
+```{.python .partial}
 extent = await db.fetch_one(
     'SELECT ST_Extent(location) FROM station',
     row=scalar(tuple[float, float, float, float]),
@@ -162,8 +163,9 @@ Read `value.geometry_type` to identify the shape without parsing the bytes. `Ewk
 
 Gres preserves SRID and Z/M ordinates in byte-for-byte round trips of gometry's `CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`, `PolyhedralSurface`, `TIN`, and `Triangle`:
 
-```python
-# Partial: continues the example above.
+Continue with `db` from the preceding example:
+
+```{.python .partial}
 arc = await db.fetch_one(
     "SELECT 'CIRCULARSTRING(0 0, 1 1, 2 0)'::geometry",
     row=scalar(gm.CircularString),

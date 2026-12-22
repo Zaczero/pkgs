@@ -36,7 +36,7 @@ The adapters make copying and metadata loss explicit.
 
 ## Optional extras
 
-Install an extra for the adapter you use, such as `pip install "gometry[pandas]"`.
+Install an extra for the adapter you use, such as `uv add "gometry[pandas]"`.
 See [Installation](../installation.md#optional-extras) for all extras.
 
 ### Zero import cost when unused

@@ -63,8 +63,9 @@ Gres binds and decodes `json` and `jsonb` identically:
 
 Bind lists or tuples for ordinary 1-based arrays. Use [`Array`][gres.Array] and `Decoding(arrays='exact')` when the lower bounds matter:
 
-```python
-# Partial: db is an open connection.
+Use an open connection `db`:
+
+```{.python .partial}
 from gres import Array, Decoding
 
 sql = 'SELECT $1::integer[]'
@@ -189,8 +190,9 @@ Use `Array[Order | None]` with `Decoding(arrays='exact')` to retain dimensions a
 | `timetz` | fixed-offset `time` or `PgTime` | `time` with offset | `PgTime` with `utc_offset` |
 | `interval` | `Interval` or `timedelta` | `Interval` | `Interval` or `Infinity` |
 
-```python
-# Partial: db is an open connection.
+Use an open connection `db`:
+
+```{.python .partial}
 from gres import Decoding, Infinity
 
 row = await db.fetch_one(
@@ -259,8 +261,9 @@ Columns without a native codec return `PgValue(data, type=Identifier(schema, nam
 - **`Codec`** reads/writes raw PostgreSQL `'text'` or `'binary'` bytes (decoder receives a read-only `memoryview`; encoder returns a byte buffer). Binary row COPY requires a binary encoder; typed `Literal` requires a text encoder.
 - **`column_adapters=`** overrides decoding for one query's result column by unique name or 0-based index (domains can decode their base type without changing SQL semantics).
 
-```python
-# Partial: custom Adapter, Codec, and CompositeBinding registered on a Pool.
+Here the pool has a custom `Adapter`, `Codec`, and `CompositeBinding` registered:
+
+```{.python .partial}
 from dataclasses import dataclass
 from gres import Adapter, Codec, CompositeBinding, Identifier, Pool
 

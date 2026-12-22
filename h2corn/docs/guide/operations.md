@@ -4,13 +4,47 @@ description: Multi-worker supervision, application factories, signals, rolling r
 
 # Operations
 
-The CLI and [`run()`][h2corn.run] supervise a worker pool on POSIX. On Windows they run one worker in-process. To use an existing event loop, see [Embedding](embedding.md).
+Run the server locally first, then choose how to expose it and how to keep it
+running. These commands use `hello:app` from the [Quickstart](../quickstart.md#run-your-first-server).
 
-Examples use `hello:app` from [Quickstart](../quickstart.md#run-your-first-server). See [Configuration](../configuration.md#option-index) for all options.
+## Start, check, and stop
+
+```bash
+uv run h2corn hello:app
+```
+
+In another terminal, check that the app answers at the default address:
+
+```bash
+curl --fail http://127.0.0.1:8000/
+```
+
+You should get `{"message":"hello from h2corn"}`. In a deployed app, check a
+route that reports whether your app is ready. `--check-config` checks the
+configuration but doesn't start the app.
+
+Press Ctrl+C to stop the foreground server. For a service, send `SIGTERM`
+to the main process or stop it through the service manager. Give it time to
+[finish in-flight requests and shut down](#shutdown-budget).
+
+## Choose how to deploy
+
+- If another service terminates HTTPS, run [behind a reverse proxy](proxy.md).
+  Define which proxies you trust before using forwarded addresses and schemes.
+- If h2corn terminates HTTPS, use [direct TLS](tls.md).
+- For more workers on Linux or macOS, see [Worker pool and event loop](#worker-pool-and-event-loop).
+  Windows runs one worker in-process. To use an existing event loop, see [Embedding](embedding.md).
+- To run under a service manager, start with [containers or systemd](#deployment-environments)
+  and use the [configuration reference](../configuration.md#option-index) to set any limits you need.
 
 ## Configure the server
 
 ### TOML config files
+
+Use a TOML file when you want to keep settings with the deployment. The
+following [configuration](../configuration.md) is for a local reverse proxy
+and four workers, with worker recycling enabled. For ordinary local runs,
+no file is needed.
 
 ```toml title="h2corn.toml"
 --8<-- "h2corn.toml"
@@ -247,7 +281,7 @@ while h2corn drains input. This drain does not extend an in-progress worker shut
 
 `exec` h2corn as PID 1 so it receives `SIGTERM` and reaps workers:
 
-```dockerfile title="configuration template"
+```dockerfile title="Dockerfile"
 ENTRYPOINT ["/srv/app/.venv/bin/h2corn", "myapp.asgi:application", "--config", "/etc/myapp/h2corn.toml"]
 ```
 
@@ -258,7 +292,7 @@ For example, with 5 seconds for draining, another 5 for cancellation cleanup,
 and 30 for lifespan shutdown, allow 50 seconds (including a 10-second margin).
 Add these settings to the h2corn service in Compose:
 
-```yaml title="Compose service settings (configuration)"
+```yaml title="compose.yaml"
 environment:
   H2CORN_TIMEOUT_GRACEFUL_SHUTDOWN: "5"
   H2CORN_TIMEOUT_LIFESPAN_SHUTDOWN: "30"
@@ -280,7 +314,7 @@ Under `Type=notify` (`NOTIFY_SOCKET`), h2corn sends `READY=1` once every worker 
 
 `ExecStartPre` validates TOML and TLS before startup; `ExecReload` sends `SIGHUP` (application code only). Set [`TimeoutStopSec`](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#TimeoutStopSec=) to cover the [shutdown budget](#shutdown-budget) (`100s` here with default timeouts). If the TLS key is root-only (`0600`), run the supervisor as root and drop privileges with [`--user`](../configuration.md#option-user)/[`--group`](../configuration.md#option-group) instead of setting `User=` in the unit.
 
-```ini title="myapp.service (configuration template)"
+```ini title="myapp.service"
 [Unit]
 Description=myapp ASGI service
 Wants=network-online.target

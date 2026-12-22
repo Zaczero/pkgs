@@ -85,8 +85,9 @@ In a positional row, a bare string supplies characters and a byte buffer such as
 
 For an `UPDATE`, use `assignments()` for one set of changes or `values()` to vary them by row:
 
-```python
-# Partial: db is an open connection with the station table above.
+With the station table above and an open connection `db`:
+
+```{.python .partial}
 from gres import Query, assignments, values
 
 changes = assignments({'city': 'Trondheim', 'active': False})
@@ -132,9 +133,9 @@ Templates capture their own values. In `Query(template)` and direct calls such a
 
 For values that vary across executions of a [prepared statement](queries.md#prepared-statements) or [batch](queries.md#batched-execution), use `$1` or `$name` placeholders. With a template, each empty parameter set repeats the captured values. A nonempty set raises `EncodingError`.
 
-```python
-# Partial: CPython 3.14 or later; db is an open connection with the
-# station table above.
+On CPython 3.14 or newer, use a template string with the same connection and table:
+
+```{.python .partial data-min-python="3.14"}
 from gres import Identifier, scalar
 
 column, city = Identifier('name'), 'Oslo'

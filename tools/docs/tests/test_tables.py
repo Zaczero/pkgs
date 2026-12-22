@@ -17,7 +17,9 @@ def test_table_labels_preserve_headers_links_and_export():
     assert soup.select_one('td[role=cell]')['data-label'] == 'Type & use'
     assert soup.select_one('td > a')['href'] == '#int'
     assert soup.get_text() == BeautifulSoup(html, 'html.parser').get_text()
-    converter = _DocumentationConverter()
+    converter = _DocumentationConverter(
+        'https://docs.example/', 'https://docs.example/index.md'
+    )
     assert converter.convert(result) == converter.convert(html)
     assert on_page_content(result) == result
 

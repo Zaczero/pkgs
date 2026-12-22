@@ -79,8 +79,9 @@ See the [`Pool` reference](../api/connections.md#gres.Pool) for defaults.
 
 Keep the default `pool_mode='session'` for direct connections and session poolers. For [PgBouncer](https://www.pgbouncer.org/features.html) with `pool_mode = transaction` or a hosted transaction pooler, set `pool_mode='transaction'` on `Pool` or `Connection`:
 
-```python
-# Partial: configuration; the host name is a placeholder.
+Replace the host name with the address of your PgBouncer instance:
+
+```{.python .partial}
 from gres import Pool
 
 pool = Pool(

@@ -95,13 +95,15 @@ removed, `/` means no mount and relative header values are ignored.
 Follow it and check a generated link and a WebSocket connection under the same
 mount, using `wss://example.com:8443/edge/app/ws` for a `/ws` route.
 
+Use your own hostname, certificate paths, and upstream address in these examples.
+
 ## nginx
 
 [nginx](https://nginx.org/) added `h2c` upstreams in 1.29.4 (`proxy_http_version 2` with an `http://` upstream, built with `ngx_http_v2_module`). The [1.29.4 release notes](https://blog.nginx.org/blog/nginx-open-source-1-29-3-and-1-29-4) note that initial HTTP/2 upstream support sends one request per upstream connection without multiplexing; size `keepalive` accordingly.
 
 nginx does not translate HTTP/1.1 WebSocket `Upgrade` into [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441) extended `CONNECT`, so route WebSocket locations over HTTP/1.1 and keep h2corn HTTP/1 enabled (see [WebSockets](websockets.md#http2-only-deployment)).
 
-```nginx title="nginx.conf (configuration template)"
+```nginx title="nginx.conf"
 --8<-- "nginx.conf"
 ```
 
@@ -117,7 +119,7 @@ h2corn hello:app \
 
 [Caddy](https://caddyserver.com/) speaks `h2c` upstream via `h2c://` in [`reverse_proxy`](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy). The template routes HTTP/1.1 WebSocket upgrades over HTTP/1.1 and ordinary requests over h2c. It matches `Upgrade: websocket` and the `upgrade` token in the comma-separated `Connection` header, both case-insensitively. Keep h2corn HTTP/1 enabled for this split.
 
-```caddy title="Caddyfile (configuration template)"
+```caddy title="Caddyfile"
 --8<-- "Caddyfile"
 ```
 
@@ -135,7 +137,7 @@ h2corn hello:app \
 
 [HAProxy](https://www.haproxy.com/) 2.4+ speaks `h2c` upstream (`proto h2`), supports PROXY protocol v2 (`send-proxy-v2`), and supports [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441) WebSockets over HTTP/2 ([release notes](https://www.haproxy.com/blog/announcing-haproxy-2-4)). The template below uses pure HTTP/2 (`--no-http1`), which requires RFC 8441 WebSocket clients; for HTTP/1.1 WebSocket clients, split WebSocket routes onto an HTTP/1.1 backend and omit `--no-http1`.
 
-```text title="haproxy.cfg (configuration template)"
+```text title="haproxy.cfg"
 --8<-- "haproxy.cfg"
 ```
 
@@ -163,7 +165,7 @@ Set [`--trusted-peers`](../configuration.md#option-trusted_peers) to the bridge 
 overlay CIDRs that contain the proxy addresses **as seen by h2corn**, not the
 public clients' CIDRs. For a dedicated `172.30.0.0/24` backend, the h2corn service in Compose would use:
 
-```yaml title="Compose service settings (configuration template)"
+```yaml title="compose.yaml"
 environment:
   H2CORN_BIND: "0.0.0.0:8000"
   H2CORN_PROXY_HEADERS: "true"

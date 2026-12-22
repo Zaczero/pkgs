@@ -24,11 +24,11 @@ and large inputs are bounded so previews stay responsive:
 | [`SpatialIndex`][gometry.SpatialIndex] | Index size, CRS, and spatial extent card |
 | [`ListArray`][gometry.ListArray] | Row count, total elements, and sample row lengths |
 
-Representative notebook outputs rendered directly from gometry's `_repr_html_`:
+This is how each object displays in Jupyter:
 
 === "GeometryArray"
 
-    ```python title="partial: notebook cell"
+    ```{.python .partial}
     import gometry as gm
 
     wgs84 = gm.Space(crs=4326)
@@ -56,7 +56,7 @@ Representative notebook outputs rendered directly from gometry's `_repr_html_`:
 
 === "Features"
 
-    ```python title="partial: notebook cell"
+    ```{.python .partial}
     import gometry as gm
 
     features = gm.from_geojson('''
@@ -86,7 +86,7 @@ Representative notebook outputs rendered directly from gometry's `_repr_html_`:
 
 === "CellArray"
 
-    ```python title="partial: notebook cell"
+    ```{.python .partial}
     import gometry as gm
 
     station = gm.Point(2.2945, 48.8584, space=gm.Space(crs=4326))
@@ -104,7 +104,7 @@ Representative notebook outputs rendered directly from gometry's `_repr_html_`:
 
 === "CRS & SpatialIndex"
 
-    ```python title="partial: notebook cell"
+    ```{.python .partial}
     import gometry as gm
 
     crs = gm.CRS(4326)
@@ -146,7 +146,7 @@ scalar [`Cell`][gometry.Cell], or [`CellArray`][gometry.CellArray] and hands it
 to lonboard through the Arrow PyCapsule interface. Inputs need a CRS and finite
 bounds; cells and cell arrays convert to their WGS 84 polygons automatically.
 
-```python title="partial: requires gometry[viz]"
+```{.python .partial}
 import gometry as gm
 
 station = gm.Point(2.2945, 48.8584, space=gm.Space(crs=4326))

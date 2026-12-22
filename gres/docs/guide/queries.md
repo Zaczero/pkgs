@@ -59,8 +59,9 @@ asyncio.run(main())
 
 With `row=scalar(int | None)`, `fetch_optional` returns `None` for both a missing row and a SQL `NULL`. Keep the column in a tuple to distinguish them:
 
-```python
-# Partial: db is an open connection.
+Use an open connection `db`:
+
+```{.python .partial}
 sql = 'SELECT NULL::integer'
 empty = sql + ' WHERE false'
 print(await db.fetch_optional(sql, row=tuple[int | None]))  # (None,)
@@ -264,8 +265,9 @@ asyncio.run(main())
 
 A nested `transaction()` on the same session creates a [savepoint](https://www.postgresql.org/docs/current/sql-savepoint.html). A helper that takes an `Executor` can run on its own or inside a caller's transaction:
 
-```python
-# Partial: the station and audit tables exist.
+This example assumes the `station` and `audit` tables already exist:
+
+```{.python .partial}
 from gres import Executor
 
 
@@ -300,9 +302,9 @@ Catching a PostgreSQL error, including a `COPY` error, doesn't clear an aborted 
 
 After `SerializationFailure` or `DeadlockDetected`, retry the entire transaction, including reads that informed the writes. Acquire locks in a consistent order to reduce deadlocks. Keep external effects such as sending mail outside the retry loop.
 
-```python
-# Partial: pool is open. The table account(id int PRIMARY KEY,
-# balance int NOT NULL) exists.
+With an open `pool` and `account(id int PRIMARY KEY, balance int NOT NULL)`:
+
+```{.python .partial}
 import asyncio
 import random
 from gres import Pool, errors

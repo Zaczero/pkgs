@@ -3,7 +3,7 @@
   --brand: #4f46e5;
   --brand-solid: #4f46e5;
   --brand-accent: #f59e0b;
-  --hero-copy-inset: 1.5rem;
+  --hero-copy-inset: 0.25rem;
   --gres-streak: rgb(79 70 229 / 0.1);
 }
 
@@ -26,4 +26,14 @@
   );
   mask-image: radial-gradient(ellipse 70% 75% at 68% 45%, #000 0%, transparent 70%);
   pointer-events: none;
+}
+
+@media screen and (min-width: 60em) {
+  .md-typeset .hero.hero-statement {
+    padding-block-start: 1rem;
+  }
+
+  .md-typeset .hero-statement .hero-wordmark {
+    margin-block-end: 0.7rem;
+  }
 }

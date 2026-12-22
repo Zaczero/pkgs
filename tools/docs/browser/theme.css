@@ -37,6 +37,8 @@ body[data-md-color-scheme="default"] {
   --md-code-bg-color: #f5f6f8;
   --md-code-fg-color: #1f2430;
   --docs-surface: #f8f9fb;
+  --docs-button: color-mix(in srgb, var(--md-default-fg-color) 7%, var(--md-default-bg-color));
+  --docs-button-hover: color-mix(in srgb, var(--md-default-fg-color) 12%, var(--md-default-bg-color));
 }
 
 body[data-md-color-scheme="slate"] {
@@ -48,6 +50,8 @@ body[data-md-color-scheme="slate"] {
   --md-code-bg-color: #13161c;
   --md-code-fg-color: #d9dce3;
   --docs-surface: #101318;
+  --docs-button: color-mix(in srgb, var(--md-default-fg-color) 12%, var(--md-default-bg-color));
+  --docs-button-hover: color-mix(in srgb, var(--md-default-fg-color) 19%, var(--md-default-bg-color));
 }
 
 /* Material paints the header, tabs, drawer title and footer from the primary pair. Pointing
@@ -197,8 +201,10 @@ body[data-md-color-scheme="slate"] .md-logo img.logo--on-light {
   color: var(--md-default-fg-color);
 }
 
+/* A background, not an inset shadow: at fractional positions the shadow leaves faint
+   lines up both sides of the tab. */
 .md-tabs__item--active .md-tabs__link {
-  box-shadow: inset 0 -2px 0 var(--brand);
+  background: linear-gradient(var(--brand), var(--brand)) bottom / 100% 2px no-repeat;
   font-weight: 600;
 }
 
@@ -431,17 +437,17 @@ body[data-md-color-scheme="slate"] .md-logo img.logo--on-light {
   color: #ffffff;
 }
 
-/* An opaque surface, the same as a code block's: a hero's glow, grid or hairlines stop at the
-   button's edge instead of showing through it. */
+/* Keep the fill opaque so the hero's glow, grid and hairlines stop at the button's
+   edge. Retain the 1px border so forced colors can paint an outline. */
 .md-typeset .md-button:not(.md-button--primary) {
-  border-color: var(--md-default-fg-color--lighter);
-  background-color: var(--md-code-bg-color);
+  border-color: transparent;
+  background-color: var(--docs-button);
   color: var(--md-default-fg-color);
 }
 
 .md-typeset .md-button:not(.md-button--primary):is(:hover, :focus-visible) {
-  border-color: var(--md-default-fg-color);
-  background-color: color-mix(in srgb, var(--md-default-fg-color) 9%, var(--md-code-bg-color));
+  border-color: transparent;
+  background-color: var(--docs-button-hover);
   color: var(--md-default-fg-color);
 }
 
@@ -470,14 +476,9 @@ body[data-md-color-scheme="slate"] .md-logo img.logo--on-light {
   color: var(--brand);
 }
 
-/* The page's Markdown twin, for readers who paste documentation into a model. */
-.md-content__button.docs-markdown {
-  color: var(--md-default-fg-color--lighter);
-  transition: color 120ms ease-out;
-}
-
-.md-content__button.docs-markdown:is(:hover, :focus-visible) {
-  color: var(--brand);
+/* A word space alone is too tight beside an icon that fills its box. */
+.md-typeset .grid.cards > :is(ul, ol) > li > p:first-child > .twemoji:first-child {
+  margin-inline-end: 0.25rem;
 }
 
 /* ------------------------------------------------------------- navigation */
@@ -545,8 +546,7 @@ body[data-md-color-scheme="slate"] .md-logo img.logo--on-light {
   .md-tabs__link,
   .md-typeset a,
   .md-typeset .md-button,
-  .md-typeset .grid.cards > :is(ul, ol) > li,
-  .md-content__button.docs-markdown {
+  .md-typeset .grid.cards > :is(ul, ol) > li {
     transition: none;
   }
 }

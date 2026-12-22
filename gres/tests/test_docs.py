@@ -2,9 +2,9 @@
 
 A complete example runs unchanged in a fresh database, with connection settings in the libpq
 environment as the pages describe. Where every ``print`` carries a trailing ``# value`` comment,
-standard output must reproduce those values in order. A block opening with ``# Partial:``
-depends on context stated in that comment, so it is only compiled, on the interpreters its
-``CPython X.Y or later`` clause admits.
+standard output must reproduce those values in order. A Python fence marked ``.partial``
+depends on the surrounding guide, so it is only compiled. ``data-min-python="X.Y"`` sets
+the minimum interpreter version for either kind of example.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import ast
 import asyncio
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -26,38 +27,62 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[1]
 PAGES = [ROOT / 'README.md', *sorted((ROOT / 'docs').rglob('*.md'))]
-FENCE = re.compile(r'^```python[^\n]*\n(.*?)^```', re.MULTILINE | re.DOTALL)
+FENCE = re.compile(
+    r'^```(python\b[^\n]*|\{\.python(?=[ \t}])[^}\n]*\}[ \t]*)\n(.*?)^```',
+    re.MULTILINE | re.DOTALL,
+)
 PRINTED = re.compile(r'^\s*print\(.*\)\s+# (.+)$')
-MINIMUM = re.compile(r'^# Partial: CPython (\d+)\.(\d+) or later')
 
 
-def _examples() -> list[tuple[str, str]]:
+def _examples() -> list[tuple[str, str, dict[str, str]]]:
     found = []
     for page in PAGES:
         blocks = FENCE.findall(page.read_text(encoding='utf-8'))
         name = page.relative_to(ROOT).as_posix()
-        found += [(f'{name}#{index}', body) for index, body in enumerate(blocks, 1)]
+        for index, (header, body) in enumerate(blocks, 1):
+            tokens = shlex.split(header.strip().removeprefix('{').removesuffix('}'))
+            attrs = {}
+            for token in tokens[1:]:
+                key, _, value = token.partition('=')
+                attrs[key] = value
+            found.append((f'{name}#{index}', body, attrs))
     return found
 
 
 EXAMPLES = _examples()
-PARTIAL = [(name, body) for name, body in EXAMPLES if body.startswith('# Partial:')]
+
+
+def _example_param(name: str, body: str, attrs: dict[str, str]) -> pytest.ParameterSet:
+    marks = []
+    if (min_python := attrs.get('data-min-python')) is not None:
+        major, minor = map(int, min_python.split('.'))
+        marks.append(
+            pytest.mark.skipif(
+                sys.version_info < (major, minor),
+                reason=f'example requires CPython {min_python} or later',
+            )
+        )
+    return pytest.param(name, body, marks=marks, id=name)
+
+
+PARTIAL = [
+    _example_param(name, body, attrs)
+    for name, body, attrs in EXAMPLES
+    if '.partial' in attrs
+]
 COMPLETE = [
-    (name, body) for name, body in EXAMPLES if not body.startswith('# Partial:')
+    _example_param(name, body, attrs)
+    for name, body, attrs in EXAMPLES
+    if '.partial' not in attrs
 ]
 
 
-@pytest.mark.parametrize(('name', 'body'), PARTIAL, ids=[name for name, _ in PARTIAL])
+@pytest.mark.parametrize(('name', 'body'), PARTIAL)
 def test_partial_example_compiles(name: str, body: str) -> None:
-    if (minimum := MINIMUM.match(body)) and sys.version_info < (
-        int(minimum[1]),
-        int(minimum[2]),
-    ):
-        pytest.skip(f'example requires CPython {minimum[1]}.{minimum[2]} or later')
     compile(body, name, 'exec', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
 
 
-@pytest.mark.parametrize(('name', 'body'), COMPLETE, ids=[name for name, _ in COMPLETE])
+@pytest.mark.parametrize(('name', 'body'), COMPLETE)
 def test_complete_example_runs(postgres: Postgres, name: str, body: str) -> None:
     database = 'docs_' + re.sub(r'\W', '_', name).lower()
 

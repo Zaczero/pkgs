@@ -91,5 +91,5 @@ toolchain unchanged.
 
 ## Next steps
 
-- [Quickstart](quickstart.md): open a pool, run a transaction, and bulk-load rows.
+- [Quickstart](quickstart.md): fetch your first typed row, then try transactions and COPY.
 - [Migrating](migrating.md): map existing asyncpg or Psycopg 3 calls to Gres.

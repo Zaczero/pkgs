@@ -7,7 +7,8 @@ description: Geographic topology in gometry — native angular units, periodic l
 Choose Chart [`Space`][gometry.Space] for straight longitude/latitude edges that
 cross the antimeridian on a continuous longitude branch. A geographic CRS
 alone does not select Chart: `gm.Space(crs=4326)` is Planar and keeps the
-literal X/Y path. Spherical edges follow minor great-circle arcs instead.
+literal X/Y path. Spherical edges follow minor great-circle arcs and do not
+have a longitude seam.
 The examples below use Chart unless stated otherwise.
 
 ## Native angular units and periodic aliases
@@ -15,7 +16,8 @@ The examples below use Chart unless stated otherwise.
 Geographic frames are read from the CRS rather than assuming WGS 84 degrees:
 `EPSG:4326` uses degrees (seam at ±180°, poles at ±90°), `EPSG:4807` uses grads
 (seam at ±200, poles at ±100, Paris prime meridian), and radian CRSs use ±π /
-±π/2. In Chart Space, adding a period to a longitude gives the same location:
+±π/2. In Chart Space, adding a period to a longitude gives the same location.
+At a given pole, all longitudes name the same point:
 
 ```python exec="on" source="block" result="text"
 import math

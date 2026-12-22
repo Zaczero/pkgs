@@ -4,15 +4,77 @@ description: Pool PostgreSQL sessions, run transactions with typed dataclass row
 
 # Quickstart
 
-**Prerequisites:** Set `PGHOST`, `PGDATABASE`, and `PGUSER` for a role that can create temporary tables. If a password is required, use `PGPASSWORD` or a password file. Unix sockets do not use TLS; TCP connections verify the server by default. See [TLS and authentication](guide/connections.md#tls-and-authentication).
+Open a PostgreSQL pool and read one row into a Python dataclass. The first
+example needs a database you can connect to, but no tables.
+
+Install [Gres](installation.md) and set `PGHOST`, `PGDATABASE`, and `PGUSER`.
+If the server requires a password, use a password file or `PGPASSWORD`. For TCP
+connections, Gres [verifies the server certificate](guide/connections.md#tls-and-authentication).
+
+## Fetch a typed row
+
+Run this on Python 3.14 or newer. The query selects literal values so you can run it against an empty database.
+
+```{.python data-min-python="3.14"}
+import asyncio
+from dataclasses import dataclass
+
+from gres import Pool
+
+
+@dataclass
+class Station:
+    id: int
+    name: str
+
+
+async def main() -> None:
+    station_id = 1
+    async with Pool() as pool:
+        station = await pool.fetch_one(
+            t"SELECT {station_id}::int AS id, 'Harbour' AS name",
+            row=Station,
+        )
+        print(station)  # Station(id=1, name='Harbour')
+
+
+asyncio.run(main())
+```
+
+Save it as `stations.py` and run `uv run python stations.py`. `Pool()` reads
+your connection settings on entry and opens more sessions as needed. Run
+independent queries directly on the pool.
+
+`row=Station` takes the named `id` and `name` columns. Without `row=`, Gres
+returns a dictionary. For one column, use `row=scalar(int)` or the appropriate
+scalar type. See [row shapes](guide/queries.md#row-shapes) for other choices.
+
+### Positional placeholders
+
+A template string (`t'...'`) sends Python values as query parameters. An
+f-string inserts them into the SQL text instead, so don't use one for binding
+values. On Python 3.11–3.13, replace each value interpolation with `$1`, `$2`,
+and so on, and pass the values in a tuple. For example, replace the
+`fetch_one` call above with:
+
+```{.python .partial}
+station = await pool.fetch_one(
+    "SELECT $1::int AS id, 'Harbour' AS name",
+    (station_id,),
+    row=Station,
+)
+```
 
 ## Pool sessions, transactions, and typed rows
 
-By default, `async with Pool()` opens and authenticates the first session on entry. The pool opens more sessions on demand. Run independent queries directly on the pool. For a temporary table, use `pool.connection()` to keep the same session across transactions.
+Use a [transaction](guide/queries.md#transactions-and-savepoints) when writes
+must commit or roll back together. The next two examples need permission to
+create temporary tables. Use `pool.connection()` to keep the same session
+when you need a temporary table across transactions.
 
 `transaction()` commits on normal exit and rolls back on exception. Here, `execute_many` inserts both accounts atomically. The attempted overdraft raises `CheckViolation`, so the second transaction leaves the balances unchanged.
 
-```python
+```{.python data-min-python="3.14"}
 import asyncio
 from dataclasses import dataclass
 from gres import Pool, errors
@@ -25,7 +87,7 @@ class Account:
 
 
 async def main() -> None:
-    async with Pool(max_size=4) as pool:
+    async with Pool() as pool:
         async with pool.connection() as db:
             async with db.transaction() as tx:
                 await tx.execute(
@@ -36,12 +98,13 @@ async def main() -> None:
                     'INSERT INTO account VALUES ($1, $2)',
                     [(1, 100), (2, 0)],
                 )
+            amount = 150
+            account_id = 1
             try:
                 async with db.transaction() as tx:
                     await tx.execute(
-                        'UPDATE account SET balance = balance - $1'
-                        ' WHERE id = $2',
-                        (150, 1),
+                        t'UPDATE account SET balance = balance - {amount}'
+                        t' WHERE id = {account_id}'
                     )
             except errors.CheckViolation as error:
                 print(error.constraint_name)  # account_balance_check
@@ -54,8 +117,6 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
-
-Rows default to `dict`. Pass `row=Account` to match fields by name, `row=tuple[int, int]` by position, or `row=scalar(int)` for a single integer. The same [row shapes](guide/queries.md#row-shapes) work for ordinary queries, streams and prepared statements.
 
 ## Import rows with COPY
 
@@ -87,6 +148,6 @@ asyncio.run(main())
 
 ## Next steps
 
-- [Queries and transactions](guide/queries.md) — binding styles, row shapes, prepared statements, and nested transactions.
-- [Errors and retries](guide/errors.md) — diagnostics and retry safety.
-- [Streaming, Arrow and COPY](guide/bulk.md) — incremental row streams, Arrow batches, and binary `COPY`.
+- [Queries and transactions](guide/queries.md): binding styles, row shapes, prepared statements, and nested transactions.
+- [Errors and retries](guide/errors.md): diagnostics and retry safety.
+- [Streaming, Arrow and COPY](guide/bulk.md): incremental row streams, Arrow batches, and binary `COPY`.

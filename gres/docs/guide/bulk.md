@@ -17,8 +17,9 @@ See [Arrow column types](types.md#arrow-column-types) for the PostgreSQL-to-Arro
 
 ## Stream query results
 
-```python
-# Partial: db is an open connection and station(id int, name text) exists.
+Use an open connection `db` to a database with `station(id int, name text)`:
+
+```{.python .partial}
 async with db.stream('SELECT id, name FROM station ORDER BY id') as rows:
     async for row in rows:
         print(row['id'], row['name'])
@@ -43,9 +44,9 @@ See [`stream_arrow`](#stream-arrow-record-batches) for schema overrides and
 
 Count missing readings in Polars one batch at a time. An empty result yields no batches, so the count stays zero.
 
-```python
-# Partial: db is an open connection and
-# reading(station int, at timestamptz, value float8) exists.
+Use an open connection `db` to a database with `reading(station int, at timestamptz, value float8)`:
+
+```{.python .partial}
 import polars as pl
 
 missing = 0
@@ -73,9 +74,9 @@ For a round trip to PostgreSQL, keep the original batches with their PostgreSQL 
 
 ## Import Python rows with binary COPY
 
-```python
-# Partial: db is an open connection and
-# reading(station int, at timestamptz, value float8) exists.
+Use the same `reading` table and open connection `db`:
+
+```{.python .partial}
 import datetime as dt
 
 now = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
@@ -103,9 +104,9 @@ When loading rows from `stream`, [choose decoding on the source](#copy-a-query-b
 
 ## Import Arrow batches with binary COPY
 
-```python
-# Partial: db is an open connection. Both reading and reading_archive
-# have columns (station int, at timestamptz, value float8).
+Use open connection `db` with `reading` and `reading_archive` tables, both with columns `(station int, at timestamptz, value float8)`:
+
+```{.python .partial}
 table = await db.fetch_arrow(
     'SELECT station, at, value FROM reading WHERE station = 1'
 )
@@ -187,9 +188,9 @@ or [`stream_arrow`](#stream-arrow-record-batches) to export Arrow record batches
 [`copy_out`][gres.Executor.copy_out] is for consumers that expect PostgreSQL's
 raw COPY format, such as a file or another database's `COPY FROM STDIN`.
 
-```python
-# Partial: source and target are open connections.
-# The station table exists in both databases.
+Open `source` and `target` connections to databases that both contain `station`:
+
+```{.python .partial}
 export = 'COPY station TO STDOUT (FORMAT binary)'
 async with source.copy_out(export) as chunks:
     await target.copy_in('COPY station FROM STDIN (FORMAT binary)', chunks)
@@ -207,9 +208,9 @@ Gres can discard a queued chunk before writing starts. An interrupted mid-frame 
 
 PostgreSQL 19 adds `FORMAT json` (newline-delimited JSON objects, or one JSON array with `FORCE_ARRAY`) to [`COPY TO`](https://www.postgresql.org/docs/19/sql-copy.html). `COPY FROM` does not accept JSON.
 
-```python
-# Partial: db is an open connection to PostgreSQL 19.
-# The table station(id int, name text) exists.
+Use an open PostgreSQL 19 connection `db` to a database with `station(id int, name text)`:
+
+```{.python .partial}
 import json
 
 output = bytearray()

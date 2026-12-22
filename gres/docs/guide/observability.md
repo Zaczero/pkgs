@@ -10,8 +10,9 @@ Gres follows the [OpenTelemetry](https://opentelemetry.io/docs/languages/python/
 
 Install the `opentelemetry` extra and pass `tracer_provider`, `meter_provider`, or both to `Connection` or `Pool`:
 
-```python
-# Partial: requires opentelemetry-sdk.
+Install `opentelemetry-sdk` to use the SDK providers shown here:
+
+```{.python .partial}
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import TracerProvider
 from gres import Pool

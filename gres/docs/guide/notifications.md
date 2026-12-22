@@ -36,9 +36,9 @@ asyncio.run(main())
 
 Treat notifications as a signal to check for work. PostgreSQL does not replay missed notifications, so subscribe **before** scanning for pending jobs. A lost connection or buffer overflow closes the listener without reconnecting. Repeat both steps after either failure:
 
-```python
-# Partial: pool is an open gres.Pool; process_pending reads and claims
-# pending jobs.
+Start with an open pool. Supply a `process_pending` function that reads and claims pending jobs, independently of notifications:
+
+```{.python .partial}
 import asyncio
 from gres import errors
 

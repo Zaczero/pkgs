@@ -157,10 +157,11 @@ uncompressed tile bytes.
 
 ## Write a PMTiles archive
 
-Install the external archive package with `uv add pmtiles`. Using the `source`
-prepared above, stream addressed tiles into its writer:
+Install `pmtiles` with `uv add pmtiles`. Use the `source` from
+[Reuse a source or consume batches](#reuse-a-source-or-consume-batches) to
+stream addressed tiles into the archive:
 
-```python title="partial: archive an existing MVTSource with pmtiles"
+```{.python .partial}
 import gzip
 
 from pmtiles.tile import Compression, TileType, zxy_to_tileid

@@ -58,7 +58,7 @@ Call [`geom.make_valid()`][gometry.Geometry.make_valid] instead of Shapely’s
 
 === "Shapely"
 
-    ```python title="partial: source ecosystem example"
+    ```{.python .partial}
     from shapely import make_valid
     from shapely.validation import explain_validity
     if not geom.is_valid:
@@ -91,7 +91,7 @@ unreferenced coordinates uses Cartesian measurement.
 
 === "Shapely (coordinate units)"
 
-    ```python title="partial: source ecosystem example"
+    ```{.python .partial}
     poly.area
     a.distance(b)
     poly.buffer(100)
@@ -121,7 +121,7 @@ predicate calls gets the prepared speed.
 
 === "Shapely"
 
-    ```python title="partial: source ecosystem example"
+    ```{.python .partial}
     from shapely import STRtree, prepare
     tree = STRtree(geoms)
     candidates = tree.query(area)
@@ -174,7 +174,7 @@ object to construct, cache, or reuse.
 
 === "pyproj"
 
-    ```python title="partial: source ecosystem example"
+    ```{.python .partial}
     t = Transformer.from_crs(4326, 3857, always_xy=True)
     x2, y2 = t.transform(21.0, 52.0)
     minx2, miny2, maxx2, maxy2 = t.transform_bounds(20, 51, 22, 53)
@@ -219,7 +219,7 @@ ellipsoid.
 
 === "pyproj Geod"
 
-    ```python title="partial: source ecosystem example"
+    ```{.python .partial}
     from pyproj import Geod
     g = Geod(ellps="WGS84")
     dist = g.inv(lon1, lat1, lon2, lat2)[2]
@@ -265,7 +265,7 @@ gometry names the rule and returns a typed [`CellArray`][gometry.CellArray].
 
 === "h3-py"
 
-    ```python title="partial: h3-py example"
+    ```{.python .partial}
     import h3
     cells = h3.polygon_to_cells(h3.LatLngPoly(shell), 8)  # containment rule is implicit
     # Exact membership is not provided.
@@ -356,7 +356,7 @@ all ties by default. In gometry use `ties=True` for the latter.
 
 === "Shapely"
 
-    ```python title="partial: source ecosystem example"
+    ```{.python .partial}
     from shapely import LineString, Point, STRtree
 
     street = [(0, 0), (40, 0)]
@@ -426,7 +426,7 @@ own tables.
 
 === "GeoPandas"
 
-    ```python title="partial: source ecosystem example"
+    ```{.python .partial}
     import geopandas
     result = geopandas.sjoin(points, polygons, predicate="within")
     ```

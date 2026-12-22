@@ -409,7 +409,7 @@ for p in (p_xy, p_xyz, p_xym, p_xyzm):
 
 For arrays and lines, pass `z=` and `m=` keywords to [gm.points][gometry.points] and [gm.LineString][gometry.LineString]:
 
-```python title="partial: requires coordinate arrays from the surrounding application"
+```{.python .partial}
 points_xy = gm.points(lons, lats, space=gm.Space(crs=4326))
 points_zm = gm.points(lons, lats, z=elevations, m=timestamps, space=gm.Space(crs=4326))
 line      = gm.LineString(xy, z=elevations, m=timestamps, space=gm.Space(crs=4326))
@@ -802,7 +802,7 @@ in [Arrow & storage](../ecosystem/arrow.md).
 Use `axes=` with [gm.require][gometry.require] to require a coordinate layout.
 For example, require XY when your storage must not carry Z or M:
 
-```python title="partial: requires an input object from the surrounding application"
+```{.python .partial}
 area = gm.require(obj, crs=4326, axes="XY")
 
 trace = gm.require(obj, crs=4326, axes="XYZM")

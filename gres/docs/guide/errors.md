@@ -55,9 +55,9 @@ Gres maps [PostgreSQL error codes](https://www.postgresql.org/docs/current/errco
 - `context`, which can identify a `COPY` line or procedure stack.
 - `schema_name`, `table_name`, `column_name`, `datatype_name`, and `constraint_name`.
 
-```python
-# Partial: tx is an open transaction; account, amount, and log are
-# defined by the application.
+Run this inside the open transaction `tx`, where `account`, `amount`, and `log` are already defined:
+
+```{.python .partial}
 from gres import errors
 
 try:

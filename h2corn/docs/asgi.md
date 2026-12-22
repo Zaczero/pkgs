@@ -4,10 +4,16 @@ description: ASGI extensions, file transfers, lifespan state, disconnects, and s
 
 # ASGI surface
 
-h2corn runs [ASGI 3](https://asgi.readthedocs.io/en/latest/specs/main.html)
-applications. Use `scope.get("extensions", {})` to see which extensions are
-available. The default `lifespan="auto"` omits this key from the lifespan
-scope. For RPC applications, see [gRPC and Connect](guide/grpc.md).
+This [ASGI 3](https://asgi.readthedocs.io/en/latest/specs/main.html) reference
+is for framework and middleware authors. If you're deploying an app, see
+[Operations](guide/operations.md), [WebSockets](guide/websockets.md), or
+[gRPC and Connect](guide/grpc.md).
+
+Check `scope.get("extensions", {})` before using an extension. Ordinary ASGI
+lifespan works in the default `auto` mode, but the lifespan scope then omits
+the `extensions` key. For long-lived responses, see
+[graceful drain](#graceful-drain-notification) and
+[HTTP disconnects](#http-disconnects).
 
 ## Extensions
 
@@ -24,8 +30,8 @@ scope. For RPC applications, see [gRPC and Connect](guide/grpc.md).
 | [`h2corn.http.static`](#constant-get-responses) | Lifespan | [`lifespan="on"`](configuration.md#option-lifespan) only |
 | [`tls`](api/scopes.md#h2corn.types.HTTPExtensions.tls) | HTTP and WebSocket | `h2corn` terminated the TLS itself |
 
-The `tls` entry carries the negotiated connection parameters, including any client certificate —
-see [Direct TLS](guide/tls.md#reading-the-connection-from-an-application).
+For `tls` connection parameters and client certificates, see
+[Direct TLS](guide/tls.md#reading-the-connection-from-an-application).
 
 ## WebSocket text as UTF-8 bytes
 
@@ -102,7 +108,7 @@ See [WebSocket scope and messages](api/websockets.md) for the public types.
 
 After `http.response.start`, send a span instead of allocating a Python slice:
 
-```python title="partial application fragment"
+```{.python .partial}
 async def send_part(scope, send, data: bytes, start: int, count: int):
     name = "h2corn.http.bytespan"
     version = scope.get("extensions", {}).get(name, {}).get("version")
@@ -146,7 +152,7 @@ Both extensions bypass Python for file data:
 - `zerocopysend` sends all or part of an open file. You can repeat it and
   interleave it with `http.response.body`.
 
-```python title="partial application fragment"
+```{.python .partial}
 async def app(scope, receive, send):
     await send({
         "type": "http.response.start",
@@ -188,7 +194,7 @@ rather than using `sendfile`.
 
 Store shared resources in `scope["state"]` during startup:
 
-```python title="partial lifespan fragment"
+```{.python .partial}
 async def lifespan(scope, receive, send):
     message = await receive()          # lifespan.startup
     scope["state"]["pool"] = await open_pool()

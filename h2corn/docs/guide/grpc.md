@@ -29,7 +29,7 @@ then serve it directly or mount it inside Starlette or FastAPI.
 
 Enable native gRPC (`application/grpc` and `application/grpc+<subtype>`) with [`--grpc`](../configuration.md#option-grpc) or `Config(grpc=True)`:
 
-```bash title="template"
+```bash
 h2corn myservice.asgi:app --grpc
 ```
 

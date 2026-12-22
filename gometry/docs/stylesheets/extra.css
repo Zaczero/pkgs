@@ -10,7 +10,7 @@
   --brand: var(--gometry-teal);
   --brand-solid: var(--gometry-teal);
   --brand-accent: var(--gometry-amber);
-  --hero-copy-inset: 5rem;
+  --hero-copy-inset: 2.25rem;
 }
 
 [data-md-color-scheme="slate"] {
@@ -35,6 +35,12 @@
 .md-typeset .hero-split h1 span {
   display: block;
   color: var(--brand);
+}
+
+@media screen and (min-width: 60em) {
+  .md-typeset .hero.hero-split {
+    padding-block-start: 1.5rem;
+  }
 }
 
 .md-typeset .hero-panel .python-example {

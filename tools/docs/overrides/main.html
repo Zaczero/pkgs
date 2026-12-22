@@ -184,17 +184,3 @@
   {% include "partials/javascripts/fragment.html" %}
   {{ super() }}
 {% endblock %}
-
-{% block content %}
-  {%- if page and not page.is_homepage -%}
-    <a
-      class="md-content__button md-icon docs-markdown"
-      href="{{ (page.url.rstrip('/') ~ '.md') | url }}"
-      title="View this page as Markdown"
-      aria-label="View this page as Markdown"
-    >
-      {% include ".icons/material/language-markdown.svg" %}
-    </a>
-  {%- endif -%}
-  {{ super() }}
-{% endblock %}

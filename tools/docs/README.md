@@ -12,6 +12,21 @@ first build, then re-bundles assets on each reload. Restart the preview if you
 want to repeat those checks after changing JavaScript dependencies or
 TypeScript inputs. `docs-build` always runs both checks.
 
+## Markdown exports
+
+The exporter uses the same rendered content as the HTML site. `llms.txt` points
+at each page's Markdown copy. Pages over 40,000 characters are split at existing
+headings; the overview keeps the introduction and links to the sections by
+name. An indivisible section can go over that target, but the build rejects an
+export above 46,000 characters. Break up an oversized section at its source,
+without splitting a code example or inventing a separate Markdown guide.
+
+Ordinary headings identify their sections by slug. When that slug differs from
+the original section ID (as for fully qualified API names), the Markdown also
+contains an explicit anchor. These links jump in renderers that allow HTML
+anchors; the “Web page” URL leads to the full HTML article. Internal links are
+checked against the file containing the section.
+
 ## Review the public documentation
 
 Use this review for package READMEs and the sites built by `docs-build`. Package
@@ -33,14 +48,19 @@ runbooks own their domain-specific checks.
   explain applicable units, inputs, results, side effects, errors, limits and
   dependencies. Give each public symbol and option a canonical, searchable
   entry. For configuration include all input forms, precedence and operational
-  consequences. Execute complete examples as shown; label fragments,
-  placeholders and variable output. Warn at the operation that can lose data or
+  consequences. Execute complete examples as shown. For code that builds on
+  earlier steps, tell readers what to reuse in the preceding sentence. Explain
+  what to replace or which output varies there too. Keep useful filenames;
+  keep validation markers out of captions, copied code and Markdown exports.
+  Warn at the operation that can lose data or
   incur substantial work. A breaking change updates all affected pages; the
   commit records the upgrade action, not the current reference.
 - Check a performance claim against the equivalent workload, comparator,
-  environment, metric, sampling and uncertainty. Link the harness and publish
-  the compact results used to generate the figure, not raw runs, receipts or
-  measured binaries. Do not turn a partial run into a headline. Likewise, name
+  environment, metric, sampling and uncertainty. Publish the compact results
+  used to generate the figure and the conditions readers need to interpret them,
+  not raw runs, receipts or measured binaries. Keep the harness and instructions
+  for rerunning it in the repository, not on the site. Do not turn a partial run
+  into a headline. Likewise, name
   the interfaces, platforms and known differences behind a compatibility claim,
   and the trust boundary and residual assumptions behind a security claim.
 - Review the **rendered** page: give informative figures a text alternative and a

@@ -35,7 +35,7 @@ h2corn hello:app \
 
 When h2corn terminates TLS, `scope["extensions"]["tls"]` carries the [ASGI TLS extension](../api/scopes.md#h2corn.types.HTTPExtensions.tls) version 0.2 (`spec_version` is omitted). The key is absent behind a TLS-terminating proxy:
 
-```python title="partial application fragment"
+```{.python .partial}
 async def app(scope, receive, send):
     tls = scope['extensions'].get('tls')
     if tls is None:

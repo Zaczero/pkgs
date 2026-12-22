@@ -26,19 +26,14 @@ uv add gometry
 ```python exec="on" source="block" result="text"
 import gometry as gm
 
-wgs84 = gm.Space(crs=4326)
-tower = gm.Point(
-    2.2945, 48.8584, space=wgs84
-)
+wgs = gm.Space(crs=4326)
+tower = gm.Point(2.2945, 48.8584, space=wgs)
 sites = {
     "Arc de Triomphe": (2.295, 48.8738),
     "Louvre": (2.3376, 48.8606),
-    "Notre-Dame": (2.3499, 48.853),
     "Versailles": (2.1204, 48.8049),
 }
-places = gm.points(
-    sites.values(), space=wgs84
-)
+places = gm.points(sites.values(), space=wgs)
 km = gm.distance(tower, places) / 1_000
 
 print("Within 5 km of the Eiffel Tower")

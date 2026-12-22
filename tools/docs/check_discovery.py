@@ -14,6 +14,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
+if __package__:
+    from tools.docs.markdown_links import collect_markdown_errors
+else:
+    from markdown_links import collect_markdown_errors
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -360,6 +365,8 @@ def collect_discovery_errors(site: Path, site_url: str) -> list[str]:
                 f'{rel}: missing <link rel="alternate" type="text/markdown" '
                 f'href="{expected_md_url}">'
             )
+        if not html_path.with_suffix('.md').is_file():
+            errors.append(f'{rel}: missing Markdown copy at the same address')
         if not (site / expected_md_rel).is_file():
             errors.append(
                 f'{rel}: missing generated Markdown sibling {expected_md_rel}'
@@ -387,6 +394,8 @@ def collect_discovery_errors(site: Path, site_url: str) -> list[str]:
             f'{rel}: bare unhighlighted code block: {snippet!r}'
             for snippet in page.bare_code_blocks
         )
+
+    errors.extend(collect_markdown_errors(site, base))
 
     # Duplicate descriptions across distinct pages
     errors.extend(

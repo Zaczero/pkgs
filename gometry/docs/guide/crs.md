@@ -4,38 +4,21 @@ description: CRS declaration and transformation in gometry — units for area, l
 
 # CRS, units & measurement
 
-A coordinate reference system (CRS) says what your numbers
-*mean*: whether `(21.0, 52.0)` is "21 degrees east, 52 degrees north on the
-[WGS 84](https://epsg.org/crs_4326/WGS-84.html) ellipsoid" or "21 meters east of
-some local origin."
+**Are my distances in meters?** It depends on the coordinate reference
+system (CRS) stored in the geometry's [`Space`][gometry.Space].
 
-The CRS describes coordinate axes and their reference frame. [`Space`][gometry.Space]
-also records the curve model: Planar edges are straight in stored X/Y, Chart
-edges follow continuous longitude branches, and Spherical edges follow minor
-great-circle arcs. A geographic CRS alone does not choose the curve model.
+- **Geographic CRS, such as EPSG:4326:** distances, lengths, and buffer
+  radii are in meters by default, even though the coordinates are angular.
+  Areas are in square meters.
+- **Projected CRS:** measurements use the projection's linear units. A
+  500-meter buffer is `geom.buffer(500, unit="meters")` if the CRS uses feet.
+- **No CRS:** a distance of 500 means 500 coordinate units. It is not
+  necessarily 500 meters. If you know the original CRS, assign it first,
+  then measure or transform.
 
-Measurement is a separate choice. By default, geographic values use their
-ellipsoid and ordinary projected or unreferenced Planar values use Cartesian
-coordinates. `metric="cartesian"` explicitly selects coordinate-plane
-measurement for Planar values; `metric=gm.Sphere()` with
-[`Sphere`][gometry.Sphere] selects a spherical
-measurement for geographic values. `gm.Sphere()` uses the CRS ellipsoid's
-authalic radius; an explicit positive finite `radius` is in meters.
-`unit="meters"` converts compatible linear units without changing the metric.
-Geographic coordinates remain in the
-CRS-native angular units, which may be degrees, radians, grads, or another
-admitted angular unit.
-
-Space reinterpretation and coordinate transformation have different effects:
-
-- **[`with_space`][gometry.Geometry.with_space] reinterprets** existing
-  coordinates under one complete CRS, model and epoch. It never moves a
-  coordinate.
-- **[`to_space`][gometry.Geometry.to_space] transforms** the represented shape
-  into a complete target Space, including its CRS, curve model and epoch. Use
-  [`to_space_vertices`][gometry.Geometry.to_space_vertices] only when converting
-  stored vertices and reconnecting them under the target model is intended. See
-  [Z and M](#z-and-m-under-transformation) for extra-ordinate behavior.
+Use the [measurement section](#measurement-metrics-and-units) to choose a
+metric or unit explicitly. For a local projection, see
+[Reproject to a local UTM zone](#reproject-to-a-local-utm-zone).
 
 <a id="set-space-vs-to-space"></a><a id="set-crs-vs-to-crs"></a>
 
@@ -44,7 +27,10 @@ Space reinterpretation and coordinate transformation have different effects:
 For a point supplied as longitude and latitude without metadata,
 `with_space(gm.Space(crs=4326, model="planar"))` assigns its complete
 interpretation without changing the numbers. `to_space(...)` then transforms
-the represented shape into Web Mercator:
+the represented shape into Web Mercator. Use
+[`to_space_vertices`][gometry.Geometry.to_space_vertices] only when you want
+to transform the stored vertices and reconnect them in the target Space.
+See [Z and M](#z-and-m-under-transformation) for extra ordinates:
 
 ```python exec="on" source="block" result="text" session="declare-transform"
 from math import isclose
@@ -73,40 +59,20 @@ already present.
 
 ## Operation families
 
-A geometry's *frame* is its CRS plus an optional coordinate epoch. Geographic
-values default to their CRS ellipsoid, measured along the paths retained by
-their Space: Planar coordinate segments, Chart longitude/latitude edges, or
-Spherical great-circle arcs. Point-to-point distance uses the shortest geodesic
-under that default metric.
-
-Topology follows the Space's curve model. Planar topology uses literal stored
-X/Y coordinates. Chart topology resolves longitude aliases, seam spellings, and
-pole identity in the CRS-native frame, and seam splits use straight edges in an
-unwrapped longitude/latitude chart. Spherical topology follows great-circle
-edges and has no longitude seam.
-
-Metric constructive operations measure with the selected surface and retain the
-input Space in their result. Coordinate edits operate on stored coordinates;
-coordinate-plane constructions require Planar Space unless their own operation
-contract states otherwise.
-
-| Family | Examples | Frame / unit / seam behavior |
-|---|---|---|
-| **Measurements** | [`area`][gometry.area], [`length`][gometry.length], [`distance`][gometry.distance], [`dwithin`][gometry.dwithin], [`centroid`][gometry.Geometry.centroid], [`hausdorff_distance`][gometry.hausdorff_distance], LRS | The default metric follows the CRS frame: ellipsoidal for geographic values and Cartesian for ordinary projected or unreferenced Planar values. `metric="cartesian"` selects coordinate-plane measurement for Planar values; `metric=gm.Sphere()` with [`Sphere`][gometry.Sphere] selects a sphere for geographic values. Metric selection does not change the represented curve. |
-| **Metric constructive** | [`buffer`][gometry.Geometry.buffer], [`offset_curve`][gometry.Geometry.offset_curve] | Distance uses the selected metric; the result retains the input Space and constructs its boundary in that model. Geographic planar values retain their source longitude branch; Chart and Spherical values retain their respective curves. |
-| **Topology** | predicates, overlay, [`relate`][gometry.relate] | Operations require a compatible complete Space. Planar values use literal X/Y; Chart values resolve periodic longitude and pole identity; Spherical values use great-circle arcs without a longitude seam. |
-| **Coordinate refinement** | [`segmentize(max_length)`][gometry.Geometry.segmentize], [`line_interpolate`][gometry.Geometry.line_interpolate] | `segmentize` follows the stored curve model by default; `path=` can select geodesic or rhumb routing. Geographic linear referencing uses the selected curve model and the CRS ellipsoid. |
-| **Coordinate edit** | [`quantize`][gometry.Geometry.quantize], [`snap_to_grid`][gometry.Geometry.snap_to_grid], affine | raw coordinate space; no metric conversion |
-| **Simplification** | [`simplify`][gometry.Geometry.simplify] | `metric=` selects the distance measure and `unit=` converts compatible distances. Simplification retains original vertices and respects the stored curve model; geographic planar, Chart, and Spherical inputs do not share an ellipsoid-to-chart conversion. |
-| **Sampling** | [`sample_points`][gometry.Geometry.sample_points] | Geographic defaults use ellipsoid area for regions and arclength along the retained paths: Planar coordinates, Chart edges, or Spherical arcs. `metric=gm.Sphere()` selects a sphere; `metric='cartesian'` requires Planar Space. Planar geographic values retain their selected source domain for physical sampling. Sampling has no `unit=` option because constant unit scaling cancels from weights. |
-| **Convex hull** | [`convex_hull`][gometry.Geometry.convex_hull] | Planar and Spherical models use their model-defined support; Chart inputs require explicit conversion. |
-| **Concave hull** | [`concave_hull`][gometry.Geometry.concave_hull] | Planar or Spherical Space; `metric=` selects the score measure without changing the retained or constructed edge model. Chart inputs require explicit conversion. |
-| **Point-site tessellation** | [`triangulate`][gometry.Geometry.triangulate] with `method='delaunay'`, [`voronoi`][gometry.Geometry.voronoi] | Planar Space uses Cartesian distance; Spherical Space uses great-circle distance. Chart Space is unsupported for site diagrams. |
-
-`buffer` and `offset_curve` use the selected measurement metric while retaining
-the input Space's curve model. Their geographic construction is not an
-ellipsoidal-geodesic edge model; see [Crossing the antimeridian](geographic.md#crossing-the-antimeridian)
-for Chart behavior.
+- **Measure a distance, area, length, or buffer.** Use the default metric
+  for the CRS, or [choose a metric and unit](#measurement-metrics-and-units).
+  A different metric changes how the shape is measured, not its edges.
+- **Find what touches, overlaps, or contains another shape.** Use
+  [spatial predicates](predicates.md) or [overlay](constructive.md#overlay-set-operations).
+  The operands need compatible Spaces. See [curve models](../mental-model.md#curve-models-metrics-and-candidates) for what
+  Planar, Chart, and Spherical edges mean.
+- **Change the geometry.** [Constructive operations](constructive.md) covers
+  buffers, simplification, coordinate edits, and hulls. A buffer uses the
+  selected metric and keeps the input's curve model. Coordinate edits such
+  as quantizing use the stored coordinates, with no unit conversion.
+  `convex_hull`, `concave_hull`, `voronoi`, and Delaunay `triangulate` do not
+  accept Chart geometry; convert to a Planar or Spherical Space with
+  [`to_space`][gometry.Geometry.to_space] first.
 
 ## Space rules
 
@@ -281,6 +247,8 @@ for native angular units, longitude aliases, and polar rings.
 ## Measurement metrics and units
 
 The curve model in [`Space`][gometry.Space] defines the represented path.
+Planar edges are straight in stored X/Y, Chart edges follow continuous
+longitude branches, and Spherical edges follow minor great-circle arcs.
 Measurement chooses a surface independently: the default metric follows the CRS
 frame, `metric="cartesian"` measures Planar values in their coordinate plane,
 and `metric=gm.Sphere()` with [`Sphere`][gometry.Sphere] measures geographic

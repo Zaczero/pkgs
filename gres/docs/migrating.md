@@ -4,7 +4,12 @@ description: Map asyncpg and Psycopg 3 calls and value conventions to their Gres
 
 # Migrating from asyncpg or Psycopg 3
 
-Gres uses `asyncio`, libpq connection settings, and PostgreSQL's `$1` placeholders. Keep positional placeholders from [asyncpg](https://magicstack.github.io/asyncpg/current/). For [Psycopg 3](https://www.psycopg.org/psycopg3/docs/), replace `%s` with `$1`, `$2`, and so on, and move synchronous calls into async functions.
+Start by moving queries into async functions. On Python 3.14 or newer, use
+[template strings](quickstart.md#fetch-a-typed-row) for values. Gres also
+accepts [numbered placeholders](quickstart.md#positional-placeholders): keep
+`$1`, `$2`, and so on from [asyncpg](https://magicstack.github.io/asyncpg/current/),
+or replace `%s` from [Psycopg 3](https://www.psycopg.org/psycopg3/docs/) with
+numbered placeholders.
 
 ## Behavior that differs
 
@@ -41,13 +46,15 @@ Gres uses `asyncio`, libpq connection settings, and PostgreSQL's `$1` placeholde
 
 Gres's `scalar()` requires exactly one result column. Select just that column, or keep a multi-column query and extract the field yourself:
 
-```python
-# Partial: db is an open connection.
+With an open connection `db`, select the first row and then read its first field:
+
+```{.python .partial data-min-python="3.14"}
+limit = 2
 sql = (
-    'SELECT i, i + 1 FROM generate_series(1, $1::int) AS i '
-    'ORDER BY i LIMIT 1'
+    t'SELECT i, i + 1 FROM generate_series(1, {limit}::int) AS i '
+    t'ORDER BY i LIMIT 1'
 )
-row = await db.fetch_optional(sql, (2,), row=tuple)
+row = await db.fetch_optional(sql, row=tuple)
 value = None if row is None else row[0]  # 1
 ```
 

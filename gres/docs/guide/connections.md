@@ -8,8 +8,9 @@ Configure a dedicated PostgreSQL session with `Connection` or a group of shared 
 
 ## Configuration and precedence
 
-```python
-# Partial: configuration forms; host names and credentials are placeholders.
+Choose one of these connection forms and substitute your own host and credentials:
+
+```{.python .partial}
 from gres import Connection, Pool
 
 db = Connection()  # PGHOST, PGDATABASE, PGUSER, ... from the environment
@@ -60,8 +61,9 @@ A pool resolves settings once on successful `open()` and reuses them for new phy
 
 Constructing a `Connection` or `Pool` performs no I/O. Use `async with` to open and close it, or call `await db.open()` and then `await db.aclose()`. A closed handle cannot be reopened.
 
-```python
-# Partial: run inside a coroutine; settings come from the libpq environment.
+Run this in a coroutine with your PostgreSQL connection settings in the environment:
+
+```{.python .partial}
 from gres import Connection, scalar
 
 db = Connection(operation_timeout=5)
@@ -141,8 +143,9 @@ Pass `host` as a comma-separated string or a sequence, with a single `port` or a
 
 On PostgreSQL 19, [`WAIT FOR LSN`](https://www.postgresql.org/docs/19/sql-wait.html) holds a standby session until it has replayed a WAL position from the primary:
 
-```python
-# Partial: primary and standby are open connections to PostgreSQL 19.
+Use open connections `primary` and `standby` to PostgreSQL 19:
+
+```{.python .partial}
 from gres import Literal, scalar
 
 await primary.execute('INSERT INTO orders (id) VALUES ($1)', (42,))
