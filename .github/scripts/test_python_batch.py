@@ -169,7 +169,17 @@ def main() -> int:
                 json.loads(os.environ['TYPECHECK_CHECK_COMMAND']),
             )
         if args.check == 'audit':
-            command = ['uv', 'audit', '--project', package, '--locked']
+            command = [
+                'uv',
+                'audit',
+                '--project',
+                package,
+                '--locked',
+                # Pillow ImageMath can crash on integer division; no fix exists yet.
+                # The audit fails again as soon as one is released.
+                '--ignore-until-fixed',
+                'CVE-2026-137940',
+            ]
         else:
             docs_cmd = json.loads(os.environ['DOCS_CHECK_COMMAND'])
             if not isinstance(docs_cmd, list) or not docs_cmd:

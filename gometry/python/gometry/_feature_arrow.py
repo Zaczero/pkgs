@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from gometry._arrow import _geoarrow_parse_error, _pyarrow
 from gometry._feature_columns import (
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from types import EllipsisType
 
     import pyarrow as pa
+    from pyarrow import BaseExtensionType
 
     from gometry._types import (
         ArrowEncoding,
@@ -950,7 +951,9 @@ def _feature_table(
         arrays_by_name = {name: array for name, array, _ in entries}
         updated = {}
         for name, (values, old_name) in geometries.items():
-            extension = arrays_by_name[name].type.extension_name
+            extension = cast(
+                'BaseExtensionType', arrays_by_name[name].type
+            ).extension_name
             parquet_encoding = (
                 'WKB'
                 if extension == 'geoarrow.wkb'

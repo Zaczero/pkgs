@@ -366,12 +366,14 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
+          # Pillow ImageMath, no fix yet. Fails again once one is released.
+          ignore=(--ignore-until-fixed CVE-2026-137940)
           for package in $(jq -r '.[]' <<< "$PYTHON_PACKAGES"); do
             echo "::group::uv audit ($package)"
             if [[ -f "$package/uv.lock" ]]; then
-              uv audit --project "$package" --locked || failed=1
+              uv audit --project "$package" --locked "${ignore[@]}" || failed=1
             else
-              uv audit --project "$package" || failed=1
+              uv audit --project "$package" "${ignore[@]}" || failed=1
               rm -f "$package/uv.lock"
             fi
             echo "::endgroup::"

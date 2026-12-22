@@ -433,7 +433,8 @@ def _publish_geometry(
     arrow, published = _geoparquet_publication(
         arr, encoding='auto' if encoding == 'geoarrow' else 'wkb'
     )
-    extension_name = arrow.type.extension_name
+    arrow_type = cast('pa.BaseExtensionType', arrow.type)
+    extension_name = arrow_type.extension_name
     parquet_encoding = (
         'WKB'
         if extension_name == 'geoarrow.wkb'
@@ -470,7 +471,7 @@ def _publish_geometry(
             parquet_type = _serialized_extension_type(
                 pa,
                 'geoarrow.wkb',
-                arrow.type.storage_type,
+                arrow_type.storage_type,
                 json.dumps(extension_metadata, separators=(',', ':')).encode(),
             )
             geometry_column = pa.ExtensionArray.from_storage(
