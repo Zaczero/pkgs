@@ -7,6 +7,7 @@ import { constants, createBrotliCompress, createGzip, gunzipSync } from "node:zl
 import { dirname, isAbsolute, resolve } from "node:path";
 import { compileInput, makeCompiler, target, type CompileEvent, type CompileInput, type CompilerConfig } from "./compile.ts";
 import { notices } from "./notices.ts";
+import { Reporter, type Delivery, type Failure, type RequestTrace } from "./reporting.ts";
 import { assemblyTargets, noticesLink, noticesPath } from "./wire.ts";
 import { examples } from "./examples.ts";
 import { type Compiler, makeSlots, slotGraceMs, StaleTemplate } from "./slots.ts";
@@ -182,7 +183,7 @@ function codedStream(stream: ReadableStream<Uint8Array>, headers: Headers, codin
 // A normal Response can finish pulling from a stream before the socket drains.
 // Direct writes expose backpressure. Keep the job's permit until the last byte
 // drains, the peer disconnects, or the absolute output deadline expires.
-function deliver(stream: ReadableStream<Uint8Array>, signal: AbortSignal, released: () => void) {
+function deliver(stream: ReadableStream<Uint8Array>, signal: AbortSignal, released: (delivery: Delivery) => void) {
   const reader = stream.getReader();
   // DOM globals omit Bun’s direct-stream constructor overload.
   const DirectStream = ReadableStream as unknown as new (source: Bun.DirectUnderlyingSource<Uint8Array>) => ReadableStream<Uint8Array>;
@@ -194,6 +195,7 @@ function deliver(stream: ReadableStream<Uint8Array>, signal: AbortSignal, releas
         out.close();
       };
       signal.addEventListener("abort", stop, { once: true });
+      let delivery: Delivery = "failed";
       try {
         while (!signal.aborted) {
           const { done, value } = await reader.read();
@@ -203,13 +205,16 @@ function deliver(stream: ReadableStream<Uint8Array>, signal: AbortSignal, releas
             await out.flush(true);
           }
         }
-        if (!signal.aborted) await out.end();
+        if (!signal.aborted) {
+          await out.end();
+          delivery = "complete";
+        }
       } finally {
         signal.removeEventListener("abort", stop);
-        released();
+        released(signal.aborted ? "cancelled" : delivery);
       }
     },
-    cancel: released,
+    cancel() { released("cancelled"); },
   });
 }
 
@@ -250,49 +255,15 @@ export function rateLimiter(config: ServerConfig) {
 
 const busyBody = { error: "Compiler is busy" };
 
-type Failure = "startup" | "unavailable" | "slot" | "compiler" | "handler";
-
-interface FailureContext {
+interface RequestContext {
   version?: string;
   traceId?: string;
-  input?: CompileInput;
-  active?: number;
-  queued?: number;
-  queueMs?: number;
-  elapsedMs?: number;
-}
-
-// Only the host reporter can contact the monitoring service. Project job
-// context from the admitted input, never from exceptions or compiler output.
-function failureReporter(path?: string) {
-  const next = new Map<Failure, number>();
-  return (reason: Failure, { version, traceId, input, active = 0, queued = 0, queueMs = 0, elapsedMs = 0 }: FailureContext = {}) => {
-    const now = performance.now();
-    if (!path || now < (next.get(reason) ?? 0)) return;
-    next.set(reason, now + 30_000);
-    try {
-      // Even at six escaped bytes per input byte this fits the 395264-byte frame.
-      const source = reason === "compiler" && input && Buffer.byteLength(input.source) <= 65536 ? input.source : undefined;
-      const frame = JSON.stringify({
-        reason, active, queued, version, traceId: traceId ?? randomBytes(16).toString("hex"),
-        mode: input?.mode, opt: input?.opt, target: input && (input.target ?? target), source,
-        queueMs: Math.round(queueMs), elapsedMs: Math.round(elapsedMs),
-        rssMiB: Math.ceil(process.memoryUsage.rss() / 1048576),
-      }) + "\n";
-      const socket = createConnection(path);
-      const timer = setTimeout(() => socket.destroy(), 250);
-      socket.once("close", () => clearTimeout(timer));
-      socket.once("error", () => console.warn("Playground reporter unavailable"));
-      socket.once("connect", () => socket.end(frame));
-    } catch {
-      console.warn("Playground reporter unavailable");
-    }
-  };
+  trace?: RequestTrace;
 }
 
 // Own the slot through compiler cleanup. Transfer it synchronously, checking
 // the deadline even if a waiter's timer was delayed by the event loop.
-function admission(config: ServerConfig, compiler: Compiler, report: ReturnType<typeof failureReporter>) {
+function admission(config: ServerConfig, compiler: Compiler, report?: Reporter) {
   // At most maxConcurrency full replies and maxQueue progress-only streams.
   let open = 0;
   const active = new Set<{ client: string | null }>();
@@ -328,7 +299,7 @@ function admission(config: ServerConfig, compiler: Compiler, report: ReturnType<
     });
   }
 
-  return async function admit(client: string | null, requestSignal: AbortSignal, input: CompileInput, context: FailureContext) {
+  return async function admit(client: string | null, requestSignal: AbortSignal, input: CompileInput, context: RequestContext) {
     if (open >= config.maxConcurrency + config.maxQueue || requestSignal.aborted || (active.size >= config.maxConcurrency && queue.length >= config.maxQueue)) return null;
     if (client !== null) {
       let count = 0;
@@ -341,17 +312,19 @@ function admission(config: ServerConfig, compiler: Compiler, report: ReturnType<
     const cancelled = new AbortController();
     const signal = AbortSignal.any([requestSignal, cancelled.signal]);
     const first = Promise.withResolvers<boolean>();
-    const drained = Promise.withResolvers<void>();
-    const release = () => { cancelled.abort(); drained.resolve(); };
+    const drained = Promise.withResolvers<Delivery | undefined>();
+    const release = (delivery?: Delivery) => { drained.resolve(delivery); cancelled.abort(); };
     const stream = new ReadableStream<Uint8Array>({
-      cancel: release,
+      cancel() { release("cancelled"); },
       start(controller) { void dispatch(controller); },
     });
     async function dispatch(controller: ReadableStreamDefaultController<Uint8Array>) {
       const admitted = performance.now();
+      const { trace } = context;
+      trace?.admitted(admitted, active.size, queue.length);
       let started = admitted;
       function failed(reason: Failure) {
-        report(reason, { ...context, input, active: active.size, queued: queue.length,
+        report?.failure(reason, { version: context.version, traceId: context.traceId, input, active: active.size, queued: queue.length,
           queueMs: started - admitted, elapsedMs: performance.now() - started });
       }
       function send(event: CompileEvent) {
@@ -361,43 +334,56 @@ function admission(config: ServerConfig, compiler: Compiler, report: ReturnType<
       try {
         if (active.size < config.maxConcurrency) {
           active.add(job);
-        } else if (!await wait(job, signal, position => send({ state: "queued", position }))) {
-          send({ state: "done", status: 429, body: busyBody, retryAfter: 1 });
-          return;
+        } else {
+          if (!await wait(job, signal, position => send({ state: "queued", position }))) {
+            if (signal.aborted) return;
+            trace?.result(429, "busy");
+            send({ state: "done", status: 429, body: busyBody, retryAfter: 1 });
+            return;
+          }
+          started = performance.now();
         }
         if (signal.aborted) return;
-        started = performance.now();
-        const ready = () => send({ state: "compiling" });
+        trace?.dispatched(started);
+        const ready = () => {
+          trace?.acknowledged(config.slots ? performance.now() : started);
+          send({ state: "compiling" });
+        };
         if (!config.slots) ready();
         const { result, status, failure } = await compiler.compile(input, signal, ready);
-        if (status === 500 && !result.limit && !signal.aborted) {
-          failed(failure === "compiler" ? "compiler" : config.slots ? "slot" : "handler");
-        }
+        if (signal.aborted) return;
+        const fault = status === 500 && !result.limit ? failure ?? (config.slots ? "slot" : "handler") : undefined;
+        trace?.result(status, fault ?? (status === 504 ? "timeout" : result.limit ? "output_limit" : result.ok ? "ok" : "diagnostics"), result);
+        if (fault) failed(fault);
         const { wasm, asm, ...body } = result;
         const artifact = wasm ?? asm;
         send({ state: "done", status, body });
         if (artifact && !signal.aborted) controller.enqueue(artifact);
       } catch (cause) {
         if (cause instanceof StaleTemplate) {
+          trace?.result(503, "unavailable");
           failed("unavailable");
           first.resolve(false);
           send({ state: "done", status: 503, body: { error: "Compiler unavailable" } });
           return;
         }
         if (signal.aborted) return;
-        failed(config.slots ? "slot" : "handler");
+        const failure = config.slots ? "slot" : "handler";
+        trace?.result(500, failure);
+        failed(failure);
         console.error("Playground request failed:", cause);
         send({ state: "done", status: 500, body: { error: "Internal server error" } });
       } finally {
         if (!cancelled.signal.aborted) controller.close();
         first.resolve(false);
-        const timer = setTimeout(release, drainMs);
-        await drained.promise;
+        const timer = setTimeout(() => release("timeout"), drainMs);
+        const delivery = await drained.promise;
         clearTimeout(timer);
         open--;
         if (active.delete(job)) {
           while (queue.length && !queue[0].settle(true)) { /* skip expired waiters */ }
         }
+        trace?.finish(delivery ? 200 : requestSignal.aborted ? undefined : 503, delivery);
       }
     }
     // Do not commit HTTP 200 until the slot accepts the template or the client
@@ -431,19 +417,19 @@ export function startCompiler(config: ServerConfig): Promise<Compiler> {
 }
 
 export async function servePlayground(config: ServerConfig, start = startCompiler) {
-  const report = failureReporter(config.reportSocket);
+  const report = config.reportSocket ? new Reporter(config.reportSocket) : undefined;
   try {
     return await listen(config, start, report);
   } catch (error) {
-    report("startup");
+    report?.failure("startup");
     throw error;
   }
 }
 
-async function listen(config: ServerConfig, start: typeof startCompiler, report: ReturnType<typeof failureReporter>) {
+async function listen(config: ServerConfig, start: typeof startCompiler, report?: Reporter) {
   const compiler = await start(config);
   const version = /^RJAI ((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(compiler.compilerVersion.split(",", 1)[0])?.[1];
-  if (compiler.unavailable) report("unavailable", { version });
+  if (compiler.unavailable) report?.failure("unavailable", { version });
   const admit = admission(config, compiler, report);
   const retrySeconds = rateLimiter(config);
   if (config.socket) await clearStaleSocket(config.socket);
@@ -470,11 +456,15 @@ async function listen(config: ServerConfig, start: typeof startCompiler, report:
       const allowed = origin !== null && origin === config.corsOrigin;
       if (config.corsOrigin) headers.set("Vary", "Origin");
       if (allowed) headers.set("Access-Control-Allow-Origin", origin);
-      const json = (body: unknown, status = 200) => Response.json(body, { status, headers });
+      const context: RequestContext = { version };
+      const json = (body: unknown, status = 200) => {
+        const response = Response.json(body, { status, headers });
+        context.trace?.rejected(status, request.signal.aborted);
+        return response;
+      };
       const reject = (error: string, status: number) => json({ error }, status);
       if (origin !== null && !local && !allowed) return reject("Origin is not allowed", 403);
 
-      const context: FailureContext = { version };
       try {
         const { pathname } = new URL(request.url);
         const compiling = pathname === "/api/compile";
@@ -522,6 +512,8 @@ async function listen(config: ServerConfig, start: typeof startCompiler, report:
         };
         const retry = retrySeconds(client, performance.now());
         if (retry) return busy(retry);
+        // The global token bucket bounds telemetry as well as compiler work.
+        context.trace = report?.request(context.traceId!, version, allowed ? headers : undefined);
         if (request.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
           return reject("Expected Content-Type: application/json", 415);
         }
@@ -543,6 +535,7 @@ async function listen(config: ServerConfig, start: typeof startCompiler, report:
           return reject(`Expected source, check/run or asm with target ${assemblyTargets.join("/")}, opt debug or release`, 400);
         }
         const bytes = Buffer.byteLength(input.source);
+        context.trace?.submitted(input, bytes);
         if (bytes > config.maxSourceBytes) {
           return json({ error: "Source is too large", limit: { kind: "source", bytes, max: config.maxSourceBytes } }, 413);
         }
@@ -552,7 +545,7 @@ async function listen(config: ServerConfig, start: typeof startCompiler, report:
         const encoded = codedStream(stream.stream, headers, coding);
         return new Response(deliver(encoded, stream.signal, stream.release), { headers });
       } catch (cause) {
-        if (!request.signal.aborted) report("handler", context);
+        if (!request.signal.aborted) report?.failure("handler", context);
         console.error("Playground request failed:", cause);
         return reject("Internal server error", 500);
       }
