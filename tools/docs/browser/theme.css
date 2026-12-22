@@ -270,8 +270,8 @@ body[data-md-color-scheme="slate"] .md-logo img.logo--on-light {
   line-height: 1.6;
 }
 
-/* A link is recognisable without relying on its hue. */
-.md-typeset a:not(.md-button, .headerlink, .md-content__button) {
+/* A link is recognisable without relying on its hue. :where() lets the exceptions below win. */
+.md-typeset a:where(:not(.md-button, .headerlink, .md-content__button)) {
   text-decoration: underline;
   text-decoration-color: color-mix(in srgb, currentColor 32%, transparent);
   text-decoration-thickness: 1px;
@@ -279,11 +279,12 @@ body[data-md-color-scheme="slate"] .md-logo img.logo--on-light {
   transition: text-decoration-color 120ms ease-out;
 }
 
-.md-typeset a:not(.md-button, .headerlink, .md-content__button):is(:hover, :focus-visible) {
+.md-typeset a:where(:not(.md-button, .headerlink, .md-content__button)):is(:hover, :focus-visible) {
   text-decoration-color: currentColor;
 }
 
 .md-typeset pre a,
+.md-typeset .tabbed-labels a,
 .md-typeset :is(h1, h2, h3, h4, h5, h6) a {
   text-decoration: none;
 }
@@ -302,6 +303,11 @@ body[data-md-color-scheme="slate"] .md-logo img.logo--on-light {
   outline: 2px solid var(--brand);
   outline-offset: 2px;
   border-radius: var(--docs-radius-sm);
+}
+
+/* The tab strip scrolls sideways and would cut an outer ring. */
+.md-typeset .tabbed-labels a:focus-visible {
+  outline-offset: -2px;
 }
 
 /* ------------------------------------------------------------------ code */
