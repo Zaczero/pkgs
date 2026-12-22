@@ -4,8 +4,9 @@ import { OutputLimitError, runJaiWasm64, UnsupportedImport } from "../playground
 
 import { ScreenFull, Terminal, type Run } from "../playground/runtime/terminal.ts";
 import { noteSender, type Note } from "./audio.ts";
+import type { RunOutcome } from "./performance.ts";
 
-export type Update = { runs: Run[] } | Note | { status: string; detail?: string; runMs?: number };
+export type Update = { runs: Run[] } | Note | { status: string; outcome: RunOutcome; detail?: string; runMs: number };
 const maxOutputBytes = 1024 * 1024;
 
 self.onmessage = async ({ data }: MessageEvent<Program>) => {
@@ -31,6 +32,7 @@ self.onmessage = async ({ data }: MessageEvent<Program>) => {
     if (!animated && performance.now() >= nextFrame) flush();
   }
   let end: Update;
+  const started = performance.now();
   try {
     const { exitCode, elapsedMs } = await runJaiWasm64(data, {
       maxOutputBytes,
@@ -47,19 +49,21 @@ self.onmessage = async ({ data }: MessageEvent<Program>) => {
       },
       onDebugBreak: () => { debugBreak = true; },
     });
-    end = { status: `Exit ${exitCode}`, runMs: elapsedMs };
+    end = { status: `Exit ${exitCode}`, outcome: exitCode === 0 ? "ok" : "nonzero_exit", runMs: elapsedMs };
   } catch (error) {
+    const runMs = performance.now() - started;
     if (error instanceof ScreenFull) {
-      end = { status: "Stopped · 65,536-character screen limit" };
+      end = { status: "Stopped · 65,536-character screen limit", outcome: "output_limit", runMs };
     } else if (error instanceof OutputLimitError) {
-      end = { status: `Stopped · ${maxOutputBytes.toLocaleString("en-US")}-byte output limit` };
+      end = { status: `Stopped · ${maxOutputBytes.toLocaleString("en-US")}-byte output limit`, outcome: "output_limit", runMs };
     } else if (error instanceof UnsupportedImport) {
-      end = { status: "Cannot start program", detail: `Playground: ${error.message}\nUse a wasm64 host that provides this import` };
+      end = { status: "Cannot start program", outcome: "unsupported", runMs,
+        detail: `Playground: ${error.message}\nUse a wasm64 host that provides this import` };
     } else if (debugBreak && report && error instanceof WebAssembly.RuntimeError && /unreachable/i.test(error.message)) {
       // A fatal Jai check already wrote its report before the debugger hook.
-      end = { status: "Runtime error" };
+      end = { status: "Runtime error", outcome: "runtime_error", runMs };
     } else {
-      end = { status: "Runtime error", detail: error instanceof Error ? error.message : String(error) };
+      end = { status: "Runtime error", outcome: "runtime_error", runMs, detail: error instanceof Error ? error.message : String(error) };
     }
   }
   flush();

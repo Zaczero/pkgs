@@ -3,7 +3,9 @@ import { runChromium } from "../playground/tests/chromium.ts";
 import type { Example } from "./prebuild.ts";
 
 const html = await Bun.file("dist/index.html").text();
-const script = new Bun.Transpiler({ loader: "ts" }).transformSync(await Bun.file("browser-page.ts").text());
+const script = new Bun.Transpiler({
+  loader: "ts", define: { __EXPECT_REPORTING__: String(!!process.env.VITE_SENTRY_DSN) },
+}).transformSync(await Bun.file("browser-page.ts").text());
 // Even when exercising a release build, no report may leave the loopback fixture.
 const policy = (await Bun.file("dist/_headers").text()).match(/Content-Security-Policy: (.+)/)![1]
   .replace(" https://sentry.monicz.dev", "");

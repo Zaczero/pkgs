@@ -7,6 +7,7 @@ import type { startAudio } from "./audio.ts";
 import { selectPlatform } from "./platform.ts";
 import { selectArchive } from "./downloads.ts";
 import { installReporting } from "./reporting.ts";
+import type { Outcome, PlaygroundAction } from "./performance.ts";
 import type { DiagnosticMark } from "./diagnostics.ts";
 import { installEditing } from "./editor.ts";
 import { highlight, lineNumbers } from "./highlight.ts";
@@ -17,7 +18,7 @@ import type { CompileInput } from "../playground/compile.ts";
 
 declare const __COMPILE_URL__: string;
 declare const __REPORTING__: Parameters<typeof installReporting>[0];
-const reportFailure = installReporting(__REPORTING__, window);
+const reporting = installReporting(__REPORTING__, window);
 selectPlatform();
 
 const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -42,7 +43,7 @@ const output = byId("output");
 const replyDeadlineMs = 65_000;
 const drafts = new Map<string, string>();
 const idleMs = 2000;
-let active: AbortController | undefined;
+let active: { controller: AbortController; action?: PlaygroundAction } | undefined;
 let debounce: ReturnType<typeof setTimeout> | undefined;
 let busyUntil = 0;
 let composing = false;
@@ -57,10 +58,11 @@ function pane() {
 }
 
 /** Each request owns its callbacks, including delayed starts, retries, audio and the Worker. */
-function cancel() {
+function cancel(outcome: Outcome = "cancelled", runMs?: number) {
   clearTimeout(debounce);
   debounce = undefined;
-  active?.abort();
+  active?.controller.abort();
+  active?.action?.finish(outcome, runMs);
   active = undefined;
   run.textContent = "Run";
   run.classList.remove("stop");
@@ -93,10 +95,10 @@ function pending(state: string) {
   metrics.replaceChildren();
 }
 
-function finish(state: string, text?: string) {
-  cancel();
+function finish(state: string, outcome: Outcome, text?: string, runMs?: number) {
   if (text === undefined) status.textContent = state;
   else show(state, text);
+  cancel(outcome, runMs);
 }
 
 const duration = (ms: number) => ms < 1 ? "<1 ms" : ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
@@ -183,19 +185,16 @@ function execute(wasm: Program, signal: AbortSignal, browserTimes: Element, play
   const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
   const screen = document.createElement("span");
   screen.className = "screen";
-  const end = (state: string, runMs?: number) => {
-    if (signal.aborted) return;
-    if (runMs !== undefined) appendTiming(browserTimes, "Wasm runtime", runMs);
-    finish(state);
-  };
-  const timer = setTimeout(() => end("Stopped · 30 s limit"), 30_000);
+  const timer = setTimeout(() => {
+    if (!signal.aborted) finish("Stopped · 30 s limit", "timeout");
+  }, 30_000);
   signal.addEventListener("abort", () => {
     clearTimeout(timer);
     worker.terminate();
   });
   status.textContent = "Running…";
   worker.onerror = () => {
-    if (!signal.aborted) end("Could not start the browser runtime");
+    if (!signal.aborted) finish("Could not start the browser runtime", "worker_error");
   };
   worker.onmessage = ({ data }: MessageEvent<Update>) => {
     if (signal.aborted) return;
@@ -218,16 +217,17 @@ function execute(wasm: Program, signal: AbortSignal, browserTimes: Element, play
         quiet.textContent = "Nothing happens here.";
         output.append(quiet);
       }
-      end(data.status, data.runMs);
+      if (data.outcome === "ok" || data.outcome === "nonzero_exit") appendTiming(browserTimes, "Wasm runtime", data.runMs);
+      finish(data.status, data.outcome, undefined, data.runMs);
     }
   };
   worker.postMessage(wasm, wasm instanceof Uint8Array ? [wasm.buffer] : []);
 }
 
 // Run already has a button. A failed background request should not require a dummy edit.
-function unavailable(state: string, detail?: string) {
+function unavailable(state: string, outcome: Outcome, detail?: string) {
   const running = run.classList.contains("stop");
-  finish(state, detail);
+  finish(state, outcome, detail);
   if (running) return;
   const retry = document.createElement("button");
   retry.textContent = "Retry";
@@ -245,27 +245,28 @@ function reject(code: number, body: any, headers: Headers) {
   const count = (n: number) => n.toLocaleString("en-US");
   if (code === 413) {
     if (limit?.kind === "source" && Number.isSafeInteger(limit.bytes) && Number.isSafeInteger(limit.max)) {
-      return finish("Source too large", `${count(limit.bytes)} UTF-8 bytes; limit ${count(limit.max)}`);
+      return finish("Source too large", "invalid", `${count(limit.bytes)} UTF-8 bytes; limit ${count(limit.max)}`);
     }
-    return finish("Request too large (413)", "Send a smaller example");
+    return finish("Request too large (413)", "invalid", "Send a smaller example");
   }
   if (code === 504 && limit?.kind === "timeout" && Number.isSafeInteger(limit.ms)) {
-    return finish(`Compiler timed out after ${limit.ms / 1000} s`, "Check for loops in `#run` or reduce compile-time work");
+    return finish(`Compiler timed out after ${limit.ms / 1000} s`, "timeout", "Check for loops in `#run` or reduce compile-time work");
   }
   if (code === 500 && Number.isSafeInteger(limit?.max) && ["bytes", "lines", "diagnostics"].includes(limit.kind)) {
-    return finish("Compiler output limit reached", `Limit: ${count(limit.max)} ${limit.kind}\nReduce \`#run\` output or fix earlier errors first`);
+    return finish("Compiler output limit reached", "output_limit", `Limit: ${count(limit.max)} ${limit.kind}\nReduce \`#run\` output or fix earlier errors first`);
   }
-  reportFailure?.(code, headers);
-  unavailable(`Compiler unavailable (${code})`);
+  void reporting?.compilerFailure(code, headers, active?.action);
+  unavailable(`Compiler unavailable (${code})`, code === 408 || code === 504 ? "timeout" : code < 500 ? "invalid" : "unavailable");
 }
 
-async function request(input: CompileInput, signal: AbortSignal) {
+async function request(input: CompileInput, signal: AbortSignal, action?: PlaygroundAction) {
   const { compileRequest, readCompile } = await import("../playground/runtime/compile.ts");
   const init = await compileRequest(input);
   // Cancelling a check can overlap briefly with the new request at the server.
   // Retry one refused admission, never an accepted build or a network failure.
   for (let attempt = 0; !signal.aborted; attempt++) {
     const delay = busyUntil - Date.now();
+    if (attempt || delay > 0) action?.backoff();
     if (delay > 0) {
       status.textContent = `Busy · retrying in ${Math.ceil(delay / 1000)} s`;
       await new Promise<void>(resolve => {
@@ -274,18 +275,22 @@ async function request(input: CompileInput, signal: AbortSignal) {
       });
       if (signal.aborted) return;
     }
+    action?.fetch("api");
     const response = await fetch(__COMPILE_URL__, { ...init, signal, credentials: "omit", redirect: "error" });
+    if (signal.aborted) return;
+    action?.headers(response);
     const done = response.ok ? await readCompile(response, event => {
       if (!signal.aborted) status.textContent = event.state === "queued" ? `Queued · position ${event.position}` :
         input.mode === "check" ? "Checking…" : "Compiling…";
     }, input, true) : { status: response.status, body: await response.json().catch(() => null),
       retryAfter: Number(response.headers.get("Retry-After")) };
     if (signal.aborted) return;
+    action?.received(done.status);
     if (done.status === 200) return done.body as BrowserResult;
     if (done.status !== 429) return reject(done.status, done.body, response.headers);
     const seconds = Number.isSafeInteger(done.retryAfter) && done.retryAfter! > 0 ? done.retryAfter! : 2;
     busyUntil = Date.now() + seconds * 1000;
-    if (attempt || seconds >= replyDeadlineMs / 1000) return unavailable("Busy", `Please try again in ${seconds} s.`);
+    if (attempt || seconds >= replyDeadlineMs / 1000) return unavailable("Busy", "busy", `Please try again in ${seconds} s.`);
   }
 }
 
@@ -298,8 +303,9 @@ async function compile(mode: CompileInput["mode"]) {
   const input: CompileInput = mode === "asm" ? { source, mode, opt: profile,
     target: isAssemblyTarget(target.value) ? target.value : "linux-x64" } : { source, mode, opt: profile };
   const asset = mode !== "check" && source === example?.source ? example.builds?.[input.target ?? "run"]?.[profile] : undefined;
-  active = new AbortController();
-  const { signal } = active;
+  const action = reporting?.start(input, !!asset);
+  active = { controller: new AbortController(), action };
+  const { signal } = active.controller;
   const state = asset ? "Loading…" : "Sending…";
   if (mode === "run") {
     runProfile = profile;
@@ -308,7 +314,7 @@ async function compile(mode: CompileInput["mode"]) {
     show(state);
   } else pending(state);
   const timer = setTimeout(() => {
-    if (!signal.aborted) unavailable(`No compiler reply after ${replyDeadlineMs / 1000} s`);
+    if (!signal.aborted) unavailable(`No compiler reply after ${replyDeadlineMs / 1000} s`, "timeout");
   }, replyDeadlineMs);
   try {
     // Acquire audio on the Run gesture, never on a background check or an assembly request.
@@ -316,7 +322,10 @@ async function compile(mode: CompileInput["mode"]) {
     const started = performance.now();
     let prebuilt: BrowserResult | undefined;
     if (asset) {
+      action?.fetch("prebuilt");
       const response = await fetch(asset.url, { signal });
+      if (signal.aborted) return;
+      action?.headers(response);
       if (response.ok) {
         if (!response.body) throw Error("Missing example");
         const reader = response.body.getReader();
@@ -337,15 +346,18 @@ async function compile(mode: CompileInput["mode"]) {
         // A stale tab may outlive its static asset after a new deployment.
         await response.body?.cancel();
       }
+      if (signal.aborted) return;
+      action?.received(response.status);
     }
-    if (signal.aborted) return;
-    const result = prebuilt ?? await request(input, signal);
+    const result = prebuilt ?? await request(input, signal, action);
     if (!result || signal.aborted) return;
     const requestMs = performance.now() - started;
     const diagnostics = result.diagnostics.length ? import("./diagnostics.ts") : undefined;
     const assembly = input.mode === "asm" && result.ok ? import("./listing.ts") : undefined;
     const [report, view] = await Promise.all([diagnostics, assembly]);
-    if (signal.aborted || editor.value !== source) return;
+    if (signal.aborted) return;
+    if (editor.value !== source) return cancel();
+    action?.render(requestMs, result.wasmBytes ?? result.asmBytes);
     const panel = pane();
     show("");
     let marks: DiagnosticMark[] = [];
@@ -359,21 +371,25 @@ async function compile(mode: CompileInput["mode"]) {
     }
     if (hasDiagnosticMarks || marks.length) repaint(marks);
     const browserTimes = showTimings(result, !!prebuilt, requestMs);
-    if (mode === "check") return finish(result.ok ? "Check passed" : "Check failed");
-    if (!result.ok) return finish("Compile failed");
+    if (!result.ok) return finish(mode === "check" ? "Check failed" : "Compile failed", "diagnostics");
+    if (mode === "check") return finish("Check passed", "ok");
     if (view && input.mode === "asm") {
       const clear = view.renderListing(listing, editor, bands, result.asm!, input.target, source);
       savedAssembly = { clear, metrics: Array.from(metrics.childNodes) };
-      return finish("Ready");
+      return finish("Ready", "ok");
     }
-    if (!result.wasm) return finish("Missing compiler output");
+    if (!result.wasm) return finish("Missing compiler output", "request_error");
     if (log) output.append("\n\nProgram\n");
+    action?.rendered();
     const play = await audio;
-    if (!signal.aborted) execute(result.wasm, signal, browserTimes, play);
+    if (signal.aborted) return;
+    action?.execute();
+    try { execute(result.wasm, signal, browserTimes, play); }
+    catch { unavailable("Request failed", "worker_error"); }
   } catch (error) {
     if (signal.aborted) return;
-    if (globalThis.WebAssembly?.CompileError && error instanceof WebAssembly.CompileError) return finish("Runtime error", error.message);
-    unavailable("Request failed");
+    if (globalThis.WebAssembly?.CompileError && error instanceof WebAssembly.CompileError) return finish("Runtime error", "runtime_error", error.message);
+    unavailable("Request failed", "request_error");
   } finally {
     clearTimeout(timer);
   }
@@ -466,8 +482,8 @@ async function selectExample() {
   const { id } = entry;
   if (!entry.example) {
     editor.disabled = run.disabled = viewOutput.disabled = viewAsm.disabled = target.disabled = opt.disabled = true;
-    active = new AbortController();
-    const { signal } = active;
+    active = { controller: new AbortController() };
+    const { signal } = active.controller;
     try {
       const response = await fetch(entry.url!, { signal });
       if (!response.ok) throw Error("Missing example");
@@ -475,7 +491,7 @@ async function selectExample() {
       if (signal.aborted) return;
       entry.example = example;
     } catch {
-      if (!signal.aborted) unavailable("Could not load example", "Choose another example or retry.");
+      if (!signal.aborted) unavailable("Could not load example", "request_error", "Choose another example or retry.");
       return;
     }
   }
@@ -497,15 +513,15 @@ function showRecording(text: string) {
 
 async function recorded() {
   show("Loading…");
-  active = new AbortController();
-  const { signal } = active;
+  active = { controller: new AbortController() };
+  const { signal } = active.controller;
   try {
     const { expectedStdout } = await import("../playground/tests/fixtures.ts");
     if (signal.aborted) return;
     cancel();
     showRecording(expectedStdout[picker.value]);
   } catch {
-    if (!signal.aborted) unavailable("Could not load recorded output");
+    if (!signal.aborted) unavailable("Could not load recorded output", "request_error");
   }
 }
 
@@ -617,7 +633,7 @@ opt.onchange = () => {
   if (!listing.hidden) return refresh();
   if (runProfile) restoreSourceOutput();
 };
-run.onclick = () => run.classList.contains("stop") ? finish("Stopped") : runProgram();
+run.onclick = () => run.classList.contains("stop") ? finish("Stopped", "stopped") : runProgram();
 installEditing(editor);
 editor.onkeydown = event => {
   if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing && event.keyCode !== 229) {
@@ -639,3 +655,4 @@ if (issue) {
   editor.setAttribute("aria-describedby", `editing ${notice.id}`);
 }
 byId("bench").querySelectorAll<HTMLElement>("[inert]").forEach(control => control.inert = false);
+reporting?.editorReady(!issue);

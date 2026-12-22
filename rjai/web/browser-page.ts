@@ -1,6 +1,7 @@
 /** Runs alongside the built page, with real layout, asset fetches and Worker. */
 import type { CompileInput, CompileResult, Diagnostic } from "../playground/compile.ts";
 
+declare const __EXPECT_REPORTING__: boolean;
 const element = (id: string) => document.getElementById(id)!;
 const source = element("source") as HTMLTextAreaElement;
 const output = element("output");
@@ -8,13 +9,17 @@ const listing = element("listing");
 const frame = () => new Promise(requestAnimationFrame);
 const compileUrl = "https://rjai-api.monicz.dev/api/compile";
 const unexpectedRequests: string[] = [];
+const envelopes: string[] = [];
+const checkTrace = "b".repeat(32), checkSpan = "c".repeat(16);
+const unavailableTrace = "d".repeat(32);
 
 // Installed before the page module runs. Only the test's compile mock may
 // receive cross-origin compiler requests; never let the fixture contact it.
 window.fetch = new Proxy(window.fetch, { async apply(fn, receiver, args) {
   const url = new URL(args[0] instanceof Request ? args[0].url : args[0], location.href);
   if (url.origin === location.origin) return Reflect.apply(fn, receiver, args);
-  if (url.origin !== "https://sentry.monicz.dev") unexpectedRequests.push(url.href);
+  if (url.origin === "https://sentry.monicz.dev") envelopes.push(String(args[1]?.body));
+  else unexpectedRequests.push(url.href);
   throw new Error("External fetch blocked by the browser fixture");
 } });
 
@@ -427,7 +432,7 @@ function mockCompiler() {
     const pending = Promise.withResolvers<Reply>();
     calls.push({ input, request, signal: request.signal, reply: pending.resolve });
     const answer = await pending.promise;
-    if (typeof answer === "number") return new Response(null, { status: answer });
+    if (typeof answer === "number") return new Response(null, { status: answer, headers: { "X-RJAI-Trace": unavailableTrace } });
     const body: CompileResult = { mode: input.mode, target: input.target, ok: false, elapsedMs: 1,
       stderr: typeof answer === "string" ? answer : "", diagnostics: Array.isArray(answer) ? answer : [] };
     if (typeof answer === "object" && "timingFixture" in answer) {
@@ -437,7 +442,9 @@ function mockCompiler() {
       const timed = { ...body, ok: true, elapsedMs: 590, compileMs: asm ? 460 : undefined, asmBytes: asm?.byteLength,
         compilerTimingsMs: { elapsed: 210, parse: 1, check: 12, ...(asm ? { codegen: 180 } : { comptimeVm: 7 }) } };
       const header = JSON.stringify({ state: "done", status: 200, body: timed }) + "\n";
-      return new Response(asm ? new Blob([header, asm]) : header);
+      return new Response(asm ? new Blob([header, asm]) : header, asm ? {} : {
+        headers: { "X-RJAI-Trace": checkTrace, "X-RJAI-Client-Span": checkSpan },
+      });
     }
     return new Response(JSON.stringify({ state: "done", status: 200, body }) + "\n");
   } });
@@ -615,6 +622,33 @@ async function edits() {
   check(!paint.querySelector("[data-severity]"), "Stale marks after source edit");
   await expectDownloads();
   check(!unexpectedRequests.length, `Unexpected external requests: ${unexpectedRequests.join(", ")}`);
+  if (__EXPECT_REPORTING__) check(envelopes.length, "Expected reporting from the production build");
+  if (envelopes.length) checkReporting();
+}
+
+/** Production bundles may omit reporting. When enabled, verify real UI actions, not just SDK helpers. */
+function checkReporting() {
+  check(!/Sailor|another_typo|assembly error|compilerTimingsMs|latest error/.test(envelopes.join("")), "Leaked Playground content");
+  const events = envelopes.map(body => JSON.parse(body.split("\n")[2]));
+  const traces = events.filter(event => event.type === "transaction");
+  const pages = traces.filter(event => event.contexts.trace.op === "pageload");
+  check(pages.length === 1 && pages[0].measurements.editor_ready.value >= 0, "Expected one page load with editor readiness");
+  const run = traces.find(event => event.transaction === "Playground Run" && event.tags.build_path === "prebuilt");
+  check(run?.tags.outcome === "ok" && run.spans[0].data["http.request.method"] === "GET", "Missing prebuilt asset timing");
+  const wasm = traces.find(event => event.contexts.trace.parent_span_id === run.contexts.trace.span_id);
+  check(wasm?.measurements.wasm_runtime.value >= 0 && wasm.spans[0].op === "wasm.run", "Missing linked Worker timing");
+  const live = traces.filter(event => event.contexts.trace.trace_id === checkTrace);
+  check(live.length === 1 && live[0].spans[0].span_id === checkSpan && live[0].tags.mode === "check",
+    "Expected one correlated live Check");
+  const canonical = document.querySelector<HTMLLinkElement>('link[rel="canonical"]')!.href;
+  check(run.spans[0].data["server.address"] === new URL(canonical).hostname &&
+    live[0].spans[0].data["server.address"] === new URL(compileUrl).hostname, "Wrong request domains");
+  const failed = traces.find(event => event.contexts.trace.trace_id === unavailableTrace);
+  const error = events.find(event => event.exception && event.contexts?.trace?.trace_id === unavailableTrace);
+  check(failed?.tags.outcome === "unavailable" && failed.spans[0].span_id === error?.contexts.trace.span_id,
+    "Expected the 503 to reference the failed HTTP span");
+  check(traces.some(event => event.tags.mode === "asm" && event.tags.outcome === "cancelled") &&
+    traces.some(event => event.tags.mode === "run" && event.tags.outcome === "stopped"), "Lost interrupted actions");
 }
 
 async function withoutWasm() {
