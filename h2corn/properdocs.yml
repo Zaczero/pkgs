@@ -77,9 +77,6 @@ extra:
       link: https://github.com/Zaczero/pkgs/tree/main/h2corn
     - icon: fontawesome/brands/python
       link: https://pypi.org/project/h2corn/
-  analytics:
-    provider: google
-    property: G-QY82ZM1HD5
   generator: false
 
 plugins:
