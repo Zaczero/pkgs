@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { defineConfig, type UserConfig } from "vite";
 import { notices } from "../playground/notices.ts";
 import { noticesPath } from "../playground/wire.ts";
@@ -8,6 +10,11 @@ import { highlight, lineNumbers } from "./highlight.ts";
 import { render, validate, version, type Releases } from "./release.ts";
 import { releaseFixture } from "./release.fixture.ts";
 import { browserReporting } from "./reporting.ts";
+
+// Link previews need an absolute URL and keep an image for a long time, so its
+// name follows its bytes.
+const previewImage = readFileSync(new URL("./preview.png", import.meta.url));
+const previewFile = `assets/preview-${createHash("sha256").update(previewImage).digest("hex").slice(0, 16)}.png`;
 
 function playground(html: string, entries: Entry[]) {
   const { example, preview } = entries[0];
@@ -22,6 +29,7 @@ function playground(html: string, entries: Entry[]) {
     // Recorded timings and example URLs belong to the document, not the reusable JS bundle.
     examples: escape(JSON.stringify(entries)),
     notices: noticesPath,
+    preview: `https://rjai.monicz.dev/${previewFile}`,
     numbers: lineNumbers(example.source.split("\n").length),
     source: escape(example.source), paint, output: escape(preview),
   };
@@ -67,6 +75,7 @@ export function siteConfig(release: Releases, built?: Awaited<ReturnType<typeof 
       transformIndexHtml: (html: string) => playground(render(html, release), entries),
       buildStart() {
         for (const file of built?.files ?? []) this.emitFile(file);
+        if (built) this.emitFile({ type: "asset", fileName: previewFile, source: previewImage });
       },
       async generateBundle(_, bundle) {
         this.emitFile({ type: "asset", fileName: "_headers", source: await Bun.file(new URL("./public/_headers", import.meta.url)).bytes() });

@@ -82,6 +82,32 @@ test("the production browser bundles stay reusable when only recorded timing cha
   expect(second.scripts).toEqual(first.scripts);
 });
 
+test("the link preview image is published at its absolute URL with its real size", async () => {
+  const config = siteConfig(releaseFixture, await buildFixture());
+  const result = await build({ ...config, configFile: false, root: import.meta.dir, logLevel: "error",
+    build: { ...config.build, write: false } });
+  if (!("output" in result)) throw Error("Expected a single Vite build output");
+  const html = result.output.find(file => file.fileName === "index.html");
+  if (html?.type !== "asset" || typeof html.source !== "string") throw Error("Missing index.html");
+  const meta: Record<string, string | null> = {};
+  let canonical = "";
+  new HTMLRewriter()
+    .on("head meta[property], head meta[name]", { element(el) {
+      meta[(el.getAttribute("property") ?? el.getAttribute("name"))!] = el.getAttribute("content");
+    } })
+    .on('head link[rel="canonical"]', { element(el) { canonical = el.getAttribute("href")!; } })
+    .transform(html.source);
+  const url = meta["og:image"]!;
+  expect(url).toStartWith(`${canonical}assets/preview-`);
+  const image = result.output.find(file => canonical + file.fileName === url);
+  if (image?.type !== "asset" || typeof image.source === "string") throw Error(`Missing ${url}`);
+  const png = Buffer.from(image.source);
+  expect(png.toString("latin1", 1, 4)).toBe("PNG");
+  expect([png.readUInt32BE(16), png.readUInt32BE(20)].map(String)).toEqual([meta["og:image:width"]!, meta["og:image:height"]!]);
+  expect(meta["og:image:alt"]).toBeTruthy();
+  expect(meta["twitter:card"]).toBe("summary_large_image");
+});
+
 test("only fingerprinted assets receive an immutable lifetime", async () => {
   const headers = await Bun.file(new URL("./public/_headers", import.meta.url)).text();
   const cacheRules: [string, string][] = [];
