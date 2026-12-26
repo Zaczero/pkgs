@@ -5,7 +5,7 @@ import subprocess
 import tarfile
 import tempfile
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -27,6 +27,7 @@ __all__ = [
     'fail',
     'list_packages',
     'load_toml',
+    'map_changelog_links',
     'package_info',
     'package_path',
     'read_python_version',
@@ -81,12 +82,11 @@ def _prose_lines(lines: list[str], start: int = 0) -> Iterator[int]:
         fail(f'CHANGELOG.md:{len(lines)}: unclosed code fence')
 
 
-def changelog_releases() -> dict[str, str]:
+def changelog_releases(path: Path = Path('CHANGELOG.md')) -> dict[str, str]:
     """Validate the package index and notes, returning Markdown by 'package X.Y.Z'.
 
     Only the checked-out changelog is read; retired packages can keep their notes.
     """
-    path = Path('CHANGELOG.md')
     if not path.is_file():
         fail(f'{path} is missing; add release notes before tagging')
     lines = path.read_text(encoding='utf-8').splitlines()
@@ -202,14 +202,22 @@ def release_notes(package: str, version: str, repository: str, sha: str) -> str:
     """Pin repository links to the tagged commit for display outside CHANGELOG.md."""
     base = f'https://github.com/{repository}/blob/{sha}'
 
+    return map_changelog_links(
+        require_changelog_entry(package, version), lambda path: base + path
+    )
+
+
+def map_changelog_links(notes: str, resolve: Callable[[str], str]) -> str:
+    """Resolve repository-relative links without touching Markdown code examples."""
+
     def pin(match: re.Match[str]) -> str:
         target = match['target']
         if not target or re.match(r'[A-Za-z][A-Za-z0-9+.-]*:|//', target):
             return match[0]
         path = urljoin('/CHANGELOG.md', target)
-        return f'{match["label"]}({base}{path})'
+        return f'{match["label"]}({resolve(path)})'
 
-    lines = require_changelog_entry(package, version).split('\n')
+    lines = notes.split('\n')
     for index in _prose_lines(lines):
         lines[index] = _INLINE_MARKDOWN.sub(pin, lines[index])
     return '\n'.join(lines)

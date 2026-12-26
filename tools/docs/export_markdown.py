@@ -196,6 +196,8 @@ def on_env(
             continue
         _MARKDOWN_URLS[page.canonical_url] = urljoin(site_url, _markdown_path(page.url))
         source = docs_dir / file.src_path
+        if file.src_path == 'about/changelog.md':
+            source = docs_dir.parents[1] / 'CHANGELOG.md'
         if source.is_file():
             _PAGE_SOURCES[page.canonical_url] = source
         else:

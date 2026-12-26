@@ -38,9 +38,12 @@ runbooks own their domain-specific checks.
   its opening, name its prerequisites, and have one intentional navigation or
   direct-search entry, under the same name readers see on the page. Keep deep
   links unless deliberately retiring or redirecting them. Keep contributor setup,
-  development journals, version histories, version stamps and internal review
+  development journals, version stamps and internal review
   material out of these surfaces. Describe the current release, not a matrix of
-  historical releases. Runtime and platform restrictions still belong on the page.
+  historical releases. For release history, register `../tools/docs/changelog.py`
+  in `hooks` and `Changelog: about/changelog.md` under About. Edit only the root
+  `CHANGELOG.md`; local Git tags supply commit links and commit dates.
+  Runtime and platform restrictions still belong on the page.
   Keep the product's distinctive language; an installation or reference page
   should still answer the question that brought the reader there.
 - Generate reference entries from the exports, signatures and schemas being

@@ -811,3 +811,15 @@ html:has(> body[data-md-scrolllock]) {
 html:has(> body[data-md-scrolllock]) > body {
   position: static;
 }
+
+/* Release dates belong with their heading, not the first change. */
+.md-typeset h2:has(+ .release-meta) {
+  margin-block-end: 0.15rem;
+}
+
+.md-typeset .release-meta {
+  margin-block-start: 0;
+  color: var(--md-default-fg-color--light);
+  font-size: var(--docs-text-small);
+  font-variant-numeric: tabular-nums;
+}

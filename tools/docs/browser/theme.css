@@ -392,8 +392,17 @@ body[data-md-color-scheme="slate"] .md-logo img.logo--on-light {
 }
 
 .md-typeset table:is(:not([class]), .docs-table) th {
-  background-color: var(--docs-surface);
   font-weight: 600;
+}
+
+.md-typeset table:is(:not([class]), .docs-table) thead th {
+  background-color: var(--docs-surface);
+}
+
+/* Row headers share their row's stripe and divider, not the column header fill. */
+.md-typeset table:is(:not([class]), .docs-table) tbody th {
+  background-color: transparent;
+  border-top: 1px solid var(--md-typeset-table-color);
 }
 
 .md-typeset table:is(:not([class]), .docs-table) :is(td, th) {
