@@ -7,7 +7,7 @@ if [[ ${1:-} == --from-source ]]; then
   bash "$(dirname "$0")/../../gometry/tools/ci_before_build.sh"
 fi
 postgres=19.0
-postgis=3.7.0
+postgis=3.7.1
 major=${postgres%%.*}
 case "${RUNNER_OS:?}" in
   Linux)
@@ -49,6 +49,8 @@ EOF
     echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
     ;;
   Windows)
+    # OSGeo still distributes 3.7.0 for PostgreSQL 19 on Windows.
+    postgis=3.7.0
     # Keep the opening tests on one worker: work stealing starts overlapping
     # pg_basebackup copies even with a module-scoped standby fixture.
     echo "PYTEST_ADDOPTS=${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }--dist=loadfile" >> "$GITHUB_ENV"
@@ -79,7 +81,7 @@ esac
 version="$("$bindir/initdb" --version)"
 version=${version%$'\r'}
 printf '%s\n' "$version"
-# Keep the three package sources in sync rather than silently testing a different release.
+# Verify the exact server and extension supplied by each package source.
 if [[ $version != "initdb (PostgreSQL) $postgres" && $version != "initdb (PostgreSQL) $postgres "* ]]; then
   echo "Expected PostgreSQL $postgres, got $version" >&2
   exit 1

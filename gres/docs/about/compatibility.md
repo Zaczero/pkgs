@@ -21,7 +21,7 @@ Prebuilt wheels cover Linux (glibc and musl), macOS, and Windows on `x86-64-v2` 
 
 By default, Gres requests wire protocol 3.2 and falls back to 3.0 when the server does not support 3.2. [Requiring protocol 3.2](../guide/connections.md#lifecycle-and-timeouts) disables that fallback. [OAuth authentication](../guide/connections.md#oauth-bearer-tokens) requires PostgreSQL 18 or later.
 
-CI runs against PostgreSQL 19.0 with PostGIS 3.7.0 on Linux, macOS, and Windows, and tests pgvector on Linux and macOS.
+CI tests PostgreSQL 19.0 with PostGIS 3.7.1 on Linux and macOS, and PostGIS 3.7.0 on Windows. It also tests pgvector on Linux and macOS.
 
 Install the corresponding extension in each database that uses these types:
 
