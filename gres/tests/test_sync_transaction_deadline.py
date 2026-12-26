@@ -20,6 +20,8 @@ def _delay_reply(
     tag: bytes,
     message: bytes,
     operation: Callable[[SyncConnection], None],
+    *,
+    drop: bool = False,
 ) -> None:
     def run(port: int) -> None:
         with SyncConnection(
@@ -42,6 +44,8 @@ def _delay_reply(
                 delayed = True
                 # Only this reply crosses the work deadline, not the cleanup deadline.
                 await asyncio.sleep(0.45)
+                if drop:
+                    return False, False
             return True, True
 
         async with postgres.intercept_port(forward) as port:
@@ -51,15 +55,22 @@ def _delay_reply(
     asyncio.run(proxy())
 
 
-@pytest.mark.parametrize('command', ['ROLLBACK', 'ROLLBACK TO', 'COMMIT'])
+@pytest.mark.parametrize('drop', [False, True])
+def test_sync_commit_receipt_after_timeout(postgres: Postgres, drop: bool) -> None:
+    def run(db: SyncConnection) -> None:
+        tx = db.transaction(timeout=0.25)
+        with pytest.raises(errors.TimeoutError) as timeout, tx:
+            tx.execute('SELECT 1')
+        expected = 'unknown' if drop else 'committed'
+        assert tx.outcome == timeout.value.transaction_outcome == expected
+        assert db.closed
+
+    _delay_reply(postgres, b'C', b'COMMIT\0', run, drop=drop)
+
+
+@pytest.mark.parametrize('command', ['ROLLBACK', 'ROLLBACK TO'])
 def test_sync_delayed_completion(postgres: Postgres, command: str) -> None:
     def run(db: SyncConnection) -> None:
-        if command == 'COMMIT':
-            tx = db.transaction(timeout=0.25)
-            with pytest.raises(errors.TimeoutError) as timeout, tx:
-                tx.execute('SELECT 1')
-            assert tx.outcome == timeout.value.transaction_outcome == 'committed'
-            return
         if command == 'ROLLBACK TO':
             with db.transaction() as parent:
                 with parent.savepoint(timeout=0.25) as child:
@@ -73,8 +84,7 @@ def test_sync_delayed_completion(postgres: Postgres, command: str) -> None:
             assert tx.outcome == 'rolled_back'
         assert db.fetch_one('SELECT 1', row=scalar(int)) == 1
 
-    completion = b'COMMIT\0' if command == 'COMMIT' else b'ROLLBACK\0'
-    _delay_reply(postgres, b'C', completion, run)
+    _delay_reply(postgres, b'C', b'ROLLBACK\0', run)
 
 
 def _expire_during_cleanup(

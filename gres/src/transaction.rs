@@ -116,7 +116,6 @@ impl TransactionControl {
     /// Only COMMIT and RELEASE can spend a new cleanup allowance on a late
     /// receipt. ROLLBACK (including an aborted savepoint's implicit ROLLBACK
     /// TO) is already cleanup. A definitive tag needs no further waiting.
-    #[cfg(unix)]
     pub(crate) fn awaiting_commit_or_release(&self) -> bool {
         self.receipt.load(Ordering::Acquire) == PENDING_COMMIT_OR_RELEASE
     }

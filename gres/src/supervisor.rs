@@ -237,6 +237,7 @@ async fn recoverable<T>(
     next
 }
 struct TokioBackend {
+    cleanup: Duration,
     sequential: Option<Arc<sequential::Driver>>,
     opening: Mutex<Option<oneshot::Receiver<Result<(), Failure>>>>,
     requests: mpsc::Sender<Request>,
@@ -1991,6 +1992,7 @@ impl SessionHandle {
         });
         Ok(Self {
             backend: Backend::Tokio(TokioBackend {
+                cleanup,
                 sequential,
                 opening: Mutex::new(Some(opened)),
                 requests,
@@ -2075,7 +2077,11 @@ impl SessionHandle {
         }
         let (reply, rx) = oneshot::channel();
         let request = build(reply);
-        let control = matches!(request, Request::Transaction(..));
+        let control = if let Request::Transaction(receipt, ..) = &request {
+            Some(receipt.clone_ref(py))
+        } else {
+            None
+        };
         let closed = |admitted| {
             self.idle_failure.get().map_or_else(
                 || unavailable(admitted && target && self.observation.possibly_sent()),
@@ -2087,8 +2093,20 @@ impl SessionHandle {
         }
         t.requests.try_send(request).map_err(|_| closed(false))?;
         let outcome = blocking::poll_blocking(py, rx, timeout);
-        if control && outcome.is_err() {
+        if let Some(receipt) = control
+            && let Err(wait) = &outcome
+        {
             self.retire();
+            // Retirement fences writes. The worker drops the reply before draining
+            // a flushed transaction, so wait on worker completion, not the reply.
+            if matches!(wait, WaitError::TimedOut)
+                && receipt.get().awaiting_commit_or_release()
+                && let Err(WaitError::Py(err)) =
+                    blocking::poll_blocking(py, t.finished.clone().changed(), Some(t.cleanup))
+            {
+                self.interrupted.store(true, Ordering::Release);
+                return Err(err);
+            }
         }
         match outcome {
             Ok(Ok(value)) => value.map_err(|(e, sent)| e.python(sent, e.retires())),
