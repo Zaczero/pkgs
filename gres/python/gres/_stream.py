@@ -202,6 +202,8 @@ class Rows(SessionResource, AsyncIterator[Any]):
             self.pending = batch
         try:
             row = self.pending.take_one(self.plan)
+        except StopAsyncIteration as exc:
+            raise RuntimeError('row conversion raised StopAsyncIteration') from exc
         except errors.Error as exc:
             exc._mark_dispatch('possibly_sent')
             raise

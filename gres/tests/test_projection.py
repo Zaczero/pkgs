@@ -6,7 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
-from gres import Adapter, Identifier
+from gres import Adapter, Identifier, scalar
 
 if TYPE_CHECKING:
     from conftest import Postgres
@@ -48,3 +48,46 @@ def test_sync_stream_continues_at_next_row_after_adapter_error(
         with pytest.raises(ValueError, match='rejected first column'):
             next(rows)
         assert next(rows) == (2, 20)
+
+
+def test_stream_converter_cannot_end_iteration(postgres: Postgres) -> None:
+    class End(StopAsyncIteration):
+        pass
+
+    def convert(value: int) -> int:
+        if value == 2:
+            raise End('rejected second row')
+        return value
+
+    async def run() -> None:
+        async with (
+            postgres.connect() as db,
+            db.stream('VALUES (1), (2), (3)', row=scalar(convert)) as rows,
+        ):
+            assert await anext(rows) == 1
+            with pytest.raises(RuntimeError, match='StopAsyncIteration') as exc:
+                _ = [row async for row in rows]
+            assert isinstance(exc.value.__cause__, End)
+            assert [row async for row in rows] == [3]
+
+    asyncio.run(run())
+
+
+def test_sync_stream_converter_cannot_end_iteration(postgres: Postgres) -> None:
+    class End(StopIteration):
+        pass
+
+    def convert(value: int) -> int:
+        if value == 2:
+            raise End('rejected second row')
+        return value
+
+    with (
+        postgres.sync_connect() as db,
+        db.stream('VALUES (1), (2), (3)', row=scalar(convert)) as rows,
+    ):
+        assert next(rows) == 1
+        with pytest.raises(RuntimeError, match='StopIteration') as exc:
+            list(rows)
+        assert isinstance(exc.value.__cause__, End)
+        assert list(rows) == [3]

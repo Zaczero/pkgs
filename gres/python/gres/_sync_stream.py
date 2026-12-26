@@ -226,6 +226,8 @@ class SyncRows(SessionResource, Iterator[Any]):
             self.pending = batch
         try:
             row = self.pending.take_one(self.plan)
+        except StopIteration as exc:
+            raise RuntimeError('row conversion raised StopIteration') from exc
         except errors.Error as exc:
             exc._mark_dispatch('possibly_sent')
             raise

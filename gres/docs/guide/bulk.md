@@ -28,6 +28,7 @@ async with db.stream('SELECT id, name FROM station ORDER BY id') as rows:
 ```
 
 - Accepts the same [`row=` shapes](queries.md#row-shapes) as `fetch_all` and holds the session until the `async with` block exits.
+- A conversion error consumes that row. If you catch it inside the stream context, the next pull reads the following row. Gres wraps a converter’s `StopAsyncIteration` (`StopIteration` for sync streams) in `RuntimeError` so a loop cannot mistake it for the end of the result.
 - Without `fetch_size`, PostgreSQL runs the query to completion; exiting early drains unread rows within `cleanup_timeout` or retires the session.
 - Pass `fetch_size=n` to use a resumable portal when you may break early and keep the transaction open.
 - Breaking early from `INSERT ... RETURNING` does not cancel the insert; wrap in `transaction()` when downstream success governs commit.

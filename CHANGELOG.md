@@ -177,6 +177,7 @@
 ### gres 3.1.0
 
 - **Check past Arrow imports for duplicates.** When inferring columns from an iterator that restarts on `iter()`, `copy_from_arrow()` could write the first batch twice. It now reads each batch once.
+- `stream()` now raises `RuntimeError` instead of silently ending a loop when a row converter raises `StopAsyncIteration` in async code or `StopIteration` in sync code.
 - Share settings across connections and pools with `ConnectionConfig`. Use [`configure=`](gres/docs/guide/pools.md#set-up-each-session) to run setup SQL such as `SET ROLE` before lending a session.
 - Use [`SyncConnection` or `SyncPool`](gres/docs/guide/connections.md#synchronous-api) in blocking code. SQLAlchemy’s `create_engine()` and `create_async_engine()` now both accept `postgresql+gres://`.
 - Check [`error.database_unavailable`](gres/docs/guide/errors.md#http-503-for-database-failures) to distinguish connection loss or pool exhaustion from query errors. It doesn’t tell you whether a write is safe to retry.
