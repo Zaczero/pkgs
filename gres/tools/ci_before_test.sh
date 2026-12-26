@@ -43,6 +43,8 @@ EOF
     fi
     ;;
   macOS)
+    # Runner images can carry a formula catalog older than the required PostGIS bottle.
+    brew update
     brew install "postgresql@$major" postgis pgvector openssl@3 pgbouncer
     bindir="$(brew --prefix "postgresql@$major")/bin"
     extensiondir="$("$bindir/pg_config" --sharedir)/extension"
