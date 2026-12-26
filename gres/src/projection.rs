@@ -1090,7 +1090,9 @@ impl Projection {
                         }
                         // SAFETY: `tuple` is freshly allocated and exclusively owned; `col_idx < width`.
                         unsafe {
-                            ffi::PyTuple_SET_ITEM(tuple, col_idx as ffi::Py_ssize_t, item);
+                            let status =
+                                ffi::PyTuple_SetItem(tuple, col_idx as ffi::Py_ssize_t, item);
+                            debug_assert_eq!(status, 0);
                         }
                     }
                     // SAFETY: `list_ptr` is a live `PyList` and `tuple` is a valid owned `PyTuple`.
@@ -1135,9 +1137,11 @@ impl Projection {
                         return Err((i, pos, PyErr::fetch(py)));
                     }
                     for (col_idx, item) in buf.ptrs.drain(..).enumerate() {
-                        // SAFETY: `tuple` is freshly allocated; `PyTuple_SET_ITEM` steals `item`.
+                        // SAFETY: `tuple` is freshly allocated; `PyTuple_SetItem` steals `item`.
                         unsafe {
-                            ffi::PyTuple_SET_ITEM(tuple, col_idx as ffi::Py_ssize_t, item);
+                            let status =
+                                ffi::PyTuple_SetItem(tuple, col_idx as ffi::Py_ssize_t, item);
+                            debug_assert_eq!(status, 0);
                         }
                     }
                     // SAFETY: `list_ptr` is a live `PyList` and `tuple` is a valid owned `PyTuple`.

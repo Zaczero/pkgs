@@ -1069,12 +1069,12 @@ impl SyncPoolCore {
         if reusable {
             h.exit_operation_guard();
         }
-        let mut queued = h.take_reset_queued_flag();
-        let mut retiring = h.is_retiring();
+        let queued = h.take_reset_queued_flag();
+        let retiring = h.is_retiring();
         let in_tx = h.is_in_transaction();
 
         #[cfg(unix)]
-        if reusable
+        let (queued, retiring) = if reusable
             && !retiring
             && !in_tx
             && !self.inner.transaction_mode
@@ -1087,16 +1087,16 @@ impl SyncPoolCore {
                 let direct_box = direct_ref;
                 direct_box.0.try_pipeline_reset()
             }) {
-                ResetSendOutcome::Pipelined => {
-                    queued = true;
-                },
-                ResetSendOutcome::NeedsBlocking => {},
+                ResetSendOutcome::Pipelined => (true, retiring),
+                ResetSendOutcome::NeedsBlocking => (queued, retiring),
                 ResetSendOutcome::Retire => {
                     self.inner.reset_failures.fetch_add(1, Ordering::Relaxed);
-                    retiring = true;
+                    (queued, true)
                 },
             }
-        }
+        } else {
+            (queued, retiring)
+        };
 
         let (action, removed) = {
             let mut s = self.inner.state.lock();

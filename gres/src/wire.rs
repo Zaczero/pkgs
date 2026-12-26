@@ -44,6 +44,7 @@ impl<S: AsyncRead + AsyncWrite> BufStream<S> {
         self.0.get_mut().get_mut()
     }
 
+    #[cfg(unix)]
     fn read_buffer(&self) -> &[u8] {
         self.0.buffer()
     }

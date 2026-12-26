@@ -13,7 +13,9 @@ use std::pin::pin;
 use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
 
 use bytes::BytesMut;
 #[cfg(unix)]
