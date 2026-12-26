@@ -50,6 +50,7 @@ class Error(Exception):
     known about the failed call's effect.
     """
 
+    _database_unavailable: bool = False
     _sqlstate: str | None = None
     _batch_index: int | None = None
     _transaction_aborted: bool | None = None
@@ -70,6 +71,19 @@ class Error(Exception):
             self._dispatch_state = state
             if self._connection_invalidated is None:
                 self._connection_invalidated = False
+
+    @property
+    def database_unavailable(self) -> bool:
+        """Whether an availability failure prevented obtaining or keeping a session.
+
+        Includes lost transport, TLS negotiation failures, pool exhaustion,
+        open and checkout deadlines, and known PostgreSQL startup refusals and
+        shutdowns. This describes the failed operation, not the health of the
+        whole cluster. It does not imply the failure was temporary or that
+        retrying is safe. Check `dispatch_state` and `transaction_outcome`
+        before replaying a write.
+        """
+        return self._database_unavailable
 
     @property
     def sqlstate(self) -> str | None:

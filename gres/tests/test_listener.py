@@ -6,10 +6,10 @@ import asyncio
 import copy
 import pickle
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
-from gres import Notification, Pool, errors, scalar
+from gres import Notification, errors, scalar
 
 if TYPE_CHECKING:
     from conftest import Postgres
@@ -59,16 +59,23 @@ def test_listener_registration(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('budget', [True, 0, -1, 1.5])
+def test_listener_requires_positive_integer_budget(
+    postgres: Postgres, budget: object
+) -> None:
+    async def run() -> None:
+        async with postgres.connect() as db:
+            with pytest.raises(ValueError, match='buffer_bytes'):
+                async with db.listen('jobs', buffer_bytes=cast('int', budget)):
+                    pytest.fail('invalid notification budget accepted')
+
+    asyncio.run(run())
+
+
 def test_listener_gap_and_pool_reuse(postgres: Postgres) -> None:
     async def run() -> None:
         async with (
-            Pool(
-                host=postgres.host,
-                port=postgres.port,
-                user='gres_test',
-                password=postgres.password,
-                dbname='postgres',
-                sslrootcert=postgres.cert,
+            postgres.pool(
                 max_size=1,
             ) as pool,
             postgres.connect() as writer,
@@ -168,17 +175,12 @@ def test_listener_survives_abandoned_wait(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('check_message', [False, True])
-def test_listener_wait_deadline_reported_once(
-    postgres: Postgres, check_message: bool
-) -> None:
+def test_listener_wait_deadline_reported_once(postgres: Postgres) -> None:
     async def run() -> None:
         async with postgres.pool(max_size=1) as pool:
             async with pool.listen('idle', timeout=0.1) as events:
                 hint = r'listener wait deadline expired.*listen\(.*timeout='
-                with pytest.raises(
-                    errors.TimeoutError, match=hint if check_message else None
-                ) as expired:
+                with pytest.raises(errors.TimeoutError, match=hint) as expired:
                     await anext(events)
                 assert expired.value.connection_invalidated
             assert await pool.fetch_one('SELECT 1', row=scalar(int)) == 1

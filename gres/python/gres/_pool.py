@@ -4,18 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator  # ruff: ignore[typing-only-standard-library-import] - get_type_hints(Pool.connection)
+from collections.abc import AsyncGenerator, Awaitable, Callable  # ruff: ignore[typing-only-standard-library-import] - get_type_hints(Pool.connection)
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Self, Unpack
 
 from gres import errors
-from gres._connection import (
-    Connection,
-    ConnectionSettings,
-    report_observations,
-    wait_closed,
-)
+from gres._config import ConnectionConfig, ConnectionSettings
+from gres._connection import Connection, report_observations, wait_closed
 from gres._deadline import (
     INHERIT,
     InheritType,
@@ -29,7 +25,6 @@ from gres._listener import _ListenSource
 from gres._resource import close_context, start_resource_task
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from types import TracebackType
 
     from gres._lib import PoolSlot, SessionHandle
@@ -75,7 +70,7 @@ class Pool(_ListenSource):
     across operations or `transaction()` to commit several statements together.
 
     Args:
-        dsn: A PostgreSQL URI or keyword connection string, as for
+        dsn: A `ConnectionConfig`, PostgreSQL URI or keyword connection string, as for
             `Connection`.
         min_size: Minimum number of open sessions to maintain, including those in use.
         max_size: Physical capacity, including sessions being opened, reset,
@@ -84,17 +79,21 @@ class Pool(_ListenSource):
             disables expiry.
         max_waiters: Callers allowed to queue for a session. Further demand
             raises `PoolBusyError`.
+        configure: Optional async callback invoked with a `Connection` on each
+            new physical session and after session resets. Finish all operations
+            and transactions before returning. Not supported when `pool_mode='transaction'`.
         **settings: [Connection options][gres.ConnectionSettings] for each session.
     """
 
     def __init__(
         self,
-        dsn: str | None = None,
+        dsn: str | ConnectionConfig | None = None,
         *,
         min_size: int = 0,
         max_size: int = 10,
         max_idle: float | None = 300.0,
         max_waiters: int = 100,
+        configure: Callable[[Connection], Awaitable[None]] | None = None,
         **settings: Unpack[ConnectionSettings],
     ) -> None:
         if (
@@ -114,11 +113,18 @@ class Pool(_ListenSource):
         self._maximum = max_size
         self._max_idle = duration(max_idle, 'max_idle')
         self._gate = PoolGate(max_size, max_waiters)
-        if 'sequential' in settings:
+        if 'sequential' in settings or (
+            isinstance(dsn, ConnectionConfig) and dsn.sequential
+        ):
             raise errors.ConfigurationError(
                 'sequential is an option for standalone connections, not pools'
             )
         self._config = Connection(dsn, **settings)
+        if configure is not None and self._config._pool_mode == 'transaction':
+            raise errors.ConfigurationError(
+                "configure is not supported when pool_mode='transaction'"
+            )
+        self._configure = configure
         self._signals = self._config._signals
         self._factory: Callable[[], SessionHandle] | None = None
         self._open = False
@@ -133,6 +139,26 @@ class Pool(_ListenSource):
         self._connecting: set[_Lease] = set()
         self._closing_idle = 0
         self._drain_task: asyncio.Task[None] | None = None
+
+    @property
+    def is_open(self) -> bool:
+        """Whether this pool is open and accepting checkouts."""
+        return self._open and not self._closed
+
+    @property
+    def closed(self) -> bool:
+        """Whether this pool has been closed."""
+        return self._closed
+
+    @property
+    def min_size(self) -> int:
+        """Minimum number of open sessions to maintain, including those in use."""
+        return self._minimum
+
+    @property
+    def max_size(self) -> int:
+        """Maximum number of physical sessions the pool may hold."""
+        return self._maximum
 
     @property
     def _query_timeout(self) -> float | None:
@@ -159,7 +185,7 @@ class Pool(_ListenSource):
         lease = await self._acquire(remaining(expires))
         try:
             async with lease._use(None, expires=expires) as (_, backend):
-                lease._reset_after = True
+                lease._reset_after = self._configure is None
                 yield lease, backend
         except BaseException as primary:
             await lease._close_after(primary)
@@ -208,7 +234,7 @@ class Pool(_ListenSource):
         self._config._loop = loop
         self._config._opening = True
         try:
-            async with deadline(self._config._open_timeout):
+            async with deadline(self._config._open_timeout, unavailable=True):
                 if self._drain_task is not None:
                     await asyncio.shield(self._drain_task)
                     if self._closed:
@@ -294,7 +320,7 @@ class Pool(_ListenSource):
                 return
 
             async def replenish() -> None:
-                async with deadline(self._config._open_timeout):
+                async with deadline(self._config._open_timeout, unavailable=True):
                     await self._warm(slot)
 
             self._refill = start_resource_task(replenish(), name='gres pool refill')
@@ -321,6 +347,28 @@ class Pool(_ListenSource):
             self._retry_at = asyncio.get_running_loop().time() + 1.0
         self._maintain()
 
+    async def _run_configure(self, lease: _Lease, session: SessionHandle) -> None:
+        configure = self._configure
+        if configure is None:
+            return
+        facade = _ConfigureConnection(self, session)
+        try:
+            await configure(facade)
+            if facade._phase is not None or facade._producer is not None:
+                raise errors.InterfaceError(
+                    'configure callback left an unfinished operation'
+                )
+            if facade._closed or session.retiring:
+                raise errors.InterfaceError('configure callback lost its session')
+        finally:
+            facade._closed = True
+            facade._backend = None
+            # On cancellation a native Arrow callback may still be unwinding.
+            # The physical slot belongs to this lease until release completes.
+            lease._producer = facade._producer
+        if facade._owner is not None or session.in_transaction:
+            raise errors.InterfaceError('configure callback left an open transaction')
+
     async def _checkout(self, slot: PoolSlot, *, fresh: bool = False) -> _Lease:
         if self._closed:
             slot.release()
@@ -342,6 +390,8 @@ class Pool(_ListenSource):
             with self._phase_time('create'):
                 lease._backend = self._factory()
                 await lease._backend.ready()
+                if self._configure is not None:
+                    await self._run_configure(lease, lease._backend)
             if self._closed:
                 raise errors.InterfaceError('pool closed during acquisition')
             self._watch(lease._backend)
@@ -387,7 +437,7 @@ class Pool(_ListenSource):
         # should receive pool-exhaustion remediation.
         connecting = False
         try:
-            async with deadline(budget, waiting='pool checkout'):
+            async with deadline(budget, waiting='pool checkout', unavailable=True):
                 with self._phase_time('wait'):
                     slot = await self._gate.acquire()
                 connecting = True
@@ -493,6 +543,25 @@ class Pool(_ListenSource):
                         if unfinished:
                             failure._transaction_outcome = 'rolled_back'
                         raise
+                    if (
+                        self._configure is not None
+                        and not self._closed
+                        and not session.retiring
+                    ):
+                        try:
+                            async with deadline(self._config._cleanup_timeout):
+                                await self._run_configure(lease, session)
+                        except Exception as failure:
+                            if background and not unfinished:
+                                with suppress(Exception):
+                                    _LOG.warning(
+                                        'Retiring connection after pool configure failed (%s)',
+                                        type(failure).__name__,
+                                    )
+                                return
+                            if isinstance(failure, errors.Error):
+                                failure._connection_invalidated = True
+                            raise
                     report_observations(session, self._signals)
                     if not self._closed and not session.retiring:
                         self._publish(lease)
@@ -612,6 +681,30 @@ class Pool(_ListenSource):
         await close_context(self.aclose, 'pool', exc)
 
 
+class _ConfigureConnection(Connection):
+    """Short-lived non-closing connection facade passed to `Pool(..., configure=...)`."""
+
+    def __init__(self, pool: Pool, session: SessionHandle) -> None:
+        cfg = pool._config
+        self._backend = session
+        self._pool_mode = cfg._pool_mode
+        self._auto_prepare = cfg._auto_prepare
+        self._decoding = cfg._decoding
+        self._max_value_bytes = cfg._max_value_bytes
+        self._operation_timeout = cfg._operation_timeout
+        self._cleanup_timeout = cfg._cleanup_timeout
+        self._pid = cfg._pid
+        self._signals = cfg._signals
+        self._adapters = cfg._adapters
+        self._loop = cfg._loop
+
+    async def open(self) -> None:
+        raise errors.InterfaceError('cannot open connection inside configure hook')
+
+    async def aclose(self) -> None:
+        raise errors.InterfaceError('cannot close connection inside configure hook')
+
+
 class _Lease(Connection):
     """A new Python capability per checkout. A returned capability never reattaches to another session."""
 
@@ -620,6 +713,7 @@ class _Lease(Connection):
         # The physical session was opened by the pool. A fresh lease needs its
         # execution policy and owner identity, never credentials or a startup factory.
         self._pool_mode = cfg._pool_mode
+        self._auto_prepare = cfg._auto_prepare
         self._decoding = cfg._decoding
         self._max_value_bytes = cfg._max_value_bytes
         self._operation_timeout = cfg._operation_timeout

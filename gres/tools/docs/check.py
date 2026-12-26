@@ -17,7 +17,9 @@ def check_signatures(site: Path) -> None:
 
     def signature(name: str, *, awaited: bool = False) -> str:
         page = pages[
-            'connections' if name.startswith(('Connection.', 'Pool.')) else 'queries'
+            'connections'
+            if name.removeprefix('Sync').startswith(('Connection.', 'Pool.'))
+            else 'queries'
         ]
         heading = page.find(id=f'gres.{name}')
         if heading is None or heading.parent is None:
@@ -33,29 +35,33 @@ def check_signatures(site: Path) -> None:
             )
         return ' '.join(forms[0].get_text().split())
 
-    for method, result in [
-        ('fetch_one', 'Row'),
-        ('fetch_optional', 'Row | None'),
-        ('fetch_all', 'list[Row]'),
-    ]:
-        for owner in ('Executor', 'PreparedStatement'):
-            call = signature(f'{owner}.{method}', awaited=True)
-            if not call.endswith(f' -> {result}') or '= INHERIT' not in call:
-                raise AssertionError(call)
-            if owner == 'Executor' and 'row=dict' not in call:
-                raise AssertionError(call)
-
-    for name in (
-        'Executor.stream',
-        'Executor.copy_out',
-        'Executor.stream_arrow',
-        'Connection.prepare',
-        'Transaction.prepare',
-        'Pool.connection',
+    for prefix, manager in (
+        ('', 'AbstractAsyncContextManager'),
+        ('Sync', 'AbstractContextManager'),
     ):
-        call = signature(name)
-        if ' -> AbstractAsyncContextManager[' not in call:
-            raise AssertionError(call)
+        for method, result in [
+            ('fetch_one', 'Row'),
+            ('fetch_optional', 'Row | None'),
+            ('fetch_all', 'list[Row]'),
+        ]:
+            for owner in ('Executor', 'PreparedStatement'):
+                call = signature(f'{prefix}{owner}.{method}', awaited=not prefix)
+                if not call.endswith(f' -> {result}') or '= INHERIT' not in call:
+                    raise AssertionError(call)
+                if owner == 'Executor' and 'row=dict' not in call:
+                    raise AssertionError(call)
+
+        for name in (
+            'Executor.stream',
+            'Executor.copy_out',
+            'Executor.stream_arrow',
+            'Connection.prepare',
+            'Transaction.prepare',
+            'Pool.connection',
+        ):
+            call = signature(prefix + name)
+            if f' -> {manager}[' not in call:
+                raise AssertionError(call)
     if signature('scalar') != 'scalar(target=object, /)':
         raise AssertionError('scalar takes one optional positional-only argument')
 

@@ -13,7 +13,7 @@ use crate::wire::packet;
 
 /// Fallback when no asynchronous password provider was configured. Python sends text for a
 /// literal password and a pathlib.Path for a file; do not retry with a different source.
-#[derive(pyo3::FromPyObject)]
+#[derive(Clone, pyo3::FromPyObject)]
 pub(crate) enum PasswordSource {
     #[pyo3(transparent)]
     Literal(String),
@@ -22,7 +22,7 @@ pub(crate) enum PasswordSource {
 }
 
 /// Settings resolved by the Python connection before startup, independent of per-peer challenges.
-#[derive(pyo3::FromPyObject)]
+#[derive(Clone, pyo3::FromPyObject)]
 pub(crate) struct Options {
     pub(crate) password: Option<PasswordSource>,
     pub(crate) oauth_token: Option<String>,
@@ -36,23 +36,31 @@ pub(crate) struct Options {
 #[derive(Clone, Copy)]
 pub(crate) struct Permitted(u8);
 impl Permitted {
-    const PASSWORD: u8 = 1;
-    const MD5: u8 = 1 << 1;
-    const GSS: u8 = 1 << 2;
-    const SSPI: u8 = 1 << 3;
-    const SCRAM: u8 = 1 << 4;
-    const OAUTH: u8 = 1 << 5;
-    const NONE: u8 = 1 << 6;
-    const ALL: u8 = (1 << 7) - 1;
+    const PASSWORD: Self = Self(1);
+    const MD5: Self = Self(1 << 1);
+    const GSS: Self = Self(1 << 2);
+    const SSPI: Self = Self(1 << 3);
+    const SCRAM: Self = Self(1 << 4);
+    const OAUTH: Self = Self(1 << 5);
+    const NONE: Self = Self(1 << 6);
+    const ALL: Self = Self(
+        Self::PASSWORD.0
+            | Self::MD5.0
+            | Self::GSS.0
+            | Self::SSPI.0
+            | Self::SCRAM.0
+            | Self::OAUTH.0
+            | Self::NONE.0,
+    );
 
     /// Parse a comma-separated method list. Prefixing every method with `!` lists the
     /// methods to refuse instead; mixing both forms is rejected, as in libpq.
     pub(crate) fn parse(spec: &str) -> Result<Self, Failure> {
         if spec.is_empty() {
-            return Ok(Self(Self::ALL));
+            return Ok(Self::ALL);
         }
         let mut negated = None;
-        let mut listed = 0;
+        let mut listed = Self(0);
         for item in spec.split(',') {
             let (refused, name) = item.strip_prefix('!').map_or((false, item), |n| (true, n));
             if *negated.get_or_insert(refused) != refused {
@@ -70,21 +78,21 @@ impl Permitted {
                 "none" => Self::NONE,
                 _ => return Err(Failure::Input("unknown require_auth method")),
             };
-            if listed & method != 0 {
+            if listed.permits(method) {
                 return Err(Failure::Input("require_auth lists a method twice"));
             }
-            listed |= method;
+            listed.0 |= method.0;
         }
-        Ok(Self(if negated == Some(true) {
-            Self::ALL & !listed
+        Ok(if negated == Some(true) {
+            Self(Self::ALL.0 & !listed.0)
         } else {
             listed
-        }))
+        })
     }
-    const fn permits(self, method: u8) -> bool {
-        self.0 & method != 0
+    const fn permits(self, method: Self) -> bool {
+        self.0 & method.0 != 0
     }
-    const fn check(self, method: u8, refusal: &'static str) -> Result<(), Failure> {
+    const fn check(self, method: Self, refusal: &'static str) -> Result<(), Failure> {
         if self.permits(method) {
             Ok(())
         } else {

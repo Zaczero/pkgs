@@ -37,24 +37,26 @@ pub(crate) struct Group {
 }
 #[pyclass(module = "gres._lib")]
 pub(crate) struct PackedGroup {
-    group: Option<Group>,
+    contents: Option<PackedContents>,
+}
+pub(crate) struct PackedContents {
+    pub(crate) group: Group,
     // Raise this only after PostgreSQL has acknowledged all preceding valid inputs.
-    pending: Option<Py<PyBaseException>>,
+    pub(crate) pending: Option<Py<PyBaseException>>,
 }
 impl PackedGroup {
-    pub(crate) fn take(&mut self) -> Option<(Group, Option<Py<PyBaseException>>)> {
-        if let Some(group) = self.group.take() {
-            Some((group, self.pending.take()))
-        } else {
-            None
-        }
+    pub(crate) const fn take(&mut self) -> Option<PackedContents> {
+        self.contents.take()
     }
 }
 #[pymethods]
 impl PackedGroup {
     #[expect(clippy::same_name_method, reason = "PyO3 garbage collector slot")]
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.pending)
+        if let Some(contents) = &self.contents {
+            visit.call(&contents.pending)?;
+        }
+        Ok(())
     }
     fn __clear__(slf: &Bound<'_, Self>) -> PyResult<()> {
         let contents = slf.try_borrow_mut()?.take();
@@ -102,9 +104,54 @@ pub(crate) async fn pack_group(
     }
     fe::sync(&mut group.bytes);
     Ok(Some(PackedGroup {
-        group: Some(group),
-        // Store the exception itself so traversal can report it without touching Python.
-        pending: pending.map(|err| Python::attach(|py| err.into_value(py))),
+        contents: Some(PackedContents {
+            group,
+            // Store the exception itself so traversal can report it without touching Python.
+            pending: pending.map(|err| Python::attach(|py| err.into_value(py))),
+        }),
+    }))
+}
+/// Synchronous equivalent of [`pack_group`]: packs materialized values directly on the calling
+/// thread, checking Python signals at CPU-slice boundaries without constructing a coroutine.
+#[pyfunction]
+#[pyo3(signature=(description,slots,sets,start,max_value_bytes,first=None))]
+pub(crate) fn pack_group_sync(
+    py: Python<'_>,
+    description: &Bound<'_, Description>,
+    slots: &BatchSlots,
+    sets: &Bound<'_, PyAny>,
+    start: usize,
+    max_value_bytes: Option<u32>,
+    mut first: Option<Vec<Py<PyAny>>>,
+) -> PyResult<Option<PackedGroup>> {
+    let width = slots.positional_width();
+    let mut group = Group {
+        bytes: BytesMut::new(),
+        count: 0,
+    };
+    let pending = loop {
+        match group.pack_turn(
+            description,
+            slots,
+            sets,
+            start,
+            max_value_bytes,
+            first.take(),
+            width,
+        )? {
+            Turn::Done(error) => break error,
+            Turn::Yield => py.check_signals()?,
+        }
+    };
+    if group.count == 0 {
+        return pending.map_or(Ok(None), Err);
+    }
+    fe::sync(&mut group.bytes);
+    Ok(Some(PackedGroup {
+        contents: Some(PackedContents {
+            group,
+            pending: pending.map(|err| err.into_value(py)),
+        }),
     }))
 }
 enum Turn {

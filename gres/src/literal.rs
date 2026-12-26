@@ -25,7 +25,7 @@ fn encoding(message: &'static str) -> PyErr {
 /// E-strings have the same escape semantics under both settings of standard_conforming_strings.
 fn quoted(py: Python<'_>, out: &mut String, text: &str) -> PyResult<()> {
     // These are immutable UTF-8 bytes held alive by the caller, or a Rust string.
-    let mut write = || quote_into(out, text);
+    let mut write = || crate::quote::sql(out, text);
     let result = if text.len() >= DETACH_LITERAL_BYTES {
         py.detach(write)
     } else {
@@ -36,22 +36,6 @@ fn quoted(py: Python<'_>, out: &mut String, text: &str) -> PyResult<()> {
 
 // Release the interpreter only for substantial escaping/expansion, not routine scalar literals.
 const DETACH_LITERAL_BYTES: usize = 256 * 1024;
-
-fn quote_into(out: &mut String, text: &str) -> Result<(), &'static str> {
-    if text.as_bytes().contains(&0) {
-        return Err("PostgreSQL text literals cannot contain NUL");
-    }
-    out.push_str("E'");
-    for c in text.chars() {
-        match c {
-            '\'' => out.push_str("''"),
-            '\\' => out.push_str("\\\\"),
-            c => out.push(c),
-        }
-    }
-    out.push('\'');
-    Ok(())
-}
 
 /// An explicit target consumes text through that type's PostgreSQL input routine. A buffer denotes
 /// bytea, not arbitrary type-input bytes. Default float8 literals retain signed zero and infinities.
@@ -135,8 +119,10 @@ pub(crate) fn write(out: &mut String, value: &Bound<'_, PyAny>, typed: bool) -> 
         if !typed {
             out.push_str("::pg_catalog.uuid");
         }
-    } else if let Some(text) = crate::json::explicit(value)? {
-        quoted(value.py(), out, &text)?;
+    } else if crate::json::with_explicit(value, |text| quoted(value.py(), out, &text))?
+        .transpose()?
+        .is_some()
+    {
         if !typed {
             out.push_str("::pg_catalog.json");
         }
@@ -170,9 +156,37 @@ fn bytea_into(out: &mut String, bytes: &[u8], typed: bool) {
 
 fn hex(out: &mut String, bytes: &[u8]) {
     out.reserve(bytes.len().saturating_mul(2));
-    for &b in bytes {
-        for nibble in [b >> 4, b & 15] {
-            out.push(char::from_digit(u32::from(nibble), 16).expect("hexadecimal digit"));
-        }
+    let (chunks, rest) = bytes.as_chunks::<32>();
+    let digit = |n: u8| {
+        let base = if n < 10 { b'0' } else { b'a' - 10 };
+        std::ascii::Char::from_u8(base.wrapping_add(n)).expect("hex digits are ASCII")
+    };
+    let pair = |byte: u8| [digit(byte >> 4), digit(byte & 15)];
+    // Fixed-width digit pairs vectorize; use bounded scratch instead of a second String.
+    for chunk in chunks {
+        out.push_str(chunk.map(pair).as_flattened().as_str());
+    }
+    for &byte in rest {
+        out.push_str(pair(byte).as_str());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hex;
+
+    #[test]
+    fn hex_appends_chunk_and_tail() {
+        let input = [
+            0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED,
+            0xEE, 0xEF, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFB,
+            0xFC, 0xFD, 0xFE, 0xFF, 0x0A,
+        ];
+        let mut out = "prefix λ:".to_owned();
+        hex(&mut out, &input);
+        assert_eq!(
+            out,
+            "prefix λ:e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff0a"
+        );
     }
 }

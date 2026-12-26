@@ -5,7 +5,6 @@ from functools import cache
 from importlib import import_module
 from types import ModuleType
 from typing import Any, TypeAlias, cast
-from weakref import WeakKeyDictionary
 
 from gres import errors
 from gres._identifier import Identifier
@@ -80,8 +79,6 @@ class _SessionSrids:
         self.fallbacks: dict[int, tuple[str, str]] = {}
 
 
-_session_srids: WeakKeyDictionary[SessionHandle, _SessionSrids] = WeakKeyDictionary()
-
 # After the current transaction has written, reuse needs no edits to the table in it,
 # which stay private to the transaction, and the current role to hold SELECT. A
 # transaction without an assigned ID has written nothing. Otherwise the per-table
@@ -148,8 +145,12 @@ class SpatialPlan:
         return self.definitions.keys() | self.fallbacks.keys()
 
     def __getitem__(self, srid: int) -> object:
-        if srid in self.definitions:
-            return self.definitions[srid]
+        if (val := self.definitions.get(srid)) is not None:
+            if isinstance(val, str):
+                assert self.gm is not None
+                val = self.gm.CRS(val)
+                self.definitions[srid] = val
+            return val
         assert self.gm is not None
         if srid not in self._resolved:
             wkt, proj = self.fallbacks[srid]
@@ -215,7 +216,23 @@ class SpatialPlan:
         table = Identifier(namespace, 'spatial_ref_sys')._sql()
         session = await cls._session(backend, table)
         if session is not None and session.complete is not None:
-            return cls(gm, families, *session.complete)
+            definitions, aliases, fallbacks = session.complete
+            if requirements.explicit and (
+                missing_explicit := requirements.explicit
+                - (definitions.keys() | fallbacks.keys())
+            ):
+                ids = ','.join(map(str, sorted(missing_explicit)))
+                extra = await backend.catalog(
+                    f'SELECT srid,auth_name,auth_srid FROM {table} WHERE srid IN ({ids})'
+                )
+                if extra:
+                    extra_defs, extra_aliases, extra_missing = cls._index(gm, extra)
+                    extra_fallbacks = await cls._fallbacks(backend, table, extra_missing)
+                    definitions.update(extra_defs)
+                    for key, srids in extra_aliases.items():
+                        aliases.setdefault(key, []).extend(srids)
+                    fallbacks.update(extra_fallbacks)
+            return cls(gm, families, definitions, aliases, fallbacks)
         if lookup_all:
             catalog = await backend.catalog(
                 f'SELECT srid,auth_name,auth_srid FROM {table}'
@@ -255,12 +272,13 @@ class SpatialPlan:
         # Record the generation observed before loading: an invalidation that
         # overlapped the load forces the next operation to load again.
         generation = backend.metadata_generation
-        session = _session_srids.get(backend)
+        session = cast('_SessionSrids | None', backend.get_srid_cache())
         if session is None or (session.generation, session.table) != (
             generation,
             table,
         ):
-            session = _session_srids[backend] = _SessionSrids(generation, table)
+            session = _SessionSrids(generation, table)
+            backend.set_srid_cache(session)
         if backend.transaction_writes:
             ((reusable,),) = await backend.catalog(_REUSE_CHECK, [table])
             if reusable != 't':

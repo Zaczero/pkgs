@@ -53,7 +53,7 @@ pub(crate) fn exact_i64(value: &Bound<'_, PyAny>) -> Option<i64> {
 }
 
 /// Use Python's shortest round-trip spelling, not a subclass's display format.
-pub(crate) fn float_text<'py>(value: &Bound<'py, PyFloat>) -> PyResult<Bound<'py, PyString>> {
+fn float_text<'py>(value: &Bound<'py, PyFloat>) -> PyResult<Bound<'py, PyString>> {
     if value.is_exact_instance_of::<PyFloat>() {
         value.repr()
     } else {
@@ -214,10 +214,9 @@ pub(crate) fn pack_text(
         Some((m, e)) => (m, e.parse::<i32>().map_err(|_| bad())?),
         None => (text, 0),
     };
-    let (negative, number) = mantissa.strip_prefix('-').map_or_else(
-        || (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
-        |n| (true, n),
-    );
+    let (negative, number) = mantissa
+        .strip_prefix('-')
+        .map_or_else(|| (false, mantissa.trim_prefix('+')), |n| (true, n));
     let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
     if whole.is_empty() && fraction.is_empty()
         || !whole

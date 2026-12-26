@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, TypeAlias, cast
-from weakref import WeakKeyDictionary
 
 from gres import errors
 from gres._adapters import (
@@ -25,6 +24,7 @@ from gres._identifier import Identifier
 from gres._lib import ArrayCodec, ArrayElement, Description, SessionHandle, WirePlan
 from gres._pgvalue import PgValue
 from gres._postgis import SpatialInputs, SpatialPlan, spatial_binding_hint
+from gres._sync_bridge import as_backend, run_sync
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -40,12 +40,9 @@ CatalogRow: TypeAlias = 'tuple[RowChecks | None, list[Transform | None] | None]'
 _PlanKey: TypeAlias = tuple[
     int, int, bool, bool, bool, bool, frozenset[int] | None, bool, int | None
 ]
-# Plans and field declarations that follow from the statement and session metadata alone.
-# A statement-cache hit returns the same signature. The metadata generation tracks
-# invalidation of the catalog data used by the conversion plan independently.
-_plans: WeakKeyDictionary[SessionHandle, dict[_PlanKey, TypePlan | _Fields]] = (
-    WeakKeyDictionary()
-)
+# Plans and field declarations live per SessionHandle (`backend.plan_cache()`), avoiding
+# module-global WeakKeyDictionary contention on free-threaded Python and sharing entries
+# between sync and async adapters.
 _RETAINED_PLANS = 256
 
 
@@ -356,16 +353,14 @@ class TypePlan:
                 geoarrow,
                 max_value_bytes,
             )
-            session = _plans.get(backend)
-            if session is not None:
-                candidate = session.get(key)
-                if candidate is not None and (
-                    candidate.bindings is bindings
-                    or candidate.bindings.same_adapters(bindings)
-                ):
-                    if isinstance(candidate, TypePlan):
-                        return candidate, params
-                    cached = candidate
+            candidate = backend.plan_cache().get(key)
+            if candidate is not None and (
+                candidate.bindings is bindings
+                or candidate.bindings.same_adapters(bindings)
+            ):
+                if isinstance(candidate, TypePlan):
+                    return candidate, params
+                cached = candidate
         column_oids = (
             declared.oids if declared is not None else desc.columns if results else []
         )
@@ -830,10 +825,78 @@ class TypePlan:
                     # contain text representations and use the server's input function.
                     retained = fields
             if retained is not None and key is not None:
-                session = _plans.get(backend)
-                if session is None:
-                    session = _plans[backend] = {}
-                elif len(session) >= _RETAINED_PLANS:
+                session = backend.plan_cache()
+                if len(session) >= _RETAINED_PLANS:
                     session.clear()
                 session[key] = retained
             return plan, encoded
+
+    @staticmethod
+    def prepare_sync(
+        backend: SessionHandle,
+        desc: Description,
+        params: Sequence[object],
+        exact: bool,
+        strict: bool,
+        bindings: BindingsByType,
+        *,
+        max_value_bytes: int | None,
+        row_output: bool = True,
+        arrow_output: bool = False,
+        geo_columns: set[int] | None = None,
+        geoarrow: bool = False,
+        overrides: ColumnAdapters | None = None,
+        row_check: RowCheck | None = None,
+        expires: float | None = None,
+    ) -> tuple[TypePlan | None, Sequence[object]]:
+        """Pure-sync fast path for builtin and cached plans; drives `prepare()` synchronously on misses."""
+        results = row_output or arrow_output
+        admission = desc.discovery(
+            params, PgValue, results, bool(bindings.by_name) or overrides is not None
+        )
+        if admission is None:
+            return None, params
+        unknown, slots = admission
+        if not slots and overrides is None and not backend.transaction_writes:
+            declared = (
+                row_check.declaration(desc)
+                if row_check is not None and unknown
+                else None
+            )
+            effective_geo = (
+                declared.model_columns if declared is not None else geo_columns
+            )
+            key: _PlanKey = (
+                desc.signature_id,
+                backend.metadata_generation,
+                exact,
+                strict,
+                row_output,
+                arrow_output,
+                None if effective_geo is None else frozenset(effective_geo),
+                geoarrow,
+                max_value_bytes,
+            )
+            candidate = backend.plan_cache().get(key)
+            if isinstance(candidate, TypePlan) and (
+                candidate.bindings is bindings
+                or candidate.bindings.same_adapters(bindings)
+            ):
+                return candidate, params
+        return run_sync(
+            TypePlan.prepare(
+                as_backend(backend, expires),
+                desc,
+                params,
+                exact,
+                strict,
+                bindings,
+                max_value_bytes=max_value_bytes,
+                row_output=row_output,
+                arrow_output=arrow_output,
+                geo_columns=geo_columns,
+                geoarrow=geoarrow,
+                overrides=overrides,
+                row_check=row_check,
+            )
+        )

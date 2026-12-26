@@ -1,5 +1,13 @@
 import sys
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import (
@@ -37,6 +45,7 @@ __all__ = [
     'CopyOutput',
     'CopyTarget',
     'CredentialReply',
+    'DeadlineTimer',
     'Deferred',
     'Description',
     'EncodedBatch',
@@ -70,14 +79,19 @@ __all__ = [
     'RangeCodec',
     'RecordCodec',
     'RecordTypes',
+    'Resolved',
     'Route',
     'RowBatch',
     'RowChecks',
     'RowEncoder',
     'RowSignature',
     'SessionHandle',
+    'SessionTemplate',
     'SparseVector',
     'Subscription',
+    'SyncConnFlags',
+    'SyncPoolCore',
+    'SyncPreparedStatement',
     'TcpOptions',
     'Tls',
     'TransactionControl',
@@ -86,16 +100,20 @@ __all__ = [
     'WirePlan',
     'array_dimensions',
     'array_to_list',
+    'drive_sync',
     'empty_ewkb',
+    'enable_deferred_refcount',
     'first_srid',
     'null_column',
     'pack_group',
+    'pack_group_sync',
     'parent_selection',
     'point_column',
     'prepared_statement',
     'registered_object',
     'row_count',
     'sql_summary',
+    'sync_prepared_statement',
 ]
 
 def empty_ewkb(kind: int, z: bool, m: bool, srid: int) -> bytes: ...
@@ -884,6 +902,71 @@ def prepared_statement(
 ) -> PreparedStatement[Any]: ...
 
 @final
+class SyncConnFlags:
+    def __new__(cls) -> Self: ...
+    def set_closed(self, value: bool) -> None: ...
+    def set_has_owner(self, value: bool) -> None: ...
+
+@final
+class SyncPreparedStatement(Generic[_R]):
+    """A fixed-signature synchronous PostgreSQL query owned by its `prepare()` context and session."""
+
+    def __new__(cls, _nonconstructible: Never, /) -> Self: ...
+    def fetch_one(
+        self,
+        params: QueryParams | None = None,
+        *,
+        timeout: float | InheritType | None = ...,
+    ) -> _R:
+        """Return exactly one row, or raise `CardinalityError` after command completion."""
+    def fetch_optional(
+        self,
+        params: QueryParams | None = None,
+        *,
+        timeout: float | InheritType | None = ...,
+    ) -> _R | None:
+        """Return one row or `None`; multiple rows raise `CardinalityError`."""
+    def fetch_all(
+        self,
+        params: QueryParams | None = None,
+        *,
+        timeout: float | InheritType | None = ...,
+    ) -> list[_R]:
+        """Return all rows in order using the prepared projection."""
+    def execute(
+        self,
+        params: QueryParams | None = None,
+        *,
+        timeout: float | InheritType | None = ...,
+    ) -> Command:
+        """Execute once and return the command tag, discarding result rows."""
+    def _exchange_sync(
+        self,
+        backend: SessionHandle,
+        name: str,
+        params: QueryParams | None,
+        timeout: float | None = None,
+    ) -> Any: ...
+    def _check_open(self) -> None: ...
+    def _close(self) -> None: ...
+    @classmethod
+    def __class_getitem__(cls, key: Any) -> Any: ...
+
+def sync_prepared_statement(
+    backend: SessionHandle,
+    desc: Description,
+    slots: BatchSlots,
+    projection: Projection | None,
+    scope: object,
+    carrier: type,
+    command: type,
+    flags: SyncConnFlags,
+    fast_eligible: bool,
+    operation_timeout: float | None,
+    cleanup_timeout: float,
+) -> SyncPreparedStatement[Any]: ...
+
+@final
 class RowBatch:
     def __new__(cls, _nonconstructible: Never, /) -> Self: ...
     def project_one(
@@ -946,12 +1029,24 @@ class ArrowPortal:
     def __new__(cls, _nonconstructible: Never, /) -> Self: ...
     async def read(self) -> _ArrowBatch | None: ...
     async def close(self) -> None: ...
+    def read_sync(self, timeout: float | None = None) -> _ArrowBatch | None: ...
+    def close_sync(self, timeout: float | None = None) -> None: ...
+    def mark_closed(self) -> None: ...
+    def export_stream(
+        self,
+        schema: object,
+        expires_in: float | None = None,
+        read_timeout: float | None = None,
+        first_result: Callable[[], object] | None = None,
+    ) -> object: ...
 
 @final
 class Portal:
     def __new__(cls, _nonconstructible: Never, /) -> Self: ...
     async def read(self) -> RowBatch | None: ...
     async def close(self) -> None: ...
+    def read_sync(self, timeout: float | None = None) -> RowBatch | None: ...
+    def close_sync(self, timeout: float | None = None) -> None: ...
 
 @final
 class Notification:
@@ -982,11 +1077,15 @@ class Notification:
 class Subscription:
     async def read(self) -> Notification: ...
     async def close(self) -> None: ...
+    def read_sync(self, timeout: float | None = None) -> Notification: ...
+    def close_sync(self, timeout: float | None = None) -> None: ...
 
 @final
 class CopyOutput:
     async def read(self) -> bytes | None: ...
     async def close(self) -> None: ...
+    def read_sync(self, timeout: float | None = None) -> bytes | None: ...
+    def close_sync(self, timeout: float | None = None) -> None: ...
 
 @final
 class CopyTarget:
@@ -1039,6 +1138,11 @@ class CopyInput:
     async def write_batch(self, batch: EncodedBatch) -> None: ...
     async def write(self, data: bytes) -> None: ...
     async def finish(self, abort: bool) -> str: ...
+    def write_sync(self, data: bytes, timeout: float | None = None) -> None: ...
+    def write_batch_sync(
+        self, batch: EncodedBatch, timeout: float | None = None
+    ) -> None: ...
+    def finish_sync(self, abort: bool, timeout: float | None = None) -> str: ...
 
 @final
 class TransactionControl:
@@ -1064,7 +1168,68 @@ class PoolGate:
     def waiters(self) -> int: ...
     def try_acquire(self) -> PoolSlot | None: ...
     async def acquire(self) -> PoolSlot: ...
+    def acquire_sync(self, timeout: float | None = None) -> PoolSlot: ...
     def close(self) -> None: ...
+
+@final
+class Resolved(Generic[_R]):
+    def __new__(cls, value: _R) -> Self: ...
+    def __await__(self) -> Generator[Any, None, _R]: ...
+    def __iter__(self) -> Self: ...
+    def __next__(self) -> _R: ...
+
+@final
+class DeadlineTimer:
+    def __new__(cls, _nonconstructible: Never, /) -> Self: ...
+    def cancel(self) -> None: ...
+
+def drive_sync(coro: Any) -> Any: ...
+def enable_deferred_refcount(obj: object) -> bool: ...
+
+@final
+class SessionTemplate:
+    def __new__(
+        cls,
+        route: Route,
+        tls: Tls | None,
+        parameters: Parameters,
+        cleanup: float,
+        auth: AuthOptions,
+        mode: str,
+        provider: tuple[object | None, object | None, object | None] | None = None,
+        max_value_bytes: int | None = None,
+        metered: bool = False,
+        auto_prepare: bool | None = None,
+    ) -> Self: ...
+
+@final
+class SyncPoolCore:
+    def __new__(
+        cls,
+        template: SessionTemplate,
+        min_size: int,
+        max_size: int,
+        max_idle: float | None,
+        max_waiters: int,
+        open_timeout: float | None,
+        cleanup_timeout: float,
+        transaction_mode: bool,
+    ) -> Self: ...
+    def warm_sync(self) -> None: ...
+    def checkout_sync(
+        self, timeout: float | None = None
+    ) -> tuple[SessionHandle, PoolSlot, bool]: ...
+    def release_sync(
+        self,
+        session: SessionHandle,
+        slot: PoolSlot,
+        reusable: bool,
+        defer_idle_reset: bool,
+    ) -> int: ...
+    def close_sync(self) -> bool: ...
+    def invalidate_types(self) -> None: ...
+    def take_reset_failures(self) -> int: ...
+    def stats(self) -> tuple[int, int, int, int, int, int]: ...
 
 @final
 class LiteralTargets: ...
@@ -1073,6 +1238,14 @@ class LiteralTargets: ...
 class PackedGroup: ...
 
 async def pack_group(
+    description: Description,
+    slots: BatchSlots,
+    sets: Sequence[object],
+    start: int,
+    max_value_bytes: int | None,
+    first: list[object] | None = None,
+) -> PackedGroup | None: ...
+def pack_group_sync(
     description: Description,
     slots: BatchSlots,
     sets: Sequence[object],
@@ -1182,6 +1355,8 @@ class SessionHandle:
         max_value_bytes: int | None = None,
         metered: bool = False,
         auto_prepare: bool | None = None,
+        *,
+        sync_callbacks: bool = False,
     ) -> SessionHandle: ...
     def bind_text(
         self,
@@ -1191,7 +1366,7 @@ class SessionHandle:
         identifier: type,
         literal_atom: type,
         template: type | None,
-        captured: bool,
+        captured: bool | tuple[str, ...],
         adapt_literals: bool,
         /,
     ) -> tuple[str | Deferred, list[object], Origins | None]: ...
@@ -1203,7 +1378,7 @@ class SessionHandle:
         identifier: type,
         literal_atom: type,
         template: type | None,
-        captured: bool,
+        captured: bool | tuple[str, ...],
         adapt_literals: bool,
     ) -> tuple[str | Deferred, BatchSlots, Origins | None]: ...
     async def ready(self) -> None: ...
@@ -1313,10 +1488,140 @@ class SessionHandle:
     def retiring(self) -> bool: ...
     @property
     def resetting(self) -> bool: ...
+    @property
+    def backend_pid(self) -> int | None: ...
+    @property
+    def server_version(self) -> tuple[int, ...] | None: ...
+    def parameter_status(self, name: str) -> str | None: ...
     def take_reset_queued(self) -> bool: ...
     def retire(self) -> None: ...
     async def settle(self) -> bool: ...
     async def closed(self) -> None: ...
+    def try_enter_operation(self) -> bool: ...
+    def exit_operation(self) -> None: ...
+    def take_interrupted(self) -> bool: ...
+    def plan_cache(self) -> dict[Any, Any]: ...
+    def get_srid_cache(self) -> Any: ...
+    def set_srid_cache(self, value: Any) -> None: ...
+    def arm_deadline(self, seconds: float) -> DeadlineTimer: ...
+    def ready_sync(self, timeout: float | None = None) -> None: ...
+    def reset_sync(self, timeout: float | None = None) -> None: ...
+    def begin_transaction_sync(
+        self, control: TransactionControl, timeout: float | None = None
+    ) -> None: ...
+    def finish_transaction_sync(
+        self, control: TransactionControl, rollback: bool, timeout: float | None = None
+    ) -> None: ...
+    def execute_sync(
+        self,
+        sql: str,
+        reset_after: bool = False,
+        timeout: float | None = None,
+    ) -> str: ...
+    def prepare_sync(
+        self,
+        sql: str,
+        named: bool,
+        checks: LiteralChecks | None,
+        origins: Origins | None,
+        timeout: float | None = None,
+    ) -> Description: ...
+    def close_prepared_sync(
+        self, desc: Description, timeout: float | None = None
+    ) -> None: ...
+    def describe_sync(
+        self,
+        sql: str,
+        named: bool,
+        collect: bool | None,
+        checks: LiteralChecks | None = None,
+        origins: Origins | None = None,
+        auto: bool | None = None,
+        *,
+        batch: bool = False,
+        timeout: float | None = None,
+    ) -> Description: ...
+    def literal_types_sync(
+        self, literal: Deferred, timeout: float | None = None
+    ) -> LiteralTargets: ...
+    def describe_types_sync(
+        self, oids: list[int], timeout: float | None = None
+    ) -> list[Entry]: ...
+    def describe_records_sync(
+        self, oids: list[int], timeout: float | None = None
+    ) -> dict[int, list[tuple[str, int, int]]]: ...
+    def copy_out_sync(
+        self, sql: str, checks: LiteralChecks | None, timeout: float | None = None
+    ) -> CopyOutput: ...
+    def listen_sync(
+        self,
+        channels: set[str],
+        start: str,
+        finish: str | None,
+        budget: int,
+        timeout: float | None = None,
+    ) -> Subscription: ...
+    def copy_in_sync(
+        self, sql: str, checks: LiteralChecks | None, timeout: float | None = None
+    ) -> CopyInput: ...
+    def catalog_sync(
+        self,
+        sql: str,
+        params: Sequence[str] | None = None,
+        timeout: float | None = None,
+    ) -> list[list[str | None]]: ...
+    def execute_group_sync(
+        self, group: PackedGroup, timeout: float | None = None
+    ) -> tuple[int, int]: ...
+    def fetch_described_sync(
+        self,
+        sql: str,
+        values: list[object],
+        named: bool,
+        scalar: bool,
+        singular: bool,
+        origins: Origins | None,
+        auto: bool | None,
+        reset_after: bool,
+        check: tuple[
+            dict[int, RowChecks | None],
+            tuple[tuple[RowSignature, RowChecks | None], ...],
+        ]
+        | None,
+        timeout: float | None = None,
+        /,
+    ) -> tuple[Description, tuple[str, RowBatch] | None, RowChecks | None]: ...
+    def fetch_sync(
+        self,
+        description: Description,
+        params: Sequence[object],
+        plan: WirePlan | None,
+        singular: bool,
+        discard: bool = False,
+        reset_after: bool = False,
+        *,
+        result_plan: WirePlan | None = None,
+        timeout: float | None = None,
+    ) -> tuple[str, RowBatch]: ...
+    def stream_sync(
+        self,
+        description: Description,
+        params: Sequence[object],
+        plan: WirePlan | None,
+        count: int,
+        timeout: float | None = None,
+    ) -> Portal: ...
+    def stream_arrow_sync(
+        self,
+        description: Description,
+        params: Sequence[object],
+        plan: WirePlan | None,
+        count: int,
+        layout: ArrowLayout,
+        timeout: float | None = None,
+    ) -> ArrowPortal: ...
+    def settle_sync(self, timeout: float | None = None) -> bool: ...
+    def closed_sync(self, timeout: float | None = None) -> bool: ...
 
 @final
 class EwkbGeometry(Buffer):

@@ -16,6 +16,7 @@ import re
 import shlex
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -28,7 +29,8 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[1]
 PAGES = [ROOT / 'README.md', *sorted((ROOT / 'docs').rglob('*.md'))]
 FENCE = re.compile(
-    r'^```(python\b[^\n]*|\{\.python(?=[ \t}])[^}\n]*\}[ \t]*)\n(.*?)^```',
+    r'^(?P<indent>[ \t]*)```(python\b[^\n]*|\{\.python(?=[ \t}])[^}\n]*\}[ \t]*)\n'
+    r'(.*?)^(?P=indent)```',
     re.MULTILINE | re.DOTALL,
 )
 PRINTED = re.compile(r'^\s*print\(.*\)\s+# (.+)$')
@@ -39,7 +41,9 @@ def _examples() -> list[tuple[str, str, dict[str, str]]]:
     for page in PAGES:
         blocks = FENCE.findall(page.read_text(encoding='utf-8'))
         name = page.relative_to(ROOT).as_posix()
-        for index, (header, body) in enumerate(blocks, 1):
+        for index, (indent, header, body) in enumerate(blocks, 1):
+            if indent:  # Fences inside content tabs are indented with the tab.
+                body = textwrap.dedent(body)
             tokens = shlex.split(header.strip().removeprefix('{').removesuffix('}'))
             attrs = {}
             for token in tokens[1:]:

@@ -29,6 +29,18 @@ async def close_context(
         primary.add_note(f'{resource} cleanup: {cleanup}')
 
 
+def close_sync_context(
+    close: Callable[[], None], resource: str, primary: BaseException | None
+) -> None:
+    """Preserve a body failure, while never suppressing KeyboardInterrupt during cleanup."""
+    try:
+        close()
+    except errors.Error as cleanup:
+        if primary is None:
+            raise
+        primary.add_note(f'{resource} cleanup: {cleanup}')
+
+
 class SessionResource:
     __slots__ = ()
 

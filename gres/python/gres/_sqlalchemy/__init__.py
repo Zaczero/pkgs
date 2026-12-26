@@ -18,11 +18,9 @@ from sqlalchemy.dialects.postgresql.base import (
 )
 from sqlalchemy.engine import URL, CursorResult, Engine
 from sqlalchemy.pool import PoolResetState
-from sqlalchemy.util.concurrency import await_
 
 import gres
 from gres import Json, JsonDocument, MultiRange, Range, scalar
-from gres._sqlalchemy import dbapi
 
 
 class BindString(String):
@@ -214,13 +212,20 @@ class Dialect(PGDialect):
     dialect_injects_custom_json_deserializer = True
     execution_ctx_cls = ExecutionContext
     supports_server_side_cursors = True
-    is_async = True
+    is_async = False
     default_paramstyle = 'numeric_dollar'
     supports_statement_cache = True
 
     @classmethod
     def import_dbapi(cls) -> Any:
-        return dbapi
+        from gres._sqlalchemy import sync_dbapi
+
+        return sync_dbapi
+
+    @classmethod
+    def get_async_dialect_cls(cls, url: URL) -> type['Dialect']:
+        del url
+        return AsyncDialect
 
     def create_connect_args(self, url: URL) -> tuple[list[Any], dict[str, Any]]:
         options = url.translate_connect_args(username='user', database='dbname')
@@ -241,10 +246,9 @@ class Dialect(PGDialect):
 
     @staticmethod
     def _reset_session(
-        connection: dbapi.Session, _record: Any, state: PoolResetState
+        connection: Any, _record: Any, state: PoolResetState
     ) -> None:
-        # A discarded or garbage-collected async connection must not start network I/O.
-        if not state.terminate_only and state.asyncio_safe:
+        if not state.terminate_only:
             connection.reset()
 
     def get_isolation_level_values(self, dbapi_conn: Any) -> tuple[str, ...]:  # pyright: ignore[reportIncompatibleMethodOverride] - PGDialect infers a fixed-length tuple; drivers add AUTOCOMMIT.
@@ -261,8 +265,8 @@ class Dialect(PGDialect):
 
     @staticmethod
     def _outside_transaction(connection: Any) -> bool:
-        backend = connection.driver_connection._backend
-        return backend is not None and not backend.in_transaction
+        driver = connection.driver_connection
+        return bool(driver.is_open and not driver.in_transaction)
 
     def get_isolation_level(self, dbapi_connection: Any) -> str:
         if dbapi_connection.isolation not in (
@@ -278,11 +282,12 @@ class Dialect(PGDialect):
     def get_readonly(self, connection: Any) -> bool:
         if connection.readonly is not None and self._outside_transaction(connection):
             return connection.readonly
-        return await_(
+        return cast(
+            'bool',
             connection.driver_connection.fetch_one(
                 "SELECT current_setting('transaction_read_only')::boolean",
                 row=scalar(bool),
-            )
+            ),
         )
 
     def set_deferrable(self, connection: Any, value: bool) -> None:
@@ -291,11 +296,12 @@ class Dialect(PGDialect):
     def get_deferrable(self, connection: Any) -> bool:
         if connection.deferrable is not None and self._outside_transaction(connection):
             return connection.deferrable
-        return await_(
+        return cast(
+            'bool',
             connection.driver_connection.fetch_one(
                 "SELECT current_setting('transaction_deferrable')::boolean",
                 row=scalar(bool),
-            )
+            ),
         )
 
     def do_begin(self, dbapi_connection: Any) -> None:
@@ -309,3 +315,48 @@ class Dialect(PGDialect):
 
     def get_driver_connection(self, connection: Any) -> Any:
         return connection.driver_connection
+
+
+class AsyncDialect(Dialect):
+    """Asyncio PostgreSQL dialect for `create_async_engine('postgresql+gres://')`."""
+
+    is_async = True
+    supports_statement_cache = True
+
+    @classmethod
+    def import_dbapi(cls) -> Any:
+        from gres._sqlalchemy import dbapi
+
+        return dbapi
+
+    @staticmethod
+    def _reset_session(
+        connection: Any, _record: Any, state: PoolResetState
+    ) -> None:
+        # A discarded or garbage-collected async connection must not start network I/O.
+        if not state.terminate_only and state.asyncio_safe:
+            connection.reset()
+
+    def get_readonly(self, connection: Any) -> bool:
+        if connection.readonly is not None and self._outside_transaction(connection):
+            return connection.readonly
+        from sqlalchemy.util.concurrency import await_
+
+        return await_(
+            connection.driver_connection.fetch_one(
+                "SELECT current_setting('transaction_read_only')::boolean",
+                row=scalar(bool),
+            )
+        )
+
+    def get_deferrable(self, connection: Any) -> bool:
+        if connection.deferrable is not None and self._outside_transaction(connection):
+            return connection.deferrable
+        from sqlalchemy.util.concurrency import await_
+
+        return await_(
+            connection.driver_connection.fetch_one(
+                "SELECT current_setting('transaction_deferrable')::boolean",
+                row=scalar(bool),
+            )
+        )

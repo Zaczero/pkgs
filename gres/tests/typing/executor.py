@@ -25,7 +25,9 @@ from gres import (
     BitString,
     Codec,
     ColumnAdapters,
+    Command,
     Connection,
+    ConnectionConfig,
     ConnectionSettings,
     Decoding,
     DispatchState,
@@ -46,6 +48,9 @@ from gres import (
     Range,
     SQLSource,
     SSLMode,
+    SyncConnection,
+    SyncExecutor,
+    SyncPool,
     Transaction,
     TransactionOutcome,
     TypeBinding,
@@ -206,8 +211,18 @@ async def forward_query(
     params: QueryParams | None,
     batches: Iterable[QueryParams],
     filters: list[Predicate],
+    sync: SyncExecutor,
 ) -> None:
+    assert_type(await db.execute(sql, params), Command)
     assert_type(await db.fetch_all(sql, params, row=scalar(int)), list[int])
+    await db.fetch_arrow(sql, params)
+    db.stream_arrow(sql, params)
+    db.copy_out(sql, params)
+    assert_type(sync.execute(sql, params), Command)
+    assert_type(sync.fetch_all(sql, params, row=scalar(int)), list[int])
+    sync.fetch_arrow(sql, params)
+    sync.stream_arrow(sql, params)
+    sync.copy_out(sql, params)
     assert_type(await db.execute_many(sql, batches), BatchResult)
     assert_type(and_(*filters, {'active': True}, None), Query)
 
@@ -384,3 +399,63 @@ async def positional_bindings(
     async with db.prepare('SELECT $1::int, $2::int', row=tuple[int, int]) as stmt:
         assert_type(await stmt.fetch_one(memoryview(b'AB')), tuple[int, int])
     await db.execute('SELECT $1::int', {1, 2})  # pyright: ignore[reportArgumentType] - unordered sets are not positional rows.
+
+
+class SubDict(dict[str, int]):
+    pass
+
+
+async def dict_subclass_and_status(
+    conn: Connection,
+    pool: Pool,
+    sconn: SyncConnection,
+    spool: SyncPool,
+) -> None:
+    assert_type(await conn.fetch_one('SELECT 1 AS a', row=SubDict), SubDict)
+    assert_type(await conn.fetch_all('SELECT 1 AS a', row=SubDict), list[SubDict])
+    assert_type(await conn.fetch_optional('SELECT 1 AS a', row=SubDict), SubDict | None)
+    async with conn.stream('SELECT 1 AS a', row=SubDict) as rows:
+        assert_type(await anext(rows), SubDict)
+    async with conn.prepare('SELECT 1 AS a', row=SubDict) as prepared:
+        assert_type(await prepared.fetch_one(), SubDict)
+
+    assert_type(sconn.fetch_one('SELECT 1 AS a', row=SubDict), SubDict)
+    assert_type(sconn.fetch_all('SELECT 1 AS a', row=SubDict), list[SubDict])
+    assert_type(sconn.fetch_optional('SELECT 1 AS a', row=SubDict), SubDict | None)
+    with sconn.stream('SELECT 1 AS a', row=SubDict) as srows:
+        assert_type(next(srows), SubDict)
+    with sconn.prepare('SELECT 1 AS a', row=SubDict) as sprepared:
+        assert_type(sprepared.fetch_one(), SubDict)
+
+    assert_type(conn.is_open, bool)
+    assert_type(conn.closed, bool)
+    assert_type(conn.in_transaction, bool)
+    assert_type(conn.backend_pid, int | None)
+    assert_type(conn.server_version, tuple[int, ...] | None)
+    assert_type(conn.parameter_status('TimeZone'), str | None)
+    assert_type(pool.is_open, bool)
+    assert_type(pool.closed, bool)
+    assert_type(pool.min_size, int)
+    assert_type(pool.max_size, int)
+
+    assert_type(sconn.is_open, bool)
+    assert_type(sconn.closed, bool)
+    assert_type(sconn.in_transaction, bool)
+    assert_type(sconn.backend_pid, int | None)
+    assert_type(sconn.server_version, tuple[int, ...] | None)
+    assert_type(sconn.parameter_status('TimeZone'), str | None)
+    assert_type(spool.is_open, bool)
+    assert_type(spool.closed, bool)
+    assert_type(spool.min_size, int)
+    assert_type(spool.max_size, int)
+
+
+def config_and_settings(secret: str) -> None:
+    settings: ConnectionSettings = {'application_name': 'app', 'auto_prepare': True}
+    cfg = ConnectionConfig(dsn='postgresql://localhost/db', password=secret)
+    cfg2 = cfg.replace(operation_timeout=None, auto_prepare=False)
+    assert_type(cfg2, ConnectionConfig)
+    Connection(cfg2, **settings)
+    SyncConnection(cfg2, operation_timeout=5.0)
+    Pool(cfg2, **settings)
+    SyncPool(cfg2, operation_timeout=5.0)

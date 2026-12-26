@@ -788,9 +788,10 @@ impl<'a> WireArray<'a> {
             if *len <= 0 || lower.checked_add(*len).is_none() {
                 return Err(Protocol("invalid PostgreSQL array dimension"));
             }
-            count = count
-                .checked_mul(*len as usize)
-                .ok_or(Protocol("invalid PostgreSQL array size"))?;
+            let Some(next) = count.checked_mul(*len as usize) else {
+                return Err(Protocol("invalid PostgreSQL array size"));
+            };
+            count = next;
         }
         if count > fields.0.len() / 4 {
             return Err(Protocol("truncated PostgreSQL array elements"));

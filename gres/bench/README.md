@@ -1,6 +1,42 @@
 # Compare PostgreSQL drivers on the same application work
 
-Compare Gres, asyncpg and Psycopg 3's async interface on one PostgreSQL server over a Unix socket. The [workloads](workloads.py) call each driver directly, without an abstraction layer. See the [benchmark results](https://gres.monicz.dev/benchmarks/) for the measured environment and driver versions.
+See the [benchmark results](https://gres.monicz.dev/benchmarks/) for the measured versions. Use [`interfaces.py`](interfaces.py) to compare async and sync drivers. The earlier async comparison below uses [`benchmark.py`](benchmark.py) and [these workloads](workloads.py) to compare Gres, asyncpg and Psycopg 3 on one local PostgreSQL server.
+
+## Compare the async and sync interfaces
+
+[`interfaces.py`](interfaces.py) compares Gres with asyncpg, Psycopg 3 and PSQLPy for async calls, and with Psycopg 3, psycopg2 and pg8000 for sync calls. Use a clean CPython environment on Linux. Set `GRES_WHEEL` to the release wheel to measure. Put PostgreSQL's `initdb`, `postgres`, `pg_ctl` and `psql` on `PATH` and run as a non-root user from the repository root.
+
+To regenerate the benchmark page's comparison, choose a new output directory:
+
+```sh
+uv pip install "$GRES_WHEEL" asyncpg 'psycopg[binary,pool]' psqlpy \
+  psycopg2-binary pg8000 'sqlalchemy[asyncio]>=2.1' ./benchroom
+DIR=.cache/gres-interfaces
+python gres/bench/interfaces.py collect "$DIR" --local \
+  --case lookup-latency --case fetch-tuple --case fetch-dataclass \
+  --case pool --case row-copy --case sa-lookup
+python gres/bench/interfaces.py report "$DIR"
+python gres/bench/comparison.py "$DIR" --output gres/bench/comparison.md
+```
+
+`--local` starts and removes a private PostgreSQL server. To use an existing disposable server instead, omit `--local` and set `PGHOST` to its absolute socket directory, plus `PGPORT`, `PGDATABASE` and `PGUSER`. The role needs `CONNECT` and `TEMP`.
+
+Each block runs every participating driver in a fresh process. One warm-up precedes three samples, all checked outside the timer. `collect` rotates driver order to balance positions and preceding drivers. `report` shows medians and ranges; `comparison.py` requires complete rotations for all six cases and checks reference lookup times before rendering.
+
+- `lookup-latency` measures individual reads of the same 128 keys used in `lookup`, including JSONB decoding and frozen dataclass construction. `sa-lookup` executes the same lookups through SQLAlchemy Core, returning SQLAlchemy rows in one transaction per batch. It uses the dialects supplied by SQLAlchemy and Gres, so excludes PSQLPy.
+- `fetch-tuple` and `fetch-dataclass` each materialize four lists of 10,000 rows per sample, including nullable text.
+- `pool` runs 16 tasks or threads sharing four sessions, with a checkout per query. It requires a pool that waits for an available session, so it excludes psycopg2 and pg8000.
+- `row-copy` loads 8,192 records into a temporary table by binary COPY, including commit. The COPY cases exclude psycopg2 and pg8000 because they need pre-encoded input. PSQLPy 0.13.1 did not consistently complete `row-copy` or `arrow-copy`, so neither comparison includes it.
+
+Install `arro3-core` and omit `--case` for the wider [workload set](interface_workloads.py), including prepared reads and Arrow transfers. Arrow timings include conversion to or from Python rows where the driver has no Arrow interface.
+
+`pool-scale` (one scalar read per checkout) and `pool-scale-rows` (200 dataclass rows per checkout) run only when named, with threads equal to pool size. Run them under a GIL and a free-threaded interpreter, each with its own installed wheels:
+
+```sh
+python gres/bench/interfaces.py collect .cache/gres-scale --local --case pool-scale --case pool-scale-rows --threads 1 2 4 8 16
+```
+
+## Earlier async comparison (Gres 1.0)
 
 | Case | Timed result | Correctness check outside the timer |
 | --- | --- | --- |
@@ -15,31 +51,30 @@ Compare Gres, asyncpg and Psycopg 3's async interface on one PostgreSQL server o
 | `spatial-export` | Fetch 8,192 ordered `(id, bytes or None)` tuples, with PostGIS rendering EWKB in network byte order | Compare every byte against independently packed points, including SRID, coordinates and null positions |
 | `geoarrow` | Export 8,192 nullable geography points into retained Arrow columns in one transaction. [Gres requests GeoArrow; the other clients use cursors and Gometry](geoarrow.py). | Verify IDs, null positions, coordinates, point layout, EPSG:4326 and spherical edges for every batch |
 
-## Application deployments
+### Inventory reservations
 
 The inventory service has 16 concurrent tasks. Each request borrows from the driver's default pool, decrements stock, inserts a reservation and waits for commit. After timing, a separate connection checks the remaining inventory and committed reservations. Unlike the bulk fixtures, these tables are permanent, WAL-logged tables. `fsync`, `synchronous_commit` and `full_page_writes` must all be on. This is a local service workload, not a network or storage capacity forecast.
 
 Use a disposable database with a schema named `gres_bench` in which the benchmark role can create tables. Workers create uniquely named tables there and drop them on exit. Set `PGHOST`, `PGPORT`, `PGDATABASE` and `PGUSER` for the direct PostgreSQL socket. Collect `--case reservation-direct`. Then point `PGHOST` and `PGPORT` at a PgBouncer socket serving the same database, with `pool_mode=transaction` and `max_prepared_statements` nonzero, and collect `--case reservation-pgbouncer`. Neither arm adjusts client pool sizes. For this local Linux comparison, run the collector as the socket server's OS user and put the running PgBouncer binary on `PATH` so the collector can verify both endpoints. Keep the two collection directories as `DIRECT` and `PGBOUNCER` for the report.
 
-## Collect and render
+### Collect and render
 
 Use a disposable local database. The connecting role needs `CONNECT` and `TEMP`, not superuser rights. The spatial cases need PostGIS already installed on the search path and read access to its CRS definitions. The driver-only comparison uses temporary tables. This measures a local warm service, not TLS latency, durable table writeback, remote-network pool latency, or a remote production deployment.
 
 From the monorepo root, activate a clean CPython environment supported by all participants. Set `GRES_WHEEL` to the path of the Gres release wheel to measure and `GOMETRY_WHEEL` to a matching release-build Space-capable Gometry wheel. Set `PGHOST` to the absolute socket directory and set `PGPORT`, `PGDATABASE` and `PGUSER` for that server. Use standard password-file discovery if authentication requires it. Then run:
 
 ```sh
-python -m pip install "$GRES_WHEEL" "$GOMETRY_WHEEL" asyncpg 'psycopg[binary,pool]' ./benchroom
+uv pip install "$GRES_WHEEL" "$GOMETRY_WHEEL" asyncpg 'psycopg[binary,pool]' ./benchroom
 python gres/bench/benchmark.py collect .cache/gres-comparison --wheel "$GRES_WHEEL" --gometry-wheel "$GOMETRY_WHEEL"
 python gres/bench/benchmark.py report .cache/gres-comparison
 ```
 
-`--rounds` sets how many times the six driver orders repeat (default: two rounds, or twelve blocks). The published single-process comparisons use six rounds. On a shared host, pin PostgreSQL and the collector to separate idle cores, for example with `taskset`. Use the same CPU sets and quotas for the client and database in every collection you plan to report together. A PgBouncer process can share the database's cores. The manifest records CPU sets and visible cgroup v2 CPU quotas, including shared limits.
+For the Gres 1.0 comparison, the main and single-read runs used `--rounds 6`. Collect the following in separate directories with the same software and server:
 
-`--processes N` runs N copies of each driver's workload at once in every block, to compare overlapping application processes on the same client CPUs. The published page adds such a collection with `report MAIN --saturated SATURATED`, which requires the same measured software; `--rounds 2 --processes 8` measures eight client **processes**, not necessarily eight CPUs. Their batch times under contention are not aggregate throughput. A multi-process block omits memory, since its copies share the host.
+- `--case lookup-latency --rounds 6` measures individual reads. The chart shows the median and 95th percentile of 384 reads per process, taking the median of each statistic across processes.
+- `--processes 8` measures eight simultaneous clients. The report shows time per batch under contention, not total throughput or memory.
 
-The output directory must be new. Add `--case lookup` to collect just the relational lookup; repeat `--case` to select several. GeoArrow requires `--gometry-wheel` so all three drivers use the same geometry library. A result mismatch or a different installed wheel stops collection. You can inspect incomplete measurements, but `report` will not compare them. Keep the wheels, environment lock or `pip freeze`, raw files and generated tables together if you need to repeat the run.
-
-To compare individual read latency, collect `--case lookup-latency --rounds 6` in a separate directory with the same wheel, CPU placement and server. Pass that directory as `report MAIN --latency LATENCY` (optionally alongside `--saturated SATURATED`). After the uninstrumented batch timings, each worker times three passes over the same 128 keys, checking the typed row outside each timer. The latency chart shows the median of the process medians and the median of their inclusive 95th percentiles; individual calls are not independent process replicates.
+Use a new directory for each collection. Add `--case lookup` for just the relational lookup, or repeat `--case` to select several. GeoArrow requires `--gometry-wheel` so all drivers use the same geometry library. A result mismatch or a different installed wheel stops collection.
 
 To regenerate the full report, set `MAIN`, `LATENCY` and `SATURATED` to the single-process, latency and eight-process collection directories. Include both inventory deployments. For a profile-guided wheel, set `PGO_RECEIPT` to the matching profile-use `.build.json` or tagged `release.json`:
 
@@ -49,13 +84,13 @@ python gres/bench/benchmark.py report "$MAIN" --latency "$LATENCY" --saturated "
 
 Omit `--pgo-receipt` for an ordinary build. `--publish gres` overwrites `gres/bench/published.md` and the throughput summary in `gres/README.md`; it does not deploy a site. Raw measurements and statistics stay in the collection directories. The command rejects incomplete reports and receipts for a different wheel.
 
-## Interpret the results
+### Interpret the results
 
-Each case runs all six permutations of driver order, starting a new interpreter and connection for each driver in each block. A worker creates its fixture, warms the complete workload once, then measures three repetitions with the same connection. Input production for COPY, correctness checks, startup, and table creation are outside the timer. COPY timings include client encoding and commit, but temporary tables do not measure durable bulk load throughput. Except where a case explicitly selects a preparation policy, driver defaults for prepared statement caching and lease reset remain in effect. On every return, Gres clears session state while keeping its own prepared statements, asyncpg runs its reset query, and Psycopg's pool ends any open transaction. The pool case compares these ordinary application calls, not identical isolation guarantees. All GeoArrow arms read the same binary geography column: the comparison clients get the fixture's known CRS mapping; Gres checks the database mapping itself. Batch boundaries may differ.
+Timings exclude startup, table creation, input preparation and correctness checks. Bulk writes include encoding and commit to temporary tables, not durable writeback. Pool comparisons use each driver's default session reset policy. GeoArrow exports preserve point order and nulls, but batch sizes may differ.
 
-`samples.jsonl` retains warm-up and measured wall times, work counts, process user/system CPU time, voluntary and involuntary context switches, driver identities, runtime, server and extension information. `manifest.json` identifies the benchmark sources, the measured wheels, and the client and server CPU sets. The report shows completed queries per second, single-read latency, time versus client memory, and batch times at one and eight processes. `comparisons.csv` retains every displayed estimate, its block count, observed range and median interval. Paired ratios divide a peer’s measurement by Gres’s in the same block. For time and memory, above 1× favours Gres. Repetitions in one process are not independent runs. Each ratio's 95% order-statistic interval is per comparison, not simultaneous across workloads. A chart is not a pairwise significance test, and there is no overall driver score.
+`samples.jsonl` and `manifest.json` retain the measurements and environment. `comparisons.csv` includes estimates, observed ranges and 95% intervals. Each block contributes one median per driver. Ratios compare a peer’s time or memory with Gres’s in the same block; values above 1× favor Gres. Intervals apply to individual comparisons, not all workloads together.
 
-For `large-fetch`, the time–memory plot reports peak resident memory growth during the first full fetch on Linux when the process can reset its high-water mark. The worker records starting RSS and peak RSS before verifying the result. This measures the client process, including allocator retention, not PostgreSQL memory. Elapsed-time comparisons still use the three warmed repetitions.
+For `large-fetch`, memory growth is the increase in peak client resident memory during the first fetch on Linux. Fetch times measure repeats after warm-up.
 
 ## Release profile-guided optimization
 
@@ -82,4 +117,4 @@ negotiation.
 
 ## Measure individual Gres operations
 
-With the same disposable database and Gres environment, run `python gres/bench/latency.py .cache/gres-latency.json`. The file must not already exist. It retains individual nanosecond samples; the terminal shows median, 95th percentile and maximum in microseconds. Checkout, query and reset are timed separately under contention (32 tasks sharing four sessions). Cancellation is measured only after the server confirms a lock wait; obtaining a usable replacement session is a separate measurement. The probe also sends and consumes local notifications. These latencies include local scheduling and server time, not just driver CPU.
+With the same disposable database and Gres environment, run `python gres/bench/latency.py .cache/gres-latency.json`. The file must not already exist. It retains individual nanosecond samples; the terminal shows median, 95th percentile and maximum in microseconds. Checkout, query and reset are timed separately under contention (32 tasks sharing four sessions). Cancellation is measured only after the server confirms a lock wait; obtaining a usable replacement session is a separate measurement. The probe also sends and consumes local notifications. These latencies include server time.

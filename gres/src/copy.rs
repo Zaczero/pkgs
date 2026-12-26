@@ -7,7 +7,17 @@ pub(crate) use rows::RowEncoder;
 mod target;
 #[cfg(test)]
 mod tests;
+#[cfg(unix)]
+use std::pin::pin;
+#[cfg(unix)]
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
 use bytes::BytesMut;
+#[cfg(unix)]
+pub(crate) use output::transmit_direct;
 pub(crate) use output::{CopyOutput, transmit};
 use postgres_protocol::IsNull;
 use postgres_protocol::message::frontend as fe;
@@ -16,10 +26,18 @@ use pyo3::pybacked::PyBackedBytes;
 pub(crate) use target::CopyTarget;
 use tokio::sync::{mpsc, watch};
 
+#[cfg(unix)]
+use crate::blocking;
+#[cfg(unix)]
+use crate::blocking::direct::{DirectWaitError, poll_blocking};
 use crate::failure::Failure;
 use crate::literal::LiteralChecks;
 use crate::query::{self, ResultMode};
-use crate::supervisor::{Next, Response, exchange, finish_exchange, request};
+#[cfg(unix)]
+use crate::supervisor::direct::{DirectLease, DirectSession, DirectState};
+use crate::supervisor::{
+    Next, Response, exchange, finish_exchange, request, request_blocking, request_blocking_duration,
+};
 use crate::wire::Wire;
 
 enum Payload {
@@ -38,23 +56,147 @@ enum Input {
     Data(Payload, Response<()>),
     End(bool, Response<String>),
 }
+
+enum CopyInputKind {
+    Tokio(mpsc::Sender<Input>),
+    #[cfg(unix)]
+    Direct(Box<parking_lot::Mutex<DirectCopyInput>>),
+}
+
 /// The producer cannot access the session. Its only capability is feeding this COPY operation.
 #[pyclass(frozen, module = "gres._lib")]
-pub(crate) struct CopyInput(mpsc::Sender<Input>);
+pub(crate) struct CopyInput(CopyInputKind);
 #[pymethods]
 impl CopyInput {
     async fn write(&self, data: PyBackedBytes) -> PyResult<()> {
-        request(&self.0, |r| Input::Data(Payload::Python(data), r), true).await
+        match &self.0 {
+            CopyInputKind::Tokio(tx) => {
+                request(tx, |r| Input::Data(Payload::Python(data), r), true).await
+            },
+            #[cfg(unix)]
+            CopyInputKind::Direct(_) => Err(Failure::Interface(
+                "direct COPY input cannot be awaited asynchronously",
+            )
+            .python(false, false)),
+        }
     }
     async fn write_batch(&self, batch: Py<EncodedBatch>) -> PyResult<()> {
-        let chunks = Python::attach(|py| batch.try_borrow_mut(py)?.take())?;
+        match &self.0 {
+            CopyInputKind::Tokio(tx) => {
+                let chunks = Python::attach(|py| batch.try_borrow_mut(py)?.take())?;
+                for chunk in chunks {
+                    request(tx, |r| Input::Data(Payload::Native(chunk), r), true).await?;
+                }
+                Ok(())
+            },
+            #[cfg(unix)]
+            CopyInputKind::Direct(_) => Err(Failure::Interface(
+                "direct COPY input cannot be awaited asynchronously",
+            )
+            .python(false, false)),
+        }
+    }
+    async fn finish(&self, abort: bool) -> PyResult<String> {
+        match &self.0 {
+            CopyInputKind::Tokio(tx) => request(tx, |r| Input::End(abort, r), true).await,
+            #[cfg(unix)]
+            CopyInputKind::Direct(_) => Err(Failure::Interface(
+                "direct COPY input cannot be awaited asynchronously",
+            )
+            .python(false, false)),
+        }
+    }
+    #[pyo3(signature=(data, timeout=None))]
+    fn write_sync(
+        &self,
+        py: Python<'_>,
+        data: PyBackedBytes,
+        timeout: Option<f64>,
+    ) -> PyResult<()> {
+        match &self.0 {
+            CopyInputKind::Tokio(tx) => request_blocking(
+                py,
+                tx,
+                |r| Input::Data(Payload::Python(data), r),
+                true,
+                timeout,
+                "operation",
+            ),
+            #[cfg(unix)]
+            CopyInputKind::Direct(inner) => {
+                let timeout = blocking::timeout_duration(timeout)?;
+                inner.lock().write_bytes(py, &data, timeout)
+            },
+        }
+    }
+    #[pyo3(signature=(batch, timeout=None))]
+    fn write_batch_sync(
+        &self,
+        py: Python<'_>,
+        batch: &Bound<'_, EncodedBatch>,
+        timeout: Option<f64>,
+    ) -> PyResult<()> {
+        let timeout = crate::blocking::timeout_duration(timeout)?;
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+        let chunks = batch.try_borrow_mut()?.take()?;
+        let mut sent_any = false;
         for chunk in chunks {
-            request(&self.0, |r| Input::Data(Payload::Native(chunk), r), true).await?;
+            let remaining = match deadline {
+                Some(end) => {
+                    let now = Instant::now();
+                    if now >= end {
+                        #[cfg(unix)]
+                        if sent_any && let CopyInputKind::Direct(inner) = &self.0 {
+                            let mut guard = inner.lock();
+                            if let Some(mut lease) = guard.lease.take() {
+                                lease.spawn_cancel();
+                                lease.retire_and_drop();
+                            }
+                        }
+                        return Err(crate::blocking::timeout_error(
+                            py,
+                            if sent_any {
+                                "operation deadline expired"
+                            } else {
+                                "deadline expired before dispatch"
+                            },
+                            sent_any,
+                            sent_any,
+                        ));
+                    }
+                    Some(end.saturating_duration_since(now))
+                },
+                None => None,
+            };
+            match &self.0 {
+                CopyInputKind::Tokio(tx) => {
+                    request_blocking_duration(
+                        py,
+                        tx,
+                        |r| Input::Data(Payload::Native(chunk), r),
+                        true,
+                        remaining,
+                        "operation",
+                    )?;
+                },
+                #[cfg(unix)]
+                CopyInputKind::Direct(inner) => {
+                    inner.lock().write_bytes(py, &chunk, remaining)?;
+                },
+            }
+            sent_any = true;
         }
         Ok(())
     }
-    async fn finish(&self, abort: bool) -> PyResult<String> {
-        request(&self.0, |r| Input::End(abort, r), true).await
+    #[pyo3(signature=(abort, timeout=None))]
+    fn finish_sync(&self, py: Python<'_>, abort: bool, timeout: Option<f64>) -> PyResult<String> {
+        match &self.0 {
+            CopyInputKind::Tokio(tx) => {
+                request_blocking(py, tx, |r| Input::End(abort, r), true, timeout, "operation")
+            },
+            #[cfg(unix)]
+            CopyInputKind::Direct(inner) => inner.lock().finish_sync(py, abort, timeout),
+        }
     }
 }
 
@@ -75,7 +217,7 @@ pub(crate) async fn receive(
             .await
             .map_err(|e| (e, sent))?;
         receiving = true;
-        Ok(CopyInput(tx))
+        Ok(CopyInput(CopyInputKind::Tokio(tx)))
     })
     .await;
     if !receiving {
@@ -297,4 +439,204 @@ async fn synchronize(wire: &mut Wire, end: Option<bool>) -> Result<Option<String
             _ => return Err(Failure::Protocol("unexpected COPY completion frame")),
         }
     }
+}
+
+#[cfg(unix)]
+struct DirectCopyInput {
+    lease: Option<DirectLease>,
+}
+
+#[cfg(unix)]
+impl DirectCopyInput {
+    fn write_bytes(
+        &mut self,
+        py: Python<'_>,
+        bytes: &[u8],
+        timeout: Option<Duration>,
+    ) -> PyResult<()> {
+        if timeout.is_some_and(|d| d.is_zero()) {
+            return Err(blocking::timeout_error(
+                py,
+                "deadline expired before dispatch",
+                false,
+                false,
+            ));
+        }
+        let Some(lease) = &mut self.lease else {
+            return Err(Failure::Interface("connection unavailable").python(false, true));
+        };
+        let retired = Arc::clone(&lease.state().retired);
+        let polled = {
+            let Some(ds) = lease.session_mut() else {
+                return Err(Failure::Interface("connection unavailable").python(false, true));
+            };
+            let handle = ds.handle.clone_handle();
+            let fut = pin!(write_copy_data_duplex(&mut ds.session.wire, bytes));
+            poll_blocking(py, &handle, &retired, fut, timeout)
+        };
+        match polled {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err((err, force_retire))) => {
+                let retires = force_retire || err.retires();
+                if retires {
+                    lease.retire_and_drop();
+                } else {
+                    lease.return_clean();
+                }
+                self.lease = None;
+                Err(err.python(true, retires))
+            },
+            Err(DirectWaitError::TimedOut) => {
+                lease.spawn_cancel();
+                lease.retire_and_drop();
+                self.lease = None;
+                Err(blocking::timeout_error(
+                    py,
+                    "operation deadline expired",
+                    true,
+                    true,
+                ))
+            },
+            Err(DirectWaitError::Py(err)) => {
+                lease.spawn_cancel();
+                lease.retire_and_drop();
+                self.lease = None;
+                Err(err)
+            },
+            Err(DirectWaitError::Retired | DirectWaitError::NoInterest) => {
+                lease.retire_and_drop();
+                self.lease = None;
+                Err(Failure::Interface("connection unavailable").python(true, true))
+            },
+        }
+    }
+
+    fn finish_sync(
+        &mut self,
+        py: Python<'_>,
+        abort: bool,
+        timeout: Option<f64>,
+    ) -> PyResult<String> {
+        let timeout = blocking::timeout_duration(timeout)?;
+        if timeout.is_some_and(|d| d.is_zero()) {
+            return Err(blocking::timeout_error(
+                py,
+                "deadline expired before dispatch",
+                false,
+                false,
+            ));
+        }
+        let Some(mut lease) = self.lease.take() else {
+            return Err(Failure::Interface("connection unavailable").python(false, true));
+        };
+        let retired = Arc::clone(&lease.state().retired);
+        let polled = {
+            let Some(ds) = lease.session_mut() else {
+                return Err(Failure::Interface("connection unavailable").python(false, true));
+            };
+            let handle = ds.handle.clone_handle();
+            let fut = pin!(async {
+                while ds.session.wire.read_ready().await? {
+                    input_feedback(&mut ds.session.wire).await?;
+                }
+                finish(&mut ds.session.wire, abort).await
+            });
+            poll_blocking(py, &handle, &retired, fut, timeout)
+        };
+        match polled {
+            Ok(Ok(tag)) => {
+                lease.return_clean();
+                Ok(tag)
+            },
+            Ok(Err(err)) => {
+                if err.retires() {
+                    lease.retire_and_drop();
+                } else {
+                    lease.return_clean();
+                }
+                Err(err.python(true, err.retires()))
+            },
+            Err(DirectWaitError::TimedOut) => {
+                lease.spawn_cancel();
+                lease.retire_and_drop();
+                Err(blocking::timeout_error(
+                    py,
+                    "operation deadline expired",
+                    true,
+                    true,
+                ))
+            },
+            Err(DirectWaitError::Py(err)) => {
+                lease.spawn_cancel();
+                lease.retire_and_drop();
+                Err(err)
+            },
+            Err(DirectWaitError::Retired | DirectWaitError::NoInterest) => {
+                lease.retire_and_drop();
+                Err(Failure::Interface("connection unavailable").python(true, true))
+            },
+        }
+    }
+}
+
+/// Write `CopyData` frames while checking for early server `ErrorResponse` whenever the socket
+/// is readable or writes would block, avoiding TCP send-buffer deadlock.
+#[cfg(unix)]
+async fn write_copy_data_duplex(wire: &mut Wire, bytes: &[u8]) -> Result<(), (Failure, bool)> {
+    const MAX_PAYLOAD: usize = i32::MAX as usize - size_of::<i32>();
+    while wire.read_ready().await.map_err(|e| (e, false))? {
+        input_feedback(wire).await.map_err(|e| (e, false))?;
+    }
+    for part in bytes.chunks(MAX_PAYLOAD) {
+        let len = (part.len() as i32).wrapping_add(size_of::<i32>() as i32);
+        let mut header = [0_u8; 5];
+        header[0] = b'd';
+        header[1..5].copy_from_slice(&len.to_be_bytes());
+        let mut sent = 0_usize;
+        loop {
+            if wire
+                .write_frame_or_readable(&header, part, &mut sent)
+                .await
+                .map_err(|e| (e, sent > 0))?
+            {
+                break;
+            }
+            // Server sent a frame before the write finished. If a partial CopyData frame was
+            // already emitted, any server rejection must retire the session because framing
+            // cannot be resynchronized mid-frame.
+            if let Err(err) = input_feedback(wire).await {
+                return Err((err, sent > 0));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn receive_direct(
+    py: Python<'_>,
+    state: Arc<DirectState>,
+    mut ds: DirectSession,
+    interrupted: &AtomicBool,
+    sql: &str,
+    checks: Option<&LiteralChecks>,
+    timeout: Option<Duration>,
+) -> PyResult<CopyInput> {
+    let handle = ds.handle.clone_handle();
+    let outcome = {
+        let fut = pin!(async {
+            if let Err(err) = ds.drain_idle().await {
+                return Err((err, false));
+            }
+            let mut sent = false;
+            start(&mut ds.session.wire, sql, checks, Direction::In, &mut sent)
+                .await
+                .map_err(|e| (e, sent))
+        });
+        poll_blocking(py, &handle, &state.retired, fut, timeout)
+    };
+    let (lease, ()) = DirectLease::opened(py, state, ds, interrupted, outcome)?;
+    Ok(CopyInput(CopyInputKind::Direct(Box::new(
+        parking_lot::Mutex::new(DirectCopyInput { lease: Some(lease) }),
+    ))))
 }

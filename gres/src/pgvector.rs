@@ -107,8 +107,7 @@ impl Precision {
         let bad = || Failure::Decoding("invalid pgvector text");
         let body = str::from_utf8(b)
             .ok()
-            .and_then(|s| s.strip_prefix('['))
-            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.strip_circumfix('[', ']'))
             .ok_or_else(bad)?;
         self.collect(body.split(',').map(|s| {
             s.parse::<f32>()

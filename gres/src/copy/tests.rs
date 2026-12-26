@@ -21,6 +21,14 @@ async fn start_input() -> (Wire, DuplexStream) {
     (Wire::new(Box::new(local), None), peer)
 }
 
+fn sender(sink: CopyInput) -> mpsc::Sender<Input> {
+    match sink.0 {
+        CopyInputKind::Tokio(tx) => tx,
+        #[cfg(unix)]
+        CopyInputKind::Direct(_) => panic!("expected a worker-owned COPY"),
+    }
+}
+
 async fn expect(peer: &mut DuplexStream, tags: &[u8]) {
     for &tag in tags {
         assert_eq!(peer.read_u8().await.unwrap(), tag);
@@ -37,18 +45,16 @@ async fn abort_can_follow_a_cancelled_queued_write() {
     let (_stop, mut shutdown) = watch::channel(false);
     let worker = receive(&mut wire, "COPY t FROM STDIN", None, ready, &mut shutdown);
     tokio::pin!(worker);
-    let sink =
-        tokio::select! { biased; _ = &mut worker => panic!(), r = rx => r.unwrap().unwrap() };
+    let sink = tokio::select! { biased; _ = &mut worker => panic!(), r = rx => sender(r.unwrap().unwrap()) };
     expect(&mut peer, b"PDHBEH").await;
 
     // The writer's waiter has gone, but the worker hasn't dequeued the payload yet.
     let (write, ack) = oneshot::channel();
-    sink.0
-        .try_send(Input::Data(Payload::Native(vec![1]), write))
+    sink.try_send(Input::Data(Payload::Native(vec![1]), write))
         .unwrap();
     drop(ack);
     let (abort, result) = oneshot::channel();
-    sink.0.try_send(Input::End(true, abort)).unwrap();
+    sink.try_send(Input::End(true, abort)).unwrap();
     let server = async {
         // No CopyData, no CopyDone: just CopyFail followed by Sync.
         expect(&mut peer, b"fS").await;
@@ -72,10 +78,9 @@ async fn abandoned_finish_does_not_return_an_open_copy_to_the_session() {
     let (_stop, mut shutdown) = watch::channel(false);
     let worker = receive(&mut wire, "COPY t FROM STDIN", None, ready, &mut shutdown);
     tokio::pin!(worker);
-    let sink =
-        tokio::select! { biased; _ = &mut worker => panic!(), r = rx => r.unwrap().unwrap() };
+    let sink = tokio::select! { biased; _ = &mut worker => panic!(), r = rx => sender(r.unwrap().unwrap()) };
     let (end, result) = oneshot::channel();
-    sink.0.try_send(Input::End(false, end)).unwrap();
+    sink.try_send(Input::End(false, end)).unwrap();
     drop(result);
     assert!(!matches!(worker.await, Next::Ready));
 }
@@ -87,17 +92,15 @@ async fn interrupted_frame_cannot_be_followed_by_an_abort() {
     let (_stop, mut shutdown) = watch::channel(false);
     let worker = receive(&mut wire, "COPY t FROM STDIN", None, ready, &mut shutdown);
     tokio::pin!(worker);
-    let sink =
-        tokio::select! { biased; _ = &mut worker => panic!(), r = rx => r.unwrap().unwrap() };
+    let sink = tokio::select! { biased; _ = &mut worker => panic!(), r = rx => sender(r.unwrap().unwrap()) };
     expect(&mut peer, b"PDHBEH").await;
     let (write, ack) = oneshot::channel();
-    sink.0
-        .try_send(Input::Data(Payload::Native(vec![1; 1024]), write))
+    sink.try_send(Input::Data(Payload::Native(vec![1; 1024]), write))
         .unwrap();
     tokio::select! { biased; _ = &mut worker => panic!(), r = peer.read_u8() => assert_eq!(r.unwrap(), b'd') };
     drop(ack);
     let (abort, result) = oneshot::channel();
-    sink.0.try_send(Input::End(true, abort)).unwrap();
+    sink.try_send(Input::End(true, abort)).unwrap();
     assert!(!matches!(worker.await, Next::Ready));
     result.await.unwrap_err();
 }

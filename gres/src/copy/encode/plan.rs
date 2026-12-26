@@ -18,7 +18,9 @@ use crate::columnar::{
     bits, catalog_vectors, dates, embeddings, geometric, hstore, intervals, networks,
     sparse_vectors, tids, times, timestamps,
 };
+use crate::pgvector::Precision;
 use crate::rows::Codec;
+use crate::rows::network::NetworkKind;
 use crate::temporal::time::Clock;
 use crate::temporal::timestamp::StampKind;
 
@@ -57,6 +59,10 @@ pub(super) enum Binding<'a> {
     Range(Box<ranges::RangePlan<'a>>),
     Multi(Box<ColumnPlan<'a>>),
     Geometry(crate::geometric::Kind),
+    Network(NetworkKind),
+    Dense(Precision),
+    Timestamp(StampKind),
+    ExactStamp(StampKind),
     Scalar(Bind),
     Array(Box<arrays::ArrayPlan<'a>>),
 }
@@ -112,11 +118,7 @@ fn storage<'a>(field: &Field, codec: Codec) -> PyResult<Binding<'a>> {
             networks::accepts(field, kind) && !exact,
             "incompatible PostgreSQL network address storage",
         )?;
-        return Ok(Binding::Scalar(reader!(
-            networks::Reader,
-            Network,
-            "invalid network address struct"
-        )));
+        return Ok(Binding::Network(kind));
     }
     require(
         !metadata.contains_key(networks::TYPE),
@@ -141,12 +143,12 @@ fn storage<'a>(field: &Field, codec: Codec) -> PyResult<Binding<'a>> {
             "sparsevec requires dimensions and parallel index and value lists",
         )?;
         reader!(sparse_vectors::Reader, Sparse, "invalid sparsevec struct")
-    } else if matches!(codec, Codec::Dense(_)) {
+    } else if let Codec::Dense(precision) = codec {
         require(
             embeddings::accepts(field),
             "pgvector requires a list of float16 or float32 components",
         )?;
-        reader!(embeddings::Reader, Dense, "invalid pgvector list")
+        return Ok(Binding::Dense(precision));
     } else if matches!(codec, Codec::Hstore) {
         require(
             hstore::accepts(field),
@@ -186,15 +188,11 @@ fn storage<'a>(field: &Field, codec: Codec) -> PyResult<Binding<'a>> {
                     .all(|&k| metadata.get(k) == expected.metadata().get(k)),
             "incompatible PostgreSQL timestamp storage",
         )?;
-        if exact {
-            reader!(
-                timestamps::Reader,
-                ExactStamp,
-                "invalid exact timestamp struct"
-            )
+        return Ok(if exact {
+            Binding::ExactStamp(kind)
         } else {
-            array!(TimestampMicrosecondArray, Timestamp)
-        }
+            Binding::Timestamp(kind)
+        });
     } else if let Codec::Time(clock) = codec {
         require(
             times::accepts(field, clock, exact),
@@ -400,6 +398,27 @@ impl<'a> ColumnPlan<'a> {
                 Binding::Geometry(k) => Input::Geometry(
                     geometric::Reader::new(array, k)
                         .ok_or_else(|| error("invalid geometric column"))?,
+                ),
+                Binding::Network(kind) => Input::Network(
+                    networks::Reader::new(array)
+                        .ok_or_else(|| error("invalid network address struct"))?,
+                    kind,
+                ),
+                Binding::Dense(precision) => Input::Dense(
+                    embeddings::Reader::new(array).ok_or_else(|| error("invalid pgvector list"))?,
+                    precision,
+                ),
+                Binding::Timestamp(kind) => Input::Timestamp(
+                    array
+                        .as_any()
+                        .downcast_ref::<TimestampMicrosecondArray>()
+                        .ok_or_else(|| error("Arrow array does not match its schema"))?,
+                    kind,
+                ),
+                Binding::ExactStamp(kind) => Input::ExactStamp(
+                    timestamps::Reader::new(array)
+                        .ok_or_else(|| error("invalid exact timestamp struct"))?,
+                    kind,
                 ),
                 Binding::Scalar(bind) => bind(array)?,
                 Binding::Record(fields) => {

@@ -8,6 +8,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::metrics::{Counters, Event};
 use crate::transport::Transport;
+#[cfg(unix)]
+use crate::transport::direct::DirectHandle;
 
 /// Only metered sockets acquire an extra dispatch layer. No credentials or payloads are retained.
 pub(super) fn measure(socket: Box<dyn Transport>, counters: &Arc<Counters>) -> Box<dyn Transport> {
@@ -62,5 +64,14 @@ impl AsyncWrite for Metered {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
+impl Transport for Metered {
+    #[cfg(unix)]
+    fn into_direct(self: Box<Self>) -> io::Result<(Box<dyn Transport>, DirectHandle)> {
+        let Self { socket, counters } = *self;
+        let (direct, handle) = socket.into_direct()?;
+        Ok((Box::new(Self { socket: direct, counters }), handle))
     }
 }

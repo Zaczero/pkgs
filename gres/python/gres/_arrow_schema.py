@@ -225,6 +225,52 @@ class GeoArrowDefaults:
 _PREFIX_LIMIT = 64 * 1024 * 1024
 
 
+def _array_element(field: Field) -> Field | None:
+    """Return the element field of a native PostgreSQL array struct, if any."""
+    from arro3.core import DataType
+
+    if not DataType.is_struct(field.type):
+        return None
+    children = field.type.fields or ()
+    if (
+        len(children) == 3
+        and tuple(c.name for c in children) == ('values', 'dimensions', 'lower_bounds')
+        and DataType.is_large_list(children[0].type)
+    ):
+        return children[0].type.value_field
+    return None
+
+
+def _storage_leaf(source: Field, path: FieldPath) -> Field | None:
+    """Resolve a target GeoArrow leaf path against a native source field.
+
+    PostgreSQL arrays appear natively as Struct(values: LargeList(item), ...)
+    while Arrow list overrides address their elements directly as one or more
+    nested List or LargeList axes.
+    """
+    from arro3.core import DataType
+
+    if not path:
+        return source
+    part, rest = path[0], path[1:]
+    if part is None:
+        if DataType.is_list(source.type) or DataType.is_large_list(source.type):
+            item = source.type.value_field
+            return None if item is None else _storage_leaf(item, rest)
+        if (element := _array_element(source)) is not None:
+            for depth, axis in enumerate(path, 1):
+                if axis is not None:
+                    break
+                if (found := _storage_leaf(element, path[depth:])) is not None:
+                    return found
+        return None
+    if DataType.is_struct(source.type):
+        for child in source.type.fields or ():
+            if child.name == part:
+                return _storage_leaf(child, rest)
+    return None
+
+
 class ResultSchema:
     def __init__(
         self, native: Schema, requested: Schema | Mapping[str, DataType | Field]
@@ -267,12 +313,11 @@ class ResultSchema:
                 path: leaf for path, leaf in leaves(target, ()) if spatial_field(leaf)
             }
             if requested_spatial:
-                available = dict(leaves(source, ()))
                 restore: dict[FieldPath, ColumnConversion] = {}
                 labels: dict[FieldPath, ColumnConversion] = {}
                 self.spatial[i] = {}
                 for path, leaf in requested_spatial.items():
-                    storage = available.get(path)
+                    storage = _storage_leaf(source, path)
                     if (
                         storage is None
                         or (family := storage.metadata.get(FAMILY)) is None

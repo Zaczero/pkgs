@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import platform
-import resource
 import struct
 import sys
 from contextlib import AsyncExitStack
@@ -54,6 +53,8 @@ class Station:
 
 async def sample(driver: str, case: str):
     """One fresh process, session-private fixture, one warm-up, three checked samples."""
+    import resource
+
     if driver not in DRIVERS or case not in (*CASES, *DEPLOYMENTS, 'lookup-latency'):
         raise ValueError(f'unknown driver or workload: {driver}, {case}')
     host = os.environ['PGHOST']

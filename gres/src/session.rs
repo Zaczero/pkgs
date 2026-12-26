@@ -3,7 +3,38 @@ use crate::auth::Authentication;
 use crate::failure::Failure;
 use crate::startup::Startup;
 use crate::transport::{Destination, Peer};
+#[cfg(unix)]
+use crate::wire::NonblockingSend;
 use crate::wire::{Wire, packet};
+
+// DiscardAll() order; a startup search_path must not shadow the catalog function.
+const RESET_COMPONENTS_SQL: &[u8] = b"CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; \
+    UNLISTEN *; SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP; \
+    DISCARD SEQUENCES\0";
+const RESET_DISCARD_ALL_SQL: &[u8] = b"DISCARD ALL\0";
+
+#[cfg(unix)]
+static RESET_COMPONENTS_PACKET: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    packet(Some(b'Q'), &[RESET_COMPONENTS_SQL]).expect("static reset packet")
+});
+#[cfg(unix)]
+static RESET_DISCARD_ALL_PACKET: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    packet(Some(b'Q'), &[RESET_DISCARD_ALL_SQL]).expect("static reset packet")
+});
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResetKind {
+    Components,
+    DiscardAll,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingReset {
+    pub(crate) kind: ResetKind,
+    pub(crate) flushed: bool,
+}
 
 pub(crate) struct Session {
     pub(crate) wire: Wire,
@@ -71,8 +102,8 @@ impl Session {
                         .await
                         {
                             Ok(connected) => connected,
-                            Err(Failure::TlsDeclined) if rejected.is_some() => {
-                                return Err(rejected.expect("saved plaintext startup rejection"));
+                            Err(Failure::TlsDeclined) if let Some(error) = rejected => {
+                                return Err(error);
                             },
                             Err(error) => return Err(error),
                         },
@@ -144,6 +175,13 @@ impl Session {
                         return Err(error);
                     },
                     b'Z' if data == b"I" && authed => {
+                        if let Some(pid) = key
+                            .as_deref()
+                            .and_then(|k| k.first_chunk::<4>())
+                            .map(|&b| i32::from_be_bytes(b))
+                        {
+                            observation.set_backend_pid(pid);
+                        }
                         return Ok(Self {
                             wire,
                             cancel: std::sync::Arc::new(Canceller { peer, key }),
@@ -175,10 +213,6 @@ impl Session {
         in_transaction: bool,
         clean: Option<&mut u64>,
     ) -> Result<(), Failure> {
-        // DiscardAll() order; a startup search_path must not shadow the catalog function.
-        const COMPONENTS: &[u8] = b"CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; \
-            UNLISTEN *; SELECT pg_catalog.pg_advisory_unlock_all(); DISCARD TEMP; \
-            DISCARD SEQUENCES\0";
         if in_transaction {
             self.reset_command::<true>(b"ROLLBACK\0", "ROLLBACK")
                 .await?;
@@ -189,14 +223,91 @@ impl Session {
         let observation = self.wire.session_observation();
         if observation.statement_generation() == *clean && observation.only_automatic_statements() {
             // Ignore only our known command tags, never ParameterStatus or ReadyForQuery.
-            self.reset_command::<false>(COMPONENTS, "DISCARD SEQUENCES")
+            self.reset_command::<false>(RESET_COMPONENTS_SQL, "DISCARD SEQUENCES")
                 .await?;
         } else {
-            self.reset_command::<true>(b"DISCARD ALL\0", "DISCARD ALL")
+            self.reset_command::<true>(RESET_DISCARD_ALL_SQL, "DISCARD ALL")
                 .await?;
             self.wire.session_observation().deallocated_all();
         }
         // Both paths discard temporary objects; the first does not observe its tags.
+        self.wire.session_observation().discard_temporary_types();
+        *clean = self.wire.statement_generation();
+        Ok(())
+    }
+
+    /// Attempt to send the session-affinity pool reset query non-blockingly on release.
+    ///
+    /// Caller must ensure `!self.wire.in_transaction()` and session-affinity mode.
+    #[cfg(unix)]
+    pub(crate) fn try_start_reset(&mut self, clean: u64) -> Result<Option<PendingReset>, Failure> {
+        let observation = self.wire.session_observation();
+        let (kind, bytes) = if observation.statement_generation() == clean
+            && observation.only_automatic_statements()
+        {
+            (ResetKind::Components, RESET_COMPONENTS_PACKET.as_slice())
+        } else {
+            (ResetKind::DiscardAll, RESET_DISCARD_ALL_PACKET.as_slice())
+        };
+        match self.wire.try_send_nonblocking(bytes)? {
+            NonblockingSend::Sent => Ok(Some(PendingReset {
+                kind,
+                flushed: true,
+            })),
+            NonblockingSend::PendingFlush => Ok(Some(PendingReset {
+                kind,
+                flushed: false,
+            })),
+            NonblockingSend::WouldBlock => Ok(None),
+        }
+    }
+
+    /// Finish an in-flight pipelined reset by flushing (if needed) and draining its reply.
+    #[cfg(unix)]
+    pub(crate) async fn finish_pending_reset(
+        &mut self,
+        pending: PendingReset,
+        clean: &mut u64,
+    ) -> Result<(), Failure> {
+        let res = self.finish_pending_reset_inner(pending, clean).await;
+        self.wire
+            .session_observation()
+            .reset_running
+            .store(false, std::sync::atomic::Ordering::Release);
+        res
+    }
+    #[cfg(unix)]
+    async fn finish_pending_reset_inner(
+        &mut self,
+        pending: PendingReset,
+        clean: &mut u64,
+    ) -> Result<(), Failure> {
+        if !pending.flushed {
+            self.wire.flush().await?;
+        }
+        match pending.kind {
+            ResetKind::Components => {
+                if self.completion::<false>().await? != "DISCARD SEQUENCES" {
+                    return Err(Failure::Protocol("unexpected session reset command tag"));
+                }
+                if self.wire.in_transaction() {
+                    return Err(Failure::Protocol(
+                        "session reset left an active transaction",
+                    ));
+                }
+            },
+            ResetKind::DiscardAll => {
+                if self.completion::<true>().await? != "DISCARD ALL" {
+                    return Err(Failure::Protocol("unexpected session reset command tag"));
+                }
+                if self.wire.in_transaction() {
+                    return Err(Failure::Protocol(
+                        "session reset left an active transaction",
+                    ));
+                }
+                self.wire.session_observation().deallocated_all();
+            },
+        }
         self.wire.session_observation().discard_temporary_types();
         *clean = self.wire.statement_generation();
         Ok(())

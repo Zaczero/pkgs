@@ -32,48 +32,72 @@ pub(crate) struct Origins(Vec<(usize, Origin)>);
 pub(crate) enum Origin {
     Name(String),
     Index(usize),
+    Expression(usize, String),
 }
 impl Origins {
-    fn record(&mut self, slot: usize, key: Key<'_>) {
+    fn record(
+        &mut self,
+        slot: usize,
+        key: Key<'_>,
+        labels: Option<&Bound<'_, PyTuple>>,
+    ) -> PyResult<()> {
         let origin = match key {
-            Key::Index(i) if i == slot => return,
-            Key::Index(i) => Origin::Index(i),
+            Key::Index(i) => {
+                if let Some(labels) = labels {
+                    let label = labels.get_borrowed_item(i)?;
+                    let label = label.cast::<PyString>()?;
+                    let label = label.to_str()?;
+                    if !label.is_empty() {
+                        self.0.push((slot, Origin::Expression(i, label.to_owned())));
+                        return Ok(());
+                    }
+                }
+                if i == slot {
+                    return Ok(());
+                }
+                Origin::Index(i)
+            },
             Key::Name(name) => Origin::Name(name.to_owned()),
         };
         self.0.push((slot, origin));
+        Ok(())
     }
-    pub(crate) fn key(origins: Option<&Self>, slot: usize) -> Key<'_> {
-        match origins
-            .and_then(|m| {
-                m.0.binary_search_by_key(&slot, |v| v.0)
-                    .ok()
-                    .and_then(|i| m.0.get(i))
-            })
-            .map(|v| &v.1)
-        {
-            Some(Origin::Name(name)) => Key::Name(name),
-            Some(Origin::Index(i)) => Key::Index(*i),
-            None => Key::Index(slot),
-        }
+    fn get(&self, slot: usize) -> Option<&Origin> {
+        let i = self.0.binary_search_by_key(&slot, |v| v.0).ok()?;
+        self.0.get(i).map(|v| &v.1)
+    }
+    pub(crate) fn label(
+        origins: Option<&Self>,
+        slot: usize,
+        error: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        origins.and_then(|m| m.get(slot)).map_or_else(
+            || Key::Index(slot).label(error),
+            |origin| origin.label(error),
+        )
+    }
+    pub(crate) fn owned(origins: Option<&Self>, slot: usize) -> Origin {
+        origins
+            .and_then(|m| m.get(slot))
+            .cloned()
+            .unwrap_or(Origin::Index(slot))
     }
 }
 impl Origin {
-    pub(crate) fn as_key(&self) -> Key<'_> {
+    pub(crate) fn label(&self, error: &Bound<'_, PyAny>) -> PyResult<()> {
         match self {
-            Self::Name(n) => Key::Name(n),
-            Self::Index(i) => Key::Index(*i),
+            Self::Name(name) => Key::Name(name).label(error),
+            Self::Index(i) => Key::Index(*i).label(error),
+            Self::Expression(i, label) => {
+                let position = i.wrapping_add(1);
+                error.setattr("_parameter_position", position)?;
+                label_message(error, &format!("${position} {{{label}}}"))
+            },
         }
     }
 }
 impl Key<'_> {
-    pub(crate) fn owned(self) -> Origin {
-        match self {
-            Self::Name(n) => Origin::Name(n.to_owned()),
-            Self::Index(i) => Origin::Index(i),
-        }
-    }
-    /// Attach the placeholder to a parameter error and lead its message with it, as `$2: …`
-    /// or `$name: …`; every parameter error is labelled exactly once, here.
+    /// Attach a textual placeholder to a parameter error and lead its message with it.
     pub(crate) fn label(self, error: &Bound<'_, PyAny>) -> PyResult<()> {
         let placeholder = match self {
             Self::Name(name) => {
@@ -86,9 +110,12 @@ impl Key<'_> {
                 format!("${position}")
             },
         };
-        let message = error.getattr("args")?.get_item(0)?.str()?;
-        error.setattr("args", (format!("{placeholder}: {message}"),))
+        label_message(error, &placeholder)
     }
+}
+fn label_message(error: &Bound<'_, PyAny>, placeholder: &str) -> PyResult<()> {
+    let message = error.getattr("args")?.get_item(0)?.str()?;
+    error.setattr("args", (format!("{placeholder}: {message}"),))
 }
 fn encoding(msg: &'static str) -> PyErr {
     Failure::Encoding(msg).python(false, false)
@@ -128,8 +155,7 @@ fn prefix(bytes: &[u8], pred: impl Fn(u8) -> bool) -> usize {
 
 /// Return the remaining input after a quoted token; a newline continuation inherits escape mode.
 fn quoted(mut s: &[u8], quote: u8, escapes: bool) -> PyResult<&[u8]> {
-    while let Some((&c, rest)) = s.split_first() {
-        s = rest;
+    while let Some(&c) = s.split_off_first() {
         if c == b'\\' && escapes {
             s = s.get(1..).unwrap_or_default();
         } else if c == quote {
@@ -482,6 +508,7 @@ struct Frame<'py> {
     style: Option<Style>,
     interpolation: usize,
     captured: bool,
+    labels: Option<Bound<'py, PyTuple>>,
     type_only: bool,
     literal: Option<(usize, usize, literal::Input)>,
 }
@@ -490,8 +517,9 @@ impl<'py> Frame<'py> {
         text: PyBackedStr,
         params: Option<Bound<'py, PyAny>>,
         owner: usize,
-        captured: bool,
+        capture: &Bound<'py, PyAny>,
     ) -> PyResult<Self> {
+        let captured = !capture.is(PyBool::new(capture.py(), false));
         if !captured && text.as_bytes().contains(&0) {
             return Err(encoding("SQL contains NUL"));
         }
@@ -516,6 +544,7 @@ impl<'py> Frame<'py> {
             style: None,
             interpolation: 0,
             captured,
+            labels: capture.cast_exact::<PyTuple>().ok().cloned(),
             type_only: false,
             literal: None,
         })
@@ -781,13 +810,14 @@ pub(crate) fn bind_text<'py>(
     identifier: &Bound<'py, PyType>,
     literal_atom: &Bound<'py, PyType>,
     template: Option<&Bound<'py, PyType>>,
-    captured: bool,
+    capture: &Bound<'py, PyAny>,
     adapt_literals: bool,
     mut batch: Option<&mut BatchSlots>,
 ) -> PyResult<(Rendered, Vec<Py<PyAny>>, Option<Origins>)> {
     let py = query.py();
     let root_bundle = params.map(Bundle::new);
-    let mut frame = Frame::new(sql, params.cloned(), 0, captured)?;
+    let mut frame = Frame::new(sql, params.cloned(), 0, capture)?;
+    let captured = frame.captured;
     let mut parents = Vec::new();
     let mut rendered = String::with_capacity(frame.text.len());
     let mut holes = Vec::new();
@@ -922,7 +952,7 @@ pub(crate) fn bind_text<'py>(
                 };
                 plan.live.push((values.len(), key, default));
             }
-            origins.record(values.len(), token.key);
+            origins.record(values.len(), token.key, frame.labels.as_ref())?;
             values.push(value.unbind());
             let slot = values.len();
             if reusable {
@@ -1014,7 +1044,7 @@ pub(crate) fn bind_text<'py>(
             record.2.getattr(intern!(py, "_text"))?.extract()?,
             Some(record.2.getattr(intern!(py, "_params"))?),
             owner,
-            record.2.getattr(intern!(py, "_captured"))?.extract()?,
+            &record.2.getattr(intern!(py, "_captured"))?,
         )?;
         child.type_only =
             frame.type_only || record.2.getattr(intern!(py, "_type_only"))?.is_truthy()?;

@@ -239,7 +239,7 @@ pub(crate) struct PgBox {
     pub(crate) upper: PgPoint,
 }
 impl PgBox {
-    pub(crate) fn corners(mut lower: PgPoint, mut upper: PgPoint) -> Self {
+    fn corners(mut lower: PgPoint, mut upper: PgPoint) -> Self {
         fn order(lo: &mut f64, hi: &mut f64) {
             if !hi.is_nan() && (lo.is_nan() || *lo > *hi) {
                 std::mem::swap(lo, hi);
@@ -533,13 +533,7 @@ impl PgPath {
     }
     #[staticmethod]
     fn _from_binary(data: &[u8]) -> PyResult<Self> {
-        let Geometry::Path(value) = Kind::Path
-            .unpack(data)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?
-        else {
-            unreachable!("decoder follows the requested kind")
-        };
-        Ok(value)
+        Self::unpack(data).map_err(|e| PyValueError::new_err(e.to_string()))
     }
     /// Build a path from its ordered vertices.
     ///
@@ -636,13 +630,7 @@ impl PgPolygon {
     }
     #[staticmethod]
     fn _from_binary(data: &[u8]) -> PyResult<Self> {
-        let Geometry::Polygon(value) = Kind::Polygon
-            .unpack(data)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?
-        else {
-            unreachable!("decoder follows the requested kind")
-        };
-        Ok(value)
+        Self::unpack(data).map_err(|e| PyValueError::new_err(e.to_string()))
     }
     /// Build a polygon without normalizing or closing the vertex sequence.
     ///

@@ -7,7 +7,7 @@ use postgres_protocol::IsNull;
 use postgres_protocol::message::frontend as fe;
 use pyo3::prelude::*;
 
-use crate::failure::Failure;
+use crate::failure::{Failure, ParameterEncodingDetail};
 use crate::rows::{Codec, Fields, Layout, Value};
 use crate::transport::bounded::CALLER_BYTES;
 use crate::wire::Wire;
@@ -717,16 +717,13 @@ impl Description {
                     };
                     encode().map_err(|e| {
                         if let Failure::Encoding(message) = e {
-                            Failure::ParameterEncoding {
+                            Failure::ParameterEncoding(Box::new(ParameterEncodingDetail {
                                 message,
-                                origin: Box::new(
-                                    crate::bindings::Origins::key(
-                                        description.origins.as_ref().map(Py::get),
-                                        index,
-                                    )
-                                    .owned(),
+                                origin: crate::bindings::Origins::owned(
+                                    description.origins.as_ref().map(Py::get),
+                                    index,
                                 ),
-                            }
+                            }))
                         } else {
                             e
                         }
@@ -792,7 +789,7 @@ impl Description {
                     match row {
                         Ok(()) => {},
                         Err(e) if e.is_decoding() => {
-                            error.get_or_insert_with(|| e.with_columns(&self.layout));
+                            error.get_or_insert_with(|| e.with_column_names(&self.layout.names));
                         },
                         Err(e) => return Err(e),
                     }
@@ -814,7 +811,7 @@ impl Description {
             return Err(e);
         }
         Ok((
-            completed.ok_or(Failure::Protocol("missing command completion"))?,
+            completed.ok_or_else(|| Failure::Protocol("missing command completion"))?,
             rows.finish(codecs.len()),
         ))
     }

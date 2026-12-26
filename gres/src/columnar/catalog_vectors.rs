@@ -100,8 +100,8 @@ impl<'a> Reader<'a> {
     pub(crate) fn write(&self, i: usize, mut put: impl FnMut(&[u8])) -> Result<(), Failure> {
         let &[lo, hi] = self
             .offsets
-            .get(i..)
-            .and_then(|v| v.first_chunk::<2>())
+            .array_windows::<2>()
+            .nth(i)
             .expect("admitted list row");
         let range = lo as usize..hi as usize;
         macro_rules! emit {

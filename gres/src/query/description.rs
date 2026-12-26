@@ -129,7 +129,7 @@ impl Description {
     }
     /// Label a failure with the caller's placeholder, not its renumbered Bind slot.
     pub(super) fn label_parameter(&self, index: usize, error: &Bound<'_, PyAny>) -> PyResult<()> {
-        crate::bindings::Origins::key(self.origins.as_ref().map(Py::get), index).label(error)
+        crate::bindings::Origins::label(self.origins.as_ref().map(Py::get), index, error)
     }
     /// A group needs NoData and a statement already admitted on its execution backend.
     /// A tracked, cached, released, inferred or literal target may need revalidation.

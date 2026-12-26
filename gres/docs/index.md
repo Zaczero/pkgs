@@ -13,7 +13,7 @@ hide:
 
 # <span>Rust speed.</span> <span>Python feel.</span> <span>All of PostgreSQL.</span>
 
-Gres is an async PostgreSQL and PostGIS driver for Python with a Rust core. Fetch typed rows, stream Arrow batches, or load tables with binary COPY.
+Gres is a PostgreSQL and PostGIS driver for Python with async and sync APIs. Fetch typed rows, stream Arrow batches, or load tables with binary COPY.
 
 [Get started](installation.md){ .md-button .md-button--primary }
 [User guide](guide/index.md){ .md-button }
@@ -51,6 +51,7 @@ asyncio.run(main())
 `Pool()` reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment.
 The [quickstart](quickstart.md) shows how to run this on Python 3.14+ and
 how to [pass parameters on older Python](quickstart.md#positional-placeholders).
+For blocking calls, use [SyncPool](guide/connections.md#synchronous-api).
 
 </div>
 </div>

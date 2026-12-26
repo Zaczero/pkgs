@@ -1,4 +1,4 @@
-"""Asyncio PostgreSQL connections and command execution."""
+"""Async and synchronous PostgreSQL connections and command execution."""
 
 from gres._adapters import (
     Adapter,
@@ -32,7 +32,11 @@ from gres._composition import (
     or_,
     values,
 )
-from gres._connection import Connection, ConnectionSettings
+from gres._config import (
+    ConnectionConfig,
+    ConnectionSettings,
+)
+from gres._connection import Connection
 from gres._deadline import INHERIT, InheritType
 from gres._decoding import Decoding
 from gres._executor import Executor
@@ -57,6 +61,7 @@ from gres._lib import (
     PgTimestamp,
     PreparedStatement,
     SparseVector,
+    SyncPreparedStatement,
     Vector,
 )
 from gres._pgvalue import PgValue
@@ -65,6 +70,11 @@ from gres._query import Query, QueryParams, SQLSource, raw_sql
 from gres._range import MultiRange, Range
 from gres._rows import scalar
 from gres._spatial import SpatialParameter
+from gres._sync_connection import SyncConnection
+from gres._sync_executor import SyncExecutor
+from gres._sync_pool import SyncPool
+from gres._sync_stream import SyncArrowStream
+from gres._sync_transaction import SyncTransaction
 from gres._temporal import Infinity
 from gres._transaction import Transaction
 from gres._types import (
@@ -106,6 +116,7 @@ __all__ = [
     'Command',
     'CompositeBinding',
     'Connection',
+    'ConnectionConfig',
     'ConnectionSettings',
     'ConnectionTarget',
     'Decoding',
@@ -166,6 +177,12 @@ __all__ = [
     'SSLNegotiation',
     'SparseVector',
     'SpatialParameter',
+    'SyncArrowStream',
+    'SyncConnection',
+    'SyncExecutor',
+    'SyncPool',
+    'SyncPreparedStatement',
+    'SyncTransaction',
     'TLSVersion',
     'TargetSessionAttrs',
     'TemporalMode',

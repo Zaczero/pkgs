@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, assert_type
 
@@ -83,6 +84,31 @@ def test_stream_deadline(
                 await consume(db)
 
     asyncio.run(run())
+
+
+def test_sync_stream_stops_at_conversion_deadline(
+    postgres: Postgres, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = time.monotonic
+    calls: list[int] = []
+
+    def model(n: int) -> int:
+        calls.append(n)
+        monkeypatch.setattr(time, 'monotonic', lambda: now() + 60)
+        return n
+
+    with (
+        postgres.sync_connect() as db,
+        db.stream(
+            'SELECT n FROM generate_series(1,10) n', row=model, timeout=30
+        ) as rows,
+    ):
+        with pytest.raises(errors.TimeoutError) as expired:
+            next(rows)
+        assert expired.value.connection_invalidated is True
+        with pytest.raises(StopIteration):
+            next(rows)
+        assert calls == [1]
 
 
 def test_arrow_deadline_during_import(

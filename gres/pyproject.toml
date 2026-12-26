@@ -1,6 +1,6 @@
 [project]
 name = "gres"
-description = "The typed PostgreSQL and PostGIS driver for Python, built in Rust"
+description = "Typed PostgreSQL and PostGIS driver for Python with asyncio and synchronous APIs, built in Rust"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0 OR MIT"

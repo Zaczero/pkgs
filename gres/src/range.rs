@@ -11,38 +11,101 @@ use crate::failure::Failure;
 use crate::rows::Fields;
 use crate::rows::field::{FieldCodec, remaining};
 
-pub(crate) const EMPTY: u8 = 1;
-pub(crate) const LOWER_INC: u8 = 2;
-pub(crate) const UPPER_INC: u8 = 4;
-pub(crate) const NO_LOWER: u8 = 8;
-pub(crate) const NO_UPPER: u8 = 16;
+/// PostgreSQL's range header and its textual and Arrow equivalents. Text delimiters describe
+/// inclusion only; the fields distinguish finite endpoints from unbounded ones.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RangeFlags(u8);
+impl RangeFlags {
+    const EMPTY: Self = Self(1);
+    const LOWER_INC: u8 = 2;
+    const UPPER_INC: u8 = 4;
+    const NO_LOWER: u8 = 8;
+    const NO_UPPER: u8 = 16;
+
+    pub(crate) const fn from_parts(
+        empty: bool,
+        lower_inclusive: bool,
+        upper_inclusive: bool,
+    ) -> Self {
+        Self(
+            (if empty { Self::EMPTY.0 } else { 0 })
+                | (if lower_inclusive { Self::LOWER_INC } else { 0 })
+                | (if upper_inclusive { Self::UPPER_INC } else { 0 }),
+        )
+    }
+
+    const fn from_delimiters(left: u8, right: u8) -> Option<Self> {
+        if !matches!(left, b'[' | b'(') || !matches!(right, b']' | b')') {
+            return None;
+        }
+        Some(Self::from_parts(false, left == b'[', right == b']'))
+    }
+
+    const fn from_binary(bits: u8) -> Option<Self> {
+        let flags = Self(bits);
+        if bits
+            & !(Self::EMPTY.0 | Self::LOWER_INC | Self::UPPER_INC | Self::NO_LOWER | Self::NO_UPPER)
+            != 0
+            || (flags.is_empty() && bits != Self::EMPTY.0)
+            || (flags.lower_inclusive() && !flags.has_lower())
+            || (flags.upper_inclusive() && !flags.has_upper())
+        {
+            return None;
+        }
+        Some(flags)
+    }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 & Self::EMPTY.0 != 0
+    }
+
+    pub(crate) const fn lower_inclusive(self) -> bool {
+        self.0 & Self::LOWER_INC != 0
+    }
+
+    pub(crate) const fn upper_inclusive(self) -> bool {
+        self.0 & Self::UPPER_INC != 0
+    }
+
+    const fn has_lower(self) -> bool {
+        self.0 & (Self::EMPTY.0 | Self::NO_LOWER) == 0
+    }
+
+    const fn has_upper(self) -> bool {
+        self.0 & (Self::EMPTY.0 | Self::NO_UPPER) == 0
+    }
+
+    pub(crate) const fn binary(self, has_lower: bool, has_upper: bool) -> u8 {
+        if self.is_empty() {
+            return Self::EMPTY.0;
+        }
+        (self.0 & (Self::LOWER_INC | Self::UPPER_INC))
+            | (if has_lower { 0 } else { Self::NO_LOWER })
+            | (if has_upper { 0 } else { Self::NO_UPPER })
+    }
+}
+
 /// An absent endpoint means unbounded, never a finite SQL NULL.
 pub(crate) struct Bounds<'a> {
-    pub(crate) flags: u8,
+    pub(crate) flags: RangeFlags,
     pub(crate) lower: Option<&'a [u8]>,
     pub(crate) upper: Option<&'a [u8]>,
 }
 impl<'a> Bounds<'a> {
     pub(crate) fn read(data: &'a [u8]) -> Result<Self, Failure> {
         let bad = || Failure::Decoding("invalid binary PostgreSQL range");
-        let (&flags, rest) = data.split_first().ok_or_else(bad)?;
-        if flags & !(EMPTY | LOWER_INC | UPPER_INC | NO_LOWER | NO_UPPER) != 0
-            || flags & EMPTY != 0 && flags != EMPTY
-            || flags & (LOWER_INC | NO_LOWER) == (LOWER_INC | NO_LOWER)
-            || flags & (UPPER_INC | NO_UPPER) == (UPPER_INC | NO_UPPER)
-        {
-            return Err(bad());
-        }
+        let (&header, rest) = data.split_first().ok_or_else(bad)?;
+        let flags = RangeFlags::from_binary(header).ok_or_else(bad)?;
         let mut fields = Fields(rest);
-        let mut bound = |absent| {
-            if flags & (EMPTY | absent) != 0 {
-                Ok(None)
-            } else {
+        let mut bound = |present| {
+            if present {
                 fields.value()?.map(Some).ok_or_else(bad)
+            } else {
+                Ok(None)
             }
         };
-        let lower = bound(NO_LOWER)?;
-        let upper = bound(NO_UPPER)?;
+        let lower = bound(flags.has_lower())?;
+        let upper = bound(flags.has_upper())?;
         fields.finish()?;
         Ok(Self {
             flags,
@@ -252,7 +315,7 @@ impl RangeCodec {
             .is_truthy()?
         {
             if self.binary {
-                out.put_u8(EMPTY);
+                out.put_u8(RangeFlags::EMPTY.binary(false, false));
             } else {
                 out.extend_from_slice(b"empty");
             }
@@ -262,21 +325,15 @@ impl RangeCodec {
         let upper = value.getattr(pyo3::intern!(value.py(), "upper"))?;
         let bounds = value.getattr(pyo3::intern!(value.py(), "bounds"))?;
         let bounds = bounds.extract::<&str>()?;
-        let flags = match bounds {
-            "()" => 0,
-            "[)" => LOWER_INC,
-            "(]" => UPPER_INC,
-            "[]" => LOWER_INC | UPPER_INC,
-            _ => return Err(Failure::Encoding("invalid range bounds").python(false, false)),
+        let bad = || Failure::Encoding("invalid range bounds").python(false, false);
+        let &[left, right] = bounds.as_bytes() else {
+            return Err(bad());
         };
+        let flags = RangeFlags::from_delimiters(left, right).ok_or_else(bad)?;
         if self.binary {
-            out.put_u8(
-                flags
-                    | if lower.is_none() { NO_LOWER } else { 0 }
-                    | if upper.is_none() { NO_UPPER } else { 0 },
-            );
+            out.put_u8(flags.binary(!lower.is_none(), !upper.is_none()));
         } else {
-            out.put_u8(if flags & LOWER_INC != 0 { b'[' } else { b'(' });
+            out.put_u8(left);
         }
         if !lower.is_none() {
             visit(&lower, out)?;
@@ -288,7 +345,7 @@ impl RangeCodec {
             visit(&upper, out)?;
         }
         if !self.binary {
-            out.put_u8(if flags & UPPER_INC != 0 { b']' } else { b')' });
+            out.put_u8(right);
         }
         Ok(())
     }
@@ -352,13 +409,13 @@ impl RangeCodec {
         let bad = |e: Failure| e.python(true, false);
         let (flags, lower, upper) = if self.binary {
             let b = Bounds::read(data).map_err(bad)?;
-            if b.flags == EMPTY {
+            if b.flags.is_empty() {
                 return cls.call_method0(pyo3::intern!(py, "empty"));
             }
             (b.flags, read(b.lower)?, read(b.upper)?)
         } else {
             let (flags, mut f) = text::bounds(data).map_err(bad)?;
-            if flags == EMPTY {
+            if flags.is_empty() {
                 return cls.call_method0(pyo3::intern!(py, "empty"));
             }
             let lo = read(f.next(false).map_err(bad)?)?;
@@ -366,7 +423,7 @@ impl RangeCodec {
             f.finish().map_err(bad)?;
             (flags, lo, hi)
         };
-        let bounds = match (flags & LOWER_INC != 0, flags & UPPER_INC != 0) {
+        let bounds = match (flags.lower_inclusive(), flags.upper_inclusive()) {
             (false, false) => "()",
             (true, false) => "[)",
             (false, true) => "(]",
@@ -375,5 +432,38 @@ impl RangeCodec {
         let kw = PyDict::new(py);
         kw.set_item("bounds", bounds)?;
         cls.call((lower, upper), Some(&kw))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bounds, Failure};
+
+    #[test]
+    fn binary_range_header_precedes_endpoint_framing() {
+        for flags in [0x20, 0x40, 0x80, 0x03, 0x09, 0x0A, 0x14] {
+            assert!(matches!(Bounds::read(&[flags]), Err(Failure::Decoding(_))));
+        }
+        assert!(matches!(Bounds::read(&[1, 0]), Err(Failure::Protocol(_))));
+        let empty = Bounds::read(&[1]).unwrap();
+        assert!(empty.flags.is_empty());
+        let unbounded = Bounds::read(&[0x18]).unwrap();
+        assert!(!unbounded.flags.is_empty());
+    }
+
+    #[test]
+    fn binary_range_header_distinguishes_unbounded_ends() {
+        let lower = Bounds::read(&[0x12, 0, 0, 0, 1, 42]).unwrap();
+        assert_eq!(lower.lower, Some([42].as_slice()));
+        assert!(lower.upper.is_none());
+        assert!(lower.flags.lower_inclusive());
+        assert!(!lower.flags.upper_inclusive());
+        assert_eq!(lower.flags.binary(true, false), 0x12);
+        let upper = Bounds::read(&[0x0C, 0, 0, 0, 1, 42]).unwrap();
+        assert_eq!(upper.upper, Some([42].as_slice()));
+        assert!(upper.lower.is_none());
+        assert!(!upper.flags.lower_inclusive());
+        assert!(upper.flags.upper_inclusive());
+        assert_eq!(upper.flags.binary(false, true), 0x0C);
     }
 }

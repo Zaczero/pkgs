@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+import sys
 from collections.abc import Awaitable, Callable, Coroutine
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -9,6 +11,11 @@ from pathlib import Path  # ruff: ignore[typing-only-standard-library-import] - 
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from gres._types import PasswordMechanism  # ruff: ignore[typing-only-first-party-import] - get_type_hints(PasswordRequest)
+
+if sys.version_info >= (3, 13):
+    from typing import TypeVar
+else:
+    from typing_extensions import TypeVar
 
 if TYPE_CHECKING:
     import asyncio
@@ -75,12 +82,36 @@ class KeyPasswordRequest:
     keyfile: Path
 
 
-KeyPasswordProvider: TypeAlias = Callable[[KeyPasswordRequest], Awaitable[str | bytes]]
-"""Async callback returning the passphrase for an encrypted `sslkey`."""
-OAuthProvider: TypeAlias = Callable[[OAuthRequest], Awaitable[str | None]]
-"""Async callback returning a bearer token, or `None` on a request without discovery metadata to start discovery."""
-PasswordProvider: TypeAlias = Callable[[PasswordRequest], Awaitable[str]]
-"""Async callback supplying a password in response to a server challenge."""
+_PwR = TypeVar('_PwR', bound=str | Awaitable[str], default=Awaitable[str])
+_KeyPwR = TypeVar(
+    '_KeyPwR',
+    bound=str | bytes | Awaitable[str | bytes],
+    default=Awaitable[str | bytes],
+)
+_OAuthR = TypeVar(
+    '_OAuthR',
+    bound=str | Awaitable[str | None] | None,
+    default=Awaitable[str | None],
+)
+
+KeyPasswordProvider: TypeAlias = Callable[[KeyPasswordRequest], _KeyPwR]
+"""Callback returning the passphrase for an encrypted `sslkey`.
+
+`KeyPasswordProvider` denotes an async callback by default. Both interfaces
+accept a synchronous callback (`KeyPasswordProvider[str | bytes]`).
+"""
+OAuthProvider: TypeAlias = Callable[[OAuthRequest], _OAuthR]
+"""Callback returning a bearer token, or `None` on a request without discovery metadata to start discovery.
+
+`OAuthProvider` denotes an async callback by default. Both interfaces
+accept a synchronous callback (`OAuthProvider[str | None]`).
+"""
+PasswordProvider: TypeAlias = Callable[[PasswordRequest], _PwR]
+"""Callback returning a password when the server challenges with a password mechanism.
+
+`PasswordProvider` denotes an async callback by default. Both interfaces
+accept a synchronous callback (`PasswordProvider[str]`).
+"""
 
 
 class CredentialDispatch:
@@ -88,9 +119,9 @@ class CredentialDispatch:
 
     def __init__(
         self,
-        password: PasswordProvider | None,
-        key_password: KeyPasswordProvider | None,
-        oauth: OAuthProvider | None,
+        password: PasswordProvider | PasswordProvider[str] | None,
+        key_password: KeyPasswordProvider | KeyPasswordProvider[str | bytes] | None,
+        oauth: OAuthProvider | OAuthProvider[str | None] | None,
         dbname: str,
         user: str,
         loop: asyncio.AbstractEventLoop,
@@ -114,12 +145,13 @@ class CredentialDispatch:
     ) -> Callable[[], None]:
         async def invoke() -> bytes:
             assert self._password is not None
-            result = await self._password(
+            maybe = self._password(
                 PasswordRequest(
                     ConnectionTarget(host, address, port, self.dbname, self.user),
                     mechanism,
                 )
             )
+            result = await maybe if inspect.isawaitable(maybe) else maybe
             return str.encode(result)
 
         return self._schedule(reply, invoke)
@@ -139,7 +171,8 @@ class CredentialDispatch:
             discovery = (
                 None if discovery_url is None else OAuthDiscovery(discovery_url, scope)
             )
-            value = await self._oauth(OAuthRequest(target, discovery))
+            maybe = self._oauth(OAuthRequest(target, discovery))
+            value = await maybe if inspect.isawaitable(maybe) else maybe
             return None if value is None else str.encode(value)
 
         return self._schedule(reply, invoke)
@@ -147,7 +180,8 @@ class CredentialDispatch:
     def key_password(self, reply: CredentialReply, keyfile: Path) -> Callable[[], None]:
         async def invoke() -> bytes:
             assert self._key_password is not None
-            value = await self._key_password(KeyPasswordRequest(keyfile))
+            maybe = self._key_password(KeyPasswordRequest(keyfile))
+            value = await maybe if inspect.isawaitable(maybe) else maybe
             if isinstance(value, bytes):
                 return value
             return str.encode(value)
@@ -197,3 +231,72 @@ class CredentialDispatch:
             self.loop.call_soon_threadsafe(cancel)
 
         return request_cancel
+
+
+def _reject_awaitable(value: object) -> None:
+    if inspect.isawaitable(value):
+        if inspect.iscoroutine(value):
+            value.close()
+        raise TypeError(
+            'synchronous connections require a synchronous credential provider, not an async coroutine'
+        )
+
+
+class SyncCredentialDispatch:
+    """Run synchronous providers on worker threads in isolated copies of the opening context."""
+
+    def __init__(
+        self,
+        password: PasswordProvider[str] | None,
+        key_password: KeyPasswordProvider[str | bytes] | None,
+        oauth: OAuthProvider[str | None] | None,
+        dbname: str,
+        user: str,
+    ) -> None:
+        self._oauth = oauth
+        self._password = password
+        self._key_password = key_password
+        self.dbname = dbname
+        self.user = user
+        self.context = copy_context()
+
+    def password(
+        self,
+        host: str,
+        address: str | None,
+        port: int,
+        mechanism: PasswordMechanism,
+    ) -> bytes:
+        assert self._password is not None
+        request = PasswordRequest(
+            ConnectionTarget(host, address, port, self.dbname, self.user),
+            mechanism,
+        )
+        result = self.context.copy().run(self._password, request)
+        _reject_awaitable(result)
+        return str.encode(result)
+
+    def oauth(
+        self,
+        host: str,
+        address: str | None,
+        port: int,
+        discovery_url: str | None,
+        scope: str | None,
+    ) -> bytes | None:
+        assert self._oauth is not None
+        target = ConnectionTarget(host, address, port, self.dbname, self.user)
+        discovery = (
+            None if discovery_url is None else OAuthDiscovery(discovery_url, scope)
+        )
+        value = self.context.copy().run(self._oauth, OAuthRequest(target, discovery))
+        _reject_awaitable(value)
+        return None if value is None else str.encode(value)
+
+    def key_password(self, keyfile: Path) -> bytes:
+        assert self._key_password is not None
+        value = self.context.copy().run(self._key_password, KeyPasswordRequest(keyfile))
+        _reject_awaitable(value)
+        if isinstance(value, bytes):
+            return value
+        return str.encode(value)

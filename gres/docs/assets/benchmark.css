@@ -15,7 +15,7 @@ article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-matrix)
   --bench-ink: #b2acff;
   --bench-peer: #b2c3cf;
 }
-.md-typeset :is(.bench-rate, .bench-cost, .bench-lat, .bench-scale) {
+.md-typeset :is(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-formats) {
   display: block;
   width: 100%;
   margin: 1rem 0;
@@ -23,7 +23,7 @@ article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-matrix)
   border-block: 1px solid var(--bench-rule);
   text-align: start;
 }
-.md-typeset :is(.bench-rate, .bench-cost, .bench-lat, .bench-scale) figcaption {
+.md-typeset :is(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-formats) figcaption {
   margin: 0 0 0.65rem;
   max-width: none;
   font-size: 0.83rem;
@@ -35,7 +35,7 @@ article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-matrix)
   margin: 0;
   padding: 0;
 }
-.md-typeset .bench-rate li,
+.md-typeset .bench-rate ul li,
 .bench-lat > div {
   display: grid;
   align-items: center;
@@ -45,7 +45,7 @@ article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-matrix)
   font-size: 0.8rem;
 }
 .md-typeset .bench-rate li {
-  grid-template-columns: 3.55rem minmax(1rem, 1fr) 3.55rem;
+  grid-template-columns: 4.4rem minmax(1rem, 1fr) 4.8rem;
 }
 .bench-rate b,
 .bench-scale b,
@@ -57,16 +57,27 @@ article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-matrix)
 .bench-lat-track i {
   display: block;
   height: 0.52rem;
-  background: var(--bench-peer);
+  background: var(--bench-mark, var(--bench-peer));
 }
-.bench-rate li:first-child .bench-track i,
-.bench-lat > div:nth-of-type(2) i {
-  background: var(--bench-ink);
+/* Hue follows the driver, including when fill distinguishes process counts. */
+.bench-rate li:first-child,
+.bench-lat > div:nth-of-type(2),
+.bench-col-group.gres,
+.bench-values tbody tr:first-child {
+  --bench-mark: var(--bench-ink);
+}
+.bench-rate li > span:first-child,
+.bench-lat > div > span:first-child,
+.bench-col-group > span:first-child {
+  color: var(--bench-mark, inherit);
+}
+.bench-cost tbody tr:first-child th {
+  color: var(--bench-ink);
 }
 .bench-lat-track {
   display: flex;
   align-items: center;
-  color: var(--bench-peer);
+  color: var(--bench-mark, var(--bench-peer));
 }
 .bench-lat-track em {
   display: block;
@@ -82,7 +93,7 @@ article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-matrix)
   border-right: 2px solid;
 }
 .bench-lat > div {
-  grid-template-columns: 3.75rem 3.4rem minmax(1rem, 1fr) 2.25rem;
+  grid-template-columns: 4.4rem 3.9rem minmax(1rem, 1fr) 3.9rem;
 }
 .bench-lat-head {
   font-weight: 600;
@@ -163,6 +174,7 @@ article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-matrix)
 .bench-scale small {
   font-size: 0.75rem;
   font-weight: 400;
+  white-space: nowrap;
 }
 .md-typeset .bench-col-key {
   display: flex;
@@ -185,6 +197,10 @@ article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-matrix)
   font-size: 0.75rem;
   text-align: center;
 }
+.bench-col-group {
+  display: flex;
+  flex-direction: column-reverse;
+}
 .bench-col-area {
   display: flex;
   align-items: end;
@@ -198,18 +214,17 @@ article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-matrix)
   display: block;
   position: relative;
   height: 100%;
-  width: min(1.7rem, 37%);
+  width: min(2.8rem, 43%);
 }
 .bench-col {
   position: absolute;
   inset: auto 6px 0 0;
   display: block;
-  border: 1.5px solid var(--bench-peer);
+  border: 1.5px solid var(--bench-mark, var(--bench-peer));
   border-bottom: 0;
 }
 .bench-col.many {
-  background: var(--bench-peer);
-  border-color: var(--bench-peer);
+  background: var(--bench-mark, var(--bench-peer));
 }
 .bench-col-key span + span::before {
   background: var(--bench-peer);
@@ -341,12 +356,6 @@ article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-matrix)
   display: block;
   font-weight: 620;
   color: var(--md-default-fg-color);
-}
-.bench-matrix-detail {
-  display: block;
-  margin-top: 0.14rem;
-  font-size: 0.7rem;
-  color: var(--md-default-fg-color--light);
 }
 .bench-matrix-head {
   display: flex;
@@ -501,5 +510,118 @@ article:has(.bench-rate, .bench-cost, .bench-lat, .bench-scale, .bench-matrix)
   .bench-col.many {
     background: CanvasText;
     forced-color-adjust: none;
+  }
+}
+
+.md-typeset .bench-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: 0 1.4rem;
+}
+.md-typeset .bench-pair figure,
+.md-typeset .bench-formats {
+  margin: 0;
+  border-bottom: 0;
+}
+@media (max-width: 24em) {
+  .bench-lane {
+    width: 35%;
+  }
+  .bench-col-area {
+    gap: 12%;
+  }
+  .bench-lane b {
+    font-size: 0.62rem;
+    letter-spacing: -0.02em;
+  }
+  .md-typeset .bench-rate li {
+    grid-template-columns: 3.8rem minmax(1rem, 1fr) 4.3rem;
+    column-gap: 0.3rem;
+    font-size: 0.7rem;
+  }
+  .bench-lat > div {
+    grid-template-columns: 3.8rem 3.3rem minmax(1rem, 1fr) 3.3rem;
+    column-gap: 0.3rem;
+    font-size: 0.7rem;
+  }
+}
+.bench-direction {
+  display: block;
+  color: var(--bench-peer);
+  font-weight: 500;
+  font-size: 0.72rem;
+}
+.bench-range {
+  position: relative;
+  height: 1px;
+  background: var(--bench-rule);
+  color: var(--bench-mark, var(--bench-peer));
+}
+.bench-range i,
+.bench-range b {
+  position: absolute;
+  border-top: 2px solid;
+}
+.bench-range i {
+  top: 0.35rem;
+}
+.bench-range b {
+  transform: translate(-50%, -50%);
+  width: 0.48rem;
+  border-top-width: 0.48rem;
+  border-radius: 50%;
+}
+.bench-values {
+  width: 100%;
+  table-layout: fixed;
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+  border-collapse: collapse;
+}
+.bench-values :is(th, td) {
+  text-align: end;
+  padding: 0.4rem 0 0.4rem 1.4rem;
+}
+.bench-values th:first-child {
+  width: 5rem;
+  padding-left: 0;
+  text-align: start;
+}
+.bench-values td i {
+  display: block;
+  margin-top: 0.2rem;
+  border-top: 0.42rem solid var(--bench-mark, var(--bench-peer));
+}
+.bench-values tbody th {
+  font-weight: 400;
+}
+.bench-values tbody tr {
+  border-top: 1px solid var(--bench-rule);
+}
+.bench-values tbody tr:first-child :is(th, td) {
+  color: var(--bench-ink);
+  font-weight: 650;
+}
+.bench-values span {
+  display: inline-block;
+  min-width: 6rem;
+  font-size: 0.7rem;
+  font-weight: 400;
+  color: var(--bench-peer);
+}
+@media (max-width: 36em) {
+  .bench-values {
+    font-size: 0.7rem;
+  }
+  .bench-values :is(th, td) {
+    padding-left: 0.5rem;
+  }
+  .bench-values th:first-child {
+    width: 3.8rem;
+  }
+  .bench-values span {
+    display: block;
+    min-width: 0;
+    font-size: 0.63rem;
   }
 }

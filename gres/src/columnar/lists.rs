@@ -142,10 +142,7 @@ impl<'a> ListSpan<'a> {
     pub(crate) fn range(&self, i: usize) -> std::ops::Range<usize> {
         macro_rules! bounds {
             ($o:expr) => {{
-                let &[lo, hi] = $o
-                    .get(i..)
-                    .and_then(|o| o.first_chunk::<2>())
-                    .expect("admitted list row");
+                let &[lo, hi] = $o.array_windows::<2>().nth(i).expect("admitted list row");
                 lo as usize..hi as usize
             }};
         }

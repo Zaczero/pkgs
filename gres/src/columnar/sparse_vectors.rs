@@ -168,7 +168,7 @@ impl<'a> Reader<'a> {
         if d > 0
             && indices.first().is_none_or(|&i| i >= 0)
             && indices.last().is_none_or(|&i| i < d)
-            && indices.array_windows().all(|[left, right]| left < right)
+            && indices.is_sorted_by(|left, right| left < right)
             && values.iter().all(|&x| x.is_finite() && x != 0.)
         {
             emit(d, indices, values, put);

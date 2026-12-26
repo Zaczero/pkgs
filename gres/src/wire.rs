@@ -4,19 +4,127 @@ pub(crate) use notice::Notice;
 #[cfg(test)]
 mod receive_tests;
 mod traffic;
+use std::collections::HashMap;
 use std::io::{self, ErrorKind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use parking_lot::RwLock;
 use tokio::io::{
-    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufStream,
-    ReadHalf,
+    AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite,
+    AsyncWriteExt as _, BufReader, BufWriter, ReadBuf, ReadHalf,
 };
 
 use crate::failure::Failure;
 use crate::metrics::{Counters, Event};
 use crate::transport::Transport;
 use crate::transport::bounded::Bounded;
+#[cfg(unix)]
+use crate::transport::direct::DirectHandle;
+
+/// Buffered bidirectional stream exposing unread and unwritten buffer lengths without I/O.
+pub(crate) struct BufStream<S>(BufReader<BufWriter<S>>);
+
+impl<S: AsyncRead + AsyncWrite> BufStream<S> {
+    pub(crate) fn new(inner: S) -> Self {
+        Self(BufReader::new(BufWriter::new(inner)))
+    }
+
+    #[cfg(test)]
+    fn with_capacity(read_capacity: usize, write_capacity: usize, inner: S) -> Self {
+        Self(BufReader::with_capacity(
+            read_capacity,
+            BufWriter::with_capacity(write_capacity, inner),
+        ))
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite> BufStream<S> {
+    fn get_mut(&mut self) -> &mut S {
+        self.0.get_mut().get_mut()
+    }
+
+    fn read_buffer(&self) -> &[u8] {
+        self.0.buffer()
+    }
+
+    #[cfg(unix)]
+    fn write_buffer(&self) -> &[u8] {
+        self.0.get_ref().buffer()
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for BufStream<S> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncBufRead for BufStream<S> {
+    fn poll_fill_buf(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<&[u8]>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_fill_buf(cx)
+    }
+
+    fn consume(self: std::pin::Pin<&mut Self>, amt: usize) {
+        std::pin::Pin::new(&mut self.get_mut().0).consume(amt);
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for BufStream<S> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+}
+
+/// Outcome of a single non-blocking write+flush attempt on a direct transport.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NonblockingSend {
+    /// Entire slice was written and flushed to the underlying transport.
+    Sent,
+    /// Entire slice is buffered in `BufWriter` (or partially flushed to the socket);
+    /// the caller must flush before expecting the reply.
+    PendingFlush,
+    /// Socket write buffer had pending unwritten data and blocked before accepting this slice.
+    WouldBlock,
+}
 
 /// One physical connection. Data rows on the command path are consumed without allocating row storage.
 pub(crate) struct Wire<S = BufStream<Box<dyn Transport>>> {
@@ -59,6 +167,8 @@ pub(crate) struct Observation {
     // Independent of the one-shot handoff receipt: the worker may finish before or after
     // Python consumes the receipt. The pool samples progress only when reporting occupancy.
     pub(crate) reset_running: AtomicBool,
+    backend_pid: OnceLock<i32>,
+    parameters: RwLock<HashMap<String, String>>,
 }
 /// When cached type facts can be trusted. Type OIDs keep their meaning across transaction
 /// boundaries, `SET`, role and `search_path` changes; only catalog changes alter them.
@@ -130,7 +240,7 @@ impl Observation {
     pub(crate) fn wrote_in_transaction(&self) -> bool {
         self.wrote_in_transaction.load(Ordering::Acquire)
     }
-    pub(crate) fn type_state(&self) -> TypeState {
+    fn type_state(&self) -> TypeState {
         TypeState {
             generation: self.type_generation.load(Ordering::Acquire),
             temporary: self.temporary_generation.load(Ordering::Acquire),
@@ -199,6 +309,8 @@ impl Observation {
             explicit_statements: AtomicUsize::new(0),
             reset_queued: AtomicBool::new(false),
             reset_running: AtomicBool::new(false),
+            backend_pid: OnceLock::new(),
+            parameters: RwLock::new(HashMap::new()),
         }
     }
     pub(crate) fn in_transaction(&self) -> bool {
@@ -218,6 +330,38 @@ impl Observation {
             _ => None,
         }
     }
+    pub(crate) fn set_backend_pid(&self, pid: i32) {
+        let _stored = self.backend_pid.set(pid);
+    }
+    pub(crate) fn backend_pid(&self) -> Option<i32> {
+        self.backend_pid.get().copied()
+    }
+    pub(crate) fn parameter_status(&self, name: &str) -> Option<String> {
+        self.parameters.read().get(name).cloned()
+    }
+    pub(crate) fn server_version(&self) -> Option<Vec<u32>> {
+        let params = self.parameters.read();
+        parse_server_version(params.get("server_version")?)
+    }
+}
+
+/// Parse leading dot-separated ASCII digit segments from PostgreSQL's `server_version` parameter.
+pub(crate) fn parse_server_version(raw: &str) -> Option<Vec<u32>> {
+    let mut parts = Vec::new();
+    let mut rest = raw;
+    loop {
+        let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len == 0 {
+            break;
+        }
+        let (digits, tail) = rest.split_at_checked(digits_len)?;
+        parts.push(digits.parse().ok()?);
+        let Some(after_dot) = tail.strip_prefix('.') else {
+            break;
+        };
+        rest = after_dot;
+    }
+    (!parts.is_empty()).then_some(parts)
 }
 
 pub(crate) fn packet(tag: Option<u8>, fields: &[&[u8]]) -> Result<Vec<u8>, Failure> {
@@ -294,6 +438,22 @@ impl Wire {
         let transport = self.socket.get_mut();
         let old = std::mem::replace(transport, Box::new(tokio::io::empty()));
         *transport = Box::new(Bounded(old));
+    }
+    /// Detach the underlying socket from Tokio into a non-blocking direct transport in place,
+    /// preserving any bytes already buffered in `BufStream` and keeping `Metered` accounting intact.
+    #[cfg(unix)]
+    pub(crate) fn detach_direct(&mut self) -> io::Result<DirectHandle> {
+        let transport = self.socket.get_mut();
+        let old = std::mem::replace(transport, Box::new(tokio::io::empty()));
+        let (direct, handle) = old.into_direct()?;
+        *transport = direct;
+        Ok(handle)
+    }
+
+    /// Whether `BufStream` already holds unread backend bytes in its read buffer.
+    #[cfg(unix)]
+    pub(crate) fn has_buffered_input(&self) -> bool {
+        !self.socket.read_buffer().is_empty()
     }
     pub(crate) fn in_transaction(&self) -> bool {
         self.observation
@@ -477,6 +637,50 @@ impl Wire {
         Ok(())
     }
 
+    /// Flush any pending buffered writes to the underlying transport.
+    #[cfg(unix)]
+    pub(crate) async fn flush(&mut self) -> Result<(), Failure> {
+        self.socket.flush().await?;
+        Ok(())
+    }
+
+    /// Attempt to write and flush a small control packet in one non-blocking pass.
+    #[cfg(unix)]
+    pub(crate) fn try_send_nonblocking(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<NonblockingSend, Failure> {
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        if !self.socket.write_buffer().is_empty() {
+            return Ok(NonblockingSend::WouldBlock);
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut written = 0;
+        while let Some(rem) = bytes.get(written..).filter(|s| !s.is_empty()) {
+            match Pin::new(&mut self.socket).poll_write(&mut cx, rem) {
+                Poll::Ready(Ok(0)) => {
+                    return Err(Failure::Io(io::Error::from(ErrorKind::WriteZero)));
+                },
+                Poll::Ready(Ok(n)) => written = written.saturating_add(n),
+                Poll::Ready(Err(e)) => return Err(Failure::Io(e)),
+                Poll::Pending => {
+                    return if written == 0 {
+                        Ok(NonblockingSend::WouldBlock)
+                    } else {
+                        Err(Failure::Io(io::Error::from(ErrorKind::WriteZero)))
+                    };
+                },
+            }
+        }
+        match Pin::new(&mut self.socket).poll_flush(&mut cx) {
+            Poll::Ready(Ok(())) => Ok(NonblockingSend::Sent),
+            Poll::Ready(Err(e)) => Err(Failure::Io(e)),
+            Poll::Pending => Ok(NonblockingSend::PendingFlush),
+        }
+    }
+
     /// CancelRequest has no reply frame. Keep both sockets alive while a proxy forwards it;
     /// peer EOF ends this exchange, not necessarily the target SQL operation.
     pub(crate) async fn cancel_request(&mut self, key: &[u8]) -> Result<(), Failure> {
@@ -503,6 +707,86 @@ impl Wire {
         }
         self.socket.flush().await?;
         Ok(())
+    }
+
+    /// Send PostgreSQL `Terminate` (`X\0\0\0\x04`) and shut down the underlying transport
+    /// (including TLS `close_notify` for `DirectTls`).
+    #[cfg(unix)]
+    pub(crate) async fn terminate_and_shutdown(&mut self) -> io::Result<()> {
+        let _write = self.socket.write_all(b"X\0\0\0\x04").await;
+        let _flush = self.socket.flush().await;
+        self.socket.shutdown().await
+    }
+
+    /// Write one framed slice (`header` + `payload`) while simultaneously watching for readable
+    /// server feedback (e.g. early `ErrorResponse`) whenever writes would block.
+    ///
+    /// Advances `*sent` by the number of bytes written into `BufStream` across `header` then
+    /// `payload`. Returns `Ok(true)` if the entire frame was written and flushed, or `Ok(false)`
+    /// if server data became readable before the write finished.
+    #[cfg(unix)]
+    pub(crate) async fn write_frame_or_readable(
+        &mut self,
+        header: &[u8; 5],
+        payload: &[u8],
+        sent: &mut usize,
+    ) -> Result<bool, Failure> {
+        use std::pin::Pin;
+        use std::task::Poll;
+
+        let total = header.len().saturating_add(payload.len());
+        std::future::poll_fn(|cx| {
+            loop {
+                if let Some(rem) = header.get(*sent..).filter(|s| !s.is_empty()) {
+                    match Pin::new(&mut self.socket).poll_write(cx, rem) {
+                        Poll::Ready(Ok(0)) => {
+                            return Poll::Ready(Err(Failure::Io(io::Error::from(
+                                ErrorKind::WriteZero,
+                            ))));
+                        },
+                        Poll::Ready(Ok(n)) => {
+                            *sent = sent.saturating_add(n);
+                            continue;
+                        },
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(Failure::Io(e))),
+                        Poll::Pending => {},
+                    }
+                } else if *sent < total {
+                    let off = sent.saturating_sub(header.len());
+                    let rem = payload.get(off..).unwrap_or(&[]);
+                    match Pin::new(&mut self.socket).poll_write(cx, rem) {
+                        Poll::Ready(Ok(0)) => {
+                            return Poll::Ready(Err(Failure::Io(io::Error::from(
+                                ErrorKind::WriteZero,
+                            ))));
+                        },
+                        Poll::Ready(Ok(n)) => {
+                            *sent = sent.saturating_add(n);
+                            continue;
+                        },
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(Failure::Io(e))),
+                        Poll::Pending => {},
+                    }
+                } else {
+                    match Pin::new(&mut self.socket).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => return Poll::Ready(Ok(true)),
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(Failure::Io(e))),
+                        Poll::Pending => {},
+                    }
+                }
+                match Pin::new(&mut self.socket).poll_fill_buf(cx) {
+                    Poll::Ready(Ok([])) => {
+                        return Poll::Ready(Err(Failure::Io(io::Error::from(
+                            ErrorKind::UnexpectedEof,
+                        ))));
+                    },
+                    Poll::Ready(Ok(_)) => return Poll::Ready(Ok(false)),
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(Failure::Io(e))),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+        })
+        .await
     }
 
     /// Cancellation-safe readiness: does not consume a partial frame header.
@@ -593,7 +877,7 @@ impl<S: tokio::io::AsyncRead + Unpin> Wire<S> {
             .strip_suffix(&[0])
             .ok_or(Failure::Protocol("unterminated ParameterStatus"))?
             .split(|&c| c == 0);
-        match (pair.next(), pair.next(), pair.next()) {
+        let (key, value) = match (pair.next(), pair.next(), pair.next()) {
             (Some(b"standard_conforming_strings"), Some(value), None) => {
                 let standard = match value {
                     b"on" => true,
@@ -611,11 +895,11 @@ impl<S: tokio::io::AsyncRead + Unpin> Wire<S> {
                     // A change via set_config() has no SET command tag.
                     obs.invalidate_statements();
                 }
-                Ok(())
+                (b"standard_conforming_strings".as_slice(), value)
             },
             (
-                Some(b"role" | b"session_authorization" | b"search_path" | b"is_superuser"),
-                Some(_),
+                Some(key @ (b"role" | b"session_authorization" | b"search_path" | b"is_superuser")),
+                Some(value),
                 None,
             ) => {
                 // Name resolution and privileges change; what a type OID means does not.
@@ -623,11 +907,21 @@ impl<S: tokio::io::AsyncRead + Unpin> Wire<S> {
                 if let Some(obs) = &self.observation {
                     obs.invalidate_statements();
                 }
-                Ok(())
+                (key, value)
             },
-            (Some(key), Some(value), None) if !key.is_empty() => check_format(key, value),
-            _ => Err(Failure::Protocol("invalid ParameterStatus")),
+            (Some(key), Some(value), None) if !key.is_empty() => {
+                check_format(key, value)?;
+                (key, value)
+            },
+            _ => return Err(Failure::Protocol("invalid ParameterStatus")),
+        };
+        if let Some(obs) = &self.observation {
+            obs.parameters.write().insert(
+                String::from_utf8_lossy(key).into_owned(),
+                String::from_utf8_lossy(value).into_owned(),
+            );
         }
+        Ok(())
     }
     pub(crate) async fn payload(&mut self, length: u64) -> Result<Vec<u8>, Failure> {
         let mut data = Vec::new();
@@ -793,10 +1087,12 @@ impl<S: ReadHeader> Wire<S> {
     /// Read a header and leave exactly `length` bytes for its consumer.
     pub(crate) async fn raw_header(&mut self) -> Result<(u8, u64), Failure> {
         let [tag, a, b, c, d] = self.socket.read_header().await?;
-        let length = u32::try_from(i32::from_be_bytes([a, b, c, d]))
+        let Some(length) = u32::try_from(i32::from_be_bytes([a, b, c, d]))
             .ok()
             .and_then(|n| n.checked_sub(4))
-            .ok_or(Failure::Protocol("invalid backend message length"))?;
+        else {
+            return Err(Failure::Protocol("invalid backend message length"));
+        };
         Ok((tag, u64::from(length)))
     }
 

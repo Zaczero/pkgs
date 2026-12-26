@@ -22,9 +22,10 @@ if TYPE_CHECKING:
 
     from gres._adapters import BindingsByType
     from gres._command import Command
+    from gres._copy_target import Destination
     from gres._deadline import InheritType
     from gres._executor import _SessionExecutor
-    from gres._lib import EncodedBatch, Entry
+    from gres._lib import EncodedBatch, Entry, SessionHandle
 
 
 async def _chunks(
@@ -53,6 +54,123 @@ async def _chunks(
     yield END
 
 
+async def _row_encoder(
+    backend: SessionHandle,
+    dest: Destination,
+    bindings: BindingsByType,
+    max_value_bytes: int | None,
+) -> RowEncoder:
+    """Plan one binary encoder per destination column.
+
+    Runs any catalog discovery on `backend`, inside the COPY transaction.
+    Synchronous callers pass `as_backend(...)` and drive this with `run_sync`.
+    """
+    fields: list[
+        tuple[
+            str,
+            Entry,
+            object,
+            Callable[[object], object] | None,
+            Callable[[object], bytes] | None,
+        ]
+    ] = []
+    selected = (
+        {
+            oid: bindings.field(entry, output=False)
+            for oid, entry in dest.catalog.items()
+        }
+        if bindings.by_name
+        else {}
+    )
+    roots = {
+        oid
+        for oid, entry in dest.catalog.items()
+        if entry.container_oid is not None
+        and not ((f := selected.get(oid)) and f.wire)
+    }
+    records = (
+        await Records.discover(
+            backend,
+            dest.catalog,
+            bindings,
+            inputs=roots,
+            max_value_bytes=max_value_bytes,
+        )
+        if roots
+        else None
+    )
+    namespace = (
+        records.spatial_namespace(roots, bindings, output=False)
+        if records
+        else None
+    )
+    spatial = dest.spatial or (
+        SpatialDestination(namespace, None, {}) if namespace else None
+    )
+    for name, oid in zip(dest.columns, dest.oids, strict=True):
+        entry = dest.catalog[oid]
+        identity = Identifier(*entry.parts)
+        if entry.kind == 'p' or not entry.io.binary_input:
+            raise errors.EncodingError(
+                f'column {name!r} of type {identity._sql()} does not accept binary COPY input'
+            )
+        field = selected.get(oid)
+        adapt = field.whole if field else None
+        leaf = field.leaf if field else None
+        if field and (writer := field.wire):
+            if not writer.binary:
+                raise errors.EncodingError(
+                    f'column {name!r} requires a binary encoder for COPY'
+                )
+            fields.append((
+                name,
+                entry,
+                identity,
+                adapt,
+                writer.encoder(max_value_bytes),
+            ))
+            if dest.spatial is not None:
+                dest.spatial.columns.pop(name, None)
+            continue
+        convert = (
+            partial(dest.spatial.encode, name)
+            if dest.spatial is not None and name in dest.spatial.columns
+            else None
+        )
+        if records and oid in roots:
+            if True not in records.formats(entry, bindings, output=False):
+                raise errors.EncodingError(
+                    f'column {name!r} requires a text record; COPY requires binary input'
+                )
+            convert = records.encoder(
+                entry,
+                bindings,
+                spatial_input=spatial.attribute if spatial else None,
+                leaf=leaf,
+            )
+        elif (element := entry.element) is not None:
+            if not element.io.binary_input:
+                raise errors.EncodingError(
+                    f'column {name!r} has no binary array element input'
+                )
+            array = element.codec(max_value_bytes)
+            if array is None:
+                adapt = field.input(entry) if field else None
+                convert = partial(
+                    element.copy_opaque,
+                    carrier=PgValue,
+                    limit=max_value_bytes,
+                )
+            elif convert is not None or leaf is not None:
+                convert = partial(array.encode, convert=convert, adapt=leaf)
+            else:
+                convert = array.encode
+        fields.append((name, entry, identity, adapt, convert))
+    if spatial and (spatial.columns or namespace):
+        await spatial.prepare(backend, None)
+    return RowEncoder(fields, PgValue, max_value_bytes)
+
+
 async def copy_from_rows(
     actor: _SessionExecutor,
     table: str | Identifier,
@@ -66,112 +184,10 @@ async def copy_from_rows(
         backend,
         dest,
     ):
-        fields: list[
-            tuple[
-                str,
-                Entry,
-                object,
-                Callable[[object], object] | None,
-                Callable[[object], bytes] | None,
-            ]
-        ] = []
-        selected = (
-            {
-                oid: bindings.field(entry, output=False)
-                for oid, entry in dest.catalog.items()
-            }
-            if bindings.by_name
-            else {}
+        encoder = await _row_encoder(
+            backend, dest, bindings, actor._connection._max_value_bytes
         )
-        roots = {
-            oid
-            for oid, entry in dest.catalog.items()
-            if entry.container_oid is not None
-            and not ((f := selected.get(oid)) and f.wire)
-        }
-        records = (
-            await Records.discover(
-                backend,
-                dest.catalog,
-                bindings,
-                inputs=roots,
-                max_value_bytes=actor._connection._max_value_bytes,
-            )
-            if roots
-            else None
-        )
-        namespace = (
-            records.spatial_namespace(roots, bindings, output=False)
-            if records
-            else None
-        )
-        spatial = dest.spatial or (
-            SpatialDestination(namespace, None, {}) if namespace else None
-        )
-        for name, oid in zip(dest.columns, dest.oids, strict=True):
-            entry = dest.catalog[oid]
-            identity = Identifier(*entry.parts)
-            if entry.kind == 'p' or not entry.io.binary_input:
-                raise errors.EncodingError(
-                    f'column {name!r} of type {identity._sql()} does not accept binary COPY input'
-                )
-            field = selected.get(oid)
-            adapt = field.whole if field else None
-            leaf = field.leaf if field else None
-            if field and (writer := field.wire):
-                if not writer.binary:
-                    raise errors.EncodingError(
-                        f'column {name!r} requires a binary encoder for COPY'
-                    )
-                fields.append((
-                    name,
-                    entry,
-                    identity,
-                    adapt,
-                    writer.encoder(actor._connection._max_value_bytes),
-                ))
-                if dest.spatial is not None:
-                    dest.spatial.columns.pop(name, None)
-                continue
-            convert = (
-                partial(dest.spatial.encode, name)
-                if dest.spatial is not None and name in dest.spatial.columns
-                else None
-            )
-            if records and oid in roots:
-                if True not in records.formats(entry, bindings, output=False):
-                    raise errors.EncodingError(
-                        f'column {name!r} requires a text record; COPY requires binary input'
-                    )
-                convert = records.encoder(
-                    entry,
-                    bindings,
-                    spatial_input=spatial.attribute if spatial else None,
-                    leaf=leaf,
-                )
-            elif (element := entry.element) is not None:
-                if not element.io.binary_input:
-                    raise errors.EncodingError(
-                        f'column {name!r} has no binary array element input'
-                    )
-                array = element.codec(actor._connection._max_value_bytes)
-                if array is None:
-                    adapt = field.input(entry) if field else None
-                    convert = partial(
-                        element.copy_opaque,
-                        carrier=PgValue,
-                        limit=actor._connection._max_value_bytes,
-                    )
-                elif convert is not None or leaf is not None:
-                    convert = partial(array.encode, convert=convert, adapt=leaf)
-                else:
-                    convert = array.encode
-            fields.append((name, entry, identity, adapt, convert))
-        if spatial and (spatial.columns or namespace):
-            await spatial.prepare(backend, None)
-        chunks = _chunks(
-            rows, RowEncoder(fields, PgValue, actor._connection._max_value_bytes)
-        )
+        chunks = _chunks(rows, encoder)
         try:
             return await transfer(owner, backend, dest.target.copy_sql, chunks)
         finally:

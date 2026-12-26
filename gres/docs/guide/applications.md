@@ -66,8 +66,9 @@ Use the pool directly for independent queries. For writes that must succeed
 together, use [`pool.transaction()`](queries.md#transactions-and-savepoints)
 inside the handler so a commit failure occurs before it returns the response.
 
-If all pool sessions are busy and the waiting queue is full, the pool raises
-`PoolBusyError`. Map it to HTTP 503 rather than treating it as a missing row.
+Handle [database availability failures](errors.md#http-503-for-database-failures)
+separately from missing rows. For example, an exhausted pool can return HTTP 503,
+not 404.
 
 ## Test the app {#testing-with-pytest-asyncio}
 

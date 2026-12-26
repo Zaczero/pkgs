@@ -4,11 +4,13 @@ description: Run PostgreSQL queries with Gres — fetch methods, row shapes, par
 
 # Queries and transactions
 
-`Connection`, `Pool` and `Transaction` share the [`Executor`](../api/queries.md#gres.Executor) query methods. Choose the method for the number of rows you expect and `row` for the Python value each row should produce.
+`Connection`, `Pool` and `Transaction` share the [`Executor`][gres.Executor] query methods. Their [synchronous counterparts](connections.md#synchronous-api) share [`SyncExecutor`][gres.SyncExecutor]. Choose the method for the number of rows you expect and `row` for the Python value each row should produce.
 
 ## Fetching rows and running commands
 
-```python
+The first example uses [template strings](composition.md#template-strings) to bind values. On Python 3.11–3.13, [pass the values separately](../quickstart.md#positional-placeholders).
+
+```{.python data-min-python="3.14"}
 import asyncio
 from dataclasses import dataclass
 from gres import Connection, scalar
@@ -35,16 +37,16 @@ async def main() -> None:
             'SELECT id, name FROM station ORDER BY id', row=Station
         )
         print(len(stations), stations[0])  # 2 Station(id=1, name='Harbour')
-        first = await db.fetch_one(
-            'SELECT * FROM station WHERE id = $1', (1,)
-        )
+        station_id = 1
+        first = await db.fetch_one(t'SELECT * FROM station WHERE id = {station_id}')
         print(first)  # {'id': 1, 'name': 'Harbour'}
         count = await db.fetch_one(
             'SELECT count(*) FROM station', row=scalar(int)
         )
         print(count)  # 2
+        missing_id = 3
         missing = await db.fetch_optional(
-            'SELECT name FROM station WHERE id = $id', {'id': 3}
+            t'SELECT name FROM station WHERE id = {missing_id}'
         )
         print(missing)  # None
 
@@ -57,9 +59,7 @@ asyncio.run(main())
 - [`fetch_optional`](../api/queries.md#gres.Executor.fetch_optional) returns one row or `None`; multiple rows raise `CardinalityError`.
 - `execute` discards rows and returns a `Command` (`tag`, `row_count`). Without parameters it can run multiple semicolon-separated statements and returns the last `Command`.
 
-With `row=scalar(int | None)`, `fetch_optional` returns `None` for both a missing row and a SQL `NULL`. Keep the column in a tuple to distinguish them:
-
-Use an open connection `db`:
+With `row=scalar(int | None)`, `fetch_optional` returns `None` for both a missing row and a SQL `NULL`. On an open connection `db`, keep the column in a tuple to distinguish them:
 
 ```{.python .partial}
 sql = 'SELECT NULL::integer'
@@ -211,7 +211,9 @@ Python constructors aren't SQL casts:
 
 ## Parameter binding
 
-Bind a mapping by name (`$name`) or a sequence by index (`$1`, `$2`, …). [`QueryParams`][gres.QueryParams] describes one such set. An object implementing both protocols binds by name. Each SQL fragment uses one style. Repeated placeholders reuse their value. Mappings may include unused keys. Numbered placeholders start at `$1` without gaps, and each fragment must use every positional value it receives.
+With a [template string](composition.md#template-strings), write values in `{...}` without SQL quotes. Each occurrence binds separately, even for the same variable. Omit conversions (`!r`) and format specs (`:...`).
+
+With plain SQL, bind a mapping by name (`$name`) or a sequence by index (`$1`, `$2`, …). [`QueryParams`][gres.QueryParams] describes one such set. An object implementing both protocols binds by name. Each SQL fragment uses one style. Repeated placeholders reuse their value. Mappings may include unused keys. Numbered placeholders start at `$1` without gaps, and each fragment must use every positional value it receives.
 
 - **One value:** pass `(value,)`, or `[(value,)]` for a one-row batch. For example, `('US',)` binds one string and `(memoryview(b'AB'),)` binds one `bytea`.
 - **Separate values:** a bare sequence supplies its elements. `'US'` binds `'U'` and `'S'`; `memoryview(b'AB')` binds `65` and `66`; `BitString('10')` binds `True` and `False`. A generator can supply rows to `execute_many()`, but each positional row must be a sequence.
@@ -263,27 +265,24 @@ asyncio.run(main())
 
 `async with db.transaction() as tx` commits on normal exit and rolls back on exception. If `db` is a pool, issue statements on `tx`: calling the pool directly borrows another session. On a connection, both `db` and `tx` use the active transaction.
 
-A nested `transaction()` on the same session creates a [savepoint](https://www.postgresql.org/docs/current/sql-savepoint.html). A helper that takes an `Executor` can run on its own or inside a caller's transaction:
+A nested `transaction()` on the same session creates a [savepoint](https://www.postgresql.org/docs/current/sql-savepoint.html). A helper that takes an `Executor` can run on its own or inside a caller's transaction.
 
 This example assumes the `station` and `audit` tables already exist:
 
-```{.python .partial}
+```{.python .partial data-min-python="3.14"}
 from gres import Executor
 
 
 async def add_station(db: Executor, station: int, name: str) -> None:
     async with db.transaction() as tx:
-        await tx.execute(
-            'INSERT INTO station VALUES ($1, $2)', (station, name)
-        )
-        await tx.execute(
-            'INSERT INTO audit(event) VALUES ($1)', (f'added {name}',)
-        )
+        await tx.execute(t'INSERT INTO station VALUES ({station}, {name})')
+        event = f'added {name}'
+        await tx.execute(t'INSERT INTO audit(event) VALUES ({event})')
 ```
 
 `isolation` ([`IsolationLevel`][gres.IsolationLevel]), `read_only` and `deferrable` correspond to PostgreSQL's [`BEGIN`](https://www.postgresql.org/docs/current/sql-begin.html) options. A savepoint inherits them; passing them to a nested `transaction()` raises `ConfigurationError`.
 
-**Rollback.** `await tx.rollback()` ends the transaction or savepoint immediately. Further queries through `tx` or its prepared statements raise `InterfaceError`. Repeated rollbacks have no effect. After rolling back a savepoint, continue on the outer transaction. A pool keeps the session checked out until the outer block exits.
+**Rollback.** `await tx.rollback()` (`tx.rollback()` in synchronous code) ends the transaction or savepoint immediately. Further queries through `tx` or its prepared statements raise `InterfaceError`. Repeated rollbacks have no effect. After rolling back a savepoint, continue on the outer transaction. A pool keeps the session checked out until the outer block exits.
 
 Catching a PostgreSQL error, including a `COPY` error, doesn't clear an aborted transaction. Call `await tx.rollback()` or let the error leave the block. Exiting an aborted block normally raises `TransactionLostError`.
 
@@ -304,7 +303,7 @@ After `SerializationFailure` or `DeadlockDetected`, retry the entire transaction
 
 With an open `pool` and `account(id int PRIMARY KEY, balance int NOT NULL)`:
 
-```{.python .partial}
+```{.python .partial data-min-python="3.14"}
 import asyncio
 import random
 from gres import Pool, errors
@@ -319,9 +318,8 @@ async def transfer(
             async with pool.transaction(isolation='serializable') as tx:
                 for account, delta in changes:
                     command = await tx.execute(
-                        'UPDATE account SET balance = balance + $1 '
-                        'WHERE id = $2',
-                        (delta, account),
+                        t'UPDATE account SET balance = balance + {delta}'
+                        t' WHERE id = {account}'
                     )
                     if command.row_count != 1:
                         raise LookupError(account)

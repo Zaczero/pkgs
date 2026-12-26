@@ -144,13 +144,7 @@ def test_operation_telemetry(postgres: Postgres) -> None:
     parent_tracer = traces.get_tracer('application')
 
     async def run() -> None:
-        async with Pool(
-            host=postgres.host,
-            port=postgres.port,
-            dbname='postgres',
-            user='gres_test',
-            password=postgres.password,
-            sslrootcert=postgres.cert,
+        async with postgres.pool(
             max_size=1,
             tracer_provider=traces,
             meter_provider=metrics,
@@ -673,13 +667,7 @@ def test_type_cache_spans_transactions_and_follows_session_ddl(
 
 def test_one_slot_reset_and_admission(postgres: Postgres) -> None:
     async def run() -> None:
-        async with Pool(
-            host=postgres.host,
-            port=postgres.port,
-            user='gres_test',
-            dbname='postgres',
-            password=postgres.password,
-            sslrootcert=postgres.cert,
+        async with postgres.pool(
             max_size=1,
             max_waiters=1,
         ) as pool:
@@ -846,13 +834,7 @@ def test_reset_restores_string_binding_mode(postgres: Postgres) -> None:
     """A one-shot borrow must restore the SQL lexer's mode before the next bind."""
 
     async def run() -> None:
-        async with Pool(
-            host=postgres.host,
-            port=postgres.port,
-            user='gres_test',
-            dbname='postgres',
-            password=postgres.password,
-            sslrootcert=postgres.cert,
+        async with postgres.pool(
             max_size=1,
         ) as pool:
             if (
@@ -886,13 +868,7 @@ def test_reset_keeps_only_automatic_statements(postgres: Postgres) -> None:
     )
 
     async def run() -> None:
-        async with Pool(
-            host=postgres.host,
-            port=postgres.port,
-            user='gres_test',
-            dbname='postgres',
-            password=postgres.password,
-            sslrootcert=postgres.cert,
+        async with postgres.pool(
             max_size=1,
         ) as pool:
             check = state % ("'\\_\\_gres\\_q\\_%'", f"'{survivor}'")
@@ -1015,13 +991,7 @@ def test_retiring_producer_holds_pool_slot(
                 return Schema([]).empty_table().__arrow_c_stream__(requested_schema)
 
         async with (
-            Pool(
-                host=postgres.host,
-                port=postgres.port,
-                dbname='postgres',
-                user='gres_test',
-                password=postgres.password,
-                sslrootcert=postgres.cert,
+            postgres.pool(
                 max_size=1,
                 max_waiters=0,
                 cleanup_timeout=0.1,
@@ -1134,13 +1104,7 @@ def test_idle_expiry_and_maintained_floor(postgres: Postgres, minimum: int) -> N
         app = f'gres-floor-{minimum}'
         async with (
             postgres.connect() as monitor,
-            Pool(
-                host=postgres.host,
-                port=postgres.port,
-                user='gres_test',
-                dbname='postgres',
-                password=postgres.password,
-                sslrootcert=postgres.cert,
+            postgres.pool(
                 application_name=app,
                 min_size=minimum,
                 max_size=3,
@@ -1266,13 +1230,7 @@ def test_pool_executes_in_the_borrowed_scope(postgres: Postgres) -> None:
         )
 
     async def run() -> None:
-        async with Pool(
-            host=postgres.host,
-            port=postgres.port,
-            user='gres_test',
-            dbname='postgres',
-            password=postgres.password,
-            sslrootcert=postgres.cert,
+        async with postgres.pool(
             max_size=1,
         ) as pool:
             await pool.execute('CREATE TABLE pooled_events(n int PRIMARY KEY)')
@@ -1320,13 +1278,7 @@ def test_pool_executes_in_the_borrowed_scope(postgres: Postgres) -> None:
 
 def test_pool_reuses_backend_with_field_limit(postgres: Postgres) -> None:
     async def run() -> None:
-        async with Pool(
-            host=postgres.host,
-            port=postgres.port,
-            user='gres_test',
-            dbname='postgres',
-            password=postgres.password,
-            sslrootcert=postgres.cert,
+        async with postgres.pool(
             max_size=1,
             max_value_bytes=4,
         ) as pool:
@@ -1351,13 +1303,7 @@ def test_pool_reuses_backend_with_field_limit(postgres: Postgres) -> None:
 
 def test_query_spends_one_deadline_across_checkout(postgres: Postgres) -> None:
     async def run() -> None:
-        async with Pool(
-            host=postgres.host,
-            port=postgres.port,
-            user='gres_test',
-            dbname='postgres',
-            password=postgres.password,
-            sslrootcert=postgres.cert,
+        async with postgres.pool(
             max_size=1,
         ) as pool:
             entered = asyncio.Event()

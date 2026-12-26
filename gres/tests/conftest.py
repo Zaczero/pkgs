@@ -6,15 +6,26 @@ import secrets
 import shutil
 import socket
 import subprocess
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
-from contextlib import asynccontextmanager
+import time
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from gres import Connection, Identifier, Pool, Query
+from gres import (
+    Command,
+    Connection,
+    Identifier,
+    Pool,
+    Query,
+    SyncConnection,
+    SyncPool,
+    scalar,
+)
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.metrics import MeterProvider
@@ -83,6 +94,59 @@ class Postgres:
     def pool(self, **settings: Any) -> Pool:
         settings.setdefault('dbname', 'postgres')
         return Pool(
+            host=self.host,
+            port=self.port,
+            user='gres_test',
+            sslrootcert=self.cert,
+            password=self.password,
+            **settings,
+        )
+
+    def sync_connect(self, **settings: Any) -> SyncConnection:
+        settings.setdefault('dbname', 'postgres')
+        return SyncConnection(
+            host=self.host,
+            port=self.port,
+            user='gres_test',
+            sslrootcert=self.cert,
+            password=self.password,
+            **settings,
+        )
+
+    @contextmanager
+    def blocked_query(
+        self, conn: SyncConnection
+    ) -> Generator[Future[Command], None, None]:
+        """Yield only when PostgreSQL confirms the worker owns the session."""
+        pid = conn.backend_pid
+        with (
+            ThreadPoolExecutor(max_workers=1) as worker,
+            self.sync_connect() as observer,
+        ):
+            observer.execute('SELECT pg_advisory_lock($1::bigint)', (pid,))
+            query = worker.submit(
+                conn.execute,
+                'SELECT pg_advisory_xact_lock($1::bigint)',
+                (pid,),
+                timeout=10,
+            )
+            deadline = time.monotonic() + 3
+            while not observer.fetch_one(
+                'SELECT EXISTS (SELECT FROM pg_locks WHERE pid = $1 AND NOT granted)',
+                (pid,),
+                row=scalar(bool),
+            ):
+                if query.done():
+                    query.result()
+                    pytest.fail('query finished before the lock was released')
+                if time.monotonic() >= deadline:
+                    pytest.fail('query did not reach the lock wait')
+                time.sleep(0.01)
+            yield query
+
+    def sync_pool(self, **settings: Any) -> SyncPool:
+        settings.setdefault('dbname', 'postgres')
+        return SyncPool(
             host=self.host,
             port=self.port,
             user='gres_test',
@@ -268,9 +332,6 @@ def _postgres_server(log: Path, *leaf_signature: str) -> Iterator[Postgres]:
                 for k in ('SYSTEMROOT', 'TEMP', 'TMP')
                 if k in os.environ
             })
-        with socket.socket() as reserved:
-            reserved.bind(('127.0.0.1', 0))
-            port = reserved.getsockname()[1]
         cert = Path(directory) / 'server.crt'
         key = Path(directory) / 'server.key'
         root = Path(directory) / 'ca.crt'
@@ -373,6 +434,9 @@ def _postgres_server(log: Path, *leaf_signature: str) -> Iterator[Postgres]:
         def quote(path: Path) -> str:
             return "'" + path.as_posix().replace("'", "''") + "'"
 
+        with socket.socket() as reserved:
+            reserved.bind(('127.0.0.1', 0))
+            port = reserved.getsockname()[1]
         with (data / 'postgresql.conf').open('a') as config:
             config.write(
                 f"\nlisten_addresses='127.0.0.1'\nport={port}\nssl=on\nssl_cert_file={quote(cert)}\nssl_key_file={quote(key)}\nssl_ca_file={quote(root)}\n"
@@ -384,19 +448,23 @@ def _postgres_server(log: Path, *leaf_signature: str) -> Iterator[Postgres]:
                 )
             if os.name != 'nt':
                 config.write(f'unix_socket_directories={quote(Path(directory))}\n')
-        subprocess.run(
-            [pg_ctl, '-D', data, '-l', str(log), '-w', '-t', '15', 'start'],
-            env=env,
-            check=True,
-        )
+        started = False
         try:
-            yield Postgres(directory, port, root, password, log)
-        finally:
             subprocess.run(
-                [pg_ctl, '-D', data, '-w', '-t', '15', '-m', 'immediate', 'stop'],
+                [pg_ctl, '-D', data, '-l', str(log), '-w', '-t', '15', 'start'],
                 env=env,
                 check=True,
             )
+            started = True
+            yield Postgres(directory, port, root, password, log)
+        finally:
+            # pg_ctl can time out while the postmaster is still starting.
+            if started or (data / 'postmaster.pid').exists():
+                subprocess.run(
+                    [pg_ctl, '-D', data, '-w', '-t', '15', '-m', 'immediate', 'stop'],
+                    env=env,
+                    check=True,
+                )
 
 
 @pytest.fixture(scope='module')
@@ -442,19 +510,23 @@ def standby_port(
         reserved.bind(('127.0.0.1', 0))
         port = reserved.getsockname()[1]
     ctl = ['pg_ctl', '-D', str(data), '-w', '-t', '15']
-    subprocess.run(
-        [
-            *ctl,
-            '-l',
-            str(directory / 'standby.log'),
-            '-o',
-            f'-F -p {port}',
-            'start',
-        ],
-        check=True,
-        timeout=20,
-    )
+    started = False
     try:
+        subprocess.run(
+            [
+                *ctl,
+                '-l',
+                str(directory / 'standby.log'),
+                '-o',
+                f'-F -p {port}',
+                'start',
+            ],
+            check=True,
+            timeout=20,
+        )
+        started = True
         yield port
     finally:
-        subprocess.run([*ctl, '-m', 'immediate', 'stop'], check=True, timeout=20)
+        if started or (data / 'postmaster.pid').exists():
+            subprocess.run([*ctl, '-m', 'immediate', 'stop'], check=True, timeout=20)
+        shutil.rmtree(data)

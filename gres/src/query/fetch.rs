@@ -160,7 +160,7 @@ impl Params {
     }
     /// Whether the worker can bind these values for `desc` without the caller: every result
     /// column decodes natively and each value suits its parameter's codec.
-    pub(crate) fn executes(&self, desc: &Description) -> bool {
+    fn executes(&self, desc: &Description) -> bool {
         desc.outputs.is_ok()
             && match self {
                 Self::Converted(signature, _) => {

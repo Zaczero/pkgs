@@ -225,8 +225,9 @@ impl Deferred {
                         super::quoted(py, &mut out, &text)?;
                     },
                     Some(codec) if codec.json_document() => {
-                        let text = crate::json::document(value)?;
-                        super::quoted(py, &mut out, &text)?;
+                        crate::json::with_document(value, |text| {
+                            super::quoted(py, &mut out, &text)
+                        })??;
                     },
                     Some(Codec::Mac(kind)) => {
                         let bytes = crate::bytea::snapshot(value)?;

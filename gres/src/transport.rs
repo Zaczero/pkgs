@@ -15,6 +15,8 @@ use x509_cert::der::{self, Decode as _, Reader as _, TagMode, TagNumber};
 use x509_cert::spki::AlgorithmIdentifierRef;
 
 pub(crate) mod bounded;
+#[cfg(unix)]
+pub(crate) mod direct;
 mod tcp;
 pub(crate) use tcp::TcpOptions;
 
@@ -22,8 +24,47 @@ use crate::failure::Failure;
 use crate::tls::{Selection, Tls};
 use crate::wire::packet;
 
-pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> Transport for T {}
+pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin + Send + Sync {
+    /// Detach the underlying socket from Tokio into a non-blocking direct transport.
+    #[cfg(unix)]
+    fn into_direct(self: Box<Self>) -> std::io::Result<(Box<dyn Transport>, direct::DirectHandle)> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "transport does not support direct I/O",
+        ))
+    }
+}
+
+#[cfg(unix)]
+impl Transport for UnixStream {
+    fn into_direct(self: Box<Self>) -> std::io::Result<(Box<dyn Transport>, direct::DirectHandle)> {
+        let (direct, handle) = direct::DirectTransport::from_unix((*self).into_std()?)?;
+        Ok((Box::new(direct), handle))
+    }
+}
+
+impl Transport for TcpStream {
+    #[cfg(unix)]
+    fn into_direct(self: Box<Self>) -> std::io::Result<(Box<dyn Transport>, direct::DirectHandle)> {
+        let (direct, handle) = direct::DirectTransport::from_tcp((*self).into_std()?)?;
+        Ok((Box::new(direct), handle))
+    }
+}
+
+impl Transport for tokio_rustls::client::TlsStream<TcpStream> {
+    #[cfg(unix)]
+    fn into_direct(self: Box<Self>) -> std::io::Result<(Box<dyn Transport>, direct::DirectHandle)> {
+        let (tcp, conn) = (*self).into_inner();
+        let (direct, handle) = direct::DirectTransport::from_tls(tcp.into_std()?, conn)?;
+        Ok((Box::new(direct), handle))
+    }
+}
+
+impl Transport for bounded::Bounded {}
+impl Transport for tokio::io::Empty {}
+
+#[cfg(test)]
+impl Transport for tokio::io::DuplexStream {}
 
 /// A single connectable address, paired with the original identity used by TLS.
 #[derive(Clone)]

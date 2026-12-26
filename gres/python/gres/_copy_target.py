@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING
 
 from gres._catalog import describe_types, spatial_types
 from gres._copy_spatial import SpatialDestination
-from gres._deadline import InheritType, duration
+from gres._deadline import InheritType, duration, sync_remaining
 from gres._identifier import Identifier
 from gres._lib import CopyTarget
+from gres._sync_bridge import as_backend, run_sync
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Generator
 
     from gres._executor import _SessionExecutor
     from gres._lib import Entry, SessionHandle
+    from gres._sync_executor import _SyncSessionExecutor
 
 HEADER = b'PGCOPY\n\xff\r\n\x00' + bytes(8)
 END = b'\xff\xff'
@@ -81,3 +83,46 @@ async def destination(
         needed = sorted(set(oids)) if qualified_values else desc.unknown
         catalog = await describe_types(backend, needed) if needed else {}
         yield owner, backend, Destination(name, columns, target, oids, catalog)
+
+
+@contextmanager
+def destination_sync(
+    actor: _SyncSessionExecutor,
+    table: str | Identifier,
+    columns: tuple[str, ...],
+    timeout: float | InheritType | None,
+    *,
+    qualified_values: bool = False,
+) -> Generator[
+    tuple[_SyncSessionExecutor, SessionHandle, Destination, float | None], None, None
+]:
+    name = table if isinstance(table, Identifier) else Identifier(table)
+    target = CopyTarget(name.parts, columns)
+    db = actor._connection
+    db._check_process()
+    budget = (
+        db._operation_timeout
+        if isinstance(timeout, InheritType)
+        else duration(timeout, 'timeout')
+    )
+    from gres._sync_transaction import implicit_sync_transaction
+
+    with (
+        implicit_sync_transaction(actor, budget) as owner,
+        db._use(owner, timeout) as (_, backend, expires),
+    ):
+        desc = backend.describe_sync(
+            target.describe_sql,
+            False,
+            False,
+            auto=False,
+            timeout=sync_remaining(expires),
+        )
+        oids = desc.params
+        needed = sorted(set(oids)) if qualified_values else desc.unknown
+        catalog = (
+            run_sync(describe_types(as_backend(backend, expires), needed))
+            if needed
+            else {}
+        )
+        yield owner, backend, Destination(name, columns, target, oids, catalog), expires

@@ -21,10 +21,7 @@ fn attribute<'a>(input: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
     rest.strip_prefix(quote)?.split_once(quote)
 }
 fn declaration(value: &str) -> Option<(&[u8], &[u8])> {
-    let head = value
-        .strip_prefix('\u{feff}')
-        .unwrap_or(value)
-        .strip_prefix("<?xml")?;
+    let head = value.trim_prefix('\u{feff}').strip_prefix("<?xml")?;
     let (_, after_version) = attribute(head, "version")?;
     let (enc, tail) = attribute(after_version, "encoding")?;
     if enc.eq_ignore_ascii_case("UTF-8") {
@@ -53,4 +50,18 @@ fn declaration(value: &str) -> Option<(&[u8], &[u8])> {
         .split_at(value.len().wrapping_sub(after_version.len()))
         .0;
     Some((prefix, tail.as_bytes()))
+}
+
+#[test]
+fn xml_encoding_removal_recognizes_only_one_bom() {
+    let doc = "\u{feff}<?xml version=\"1.0\" encoding=\"latin1\"?><p/>";
+    assert_eq!(
+        utf8_parts(doc),
+        (
+            "\u{feff}<?xml version=\"1.0\"".as_bytes(),
+            b"?><p/>".as_slice()
+        )
+    );
+    let repeated = format!("\u{feff}{doc}");
+    assert_eq!(utf8_parts(&repeated), (b"".as_slice(), repeated.as_bytes()));
 }

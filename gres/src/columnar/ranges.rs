@@ -9,7 +9,7 @@ use arrow_schema::{DataType, Field, FieldRef, Fields};
 use super::Column;
 use super::records::Node;
 use crate::failure::Failure;
-use crate::range::{Bounds, EMPTY, LOWER_INC, UPPER_INC, text};
+use crate::range::{Bounds, RangeFlags, text};
 use crate::rows::Fields as WireFields;
 
 pub(super) fn fields(child: &Node, modifier: i32, exact: bool) -> Fields {
@@ -56,7 +56,7 @@ impl RangeColumn {
             None => {
                 self.lower.append(None)?;
                 self.upper.append(None)?;
-                0
+                RangeFlags::default()
             },
             Some(data) if self.binary => {
                 let b = Bounds::read(data)?;
@@ -66,7 +66,7 @@ impl RangeColumn {
             },
             Some(data) => {
                 let (flags, mut reader) = text::bounds(data)?;
-                if flags == EMPTY {
+                if flags.is_empty() {
                     self.lower.append(None)?;
                     self.upper.append(None)?;
                 } else {
@@ -78,9 +78,9 @@ impl RangeColumn {
             },
         };
         self.valid.append(value.is_some());
-        self.empty.append_value(flags == EMPTY);
-        self.li.append_value(flags & LOWER_INC != 0);
-        self.ui.append_value(flags & UPPER_INC != 0);
+        self.empty.append_value(flags.is_empty());
+        self.li.append_value(flags.lower_inclusive());
+        self.ui.append_value(flags.upper_inclusive());
         Ok(())
     }
     pub(super) fn finish(&mut self) -> ArrayRef {

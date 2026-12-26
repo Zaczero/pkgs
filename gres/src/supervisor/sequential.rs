@@ -145,7 +145,11 @@ impl Driver {
                 if let Some(f) = self.interrupted.take() {
                     f();
                 }
-                let mut s = self.driver.state.lock().expect("session scheduler");
+                let mut s = self
+                    .driver
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let w = s.caller.take();
                 if s.notified {
                     self.driver.transfer(s);

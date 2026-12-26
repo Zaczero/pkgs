@@ -31,6 +31,9 @@ pub(crate) struct TransactionControl {
     receipt: AtomicU8,
 }
 
+const PENDING_COMMIT_OR_RELEASE: u8 = 1;
+const PENDING_ROLLBACK: u8 = 2;
+
 #[pymethods]
 impl TransactionControl {
     #[new]
@@ -110,6 +113,13 @@ impl TransactionControl {
     pub(crate) fn flushed(&self) -> bool {
         self.receipt.load(Ordering::Acquire) != 0
     }
+    /// Only COMMIT and RELEASE can spend a new cleanup allowance on a late
+    /// receipt. ROLLBACK (including an aborted savepoint's implicit ROLLBACK
+    /// TO) is already cleanup. A definitive tag needs no further waiting.
+    #[cfg(unix)]
+    pub(crate) fn awaiting_commit_or_release(&self) -> bool {
+        self.receipt.load(Ordering::Acquire) == PENDING_COMMIT_OR_RELEASE
+    }
     pub(crate) fn report(&self, counters: &crate::metrics::Counters) {
         use crate::metrics::Event;
         if !self.nested() && self.flushed() {
@@ -147,7 +157,12 @@ impl TransactionControl {
         wire.admit_target().map_err(|e| (e, false))?;
         wire.send(command.query()).await.map_err(|e| (e, true))?;
         if command.finishes() {
-            self.receipt.store(1, Ordering::Release);
+            let pending = if matches!(command, Command::Commit | Command::Release) {
+                PENDING_COMMIT_OR_RELEASE
+            } else {
+                PENDING_ROLLBACK
+            };
+            self.receipt.store(pending, Ordering::Release);
         }
         self.receive(wire, command).await.map_err(|e| (e, true))?;
         // A successful finish guarantees the requested effect. Only classify

@@ -2,7 +2,7 @@
 pub(crate) mod text;
 use bytes::{BufMut as _, BytesMut};
 use pyo3::class::gc::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{PyAttributeError, PyKeyError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple, PyType};
@@ -340,18 +340,14 @@ impl Attribute {
                 }
             })?
         } else {
-            value.getattr(key).map_err(|e| {
-                if e.is_instance_of::<PyAttributeError>(py) {
-                    self.label(
-                        py,
-                        Failure::Encoding(
-                            "expected a named attribute, or a mapping with the field as a key",
-                        )
-                        .python(false, false),
+            value.getattr_opt(key)?.ok_or_else(|| {
+                self.label(
+                    py,
+                    Failure::Encoding(
+                        "expected a named attribute, or a mapping with the field as a key",
                     )
-                } else {
-                    e
-                }
+                    .python(false, false),
+                )
             })?
         };
         if let Some(adapt) = &self.adapt

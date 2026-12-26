@@ -15,6 +15,8 @@ description: Stream PostgreSQL query results, read Apache Arrow record batches f
 
 See [Arrow column types](types.md#arrow-column-types) for the PostgreSQL-to-Arrow mapping, or [copy a query between connections](#copy-a-query-between-connections) to compare all three streaming paths.
 
+Examples use the async API. With [`SyncConnection` or `SyncPool`](connections.md#synchronous-api), use `with` and `for` without `async`, omit `await`, and pass synchronous iterables to `COPY`.
+
 ## Stream query results
 
 Use an open connection `db` to a database with `station(id int, name text)`:
@@ -72,6 +74,8 @@ Arrow consumers:
 
 For a round trip to PostgreSQL, keep the original batches with their PostgreSQL and GeoArrow field metadata.
 
+With a synchronous connection, you can pass the [`SyncArrowStream`][gres.SyncArrowStream] directly to Polars, PyArrow, DuckDB, or `arro3.core.RecordBatchReader.from_arrow(stream)`. They can pull batches through the Arrow C stream interface without copying the buffers. Consume the stream inside the `with` block.
+
 ## Import Python rows with binary COPY
 
 Use the same `reading` table and open connection `db`:
@@ -124,7 +128,7 @@ assert done.row_count == table.num_rows
 
 The destination session is busy from schema discovery through transfer. If the source needs to run SQL, use a separate connection. Gres buffers one source batch at a time; keep batch buffers immutable until the next batch is requested or transfer ends.
 
-Synchronous iterables run on a worker thread (use an async iterable if production requires the event loop). Cancellation cannot interrupt a running synchronous callback. During schema discovery, the worker releases the source when that callback returns, independently of the connection. During transfer, `aclose()` waits up to `cleanup_timeout` for the callback to exit.
+With the async API, synchronous iterables run on a worker thread (use an async iterable if production requires the event loop). Cancellation cannot interrupt a running synchronous callback. During schema discovery, the worker releases the source when that callback returns, independently of the connection. During transfer, `aclose()` waits up to `cleanup_timeout` for the callback to exit.
 
 ## Copy a query between connections
 

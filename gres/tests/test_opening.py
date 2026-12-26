@@ -66,6 +66,12 @@ def test_tcp_options_reach_client_socket(postgres: Postgres) -> None:
                 )
         raise AssertionError('could not identify the connected client socket')
 
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as fresh:
+        system_idle, system_interval = (
+            fresh.getsockopt(socket.IPPROTO_TCP, opt)
+            for opt in (socket.TCP_KEEPIDLE, socket.TCP_KEEPINTVL)
+        )
+
     async def run() -> None:
         from gres import Pool
 
@@ -97,6 +103,19 @@ def test_tcp_options_reach_client_socket(postgres: Postgres) -> None:
                 )[0]
                 == 0
             )
+        # Zero selects the system default for each option independently.
+        async with Connection(
+            'keepalives_idle=0 keepalives_interval=0 keepalives_count=3 tcp_user_timeout=0',
+            host='127.0.0.1',
+            port=postgres.port,
+            user='gres_test',
+            dbname='postgres',
+            sslmode='disable',
+            password=postgres.password,
+        ) as db:
+            assert options(
+                await db.fetch_one('SELECT inet_client_port()', row=scalar(int))
+            ) == (1, system_idle, system_interval, 3, 0)
 
     asyncio.run(run())
 
@@ -695,7 +714,8 @@ def test_password_file(
     async def run() -> None:
         prefix = f'localhost:{postgres.port}:postgres:gres_test:'
         path.write_text(
-            f'# ignored\n127.0.0.1:*:*:*:wrong\n{prefix}{postgres.password}\n*:*:*:*:wrong\n'
+            f'# ignored\n127.0.0.1:*:*:*:wrong\n{prefix}{postgres.password}\r\n*:*:*:*:wrong\n',
+            newline='',
         )
         path.chmod(0o600)
         async with connect() as db:

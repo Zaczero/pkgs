@@ -1639,3 +1639,242 @@ def test_spatial_parameter_migration_hint(
             )
 
     asyncio.run(run())
+
+
+def test_arrow_list_geoarrow_override_for_spatial_arrays(postgres: Postgres) -> None:
+    gm = pytest.importorskip('gometry')
+    from typing import LiteralString
+
+    from arro3.core import DataType, Field, RecordBatch, Table
+
+    wkb_geom = Field(
+        'item',
+        DataType.large_binary(),
+        metadata={
+            'ARROW:extension:name': 'geoarrow.wkb',
+            'ARROW:extension:metadata': '{"crs":"EPSG:4326"}',
+        },
+    )
+    wkb_geog = Field(
+        'item',
+        DataType.large_binary(),
+        metadata={
+            'ARROW:extension:name': 'geoarrow.wkb',
+            'ARROW:extension:metadata': '{"edges":"spherical","crs":"EPSG:4326"}',
+        },
+    )
+    point_geom = Field(
+        'item',
+        DataType.struct([
+            Field('x', DataType.float64()),
+            Field('y', DataType.float64()),
+        ]),
+        metadata={
+            'ARROW:extension:name': 'geoarrow.point',
+            'ARROW:extension:metadata': '{"crs":"EPSG:4326"}',
+        },
+    )
+    point_geog = Field(
+        'item',
+        DataType.struct([
+            Field('x', DataType.float64()),
+            Field('y', DataType.float64()),
+        ]),
+        metadata={
+            'ARROW:extension:name': 'geoarrow.point',
+            'ARROW:extension:metadata': '{"edges":"spherical","crs":"EPSG:4326"}',
+        },
+    )
+    expected_wkb = struct.pack('<BIdd', 1, 1, 1.0, 2.0)
+    expected_wkb2 = struct.pack('<BIdd', 1, 1, 3.0, 4.0)
+    geom_sql = (
+        'SELECT pts FROM (VALUES '
+        '(1, ARRAY[ST_Point(1,2,4326), NULL::geometry(Point,4326), ST_Point(3,4,4326)]::geometry(Point,4326)[]), '
+        '(2, ARRAY[]::geometry(Point,4326)[]), '
+        '(3, NULL::geometry(Point,4326)[]) '
+        ') AS v(i, pts) ORDER BY i'
+    )
+    geog_sql = (
+        'SELECT pts FROM (VALUES '
+        '(1, ARRAY[ST_Point(1,2,4326)::geography, NULL::geography(Point,4326), ST_Point(3,4,4326)::geography]::geography(Point,4326)[]), '
+        '(2, ARRAY[]::geography(Point,4326)[]), '
+        '(3, NULL::geography(Point,4326)[]) '
+        ') AS v(i, pts) ORDER BY i'
+    )
+    grid_sql = (
+        'SELECT ARRAY[ARRAY[ST_Point(1,2,4326), NULL::geometry(Point,4326)], '
+        'ARRAY[ST_Point(3,4,4326), ST_Point(5,6,4326)]]::geometry(Point,4326)[] AS pts'
+    )
+    expected_wkb_rows = [[expected_wkb, None, expected_wkb2], [], None]
+    expected_point_rows = [
+        [{'x': 1.0, 'y': 2.0}, None, {'x': 3.0, 'y': 4.0}],
+        [],
+        None,
+    ]
+    expected_grid_rows = [
+        [
+            [{'x': 1.0, 'y': 2.0}, None],
+            [{'x': 3.0, 'y': 4.0}, {'x': 5.0, 'y': 6.0}],
+        ]
+    ]
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute(
+                'CREATE SCHEMA IF NOT EXISTS spatial; CREATE EXTENSION IF NOT EXISTS postgis SCHEMA spatial; SET search_path=pg_catalog,spatial'
+            )
+            cases: tuple[tuple[LiteralString, Field, Field], ...] = (
+                (geom_sql, wkb_geom, point_geom),
+                (geog_sql, wkb_geog, point_geog),
+            )
+            for sql, wkb_item, pt_item in cases:
+                wkb_field = Field('pts', DataType.list(wkb_item))
+                pt_field = Field('pts', DataType.list(pt_item))
+                table = await db.fetch_arrow(sql, schema={'pts': wkb_field})
+                assert table.schema.field(0).equals(wkb_field)
+                assert table.column(0).to_pylist() == expected_wkb_rows
+                async with db.stream_arrow(
+                    sql, schema={'pts': pt_field}, fetch_size=2
+                ) as stream:
+                    assert stream.schema.field(0).equals(pt_field)
+                    batches = [batch async for batch in stream]
+                assert (
+                    Table.from_batches(batches).column(0).to_pylist()
+                    == expected_point_rows
+                )
+                # Empty-only batch exercises 0-length GeoArrow leaf export.
+                empty_sql = (
+                    'SELECT ARRAY[]::geometry(Point,4326)[] AS pts'
+                    if sql is geom_sql
+                    else 'SELECT ARRAY[]::geography(Point,4326)[] AS pts'
+                )
+                empty_tbl = await db.fetch_arrow(empty_sql, schema={'pts': pt_field})
+                assert empty_tbl.column(0).to_pylist() == [[]]
+            # Nested 2D List<List<geoarrow.point>> override on a 2D PostgreSQL array.
+            grid_field = Field('pts', DataType.list(DataType.list(point_geom)))
+            grid = await db.fetch_arrow(grid_sql, schema={'pts': grid_field})
+            assert grid.schema.field(0).equals(grid_field)
+            assert grid.column(0).to_pylist() == expected_grid_rows
+            # Non-PostGIS array must still be rejected.
+            with pytest.raises(
+                errors.UnsupportedTypeError, match='requires a PostGIS source'
+            ):
+                await db.fetch_arrow(
+                    'SELECT ARRAY[1, 2] AS pts',
+                    schema={'pts': Field('pts', DataType.list(wkb_geom))},
+                )
+            # Round-trip a flat List<geoarrow.point> batch back through copy_from_arrow.
+            await db.execute('CREATE TEMP TABLE geom_lists(pts geometry(Point,4326)[])')
+            pt_table = await db.fetch_arrow(
+                geom_sql, schema={'pts': Field('pts', DataType.list(point_geom))}
+            )
+            await db.copy_from_arrow('geom_lists', pt_table, columns=['pts'])
+            assert await db.fetch_all(
+                'SELECT array_length(pts, 1), ST_AsEWKT(pts[1]), pts[2] IS NULL FROM geom_lists',
+                row=tuple,
+            ) == [
+                (3, 'SRID=4326;POINT(1 2)', True),
+                (None, None, True),
+                (None, None, True),
+            ]
+
+    asyncio.run(run())
+
+    with postgres.sync_connect() as db:
+        db.execute('SET search_path=pg_catalog,spatial')
+        sync_cases: tuple[tuple[LiteralString, Field, Field], ...] = (
+            (geom_sql, wkb_geom, point_geom),
+            (geog_sql, wkb_geog, point_geog),
+        )
+        for sql, wkb_item, pt_item in sync_cases:
+            wkb_field = Field('pts', DataType.list(wkb_item))
+            pt_field = Field('pts', DataType.list(pt_item))
+            table = db.fetch_arrow(sql, schema={'pts': wkb_field})
+            assert table.column(0).to_pylist() == expected_wkb_rows
+            with db.stream_arrow(sql, schema={'pts': pt_field}, fetch_size=2) as stream:
+                batches: list[RecordBatch] = list(stream)
+            assert (
+                Table.from_batches(batches).column(0).to_pylist() == expected_point_rows
+            )
+    assert gm is not None
+
+
+def test_spatial_plan_caches_lazy_crs_definitions() -> None:
+    gm = pytest.importorskip('gometry')
+    from gres._postgis import SpatialPlan
+
+    # More than 4 rows selects the bulk snapshot path storing 'EPSG:<code>' strings.
+    rows: list[tuple[str, str, str, str, str]] = [
+        ('4326', 'EPSG', '4326', '', ''),
+        ('3857', 'EPSG', '3857', '', ''),
+        ('4269', 'EPSG', '4269', '', ''),
+        ('32631', 'EPSG', '32631', '', ''),
+        ('32632', 'EPSG', '32632', '', ''),
+    ]
+    plan = SpatialPlan.from_snapshot(rows)
+    assert isinstance(plan.definitions[4326], str)
+    first = plan[4326]
+    assert isinstance(first, gm.CRS)
+    assert plan.definitions[4326] is first
+    assert plan[4326] is first
+    # Invalid string definition still raises CRSError and is not cached.
+    plan.definitions[999999] = 'NOT_A_VALID_CRS_DEFINITION'
+    with pytest.raises(gm.CRSError):
+        _ = plan[999999]
+    assert isinstance(plan.definitions[999999], str)
+
+
+def test_autocommit_spatial_ref_sys_insert_refreshes_explicit_srid(
+    postgres: Postgres,
+) -> None:
+    gm = pytest.importorskip('gometry')
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute(
+                'CREATE SCHEMA IF NOT EXISTS spatial; CREATE EXTENSION IF NOT EXISTS postgis SCHEMA spatial; '
+                'SET search_path=pg_catalog,spatial; '
+                'CREATE TEMP TABLE custom_srid_pts(g geometry(Point,900012))'
+            )
+            # Populate the session's complete spatial_ref_sys snapshot before any DML.
+            warm = await db.fetch_one(
+                'SELECT ST_Point(1,2,4326)', row=scalar(gm.Geometry)
+            )
+            assert warm.crs == gm.CRS(4326)
+            try:
+                # Autocommit INSERT into spatial_ref_sys clears transaction_writes at ReadyForQuery('I').
+                await db.execute(
+                    'INSERT INTO spatial_ref_sys '
+                    'SELECT 900012, auth_name, auth_srid, srtext, proj4text '
+                    'FROM spatial_ref_sys WHERE srid = 4326 '
+                    'ON CONFLICT (srid) DO NOTHING'
+                )
+                # Explicit SRID via SpatialParameter refreshes the missing SRID without invalidate_types().
+                bound = await db.fetch_one(
+                    'SELECT ST_SRID($1::geometry)',
+                    (SpatialParameter(gm.Point(1, 2, space=gm.Space(crs=4326)), 900012),),
+                    row=scalar(int),
+                )
+                assert bound == 900012
+                # Typmod-fixed column with the newly inserted SRID also refreshes without DDL or invalidate_types().
+                await db.execute(
+                    'INSERT INTO custom_srid_pts VALUES (ST_Point(3,4,900012))'
+                )
+                loaded = await db.fetch_one(
+                    'SELECT g FROM custom_srid_pts', row=scalar(gm.Geometry)
+                )
+                assert loaded.crs == gm.CRS(4326)
+            finally:
+                await db.execute('DELETE FROM spatial_ref_sys WHERE srid = 900012')
+
+    asyncio.run(run())
+
+
+def test_copy_from_arrow_invalid_batch_element_error(postgres: Postgres) -> None:
+    async def run() -> None:
+        async with postgres.connect() as db:
+            await db.execute('CREATE TEMP TABLE bad_items(i int)')
+            with pytest.raises(TypeError, match=r'RecordBatch.*__arrow_c_array__'):
+                await db.copy_from_arrow('bad_items', [123], columns=['i'])  # pyright: ignore[reportArgumentType]
+
+    asyncio.run(run())

@@ -16,6 +16,7 @@ from gres import (
     Json,
     PgValue,
     Query,
+    SyncConnection,
     Transaction,
     errors,
     scalar,
@@ -458,7 +459,8 @@ def test_materialized_json_batch_keeps_callbacks_on_caller_after_receipt(
     asyncio.run(run())
 
 
-def test_batch_dispatch_during_timeout_recovery(postgres: Postgres) -> None:
+@pytest.mark.parametrize('sync', [False, True], ids=['async', 'sync'])
+def test_batch_dispatch_during_timeout_recovery(postgres: Postgres, sync: bool) -> None:
     async def run() -> None:
         descriptions = 0
         inserted = False
@@ -476,22 +478,55 @@ def test_batch_dispatch_during_timeout_recovery(postgres: Postgres) -> None:
                 inserted = True
             return True, True
 
+        stmt = Query(
+            'INSERT INTO seen VALUES ($n + ($offset)[1])',
+            {'offset': SqlLiteral([10], type='int4[]')},
+        )
+
+        def check_timeout(error: errors.TimeoutError) -> None:
+            assert inserted
+            assert error.dispatch_state == 'possibly_sent'
+            assert error.transaction_aborted is True
+            assert error.connection_invalidated is False
+
+        def sync_batch(port: int) -> None:
+            with SyncConnection(
+                host='127.0.0.1',
+                port=port,
+                sslmode='disable',
+                user='gres_test',
+                dbname='postgres',
+                password=postgres.password,
+            ) as db:
+                db.execute('CREATE TEMP TABLE seen(n int)')
+                tx = db.transaction()
+
+                def incomplete() -> None:
+                    with tx:
+                        with pytest.raises(errors.TimeoutError) as failure:
+                            tx.execute_many(stmt, [{'n': 1}, {'n': 2}], timeout=0.25)
+                        check_timeout(failure.value)
+
+                with pytest.raises(errors.TransactionLostError) as lost:
+                    incomplete()
+                assert isinstance(lost.value.__cause__, errors.TimeoutError)
+                assert tx.outcome == 'rolled_back'
+                assert db.fetch_all('SELECT n FROM seen') == []
+
+        if sync:
+            async with postgres.intercept_port(forward) as port:
+                await asyncio.to_thread(sync_batch, port)
+            return
+
         async with postgres.intercept(forward) as db:
             await db.execute('CREATE TEMP TABLE seen(n int)')
-            stmt = Query(
-                'INSERT INTO seen VALUES ($n + ($offset)[1])',
-                {'offset': SqlLiteral([10], type='int4[]')},
-            )
             tx = db.transaction()
 
             async def incomplete() -> None:
                 async with tx:
                     with pytest.raises(errors.TimeoutError) as failure:
                         await tx.execute_many(stmt, [{'n': 1}, {'n': 2}], timeout=0.25)
-                    assert inserted
-                    assert failure.value.dispatch_state == 'possibly_sent'
-                    assert failure.value.transaction_aborted is True
-                    assert failure.value.connection_invalidated is False
+                    check_timeout(failure.value)
 
             with pytest.raises(errors.TransactionLostError) as lost:
                 await incomplete()
@@ -775,6 +810,7 @@ def test_lost_commit_sync(
                         if isinstance(failure.value, errors.TimeoutError):
                             assert failure.value.transaction_aborted is None
                             assert failure.value.transaction_outcome == 'unknown'
+                            assert not failure.value.database_unavailable
                         assert tx.outcome == 'unknown'
                     finally:
                         deliver.set()
@@ -790,6 +826,7 @@ def test_lost_commit_sync(
                     ) as lost:
                         await task
                     assert lost.value.transaction_outcome == tx.outcome
+                    assert lost.value.database_unavailable
                 assert tx.outcome == ('unknown' if cut == 'before_tag' else 'committed')
             assert (
                 await observer.fetch_one(
@@ -1098,12 +1135,13 @@ def test_operation_timeout_is_not_transaction_lifetime(postgres: Postgres) -> No
         asyncio.run(run())
 
 
-@pytest.mark.parametrize('copy_failure', [True, False])
+@pytest.mark.parametrize('failure', ['producer', 'encoding', 'rollback'])
 def test_primary_error_survives_scope_expiry_during_cleanup(
-    postgres: Postgres, copy_failure: bool
+    postgres: Postgres, failure: str
 ) -> None:
     async def run() -> None:
         delayed = asyncio.Event()
+        copy_failure = failure != 'rollback'
 
         async def forward(tag: bytes, body: bytes) -> tuple[bool, bool]:
             if (copy_failure and tag == b'E' and b'57014' in body) or (
@@ -1121,7 +1159,13 @@ def test_primary_error_survives_scope_expiry_during_cleanup(
 
             async def fail() -> None:
                 async with tx:
-                    if copy_failure:
+                    if failure == 'encoding':
+                        invalid = memoryview(b'2\n')
+                        invalid.release()
+                        await tx.copy_in(
+                            'COPY observations FROM STDIN', [b'1\n', invalid]
+                        )
+                    elif failure == 'producer':
 
                         def chunks() -> Iterator[bytes]:
                             yield b'1\n'
@@ -1133,9 +1177,16 @@ def test_primary_error_survives_scope_expiry_during_cleanup(
                     else:
                         raise marker
 
-            with pytest.raises(RuntimeError) as caught:
-                await fail()
-            assert caught.value is marker and delayed.is_set()
+            if failure == 'encoding':
+                with pytest.raises(errors.EncodingError) as primary:
+                    await fail()
+                assert primary.value.connection_invalidated
+                assert primary.value.dispatch_state == 'possibly_sent'
+            else:
+                with pytest.raises(RuntimeError) as caught:
+                    await fail()
+                assert caught.value is marker
+            assert delayed.is_set()
             assert tx.outcome == ('unknown' if copy_failure else 'rolled_back')
 
     asyncio.run(run())

@@ -308,7 +308,7 @@ impl Clock {
             parts
                 .next()
                 .and_then(decimal)
-                .and_then(|n| u8::try_from(n).ok())
+                .and_then(u32::checked_cast::<u8>)
                 .ok_or_else(bad)
         };
         let (h, m, s) = (next()?, next()?, next()?);

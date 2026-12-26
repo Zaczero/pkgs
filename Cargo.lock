@@ -1068,13 +1068,14 @@ dependencies = [
 
 [[package]]
 name = "gres"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-schema",
  "bytes",
  "half",
+ "parking_lot 0.13.0",
  "pkcs8",
  "postgres-protocol",
  "pyo3",

@@ -12,10 +12,10 @@ from collections.abc import (
     Iterable,
     Iterator,
 )
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError as WorkerCancelledError
+from concurrent.futures import InvalidStateError, ThreadPoolExecutor
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import copy_context
-from functools import partial
 from typing import TYPE_CHECKING, ParamSpec, TypeVar, cast
 
 from gres import errors
@@ -72,7 +72,13 @@ async def _resume(first: object, rest: AsyncIterator[object]) -> AsyncGenerator[
         yield first
     finally:
         del first
-    async for batch in rest:
+    # Schema inference already acquired this iterator. Calling __aiter__ again
+    # can restart the source and duplicate the first batch.
+    while True:
+        try:
+            batch = await anext(rest)
+        except StopAsyncIteration:
+            return
         try:
             yield batch
         finally:
@@ -83,11 +89,15 @@ def _record(batch: object) -> RecordBatch:
     from arro3.core import RecordBatch
 
     try:
-        return (
-            batch
-            if isinstance(batch, RecordBatch)
-            else RecordBatch.from_arrow(cast('ArrowArrayExportable', batch))
-        )
+        if isinstance(batch, RecordBatch):
+            return batch
+        if not hasattr(batch, '__arrow_c_array__'):
+            raise TypeError(
+                'expected an Arrow RecordBatch (or object with __arrow_c_array__), '
+                f'got {type(batch).__name__}; pass a RecordBatch, Table, C stream, '
+                'or iterable of RecordBatch'
+            )
+        return RecordBatch.from_arrow(cast('ArrowArrayExportable', batch))
     finally:
         # A foreign export error can outlive the worker through its traceback.
         del batch
@@ -200,7 +210,13 @@ class _Producer:
             if not self.closed:
                 yield from encoder.parts(self.source)
         else:
-            for record in self.records:
+            # Continue the iterator acquired by open(), including after infer().
+            # Keep the iterator on the producer, not in a retained traceback.
+            while True:
+                try:
+                    record = next(self.records)
+                except StopIteration:
+                    return
                 if self.closed:  # get_next may have completed after cancellation.
                     return
                 try:
@@ -221,6 +237,10 @@ class _Producer:
         self.source = None
 
 
+class _ProducerError(Exception):
+    """Keep a callback's exception distinct from cancellation of its asyncio waiter."""
+
+
 class ProducerLease:
     """Serialize foreign callbacks and expose their actual release to connection shutdown."""
 
@@ -238,9 +258,25 @@ class ProducerLease:
     ) -> _T:
         if self._release is not None:
             raise errors.InterfaceError('Arrow producer is closing')
-        return await self._loop.run_in_executor(
-            self._worker, self._context.run, partial(fn, *args, **kwargs)
-        )
+
+        def invoke() -> _T:
+            try:
+                return self._context.run(fn, *args, **kwargs)
+            except (
+                WorkerCancelledError,
+                InvalidStateError,
+                asyncio.CancelledError,
+            ) as exc:
+                # asyncio translates concurrent.futures errors. Keep cancellation
+                # from a producer separate until the session has settled.
+                raise _ProducerError(exc) from exc
+            except StopIteration as exc:
+                # A Future cannot carry StopIteration. On older Python it never settles.
+                raise RuntimeError(
+                    'Arrow producer raised StopIteration outside iteration'
+                ) from exc
+
+        return await self._loop.run_in_executor(self._worker, invoke)
 
     def stop(self) -> asyncio.Future[None]:
         # Queue release *behind* any active callback, without waiting on the cancelled caller.
@@ -418,6 +454,8 @@ async def copy_from_arrow(
                     return await transfer(owner, backend, dest.target.copy_sql, chunks)
                 finally:
                     await chunks.aclose()
+    except _ProducerError as failure:
+        raise failure.args[0] from None
     finally:
         if lease is not None:
             # Discovery without a destination also owns its callbacks and first batch.

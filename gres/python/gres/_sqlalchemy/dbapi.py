@@ -3,23 +3,28 @@
 from __future__ import annotations
 
 from contextlib import AsyncExitStack
-from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.engine.interfaces import AdaptedConnection
 from sqlalchemy.util.concurrency import await_
 
-from gres import Codec, Command, Connection, Identifier, raw_sql
+from gres import Connection, raw_sql
 from gres._batch import execute_batch
 from gres._deadline import INHERIT
-from gres._lib import TransactionControl
+from gres._sqlalchemy._common import (
+    BufferedCursor,
+    SessionState,
+    add_json_codecs,
+    columns,
+    reusable_backend,
+)
 from gres._transaction import finish_transaction
 from gres.errors import Error, InterfaceError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
 
-    from gres._lib import Description
+    from gres._lib import TransactionControl
     from gres._query import QueryParams
 
 __all__ = ['Binary', 'Error', 'InterfaceError', 'connect', 'paramstyle']
@@ -29,30 +34,14 @@ paramstyle = 'numeric_dollar'
 Binary = bytes
 
 
-def columns(
-    desc: Description,
-) -> list[tuple[str, int, None, None, None, None, None]] | None:
-    return (
-        [
-            (name, oid, None, None, None, None, None)
-            for name, oid in zip(desc.names, desc.columns, strict=True)
-        ]
-        if desc.returns_rows
-        else None
-    )
+class Cursor(BufferedCursor):
+    """Buffered execution on a Connection."""
 
-
-class Cursor:
-    """Buffered positional results; description survives an empty SELECT."""
+    __slots__ = ('db',)
 
     def __init__(self, db: Connection) -> None:
+        super().__init__()
         self.db = db
-        self.arraysize = 1
-        self.rowcount = -1
-        self.description: list[tuple[str, int, None, None, None, None, None]] | None = (
-            None
-        )
-        self.rows: Iterator[tuple[Any, ...]] = iter(())
 
     def execute(self, statement: str, parameters: QueryParams = ()) -> None:
         desc, tag, rows = await_(
@@ -67,10 +56,7 @@ class Cursor:
                 mode='cursor',
             )
         )
-        self.description = columns(desc)
-        count = Command(tag).row_count
-        self.rowcount = -1 if count is None else count
-        self.rows = iter(rows)
+        self.load(desc, tag, rows)
 
     def executemany(self, statement: str, parameters: Sequence[QueryParams]) -> None:
         async def run() -> int:
@@ -87,24 +73,14 @@ class Cursor:
         self.rowcount = -1
         self.rowcount = await_(run())
 
-    def fetchone(self) -> tuple[Any, ...] | None:
-        return next(self.rows, None)
-
-    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
-        return list(islice(self.rows, self.arraysize if size is None else size))
-
-    def fetchall(self) -> list[tuple[Any, ...]]:
-        return list(self.rows)
-
     async def _async_soft_close(self) -> None:
         """Buffered execution has consumed ReadyForQuery; only local rows and metadata remain."""
-
-    def close(self) -> None:
-        self.rows = iter(())
 
 
 class StreamCursor(Cursor):
     """A framework cursor holds one Gres portal until result close or exhaustion."""
+
+    __slots__ = ('fetch_size', 'scope', 'session', 'source')
 
     def __init__(
         self, session: Session, db: Connection, fetch_size: int | None
@@ -164,19 +140,12 @@ class StreamCursor(Cursor):
             await_(self._finish())
 
 
-class Session(AdaptedConnection):
+class Session(SessionState[StreamCursor], AdaptedConnection):
     """SQLAlchemy owns transaction boundaries; Gres owns the socket and its completion state."""
 
     def __init__(self, db: Connection) -> None:
+        super().__init__()
         self._connection: Connection = db  # pyright: ignore[reportIncompatibleVariableOverride] - AdaptedConnection exposes the actual asynchronous driver, not a second DBAPI adapter.
-        self.isolation: str | None = None
-        self.readonly: bool | None = None
-        self.deferrable: bool | None = None
-        self.active_stream: StreamCursor | None = None
-
-    def _close_stream(self) -> None:
-        if self.active_stream is not None:
-            self.active_stream.close()
 
     def cursor(self) -> Cursor:
         return Cursor(self._connection)
@@ -185,17 +154,8 @@ class Session(AdaptedConnection):
         return StreamCursor(self, self._connection, fetch_size)
 
     def begin(self) -> None:
-        if self.isolation != 'AUTOCOMMIT':
-            isolation = (
-                None
-                if self.isolation is None
-                else self.isolation.lower().replace(' ', '_')
-            )
-            await_(
-                self._begin_transaction(
-                    TransactionControl(isolation, self.readonly, self.deferrable)
-                )
-            )
+        if (control := self.transaction_control()) is not None:
+            await_(self._begin_transaction(control))
 
     async def _begin_transaction(self, control: TransactionControl) -> None:
         db = self._connection
@@ -213,13 +173,7 @@ class Session(AdaptedConnection):
     def reset(self) -> None:
         """Return a reusable session to its declared baseline, not just to an idle transaction."""
         self._close_stream()
-        backend = self._connection._backend
-        if (
-            backend is None
-            or self._connection._closed
-            or self._connection._phase is not None
-        ):
-            raise InterfaceError('cannot return a closed Gres session to the pool')
+        backend = reusable_backend(self._connection)
         await_(backend.reset())
 
     def close(self) -> None:
@@ -236,20 +190,7 @@ class Session(AdaptedConnection):
 def connect(
     *, json_deserializer: Callable[[str], object] | None = None, **settings: Any
 ) -> Session:
-    if json_deserializer is not None:
-
-        def decode(payload: memoryview) -> object:
-            return json_deserializer(str(payload, 'utf-8'))
-
-        settings['adapters'] = (
-            *settings.get('adapters', ()),
-            *(
-                Codec(
-                    Identifier('pg_catalog', name), object, format='text', decode=decode
-                )
-                for name in ('json', 'jsonb')
-            ),
-        )
+    add_json_codecs(settings, json_deserializer)
     db = Connection(**settings)
     await_(db.open())
     return Session(db)

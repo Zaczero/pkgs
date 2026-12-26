@@ -149,9 +149,9 @@ pub(crate) fn collect_items<'py, T>(
             items.push(convert(&item)?);
         }
     } else {
-        let iter = source.try_iter()?;
+        let (iter, len) = pyo3_extra::iter::iter_with_len(source)?;
         // An unrepresentable layout cannot be reserved, but the iterator may yield fewer items.
-        let capacity = pyo3_extra::iter::optional_len(source)?
+        let capacity = len
             .filter(|&n| Layout::array::<T>(n).is_ok())
             .unwrap_or_default();
         items = Vec::with_capacity(capacity);

@@ -45,24 +45,18 @@ impl Kind {
     pub(crate) fn parse(self, text: &[u8]) -> Result<Bounds, Failure> {
         let bad = || Failure::Protocol("invalid PostGIS box output text");
         let text = std::str::from_utf8(text).map_err(|_| bad())?;
-        let inner = text
-            .strip_prefix(self.prefix())
-            .and_then(|t| t.strip_suffix(')'))
-            .ok_or_else(bad)?;
+        let inner = text.strip_circumfix(self.prefix(), ')').ok_or_else(bad)?;
+        let (min, max) = inner.split_once(',').ok_or_else(bad)?;
         let mut bounds = self.zeroed();
-        let mut slots = bounds.values_mut().iter_mut();
-        // A third corner finds no slots left and fails on its first axis.
-        for corner in inner.split(',') {
+        let (lower, upper) = bounds.values_mut().split_at_mut(self.width() / 2);
+        for (corner, slots) in [(min, lower), (max, upper)] {
             let mut axes = corner.split_ascii_whitespace();
-            for slot in slots.by_ref().take(self.width() / 2) {
+            for slot in slots {
                 *slot = axes.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
             }
             if axes.next().is_some() {
                 return Err(bad());
             }
-        }
-        if slots.next().is_some() {
-            return Err(bad());
         }
         Ok(bounds)
     }
@@ -165,5 +159,9 @@ mod tests {
         assert!(Kind::Box2d.parse(b"BOX(1 2,3)").is_err());
         assert!(Kind::Box2d.parse(b"BOX(1 2)").is_err());
         assert!(Kind::Box2d.parse(b"BOX(1 2,3 4,5 6)").is_err());
+        assert!(Kind::Box2d.parse(b"BOX(1 2,3 4,)").is_err());
+        assert!(Kind::Box2d.parse(b"BOX(1 2,3 4,  )").is_err());
+        assert!(Kind::Box3d.parse(b"BOX3D(1 2 3,4 5 6,)").is_err());
+        assert!(Kind::Box3d.parse(b"BOX3D(1 2 3,4 5 6,  )").is_err());
     }
 }

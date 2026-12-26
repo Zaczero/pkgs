@@ -33,18 +33,14 @@ pub(crate) enum Failure {
     Shape(&'static str),
     #[error("{0}")]
     Encoding(&'static str),
-    #[error("{message}")]
-    ParameterEncoding {
-        message: &'static str,
-        origin: Box<crate::bindings::Origin>,
-    },
+    #[error("{}", .0.message)]
+    ParameterEncoding(Box<ParameterEncodingDetail>),
     #[error("{0}")]
     Decoding(&'static str),
-    #[error("{message}")]
+    #[error("{}", detail.message)]
     ColumnDecoding {
-        message: &'static str,
         index: usize,
-        name: Option<Box<str>>,
+        detail: Box<ColumnDecodingDetail>,
     },
     #[error("no binary codec for PostgreSQL type OID {0}")]
     Unsupported(u32),
@@ -54,21 +50,56 @@ pub(crate) enum Failure {
     CopyStream(&'static str),
     #[error("unread data exceeded the early-close drain budget; session closed")]
     Drain,
-    #[error("{message}")]
+    #[error("{}", diagnostics.message)]
     Server {
-        code: String,
-        message: String,
+        code: SqlState,
         diagnostics: Box<ServerDiagnostics>,
     },
+}
+/// Compact SQLSTATE wrapper keeping `Failure::Server` small while preserving `&str` comparisons.
+#[derive(Debug)]
+#[expect(
+    clippy::box_collection,
+    reason = "keep Failure::Server payload at 16 bytes instead of 32"
+)]
+pub(crate) struct SqlState(Box<String>);
+impl SqlState {
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+impl PartialEq<str> for SqlState {
+    fn eq(&self, other: &str) -> bool {
+        self.0.as_str() == other
+    }
+}
+impl PartialEq<&str> for SqlState {
+    fn eq(&self, other: &&str) -> bool {
+        self.0.as_str() == *other
+    }
+}
+/// Cold payload for column-attributed decoding errors.
+#[derive(Debug)]
+pub(crate) struct ColumnDecodingDetail {
+    message: &'static str,
+    name: Option<Box<str>>,
+}
+/// Cold payload for parameter-attributed encoding errors.
+#[derive(Debug)]
+pub(crate) struct ParameterEncodingDetail {
+    pub(crate) message: &'static str,
+    pub(crate) origin: crate::bindings::Origin,
 }
 /// Optional structured fields from ErrorResponse. Keep the common Result representation small.
 #[derive(Debug, Default)]
 pub(crate) struct ServerDiagnostics {
+    message: String,
     fields: Vec<(&'static str, String)>,
     position: Option<std::num::NonZeroUsize>,
     internal_position: Option<std::num::NonZeroUsize>,
     batch_index: Option<usize>,
     fatal: bool,
+    unavailable: bool,
 }
 
 /// PostgreSQL condition names take precedence over their two-character SQLSTATE class.
@@ -119,7 +150,7 @@ impl Failure {
             }
             let (value, remaining) = rest
                 .split_once(|&b| b == 0)
-                .ok_or(Self::Protocol("unterminated server error field"))?;
+                .ok_or_else(|| Self::Protocol("unterminated server error field"))?;
             let text =
                 str::from_utf8(value).map_err(|_| Self::Protocol("invalid UTF-8 server error"))?;
             match tag {
@@ -165,10 +196,14 @@ impl Failure {
             diagnostics.fatal = established && matches!(severity, "FATAL" | "PANIC");
             diagnostics.fields.push(("_severity", severity.to_owned()));
         }
+        diagnostics.message = message.ok_or_else(|| Self::Protocol("missing server message"))?;
+        let code = code.ok_or_else(|| Self::Protocol("missing SQLSTATE"))?;
+        // A statement can raise the same SQLSTATE without losing a usable session.
+        diagnostics.unavailable = (!established && matches!(code.as_str(), "53300" | "57P03"))
+            || (diagnostics.fatal && matches!(code.as_str(), "57P01" | "57P02"));
         Ok(Self::Server {
             diagnostics: Box::new(diagnostics),
-            message: message.ok_or(Self::Protocol("missing server message"))?,
-            code: code.ok_or(Self::Protocol("missing SQLSTATE"))?,
+            code: SqlState(Box::new(code)),
         })
     }
     /// The number of preceding CommandComplete frames identifies a rejected batch item.
@@ -179,20 +214,25 @@ impl Failure {
         self
     }
     /// Label only recoverable conversion errors. Protocol corruption still retires the session.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn at_column(self, index: usize) -> Self {
         if let Self::Decoding(message) = self {
             Self::ColumnDecoding {
-                message,
                 index,
-                name: None,
+                detail: Box::new(ColumnDecodingDetail {
+                    message,
+                    name: None,
+                }),
             }
         } else {
             self
         }
     }
-    pub(crate) fn with_columns(mut self, layout: &crate::rows::Layout) -> Self {
-        if let Self::ColumnDecoding { index, name, .. } = &mut self {
-            *name = layout.names.get(*index).map(|n| n.as_str().into());
+    #[cold]
+    pub(crate) fn with_column_names(mut self, names: &[String]) -> Self {
+        if let Self::ColumnDecoding { index, detail } = &mut self {
+            detail.name = names.get(*index).map(|n| n.as_str().into());
         }
         self
     }
@@ -208,7 +248,7 @@ impl Failure {
             Self::PoolBusy
                 | Self::RolledBack(_)
                 | Self::Shape(_)
-                | Self::ParameterEncoding { .. }
+                | Self::ParameterEncoding(_)
                 | Self::Encoding(_)
                 | Self::ColumnDecoding { .. }
                 | Self::Decoding(_)
@@ -226,7 +266,7 @@ impl Failure {
             Self::PoolBusy => ("PoolBusyError", None),
             Self::Interface(_) => ("InterfaceError", None),
             Self::RolledBack(_) => ("TransactionLostError", None),
-            Self::Encoding(_) | Self::ParameterEncoding { .. } => ("EncodingError", None),
+            Self::Encoding(_) | Self::ParameterEncoding(_) => ("EncodingError", None),
             Self::Decoding(_) | Self::ColumnDecoding { .. } => ("DecodingError", None),
             Self::Unsupported(_) | Self::MissingType => ("UnsupportedTypeError", None),
             Self::Shape(_) | Self::CopyStream(_) => ("QueryShapeError", None),
@@ -236,7 +276,7 @@ impl Failure {
                 if diagnostics.fatal {
                     "SessionTerminatedError"
                 } else {
-                    server_exception(code)
+                    server_exception(code.as_str())
                 },
                 Some(code.as_str()),
             ),
@@ -259,18 +299,25 @@ impl Failure {
                 if sent { "possibly_sent" } else { "not_sent" },
             )?;
             error.setattr("_connection_invalidated", retired)?;
+            if matches!(
+                self,
+                Self::Io(_) | Self::ConnectTimeout | Self::TlsDeclined | Self::PoolBusy
+            ) || matches!(self, Self::Server { diagnostics, .. } if diagnostics.unavailable)
+            {
+                error.setattr("_database_unavailable", true)?;
+            }
             if matches!(self, Self::RolledBack(_)) {
                 error.setattr("_transaction_aborted", true)?;
             }
-            if let Self::ParameterEncoding { origin, .. } = self {
-                origin.as_key().label(&error)?;
+            if let Self::ParameterEncoding(detail) = self {
+                detail.origin.label(&error)?;
                 error.setattr("_phase", "encode")?;
             }
             if self.is_decoding() {
                 error.setattr("_phase", "decode")?;
-                if let Self::ColumnDecoding { index, name, .. } = self {
+                if let Self::ColumnDecoding { index, detail } = self {
                     error.setattr("_column_index", index)?;
-                    error.setattr("_column_name", name.as_deref())?;
+                    error.setattr("_column_name", detail.name.as_deref())?;
                 }
             }
             if let Self::Provider(cause) = self {
@@ -279,13 +326,8 @@ impl Failure {
             if let Some(code) = code {
                 error.setattr("_sqlstate", code)?;
             }
-            if let Self::Server {
-                message,
-                diagnostics,
-                ..
-            } = self
-            {
-                error.setattr("_message", message)?;
+            if let Self::Server { diagnostics, .. } = self {
+                error.setattr("_message", &diagnostics.message)?;
                 for (name, value) in &diagnostics.fields {
                     error.setattr(*name, value)?;
                 }
@@ -323,4 +365,16 @@ pub(crate) fn label_input(
         Ok(())
     };
     update().err().unwrap_or(err)
+}
+
+const _: () = assert!(size_of::<Failure>() <= 24);
+
+#[cfg(test)]
+mod tests {
+    use super::Failure;
+
+    #[test]
+    fn failure_size_is_bounded() {
+        assert_eq!(size_of::<Failure>(), 24);
+    }
 }

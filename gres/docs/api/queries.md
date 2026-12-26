@@ -1,5 +1,5 @@
 ---
-description: Reference for Executor, Transaction, PreparedStatement, row selection, result objects and notifications.
+description: Reference for Executor, SyncExecutor, transactions, prepared statements, row selection, result objects and notifications.
 ---
 
 # Queries and results
@@ -22,6 +22,18 @@ description: Reference for Executor, Transaction, PreparedStatement, row selecti
 
 ::: gres.PreparedStatement
 
+::: gres.SyncExecutor
+
+::: gres.SyncTransaction
+    options:
+      merge_init_into_class: false
+      inherited_members:
+        - outcome
+        - rollback
+        - prepare
+
+::: gres.SyncPreparedStatement
+
 ::: gres.scalar
 
 ::: gres.Command
@@ -29,6 +41,10 @@ description: Reference for Executor, Transaction, PreparedStatement, row selecti
 ::: gres.BatchResult
 
 ::: gres.ArrowStream
+    options:
+      merge_init_into_class: false
+
+::: gres.SyncArrowStream
     options:
       merge_init_into_class: false
 

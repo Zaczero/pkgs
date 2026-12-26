@@ -4,7 +4,7 @@ description: Connect to PostgreSQL, query typed data, stream Arrow batches, and 
 
 # User guide
 
-For signatures and defaults, see the [API reference](../api/index.md).
+Examples use `asyncio`. For blocking calls, see the [synchronous API](connections.md#synchronous-api). For signatures and defaults, see the [API reference](../api/index.md).
 
 ## Connect and query
 
@@ -27,5 +27,5 @@ For signatures and defaults, see the [API reference](../api/index.md).
 
 ## Integrate with your stack
 
-- [Web apps and testing](applications.md) — pool lifetimes in ASGI apps and transaction rollback in pytest fixtures.
-- [SQLAlchemy and Alembic](sqlalchemy.md) — the async dialect and migrations.
+- [Web apps and testing](applications.md) — pool lifetimes in ASGI apps and testing with FastAPI's `TestClient`.
+- [SQLAlchemy and Alembic](sqlalchemy.md) — async and sync dialects and migrations.

@@ -4,7 +4,7 @@ description: Install Gres from PyPI with uv or pip, add optional extras, and che
 
 # Installation
 
-Gres is an `asyncio` driver with no synchronous API. Install it from [PyPI](https://pypi.org/project/gres/):
+One package includes the `asyncio` and [synchronous](guide/connections.md#synchronous-api) APIs. Install it from [PyPI](https://pypi.org/project/gres/):
 
 === "uv"
 
@@ -33,7 +33,7 @@ See [Compatibility](about/compatibility.md) for wheel families, PostgreSQL proto
 | Extra | Installs | Enables |
 | --- | --- | --- |
 | `postgis`{ .nowrap } | [gometry](https://gometry.monicz.dev/) | [Computational geometry and geography](guide/spatial.md). Exact EWKB transfer needs no extra. |
-| `sqlalchemy`{ .nowrap } | [SQLAlchemy](https://www.sqlalchemy.org/) 2.1+ with asyncio | The [`postgresql+gres` dialect](guide/sqlalchemy.md). |
+| `sqlalchemy`{ .nowrap } | [SQLAlchemy](https://www.sqlalchemy.org/) 2.1+ with asyncio | Async and sync [`postgresql+gres` dialects](guide/sqlalchemy.md). |
 | `opentelemetry`{ .nowrap } | [`opentelemetry-api`](https://opentelemetry.io/docs/languages/python/) | [Spans and metrics](guide/observability.md). |
 | `kerberos`{ .nowrap } | `gssapi`, or `sspilib` on Windows | [Kerberos and SSPI authentication](guide/connections.md#kerberos-and-sspi). |
 

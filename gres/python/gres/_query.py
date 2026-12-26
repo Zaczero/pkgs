@@ -5,12 +5,14 @@ from __future__ import annotations
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from keyword import iskeyword
 from types import MappingProxyType
 from typing import TYPE_CHECKING, LiteralString, Self, TypeAlias, cast, overload
 
 from gres import errors
 from gres._composite import Records
 from gres._identifier import Identifier
+from gres._sync_bridge import as_backend, run_sync
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -56,6 +58,23 @@ def _snapshot(params: QueryParams) -> Mapping[str, object] | tuple[object, ...]:
     )
 
 
+# False marks text, True a synthetic fragment or empty template. A nonempty
+# template carries only the names safe to retain in native state and pickles.
+_Capture: TypeAlias = bool | tuple[str, ...]
+
+
+def _expression_label(text: str) -> str:
+    # Interpolations can contain arbitrary source, including literal values.
+    if (
+        type(text) is str
+        and len(text) <= 80
+        and text.isascii()
+        and all(part.isidentifier() and not iskeyword(part) for part in text.split('.'))
+    ):
+        return text
+    return ''
+
+
 @dataclass(frozen=True, slots=True, eq=False, repr=False)
 class LiteralAtom:
     """Value for the native SQL literal encoder; never run it during query construction."""
@@ -74,7 +93,7 @@ class Query:
     _type_only = False
     _text: str
     _params: Mapping[str, object] | tuple[object, ...]
-    _captured: bool
+    _captured: _Capture
     _runtime_sql: bool
 
     if sys.version_info >= (3, 14):
@@ -97,15 +116,15 @@ class Query:
                 )
             if any('\0' in part for part in sql.strings):
                 raise ValueError('SQL contains NUL')
-            if any(
-                i.conversion is not None or i.format_spec for i in sql.interpolations
-            ):
+            interpolations = sql.interpolations
+            if any(i.conversion is not None or i.format_spec for i in interpolations):
                 raise ValueError(
                     'SQL templates do not accept conversions or format specifications'
                 )
             object.__setattr__(self, '_text', '\0'.join(sql.strings))
             object.__setattr__(self, '_params', sql.values)
-            object.__setattr__(self, '_captured', True)
+            labels = tuple(_expression_label(i.expression) for i in interpolations)
+            object.__setattr__(self, '_captured', labels or True)
 
             return
         if not isinstance(sql, str):  # pyright: ignore[reportUnnecessaryIsInstance] - public runtime input.
@@ -152,7 +171,7 @@ class Query:
         source = '<composed>' if self._captured else repr(self._text)
         return f'Query({source}, bindings={len(self._params)})'
 
-    def __getstate__(self) -> tuple[str, QueryParams, bool, bool]:
+    def __getstate__(self) -> tuple[str, QueryParams, _Capture, bool]:
         # Keep native template identity during ordinary execution. At serialization the
         # target interpreter may predate templates, so normalize only structural values.
         memo: dict[int, Query] = {}
@@ -166,7 +185,7 @@ class Query:
                     child.__setstate__((
                         child._text,
                         tuple(portable(v) for v in value.values),
-                        True,
+                        child._captured,
                         False,
                     ))
                 return memo[key]
@@ -179,8 +198,10 @@ class Query:
         )
         return self._text, params, self._captured, self._runtime_sql
 
-    def __setstate__(self, state: tuple[str, QueryParams, bool, bool]) -> None:
+    def __setstate__(self, state: tuple[str, QueryParams, _Capture, bool]) -> None:
         text, params, captured, runtime = state
+        if isinstance(captured, tuple):
+            captured = tuple(_expression_label(label) for label in captured)
         object.__setattr__(self, '_runtime_sql', runtime)
         object.__setattr__(self, '_captured', captured)
         object.__setattr__(self, '_text', text)
@@ -204,7 +225,7 @@ def source_shape(sql: SQLSource | Query, limit: int) -> tuple[str, bool]:
         return sql._text, sql._runtime_sql
     if sys.version_info >= (3, 14) and isinstance(sql, Template):
         # Do not join the whole template, including potentially large static parts.
-        parts = []
+        parts: list[str] = []
         remaining = limit
         for part in sql.strings:
             parts.append(part[:remaining])
@@ -215,13 +236,14 @@ def source_shape(sql: SQLSource | Query, limit: int) -> tuple[str, bool]:
     return str.__str__(sql), False  # ruff: ignore[unnecessary-dunder-call] - do not invoke a str subclass hook.
 
 
-async def compile_query(
+def bind_query(
     backend: SessionHandle,
     sql: SQLSource | Query,
     params: QueryParams | None,
     adapters: BindingsByType,
     observation: Observation | None = None,
-) -> tuple[str, list[object], LiteralChecks | None, Origins | None]:
+) -> tuple[str | Deferred, list[object], Origins | None]:
+    """Bind SQL text synchronously; returns a `Deferred` only when typed literals need catalog lookup."""
     # Plain SQL does not need to be unpacked as a fragment or native template.
     source, bindings, captured = (
         (sql, params, False) if type(sql) is str else _parts(sql, params)
@@ -238,9 +260,36 @@ async def compile_query(
     )
     if observation is not None and values:
         observation.parameterized()
+    return text, values, origins
+
+
+async def compile_query(
+    backend: SessionHandle,
+    sql: SQLSource | Query,
+    params: QueryParams | None,
+    adapters: BindingsByType,
+    observation: Observation | None = None,
+) -> tuple[str, list[object], LiteralChecks | None, Origins | None]:
+    text, values, origins = bind_query(backend, sql, params, adapters, observation)
     if isinstance(text, str):
         return text, values, None, origins
     rendered, checks = await _render(backend, text, adapters)
+    return rendered, values, checks, origins
+
+
+def compile_query_sync(
+    backend: SessionHandle,
+    sql: SQLSource | Query,
+    params: QueryParams | None,
+    adapters: BindingsByType,
+    observation: Observation | None = None,
+    *,
+    expires: float | None = None,
+) -> tuple[str, list[object], LiteralChecks | None, Origins | None]:
+    text, values, origins = bind_query(backend, sql, params, adapters, observation)
+    if isinstance(text, str):
+        return text, values, None, origins
+    rendered, checks = run_sync(_render(as_backend(backend, expires), text, adapters))
     return rendered, values, checks, origins
 
 
@@ -251,17 +300,7 @@ async def compile_copy(
     adapters: BindingsByType,
 ) -> tuple[str, LiteralChecks | None]:
     """Resolve structural substitutions; never turn a COPY parameter into an inline literal."""
-    source, bindings, captured = _parts(sql, params)
-    text, values, _ = backend.bind_text(
-        source,
-        bindings,
-        Query,
-        Identifier,
-        LiteralAtom,
-        _template_type,
-        captured,
-        bool(adapters.by_name),
-    )
+    text, values, _ = bind_query(backend, sql, params, adapters)
     if values:
         error = errors.QueryShapeError(
             'COPY cannot bind parameters; use an explicit Literal where SQL permits a constant'
@@ -270,6 +309,18 @@ async def compile_copy(
         error._connection_invalidated = False
         raise error
     return await _render(backend, text, adapters)
+
+
+def compile_copy_sync(
+    backend: SessionHandle,
+    sql: SQLSource | Query,
+    params: QueryParams | None,
+    adapters: BindingsByType,
+    *,
+    expires: float | None = None,
+) -> tuple[str, LiteralChecks | None]:
+    """Resolve structural substitutions synchronously; never turn a COPY parameter into an inline literal."""
+    return run_sync(compile_copy(as_backend(backend, expires), sql, params, adapters))
 
 
 async def compile_batch(
@@ -295,9 +346,22 @@ async def compile_batch(
     return rendered, slots, checks, origins
 
 
+def compile_batch_sync(
+    backend: SessionHandle,
+    sql: SQLSource | Query,
+    adapters: BindingsByType,
+    observation: Observation | None = None,
+    *,
+    expires: float | None = None,
+) -> tuple[str, BatchSlots, LiteralChecks | None, Origins | None]:
+    return run_sync(
+        compile_batch(as_backend(backend, expires), sql, adapters, observation)
+    )
+
+
 def _parts(
     sql: SQLSource | Query, params: QueryParams | None
-) -> tuple[str, QueryParams | None, bool]:
+) -> tuple[str, QueryParams | None, _Capture]:
     if sys.version_info >= (3, 14) and isinstance(sql, Template):
         sql = Query(sql)
     if isinstance(sql, Query):

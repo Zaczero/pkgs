@@ -6,7 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
-from gres import Decoding, JsonDocument, Pool, Query, errors, raw_sql, scalar
+from gres import Decoding, JsonDocument, Query, errors, raw_sql, scalar
 
 if TYPE_CHECKING:
     from conftest import Postgres, RecordedMetrics
@@ -382,16 +382,44 @@ def test_reuse_and_invalidation(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
+def test_prepared_rejects_gaps_before_binding(postgres: Postgres) -> None:
+    columns = ', '.join(f'${i}::int' for i in (100_000, 65, *range(63, 0, -1)))
+
+    async def run() -> None:
+        async with postgres.connect() as db:
+            with pytest.raises(errors.EncodingError, match='skip a position') as gap:
+                async with db.prepare(raw_sql(f'SELECT {columns}'), row=tuple):
+                    pytest.fail('prepared a non-contiguous parameter list')
+            assert gap.value.parameter_position == 64
+            assert gap.value.phase == 'bind'
+            assert gap.value.dispatch_state == 'not_sent'
+
+    asyncio.run(run())
+
+
+def test_prepared_reports_first_unreferenced_position(postgres: Postgres) -> None:
+    columns = ', '.join(f'${i}::int' for i in range(64, 0, -1))
+
+    async def run() -> None:
+        async with (
+            postgres.connect() as db,
+            db.prepare(raw_sql(f'SELECT {columns}'), row=tuple) as stmt,
+        ):
+            with pytest.raises(
+                errors.EncodingError, match='the SQL does not reference it'
+            ) as extra:
+                await stmt.fetch_one([1] * 1_000_000)
+            assert extra.value.parameter_position == 65
+            assert extra.value.phase == 'bind'
+            assert extra.value.dispatch_state == 'not_sent'
+
+    asyncio.run(run())
+
+
 def test_handle_cannot_follow_a_pool_lease(postgres: Postgres) -> None:
     async def run() -> None:
         async with (
-            Pool(
-                host=postgres.host,
-                port=postgres.port,
-                user='gres_test',
-                dbname='postgres',
-                password=postgres.password,
-                sslrootcert=postgres.cert,
+            postgres.pool(
                 max_size=1,
             ) as pool,
             pool.connection() as lease,

@@ -1,12 +1,24 @@
 //! One session owns registration, asynchronous notification frames and unregistration until the listener closes.
 use std::collections::{HashSet, LinkedList};
+#[cfg(unix)]
+use std::pin::pin;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use pyo3::prelude::*;
 use tokio::sync::{Notify, mpsc, watch};
 
+#[cfg(unix)]
+use crate::blocking;
+#[cfg(unix)]
+use crate::blocking::direct::{DirectWaitError, poll_blocking};
 use crate::failure::Failure;
-use crate::supervisor::{Next, Response, exchange, request};
+#[cfg(unix)]
+use crate::supervisor::direct::{DirectLease, DirectSession, DirectState};
+use crate::supervisor::{Next, Response, exchange, request, request_blocking};
 use crate::wire::{Wire, packet};
 
 /// A committed notification as delivered by PostgreSQL. The PID identifies the sending backend.
@@ -143,36 +155,127 @@ impl Events {
             .inspect(|n| q.remaining = q.remaining.wrapping_add(n.charge())))
     }
 }
+
+enum SubscriptionKind {
+    Tokio {
+        events: Arc<Events>,
+        close: mpsc::Sender<Response<()>>,
+    },
+    #[cfg(unix)]
+    Direct(Box<parking_lot::Mutex<DirectSubscription>>),
+}
+
 #[pyclass(frozen, module = "gres._lib")]
 pub(crate) struct Subscription {
-    events: Arc<Events>,
-    close: mpsc::Sender<Response<()>>,
+    kind: SubscriptionKind,
 }
 #[pymethods]
 impl Subscription {
     async fn read(&self) -> PyResult<Notification> {
-        loop {
-            if let Some(n) = self.events.next().map_err(|e| e.python(true, true))? {
-                return Ok(n);
-            }
-            self.events.available.notified().await;
+        match &self.kind {
+            SubscriptionKind::Tokio { events, .. } => loop {
+                if let Some(n) = events.next().map_err(|e| e.python(true, true))? {
+                    return Ok(n);
+                }
+                events.available.notified().await;
+            },
+            #[cfg(unix)]
+            SubscriptionKind::Direct(_) => Err(Failure::Interface(
+                "direct notification subscription cannot be awaited asynchronously",
+            )
+            .python(false, false)),
         }
     }
     async fn close(&self) -> PyResult<()> {
-        let result = request(&self.close, std::convert::identity, false).await;
-        if result.is_err() {
-            let terminal = self
-                .events
-                .queue
-                .lock()
-                .expect("native notification queue")
-                .terminal
-                .clone();
-            if let Some(e) = terminal {
-                return Err(e.python(true, true));
-            }
+        match &self.kind {
+            SubscriptionKind::Tokio { events, close } => {
+                let result = request(close, std::convert::identity, false).await;
+                if result.is_err() {
+                    let terminal = events
+                        .queue
+                        .lock()
+                        .expect("native notification queue")
+                        .terminal
+                        .clone();
+                    if let Some(e) = terminal {
+                        return Err(e.python(true, true));
+                    }
+                }
+                result
+            },
+            #[cfg(unix)]
+            SubscriptionKind::Direct(_) => Err(Failure::Interface(
+                "direct notification subscription cannot be awaited asynchronously",
+            )
+            .python(false, false)),
         }
-        result
+    }
+    #[pyo3(signature=(timeout=None))]
+    fn read_sync(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Notification> {
+        match &self.kind {
+            SubscriptionKind::Tokio { events, .. } => {
+                let timeout = crate::blocking::timeout_duration(timeout)?;
+                let deadline = timeout.and_then(|d| std::time::Instant::now().checked_add(d));
+                loop {
+                    if let Some(n) = events.next().map_err(|e| e.python(true, true))? {
+                        return Ok(n);
+                    }
+                    let remaining = match deadline {
+                        Some(end) => {
+                            let now = std::time::Instant::now();
+                            if now >= end {
+                                return Err(crate::blocking::timeout_error(
+                                    py,
+                                    "listener wait deadline expired; set listen(..., timeout=seconds) or timeout=None",
+                                    true,
+                                    false,
+                                ));
+                            }
+                            Some(end.saturating_duration_since(now))
+                        },
+                        None => None,
+                    };
+                    match crate::blocking::poll_blocking(py, events.available.notified(), remaining)
+                    {
+                        Ok(()) => {},
+                        Err(crate::blocking::WaitError::TimedOut) => {
+                            return Err(crate::blocking::timeout_error(
+                                py,
+                                "listener wait deadline expired; set listen(..., timeout=seconds) or timeout=None",
+                                true,
+                                false,
+                            ));
+                        },
+                        Err(crate::blocking::WaitError::Py(err)) => return Err(err),
+                    }
+                }
+            },
+            #[cfg(unix)]
+            SubscriptionKind::Direct(inner) => inner.lock().read_sync(py, timeout),
+        }
+    }
+    #[pyo3(signature=(timeout=None))]
+    fn close_sync(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<()> {
+        match &self.kind {
+            SubscriptionKind::Tokio { events, close } => {
+                let result =
+                    request_blocking(py, close, std::convert::identity, false, timeout, "cleanup");
+                if result.is_err() {
+                    let terminal = events
+                        .queue
+                        .lock()
+                        .expect("native notification queue")
+                        .terminal
+                        .clone();
+                    if let Some(e) = terminal {
+                        return Err(e.python(true, true));
+                    }
+                }
+                result
+            },
+            #[cfg(unix)]
+            SubscriptionKind::Direct(inner) => inner.lock().close_sync(py, timeout),
+        }
     }
 }
 /// Pre-existing raw subscriptions are not owned by this scope. Only newly registered names are removed.
@@ -267,8 +370,10 @@ pub(crate) async fn serve(
             .map_err(|e| (e, true))?;
         registered = true;
         Ok(Subscription {
-            events: Arc::clone(&events),
-            close,
+            kind: SubscriptionKind::Tokio {
+                events: Arc::clone(&events),
+                close,
+            },
         })
     })
     .await;
@@ -310,6 +415,284 @@ pub(crate) async fn serve(
     }
     events.end(Failure::Io(std::io::ErrorKind::ConnectionAborted.into()));
     Next::Retire
+}
+
+#[cfg(unix)]
+struct DirectSubscription {
+    lease: Option<DirectLease>,
+    registration: Registration,
+    events: Events,
+}
+
+#[cfg(unix)]
+impl DirectSubscription {
+    fn terminal_error(&self) -> Option<PyErr> {
+        let err = self
+            .events
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .terminal
+            .clone();
+        err.map(|e| e.python(true, true))
+    }
+
+    /// Drain all immediately available frames from `wire` into `self.events`.
+    fn drain_available(&mut self, py: Python<'_>, deadline: Option<Instant>) -> PyResult<bool> {
+        let Some(lease) = &mut self.lease else {
+            return Ok(false);
+        };
+        let retired = Arc::clone(&lease.state().retired);
+        let polled = {
+            let Some(ds) = lease.session_mut() else {
+                return Ok(false);
+            };
+            let handle = ds.handle.clone_handle();
+            let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            let registration = &self.registration;
+            let events = &self.events;
+            let fut = pin!(async {
+                while ds.session.wire.read_ready().await? {
+                    let (tag, len) = ds.session.wire.raw_header().await?;
+                    match tag {
+                        b'A' => {
+                            registration
+                                .notification(&mut ds.session.wire, len, events)
+                                .await?;
+                        },
+                        b'N' => ds.session.wire.notice(len).await?,
+                        b'S' => ds.session.wire.parameter_status(len).await?,
+                        b'E' => return Err(Failure::server(&ds.session.wire.payload(len).await?)?),
+                        _ => return Err(Failure::Protocol("unexpected frame while listening")),
+                    }
+                }
+                Ok::<(), Failure>(())
+            });
+            poll_blocking(py, &handle, &retired, fut, remaining)
+        };
+        match polled {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(err)) => {
+                let py_err = err.python(true, true);
+                self.events.end(err);
+                lease.retire_and_drop();
+                self.lease = None;
+                Err(py_err)
+            },
+            Err(DirectWaitError::TimedOut) => {
+                // Timed out mid-frame while draining -> cannot resynchronize.
+                lease.retire_and_drop();
+                self.lease = None;
+                Err(blocking::timeout_error(
+                    py,
+                    "listener wait deadline expired; set listen(..., timeout=seconds) or timeout=None",
+                    true,
+                    true,
+                ))
+            },
+            Err(DirectWaitError::Py(err)) => {
+                lease.retire_and_drop();
+                self.lease = None;
+                Err(err)
+            },
+            Err(DirectWaitError::Retired | DirectWaitError::NoInterest) => {
+                self.events
+                    .end(Failure::Io(std::io::ErrorKind::ConnectionAborted.into()));
+                lease.retire_and_drop();
+                self.lease = None;
+                Err(Failure::Interface("connection unavailable").python(true, true))
+            },
+        }
+    }
+
+    fn read_sync(&mut self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Notification> {
+        let timeout = blocking::timeout_duration(timeout)?;
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+        loop {
+            // Drain all immediately available frames first so bursts exceeding `buffer_bytes`
+            // surface `NotificationOverflowError` before popping an older queued item.
+            if self.lease.is_some() {
+                let _ok = self.drain_available(py, deadline)?;
+            }
+            if let Some(n) = self.events.next().map_err(|e| e.python(true, true))? {
+                return Ok(n);
+            }
+            let remaining = match deadline {
+                Some(end) => {
+                    let now = Instant::now();
+                    if now >= end {
+                        return Err(blocking::timeout_error(
+                            py,
+                            "listener wait deadline expired; set listen(..., timeout=seconds) or timeout=None",
+                            true,
+                            false,
+                        ));
+                    }
+                    Some(end.saturating_duration_since(now))
+                },
+                None => None,
+            };
+            let Some(lease) = &mut self.lease else {
+                if let Some(err) = self.terminal_error() {
+                    return Err(err);
+                }
+                return Err(Failure::Interface("connection unavailable").python(true, true));
+            };
+            let retired = Arc::clone(&lease.state().retired);
+            let polled = {
+                let Some(ds) = lease.session_mut() else {
+                    return Err(Failure::Interface("connection unavailable").python(true, true));
+                };
+                let handle = ds.handle.clone_handle();
+                // `wire.readable()` is cancellation-safe: timeout/SIGINT leaves framing intact.
+                let fut = pin!(ds.session.wire.readable());
+                poll_blocking(py, &handle, &retired, fut, remaining)
+            };
+            match polled {
+                Ok(Ok(())) => {},
+                Ok(Err(err)) => {
+                    let py_err = err.python(true, true);
+                    self.events.end(err);
+                    lease.retire_and_drop();
+                    self.lease = None;
+                    return Err(py_err);
+                },
+                Err(DirectWaitError::TimedOut) => {
+                    return Err(blocking::timeout_error(
+                        py,
+                        "listener wait deadline expired; set listen(..., timeout=seconds) or timeout=None",
+                        true,
+                        false,
+                    ));
+                },
+                Err(DirectWaitError::Py(err)) => return Err(err),
+                Err(DirectWaitError::Retired | DirectWaitError::NoInterest) => {
+                    self.events
+                        .end(Failure::Io(std::io::ErrorKind::ConnectionAborted.into()));
+                    lease.retire_and_drop();
+                    self.lease = None;
+                    return Err(Failure::Interface("connection unavailable").python(true, true));
+                },
+            }
+        }
+    }
+
+    fn close_sync(&mut self, py: Python<'_>, timeout: Option<f64>) -> PyResult<()> {
+        let timeout = blocking::timeout_duration(timeout)?;
+        if timeout.is_some_and(|d| d.is_zero()) {
+            return Err(blocking::timeout_error(
+                py,
+                "deadline expired before dispatch",
+                false,
+                false,
+            ));
+        }
+        let Some(mut lease) = self.lease.take() else {
+            if let Some(err) = self.terminal_error() {
+                return Err(err);
+            }
+            return Err(Failure::Interface("connection unavailable").python(false, true));
+        };
+        if let Some(finish) = &self.registration.finish {
+            let retired = Arc::clone(&lease.state().retired);
+            let polled = {
+                let Some(ds) = lease.session_mut() else {
+                    return Err(Failure::Interface("connection unavailable").python(false, true));
+                };
+                let handle = ds.handle.clone_handle();
+                let fut = pin!(
+                    self.registration
+                        .command(&mut ds.session.wire, finish, None)
+                );
+                poll_blocking(py, &handle, &retired, fut, timeout)
+            };
+            match polled {
+                Ok(Ok(())) => {
+                    lease.return_clean();
+                    self.events
+                        .end(Failure::Interface("notification stream closed"));
+                    Ok(())
+                },
+                Ok(Err(err)) => {
+                    lease.retire_and_drop();
+                    self.events
+                        .end(Failure::Interface("notification stream closed"));
+                    Err(err.python(true, true))
+                },
+                Err(DirectWaitError::TimedOut) => {
+                    lease.spawn_cancel();
+                    lease.retire_and_drop();
+                    self.events
+                        .end(Failure::Interface("notification stream closed"));
+                    Err(blocking::timeout_error(
+                        py,
+                        "cleanup deadline expired",
+                        true,
+                        true,
+                    ))
+                },
+                Err(DirectWaitError::Py(err)) => {
+                    lease.spawn_cancel();
+                    lease.retire_and_drop();
+                    self.events
+                        .end(Failure::Interface("notification stream closed"));
+                    Err(err)
+                },
+                Err(DirectWaitError::Retired | DirectWaitError::NoInterest) => {
+                    lease.retire_and_drop();
+                    if let Some(err) = self.terminal_error() {
+                        return Err(err);
+                    }
+                    Err(Failure::Interface("connection unavailable").python(true, true))
+                },
+            }
+        } else {
+            lease.return_clean();
+            self.events
+                .end(Failure::Interface("notification stream closed"));
+            Ok(())
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn serve_direct(
+    py: Python<'_>,
+    state: Arc<DirectState>,
+    mut ds: DirectSession,
+    interrupted: &AtomicBool,
+    registration: Registration,
+    timeout: Option<Duration>,
+) -> PyResult<Subscription> {
+    let events = Events {
+        queue: Mutex::new(Queue {
+            messages: LinkedList::new(),
+            remaining: registration.budget,
+            terminal: None,
+        }),
+        available: Notify::new(),
+    };
+    let handle = ds.handle.clone_handle();
+    let outcome = {
+        let fut = pin!(async {
+            if let Err(err) = ds.drain_idle().await {
+                return Err((err, false));
+            }
+            registration
+                .command(&mut ds.session.wire, &registration.start, Some(&events))
+                .await
+                .map_err(|e| (e, true))
+        });
+        poll_blocking(py, &handle, &state.retired, fut, timeout)
+    };
+    let (lease, ()) = DirectLease::opened(py, state, ds, interrupted, outcome)?;
+    Ok(Subscription {
+        kind: SubscriptionKind::Direct(Box::new(parking_lot::Mutex::new(DirectSubscription {
+            lease: Some(lease),
+            registration,
+            events,
+        }))),
+    })
 }
 
 #[cfg(test)]

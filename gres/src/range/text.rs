@@ -1,26 +1,18 @@
 //! Parse the canonical range and multirange text emitted by PostgreSQL. Interior commas in quoted endpoints are data.
-use super::{EMPTY, LOWER_INC, UPPER_INC};
+use super::RangeFlags;
 use crate::composite::text::Fields;
 use crate::failure::Failure;
 
 /// An empty range has no fields. Otherwise the flags describe a pair of endpoint fields;
 /// a quoted empty field is present, while an omitted field is unbounded.
-pub(crate) fn bounds(data: &[u8]) -> Result<(u8, Fields<'_>), Failure> {
+pub(crate) fn bounds(data: &[u8]) -> Result<(RangeFlags, Fields<'_>), Failure> {
     if data == b"empty" {
-        return Ok((EMPTY, Fields::contents(&[])));
+        return Ok((RangeFlags::EMPTY, Fields::contents(&[])));
     }
     let bad = || Failure::Decoding("invalid PostgreSQL range text");
     let (&left, rest) = data.split_first().ok_or_else(bad)?;
     let (&right, inner) = rest.split_last().ok_or_else(bad)?;
-    let flags = match left {
-        b'[' => LOWER_INC,
-        b'(' => 0,
-        _ => return Err(bad()),
-    } | match right {
-        b']' => UPPER_INC,
-        b')' => 0,
-        _ => return Err(bad()),
-    };
+    let flags = RangeFlags::from_delimiters(left, right).ok_or_else(bad)?;
     Ok((flags, Fields::contents(inner)))
 }
 /// Visit complete member ranges without unescaping their endpoint text at the multirange layer.
@@ -30,10 +22,7 @@ pub(crate) fn members<E>(
     err: impl Fn(Failure) -> E,
 ) -> Result<usize, E> {
     let bad = || err(Failure::Decoding("invalid PostgreSQL multirange text"));
-    let mut rest = data
-        .strip_prefix(b"{")
-        .and_then(|s| s.strip_suffix(b"}"))
-        .ok_or_else(bad)?;
+    let mut rest = data.strip_circumfix(b"{", b"}").ok_or_else(bad)?;
     let mut count = 0_usize;
     while !rest.is_empty() {
         let end = if rest.starts_with(b"empty") {

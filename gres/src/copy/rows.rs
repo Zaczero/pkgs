@@ -1,7 +1,7 @@
 //! Binary COPY of Python records. Each selected value is consumed before requesting the next row.
 use bytes::{BufMut as _, BytesMut};
 use pyo3::class::gc::{PyTraverseError, PyVisit};
-use pyo3::exceptions::{PyAttributeError, PyKeyError};
+use pyo3::exceptions::PyKeyError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -196,32 +196,33 @@ impl RowEncoder {
             let mut write = || -> PyResult<()> {
                 let mut owned = None;
                 let borrowed;
-                let value = if let Shape::Tuple(tuple) = shape {
-                    borrowed = tuple.get_borrowed_item(i)?;
-                    &*borrowed
-                } else {
-                    owned.insert(match shape {
-                    Shape::Tuple(_) => unreachable!(),
-                    Shape::List(list) => list.get_item(i)?,
-                    Shape::Dict(dict) => dict
-                        .get_item(key)?
-                        .ok_or_else(|| error("expected a mapping key for the selected column"))?,
-                    Shape::Position => row.get_item(i)?,
-                    Shape::Key => row.get_item(key).map_err(|err| {
+                let value: &Bound<'_, PyAny> = match shape {
+                    Shape::Tuple(tuple) => {
+                        borrowed = tuple.get_borrowed_item(i)?;
+                        &borrowed
+                    },
+                    Shape::List(list) => owned.insert(list.get_item(i)?),
+                    Shape::Dict(dict) => {
+                        owned.insert(dict.get_item(key)?.ok_or_else(|| {
+                            error("expected a mapping key for the selected column")
+                        })?)
+                    },
+                    Shape::Position => owned.insert(row.get_item(i)?),
+                    Shape::Key => owned.insert(row.get_item(key).map_err(|err| {
                         if err.is_instance_of::<PyKeyError>(py) {
                             error("expected a mapping key for the selected column")
-                        } else { err }
-                    })?,
-                    Shape::Attribute => match row.getattr(key) {
-                        Ok(value) => value,
-                        Err(e) if e.is_instance_of::<PyAttributeError>(py) => {
+                        } else {
+                            err
+                        }
+                    })?),
+                    Shape::Attribute => {
+                        let Some(value) = row.getattr_opt(key)? else {
                             let err = error("expected a record attribute for the selected column");
                             err.value(py).setattr("args", (format!("no field {}; expected a record attribute for the selected column", key.repr()?),))?;
                             return Err(err);
-                        },
-                        Err(e) => return Err(e),
+                        };
+                        owned.insert(value)
                     },
-                })
                 };
                 if value.is_none() {
                     self.bytes.put_i32(-1);

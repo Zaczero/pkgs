@@ -22,13 +22,15 @@ from gres._authentication import (
     KeyPasswordProvider,
     OAuthProvider,
     PasswordProvider,
+    SyncCredentialDispatch,
 )
+from gres._config import ConnectionConfig, ConnectionSettings, expand_config
 from gres._conninfo import Conninfo, nonnegative_int, protocol_minor, switch
 from gres._deadline import INHERIT, InheritType, deadline, duration, observe_cleanup
 from gres._decoding import Decoding
 from gres._endpoints import endpoints
 from gres._executor import _SessionExecutor
-from gres._lib import Parameters, Route, SessionHandle, TcpOptions
+from gres._lib import Parameters, Route, SessionHandle, TcpOptions, Tls
 from gres._listener import _ListenSource
 from gres._resource import close_context, start_resource_task
 from gres._tls import resolve_tls
@@ -47,6 +49,9 @@ from gres._types import (
     TLSVersion,
 )
 
+# 3.0 pickles resolve ConnectionSettings in this module.
+__all__ = ['Connection', 'ConnectionSettings']
+
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
@@ -54,12 +59,8 @@ if TYPE_CHECKING:
     from opentelemetry.trace import TracerProvider
 
     from gres._copy_arrow import ProducerLease
+    from gres._sync_connection import SyncConnection
     from gres._telemetry import Telemetry
-
-if sys.version_info >= (3, 15):
-    from typing import TypedDict
-else:
-    from typing_extensions import TypedDict
 
 
 _NOTICE_LOG = logging.getLogger('gres.notice')
@@ -106,62 +107,197 @@ async def wait_closed(backend: SessionHandle, signals: 'Telemetry | None') -> No
     report_observations(backend, signals)
 
 
-class ConnectionSettings(TypedDict, total=False, closed=True):
-    """Keyword arguments shared by `Connection(**settings)` and `Pool(**settings)`.
-
-    Pass `dsn`, `Connection`'s `sequential` flag and pool sizing options separately.
-    """
-
-    service: str | None
-    servicefile: str | Path | None
-    host: str | Sequence[str] | None
-    hostaddr: str | Sequence[str] | None
-    port: int | str | Sequence[int] | None
-    target_session_attrs: TargetSessionAttrs | None
-    load_balance_hosts: LoadBalanceHosts | None
-    connect_timeout: float | None
-    keepalives: bool | None
-    keepalives_idle: int | None
-    keepalives_interval: int | None
-    keepalives_count: int | None
-    tcp_user_timeout: int | None
-    user: str | None
-    dbname: str | None
-    password: str | PasswordProvider | None
-    oauth_token: str | OAuthProvider | None
-    krbsrvname: str | None
-    gsslib: GSSLib | None
-    passfile: str | Path | None
-    sslmode: SSLMode | None
-    sslrootcert: str | Path | None
-    sslcert: str | Path | None
-    sslkey: str | Path | None
-    sslpassword: str | bytes | KeyPasswordProvider | None
-    sslcertmode: SSLCertMode | None
-    sslnegotiation: SSLNegotiation | None
-    sslsni: bool | None
-    ssl_min_protocol_version: TLSVersion | None
-    ssl_max_protocol_version: TLSVersion | Literal[''] | None
-    sslcrl: str | Path | None
-    channel_binding: ChannelBinding | None
-    require_auth: str | None
-    min_protocol_version: ProtocolVersion | None
-    max_protocol_version: ProtocolVersion | None
-    application_name: str | None
-    options: str | None
-    client_encoding: str | None
-    server_settings: Mapping[str, str] | None
-    pool_mode: PoolMode
-    auto_prepare: bool | None
-    decoding: Decoding | None
-    adapters: Sequence[TypeBinding]
-    open_timeout: float | None
-    operation_timeout: float | None
-    max_value_bytes: int | None
-    cleanup_timeout: float
-    tracer_provider: 'TracerProvider | None'
-    meter_provider: 'MeterProvider | None'
-    trace_query_text: bool
+def resolve_session_parts(
+    cfg: 'Connection | SyncConnection',
+    loop: asyncio.AbstractEventLoop | None,
+) -> tuple[
+    Route,
+    Tls | None,
+    Parameters,
+    float,
+    AuthOptions,
+    SessionMode,
+    tuple[object | None, object | None, object | None] | None,
+    int | None,
+    bool,
+    bool | None,
+]:
+    """Freeze file, environment and endpoint selection once for either async or sync connections."""
+    config = Conninfo(cfg._dsn, cfg._service, cfg._servicefile)
+    get = config.get
+    targets = endpoints(
+        get('host', cfg._host),
+        get('hostaddr', cfg._hostaddr),
+        get('port', cfg._port),
+    )
+    attrs = get('target_session_attrs', cfg._attrs)
+    if attrs is None:
+        attrs = 'any'
+    if attrs not in {
+        'any',
+        'read-write',
+        'read-only',
+        'primary',
+        'standby',
+        'prefer-standby',
+    }:
+        raise errors.ConfigurationError('unknown target_session_attrs')
+    balance = get('load_balance_hosts', cfg._balance)
+    if balance is None:
+        balance = 'disable'
+    if balance not in {'disable', 'random'}:
+        raise errors.ConfigurationError('load_balance_hosts must be disable or random')
+    try:
+        seconds = get('connect_timeout', cfg._connect_timeout)
+        budget = duration(
+            None if seconds is None else float(seconds), 'connect_timeout'
+        )
+    except ValueError:
+        raise errors.ConfigurationError('invalid connect_timeout') from None
+    binding = get('channel_binding', cfg._channel_binding)
+    if binding is None:
+        binding = 'prefer'
+    if binding not in {'require', 'prefer', 'disable'}:
+        raise errors.ConfigurationError(
+            'channel_binding must be require, prefer, or disable'
+        )
+    library = get('gsslib', cfg._gsslib)
+    native_library = 'sspi' if os.name == 'nt' else 'gssapi'
+    if library is not None and library != native_library:
+        raise errors.ConfigurationError(
+            f'gsslib must be {native_library} on this platform'
+        )
+    service = get('krbsrvname', cfg._krbsrvname)
+    if service is None:
+        service = 'postgres'
+    if not service or '\0' in service:
+        raise errors.ConfigurationError(
+            'krbsrvname must be a nonempty service name without NUL'
+        )
+    key_password = get('sslpassword', cfg._sslpassword)
+    tls = resolve_tls(
+        files=config.files,
+        mode=get('sslmode', cfg._sslmode),
+        roots=get('sslrootcert', cfg._sslrootcert),
+        cert=get('sslcert', cfg._sslcert),
+        key=get('sslkey', cfg._sslkey),
+        password=key_password,
+        certmode=get('sslcertmode', cfg._sslcertmode),
+        negotiation=get('sslnegotiation', cfg._sslnegotiation),
+        sni=get('sslsni', cfg._sslsni),
+        minimum=get('ssl_min_protocol_version', cfg._ssl_min_protocol_version),
+        maximum=get('ssl_max_protocol_version', cfg._ssl_max_protocol_version),
+        crl=get('sslcrl', cfg._sslcrl),
+        tcp=any(
+            address
+            or os.name == 'nt'
+            or not (
+                os.path.isabs(host)
+                or (sys.platform.startswith('linux') and host.startswith('@'))
+            )
+            for host, address, _ in targets
+        ),
+    )
+    password = get('password', cfg._password)
+    user = get('user', cfg._user)
+    if not user:
+        try:
+            user = getpass.getuser()
+        except (OSError, KeyError) as exc:
+            raise errors.ConfigurationError(
+                'set user or PGUSER when no operating-system account name is available'
+            ) from exc
+    db = get('dbname', cfg._database) or user
+    if cfg._signals is not None:
+        cfg._signals.describe(db, targets)
+    app = get('application_name', cfg._app)
+    if app is None:
+        app = get('fallback_application_name', None)
+    options = get('options', cfg._options)
+    encoding = get('client_encoding', cfg._encoding)
+    lowest, highest = cfg._protocol
+    protocol = (
+        protocol_minor(get('min_protocol_version', lowest), 'min_protocol_version', 0),
+        protocol_minor(get('max_protocol_version', highest), 'max_protocol_version', 2),
+    )
+    if protocol[0] > protocol[1]:
+        raise errors.ConfigurationError(
+            'min_protocol_version is newer than max_protocol_version'
+        )
+    parameters = Parameters(
+        user,
+        db,
+        'gres' if app is None else app,
+        options or '',
+        'UTF8' if encoding is None else encoding,
+        dict(cfg._settings or {}),
+        protocol,
+    )
+    passfile = None
+    if password is None:
+        selected = get('passfile', cfg._passfile)
+        if selected is not None:
+            passfile = Path(selected).absolute()
+        else:
+            passfile = config.files.password()
+    callbacks: tuple[object | None, object | None, object | None] | None = None
+    if callable(password) or callable(key_password) or callable(cfg._oauth_token):
+        if loop is not None:
+            dispatch: CredentialDispatch | SyncCredentialDispatch = CredentialDispatch(
+                password if callable(password) else None,
+                key_password if callable(key_password) else None,
+                cfg._oauth_token if callable(cfg._oauth_token) else None,
+                db,
+                user,
+                loop,
+            )
+        else:
+            dispatch = SyncCredentialDispatch(
+                password if callable(password) else None,  # pyright: ignore[reportArgumentType] - SyncConnection only accepts sync providers.
+                key_password if callable(key_password) else None,  # pyright: ignore[reportArgumentType] - SyncConnection only accepts sync providers.
+                cfg._oauth_token if callable(cfg._oauth_token) else None,  # pyright: ignore[reportArgumentType] - SyncConnection only accepts sync providers.
+                db,
+                user,
+            )
+        callbacks = (
+            dispatch.password if callable(password) else None,
+            dispatch.key_password if callable(key_password) else None,
+            dispatch.oauth if callable(cfg._oauth_token) else None,
+        )
+    tcp = TcpOptions(
+        switch(get('keepalives', cfg._keepalives), 'keepalives'),
+        nonnegative_int(
+            get('keepalives_idle', cfg._keepalives_idle), 'keepalives_idle'
+        ),
+        nonnegative_int(
+            get('keepalives_interval', cfg._keepalives_interval),
+            'keepalives_interval',
+        ),
+        nonnegative_int(
+            get('keepalives_count', cfg._keepalives_count), 'keepalives_count'
+        ),
+        nonnegative_int(
+            get('tcp_user_timeout', cfg._tcp_user_timeout), 'tcp_user_timeout'
+        ),
+    )
+    return (
+        Route(targets, attrs, balance == 'random', budget or None, tcp),
+        tls,
+        parameters,
+        cfg._cleanup_timeout,
+        AuthOptions(
+            password if isinstance(password, str) else passfile,
+            cfg._oauth_token if isinstance(cfg._oauth_token, str) else None,
+            binding,
+            service,
+            get('require_auth', cfg._require_auth) or '',
+        ),
+        cfg._session_mode(),
+        callbacks,
+        cfg._max_value_bytes,
+        cfg._signals is not None and cfg._signals.metered,
+        cfg._auto_prepare,
+    )
 
 
 class Connection(_SessionExecutor, _ListenSource):
@@ -170,9 +306,11 @@ class Connection(_SessionExecutor, _ListenSource):
     Options use libpq names. For each one, an explicit argument overrides the
     connection string, which overrides the selected service section, then the
     PostgreSQL environment variable where one exists, then the default.
+    Credential providers run on the opening event loop. They can be async or
+    synchronous; use an async function if obtaining the credential can block.
 
     Args:
-        dsn: A PostgreSQL URI or keyword connection string. Unsupported
+        dsn: A `ConnectionConfig`, PostgreSQL URI or keyword connection string. Unsupported
             parameters are errors.
         service: Service section to read (`PGSERVICE`).
         servicefile: Service definitions file (`PGSERVICEFILE`); otherwise the
@@ -198,9 +336,9 @@ class Connection(_SessionExecutor, _ListenSource):
             unacknowledged. Linux only.
         user: Database role (`PGUSER`).
         dbname: Database name (`PGDATABASE`).
-        password: Password, or an async provider called only when the server
+        password: Password, or a provider called only when the server
             requests a password mechanism (`PGPASSWORD`).
-        oauth_token: Bearer token, or an async provider that may first return
+        oauth_token: Bearer token, or a provider that may first return
             `None` to request the server's discovery metadata.
         krbsrvname: Kerberos service name (`PGKRBSRVNAME`). Defaults to
             `postgres`.
@@ -214,7 +352,7 @@ class Connection(_SessionExecutor, _ListenSource):
             (`PGSSLROOTCERT`).
         sslcert: PEM client certificate chain, leaf first (`PGSSLCERT`).
         sslkey: Private key for `sslcert` (`PGSSLKEY`).
-        sslpassword: Passphrase for an encrypted PKCS#8 `sslkey`, or an async
+        sslpassword: Passphrase for an encrypted PKCS#8 `sslkey`, or a
             provider called only for an encrypted key.
         sslcertmode: Whether to send a client certificate (`PGSSLCERTMODE`).
             `disable` also skips the conventional per-user certificate files.
@@ -300,9 +438,10 @@ class Connection(_SessionExecutor, _ListenSource):
     _closed = False
     _close_task: asyncio.Task[None] | None = None
 
+    @expand_config(synchronous=False)
     def __init__(
         self,
-        dsn: str | None = None,
+        dsn: str | ConnectionConfig | None = None,
         *,
         service: str | None = None,
         servicefile: str | Path | None = None,
@@ -319,8 +458,8 @@ class Connection(_SessionExecutor, _ListenSource):
         tcp_user_timeout: int | None = None,
         user: str | None = None,
         dbname: str | None = None,
-        password: str | PasswordProvider | None = None,
-        oauth_token: str | OAuthProvider | None = None,
+        password: str | PasswordProvider | PasswordProvider[str] | None = None,
+        oauth_token: str | OAuthProvider | OAuthProvider[str | None] | None = None,
         krbsrvname: str | None = None,
         gsslib: GSSLib | None = None,
         passfile: str | Path | None = None,
@@ -328,7 +467,11 @@ class Connection(_SessionExecutor, _ListenSource):
         sslrootcert: str | Path | None = None,
         sslcert: str | Path | None = None,
         sslkey: str | Path | None = None,
-        sslpassword: str | bytes | KeyPasswordProvider | None = None,
+        sslpassword: str
+        | bytes
+        | KeyPasswordProvider
+        | KeyPasswordProvider[str | bytes]
+        | None = None,
         sslcertmode: SSLCertMode | None = None,
         sslnegotiation: SSLNegotiation | None = None,
         sslsni: bool | None = None,
@@ -364,6 +507,9 @@ class Connection(_SessionExecutor, _ListenSource):
             from gres._telemetry import Telemetry
 
             self._signals = Telemetry(tracer_provider, meter_provider, trace_query_text)
+        assert not isinstance(
+            dsn, ConnectionConfig
+        )  # Expanded before applying defaults.
         self._dsn = dsn
         self._service = service
         self._servicefile = servicefile
@@ -446,6 +592,49 @@ class Connection(_SessionExecutor, _ListenSource):
             state = 'opening' if self._opening else 'unopened'
         return f'<gres.Connection {state}>'
 
+    @property
+    def is_open(self) -> bool:
+        """Whether this connection currently holds an open, unclosed session."""
+        return not self._closed and self._backend is not None
+
+    @property
+    def closed(self) -> bool:
+        """Whether this connection has been closed or invalidated."""
+        return self._closed
+
+    @property
+    def in_transaction(self) -> bool:
+        """Whether the server session is currently inside a transaction block."""
+        return (
+            self._backend is not None
+            and not self._closed
+            and self._backend.in_transaction
+        )
+
+    @property
+    def backend_pid(self) -> int | None:
+        """Process ID of the connected PostgreSQL backend, or `None` when not open."""
+        return (
+            None if self._closed or self._backend is None else self._backend.backend_pid
+        )
+
+    @property
+    def server_version(self) -> tuple[int, ...] | None:
+        """Parsed server version tuple (e.g. `(18, 7)`), or `None` when not open."""
+        return (
+            None
+            if self._closed or self._backend is None
+            else self._backend.server_version
+        )
+
+    def parameter_status(self, name: str) -> str | None:
+        """Return the latest server-reported `ParameterStatus` value for `name`, or `None`."""
+        return (
+            None
+            if self._closed or self._backend is None
+            else self._backend.parameter_status(name)
+        )
+
     async def open(self) -> None:
         """Open the session, or return if it is already open on this loop."""
         self._loop = self._check_loop()
@@ -455,7 +644,7 @@ class Connection(_SessionExecutor, _ListenSource):
             return
         self._opening = True
         try:
-            async with deadline(self._open_timeout):
+            async with deadline(self._open_timeout, unavailable=True):
                 if self._retiring_startup is not None:
                     await wait_closed(self._retiring_startup, self._signals)
                     self._retiring_startup = None
@@ -500,179 +689,7 @@ class Connection(_SessionExecutor, _ListenSource):
         self, loop: asyncio.AbstractEventLoop
     ) -> Callable[[], SessionHandle]:
         """Freeze file, environment and endpoint selection once, outside the opening loop."""
-        config = Conninfo(self._dsn, self._service, self._servicefile)
-        get = config.get
-        targets = endpoints(
-            get('host', self._host),
-            get('hostaddr', self._hostaddr),
-            get('port', self._port),
-        )
-        attrs = get('target_session_attrs', self._attrs)
-        if attrs is None:
-            attrs = 'any'
-        if attrs not in {
-            'any',
-            'read-write',
-            'read-only',
-            'primary',
-            'standby',
-            'prefer-standby',
-        }:
-            raise errors.ConfigurationError('unknown target_session_attrs')
-        balance = get('load_balance_hosts', self._balance)
-        if balance is None:
-            balance = 'disable'
-        if balance not in {'disable', 'random'}:
-            raise errors.ConfigurationError(
-                'load_balance_hosts must be disable or random'
-            )
-        try:
-            seconds = get('connect_timeout', self._connect_timeout)
-            budget = duration(
-                None if seconds is None else float(seconds), 'connect_timeout'
-            )
-        except ValueError:
-            raise errors.ConfigurationError('invalid connect_timeout') from None
-        binding = get('channel_binding', self._channel_binding)
-        if binding is None:
-            binding = 'prefer'
-        if binding not in {'require', 'prefer', 'disable'}:
-            raise errors.ConfigurationError(
-                'channel_binding must be require, prefer, or disable'
-            )
-        library = get('gsslib', self._gsslib)
-        native_library = 'sspi' if os.name == 'nt' else 'gssapi'
-        if library is not None and library != native_library:
-            raise errors.ConfigurationError(
-                f'gsslib must be {native_library} on this platform'
-            )
-        service = get('krbsrvname', self._krbsrvname)
-        if service is None:
-            service = 'postgres'
-        if not service or '\0' in service:
-            raise errors.ConfigurationError(
-                'krbsrvname must be a nonempty service name without NUL'
-            )
-        key_password = get('sslpassword', self._sslpassword)
-        tls = resolve_tls(
-            files=config.files,
-            mode=get('sslmode', self._sslmode),
-            roots=get('sslrootcert', self._sslrootcert),
-            cert=get('sslcert', self._sslcert),
-            key=get('sslkey', self._sslkey),
-            password=key_password,
-            certmode=get('sslcertmode', self._sslcertmode),
-            negotiation=get('sslnegotiation', self._sslnegotiation),
-            sni=get('sslsni', self._sslsni),
-            minimum=get('ssl_min_protocol_version', self._ssl_min_protocol_version),
-            maximum=get('ssl_max_protocol_version', self._ssl_max_protocol_version),
-            crl=get('sslcrl', self._sslcrl),
-            tcp=any(
-                address
-                or os.name == 'nt'
-                or not (
-                    os.path.isabs(host)
-                    or (sys.platform.startswith('linux') and host.startswith('@'))
-                )
-                for host, address, _ in targets
-            ),
-        )
-        password = get('password', self._password)
-        user = get('user', self._user)
-        if not user:
-            try:
-                user = getpass.getuser()
-            except (OSError, KeyError) as exc:
-                raise errors.ConfigurationError(
-                    'set user or PGUSER when no operating-system account name is available'
-                ) from exc
-        db = get('dbname', self._database) or user
-        if self._signals is not None:
-            self._signals.describe(db, targets)
-        app = get('application_name', self._app)
-        if app is None:
-            app = get('fallback_application_name', None)
-        options = get('options', self._options)
-        encoding = get('client_encoding', self._encoding)
-        lowest, highest = self._protocol
-        protocol = (
-            protocol_minor(
-                get('min_protocol_version', lowest), 'min_protocol_version', 0
-            ),
-            protocol_minor(
-                get('max_protocol_version', highest), 'max_protocol_version', 2
-            ),
-        )
-        if protocol[0] > protocol[1]:
-            raise errors.ConfigurationError(
-                'min_protocol_version is newer than max_protocol_version'
-            )
-        parameters = Parameters(
-            user,
-            db,
-            'gres' if app is None else app,
-            options or '',
-            'UTF8' if encoding is None else encoding,
-            dict(self._settings or {}),
-            protocol,
-        )
-        passfile = None
-        if password is None:
-            selected = get('passfile', self._passfile)
-            if selected is not None:
-                passfile = Path(selected).absolute()
-            else:
-                passfile = config.files.password()
-        callbacks = None
-        if callable(password) or callable(key_password) or callable(self._oauth_token):
-            dispatch = CredentialDispatch(
-                password if callable(password) else None,
-                key_password if callable(key_password) else None,
-                self._oauth_token if callable(self._oauth_token) else None,
-                db,
-                user,
-                loop,
-            )
-            callbacks = (
-                dispatch.password if callable(password) else None,
-                dispatch.key_password if callable(key_password) else None,
-                dispatch.oauth if callable(self._oauth_token) else None,
-            )
-        tcp = TcpOptions(
-            switch(get('keepalives', self._keepalives), 'keepalives'),
-            nonnegative_int(
-                get('keepalives_idle', self._keepalives_idle), 'keepalives_idle'
-            ),
-            nonnegative_int(
-                get('keepalives_interval', self._keepalives_interval),
-                'keepalives_interval',
-            ),
-            nonnegative_int(
-                get('keepalives_count', self._keepalives_count), 'keepalives_count'
-            ),
-            nonnegative_int(
-                get('tcp_user_timeout', self._tcp_user_timeout), 'tcp_user_timeout'
-            ),
-        )
-        return partial(
-            SessionHandle.start,
-            Route(targets, attrs, balance == 'random', budget or None, tcp),
-            tls,
-            parameters,
-            self._cleanup_timeout,
-            AuthOptions(
-                password if isinstance(password, str) else passfile,
-                self._oauth_token if isinstance(self._oauth_token, str) else None,
-                binding,
-                service,
-                get('require_auth', self._require_auth) or '',
-            ),
-            self._session_mode(),
-            callbacks,
-            self._max_value_bytes,
-            self._signals is not None and self._signals.metered,
-            self._auto_prepare,
-        )
+        return partial(SessionHandle.start, *resolve_session_parts(self, loop))
 
     def _session_mode(self) -> SessionMode:
         # The worker never reuses a named statement across backend changes unless
@@ -974,7 +991,10 @@ class _Operation:
                             scope._record_loss('rolled_back')
                         if self.control is None:
                             exc._transaction_outcome = scope._lost_outcome or 'unknown'
-                        scope._check_expiry(db, sent=backend.possibly_sent)
+                        # A settled COPY failure preceded the cleanup that
+                        # crossed the deadline. Keep the producer's error.
+                        if db._phase != 'settled':
+                            scope._check_expiry(db, sent=backend.possibly_sent)
                 elif scope is not None and self.control is None:
                     exc._transaction_aborted = scope._requires_rollback()
         finally:

@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
     from gres._connection import Connection
     from gres._lib import SessionHandle
+    from gres._sync_connection import SyncConnection
+    from gres._sync_transaction import _SyncScope
 
 
 async def finish_transaction(
@@ -89,8 +91,8 @@ async def finish_transaction(
 
 def _finish_failed(
     exc: BaseException,
-    db: Connection,
-    scope: Transaction | None,
+    db: Connection | SyncConnection,
+    scope: Transaction | _SyncScope | None,
     control: TransactionControl,
     admitted: SessionHandle | None,
     *,
@@ -109,7 +111,7 @@ def _finish_failed(
             rollback
             or (error is not None and error.dispatch_state == 'not_sent')
             or (
-                isinstance(exc, asyncio.CancelledError)
+                isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt))
                 and db._closed
                 and admitted is not None
                 and not admitted.possibly_sent
@@ -154,6 +156,7 @@ def _finish_failed(
             unknown = errors.CommitOutcomeUnknownError('COMMIT was not acknowledged')
             unknown._transaction_outcome = 'unknown'
             unknown._dispatch_state = error.dispatch_state
+            unknown._database_unavailable = error.database_unavailable
             unknown._sqlstate = error.sqlstate
             unknown._connection_invalidated = error.connection_invalidated
             raise unknown from error
@@ -168,6 +171,7 @@ class Transaction(_SessionExecutor):
 
     _control_timeout: InheritType | None = INHERIT
     _lost_outcome: TransactionOutcome | None = None
+    _nested = False
     _db: Connection | None = None
     _parent: Transaction | None = None
     _lease: AbstractAsyncContextManager[_SessionExecutor] | None = None
@@ -198,7 +202,9 @@ class Transaction(_SessionExecutor):
     @property
     def _connection(self) -> Connection:
         if self._db is None:
-            raise errors.InterfaceError('transaction scope is not active')
+            failure = errors.InterfaceError('transaction scope is not active')
+            failure._mark_dispatch('not_sent')
+            raise failure
         return self._db
 
     @property
@@ -296,6 +302,7 @@ class Transaction(_SessionExecutor):
                     'a nested transaction is a savepoint; it keeps the isolation level, '
                     'read-only and deferrable settings of the enclosing transaction'
                 )
+            self._nested = True
             control = TransactionControl.savepoint()
         elif control is None:
             control = TransactionControl()
@@ -345,6 +352,15 @@ class Transaction(_SessionExecutor):
                 await borrowed.__aexit__(type(primary), primary, primary.__traceback__)
             raise
         return self
+
+    def __repr__(self) -> str:
+        state = self.outcome or ('active' if self._db is not None else 'unentered')
+        kind = 'savepoint' if self._nested else 'transaction'
+        return f'<gres.Transaction {kind} {state}>'
+
+    def savepoint(self, *, timeout: float | None = None) -> Transaction:
+        """Create a savepoint nested in this transaction."""
+        return self.transaction(timeout=timeout)
 
     async def rollback(self) -> None:
         """End this transaction or savepoint now. Repeating a rollback is a no-op.
@@ -398,6 +414,7 @@ class Transaction(_SessionExecutor):
                 loss._connection_invalidated = db._closed
                 loss._transaction_aborted = True
                 if isinstance(batch, errors.Error):
+                    loss._database_unavailable = batch.database_unavailable
                     loss._batch_index = batch.batch_index
                     loss._sqlstate = batch.sqlstate
                 raise loss from batch

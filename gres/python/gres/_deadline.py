@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import time
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from enum import Enum
@@ -44,6 +45,15 @@ def remaining(expires: float | None) -> float | None:
     )
 
 
+def sync_expires_after(seconds: float | None) -> float | None:
+    """Start a monotonic budget once for synchronous operations, before session acquisition."""
+    return None if seconds is None else time.monotonic() + seconds
+
+
+def sync_remaining(expires: float | None) -> float | None:
+    return None if expires is None else max(0.0, expires - time.monotonic())
+
+
 def earlier(a: float | None, b: float | None) -> float | None:
     return b if a is None else a if b is None else min(a, b)
 
@@ -57,20 +67,31 @@ def deadline(
     backend: SessionHandle | None = None,
     scope: 'Transaction | None' = None,
     waiting: str = 'opening',
+    unavailable: bool = False,
 ) -> AbstractAsyncContextManager[asyncio.Timeout | None]:
     """Arm the caller-task timer only when there is a deadline to enforce.
 
     Without a backend, `waiting` names what the caller was waiting for in the message.
+    Set `unavailable` for opening or checkout, not for operations or cleanup.
     """
-    return UNTIMED if value is None else _timed(value, backend, scope, waiting)
+    return (
+        UNTIMED
+        if value is None
+        else _timed(value, backend, scope, waiting, unavailable)
+    )
 
 
 @asynccontextmanager
 async def _timed(
-    value: float, backend: SessionHandle | None, scope: 'Transaction | None', waiting: str
+    value: float,
+    backend: SessionHandle | None,
+    scope: 'Transaction | None',
+    waiting: str,
+    unavailable: bool,
 ) -> AsyncGenerator[asyncio.Timeout, None]:
     if value == 0:
         failure = errors.TimeoutError('deadline expired before dispatch', sent=False)
+        failure._database_unavailable = unavailable
         if scope is not None:
             failure._transaction_aborted = scope._requires_rollback()
         raise failure
@@ -97,6 +118,7 @@ async def _timed(
             sent=backend is not None and backend.possibly_sent,
             invalidated=backend is not None and backend.retiring,
         )
+        failure._database_unavailable = unavailable
         if scope is not None:
             failure._transaction_aborted = scope._requires_rollback()
         raise failure from exc

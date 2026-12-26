@@ -1,10 +1,17 @@
 //! Python bindings for the Gres PostgreSQL driver.
-#![feature(once_cell_try, iter_array_chunks, portable_simd)]
+#![feature(
+    ascii_char,
+    integer_casts,
+    iter_array_chunks,
+    once_cell_try,
+    portable_simd
+)]
 use pyo3::prelude::*;
 mod array;
 mod auth;
 mod batch;
 mod bindings;
+mod blocking;
 mod buffer;
 mod bytea;
 mod catalog;
@@ -27,12 +34,14 @@ mod projection;
 mod provider;
 mod pull;
 mod query;
+mod quote;
 mod range;
 mod rows;
 mod session;
 mod startup;
 mod statements;
 mod supervisor;
+mod sync_pool;
 mod temporal;
 mod tls;
 mod transaction;
@@ -49,6 +58,7 @@ fn gres_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bindings::sql_summary, m)?)?;
     m.add_class::<batch::PackedGroup>()?;
     m.add_function(wrap_pyfunction!(batch::pack_group, m)?)?;
+    m.add_function(wrap_pyfunction!(batch::pack_group_sync, m)?)?;
     m.add_function(wrap_pyfunction!(batch::row_count, m)?)?;
     m.add_function(wrap_pyfunction!(rows::registered_object, m)?)?;
     m.add_class::<composite::RecordCodec>()?;
@@ -70,6 +80,12 @@ fn gres_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<query::WirePlan>()?;
     m.add_class::<pool::PoolGate>()?;
     m.add_class::<pool::PoolSlot>()?;
+    m.add_class::<blocking::Resolved>()?;
+    m.add_class::<blocking::DeadlineTimer>()?;
+    m.add_function(wrap_pyfunction!(blocking::drive_sync, m)?)?;
+    m.add_function(wrap_pyfunction!(blocking::enable_deferred_refcount, m)?)?;
+    m.add_class::<sync_pool::SessionTemplate>()?;
+    m.add_class::<sync_pool::SyncPoolCore>()?;
     m.add_class::<portal::Portal>()?;
     m.add_function(wrap_pyfunction!(columnar::null_column, m)?)?;
     m.add_function(wrap_pyfunction!(ewkb::empty_ewkb, m)?)?;
@@ -80,8 +96,11 @@ fn gres_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<columnar::ArrowLayout>()?;
     m.add_class::<columnar::ArrowPortal>()?;
     m.add_class::<prepared::PreparedStatement>()?;
+    m.add_class::<prepared::SyncPreparedStatement>()?;
+    m.add_class::<prepared::SyncConnFlags>()?;
     m.add_class::<prepared::Continuation>()?;
     m.add_function(wrap_pyfunction!(prepared::prepared_statement, m)?)?;
+    m.add_function(wrap_pyfunction!(prepared::sync_prepared_statement, m)?)?;
     m.add_class::<projection::RowBatch>()?;
     m.add_class::<projection::Projection>()?;
     m.add_class::<projection::RowChecks>()?;

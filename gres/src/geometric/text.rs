@@ -5,9 +5,7 @@ const fn invalid() -> Failure {
     Failure::Decoding("invalid PostgreSQL geometric text")
 }
 fn framed(s: &str, start: char, end: char) -> Result<&str, Failure> {
-    s.strip_prefix(start)
-        .and_then(|v| v.strip_suffix(end))
-        .ok_or_else(invalid)
+    s.strip_circumfix(start, end).ok_or_else(invalid)
 }
 fn number(s: &str) -> Result<f64, Failure> {
     s.parse().map_err(|_| invalid())

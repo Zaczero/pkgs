@@ -812,7 +812,7 @@ def test_nested_wire_codec(postgres: Postgres, binary: bool) -> None:
 def test_enum_binding_scope_and_members(postgres: Postgres) -> None:
     from enum import Enum
 
-    from gres import EnumBinding, Identifier, Pool, cast
+    from gres import EnumBinding, Identifier, cast
 
     class Phase(Enum):
         QUEUED = 1
@@ -827,13 +827,7 @@ def test_enum_binding_scope_and_members(postgres: Postgres) -> None:
             await native.execute(
                 "CREATE TYPE binding_phase AS ENUM ('pending','complete','later'); CREATE TABLE binding_jobs(p binding_phase, history binding_phase[])"
             )
-            async with Pool(
-                host=postgres.host,
-                port=postgres.port,
-                dbname='postgres',
-                user='gres_test',
-                password=postgres.password,
-                sslrootcert=postgres.cert,
+            async with postgres.pool(
                 adapters=(binding,),
             ) as pool:
                 await pool.execute(
@@ -1734,6 +1728,18 @@ def test_data_library_values_and_sequences_bind(postgres: Postgres) -> None:
     asyncio.run(run())
 
 
+def test_geometric_pickle_preserves_order_and_closure() -> None:
+    import pickle
+
+    from gres import PgPath, PgPolygon
+
+    points = [(1.0, -2.0), (3.0, 4.0), (0.0, 5.0)]
+    for value in (PgPath(points), PgPath(points, closed=True), PgPolygon(points)):
+        restored = pickle.loads(pickle.dumps(value))  # ruff: ignore[suspicious-pickle-usage] - locally serialized fixture.
+        assert type(restored) is type(value)
+        assert restored == value
+
+
 def test_value_types_share_one_protocol() -> None:
     """Immutable values hash consistently with ==, match positionally and replace through their
     constructor; same-typed fixed fields unpack and point sequences behave as sequences.
@@ -2186,6 +2192,42 @@ def test_postgres_timestamp_domain(postgres: Postgres) -> None:
                 (Infinity.POSITIVE,),
                 (None,),
             ]
+
+    asyncio.run(run())
+
+
+def test_arrow_timestamp_copy(postgres: Postgres) -> None:
+    from datetime import UTC, datetime
+
+    async def run() -> None:
+        stamp = datetime.fromisoformat('1999-12-31T23:59:59.123456+05:30')
+        wall = stamp.replace(tzinfo=None)
+        async with postgres.connect(
+            server_settings={'TimeZone': 'America/New_York'}
+        ) as db:
+            await db.execute(
+                'CREATE TEMP TABLE stamps(wall timestamp, instant timestamptz)'
+            )
+            async with db.stream_arrow(
+                'SELECT $1::timestamp AS wall, NULL::timestamptz AS instant '
+                'UNION ALL SELECT NULL, $2::timestamptz',
+                (wall, stamp),
+            ) as stream:
+                batch = await anext(stream)
+            await db.copy_from_arrow('stamps', batch)
+            assert await db.fetch_all(
+                'SELECT wall, instant FROM stamps ORDER BY wall', row=tuple
+            ) == [(wall, None), (None, stamp.astimezone(UTC))]
+
+            await db.execute(
+                'CREATE TEMP TABLE swapped(wall timestamptz, instant timestamp)'
+            )
+            for name in ('wall', 'instant'):
+                with pytest.raises(
+                    errors.EncodingError,
+                    match='incompatible PostgreSQL timestamp storage',
+                ):
+                    await db.copy_from_arrow('swapped', batch, columns=[name])
 
     asyncio.run(run())
 

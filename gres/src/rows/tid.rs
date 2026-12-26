@@ -32,8 +32,7 @@ impl Tid {
     pub(crate) fn parse(s: &str) -> Result<Self, Failure> {
         let bad = || Failure::Decoding("invalid PostgreSQL tid text");
         let (b, o) = s
-            .strip_prefix('(')
-            .and_then(|s| s.strip_suffix(')'))
+            .strip_circumfix('(', ')')
             .and_then(|s| s.split_once(','))
             .ok_or_else(bad)?;
         Ok(Self(

@@ -33,10 +33,7 @@ impl Parser<'_> {
     fn number(&mut self, term: u8) -> Result<i32, Failure> {
         let (literal, rest) = self.rest.split_once(|&ch| ch == term).ok_or_else(invalid)?;
         self.rest = rest;
-        str::from_utf8(literal)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(invalid)
+        i32::from_ascii_bytes(literal).map_err(|_| invalid())
     }
     fn leaf(&mut self) -> Result<Option<&[u8]>, Failure> {
         if self.take(b'"') {

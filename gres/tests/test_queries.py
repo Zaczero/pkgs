@@ -404,6 +404,13 @@ def test_captured_queries(postgres: Postgres) -> None:
             )
             with pytest.raises(TypeError, match='pass no separate params'):
                 await db.fetch_one(insert, params=(), row=scalar(int))
+            with pytest.raises(TypeError, match='pass no separate params'):
+                await db.execute(insert, (9,))
+            with pytest.raises(TypeError, match='pass no separate params'):
+                await db.fetch_arrow(insert, (9,))
+            with pytest.raises(TypeError, match='pass no separate params'):
+                async with db.copy_out(Template('COPY captured_values TO STDOUT'), ()):
+                    pytest.fail('unexpected COPY dispatch')
             assert await db.fetch_one(insert, params=None, row=scalar(int)) == 7
             # A prepared call or batch item can repeat the captured values,
             # but a non-empty set must never silently override or discard them.
@@ -438,6 +445,126 @@ def test_captured_queries(postgres: Postgres) -> None:
             ):
                 with pytest.raises(errors.EncodingError):
                     await db.fetch_one(bad)
+
+    asyncio.run(run())
+
+
+def test_template_parameter_diagnostics(postgres: Postgres) -> None:
+    templates = pytest.importorskip(
+        'string.templatelib', reason='native templates require CPython 3.14+'
+    )
+    Template, Interpolation = templates.Template, templates.Interpolation
+
+    from pickle import dumps, loads
+
+    from gres import Query, and_
+
+    def check(error: errors.EncodingError, prefix: str) -> None:
+        assert str(error).startswith(prefix)
+        assert error.parameter_name is None
+        assert error.parameter_position == 1
+        assert error.phase == 'encode'
+
+    async def run() -> None:
+        station_id = object()
+        fragment = Template('42 = ', Interpolation(station_id, 'station.id'), '::int')
+        sql = Query(
+            'SELECT $first::int WHERE $predicate',
+            {
+                'first': 7,
+                'predicate': and_(fragment),
+            },
+        )
+        async with postgres.connect() as db:
+            with pytest.raises(errors.EncodingError) as direct:
+                await db.fetch_one(
+                    Template(
+                        'SELECT ', Interpolation(station_id, 'station_id'), '::int'
+                    )
+                )
+            check(direct.value, '$1 {station_id}: ')  # ruff: ignore[possibly-missing-f-string-prefix] - literal braces in the message.
+
+            with pytest.raises(errors.EncodingError) as composed:
+                await db.fetch_one(loads(dumps(sql)))  # ruff: ignore[suspicious-pickle-usage] - in-process round trip.
+            # $2 on the wire, but the first interpolation of the nested template.
+            check(composed.value, '$1 {station.id}: ')
+
+            async with db.prepare(sql) as prepared:
+                with pytest.raises(errors.EncodingError) as prepared_error:
+                    await prepared.fetch_one()
+                check(prepared_error.value, '$1 {station.id}: ')
+
+            await db.execute('CREATE TEMP TABLE template_diagnostics (v int)')
+            insert = Query(
+                'INSERT INTO template_diagnostics SELECT $v WHERE $predicate',
+                {
+                    'predicate': fragment,
+                },
+            )
+            with pytest.raises(errors.EncodingError) as batch:
+                await db.execute_many(insert, [{'v': 1}])
+            check(batch.value, 'parameter_sets[0]: $1 {station.id}: ')
+            assert batch.value.batch_index == 0
+
+            n = '20000101'
+            repeated = Template(
+                'SELECT ',
+                Interpolation(n, 'n'),
+                '::int, (',
+                Interpolation(n, 'n'),
+                '::date)::text',
+            )
+            assert await db.fetch_one(repeated, row=tuple) == (20000101, '2000-01-01')
+
+    asyncio.run(run())
+
+
+def test_template_parameter_diagnostics_omit_values(postgres: Postgres) -> None:
+    templates = pytest.importorskip(
+        'string.templatelib', reason='native templates require CPython 3.14+'
+    )
+    Template, Interpolation = templates.Template, templates.Interpolation
+    marker = 'private-bind-canary'
+
+    def lookup(_key: str) -> str:
+        return marker
+
+    # Compile real t-strings without requiring Python 3.14 syntax at test import time.
+    literal = eval('t"SELECT {\'private-bind-canary\'}::text"')  # ruff: ignore[eval] - fixed test source.
+    call = eval(  # ruff: ignore[eval] - fixed test source.
+        't"SELECT {lookup(\'private-lookup-key\')}::text"', {'lookup': lookup}
+    )
+
+    async def run() -> None:
+        async with postgres.connect(max_value_bytes=8) as db:
+            for sql in (
+                literal,
+                call,
+                Template('SELECT ', Interpolation(marker, ''), '::text'),
+                Template('SELECT ', Interpolation(marker, 'station\n.id'), '::text'),
+                Template('SELECT ', Interpolation(marker, 'a' * 81), '::text'),
+                Template('SELECT ', Interpolation(marker, '\ud800'), '::text'),
+            ):
+                with pytest.raises(errors.EncodingError) as caught:
+                    await db.fetch_one(sql)
+                error = caught.value
+                assert str(error).startswith('$1: ')
+                assert error.parameter_position == 1
+                diagnostic = repr((
+                    error,
+                    vars(error),
+                    error.__cause__,
+                    error.__context__,
+                ))
+                assert marker not in diagnostic
+                assert 'private-lookup-key' not in diagnostic
+
+            # Wire-encoding errors also use the diagnostic, not just Python-side extraction.
+            named = Template('SELECT ', Interpolation(marker, 'station_id'), '::text')
+            with pytest.raises(errors.EncodingError) as safe:
+                await db.fetch_one(named)
+            assert str(safe.value).startswith('$1 {station_id}: ')
+            assert marker not in repr((safe.value, vars(safe.value)))
 
     asyncio.run(run())
 

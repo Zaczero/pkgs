@@ -19,6 +19,20 @@ if TYPE_CHECKING:
     from gres._lib import CopyInput, LiteralChecks, SessionHandle
 
 
+def _copy_payload(chunk: Buffer | EncodedBatch, index: int) -> bytes | EncodedBatch:
+    if isinstance(chunk, (bytes, EncodedBatch)):
+        return chunk
+    try:
+        return memoryview(chunk).tobytes()
+    except (TypeError, ValueError, BufferError) as exc:
+        invalid = errors.EncodingError(
+            f'chunks[{index}] must provide a readable bytes-like buffer'
+        )
+        invalid._dispatch_state = 'possibly_sent'
+        invalid._phase = 'encode'
+        raise invalid from exc
+
+
 async def _abort(db: Connection, sink: CopyInput, primary: BaseException) -> None:
     # The worker waits for input, not a session request. If cancellation raced
     # a write acknowledgment, it may already be waiting for the next chunk.
@@ -68,18 +82,7 @@ async def transfer(
                 chunk = await anext(source)
             except StopAsyncIteration:
                 break
-            if isinstance(chunk, (bytes, EncodedBatch)):
-                payload = chunk
-            else:
-                try:
-                    payload = memoryview(chunk).tobytes()
-                except (TypeError, ValueError, BufferError) as exc:
-                    invalid_buffer = errors.EncodingError(
-                        f'chunks[{index}] must provide a readable bytes-like buffer'
-                    )
-                    invalid_buffer._dispatch_state = 'possibly_sent'
-                    invalid_buffer._phase = 'encode'
-                    raise invalid_buffer from exc
+            payload = _copy_payload(chunk, index)
         except BaseException as primary:
             await _abort(db, sink, primary)
             raise

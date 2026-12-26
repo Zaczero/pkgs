@@ -1,5 +1,6 @@
 //! Type-directed binary frames and canonical PostgreSQL text for geometric values.
 use std::fmt;
+use std::sync::Arc;
 
 use bytes::{BufMut as _, BytesMut};
 
@@ -64,89 +65,93 @@ impl Geometry {
         Ok(())
     }
 }
-impl Kind {
-    pub(crate) fn unpack(self, bytes: &[u8]) -> Result<Geometry, Failure> {
-        let bad = || Failure::Protocol("invalid PostgreSQL geometric field");
-        let mut data = bytes;
-        let closed = if self == Self::Path {
-            let (&flag, rest) = data.split_first().ok_or_else(bad)?;
-            data = rest;
-            flag != 0
-        } else {
-            false
-        };
-        if matches!(self, Self::Path | Self::Polygon) {
-            let (n, tail) = data.split_first_chunk::<4>().ok_or_else(bad)?;
-            let n = i32::from_be_bytes(*n);
-            if n <= 0 || usize::try_from(n).ok().and_then(|v| v.checked_mul(16)) != Some(tail.len())
-            {
-                return Err(bad());
-            }
-            data = tail;
-        }
-        let (chunks, extra) = data.as_chunks::<8>();
-        if !extra.is_empty() {
-            return Err(bad());
-        }
-        let mut coords = chunks.iter().copied().map(f64::from_be_bytes);
-        let point = |x, y| PgPoint { x, y };
-        let value = match self {
-            Self::Point => Geometry::Point(point(
-                coords.next().ok_or_else(bad)?,
-                coords.next().ok_or_else(bad)?,
-            )),
-            Self::Line => Geometry::Line(PgLine {
-                a: coords.next().ok_or_else(bad)?,
-                b: coords.next().ok_or_else(bad)?,
-                c: coords.next().ok_or_else(bad)?,
-            }),
-            Self::Circle => Geometry::Circle(PgCircle {
-                center: point(
-                    coords.next().ok_or_else(bad)?,
-                    coords.next().ok_or_else(bad)?,
-                ),
-                radius: coords.next().ok_or_else(bad)?,
-            }),
-            Self::Segment | Self::Box => {
-                let first = point(
-                    coords.next().ok_or_else(bad)?,
-                    coords.next().ok_or_else(bad)?,
-                );
-                let second = point(
-                    coords.next().ok_or_else(bad)?,
-                    coords.next().ok_or_else(bad)?,
-                );
-                if self == Self::Box {
-                    Geometry::Box(PgBox {
-                        lower: second,
-                        upper: first,
-                    })
-                } else {
-                    Geometry::Segment(PgLineSegment {
-                        start: first,
-                        end: second,
-                    })
-                }
-            },
-            Self::Path | Self::Polygon => {
-                let points = coords
-                    .by_ref()
-                    .array_chunks::<2>()
-                    .map(|[x, y]| point(x, y))
-                    .collect();
-                if self == Self::Path {
-                    Geometry::Path(PgPath { points, closed })
-                } else {
-                    Geometry::Polygon(PgPolygon { points })
-                }
-            },
-        };
-        if coords.next().is_some() {
-            return Err(bad());
-        }
-        Ok(value)
+
+const fn invalid() -> Failure {
+    Failure::Protocol("invalid PostgreSQL geometric field")
+}
+
+fn unpack_vertices(bytes: &[u8]) -> Result<Arc<[PgPoint]>, Failure> {
+    let (count, data) = bytes.split_first_chunk::<4>().ok_or_else(invalid)?;
+    let count = i32::from_be_bytes(*count);
+    if count <= 0 || usize::try_from(count).ok().and_then(|n| n.checked_mul(16)) != Some(data.len())
+    {
+        return Err(invalid());
+    }
+    let (words, _) = data.as_chunks::<8>();
+    Ok(words
+        .iter()
+        .copied()
+        .map(f64::from_be_bytes)
+        .array_chunks::<2>()
+        .map(|[x, y]| PgPoint { x, y })
+        .collect())
+}
+
+impl PgPath {
+    pub(super) fn unpack(bytes: &[u8]) -> Result<Self, Failure> {
+        let (&flag, data) = bytes.split_first().ok_or_else(invalid)?;
+        Ok(Self {
+            points: unpack_vertices(data)?,
+            closed: flag != 0,
+        })
     }
 }
+
+impl PgPolygon {
+    pub(super) fn unpack(bytes: &[u8]) -> Result<Self, Failure> {
+        Ok(Self {
+            points: unpack_vertices(bytes)?,
+        })
+    }
+}
+
+impl Kind {
+    pub(crate) fn unpack(self, bytes: &[u8]) -> Result<Geometry, Failure> {
+        fn fixed<const N: usize>(bytes: &[u8]) -> Result<[f64; N], Failure> {
+            let (words, []) = bytes.as_chunks::<8>() else {
+                return Err(invalid());
+            };
+            Ok(words
+                .as_array::<N>()
+                .ok_or_else(invalid)?
+                .map(f64::from_be_bytes))
+        }
+        Ok(match self {
+            Self::Point => {
+                let [x, y] = fixed(bytes)?;
+                Geometry::Point(PgPoint { x, y })
+            },
+            Self::Line => {
+                let [a, b, c] = fixed(bytes)?;
+                Geometry::Line(PgLine { a, b, c })
+            },
+            Self::Circle => {
+                let [x, y, radius] = fixed(bytes)?;
+                Geometry::Circle(PgCircle {
+                    center: PgPoint { x, y },
+                    radius,
+                })
+            },
+            Self::Segment => {
+                let [x1, y1, x2, y2] = fixed(bytes)?;
+                Geometry::Segment(PgLineSegment {
+                    start: PgPoint { x: x1, y: y1 },
+                    end: PgPoint { x: x2, y: y2 },
+                })
+            },
+            Self::Box => {
+                let [x1, y1, x2, y2] = fixed(bytes)?;
+                Geometry::Box(PgBox {
+                    lower: PgPoint { x: x2, y: y2 },
+                    upper: PgPoint { x: x1, y: y1 },
+                })
+            },
+            Self::Path => Geometry::Path(PgPath::unpack(bytes)?),
+            Self::Polygon => Geometry::Polygon(PgPolygon::unpack(bytes)?),
+        })
+    }
+}
+
 impl fmt::Display for Geometry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fn sequence(f: &mut fmt::Formatter<'_>, points: &[PgPoint], closed: bool) -> fmt::Result {
@@ -168,5 +173,36 @@ impl fmt::Display for Geometry {
             Self::Path(p) => sequence(f, &p.points, p.closed),
             Self::Polygon(p) => sequence(f, &p.points, true),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Failure, Kind, PgPath, PgPolygon};
+
+    #[test]
+    fn vertex_frames_require_exact_counts_and_only_paths_have_flags() {
+        let polygon = [1_i32.to_be_bytes().as_slice(), &[0; 16]].concat();
+        let path = [[2_u8].as_slice(), &polygon].concat();
+        let vertices = PgPolygon::unpack(&polygon).expect("one polygon vertex");
+        let closed = PgPath::unpack(&path).expect("one closed path vertex");
+        assert!(closed.closed && closed.points == vertices.points);
+        assert!(matches!(
+            PgPath::unpack(&polygon),
+            Err(Failure::Protocol(_))
+        ));
+        assert!(matches!(
+            PgPolygon::unpack(&path),
+            Err(Failure::Protocol(_))
+        ));
+        assert!(Kind::Polygon.unpack(&0_i32.to_be_bytes()).is_err());
+        assert!(Kind::Path.unpack(&[0, 0, 0, 0, 1]).is_err());
+    }
+
+    #[test]
+    fn fixed_frames_reject_partial_and_surplus_coordinates() {
+        assert!(Kind::Point.unpack(&[0; 15]).is_err());
+        assert!(Kind::Point.unpack(&[0; 17]).is_err());
+        assert!(Kind::Point.unpack(&[0; 24]).is_err());
     }
 }

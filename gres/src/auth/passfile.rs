@@ -58,8 +58,7 @@ fn lookup(path: &Path, fields: [&[u8]; 4]) -> Result<Option<Zeroizing<Vec<u8>>>,
         .map_err(|_| Failure::Input("cannot read PostgreSQL password file"))?
         != 0
     {
-        let raw = line.strip_suffix(b"\n").unwrap_or(&line);
-        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let raw = line.as_slice().trim_suffix(b"\n").trim_suffix(b"\r");
         if !raw.starts_with(b"#")
             && let Some(value) = fields.iter().try_fold(raw, |rest, key| field(rest, key))
         {
@@ -105,7 +104,7 @@ pub(super) async fn password(
         .blocking(move || {
             lookup(&path, [
                 host.as_bytes(),
-                port.to_string().as_bytes(),
+                port.format_into(&mut std::fmt::NumBuffer::new()).as_bytes(),
                 db.as_bytes(),
                 user.as_bytes(),
             ])

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  Gres is an async PostgreSQL and PostGIS driver for Python with a Rust core.<br>
+  Gres is a PostgreSQL and PostGIS driver for Python with async and sync APIs.<br>
   Fetch typed rows, stream Arrow batches, or load tables with binary COPY.
 </p>
 
@@ -38,13 +38,13 @@
 
 ---
 
-- **Rust core** — a dedicated I/O thread handles the wire protocol, type codecs, and bulk transfers. Gres automatically prepares repeated statements and pipelines batched writes.
+- **Rust core** — Rust handles the wire protocol, type codecs, and bulk transfers. Gres automatically prepares repeated statements and pipelines batched writes.
 - **Typed results** — return a tuple or dataclass per row, or use `row=scalar(int)` for one integer column. Use exact representations to preserve array bounds, infinite dates, or raw JSON text.
 - **Arrow and COPY** — results stream as [Apache Arrow](https://arrow.apache.org/) record batches, and binary `COPY` loads tables from Python rows or Arrow data.
 - **PostGIS** — `geometry` and `geography` values arrive as [gometry](https://gometry.monicz.dev/) objects carrying the database's CRS, as [GeoArrow](https://geoarrow.org/) columns, or as exact EWKB.
 - **TLS and authentication** — TCP connections verify the server certificate and host name by default. SCRAM-SHA-256 with channel binding, OAuth, Kerberos, and client certificates are supported.
 - **Retry safety** — Gres distinguishes a statement it did not send from one that may have executed and never replays a write.
-- **Integrations** — connection pooling, [PgBouncer](https://www.pgbouncer.org/) transaction mode, `LISTEN`/`NOTIFY`, [OpenTelemetry](https://opentelemetry.io/), an async [SQLAlchemy](https://www.sqlalchemy.org/) dialect, and free-threaded CPython.
+- **Integrations** — connection pooling, [PgBouncer](https://www.pgbouncer.org/) transaction mode, `LISTEN`/`NOTIFY`, [OpenTelemetry](https://opentelemetry.io/), async and sync [SQLAlchemy](https://www.sqlalchemy.org/) dialects, and free-threaded CPython.
 
 ## Installation
 
@@ -56,7 +56,7 @@ Requires CPython 3.11+. Tested with [PostgreSQL 19.0](https://gres.monicz.dev/ab
 
 ## Example
 
-```python
+```python data-min-python="3.14"
 import asyncio
 from dataclasses import dataclass
 from gres import Pool
@@ -68,10 +68,13 @@ class Station:
     name: str
 
 
-async def main():
+async def main() -> None:
+    station_id = 1
     async with Pool() as db:
         station = await db.fetch_one(
-            "SELECT 1 AS id, 'Harbour' AS name",
+            t"""SELECT id, name
+                FROM (VALUES (1, 'Harbour'), (2, 'Airport')) AS s(id, name)
+                WHERE id = {station_id}""",
             row=Station,
         )
         print(station)  # Station(id=1, name='Harbour')
@@ -80,7 +83,9 @@ async def main():
 asyncio.run(main())
 ```
 
-`Pool()` reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment.
+`Pool()` reads `PGHOST`, `PGDATABASE`, and `PGUSER` from the environment. The template string (`t'...'`, Python 3.14+) sends `station_id` as a query parameter. On Python 3.11–3.13, use [positional placeholders](https://gres.monicz.dev/quickstart/#positional-placeholders).
+
+For blocking calls, use [`SyncPool` or `SyncConnection`](https://gres.monicz.dev/guide/connections/#synchronous-api) with `with` instead of `async with`, and omit `await`.
 
 ## Documentation
 

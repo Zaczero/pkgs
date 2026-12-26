@@ -4,7 +4,6 @@ import dataclasses
 import sys
 from collections.abc import Callable
 from datetime import date, datetime
-from functools import lru_cache
 from types import NoneType, UnionType
 from typing import (
     TYPE_CHECKING,
@@ -57,7 +56,14 @@ from gres._array import Array
 from gres._composite import RecordAttribute, RecordResult
 from gres._decoding import Decoding
 from gres._json import JsonDocument, json_classes, parse_json
-from gres._lib import ArrayCodec, EwkbGeography, EwkbGeometry, Projection, RowChecks
+from gres._lib import (
+    ArrayCodec,
+    EwkbGeography,
+    EwkbGeometry,
+    Projection,
+    RowChecks,
+    enable_deferred_refcount,
+)
 from gres._pgvalue import PgValue
 from gres._range import MultiRange, Range
 from gres._type_plan import TypePlan
@@ -142,6 +148,34 @@ class RowTarget:
             row_output=not discard,
             overrides=None if discard else columns,
             row_check=self.check if not discard and policy.geometry is None else None,
+        )
+
+    def plan_sync(
+        self,
+        backend: 'SessionHandle',
+        desc: 'Description',
+        params: 'Sequence[object]',
+        policy: Decoding,
+        bindings: 'BindingsByType',
+        limit: int | None,
+        columns: 'ColumnAdapters | None',
+        *,
+        discard: bool = False,
+        expires: float | None = None,
+    ) -> 'tuple[TypePlan | None, Sequence[object]]':
+        """Resolve the input codecs and, unless discarding, the output declarations synchronously."""
+        return TypePlan.prepare_sync(
+            backend,
+            desc,
+            params,
+            policy.geometry == 'exact',
+            policy.unknown == 'error',
+            bindings,
+            max_value_bytes=limit,
+            row_output=not discard,
+            overrides=None if discard else columns,
+            row_check=self.check if not discard and policy.geometry is None else None,
+            expires=expires,
         )
 
     def rules(
@@ -381,18 +415,33 @@ def scalar(target: Any = object, /) -> _Scalar[Any]:
     ):
         return _Scalar(target)
     try:
-        hash(target)
+        key: tuple[object, type[object]] = (
+            target,
+            cast('type[object]', type(target)),
+        )
+        cached = _TYPED_SCALARS.get(key)
     except TypeError:
-        return _typed_scalar.__wrapped__(target)
-    return _typed_scalar(target)
+        return _build_typed_scalar(target)
+    if cached is not None:
+        return cached
+    result = _build_typed_scalar(target)
+    if len(_TYPED_SCALARS) >= _TYPED_SCALARS_LIMIT:
+        _TYPED_SCALARS.clear()
+    _TYPED_SCALARS[key] = result
+    return result
 
 
-@lru_cache(maxsize=512, typed=True)
-def _typed_scalar(target: Any) -> _Scalar[Any]:
+_TYPED_SCALARS: dict[tuple[object, type[object]], _Scalar[Any]] = {}
+_TYPED_SCALARS_LIMIT = 512
+
+
+def _build_typed_scalar(target: Any) -> _Scalar[Any]:
     field = _field(target, strict=True)
     if field is _ANY_FIELD:
         return _RAW_SCALAR
-    return _Scalar(None, RowCheck(lambda _: ((field,), None)))
+    result: _Scalar[Any] = _Scalar(None, RowCheck(lambda _: ((field,), None)))
+    enable_deferred_refcount(result)
+    return result
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1132,8 +1181,11 @@ _FACTORY = RowTarget(None)
 _EXPECTED_ROW = 'row must describe a whole row; use row=scalar(T) for one column'
 
 
-@lru_cache(maxsize=512)
-def _typed_target(row: Any) -> RowTarget:
+_TYPED_TARGETS: dict[Any, RowTarget] = {}
+_TYPED_TARGETS_LIMIT = 512
+
+
+def _build_typed_target(row: Any) -> RowTarget:
     resolved = _unwrap(row)
     assert resolved is not None
     unwrapped = _specialized(*resolved)
@@ -1150,7 +1202,9 @@ def _typed_target(row: Any) -> RowTarget:
         if origin is dict or is_typeddict(origin)
         else row
     )
-    return RowTarget(factory, None if shape is None else RowCheck(shape))
+    target = RowTarget(factory, None if shape is None else RowCheck(shape))
+    enable_deferred_refcount(target)
+    return target
 
 
 def row_target(row: Any) -> RowTarget:
@@ -1165,11 +1219,19 @@ def row_target(row: Any) -> RowTarget:
             raise TypeError(_EXPECTED_ROW)
         return _FACTORY
     try:
-        hash(row)
+        cached = _TYPED_TARGETS.get(row)
     except TypeError:
-        return _typed_target.__wrapped__(row)
-    return _typed_target(row)
+        return _build_typed_target(row)
+    if cached is not None:
+        return cached
+    target = _build_typed_target(row)
+    if len(_TYPED_TARGETS) >= _TYPED_TARGETS_LIMIT:
+        _TYPED_TARGETS.clear()
+    _TYPED_TARGETS[row] = target
+    return target
 
 
 _RAW_SCALAR: _Scalar[Any] = _Scalar(None)
-_INT_SCALAR = _typed_scalar(int)
+_INT_SCALAR = _build_typed_scalar(int)
+for _shared in (_DICT, _TUPLE, _FACTORY, _RAW_SCALAR, _INT_SCALAR):
+    enable_deferred_refcount(_shared)

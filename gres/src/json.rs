@@ -48,7 +48,7 @@ fn encoding(message: &'static str) -> PyErr {
 }
 
 /// Recognize explicit encoding intent without evaluating user string representations.
-fn with_explicit<T>(
+pub(crate) fn with_explicit<T>(
     value: &Bound<'_, PyAny>,
     mut consume: impl FnMut(Cow<'_, str>) -> T,
 ) -> PyResult<Option<T>> {
@@ -69,13 +69,6 @@ fn with_explicit<T>(
         )?))));
     }
     Ok(None)
-}
-#[expect(
-    clippy::redundant_closure_for_method_calls,
-    reason = "Cow::into_owned as a method item fixes the input lifetime; this callback is higher-ranked"
-)]
-pub(crate) fn explicit(value: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
-    with_explicit(value, |text| text.into_owned())
 }
 /// Text of a json or jsonb parameter. A Python `str` is JSON text, which PostgreSQL parses,
 /// as in other PostgreSQL drivers; wrap it in `Json` to send a JSON string value instead.

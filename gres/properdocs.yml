@@ -8,6 +8,7 @@ repo_name: Zaczero/pkgs
 docs_dir: docs
 site_dir: site
 hooks:
+  - ../tools/docs/changelog.py
   - ../tools/docs/check_frontmatter.py
   - ../tools/docs/export_markdown.py
   - ../tools/docs/build_browser.py
@@ -171,6 +172,7 @@ nav:
     - Errors: api/errors.md
   - Benchmarks: benchmarks.md
   - About:
+    - Changelog: about/changelog.md
     - Compatibility: about/compatibility.md
     - Support: about/support.md
     - License & notices: about/license.md

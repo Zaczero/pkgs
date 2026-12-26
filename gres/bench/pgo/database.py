@@ -13,11 +13,11 @@ PORT = '5432'  # Private socket directory, never a TCP listener.
 
 
 @contextmanager
-def server(socket: Path) -> Generator[Path, None, None]:
+def server(socket: Path, *, postgis: bool = True) -> Generator[Path, None, None]:
     """Expose only a socket for a nonsuperuser; the data directory stays on the host."""
     initdb = shutil.which('initdb')
     if not initdb:
-        raise RuntimeError('install PostgreSQL with PostGIS and put initdb on PATH')
+        raise RuntimeError('put PostgreSQL initdb on PATH')
     bindir = Path(initdb).parent
     socket.mkdir(mode=0o700)
     try:
@@ -42,13 +42,14 @@ def server(socket: Path) -> Generator[Path, None, None]:
             )
             # Bootstrap before listening. The only role accepted through the socket
             # cannot change server configuration or create extensions.
+            extension = 'CREATE EXTENSION postgis;\n' if postgis else ''
             run(
                 'postgres',
                 '--single',
                 '-D',
                 data,
                 'postgres',
-                input=f'CREATE ROLE {ROLE} LOGIN;\nCREATE EXTENSION postgis;\n',
+                input=f'CREATE ROLE {ROLE} LOGIN;\n{extension}',
                 text=True,
                 stdout=subprocess.DEVNULL,
             )
@@ -85,7 +86,7 @@ def server(socket: Path) -> Generator[Path, None, None]:
                     '-d',
                     'postgres',
                     '-c',
-                    'SELECT postgis_version()',
+                    'SELECT postgis_version()' if postgis else 'SELECT 1',
                     stdout=subprocess.DEVNULL,
                 )
                 yield socket

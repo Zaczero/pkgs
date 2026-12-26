@@ -11,7 +11,7 @@ description: Python, PostgreSQL, platform and connection-pooler compatibility fo
 | Interpreter-specific wheels | Standard CPython 3.11+ and free-threaded CPython 3.14t+. |
 | Stable-ABI wheels | One wheel per platform for standard and free-threaded CPython 3.15+, tagged `abi3` and `abi3t`. |
 
-Gres runs in the main interpreter only. Each connection and pool belongs to the `asyncio` event loop that opened it.
+Gres runs in the main interpreter only. `Connection` and `Pool` belong to the `asyncio` event loop that opened them. For blocking calls, use one `SyncConnection` per thread or [share a `SyncPool`](../guide/pools.md#share-sessions-across-threads).
 
 ## Platforms
 

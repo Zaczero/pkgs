@@ -39,9 +39,10 @@ pub(crate) fn append_payload<const N: usize>(
     if let Some(limit) = limit {
         let mut remaining = limit as usize;
         for part in &parts {
-            remaining = remaining
-                .checked_sub(part.len())
-                .ok_or(Failure::Encoding("field exceeds max_value_bytes"))?;
+            let Some(next) = remaining.checked_sub(part.len()) else {
+                return Err(Failure::Encoding("field exceeds max_value_bytes"));
+            };
+            remaining = next;
         }
     }
     for part in parts {

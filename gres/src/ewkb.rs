@@ -212,9 +212,7 @@ impl Walk<'_> {
                     }
                 },
             }
-            while pending.last().is_some_and(|&(_, n)| n == 0) {
-                pending.pop();
-            }
+            while pending.pop_if(|&mut (_, n)| n == 0).is_some() {}
             let Some((parent, n)) = pending.last_mut() else {
                 if !input.0.is_empty() {
                     return Err("trailing data after WKB value");

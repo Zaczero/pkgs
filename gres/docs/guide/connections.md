@@ -4,7 +4,7 @@ description: Configure Gres connections with libpq precedence, TLS and authentic
 
 # Connections
 
-Configure a dedicated PostgreSQL session with `Connection` or a group of shared sessions with `Pool`. Both use standard libpq option names; see the [`Connection` reference](../api/connections.md#gres.Connection) for parameters and defaults.
+Configure a dedicated PostgreSQL session with `Connection` or a group of shared sessions with `Pool`. For blocking calls, use [`SyncConnection` or `SyncPool`](#synchronous-api). All use standard libpq option names; see the [`Connection` reference](../api/connections.md#gres.Connection) for parameters and defaults.
 
 ## Configuration and precedence
 
@@ -57,6 +57,39 @@ Keep passwords out of connection strings that may reach logs; use `PGPASSWORD`, 
 
 A pool resolves settings once on successful `open()` and reuses them for new physical connections. Retrying a failed `open()` resolves settings again. In containers without a home directory, use a system service definition with explicit paths for `sslrootcert`, `sslcert`, `sslkey`, or `passfile`.
 
+## Share settings between handles
+
+[`ConnectionConfig`][gres.ConnectionConfig] is an immutable set of connection options. Pass it in place of the connection string to `Connection`, `Pool`, `SyncConnection`, or `SyncPool`:
+
+```python
+import asyncio
+from gres import Connection, ConnectionConfig, SyncConnection, scalar
+
+config = ConnectionConfig(application_name='inventory', operation_timeout=5)
+reports = config.replace(operation_timeout=60)
+
+
+async def main() -> None:
+    async with Connection(config, application_name='api') as db:
+        name = await db.fetch_one('SHOW application_name', row=scalar(str))
+        print(name)  # api
+
+
+asyncio.run(main())
+
+with SyncConnection(reports) as db:
+    name = db.fetch_one('SHOW application_name', row=scalar(str))
+    print(name)  # inventory
+```
+
+- A keyword argument passed with a config overrides that field, including an explicit `None` or `False`.
+- `config.replace(...)` returns a changed copy.
+- Put a connection string in the `dsn` field. Pool options such as `max_size` and `configure` stay on the pool.
+- `repr(config)` omits `dsn`, `password`, `oauth_token`, and `sslpassword` to avoid displaying those fields.
+- Synchronous handles raise `TypeError` for a config that holds an async credential provider. `sequential=True` is accepted only by `Connection`.
+
+For keyword dictionaries, use [`ConnectionSettings`][gres.ConnectionSettings] as shown above. That type permits async providers, so type checkers reject it on synchronous handles. Use `ConnectionConfig` to share options across both APIs.
+
 ## Lifecycle and timeouts
 
 Constructing a `Connection` or `Pool` performs no I/O. Use `async with` to open and close it, or call `await db.open()` and then `await db.aclose()`. A closed handle cannot be reopened.
@@ -80,6 +113,54 @@ finally:
 - On timeout or task cancellation during execution, Gres tries to cancel the statement on the server. It waits up to `cleanup_timeout` to recover the session and closes it if recovery fails. A transaction can still require rollback. See [Retry safety](errors.md#retry-safety) before retrying a write.
 - **Protocol negotiation:** Gres requests PostgreSQL protocol `3.2` by default (`max_protocol_version='latest'`), enabling 256-bit cancel keys on PostgreSQL 18+ while older servers negotiate down to `3.0`. Set `max_protocol_version='3.0'` (`PGMAXPROTOCOLVERSION`) behind a pooler or proxy that drops connections on a `3.2` startup packet; set `min_protocol_version='3.2'` to refuse downgrade.
 
+## Connection status
+
+`Connection` and `SyncConnection` report what Gres already knows about the session. Reading these sends nothing to the server:
+
+| Member | Value |
+| --- | --- |
+| `is_open` | `True` while the connection holds a session and is not closed. |
+| `closed` | `True` once the connection is closed or invalidated. |
+| `in_transaction` | `True` while the server session is inside a transaction block. |
+| `backend_pid` | Process ID sent by the server when the session opened, or `None` when not open. |
+| `server_version` | Version as a tuple of integers such as `(18, 7)`, or `None` when not open. |
+| `parameter_status(name)` | Latest value the server reported for a [run-time parameter](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-ASYNC) such as `TimeZone`, or `None`. |
+
+Behind PgBouncer or another pooler, `backend_pid` is the number the pooler sent, which need not be the PostgreSQL process that runs your query. This matters most with `pool_mode='transaction'`, where the backend can change between transactions. Run `SELECT pg_backend_pid()` inside the transaction when you need the real one.
+
+`Pool` and `SyncPool` have `is_open`, `closed`, `min_size`, and `max_size`; for session counts see [Monitor the pool](pools.md#monitor-the-pool).
+
+## Synchronous API
+
+Use `with` and `for` in place of `async with` and `async for`, and omit `await`. The same SQL, parameters and row types work with either API. Import the blocking classes from `gres`:
+
+- [`SyncConnection`][gres.SyncConnection] and [`SyncPool`][gres.SyncPool] (opened with `with` or `.open()` / `.close()`)
+- [`SyncExecutor`][gres.SyncExecutor], [`SyncTransaction`][gres.SyncTransaction], [`SyncPreparedStatement`][gres.SyncPreparedStatement], and [`SyncArrowStream`][gres.SyncArrowStream]
+
+```{.python data-min-python="3.14"}
+from dataclasses import dataclass
+from gres import SyncPool
+
+
+@dataclass
+class Station:
+    id: int
+    name: str
+
+
+station_id = 1
+with SyncPool() as db:
+    station = db.fetch_one(
+        t"""SELECT id, name
+            FROM (VALUES (1, 'Harbour'), (2, 'Airport')) AS s(id, name)
+            WHERE id = {station_id}""",
+        row=Station,
+    )
+    print(station)  # Station(id=1, name='Harbour')
+```
+
+Use a `SyncConnection` for one operation at a time. `SyncPool` is [safe to share across threads](pools.md#share-sessions-across-threads), including on free-threaded CPython. On `KeyboardInterrupt` or timeout during a query, Gres tries to cancel the statement. If it cannot resynchronize the session, it closes it. See [retry safety](errors.md#retry-safety) before repeating a write.
+
 ## TLS and authentication
 
 Over TCP, the default `sslmode='verify-full'` requires TLS and verifies both the certificate chain and host name. Of the six [libpq `sslmode` values](https://www.postgresql.org/docs/current/libpq-ssl.html#LIBPQ-SSL-PROTECTION) Gres supports (`verify-full`, `verify-ca`, `require`, `prefer`, `allow`, `disable`), only `verify-full` protects against server impersonation on untrusted networks.
@@ -95,16 +176,22 @@ Over TCP, the default `sslmode='verify-full'` requires TLS and verifies both the
 - The same directory supplies `postgresql.crt` and `postgresql.key` for client certificates unless `sslcertmode='disable'`.
 - If a conventional certificate or key file exists but Gres cannot read it, opening fails.
 
+### Credential providers
+
+`Connection` and `Pool` accept async or synchronous credential providers. Providers run on the opening event loop in a copy of its context. Cancelling `open()` cancels an async provider, but the pool holds the slot until the provider finishes.
+
+`SyncConnection` and `SyncPool` run providers on a worker thread and require synchronous functions. For type annotations, use `PasswordProvider[str]`, `KeyPasswordProvider[str | bytes]`, or `OAuthProvider[str | None]`.
+
 ### Passwords and channel binding
 
-- `password` accepts a string or an async `PasswordProvider`. Gres calls the provider with a `PasswordRequest` only when the server requests password authentication. It runs on the opening event loop in a copy of its context. Cancelling `open()` cancels the provider, but the pool holds the slot until the provider finishes.
+- `password` accepts a string or a [`PasswordProvider`][gres.PasswordProvider]. Gres calls the provider with a `PasswordRequest` only when the server requests password authentication.
 - Without `password` or `PGPASSWORD`, Gres uses the first matching entry in `passfile`, `PGPASSFILE`, or the user's [`.pgpass`](https://www.postgresql.org/docs/current/libpq-pgpass.html). On Unix, deny group and other access. Each new physical connection re-reads the file. Gres never falls back to it after an explicit credential fails.
 - `channel_binding='prefer'` (default) selects `SCRAM-SHA-256-PLUS` when available; `'require'` refuses any authentication not bound to the TLS endpoint; `'disable'` omits channel binding.
 - `require_auth` (`PGREQUIREAUTH`) restricts allowed server methods as in [libpq](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNECT-REQUIRE-AUTH): e.g. `require_auth='scram-sha-256'` or `require_auth='!password,!md5'`. Any disallowed method fails with `ConfigurationError` before credentials are sent.
 
 ### OAuth bearer tokens
 
-PostgreSQL 18+ supports [OAuth bearer tokens](https://www.postgresql.org/docs/current/auth-oauth.html). Pass a token string or an async `OAuthProvider` accepting an `OAuthRequest`:
+PostgreSQL 18+ supports [OAuth bearer tokens](https://www.postgresql.org/docs/current/auth-oauth.html). Pass a token string or an [`OAuthProvider`][gres.OAuthProvider] accepting an `OAuthRequest`:
 
 1. Return a cached token to authenticate immediately, or `None` to request discovery from PostgreSQL.
 2. If PostgreSQL supplies valid discovery metadata, Gres calls the provider again. Validate `request.discovery` against your trusted identity provider, obtain a token, and return it. Returning `None` again raises `ConfigurationError`.
@@ -125,7 +212,7 @@ Install the `kerberos` extra for [GSSAPI authentication](https://www.postgresql.
 
 Set `sslcert` (PEM chain, leaf first) and `sslkey`.
 
-- For encrypted PKCS#8 keys, `sslpassword` accepts a string, bytes, or an async `KeyPasswordProvider` taking a `KeyPasswordRequest`. Gres calls the provider only for encrypted keys and never prompts.
+- For encrypted PKCS#8 keys, `sslpassword` accepts a string, bytes, or a [`KeyPasswordProvider`][gres.KeyPasswordProvider] taking a `KeyPasswordRequest`. Gres calls the provider only for encrypted keys and never prompts.
 - Server verification (`sslrootcert`) is independent. Each new physical connection re-reads the files so rotated certificates take effect without restarting a pool.
 - `sslcertmode='allow'` sends the certificate if requested, `'require'` fails if the server does not request one, and `'disable'` withholds it.
 
@@ -141,22 +228,23 @@ Pass `host` as a comma-separated string or a sequence, with a single `port` or a
 
 ### Read your own writes from a standby
 
-On PostgreSQL 19, [`WAIT FOR LSN`](https://www.postgresql.org/docs/19/sql-wait.html) holds a standby session until it has replayed a WAL position from the primary:
+On PostgreSQL 19, [`WAIT FOR LSN`](https://www.postgresql.org/docs/19/sql-wait.html) holds a standby session until it has replayed a WAL position from the primary.
 
-Use open connections `primary` and `standby` to PostgreSQL 19:
+Use open connections `primary` and `standby` with an `orders` table replicated to the standby:
 
-```{.python .partial}
+```{.python .partial data-min-python="3.14"}
 from gres import Literal, scalar
 
-await primary.execute('INSERT INTO orders (id) VALUES ($1)', (42,))
+order_id = 42
+await primary.execute(t'INSERT INTO orders (id) VALUES ({order_id})')
 lsn = await primary.fetch_one(
     'SELECT pg_current_wal_insert_lsn()::text', row=scalar(str)
 )
 await standby.execute(
-    "WAIT FOR LSN $lsn WITH (TIMEOUT '5s')", {'lsn': Literal(lsn)}
+    t"WAIT FOR LSN {Literal(lsn)} WITH (TIMEOUT '5s')"
 )
 order = await standby.fetch_optional(
-    'SELECT id FROM orders WHERE id = $1', (42,)
+    t'SELECT id FROM orders WHERE id = {order_id}'
 )
 ```
 

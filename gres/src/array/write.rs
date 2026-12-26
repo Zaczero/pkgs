@@ -99,24 +99,8 @@ impl<'a> TextWriter<'a> {
         self.first = false;
         self.text.extend(std::iter::repeat_n('{', self.opened));
         if let Some(value) = value {
-            if self.limit.is_some() {
-                let base = self
-                    .text
-                    .len()
-                    .saturating_add(2)
-                    .saturating_add(value.len());
-                remaining(self.limit, base)?;
-                let escapes = value.bytes().filter(|b| matches!(b, b'"' | b'\\')).count();
-                remaining(self.limit, base.saturating_add(escapes))?;
-            }
-            self.text.push('"');
-            for c in value.chars() {
-                if matches!(c, '"' | '\\') {
-                    self.text.push('\\');
-                }
-                self.text.push(c);
-            }
-            self.text.push('"');
+            crate::quote::check_size(self.limit, self.text.len(), value.as_bytes())?;
+            crate::quote::backslash(&mut self.text, value);
         } else {
             self.text.push_str("NULL");
             self.nulls = true;
@@ -137,4 +121,27 @@ impl<'a> TextWriter<'a> {
     pub(crate) fn finish(self) -> String {
         self.text
     }
+}
+
+#[test]
+fn text_limit_includes_escapes_and_closing_brace() {
+    use pyo3::Python;
+    use pyo3::types::PyList;
+
+    Python::initialize();
+    Python::attach(|py| {
+        let value = "é\"\\";
+        let list = PyList::new(py, [value]).expect("one element");
+        let input = ArrayInput::admit(list.as_any(), false).expect("valid array");
+        let writer = |n| TextWriter::new(&input, ',', Some(n)).expect("empty writer");
+
+        // The quoted element takes eight bytes, in addition to the braces.
+        let mut short = writer(8);
+        assert!(short.push(Some(value)).is_err());
+        assert_eq!(short.text, "{"); // Framing only, no partial element.
+        assert!(writer(9).push(Some(value)).is_err());
+        let mut exact = writer(10);
+        exact.push(Some(value)).expect("fits exactly");
+        assert_eq!(exact.finish(), r#"{"é\"\\"}"#);
+    });
 }

@@ -52,7 +52,10 @@ impl Compiler<'_> {
                 "recursive type cannot be represented by a finite Arrow schema",
             ));
         }
-        let attrs = self.layouts.remove(&oid).ok_or(Failure::MissingType)?;
+        let Some(attrs) = self.layouts.remove(&oid) else {
+            self.active.remove(&oid);
+            return Err(Failure::MissingType);
+        };
         let fields: Arc<[Member]> = attrs
             .into_iter()
             .map(|(name, oid, modifier)| {
@@ -63,7 +66,10 @@ impl Compiler<'_> {
                     node: self.node(oid)?,
                 })
             })
-            .collect::<Result<_, Failure>>()?;
+            .collect::<Result<_, Failure>>()
+            .inspect_err(|_| {
+                self.active.remove(&oid);
+            })?;
         self.active.remove(&oid);
         self.compiled.insert(oid, Arc::clone(&fields));
         Ok(fields)

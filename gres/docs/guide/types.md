@@ -61,9 +61,7 @@ Gres binds and decodes `json` and `jsonb` identically:
 
 ## Arrays
 
-Bind lists or tuples for ordinary 1-based arrays. Use [`Array`][gres.Array] and `Decoding(arrays='exact')` when the lower bounds matter:
-
-Use an open connection `db`:
+Bind lists or tuples for ordinary 1-based arrays. Use [`Array`][gres.Array] and `Decoding(arrays='exact')` when the lower bounds matter. On an open connection `db`, compare the two modes:
 
 ```{.python .partial}
 from gres import Array, Decoding
@@ -134,7 +132,7 @@ asyncio.run(main())
 
 Bind a dataclass directly to a named composite parameter. Constructor keywords must match SQL attribute names, in any order. Gres uses the SQL type of each nested attribute to distinguish composites from JSON objects. To read a composite column, use `scalar(YourClass)` or annotate its field in a typed row.
 
-```python
+```{.python data-min-python="3.14"}
 import asyncio
 from dataclasses import dataclass
 from gres import Connection, scalar
@@ -162,11 +160,10 @@ async def main() -> None:
         ''')
         order = Order('A1', Line('tea', 5))
         assert await db.fetch_one(
-            'SELECT $1::pg_temp.order_data', (order,), row=scalar(Order)
+            t'SELECT {order}::pg_temp.order_data', row=scalar(Order)
         ) == order
         orders = await db.fetch_one(
-            'SELECT $1::pg_temp.order_data[]',
-            ([order, None],),
+            t'SELECT {[order, None]}::pg_temp.order_data[]',
             row=scalar(list[Order | None]),
         )
         assert orders == [order, None]

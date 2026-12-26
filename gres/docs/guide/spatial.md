@@ -14,7 +14,7 @@ The target database needs `CREATE EXTENSION postgis` with its types and function
 
 ## Example
 
-```python
+```{.python data-min-python="3.14"}
 import asyncio
 
 import gometry as gm
@@ -48,10 +48,9 @@ async def main() -> None:
 
         here = gm.Point(10.75, 59.92, space=GEODETIC)
         nearby = await db.fetch_all(
-            """SELECT name FROM station
-               WHERE ST_DWithin(location::geography, $1, 50000)
-               ORDER BY location::geography <-> $1""",
-            (here,),
+            t"""SELECT name FROM station
+                WHERE ST_DWithin(location::geography, {here}, 50000)
+                ORDER BY location::geography <-> {here}""",
             row=scalar(str),
         )
         print(nearby)  # ['Harbour', 'Airport']
@@ -89,6 +88,10 @@ Typed columns such as `geometry(Point, 4326)` enforce kind and SRID and let Gres
 
 On `INSERT`, PostgreSQL does not report the column's SRID for parameters. A value with SRID 0 takes the column's SRID **without transforming coordinates**. Attach a gometry `Space` to specify the source CRS. Store coordinate epochs separately: EWKB has no epoch field.
 
+### Custom SRIDs
+
+Gres reuses the `spatial_ref_sys` rows a session has read. After an autocommit `INSERT` of a new SRID, a parameter wrapped in `SpatialParameter(value, srid)` and a column declaring that SRID find the new row without further action. A result with no declared SRID, such as `ST_GeomFromEWKT(...)`, can raise `DecodingError` until you call [`invalidate_types()`](types.md#refresh-type-metadata-after-a-migration).
+
 ## Query with spatial indexes
 
 - A [GiST index](https://postgis.net/workshops/postgis-intro/indexing.html) stores bounding boxes; `&&` returns bounding-box candidates, not exact intersections.
@@ -97,9 +100,9 @@ On `INSERT`, PostgreSQL does not report the column's SRID for parameters. A valu
 
 ## Extents: `box2d` and `box3d`
 
-[`ST_Extent`](https://postgis.net/docs/ST_Extent.html) and [`ST_3DExtent`](https://postgis.net/docs/ST_3DExtent.html) return `box2d` and `box3d` values as float tuples in [GeoJSON `bbox`](https://datatracker.ietf.org/doc/html/rfc7946#section-5) / gometry `bounds` order:
+[`ST_Extent`](https://postgis.net/docs/ST_Extent.html) and [`ST_3DExtent`](https://postgis.net/docs/ST_3DExtent.html) return `box2d` and `box3d` values as float tuples in [GeoJSON `bbox`](https://datatracker.ietf.org/doc/html/rfc7946#section-5) / gometry `bounds` order.
 
-Continue with `db` from the preceding example:
+Use the temporary table inside the [station example](#example) before the connection closes:
 
 ```{.python .partial}
 extent = await db.fetch_one(
@@ -130,6 +133,7 @@ coverage = gm.box(*extent, space=WGS84)
 - **Read-ahead:** before exposing the schema at context entry, Gres reads batches until all CRSs resolve, the result ends, or the batches total at least 64 MiB. It then replays those batches in order. Unresolved `geometry` fields have no CRS; unresolved `geography` fields default to WGS 84. A later CRS mismatch raises `DecodingError`. For long runs of leading `NULL`s, specify the CRS in `schema=` or use `geometry='exact'`.
 - **Edges:** `geometry` uses planar edges; `geography` uses spherical edges (polygon interiors on the left of rings).
 - **Overrides and nested fields:** pass a GeoArrow field in `schema=` (e.g. `geoarrow.wkb`) to override one column. PostGIS arrays and composite fields stay exact EWKB unless overridden in `schema=`.
+- **Arrays:** `fetch_arrow` and `stream_arrow` accept a list of GeoArrow items in `schema=` for a `geometry[]` or `geography[]` column, such as `List<geoarrow.point>`; use one list level per array dimension. `copy_from_arrow` loads the same layout.
 - **Layout:** native output uses separated coordinate arrays and 32-bit list offsets (interleaved coordinates and 64-bit offsets are accepted on import); WKB supports 32-bit and 64-bit binary offsets.
 - Pass `geometry='exact'` to stream Arrow `large_binary` EWKB with `gres.postgis` metadata (preserving mixed SRIDs in one column; see [Exact EWKB transport](#exact-ewkb-transport)).
 
@@ -143,6 +147,39 @@ coverage = gm.box(*extent, space=WGS84)
 - Plain WKB/EWKB follows the destination type; `gres.postgis` field metadata must match the destination family. When copying exact EWKB across databases, ensure matching SRID definitions.
 - Async iterables exposing an Arrow `schema` attribute let Gres prepare conversions (or skip CRS lookups for exact EWKB) before pulling batches.
 
+### Exchange features with gometry
+
+Use `features = gm.from_arrow(await db.fetch_arrow(sql))` to work with a query result in gometry. For a round trip without PyArrow, keep the original Arrow table and pass it to `copy_from_arrow`.
+
+With `SyncConnection`, gometry can also read batches directly from an open stream:
+
+```python
+import gometry as gm
+from gres import SyncConnection, scalar
+
+with SyncConnection() as db:
+    db.execute("""
+        CREATE TEMP TABLE site(id int, location geometry(Point, 4326));
+        CREATE TEMP TABLE site_copy(LIKE site);
+        INSERT INTO site VALUES (1, ST_Point(10.75, 59.91, 4326));
+    """)
+
+    table = db.fetch_arrow('SELECT id, location FROM site')
+    features = gm.from_arrow(table)
+
+    with db.stream_arrow('SELECT id, location FROM site') as stream:
+        streamed = gm.to_geojson(gm.from_arrow_batches(stream))
+    assert streamed == gm.to_geojson(features)
+
+    print(db.copy_from_arrow('site_copy', table).row_count)  # 1
+    copied = db.fetch_one(
+        'SELECT ST_AsText(location) FROM site_copy', row=scalar(str)
+    )
+    print(copied)  # POINT(10.75 59.91)
+```
+
+To write changed features instead, install `gometry[arrow]` and pass `features.to_arrow()` to `copy_from_arrow`. Match the output field names to the target columns.
+
 ## Exact EWKB transport
 
 Use [`Decoding(geometry='exact')`][gres.Decoding] for [`EwkbGeometry`][gres.EwkbGeometry] and [`EwkbGeography`][gres.EwkbGeography] row values. These carriers preserve EWKB bytes (including SRID and Z/M ordinates), require neither `gometry` nor `SELECT` on `spatial_ref_sys`, and bind only to their own family. For Arrow's binary representation, use `stream_arrow(..., geometry='exact')` instead.
@@ -153,9 +190,9 @@ Read `value.geometry_type` to identify the shape without parsing the bytes. `Ewk
 
 ## Curves and surfaces
 
-Gres preserves SRID and Z/M ordinates in byte-for-byte round trips of gometry's `CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`, `PolyhedralSurface`, `TIN`, and `Triangle`:
+Gres preserves SRID and Z/M ordinates in byte-for-byte round trips of gometry's `CircularString`, `CompoundCurve`, `CurvePolygon`, `MultiCurve`, `MultiSurface`, `PolyhedralSurface`, `TIN`, and `Triangle`.
 
-Continue with `db` from the preceding example:
+Use the imports from the [station example](#example) with an open connection `db`:
 
 ```{.python .partial}
 arc = await db.fetch_one(

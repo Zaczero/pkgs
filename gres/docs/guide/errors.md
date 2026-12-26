@@ -44,6 +44,46 @@ Error
 
 Gres maps [PostgreSQL error codes](https://www.postgresql.org/docs/current/errcodes-appendix.html) to the most specific exception available: the full SQLSTATE, its two-character class, or `ServerError`. Check `error.sqlstate` for the exact code. A fatal response on an established session always raises `SessionTerminatedError`, both a `ConnectionError` and a `ServerError`.
 
+## HTTP 503 for database failures
+
+If the database call couldn't obtain or keep a usable connection, your app can
+return HTTP 503 instead of a generic 500. Catch `errors.Error` around just the
+database call and check `error.database_unavailable`. For example, in the
+[FastAPI lookup](applications.md#asgi-lifespan) with an open pool:
+
+```{.python .partial}
+from fastapi import HTTPException
+from gres import errors
+
+try:
+    row = await pool.fetch_optional(
+        'SELECT id, name FROM station WHERE id = $1', (station_id,)
+    )
+except errors.Error as error:
+    if not error.database_unavailable:
+        raise
+    raise HTTPException(503, 'Database unavailable') from error
+```
+
+The flag works the same way for `Pool` and `SyncPool`. It covers pool
+exhaustion, open and checkout deadlines, transport loss and known PostgreSQL
+startup refusals and shutdowns. It doesn't mean the whole cluster is down
+or the failure is temporary: DNS and TLS failures can require configuration
+changes. Authentication errors, statement timeouts and query cancellations
+don't set it. A failure during ASGI lifespan startup can prevent the app from
+serving any requests at all.
+
+For writes, use `target_session_attrs='read-write'` to reject a read-only
+endpoint at connection time. If the server switches to read-only after checkout,
+a write can raise `ReadOnlySqlTransaction` (`25006`). This **doesn't** set the
+flag: a transaction your app opened as read-only gives the same error. Treat it
+as a 503 only if your app knows it expected a writable session.
+
+A 503 **doesn't make a write safe to retry**. For example, losing a connection
+during commit can give `CommitOutcomeUnknownError` with `database_unavailable`
+true and `transaction_outcome == 'unknown'`. Check [retry safety](#retry-safety)
+before replaying a write.
+
 ## Server diagnostics
 
 `str(error)` contains only the server's primary message. Log selectively: PostgreSQL can include data in any field, including the message.
@@ -57,13 +97,12 @@ Gres maps [PostgreSQL error codes](https://www.postgresql.org/docs/current/errco
 
 Run this inside the open transaction `tx`, where `account`, `amount`, and `log` are already defined:
 
-```{.python .partial}
+```{.python .partial data-min-python="3.14"}
 from gres import errors
 
 try:
     await tx.execute(
-        'INSERT INTO account(id, balance) VALUES ($1, $2)',
-        (account, amount),
+        t'INSERT INTO account(id, balance) VALUES ({account}, {amount})'
     )
 except errors.CheckViolation as error:
     log.warning('%s rejected by %s', error.sqlstate, error.constraint_name)
@@ -82,6 +121,12 @@ Local diagnostics identify the failed step and field:
 | `python_type`, `postgres_type` | Rejected Python type and expected PostgreSQL type, when known |
 
 `EncodingError` messages begin with the placeholder, e.g. `$n: integer parameter requires int or str`.
+
+For a template interpolation such as `{station_id}`, the message also names the
+expression, e.g. `$1 {station_id}: unsupported parameter value`. Only simple ASCII
+names or dotted names of up to 80 characters are shown. Other expressions, including
+literals, calls, and multiline expressions, leave just the position. Gres does not
+display the bound value. `parameter_name` still refers only to a `$name` mapping key.
 
 Input errors use different offsets by source:
 

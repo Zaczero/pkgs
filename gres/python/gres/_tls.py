@@ -33,7 +33,11 @@ def resolve_tls(
     roots: str | Path | None,
     cert: str | Path | None,
     key: str | Path | None,
-    password: str | bytes | KeyPasswordProvider | None,
+    password: str
+    | bytes
+    | KeyPasswordProvider
+    | KeyPasswordProvider[str | bytes]
+    | None,
     certmode: str | None,
     negotiation: str | None,
     sni: bool | str | None,

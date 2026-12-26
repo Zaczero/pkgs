@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 
 use super::{Column, ColumnPlan, NumericScratch, WireChunks, error};
 use crate::columnar::records::Node;
-use crate::range::{EMPTY, LOWER_INC, NO_LOWER, NO_UPPER, UPPER_INC};
+use crate::range::RangeFlags;
 
 pub(super) struct RangePlan<'a>(ColumnPlan<'a>, ColumnPlan<'a>);
 impl<'a> RangePlan<'a> {
@@ -73,35 +73,19 @@ impl RangeInput<'_> {
                 "present range requires non-NULL discriminator and inclusion flags",
             ));
         }
-        let empty = self.empty.value(i);
-        let li = self.li.value(i);
-        let ui = self.ui.value(i);
+        let flags = RangeFlags::from_parts(self.empty.value(i), self.li.value(i), self.ui.value(i));
         let lo = self.lower.array.is_valid(i);
         let hi = self.upper.array.is_valid(i);
-        if (empty && (lo || hi)) || (!lo && li) || (!hi && ui) {
+        if (flags.is_empty() && (lo || hi))
+            || (!lo && flags.lower_inclusive())
+            || (!hi && flags.upper_inclusive())
+        {
             return Err(error(
                 "inconsistent empty range or inclusive unbounded endpoint",
             ));
         }
-        let flags = if empty {
-            EMPTY
-        } else {
-            (if !lo {
-                NO_LOWER
-            } else if li {
-                LOWER_INC
-            } else {
-                0
-            }) | (if !hi {
-                NO_UPPER
-            } else if ui {
-                UPPER_INC
-            } else {
-                0
-            })
-        };
         out.nested_field(|out| {
-            out.append(&[flags]);
+            out.append(&[flags.binary(lo, hi)]);
             if lo {
                 self.lower.write(i, out, scratch)?;
             }
@@ -136,8 +120,8 @@ impl<'a> MultiInput<'a> {
         let [start, end] = *self
             .list
             .value_offsets()
-            .get(i..)
-            .and_then(|s| s.first_chunk::<2>())
+            .array_windows::<2>()
+            .nth(i)
             .expect("admitted list row");
         let n = i32::try_from(end.wrapping_sub(start))
             .map_err(|_| error("too many multirange members"))?;

@@ -19,6 +19,65 @@ if TYPE_CHECKING:
     from gres._lib import Notification, SessionHandle, Subscription
 
 
+# One row per channel the session already listens on, at least one row in total.
+_LISTEN_STATE_SQL = "SELECT pg_catalog.current_setting('max_identifier_length'), channel FROM (VALUES (1)) AS s(x) LEFT JOIN pg_catalog.pg_listening_channels() AS channel ON true"
+
+
+def _parameter(index: int) -> str:
+    return 'channel' if index == 0 else f'channels[{index - 1}]'
+
+
+def _quote_channels(names: tuple[str, ...]) -> dict[str, str]:
+    """Validate channel names and map each distinct one to its quoted identifier."""
+    quoted: dict[str, str] = {}
+    for index, name in enumerate(names):
+        try:
+            quoted[name] = Identifier(name)._sql()
+            str.encode(name, 'utf-8')
+        except TypeError as exc:
+            raise TypeError(f'{_parameter(index)} must be a string') from exc
+        except ValueError as exc:
+            raise ValueError(
+                f'{_parameter(index)} must be nonempty UTF-8 text without NUL'
+            ) from exc
+    return quoted
+
+
+def _check_listen_session(pool_mode: str, in_transaction: bool) -> None:
+    if pool_mode != 'session':
+        raise errors.ConfigurationError(
+            "LISTEN requires pool_mode='session'; a transaction pooler can move"
+            ' the session to another server connection'
+        )
+    if in_transaction:
+        raise errors.InterfaceError('LISTEN requires a session outside a transaction')
+
+
+def _listen_sql(
+    names: tuple[str, ...], quoted: dict[str, str], state: list[list[str | None]]
+) -> tuple[str, str | None]:
+    """Enforce the server's name limit and build the register/unregister SQL.
+
+    `state` is the result of `_LISTEN_STATE_SQL`. Channels the session already
+    listens on are left registered, so unregister SQL may be `None`.
+    """
+    limit = state[0][0]
+    assert limit is not None
+    for index, name in enumerate(names):
+        if len(str.encode(name, 'utf-8')) > int(limit):
+            raise ValueError(
+                f'notification {_parameter(index)} exceeds the server limit of {limit} UTF-8 bytes'
+            )
+    existing = {channel for _, channel in state}
+    register = ';'.join('LISTEN ' + name for name in quoted.values())
+    unregister = ';'.join(
+        'UNLISTEN ' + identifier
+        for channel, identifier in quoted.items()
+        if channel not in existing
+    )
+    return register, unregister or None
+
+
 class _ListenSource(Executor):
     """A connection or pool, which can reserve a session for notifications."""
 
@@ -47,52 +106,16 @@ async def open_listener(
 ) -> AsyncGenerator[AsyncIterator[Notification], None]:
     if type(budget) is not int or budget <= 0:
         raise ValueError('buffer_bytes must be a positive integer')
-    quoted: dict[str, str] = {}
-    for index, name in enumerate(names):
-        try:
-            quoted[name] = Identifier(name)._sql()
-            str.encode(name, 'utf-8')
-        except TypeError as exc:
-            parameter = 'channel' if index == 0 else f'channels[{index - 1}]'
-            raise TypeError(f'{parameter} must be a string') from exc
-        except ValueError as exc:
-            parameter = 'channel' if index == 0 else f'channels[{index - 1}]'
-            raise ValueError(
-                f'{parameter} must be nonempty UTF-8 text without NUL'
-            ) from exc
+    quoted = _quote_channels(names)
 
     async def start(
         actor: _SessionExecutor, backend: SessionHandle
     ) -> tuple[Subscription, None]:
-        if actor._connection._pool_mode != 'session':
-            raise errors.ConfigurationError(
-                "LISTEN requires pool_mode='session'; a transaction pooler can move"
-                ' the session to another server connection'
-            )
-        if backend.in_transaction:
-            raise errors.InterfaceError(
-                'LISTEN requires a session outside a transaction'
-            )
-        state = await backend.catalog(
-            "SELECT pg_catalog.current_setting('max_identifier_length'), channel FROM (VALUES (1)) AS s(x) LEFT JOIN pg_catalog.pg_listening_channels() AS channel ON true"
-        )
-        limit = state[0][0]
-        assert limit is not None
-        for index, name in enumerate(names):
-            if len(str.encode(name, 'utf-8')) > int(limit):
-                parameter = 'channel' if index == 0 else f'channels[{index - 1}]'
-                raise ValueError(
-                    f'notification {parameter} exceeds the server limit of {limit} UTF-8 bytes'
-                )
-        existing = {channel for _, channel in state}
-        register = ';'.join('LISTEN ' + name for name in quoted.values())
-        unregister = ';'.join(
-            'UNLISTEN ' + identifier
-            for channel, identifier in quoted.items()
-            if channel not in existing
-        )
+        _check_listen_session(actor._connection._pool_mode, backend.in_transaction)
+        state = await backend.catalog(_LISTEN_STATE_SQL)
+        register, unregister = _listen_sql(names, quoted, state)
         return await backend.listen(
-            set(quoted), register, unregister or None, min(budget, sys.maxsize)
+            set(quoted), register, unregister, min(budget, sys.maxsize)
         ), None
 
     async with open_stream(resource, start, timeout, idle_subscription=True) as (

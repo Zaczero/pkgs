@@ -49,7 +49,7 @@ def wheel_identity(wheel, native):
 
 
 def processor():
-    """Name the CPU model for the published environment line."""
+    """Record the CPU model in the collection manifest."""
     try:
         for line in Path('/proc/cpuinfo').read_text().splitlines():
             if line.startswith('model name'):
@@ -469,14 +469,9 @@ def report(
             raise ValueError(
                 'concurrent comparison needs the same workloads and artifacts with multiple processes'
             )
-        saturated = Saturated(
-            saturated_cases,
-            other['processes'],
-            other['client_cpus'],
-        )
+        saturated = Saturated(saturated_cases, other['processes'])
     service = []
     deployment_server = None
-    proxy_placement = ''
     proxy_version = ''
     if deployments:
         for folder, expected in zip(deployments, DEPLOYMENTS, strict=True):
@@ -510,7 +505,6 @@ def report(
                 )
             deployment_server = started
             if expected == 'reservation-pgbouncer':
-                proxy_placement = placement(spec)
                 proxy_version = spec['route']['version']
             service.append(measured[0])
     if package and (
@@ -537,10 +531,6 @@ def report(
         memory,
         {
             'python': 'CPython ' + first['python'].split()[0],
-            'machine': first['machine'],
-            'cpu': manifest.get('cpu', 'unrecorded'),
-            'placement': placement(manifest),
-            'proxy_placement': proxy_placement,
             'proxy_version': proxy_version,
             'server': server,
             'drivers': ', '.join(
@@ -550,29 +540,8 @@ def report(
         package,
         saturated,
         latency,
-        pgo_receipt is not None,
         service,
     )
-
-
-def placement(manifest):
-    """Describe effective CPU affinity and finite quotas, including unpinned runs."""
-    online = manifest.get('online_cpus')
-    client, server = manifest.get('client_cpus'), manifest.get('server_cpus')
-    parts = []
-    if online is not None and not client == server == online:
-        parts.append(f'Client pinned to CPUs {client} and server to CPUs {server}.')
-    route = manifest.get('route', {})
-    if route.get('listener') == 'pgbouncer':
-        cpus = route['cpus']
-        shared = ' (shared with PostgreSQL)' if cpus == server else ''
-        parts.append(f'PgBouncer runs on CPUs {cpus}{shared}.')
-    parts.extend(
-        f'Cgroup CPU budget ({", ".join(limit["roles"])}): '
-        f'{limit["quota_us"]} µs per {limit["period_us"]} µs period.'
-        for limit in manifest.get('cpu_limits') or ()
-    )
-    return ' '.join(parts)
 
 
 def main():

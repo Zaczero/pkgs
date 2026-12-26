@@ -55,7 +55,15 @@ from gres._lib import (
     SessionHandle,
 )
 from gres._prepared import prepare_query
-from gres._query import Query, QueryParams, SQLSource, compile_copy, compile_query
+from gres._query import (
+    Query,
+    QueryParams,
+    SQLSource,
+    _render,
+    bind_query,
+    compile_copy,
+    compile_query,
+)
 from gres._resource import SessionResource
 from gres._rows import RowTarget, _Scalar, row_target
 from gres._stream import Rows, fetch_count, open_stream
@@ -88,6 +96,7 @@ if sys.version_info >= (3, 13):
 else:
     from typing_extensions import TypeVar
 
+
 _T = TypeVar('_T', default=object)
 
 # Match named tuples first. TypeForm preserves the arity of tuple[T] and
@@ -105,6 +114,26 @@ _FETCH_OPERATION = {
     'optional': 'fetch_optional',
     'cursor': 'execute',
 }
+
+
+_CACHED_PLAN_NOTE = (
+    'hint: auto_prepare cached this statement before DDL changed its result shape; '
+    'call invalidate_types() or pass prepare=False'
+)
+
+
+def _annotate_cached_plan_error(
+    exc: BaseException, prepare: bool | None, auto_prepare: bool | None
+) -> None:
+    if (
+        isinstance(exc, errors.NotSupportedError)
+        and exc.sqlstate == '0A000'
+        and 'cached plan must not change result type' in str(exc)
+        and prepare is not False
+        and auto_prepare is not False
+        and _CACHED_PLAN_NOTE not in getattr(exc, '__notes__', ())
+    ):
+        exc.add_note(_CACHED_PLAN_NOTE)
 
 
 class Executor(SessionResource):
@@ -191,37 +220,47 @@ class Executor(SessionResource):
                 if isinstance(sql, str) and params is None and '$' not in sql:
                     return Command(await backend.execute(sql, reset_after=reset_after))
                 selected = actor._connection._adapters.select(adapters)
-                text, bound, checks, origins = await compile_query(
+                raw_text, bound, origins = bind_query(
                     backend, sql, params, selected, observation
                 )
+                if isinstance(raw_text, str):
+                    text, checks = raw_text, None
+                else:
+                    text, checks = await _render(backend, raw_text, selected)
                 if not bound and checks is None:
                     return Command(await backend.execute(text, reset_after=reset_after))
-                desc = await backend.describe(
-                    text,
-                    False,
-                    False,
-                    checks,
-                    origins,
-                    prepare,
-                )
-                plan, values = await TypePlan.prepare(
-                    backend,
-                    desc,
-                    bound,
-                    False,
-                    False,
-                    selected,
-                    max_value_bytes=actor._connection._max_value_bytes,
-                    row_output=False,
-                )
-                tag, _ = await backend.fetch(
-                    desc,
-                    values,
-                    None if plan is None else plan.wire,
-                    False,
-                    reset_after=reset_after,
-                )
-                return Command(tag)
+                try:
+                    desc = await backend.describe(
+                        text,
+                        False,
+                        False,
+                        checks,
+                        origins,
+                        prepare,
+                    )
+                    plan, values = await TypePlan.prepare(
+                        backend,
+                        desc,
+                        bound,
+                        False,
+                        False,
+                        selected,
+                        max_value_bytes=actor._connection._max_value_bytes,
+                        row_output=False,
+                    )
+                    tag, _ = await backend.fetch(
+                        desc,
+                        values,
+                        None if plan is None else plan.wire,
+                        False,
+                        reset_after=reset_after,
+                    )
+                    return Command(tag)
+                except errors.NotSupportedError as exc:
+                    _annotate_cached_plan_error(
+                        exc, prepare, actor._connection._auto_prepare
+                    )
+                    raise
 
     def transaction(
         self,
@@ -936,9 +975,15 @@ class Executor(SessionResource):
                     observation=observation,
                 )
                 make = target.projection(row, desc, plan, policy, check, decoders)
-                return await backend.stream(
-                    desc, encoded, None if plan is None else plan.wire, count
-                ), (desc, make)
+                try:
+                    return await backend.stream(
+                        desc, encoded, None if plan is None else plan.wire, count
+                    ), (desc, make)
+                except errors.NotSupportedError as exc:
+                    _annotate_cached_plan_error(
+                        exc, prepare, actor._connection._auto_prepare
+                    )
+                    raise
 
             async with open_stream(self, start, timeout) as (reader, (desc, make)):
                 rows = Rows(reader, make)
@@ -1086,7 +1131,16 @@ class Executor(SessionResource):
                         plan.arrow[key] = arrow
                 layout, result, conversion, finish = arrow
                 wire = None if plan is None else plan.wire
-                return await backend.stream_arrow(desc, encoded, wire, count, layout), (
+                try:
+                    portal = await backend.stream_arrow(
+                        desc, encoded, wire, count, layout
+                    )
+                except errors.NotSupportedError as exc:
+                    _annotate_cached_plan_error(
+                        exc, prepare, actor._connection._auto_prepare
+                    )
+                    raise
+                return portal, (
                     result,
                     conversion,
                     finish,
@@ -1171,13 +1225,23 @@ class Executor(SessionResource):
                     return result
                 make = target.projection(row, desc, plan, policy, check, decoders)
                 wire = None if plan is None else plan.wire
-                tag, values = (
-                    completed
-                    if completed is not None
-                    else await backend.fetch(
-                        desc, encoded, wire, singular, reset_after=actor._reset_after
+                try:
+                    tag, values = (
+                        completed
+                        if completed is not None
+                        else await backend.fetch(
+                            desc,
+                            encoded,
+                            wire,
+                            singular,
+                            reset_after=actor._reset_after,
+                        )
                     )
-                )
+                except errors.NotSupportedError as exc:
+                    _annotate_cached_plan_error(
+                        exc, prepare, actor._connection._auto_prepare
+                    )
+                    raise
                 if singular:
                     return actor._single(backend, values, make, mode == 'one')
                 result = await actor._materialize(backend, values, make)
@@ -1381,43 +1445,51 @@ class _SessionExecutor(Executor):
         target = row_target(row)
         db = self._connection
         selected = db._adapters.select(adapters)
-        text, bound, checks, origins = await compile_query(
+        raw_text, bound, origins = bind_query(
             backend, sql, params, selected, observation
         )
+        if isinstance(raw_text, str):
+            text, checks = raw_text, None
+        else:
+            text, checks = await _render(backend, raw_text, selected)
         policy = db._decoding._with(decoding)
         completed = None
         rules = None
         if column_adapters is not None and len(column_adapters) == 0:
             column_adapters = None
-        if (
-            fetch_singular is not None
-            and not allow_command
-            and not selected.by_name
-            and column_adapters is None
-            and checks is None
-        ):
-            # A native fetch executes only an already accepted signature. On a
-            # miss it returns the description unexecuted for planning.
-            desc, completed, rules = await backend.fetch_described(
-                text,
-                bound,
-                target.named,
-                target.scalar,
-                fetch_singular,
-                origins,
-                prepare,
-                self._reset_after,
-                None if target.check is None else target.check.native(policy),
-            )
-        else:
-            desc = await backend.describe(
-                text,
-                target.named,
-                None if allow_command else True,
-                checks,
-                origins,
-                prepare,
-            )
+        try:
+            if (
+                fetch_singular is not None
+                and not allow_command
+                and not selected.by_name
+                and column_adapters is None
+                and checks is None
+            ):
+                # A native fetch executes only an already accepted signature. On a
+                # miss it returns the description unexecuted for planning.
+                desc, completed, rules = await backend.fetch_described(
+                    text,
+                    bound,
+                    target.named,
+                    target.scalar,
+                    fetch_singular,
+                    origins,
+                    prepare,
+                    self._reset_after,
+                    None if target.check is None else target.check.native(policy),
+                )
+            else:
+                desc = await backend.describe(
+                    text,
+                    target.named,
+                    None if allow_command else True,
+                    checks,
+                    origins,
+                    prepare,
+                )
+        except errors.NotSupportedError as exc:
+            _annotate_cached_plan_error(exc, prepare, db._auto_prepare)
+            raise
         if completed is None:
             plan, values = await target.plan(
                 backend,

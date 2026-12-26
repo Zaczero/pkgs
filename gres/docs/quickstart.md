@@ -41,7 +41,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Save it as `stations.py` and run `uv run python stations.py`.
+Save it as `stations.py` and run `uv run python stations.py`. For the same lookup without an event loop, see the [synchronous API](guide/connections.md#synchronous-api).
 
 `row=Station` takes the named `id` and `name` columns. Without `row=`, Gres
 returns a dictionary. For one column, use `row=scalar(int)` or the appropriate

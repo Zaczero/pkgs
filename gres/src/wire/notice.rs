@@ -82,8 +82,7 @@ impl Fields {
     }
     fn finish(self) -> Notice {
         let text = |bytes: Vec<u8>, cut: bool| {
-            let mut s = String::from_utf8(bytes)
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            let mut s = String::from_utf8_lossy_owned(bytes);
             if cut {
                 s.push('\u{2026}');
             }
@@ -144,4 +143,17 @@ impl<S: tokio::io::AsyncRead + Unpin> Wire<S> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn truncated_notice_replaces_a_partial_character_before_the_ellipsis() {
+    let fields = Fields {
+        message: b"value \xe2\x82".to_vec(),
+        detail: Some(b"a\xffb".to_vec()),
+        truncated: [true, false, false],
+        ..Fields::default()
+    };
+    let (_, _, message, detail, _) = fields.finish();
+    assert_eq!(message, "value \u{fffd}\u{2026}");
+    assert_eq!(detail.as_deref(), Some("a\u{fffd}b"));
 }

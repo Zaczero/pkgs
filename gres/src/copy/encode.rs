@@ -27,8 +27,11 @@ use crate::columnar::{
     sparse_vectors, tids, times, timestamps,
 };
 use crate::failure::Failure;
+use crate::pgvector::Precision;
+use crate::rows::network::NetworkKind;
 use crate::rows::{Codec, xml};
 use crate::temporal::time::PgTime;
+use crate::temporal::timestamp::StampKind;
 
 /// Borrowed columns retain any slice offsets through the Arrow array's own accessors.
 enum Input<'a> {
@@ -37,14 +40,14 @@ enum Input<'a> {
     Multi(Box<ranges::MultiInput<'a>>),
     Array(Box<arrays::ArrayInput<'a>>),
     Bool(&'a BooleanArray),
-    Timestamp(&'a TimestampMicrosecondArray),
-    ExactStamp(timestamps::Reader<'a>),
-    Network(networks::Reader<'a>),
+    Timestamp(&'a TimestampMicrosecondArray, StampKind),
+    ExactStamp(timestamps::Reader<'a>, StampKind),
+    Network(networks::Reader<'a>, NetworkKind),
     Bits(bits::Reader<'a>),
     Geometry(geometric::Reader<'a>),
     Tid(tids::Reader<'a>),
     Hstore(hstore::Reader<'a>),
-    Dense(embeddings::Reader<'a>),
+    Dense(embeddings::Reader<'a>, Precision),
     Sparse(sparse_vectors::Reader<'a>),
     CatalogVector(catalog_vectors::Reader<'a>),
     Time(&'a Time64MicrosecondArray),
@@ -258,15 +261,10 @@ impl Column<'_> {
                 v.write(i, |b| out.append(b))
                     .map_err(|e| e.python(false, false))
             }),
-            Input::Dense(v) => {
-                let Codec::Dense(k) = self.codec else {
-                    unreachable!("admitted dense vector")
-                };
-                out.nested_field(|out| {
-                    v.write(i, k, |b| out.append(b))
-                        .map_err(|e| e.python(false, false))
-                })
-            },
+            Input::Dense(v, k) => out.nested_field(|out| {
+                v.write(i, *k, |b| out.append(b))
+                    .map_err(|e| e.python(false, false))
+            }),
             Input::Hstore(v) => out.nested_field(|out| {
                 v.write(i, |b| out.append(b))
                     .map_err(|e| e.python(false, false))
@@ -323,45 +321,31 @@ impl Column<'_> {
                     .days()
                     .to_be_bytes(),
             ),
-            Input::Timestamp(a) => {
-                let Codec::Timestamp(kind) = self.codec else {
-                    unreachable!("admitted timestamp")
-                };
-                bytes(
-                    out,
-                    &kind
-                        .decode_unix(a.value(i))
-                        .map_err(|e| e.python(false, false))?
-                        .count()
-                        .to_be_bytes(),
-                )
-            },
-            Input::ExactStamp(a) => {
-                let Codec::Timestamp(kind) = self.codec else {
-                    unreachable!("admitted exact timestamp")
-                };
-                bytes(
-                    out,
-                    &a.read(i, kind)
-                        .ok_or_else(|| error("invalid exact timestamp components"))?
-                        .count()
-                        .to_be_bytes(),
-                )
-            },
+            Input::Timestamp(a, kind) => bytes(
+                out,
+                &kind
+                    .decode_unix(a.value(i))
+                    .map_err(|e| e.python(false, false))?
+                    .count()
+                    .to_be_bytes(),
+            ),
+            Input::ExactStamp(a, kind) => bytes(
+                out,
+                &a.read(i, *kind)
+                    .ok_or_else(|| error("invalid exact timestamp components"))?
+                    .count()
+                    .to_be_bytes(),
+            ),
             Input::Bits(a) => {
                 let (n, data) = a
                     .read(i)
                     .ok_or_else(|| error("invalid packed bit-string length or padding"))?;
                 field(out, &n.to_be_bytes(), data)
             },
-            Input::Network(a) => {
-                let Codec::Network(kind) = self.codec else {
-                    unreachable!("admitted network address")
-                };
-                a.read(i, kind)
-                    .ok_or_else(|| error("invalid address bytes, prefix or cidr host bits"))?
-                    .wire(|h, a| field(out, h, a))
-            },
+            Input::Network(a, kind) => a
+                .read(i, *kind)
+                .ok_or_else(|| error("invalid address bytes, prefix or cidr host bits"))?
+                .wire(|h, a| field(out, h, a)),
             Input::Time(a) => PgTime::from_counts(a.value(i), None)
                 .filter(|t| t.standard_micros().is_ok())
                 .ok_or_else(|| error("invalid Arrow time64 microsecond count"))?
@@ -561,7 +545,7 @@ impl CopyEncoder {
     fn plan(&self, fields: &Fields) -> PyResult<Vec<(usize, ColumnPlan<'_>)>> {
         self.target
             .get()
-            .indices(fields.iter().map(|f| f.name().clone()).collect())?
+            .column_indices(fields.iter().map(|f| f.name().as_str()))?
             .into_iter()
             .zip(&self.oids)
             .map(|(i, &oid)| {

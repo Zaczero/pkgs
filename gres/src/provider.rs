@@ -40,6 +40,7 @@ pub(crate) struct Credentials {
     database: Option<Py<PyAny>>,
     key: Option<Py<PyAny>>,
     oauth: Option<Py<PyAny>>,
+    sync_callbacks: bool,
     gate: Arc<Semaphore>,
 }
 type Secret = Zeroizing<Vec<u8>>;
@@ -91,11 +92,12 @@ impl Drop for Cancel {
     }
 }
 impl Credentials {
-    pub(crate) fn new((database, key, oauth): Callbacks) -> Self {
+    pub(crate) fn new((database, key, oauth): Callbacks, sync_callbacks: bool) -> Self {
         Self {
             database,
             key,
             oauth,
+            sync_callbacks,
             gate: Arc::new(Semaphore::new(1)),
         }
     }
@@ -146,6 +148,22 @@ impl Credentials {
         target: &crate::startup::Endpoint,
         mechanism: &str,
     ) -> Result<Secret, Failure> {
+        if self.sync_callbacks {
+            let cb = Python::attach(|py| {
+                self.database
+                    .as_ref()
+                    .expect("database callback selected")
+                    .clone_ref(py)
+            });
+            let host = target.0.clone();
+            let addr = target.1.clone();
+            let port = target.2;
+            let mech = mechanism.to_owned();
+            return self
+                .call_sync(move |py| cb.call1(py, (host, addr, port, mech)))
+                .await?
+                .ok_or(Failure::Input("credential provider returned no secret"));
+        }
         self.request(|py, reply| {
             self.database
                 .as_ref()
@@ -159,6 +177,19 @@ impl Credentials {
         .ok_or(Failure::Input("credential provider returned no secret"))
     }
     pub(crate) async fn key_password(&self, path: &std::path::Path) -> Result<Secret, Failure> {
+        if self.sync_callbacks {
+            let cb = Python::attach(|py| {
+                self.key
+                    .as_ref()
+                    .expect("key callback selected")
+                    .clone_ref(py)
+            });
+            let path = path.to_path_buf();
+            return self
+                .call_sync(move |py| cb.call1(py, (path,)))
+                .await?
+                .ok_or(Failure::Input("credential provider returned no secret"));
+        }
         self.request(|py, reply| {
             self.key
                 .as_ref()
@@ -176,6 +207,22 @@ impl Credentials {
         target: &crate::startup::Endpoint,
         discovery: Option<&crate::auth::Discovery>,
     ) -> Answer {
+        if self.sync_callbacks {
+            let cb = Python::attach(|py| {
+                self.oauth
+                    .as_ref()
+                    .expect("OAuth provider selected")
+                    .clone_ref(py)
+            });
+            let host = target.0.clone();
+            let addr = target.1.clone();
+            let port = target.2;
+            let url = discovery.map(|d| d.url.clone());
+            let scope = discovery.and_then(|d| d.scope.clone());
+            return self
+                .call_sync(move |py| cb.call1(py, (host, addr, port, url, scope)))
+                .await;
+        }
         self.request(|py, reply| {
             self.oauth.as_ref().expect("OAuth provider selected").call1(
                 py,
@@ -188,6 +235,25 @@ impl Credentials {
                     discovery.and_then(|d| d.scope.as_deref()),
                 ),
             )
+        })
+        .await
+    }
+    async fn call_sync(
+        &self,
+        invoke: impl FnOnce(Python<'_>) -> PyResult<Py<PyAny>> + Send + 'static,
+    ) -> Answer {
+        self.blocking(move || {
+            Python::attach(|py| {
+                let value = invoke(py).map_err(|e| Failure::Provider(e.into_value(py)))?;
+                let bound = value.bind(py);
+                if bound.is_none() {
+                    return Ok(None);
+                }
+                let bytes = bound
+                    .extract::<Vec<u8>>()
+                    .map_err(|e| Failure::Provider(e.into_value(py)))?;
+                Ok(Some(Zeroizing::new(bytes)))
+            })
         })
         .await
     }

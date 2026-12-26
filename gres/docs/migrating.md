@@ -4,7 +4,9 @@ description: Map asyncpg and Psycopg 3 calls and value conventions to their Gres
 
 # Migrating from asyncpg or Psycopg 3
 
-Start by moving queries into async functions. On Python 3.14 or newer, use
+Use `Connection` and `Pool` with `asyncio`. If you use [synchronous Psycopg](#from-synchronous-psycopg-3), switch to `SyncConnection` and `SyncPool` without changing the rest of your application to async. Both APIs accept the same [connection settings](guide/connections.md#share-settings-between-handles).
+
+On Python 3.14 or newer, use
 [template strings](quickstart.md#fetch-a-typed-row) for values. Gres also
 accepts [numbered placeholders](quickstart.md#positional-placeholders): keep
 `$1`, `$2`, and so on from [asyncpg](https://magicstack.github.io/asyncpg/current/),
@@ -13,13 +15,14 @@ numbered placeholders.
 
 ## Behavior that differs
 
-- **Opening is explicit.** `Connection(...)` and `Pool(...)` perform no I/O. Enter them with `async with`, or call `await db.open()` and later `await db.aclose()`.
+- **Opening is explicit.** `Connection(...)` and `Pool(...)` perform no I/O. Enter them with `async with`, or call `await db.open()` and later `await db.aclose()`. `SyncConnection` and `SyncPool` use `with`, or `db.open()` and `db.close()`.
 - **Cardinality.** Both `fetch_one` and `fetch_optional` raise `CardinalityError` for extra rows. For no rows, `fetch_one` raises the same error and `fetch_optional` returns `None`.
 - **Rows are dictionaries by default.** Use `row=tuple` for positional values, `row=Model` for named fields or `row=scalar(int)` for one integer column. See [Row shapes](guide/queries.md#row-shapes).
 - **Typed fields convert like `scalar(T)`.** A `float` field converts integers to `float`; an `int` field truncates finite fractional values. For exact decimal results, keep `Decimal`. Fields can also construct application classes and enforce `Literal` members. See [Column conversions](guide/queries.md#column-conversions) for mismatches detected after a write.
 - **Pool slots.** A checked-out connection or transaction holds a slot. Run queries through it: calling the pool again requests a second slot and can time out on an otherwise idle pool.
 - **An omitted query `timeout` inherits `operation_timeout`; `None` disables the query deadline.** A wrapper that forwards a query timeout should default it to [`gres.INHERIT`](api/queries.md#gres.INHERIT).
 - **Statements are prepared automatically** and reused per session. Pass `prepare=False` to a call, or `auto_prepare=False` to the connection or pool, for fresh type inference.
+- **Schema changes can invalidate a prepared statement.** If DDL changes the columns or types a query returns, the next run can raise `NotSupportedError` with SQLSTATE `0A000` (`cached plan must not change result type`). Call `invalidate_types()` on each running connection or pool after the migration commits, or pass `prepare=False`; see [Refresh type metadata](guide/types.md#refresh-type-metadata-after-a-migration).
 - **Retries.** Gres never replays failed statements. See [Errors and retries](guide/errors.md).
 
 ## Values that differ
@@ -101,7 +104,22 @@ For example, a Django `atomic()` block cannot roll back a COPY on a separate Gre
 | `LISTEN` then `conn.notifies()` | `async with pool.listen(channel) as events` subscribes and reserves one pool slot |
 | `psycopg.sql.SQL`, `Identifier` | `gres.Query`, `gres.Identifier`; see [SQL composition](guide/composition.md) |
 
-For async SQLAlchemy 2.1+, install `gres[sqlalchemy]` and change the URL scheme to `postgresql+gres`. See the [SQLAlchemy dialect](guide/sqlalchemy.md).
+### From synchronous Psycopg 3
+
+Keep ordinary functions and `with` blocks. The placeholder, row shape and autocommit differences above apply here too. [Synchronous Gres](guide/connections.md#synchronous-api) takes plain iterables and synchronous credential providers.
+
+| Psycopg 3 | Gres |
+| --- | --- |
+| `psycopg.connect(conninfo)` | `with SyncConnection(conninfo) as db` |
+| `psycopg_pool.ConnectionPool(conninfo)` | `with SyncPool(conninfo) as pool` |
+| `ConnectionPool(configure=setup)` | [`SyncPool(configure=setup)`](guide/pools.md#set-up-each-session) runs setup on checkout |
+| `with pool.connection() as conn` | `with pool.connection() as db`, or call query methods on the pool |
+| `cur.execute(sql, params)` then `cur.fetchall()` | `db.fetch_all(sql, params, row=tuple)` |
+| `with conn.transaction()` | `with db.transaction() as tx`, then `tx.execute(...)` |
+| `cur.stream(sql)` | `with db.stream(sql, row=tuple) as rows`, then `for row in rows` |
+| `LISTEN` then `conn.notifies()` | `with db.listen(channel) as events`, then `for event in events` |
+
+For async or synchronous SQLAlchemy 2.1+, install `gres[sqlalchemy]` and change the URL scheme to `postgresql+gres`. See the [SQLAlchemy dialect](guide/sqlalchemy.md).
 
 ## From pgvector-python and Shapely {#pgvector-python-and-shapely-values}
 

@@ -13,6 +13,14 @@ _NAMES = {
     '_Native': 'Native',
     '_Nested': 'Nested',
     '_R': 'Row',
+    '_PwR': 'Result',
+    '_KeyPwR': 'Result',
+    '_OAuthR': 'Result',
+}
+
+_CONTEXT_MANAGERS = {
+    'contextlib.asynccontextmanager': 'AbstractAsyncContextManager',
+    'contextlib.contextmanager': 'AbstractContextManager',
 }
 
 
@@ -31,6 +39,7 @@ class Signatures(griffe.Extension):
         if attr.package.name != 'gres':
             return
         _names(attr.annotation)
+        _names(attr.value)
 
     def on_function(self, *, func: griffe.Function, **kwargs: Any) -> None:
         if func.package.name != 'gres' or (
@@ -50,9 +59,19 @@ class Signatures(griffe.Extension):
             ]
         elif func.path == 'gres._json.JsonDocument.decode':
             func.parameters['numbers'].annotation = func.module['_NumberMode'].value
-        elif func.path.startswith('gres._lib.PreparedStatement.'):
-            # The native signature uses Ellipsis for an omitted timeout.
-            # _Scope.guard translates it to the same default as Executor.
+        elif func.path == 'gres._sync_pool.SyncPool.__init__':
+            # The TypedDict narrowing provider types is not a public name.
+            func.parameters['settings'].annotation = None
+        elif func.path == 'gres._config.ConnectionConfig.replace':
+            # The overloads only distinguish which fields were omitted.
+            func.overloads = None
+            func.parameters['changes'].annotation = None
+        elif func.path.startswith((
+            'gres._lib.PreparedStatement.',
+            'gres._lib.SyncPreparedStatement.',
+        )):
+            # The native signatures use Ellipsis for an omitted timeout.
+            # Both guards translate it to the same default as Executor.
             if (
                 'timeout' in func.parameters
                 and func.parameters['timeout'].default == '...'
@@ -74,17 +93,22 @@ class Signatures(griffe.Extension):
             func.returns = generic.returns
             _names(func.returns, row=True)
             return
-        elif any(
-            d.callable_path == 'contextlib.asynccontextmanager' for d in func.decorators
+        elif manager := next(
+            (
+                _CONTEXT_MANAGERS[d.callable_path]
+                for d in func.decorators
+                if d.callable_path in _CONTEXT_MANAGERS
+            ),
+            None,
         ):
-            # An async generator is the implementation of the context manager.
+            # The generator implements a context manager, not a public iterator.
             result = func.returns
             if not isinstance(result, griffe.ExprSubscript) or not isinstance(
                 result.slice, griffe.ExprTuple
             ):
-                raise TypeError(f'Expected an async generator for {func.path}')
+                raise TypeError(f'Expected a generator for {func.path}')
             func.returns = griffe.ExprSubscript(
-                griffe.ExprName('AbstractAsyncContextManager'), result.slice.elements[0]
+                griffe.ExprName(manager), result.slice.elements[0]
             )
             func.labels.discard('async')
         _names(func.returns)

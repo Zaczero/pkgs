@@ -80,24 +80,14 @@ impl Hstore {
         Ok(Self(v))
     }
     pub(crate) fn text(&self, out: &mut String) {
-        fn quoted(v: &str, out: &mut String) {
-            out.push('"');
-            for c in v.chars() {
-                if matches!(c, '"' | '\\') {
-                    out.push('\\');
-                }
-                out.push(c);
-            }
-            out.push('"');
-        }
         for (i, (k, v)) in self.0.iter().enumerate() {
             if i != 0 {
                 out.push(',');
             }
-            quoted(k, out);
+            crate::quote::backslash(out, k);
             out.push_str("=>");
             if let Some(v) = v {
-                quoted(v, out);
+                crate::quote::backslash(out, v);
             } else {
                 out.push_str("NULL");
             }

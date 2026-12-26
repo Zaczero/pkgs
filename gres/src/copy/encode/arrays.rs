@@ -134,8 +134,8 @@ impl<'a> Axis<'a> {
         let offsets = self
             .list
             .value_offsets()
-            .get(i..)
-            .and_then(|s| s.first_chunk::<2>())
+            .array_windows::<2>()
+            .nth(i)
             .expect("admitted Arrow row");
         let range = offsets[0] as usize..offsets[1] as usize;
         if self.items.null_count() != 0 && range.clone().any(|j| self.items.is_null(j)) {
@@ -182,8 +182,8 @@ impl ArrayInput<'_> {
                 }
                 let &[lo, hi] = values
                     .value_offsets()
-                    .get(i..)
-                    .and_then(|s| s.first_chunk::<2>())
+                    .array_windows::<2>()
+                    .nth(i)
                     .expect("admitted row");
                 (dims.get(i)?, bounds.get(i)?, lo as usize..hi as usize)
             },

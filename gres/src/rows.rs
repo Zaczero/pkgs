@@ -725,7 +725,7 @@ impl Codec {
         }
     }
     /// Encode a binary container field; unlike top-level numeric binds this uses base-10000 digits.
-    pub(crate) fn encode_binary(
+    fn encode_binary(
         self,
         v: &Value<PyBackedBytes>,
         buf: &mut bytes::BytesMut,
@@ -769,7 +769,7 @@ impl Codec {
             self.decode(b)
         }
     }
-    pub(crate) fn decode(self, b: &[u8]) -> Result<Value, Failure> {
+    fn decode(self, b: &[u8]) -> Result<Value, Failure> {
         Ok(match self {
             Self::Interval => Value::Interval(Interval::unpack(b)?),
             Self::Timestamp(k) => Value::Timestamp(k.unpack(i64::parse(b)?)?),
@@ -826,30 +826,38 @@ impl WireValue<'_> for bool {
     }
 }
 impl<'a> WireValue<'a> for &'a str {
+    #[inline]
     fn parse(bytes: &'a [u8]) -> Result<Self, Failure> {
+        if bytes.is_ascii() {
+            // SAFETY: ASCII bytes are always valid UTF-8.
+            return Ok(unsafe { str::from_utf8_unchecked(bytes) });
+        }
         str::from_utf8(bytes).map_err(|_| Failure::Protocol("invalid UTF-8 text field"))
     }
 }
 /// Bounded parser for a single already-framed backend payload.
 pub(crate) struct Fields<'a>(pub(crate) &'a [u8]);
 impl<'a> Fields<'a> {
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], Failure> {
-        let (v, rest) = self
-            .0
-            .split_first_chunk::<N>()
-            .ok_or(Failure::Protocol("truncated backend field"))?;
+    #[inline]
+    const fn take<const N: usize>(&mut self) -> Result<[u8; N], Failure> {
+        let Some((v, rest)) = self.0.split_first_chunk::<N>() else {
+            return Err(Failure::Protocol("truncated backend field"));
+        };
         self.0 = rest;
         Ok(*v)
     }
+    #[inline]
     pub(crate) fn value(&mut self) -> Result<Option<&'a [u8]>, Failure> {
         let size = i32::from_be_bytes(self.take()?);
         if size == -1 {
             return Ok(None);
         }
-        let (value, rest) = usize::try_from(size)
+        let Some((value, rest)) = usize::try_from(size)
             .ok()
             .and_then(|n| self.0.split_at_checked(n))
-            .ok_or(Failure::Protocol("invalid field length"))?;
+        else {
+            return Err(Failure::Protocol("invalid field length"));
+        };
         self.0 = rest;
         Ok(Some(value))
     }
@@ -897,12 +905,15 @@ impl<'a> Fields<'a> {
         }
         self.finish()
     }
+    #[inline]
     pub(crate) fn count(&mut self) -> Result<usize, Failure> {
         Ok(usize::from(u16::from_be_bytes(self.take()?)))
     }
+    #[inline]
     pub(crate) fn oid(&mut self) -> Result<u32, Failure> {
         Ok(u32::from_be_bytes(self.take()?))
     }
+    #[inline]
     pub(crate) const fn finish(self) -> Result<(), Failure> {
         if self.0.is_empty() {
             Ok(())
@@ -935,7 +946,7 @@ impl Layout {
         for _ in 0..n {
             let (name, rest) =
                 f.0.split_once(|&c| c == 0)
-                    .ok_or(Failure::Protocol("unterminated column name"))?;
+                    .ok_or_else(|| Failure::Protocol("unterminated column name"))?;
             f.0 = rest;
             let name =
                 str::from_utf8(name).map_err(|_| Failure::Protocol("invalid column name"))?;

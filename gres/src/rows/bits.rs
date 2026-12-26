@@ -1,5 +1,5 @@
 //! Packed, most-significant-bit-first strings. The final byte's unused low bits are always zero.
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::sync::Arc;
 
 use pyo3::IntoPyObjectExt as _;
@@ -77,11 +77,83 @@ impl BitString {
     fn bit(&self, i: usize) -> bool {
         self.packed.get(i / 8).expect("admitted bit index") & (0x80 >> (i % 8)) != 0
     }
+    fn count_ones(&self) -> usize {
+        // Padding is zero on construction, and popcount is independent of byte order.
+        let (words, tail) = self.packed.as_chunks::<8>();
+        let mut ones = 0_usize;
+        for &word in words {
+            ones = ones.wrapping_add(u64::from_ne_bytes(word).count_ones() as usize);
+        }
+        for byte in tail {
+            ones = ones.wrapping_add(byte.count_ones() as usize);
+        }
+        ones
+    }
 }
+// Expand each packed byte to eight ASCII digits, most significant bit first.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "compile-time indices are bounded by the table dimensions"
+)]
+static BYTE_DIGITS: [[std::ascii::Char; 8]; 256] = {
+    const ASCII: [std::ascii::Char; 2] = *b"01".as_ascii().expect("binary digits are ASCII");
+    let mut table = [[ASCII[0]; 8]; 256];
+    let mut byte = 0;
+    while byte < table.len() {
+        let mut i = 0;
+        while i < 8 {
+            table[byte][i as usize] = ASCII[(byte >> (7_u32.wrapping_sub(i))) & 1];
+            i = i.wrapping_add(1);
+        }
+        byte = byte.wrapping_add(1);
+    }
+    table
+};
+
+fn byte_digits(byte: u8) -> [std::ascii::Char; 8] {
+    *BYTE_DIGITS
+        .get(usize::from(byte))
+        .expect("one entry per byte")
+}
+
 impl fmt::Display for BitString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for i in 0..self.length {
-            f.write_char(if self.bit(i) { '1' } else { '0' })?;
+        const ZERO: std::ascii::Char = b'0'.as_ascii().expect("zero is ASCII");
+        if let [byte] = &*self.packed {
+            return f.write_str(
+                byte_digits(*byte)
+                    .get(..self.length)
+                    .expect("one packed byte represents at most eight bits")
+                    .as_str(),
+            );
+        }
+        // Write blocks to the formatter without allocating a temporary String.
+        let (blocks, tail) = self.packed.as_chunks::<16>();
+        let mut remaining = self.length;
+        for block in blocks {
+            let digits = block.map(byte_digits);
+            let used = remaining.min(128);
+            f.write_str(
+                digits
+                    .as_flattened()
+                    .get(..used)
+                    .expect("bounded digit block")
+                    .as_str(),
+            )?;
+            remaining = remaining.wrapping_sub(used);
+        }
+        if !tail.is_empty() {
+            let mut digits = [[ZERO; 8]; 16];
+            for (byte, dest) in tail.iter().zip(&mut digits) {
+                *dest = byte_digits(*byte);
+            }
+            f.write_str(
+                digits
+                    .as_flattened()
+                    .get(..remaining)
+                    .expect("admitted bit length")
+                    .as_str(),
+            )?;
         }
         Ok(())
     }
@@ -153,11 +225,7 @@ impl BitString {
     #[pyo3(signature=(value,/))]
     fn count(&self, value: &Bound<'_, PyAny>) -> PyResult<usize> {
         if let Ok(b) = value.cast::<PyBool>() {
-            let ones = self
-                .packed
-                .iter()
-                .map(|byte| byte.count_ones() as usize)
-                .sum::<usize>();
+            let ones = self.count_ones();
             return Ok(if b.is_true() {
                 ones
             } else {
@@ -257,5 +325,33 @@ impl BitString {
         let kwargs = PyDict::new(py);
         kwargs.set_item("bit_length", self.length)?;
         Ok((PyTuple::new(py, [self.data(py)])?, kwargs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BitString;
+
+    #[test]
+    fn packed_counts_and_digits_exclude_padding() {
+        for (text, ones) in [
+            ("", 0),
+            ("101", 2),
+            ("0000", 0),
+            ("10101", 3),
+            ("11111111", 8),
+            (
+                "0000000100100011010001010110011110001001101010111100110111101111",
+                32,
+            ),
+            (
+                "1111111100000000111111110000000011111111000000001111111100000000101",
+                34,
+            ),
+        ] {
+            let bits = BitString::digits(text).unwrap();
+            assert_eq!(bits.count_ones(), ones);
+            assert_eq!(bits.to_string(), text);
+        }
     }
 }

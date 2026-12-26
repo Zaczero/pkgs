@@ -4,7 +4,6 @@ mod bboxes;
 pub(crate) mod bits;
 pub(crate) mod catalog_vectors;
 pub(crate) mod dates;
-pub(crate) mod eager;
 pub(crate) mod embeddings;
 pub(crate) mod geometric;
 pub(crate) mod hstore;
@@ -20,7 +19,9 @@ pub(crate) mod tids;
 pub(crate) mod times;
 pub(crate) mod timestamps;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use arrow_array::builder::{
     BooleanBuilder, Date32Builder, Decimal128Builder, Decimal256Builder, FixedSizeBinaryBuilder,
@@ -29,8 +30,9 @@ use arrow_array::builder::{
     UInt64Builder,
 };
 use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
+use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::types::{Decimal128Type, Decimal256Type, validate_decimal_precision_and_scale};
-use arrow_array::{Array as _, ArrayRef, StructArray, new_null_array};
+use arrow_array::{Array as _, ArrayRef, RecordBatch, RecordBatchReader, StructArray, new_null_array};
 use arrow_schema::{DataType, Field, Fields, Schema};
 use interop::take_schema;
 use pyo3::exceptions::PyValueError;
@@ -47,7 +49,9 @@ use crate::rows::bits::BitString;
 use crate::rows::network::NetworkKind;
 use crate::rows::tid::Tid;
 use crate::rows::{Codec, Fields as WireFields, Integer, WireValue as _};
-use crate::supervisor::{Next, Response, request};
+#[cfg(unix)]
+use crate::supervisor::direct::{DirectSession, DirectState};
+use crate::supervisor::{Next, Response, request, request_blocking, request_detached};
 use crate::temporal::interval::Interval;
 use crate::temporal::time::Clock;
 use crate::temporal::timestamp::StampKind;
@@ -554,17 +558,50 @@ impl Column {
                     .map(|v| crate::temporal::Date::unpack(i32::parse(v)?)?.arrow())
                     .transpose()?,
             ),
-            Self::Bool(b) => b.append_option(value.map(bool::parse).transpose()?),
-            Self::Int2(b) => b.append_option(value.map(i16::parse).transpose()?),
-            Self::Int4(b) => b.append_option(value.map(i32::parse).transpose()?),
-            Self::Int8(b) => b.append_option(value.map(i64::parse).transpose()?),
-            Self::U32(b) => b.append_option(value.map(u32::parse).transpose()?),
-            Self::U64(b) => b.append_option(value.map(u64::parse).transpose()?),
-            Self::Float4(b) => b.append_option(value.map(f32::parse).transpose()?),
-            Self::Float8(b) => b.append_option(value.map(f64::parse).transpose()?),
-            Self::Json(format, b) => b.append_option(value.map(|v| format.text(v)).transpose()?),
-            Self::Text(b) => b.append_option(value.map(<&str>::parse).transpose()?),
-            Self::Bytes(b) => b.append_option(value),
+            Self::Bool(b) => match value {
+                Some(v) => b.append_value(bool::parse(v)?),
+                None => b.append_null(),
+            },
+            Self::Int2(b) => match value {
+                Some(v) => b.append_value(i16::parse(v)?),
+                None => b.append_null(),
+            },
+            Self::Int4(b) => match value {
+                Some(v) => b.append_value(i32::parse(v)?),
+                None => b.append_null(),
+            },
+            Self::Int8(b) => match value {
+                Some(v) => b.append_value(i64::parse(v)?),
+                None => b.append_null(),
+            },
+            Self::U32(b) => match value {
+                Some(v) => b.append_value(u32::parse(v)?),
+                None => b.append_null(),
+            },
+            Self::U64(b) => match value {
+                Some(v) => b.append_value(u64::parse(v)?),
+                None => b.append_null(),
+            },
+            Self::Float4(b) => match value {
+                Some(v) => b.append_value(f32::parse(v)?),
+                None => b.append_null(),
+            },
+            Self::Float8(b) => match value {
+                Some(v) => b.append_value(f64::parse(v)?),
+                None => b.append_null(),
+            },
+            Self::Json(format, b) => match value {
+                Some(v) => b.append_value(format.text(v)?),
+                None => b.append_null(),
+            },
+            Self::Text(b) => match value {
+                Some(v) => b.append_value(<&str>::parse(v)?),
+                None => b.append_null(),
+            },
+            Self::Bytes(b) => match value {
+                Some(v) => b.append_value(v),
+                None => b.append_null(),
+            },
             Self::Fixed(b) => match value {
                 Some(data) => b
                     .append_value(data)
@@ -649,15 +686,187 @@ fn append_columns(columns: &mut [Column], data: &[u8]) -> Result<(), Failure> {
     }
     fields.finish()
 }
+
+#[derive(Clone)]
+enum ArrowSource {
+    Tokio(mpsc::Sender<Read<Batch>>),
+    #[cfg(unix)]
+    Direct(Arc<parking_lot::Mutex<portal::DirectPortal<Columns>>>),
+}
+struct NativeArrowStream {
+    source: ArrowSource,
+    schema: Arc<Schema>,
+    closed: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+    read_timeout: Option<Duration>,
+    first_result: Option<Py<PyAny>>,
+    done: bool,
+}
+impl NativeArrowStream {
+    fn notify_first_result(&mut self) -> Result<(), arrow_schema::ArrowError> {
+        let Some(callback) = self.first_result.take() else {
+            return Ok(());
+        };
+        Python::attach(|py| callback.call0(py).map(|_| ()))
+            .map_err(|err| arrow_schema::ArrowError::ExternalError(Box::new(err)))
+    }
+}
+impl Iterator for NativeArrowStream {
+    type Item = Result<RecordBatch, arrow_schema::ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        if self.closed.load(Ordering::Acquire) {
+            self.done = true;
+            return Some(Err(arrow_schema::ArrowError::ExternalError(
+                "result stream is closed".into(),
+            )));
+        }
+        let remaining = match (self.deadline, self.read_timeout) {
+            (Some(end), opt) => {
+                let now = Instant::now();
+                if now >= end {
+                    self.done = true;
+                    return Some(Err(arrow_schema::ArrowError::ExternalError(
+                        "result stream deadline expired".into(),
+                    )));
+                }
+                let left = end.saturating_duration_since(now);
+                Some(opt.map_or(left, |r| left.min(r)))
+            },
+            (None, opt) => opt,
+        };
+        let polled = match &self.source {
+            ArrowSource::Tokio(tx) => request_detached(tx, Read::Next, remaining),
+            #[cfg(unix)]
+            ArrowSource::Direct(inner) => inner.lock().read_detached(remaining),
+        };
+        match polled {
+            Ok(Ok(Some(batch))) => {
+                if let Err(err) = self.notify_first_result() {
+                    self.done = true;
+                    return Some(Err(err));
+                }
+                Some(Ok(RecordBatch::from(&batch.0)))
+            },
+            Ok(Ok(None)) => {
+                self.done = true;
+                self.finished.store(true, Ordering::Release);
+                if let Err(err) = self.notify_first_result() {
+                    return Some(Err(err));
+                }
+                None
+            },
+            Ok(Err((failure, _))) => {
+                self.done = true;
+                if !failure.is_decoding() {
+                    self.finished.store(true, Ordering::Release);
+                }
+                Some(Err(arrow_schema::ArrowError::ExternalError(Box::new(
+                    failure,
+                ))))
+            },
+            Err(msg) => {
+                self.done = true;
+                if msg == "connection unavailable" {
+                    self.finished.store(true, Ordering::Release);
+                }
+                Some(Err(arrow_schema::ArrowError::ExternalError(msg.into())))
+            },
+        }
+    }
+}
+impl RecordBatchReader for NativeArrowStream {
+    fn schema(&self) -> Arc<Schema> {
+        Arc::clone(&self.schema)
+    }
+}
 #[pyclass(frozen, module = "gres._lib")]
-pub(crate) struct ArrowPortal(mpsc::Sender<Read<Batch>>);
+pub(crate) struct ArrowPortal(ArrowSource, Arc<AtomicBool>, Arc<AtomicBool>);
 #[pymethods]
 impl ArrowPortal {
     async fn read(&self) -> PyResult<Option<Batch>> {
-        request(&self.0, Read::Next, true).await
+        match &self.0 {
+            ArrowSource::Tokio(tx) => request(tx, Read::Next, true).await,
+            #[cfg(unix)]
+            ArrowSource::Direct(_) => Err(Failure::Interface(
+                "direct Arrow portal cannot be awaited asynchronously",
+            )
+            .python(false, false)),
+        }
     }
     async fn close(&self) -> PyResult<()> {
-        request(&self.0, Read::Close, true).await
+        self.1.store(true, Ordering::Release);
+        if self.2.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match &self.0 {
+            ArrowSource::Tokio(tx) => request(tx, Read::Close, true).await,
+            #[cfg(unix)]
+            ArrowSource::Direct(_) => Err(Failure::Interface(
+                "direct Arrow portal cannot be awaited asynchronously",
+            )
+            .python(false, false)),
+        }
+    }
+    #[pyo3(signature=(timeout=None))]
+    fn read_sync(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<Batch>> {
+        match &self.0 {
+            ArrowSource::Tokio(tx) => {
+                request_blocking(py, tx, Read::Next, true, timeout, "operation")
+            },
+            #[cfg(unix)]
+            ArrowSource::Direct(inner) => inner.lock().read_sync(py, timeout),
+        }
+    }
+    #[pyo3(signature=(timeout=None))]
+    fn close_sync(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<()> {
+        self.1.store(true, Ordering::Release);
+        if self.2.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match &self.0 {
+            ArrowSource::Tokio(tx) => {
+                request_blocking(py, tx, Read::Close, true, timeout, "cleanup")
+            },
+            #[cfg(unix)]
+            ArrowSource::Direct(inner) => inner.lock().close_sync(py, timeout),
+        }
+    }
+    fn mark_closed(&self) {
+        self.1.store(true, Ordering::Release);
+    }
+    /// Export a zero-copy `arrow_array_stream` PyCapsule backed directly by this portal.
+    #[pyo3(signature=(schema, expires_in=None, read_timeout=None, first_result=None))]
+    fn export_stream<'py>(
+        &self,
+        py: Python<'py>,
+        schema: &Bound<'py, PyCapsule>,
+        expires_in: Option<f64>,
+        read_timeout: Option<f64>,
+        first_result: Option<Py<PyAny>>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let ffi_schema = take_schema(schema)?;
+        let parsed = Schema::try_from(&ffi_schema)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let deadline = crate::blocking::timeout_duration(expires_in)?
+            .and_then(|d| Instant::now().checked_add(d));
+        let read_timeout = crate::blocking::timeout_duration(read_timeout)?;
+        let reader = NativeArrowStream {
+            source: self.0.clone(),
+            schema: Arc::new(parsed),
+            closed: Arc::clone(&self.1),
+            finished: Arc::clone(&self.2),
+            deadline,
+            read_timeout,
+            first_result,
+            done: false,
+        };
+        let stream = FFI_ArrowArrayStream::new(Box::new(reader));
+        PyCapsule::new_with_value(py, stream, c"arrow_array_stream")
     }
 }
 pub(crate) async fn open(
@@ -689,7 +898,48 @@ pub(crate) async fn open(
                 })
                 .collect(),
         },
-        ArrowPortal,
+        |tx| {
+            ArrowPortal(
+                ArrowSource::Tokio(tx),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            )
+        },
     )
     .await
+}
+
+#[cfg(unix)]
+pub(crate) fn open_direct(
+    py: Python<'_>,
+    state: Arc<DirectState>,
+    ds: DirectSession,
+    interrupted: &AtomicBool,
+    query: Query,
+    count: i32,
+    layout: &ArrowLayout,
+    timeout: Option<Duration>,
+) -> PyResult<ArrowPortal> {
+    let direct = portal::run_direct(py, state, ds, interrupted, query, count, timeout, |codecs| {
+        Columns {
+            fields: layout.0.clone(),
+            columns: codecs
+                .iter()
+                .copied()
+                .zip(&layout.0)
+                .zip(&layout.1)
+                .map(|((codec, field), record)| {
+                    record.as_ref().map_or_else(
+                        || Column::new(codec, field.data_type()),
+                        |(r, binary)| r.column(field.data_type(), *binary),
+                    )
+                })
+                .collect(),
+        }
+    })?;
+    Ok(ArrowPortal(
+        ArrowSource::Direct(Arc::new(parking_lot::Mutex::new(direct))),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    ))
 }

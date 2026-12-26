@@ -98,3 +98,45 @@ async fn oversize_field_keeps_following_frame_aligned() {
         }
     }
 }
+
+#[test]
+fn parse_server_version_handles_release_and_prerelease_formats() {
+    assert_eq!(
+        parse_server_version("18.7 (Debian 18.7-1.pgdg120+1)"),
+        Some(vec![18, 7])
+    );
+    assert_eq!(parse_server_version("18.0"), Some(vec![18, 0]));
+    assert_eq!(parse_server_version("19beta1"), Some(vec![19]));
+    assert_eq!(parse_server_version("14.12"), Some(vec![14, 12]));
+    assert_eq!(parse_server_version("9.6.24"), Some(vec![9, 6, 24]));
+    assert_eq!(parse_server_version("17rc1"), Some(vec![17]));
+    assert_eq!(parse_server_version("17.0devel"), Some(vec![17, 0]));
+    assert_eq!(parse_server_version("18."), Some(vec![18]));
+    assert_eq!(parse_server_version(""), None);
+    assert_eq!(parse_server_version("beta1"), None);
+    assert_eq!(parse_server_version(".18"), None);
+    assert_eq!(parse_server_version("99999999999999999999.1"), None);
+}
+
+#[tokio::test]
+async fn parameter_status_records_and_updates_values() {
+    let obs = Arc::new(Observation::new(false));
+    let bytes = [
+        packet(Some(b'S'), &[b"server_version\0", b"18.7 (Debian)\0"]).unwrap(),
+        packet(Some(b'S'), &[b"TimeZone\0", b"UTC\0"]).unwrap(),
+        packet(Some(b'S'), &[b"TimeZone\0", b"Europe/Warsaw\0"]).unwrap(),
+        packet(Some(b'Z'), &[b"I"]).unwrap(),
+    ]
+    .concat();
+    let (client, mut server) = tokio::io::duplex(bytes.len());
+    server.write_all(&bytes).await.unwrap();
+    let mut wire = Wire::new(Box::new(client), Some(Arc::clone(&obs)));
+    assert_eq!(wire.header().await.unwrap(), (b'Z', 1));
+    assert_eq!(
+        obs.parameter_status("server_version").as_deref(),
+        Some("18.7 (Debian)")
+    );
+    assert_eq!(obs.server_version(), Some(vec![18, 7]));
+    assert_eq!(obs.parameter_status("TimeZone").as_deref(), Some("Europe/Warsaw"));
+    assert_eq!(obs.parameter_status("missing"), None);
+}

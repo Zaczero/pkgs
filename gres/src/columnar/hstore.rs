@@ -107,8 +107,8 @@ impl<'a> Reader<'a> {
         let &[lo, hi] = self
             .map
             .value_offsets()
-            .get(i..)
-            .and_then(|v| v.first_chunk::<2>())
+            .array_windows::<2>()
+            .nth(i)
             .expect("admitted map row");
         put(&hi.wrapping_sub(lo).to_be_bytes());
         let mut keys = HashSet::new();
