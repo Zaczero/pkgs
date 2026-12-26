@@ -48,9 +48,10 @@ These static caches follow PyO3's single-interpreter extension model.
 
 ## Protocol helpers
 
-- `iter::optional_len` distinguishes absent length from exceptions raised by
-  length providers. Acquire the iterator first; `__len__` is the provider's
-  exact size contract and can guide a reservation without limiting consumption.
+- `iter::iter_with_len` acquires an iterator before querying the source length,
+  preserving the order of provider errors. `iter::optional_len` distinguishes
+  absent length from errors for callers that need separate steps. The reported
+  `__len__` can guide a reservation without limiting consumption.
   `__length_hint__` and a Rust iterator's `size_hint` are not exact counts;
   neither licenses unchecked writes or rejection of an otherwise valid input.
 - `protocol` admits and invokes Python's integer-index protocol
@@ -63,6 +64,11 @@ These static caches follow PyO3's single-interpreter extension model.
   (`copy_current_context`), sequence-pattern initialization
   (`initialize_sequence`), and concise module registration (`add_classes!`,
   `add_functions!`).
+- `refcount::enable_deferred_refcount` requests CPython 3.14+ deferred
+  reference counting (`PyUnstable_Object_EnableDeferredRefcount`) on
+  free-threaded full-API builds and is a clean no-op elsewhere.
+- `coro::step_coroutine` sends `None` via `PyIter_Send`, distinguishing
+  yielded values from return values with `CoroStep`.
 
 Domain-specific validation, error messages and conversion policies belong to
 the consuming package.

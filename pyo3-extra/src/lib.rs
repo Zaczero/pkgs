@@ -9,10 +9,12 @@
 //! request data belongs to an explicit caller-owned lifetime.
 
 pub mod capsule;
+pub mod coro;
 pub mod dict;
 pub mod iter;
 pub mod literal;
 pub mod protocol;
+pub mod refcount;
 pub mod types;
 
 // Exported macros must resolve the same PyO3 dependency as their implementation.

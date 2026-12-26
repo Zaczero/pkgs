@@ -44,6 +44,20 @@ pub fn iter_or_none<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py
     }
 }
 
+/// Acquire a Python iterator, then read the source's optional length.
+///
+/// Iterator acquisition errors take precedence over length errors. The
+/// helper does not advance the iterator. The reported length is for capacity
+/// planning only; it is not a bound on how many items the iterator will yield,
+/// and `__length_hint__` is never queried.
+pub fn iter_with_len<'py>(
+    value: &Bound<'py, PyAny>,
+) -> PyResult<(Bound<'py, PyIterator>, Option<usize>)> {
+    let iter = value.try_iter()?;
+    let len = optional_len(value)?;
+    Ok((iter, len))
+}
+
 /// Read Python's size only when the type supplies a length slot.
 ///
 /// Missing length is normal for a one-shot iterator. Calling `len()` after
@@ -85,7 +99,53 @@ mod tests {
     use pyo3::prelude::*;
     use pyo3::types::{PyDict, PySet};
 
-    use super::{has_iter_protocol, iter_or_none, optional_len};
+    use super::{has_iter_protocol, iter_or_none, iter_with_len, optional_len};
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    fn iterator_with_len_queries_only_the_source_after_admission() {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            py.run(
+                c"
+class Items:
+    def __iter__(self):
+        events.append('iter')
+        return (item for item in (1, 2))
+
+class SizedItems(Items):
+    def __len__(self):
+        events.append('len')
+        return 1
+
+class HintOnly(Items):
+    def __length_hint__(self):
+        raise AssertionError('not an exact length')
+
+events = []
+sized = SizedItems()
+hint_only = HintOnly()
+",
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            let sized = globals.get_item("sized").unwrap().unwrap();
+            let (mut iter, len) = iter_with_len(&sized).unwrap();
+            assert_eq!(len, Some(1));
+            assert_eq!(iter.next().unwrap().unwrap().extract::<i32>().unwrap(), 1);
+            assert_eq!(iter.next().unwrap().unwrap().extract::<i32>().unwrap(), 2);
+            assert!(iter.next().is_none());
+
+            let hint_only = globals.get_item("hint_only").unwrap().unwrap();
+            assert_eq!(iter_with_len(&hint_only).unwrap().1, None);
+            let events = globals.get_item("events").unwrap().unwrap();
+            assert_eq!(events.extract::<Vec<String>>().unwrap(), [
+                "iter", "len", "iter"
+            ]);
+        });
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
