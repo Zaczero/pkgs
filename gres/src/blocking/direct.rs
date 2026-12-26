@@ -1,6 +1,6 @@
 //! Caller-thread `poll(2)` executor for detached `DirectTransport` sockets.
 use std::io;
-use std::os::fd::{BorrowedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -157,9 +157,7 @@ where
                 };
                 let ts = wait.map(duration_to_timespec);
                 let poll_events = interest_to_poll_flags(bits);
-                // SAFETY: `DirectHandle` soundness invariant guarantees the owning socket
-                // inside `Wire` remains alive while the caller holds the `DirectSession` mutex.
-                let borrowed_fd = unsafe { BorrowedFd::borrow_raw(handle_box.0.raw_fd()) };
+                let borrowed_fd = handle_box.0.socket.as_fd();
                 let mut pfds = [PollFd::from_borrowed_fd(borrowed_fd, poll_events)];
                 match rustix::event::poll(&mut pfds, ts.as_ref()) {
                     Err(Errno::INTR) => {
@@ -250,9 +248,7 @@ pub(crate) fn poll_detached<F: Future>(
         };
         let ts = remaining.map(duration_to_timespec);
         let poll_events = interest_to_poll_flags(bits);
-        // SAFETY: `DirectHandle` soundness invariant guarantees the owning socket
-        // inside `Wire` remains alive while the caller holds the `DirectSession` mutex.
-        let borrowed_fd = unsafe { BorrowedFd::borrow_raw(handle.raw_fd()) };
+        let borrowed_fd = handle.socket.as_fd();
         let mut pfds = [PollFd::from_borrowed_fd(borrowed_fd, poll_events)];
         match rustix::event::poll(&mut pfds, ts.as_ref()) {
             Err(Errno::INTR) => continue,
@@ -279,9 +275,7 @@ pub(crate) fn poll_detached<F: Future>(
 
 /// Non-blocking readiness check on a single file descriptor (`IN | ERR | HUP`, timeout 0).
 /// Used for `SyncPool` checkout liveness checks.
-pub(crate) fn poll_fd_nonblocking(fd: RawFd) -> io::Result<PollFlags> {
-    // SAFETY: caller guarantees `fd` remains an open file descriptor for the duration of this call.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+pub(crate) fn poll_fd_nonblocking(borrowed: BorrowedFd<'_>) -> io::Result<PollFlags> {
     let mut pfds = [PollFd::from_borrowed_fd(
         borrowed,
         PollFlags::IN | PollFlags::ERR | PollFlags::HUP,
@@ -301,18 +295,14 @@ pub(crate) fn poll_fd_nonblocking(fd: RawFd) -> io::Result<PollFlags> {
 
 /// Non-blocking batch readiness check across idle file descriptors (`IN | ERR | HUP`, timeout 0).
 /// Returns `(index, revents)` for every descriptor with non-empty `revents`.
-pub(crate) fn poll_idle_fds(fds: &[RawFd]) -> io::Result<Vec<(usize, PollFlags)>> {
+pub(crate) fn poll_idle_fds(fds: &[impl AsFd]) -> io::Result<Vec<(usize, PollFlags)>> {
     if fds.is_empty() {
         return Ok(Vec::new());
     }
     let flags = PollFlags::IN | PollFlags::ERR | PollFlags::HUP;
     let mut pfds: Vec<PollFd<'_>> = fds
         .iter()
-        .map(|&fd| {
-            // SAFETY: caller guarantees every fd in `fds` remains open for the duration of this call.
-            let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-            PollFd::from_borrowed_fd(borrowed, flags)
-        })
+        .map(|socket| PollFd::from_borrowed_fd(socket.as_fd(), flags))
         .collect();
     let zero = Timespec {
         tv_sec: 0,
@@ -469,7 +459,6 @@ where
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
-    use std::os::fd::AsRawFd as _;
     use std::os::unix::net::UnixStream;
     use std::pin::pin;
     use std::thread;
@@ -543,14 +532,32 @@ mod tests {
     }
 
     #[test]
+    fn idle_snapshot_keeps_socket_open_until_poll_completes() {
+        let (client, mut peer) = UnixStream::pair().expect("unix pair");
+        let (transport, handle) = DirectTransport::from_unix(client).expect("transport");
+        let snapshot = [handle.socket.clone()];
+        drop(handle);
+        drop(transport);
+        peer.write_all(b"hi")
+            .expect("socket still owned by snapshot");
+        let ready = poll_idle_fds(&snapshot).expect("poll snapshot");
+        assert_eq!(ready.len(), 1);
+        assert!(ready[0].1.contains(PollFlags::IN));
+    }
+
+    #[test]
     fn poll_fd_nonblocking_and_poll_idle_fds_detect_quiet_data_and_eof() {
         let (c1, mut s1) = UnixStream::pair().expect("unix pair 1");
         let (c2, s2) = UnixStream::pair().expect("unix pair 2");
-        let fds = [c1.as_raw_fd(), c2.as_raw_fd()];
+        let fds = [c1.as_fd(), c2.as_fd()];
 
         assert!(poll_fd_nonblocking(fds[0]).expect("poll quiet").is_empty());
         assert!(poll_idle_fds(&fds).expect("poll idle quiet").is_empty());
-        assert!(poll_idle_fds(&[]).expect("poll idle empty").is_empty());
+        assert!(
+            poll_idle_fds(&fds[..0])
+                .expect("poll idle empty")
+                .is_empty()
+        );
 
         s1.write_all(b"hi").expect("write to s1");
         let revents1 = poll_fd_nonblocking(fds[0]).expect("poll readable");

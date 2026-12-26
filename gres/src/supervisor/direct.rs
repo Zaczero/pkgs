@@ -1,5 +1,5 @@
 //! Caller-thread direct session state and exchange execution for synchronous connections and pools.
-use std::os::fd::RawFd;
+use std::os::fd::AsFd as _;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,7 +24,7 @@ use crate::session::{Canceller, PendingReset, Session};
 use crate::startup::Startup;
 use crate::statements::{CommandTypes, Statements};
 use crate::transaction::{Action, TransactionControl};
-use crate::transport::direct::{DirectHandle, SocketInterrupt};
+use crate::transport::direct::{DirectHandle, PollSocket, SocketInterrupt};
 use crate::{columnar, copy, listener, portal, query, wire};
 
 /// Outcome of attempting to pipeline a session reset non-blockingly on pool release.
@@ -44,8 +44,8 @@ pub(crate) enum IdleProbe {
     Clean,
 }
 
-/// Outcome of draining an in-flight pipelined reset on the calling thread during checkout.
-pub(crate) enum PendingResetResult {
+/// Outcome of draining idle frames or a pipelined reset on the calling thread during checkout.
+pub(crate) enum CheckoutDrain {
     Ready,
     Failed,
     TimedOut,
@@ -109,7 +109,7 @@ impl DirectSession {
         }
         loop {
             if !self.session.wire.has_buffered_input()
-                && poll_fd_nonblocking(self.handle.raw_fd())?.is_empty()
+                && poll_fd_nonblocking(self.handle.socket.as_fd())?.is_empty()
             {
                 return Ok(());
             }
@@ -339,7 +339,7 @@ impl DirectState {
                     session.wire.max_value_bytes = max_value_bytes;
                     match session.wire.detach_direct() {
                         Ok(handle) => {
-                            let _installed = state_bg.interrupt.set(handle.interrupt.clone());
+                            let _installed = state_bg.interrupt.set(handle.interrupt());
                             let direct = DirectSession::new(session, handle, mode, cleanup);
                             let mut guard = state_bg.slot.lock();
                             if !state_bg.retired.load(Ordering::Acquire) {
@@ -611,7 +611,7 @@ impl DirectState {
     /// Non-blocking checkout probe for `SyncPoolCore::checkout_sync`.
     #[expect(
         clippy::significant_drop_tightening,
-        reason = "slot lock must remain held during poll(2) so the BorrowedFd stays valid"
+        reason = "probe buffered input and socket readiness on the same parked session"
     )]
     pub(crate) fn probe_idle_for_checkout(&self) -> IdleProbe {
         if self.is_retiring() {
@@ -627,7 +627,7 @@ impl DirectState {
         if ds.session.wire.has_buffered_input() {
             return IdleProbe::Readable;
         }
-        match poll_fd_nonblocking(ds.handle.raw_fd()) {
+        match poll_fd_nonblocking(ds.handle.socket.as_fd()) {
             Ok(flags) if flags.is_empty() => IdleProbe::Clean,
             Ok(flags) if flags.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) => {
                 IdleProbe::Dead
@@ -637,68 +637,58 @@ impl DirectState {
         }
     }
 
-    /// Drain an in-flight pipelined reset on the calling thread during `checkout_sync`.
-    pub(crate) fn finish_pending_reset_sync(
-        &self,
-        py: Python<'_>,
-        timeout: Duration,
-    ) -> PendingResetResult {
+    /// Drain idle frames and any pipelined reset on the calling thread during `checkout_sync`.
+    pub(crate) fn drain_idle_sync(&self, py: Python<'_>, timeout: Duration) -> CheckoutDrain {
         if self.is_retiring() {
-            return PendingResetResult::Failed;
+            return CheckoutDrain::Failed;
         }
         let Some(mut ds) = self.slot.lock().take() else {
-            return PendingResetResult::Failed;
-        };
-        let Some(pending) = ds.pending_reset.take() else {
-            self.return_session(ds);
-            return PendingResetResult::Ready;
+            return CheckoutDrain::Failed;
         };
         let res = {
-            let handle = &ds.handle;
-            let session = &mut ds.session;
-            let reset_generation = &mut ds.reset_generation;
-            let fut = pin!(session.finish_pending_reset(pending, reset_generation));
-            poll_blocking(py, handle, &self.retired, fut, Some(timeout))
+            let handle = ds.handle.clone_handle();
+            let fut = pin!(ds.drain_idle());
+            poll_blocking(py, &handle, &self.retired, fut, Some(timeout))
         };
         match res {
             Ok(Ok(())) => {
                 self.return_session(ds);
                 if self.is_retiring() {
-                    PendingResetResult::Failed
+                    CheckoutDrain::Failed
                 } else {
-                    PendingResetResult::Ready
+                    CheckoutDrain::Ready
                 }
             },
             Ok(Err(err)) => {
                 let _stored = self.idle_failure.set(err);
                 drop(ds);
                 self.mark_retired_and_finished();
-                PendingResetResult::Failed
+                CheckoutDrain::Failed
             },
             Err(DirectWaitError::TimedOut) => {
                 drop(ds);
                 self.mark_retired_and_finished();
-                PendingResetResult::TimedOut
+                CheckoutDrain::TimedOut
             },
             Err(DirectWaitError::Py(err)) => {
                 drop(ds);
                 self.mark_retired_and_finished();
-                PendingResetResult::Py(err)
+                CheckoutDrain::Py(err)
             },
             Err(DirectWaitError::Retired | DirectWaitError::NoInterest) => {
                 drop(ds);
                 self.mark_retired_and_finished();
-                PendingResetResult::Failed
+                CheckoutDrain::Failed
             },
         }
     }
 
-    /// Return the raw fd of this idle direct session if it is alive and currently parked in `slot`.
-    pub(crate) fn raw_fd_if_idle(&self) -> Option<RawFd> {
+    /// Pin the socket for a readiness check outside the slot lock.
+    pub(crate) fn idle_socket(&self) -> Option<PollSocket> {
         if self.is_retiring() {
             return None;
         }
-        self.slot.lock().as_ref().map(|ds| ds.handle.raw_fd())
+        self.slot.lock().as_ref().map(|ds| ds.handle.socket.clone())
     }
 
     /// Drain unsolicited idle messages (`N`/`S`/`A`) from a readable idle session.
@@ -801,7 +791,6 @@ macro_rules! run_direct_exchange {
         let cancel = Arc::clone(&$ds.cancel);
         let counters = $ds.counters.clone();
         let cleanup = $ds.cleanup;
-        let handle = $ds.handle.clone_handle();
         let recovery = DirectRecovery {
             rt: $state.rt,
             cancel: &cancel,
@@ -809,6 +798,7 @@ macro_rules! run_direct_exchange {
             cleanup,
         };
         let outcome = {
+            let handle = $ds.handle.clone_handle();
             let fut = pin!(async {
                 if let Err(err) = $ds.drain_idle().await {
                     return Err((err, false));
@@ -840,7 +830,6 @@ impl DirectState {
             ));
         }
         let mut ds = self.take_session(true)?;
-        let handle = ds.handle.clone_handle();
         let counters = ds.counters.clone();
         let control = DirectControl {
             receipt,
@@ -848,6 +837,7 @@ impl DirectState {
             cleanup: ds.cleanup,
         };
         let outcome = {
+            let handle = ds.handle.clone_handle();
             let fut = pin!(async {
                 ds.drain_idle().await.map_err(|e| (e, false))?;
                 receipt.execute(&mut ds.session.wire, action).await

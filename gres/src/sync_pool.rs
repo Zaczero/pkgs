@@ -27,9 +27,7 @@ use crate::pool::PoolSlot;
 use crate::provider::Callbacks;
 use crate::startup::{Parameters, Route};
 #[cfg(unix)]
-use crate::supervisor::direct::{
-    IdleDrainOutcome, IdleProbe, PendingResetResult, ResetSendOutcome,
-};
+use crate::supervisor::direct::{CheckoutDrain, IdleDrainOutcome, IdleProbe, ResetSendOutcome};
 use crate::supervisor::{SessionHandle, runtime};
 use crate::tls::Tls;
 
@@ -120,6 +118,8 @@ impl SessionTemplate {
 }
 
 struct PoolState {
+    // GC visits these two collections. A mutex serializes one visit, not the
+    // entire collection: change membership only while attached to Python.
     idle: VecDeque<(Py<SessionHandle>, Instant)>,
     checked_out: Vec<Py<SessionHandle>>,
     connecting: usize,
@@ -131,6 +131,12 @@ struct PoolState {
     timer: Option<tokio::task::JoinHandle<()>>,
     #[cfg(unix)]
     idle_sweep: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy)]
+enum BackgroundSession {
+    Refill,
+    Reset { reusable: bool },
 }
 
 struct PoolInner {
@@ -172,24 +178,29 @@ impl PoolInner {
     // handle here would root its Python caches until the session disconnects.
     fn watch_idle(self: &Arc<Self>, mut rx: watch::Receiver<()>) {
         let inner = Arc::clone(self);
+        let rt = self.rt;
         self.rt.spawn(async move {
             let _changed = rx.changed().await;
-            let removed = {
-                let mut s = inner.state.lock();
-                let pos = s.idle.iter().position(|(item, _)| {
-                    item.get()
-                        .tokio_finished_rx()
-                        .is_some_and(|other| other.same_channel(&rx))
+            rt.spawn_blocking(move || {
+                Python::try_attach(|py| {
+                    let removed = {
+                        let mut s = inner.state.lock();
+                        let pos = s.idle.iter().position(|(item, _)| {
+                            item.get()
+                                .tokio_finished_rx()
+                                .is_some_and(|other| other.same_channel(&rx))
+                        });
+                        let evicted = pos.and_then(|idx| s.idle.remove(idx));
+                        drop(s);
+                        let found = evicted.is_some();
+                        drop(evicted);
+                        found
+                    };
+                    if removed {
+                        inner.maintain(py);
+                    }
                 });
-                let evicted = pos.and_then(|idx| s.idle.remove(idx));
-                drop(s);
-                let found = evicted.is_some();
-                drop(evicted);
-                found
-            };
-            if removed {
-                inner.maintain();
-            }
+            });
         });
     }
 
@@ -208,126 +219,121 @@ impl PoolInner {
             return;
         }
         let inner = Arc::clone(self);
-        s.idle_sweep =
-            Some(self.rt.spawn(async move {
-                const SWEEP_INTERVAL: Duration = Duration::from_millis(150);
-                loop {
-                    tokio::time::sleep(SWEEP_INTERVAL).await;
-                    let suspicious: Vec<(
-                        Py<SessionHandle>,
-                        Option<PollFlags>,
-                        OwnedSemaphorePermit,
-                    )> = {
-                        let mut s = inner.state.lock();
-                        if s.closed || s.idle.is_empty() {
+        s.idle_sweep = Some(self.rt.spawn(async move {
+            const SWEEP_INTERVAL: Duration = Duration::from_millis(150);
+            loop {
+                tokio::time::sleep(SWEEP_INTERVAL).await;
+                {
+                    let mut s = inner.state.lock();
+                    match Self::idle_events(&s) {
+                        None => {
                             s.idle_sweep = None;
+                            drop(s);
                             return;
-                        }
-                        let mut fds = Vec::new();
-                        let mut fd_indices = Vec::new();
-                        let mut to_remove: Vec<(usize, Option<PollFlags>)> = Vec::new();
-                        for (idx, (sess, _)) in s.idle.iter().enumerate() {
-                            let Some(direct) = sess.get().direct_state() else {
-                                continue;
-                            };
-                            if let Some(fd) = direct.raw_fd_if_idle() {
-                                fds.push(fd);
-                                fd_indices.push(idx);
-                            } else {
-                                to_remove.push((idx, None));
-                            }
-                        }
-                        if fds.is_empty() && to_remove.is_empty() {
-                            s.idle_sweep = None;
-                            return;
-                        }
-                        if let Ok(ready) = poll_idle_fds(&fds) {
-                            for (fd_pos, revents) in ready {
-                                if let Some(&idx) = fd_indices.get(fd_pos) {
-                                    to_remove.push((idx, Some(revents)));
-                                }
-                            }
-                        }
-                        to_remove.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-                        to_remove.dedup_by_key(|(idx, _)| *idx);
-                        let mut popped = Vec::with_capacity(to_remove.len());
-                        for (idx, revents) in to_remove {
-                            let Ok(permit) = Arc::clone(&inner.gate).try_acquire_owned() else {
-                                // A concurrent checkout already holds this capacity permit.
-                                continue;
-                            };
-                            if let Some((sess, _)) = s.idle.remove(idx) {
-                                s.resetting = s.resetting.saturating_add(1);
-                                popped.push((sess, revents, permit));
-                            } else {
-                                drop(permit);
-                            }
-                        }
-                        drop(s);
-                        popped
-                    };
-                    if suspicious.is_empty() {
-                        continue;
+                        },
+                        Some(events) if events.is_empty() => continue,
+                        Some(_) => {},
                     }
-                    let cleanup = inner.cleanup_timeout;
-                    let inner_bg = Arc::clone(&inner);
-                    let _joined = inner
-                        .rt
-                        .spawn_blocking(move || {
-                            let mut need_maintain = false;
-                            for (sess, revents, permit) in suspicious {
-                                let outcome = if let Some(flags) = revents
-                                    && !flags.intersects(
-                                        PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL,
-                                    )
-                                    && flags.contains(PollFlags::IN)
-                                    && let Some(direct) = sess.get().direct_state()
-                                {
-                                    direct.drain_idle_detached(cleanup)
-                                } else {
-                                    IdleDrainOutcome::Dead
-                                };
-                                if outcome == IdleDrainOutcome::ResetFailed {
-                                    inner_bg.reset_failures.fetch_add(1, Ordering::Relaxed);
-                                }
-                                if outcome == IdleDrainOutcome::Alive {
-                                    let to_retire = {
-                                        let mut s = inner_bg.state.lock();
-                                        s.resetting = s.resetting.saturating_sub(1);
-                                        if s.closed {
-                                            s.closing = s.closing.saturating_add(1);
-                                            Some(sess)
-                                        } else {
-                                            s.idle.push_back((sess, Instant::now()));
-                                            None
-                                        }
-                                    };
-                                    if let Some(sess) = to_retire {
-                                        inner_bg.spawn_retire(sess, Some(permit));
-                                    } else {
-                                        drop(permit);
-                                    }
-                                } else {
-                                    {
-                                        let mut s = inner_bg.state.lock();
-                                        s.resetting = s.resetting.saturating_sub(1);
-                                        s.closing = s.closing.saturating_add(1);
-                                        drop(s);
-                                    }
-                                    inner_bg.spawn_retire(sess, Some(permit));
-                                    need_maintain = true;
-                                }
-                            }
-                            if need_maintain {
-                                inner_bg.maintain();
-                            }
-                        })
-                        .await;
                 }
-            }));
+                let cleanup = inner.cleanup_timeout;
+                let inner_bg = Arc::clone(&inner);
+                let sweep = inner
+                    .rt
+                    .spawn_blocking(move || {
+                        // Recheck after attaching: a checkout may have changed the queue.
+                        let Some(suspicious) = Python::try_attach(|_| {
+                            let mut s = inner_bg.state.lock();
+                            let to_remove = Self::idle_events(&s).unwrap_or_default();
+                            let mut popped = Vec::with_capacity(to_remove.len());
+                            for (idx, revents) in to_remove {
+                                let Ok(permit) = Arc::clone(&inner_bg.gate).try_acquire_owned()
+                                else {
+                                    // A concurrent checkout already holds this capacity permit.
+                                    continue;
+                                };
+                                if let Some((sess, _)) = s.idle.remove(idx) {
+                                    s.resetting = s.resetting.saturating_add(1);
+                                    popped.push((sess, revents, permit));
+                                } else {
+                                    drop(permit);
+                                }
+                            }
+                            drop(s);
+                            popped
+                        }) else {
+                            return false;
+                        };
+                        for (sess, revents, permit) in suspicious {
+                            let outcome = if let Some(flags) = revents
+                                && !flags
+                                    .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+                                && flags.contains(PollFlags::IN)
+                                && let Some(direct) = sess.get().direct_state()
+                            {
+                                direct.drain_idle_detached(cleanup)
+                            } else {
+                                IdleDrainOutcome::Dead
+                            };
+                            if outcome == IdleDrainOutcome::ResetFailed {
+                                inner_bg.reset_failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                            inner_bg.finish_background(sess, permit, BackgroundSession::Reset {
+                                reusable: outcome == IdleDrainOutcome::Alive,
+                            });
+                        }
+                        true
+                    })
+                    .await;
+                if !matches!(sweep, Ok(true)) {
+                    inner.state.lock().idle_sweep = None;
+                    return;
+                }
+            }
+        }));
     }
 
-    fn maintain(self: &Arc<Self>) {
+    #[cfg(unix)]
+    fn idle_events(s: &PoolState) -> Option<Vec<(usize, Option<PollFlags>)>> {
+        let mut fds = Vec::new();
+        let mut fd_indices = Vec::new();
+        let mut to_remove: Vec<(usize, Option<PollFlags>)> = Vec::new();
+        for (idx, (sess, _)) in s.idle.iter().enumerate() {
+            let Some(direct) = sess.get().direct_state() else {
+                continue;
+            };
+            if let Some(fd) = direct.idle_socket() {
+                fds.push(fd);
+                fd_indices.push(idx);
+            } else {
+                to_remove.push((idx, None));
+            }
+        }
+        if fds.is_empty() && to_remove.is_empty() {
+            return None;
+        }
+        if let Ok(ready) = poll_idle_fds(&fds) {
+            for (fd_pos, revents) in ready {
+                if let Some(&idx) = fd_indices.get(fd_pos) {
+                    to_remove.push((idx, Some(revents)));
+                }
+            }
+        }
+        to_remove.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        to_remove.dedup_by_key(|(idx, _)| *idx);
+        Some(to_remove)
+    }
+
+    fn schedule_maintenance(self: &Arc<Self>) {
+        if self.gate.is_closed() {
+            return;
+        }
+        let inner = Arc::clone(self);
+        self.rt.spawn_blocking(move || {
+            Python::try_attach(|py| inner.maintain(py));
+        });
+    }
+
+    fn maintain(self: &Arc<Self>, _py: Python<'_>) {
         let mut s = self.state.lock();
         if let Some(handle) = s.timer.take() {
             handle.abort();
@@ -358,7 +364,7 @@ impl PoolInner {
                 let wait = retry_at.saturating_duration_since(now);
                 s.timer = Some(self.rt.spawn(async move {
                     tokio::time::sleep(wait).await;
-                    inner.maintain();
+                    inner.schedule_maintenance();
                 }));
                 return;
             }
@@ -381,7 +387,7 @@ impl PoolInner {
                 let wait = expires.saturating_duration_since(now);
                 s.timer = Some(self.rt.spawn(async move {
                     tokio::time::sleep(wait).await;
-                    inner.maintain();
+                    inner.schedule_maintenance();
                 }));
                 return;
             }
@@ -405,16 +411,25 @@ impl PoolInner {
     ) {
         let inner = Arc::clone(self);
         self.rt.spawn(async move {
-            let session = Python::try_attach(|py| {
-                if inner.gate.is_closed() {
-                    return Ok(None);
-                }
-                let Some(template) = inner.template.bind(py).upgrade_as::<SessionTemplate>()?
-                else {
-                    return Ok(None);
-                };
-                template.get().spawn_session(py, inner.rt).map(Some)
-            });
+            let owner = Arc::clone(&inner);
+            let session = inner
+                .rt
+                .spawn_blocking(move || {
+                    Python::try_attach(|py| {
+                        if owner.gate.is_closed() {
+                            return Ok(None);
+                        }
+                        let Some(template) =
+                            owner.template.bind(py).upgrade_as::<SessionTemplate>()?
+                        else {
+                            return Ok(None);
+                        };
+                        template.get().spawn_session(py, owner.rt).map(Some)
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
             let Some(Ok(Some(session))) = session else {
                 let mut s = inner.state.lock();
                 s.connecting = s.connecting.saturating_sub(1);
@@ -427,7 +442,7 @@ impl PoolInner {
                 drop(s);
                 drop(permit);
                 if retry {
-                    inner.maintain();
+                    inner.schedule_maintenance();
                 }
                 return;
             };
@@ -445,23 +460,10 @@ impl PoolInner {
                 } => ready,
             };
             if ready {
-                let mut s = inner.state.lock();
-                s.connecting = s.connecting.saturating_sub(1);
-                s.refill = None;
-                if !s.closed && !session.get().is_retiring() {
-                    let finished = session.get().tokio_finished_rx();
-                    s.idle.push_back((session, Instant::now()));
-                    drop(s);
-                    if let Some(rx) = finished {
-                        inner.watch_idle(rx);
-                    }
-                    drop(permit);
-                    inner.maintain();
-                } else {
-                    s.closing = s.closing.saturating_add(1);
-                    drop(s);
-                    inner.spawn_retire(session, Some(permit));
-                }
+                let rt = inner.rt;
+                rt.spawn_blocking(move || {
+                    inner.finish_background(session, permit, BackgroundSession::Refill);
+                });
             } else {
                 session.get().retire_internal();
                 inner.wait_retired(session.get()).await;
@@ -472,7 +474,7 @@ impl PoolInner {
                 inner.signal_if_drained(&s);
                 drop(s);
                 drop(permit);
-                inner.maintain();
+                inner.schedule_maintenance();
             }
         });
     }
@@ -506,7 +508,7 @@ impl PoolInner {
             }
             drop(permit);
             drop(session);
-            inner.maintain();
+            inner.schedule_maintenance();
         });
     }
 
@@ -521,71 +523,76 @@ impl PoolInner {
             let cleanup = self.cleanup_timeout;
             self.rt.spawn_blocking(move || {
                 let ok = direct.reset_detached(cleanup).is_ok();
-                if ok {
-                    let retire_session = {
-                        let mut s = inner.state.lock();
-                        s.resetting = s.resetting.saturating_sub(1);
-                        if !s.closed && !session.get().is_retiring() {
-                            s.idle.push_back((session, Instant::now()));
-                            drop(s);
-                            None
-                        } else {
-                            s.closing = s.closing.saturating_add(1);
-                            drop(s);
-                            Some(session)
-                        }
-                    };
-                    if let Some(session) = retire_session {
-                        inner.spawn_retire(session, Some(permit));
-                    } else {
-                        drop(permit);
-                        inner.maintain();
-                    }
-                } else {
+                if !ok {
                     inner.reset_failures.fetch_add(1, Ordering::Relaxed);
-                    {
-                        let mut s = inner.state.lock();
-                        s.resetting = s.resetting.saturating_sub(1);
-                        s.closing = s.closing.saturating_add(1);
-                    }
-                    inner.spawn_retire(session, Some(permit));
                 }
+                inner.finish_background(session, permit, BackgroundSession::Reset { reusable: ok });
             });
             return;
         }
         self.rt.spawn(async move {
             let reset =
                 tokio::time::timeout(inner.cleanup_timeout, session.get().reset_internal()).await;
-            if matches!(reset, Ok(Ok(()))) {
-                let retire_session = {
-                    let mut s = inner.state.lock();
-                    s.resetting = s.resetting.saturating_sub(1);
-                    if !s.closed && !session.get().is_retiring() {
-                        s.idle.push_back((session, Instant::now()));
-                        drop(s);
-                        None
-                    } else {
-                        s.closing = s.closing.saturating_add(1);
-                        drop(s);
-                        Some(session)
-                    }
-                };
-                if let Some(session) = retire_session {
-                    inner.spawn_retire(session, Some(permit));
-                } else {
-                    drop(permit);
-                    inner.maintain();
-                }
-            } else {
+            let ok = matches!(reset, Ok(Ok(())));
+            if !ok {
                 inner.reset_failures.fetch_add(1, Ordering::Relaxed);
-                {
-                    let mut s = inner.state.lock();
-                    s.resetting = s.resetting.saturating_sub(1);
-                    s.closing = s.closing.saturating_add(1);
-                }
-                inner.spawn_retire(session, Some(permit));
             }
+            let rt = inner.rt;
+            rt.spawn_blocking(move || {
+                inner.finish_background(session, permit, BackgroundSession::Reset { reusable: ok });
+            });
         });
+    }
+
+    // Blocking workers finish detached I/O before crossing this boundary. Only
+    // publish a handle into the GC-visible idle queue while attached. If the
+    // interpreter is shutting down, still transfer the session to retirement.
+    fn finish_background(
+        self: &Arc<Self>,
+        session: Py<SessionHandle>,
+        permit: OwnedSemaphorePermit,
+        source: BackgroundSession,
+    ) {
+        let mut pending = Some((session, permit));
+        let mut finish = |py: Option<Python<'_>>| {
+            let (session, permit) = pending.take().expect("one background completion");
+            let mut s = self.state.lock();
+            let reusable = match source {
+                BackgroundSession::Refill => {
+                    s.connecting = s.connecting.saturating_sub(1);
+                    s.refill = None;
+                    true
+                },
+                BackgroundSession::Reset { reusable } => {
+                    s.resetting = s.resetting.saturating_sub(1);
+                    reusable
+                },
+            };
+            if let Some(py) = py
+                && reusable
+                && !s.closed
+                && !session.get().is_retiring()
+            {
+                let finished = match source {
+                    BackgroundSession::Refill => session.get().tokio_finished_rx(),
+                    BackgroundSession::Reset { .. } => None,
+                };
+                s.idle.push_back((session, Instant::now()));
+                drop(s);
+                if let Some(rx) = finished {
+                    self.watch_idle(rx);
+                }
+                drop(permit);
+                self.maintain(py);
+            } else {
+                s.closing = s.closing.saturating_add(1);
+                drop(s);
+                self.spawn_retire(session, Some(permit));
+            }
+        };
+        if Python::try_attach(|py| finish(Some(py))).is_none() {
+            finish(None);
+        }
     }
 
     fn acquire_permit_sync(
@@ -772,7 +779,7 @@ impl SyncPoolCore {
         for (session, permit) in to_retire {
             self.inner.spawn_retire(session, Some(permit));
         }
-        self.inner.maintain();
+        self.inner.maintain(py);
         Ok(())
     }
 
@@ -794,9 +801,10 @@ impl SyncPoolCore {
                 Ready(Py<SessionHandle>),
                 Dead(Py<SessionHandle>),
                 #[cfg(unix)]
-                PendingReset(Py<SessionHandle>),
-                #[cfg(unix)]
-                NeedsDrain(Py<SessionHandle>),
+                NeedsDrain {
+                    session: Py<SessionHandle>,
+                    reset: bool,
+                },
                 Connect,
             }
             let popped = {
@@ -825,14 +833,12 @@ impl SyncPoolCore {
                                 Popped::Dead(session)
                             },
                             #[cfg(unix)]
-                            Some(IdleProbe::PendingReset) => {
+                            Some(probe @ (IdleProbe::PendingReset | IdleProbe::Readable)) => {
                                 s.resetting = s.resetting.saturating_add(1);
-                                Popped::PendingReset(session)
-                            },
-                            #[cfg(unix)]
-                            Some(IdleProbe::Readable) => {
-                                s.resetting = s.resetting.saturating_add(1);
-                                Popped::NeedsDrain(session)
+                                Popped::NeedsDrain {
+                                    session,
+                                    reset: probe == IdleProbe::PendingReset,
+                                }
                             },
                             _ => {
                                 s.checked_out.push(session.clone_ref(py));
@@ -848,7 +854,7 @@ impl SyncPoolCore {
             match popped {
                 Popped::Ready(session) => return Ok((session, PoolSlot::new(permit), false)),
                 #[cfg(unix)]
-                Popped::PendingReset(session) => {
+                Popped::NeedsDrain { session, reset } => {
                     let wait = deadline.map_or(self.inner.cleanup_timeout, |end| {
                         end.saturating_duration_since(Instant::now())
                             .min(self.inner.cleanup_timeout)
@@ -856,11 +862,9 @@ impl SyncPoolCore {
                     let outcome = session
                         .get()
                         .direct_state()
-                        .map_or(PendingResetResult::Failed, |d| {
-                            d.finish_pending_reset_sync(py, wait)
-                        });
+                        .map_or(CheckoutDrain::Failed, |d| d.drain_idle_sync(py, wait));
                     match outcome {
-                        PendingResetResult::Ready => {
+                        CheckoutDrain::Ready => {
                             let mut s = self.inner.state.lock();
                             s.resetting = s.resetting.saturating_sub(1);
                             if s.closed {
@@ -875,23 +879,25 @@ impl SyncPoolCore {
                             drop(s);
                             return Ok((session, PoolSlot::new(permit), false));
                         },
-                        PendingResetResult::Failed => {
+                        CheckoutDrain::Failed => {
                             {
                                 let mut s = self.inner.state.lock();
                                 s.resetting = s.resetting.saturating_sub(1);
                             }
-                            self.inner.reset_failures.fetch_add(1, Ordering::Relaxed);
-                            self.inner.maintain();
+                            if reset {
+                                self.inner.reset_failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                            self.inner.maintain(py);
                             continue;
                         },
-                        PendingResetResult::TimedOut => {
+                        CheckoutDrain::TimedOut => {
                             {
                                 let mut s = self.inner.state.lock();
                                 s.resetting = s.resetting.saturating_sub(1);
                             }
                             if deadline.is_some_and(|end| Instant::now() >= end) {
                                 drop(permit);
-                                self.inner.maintain();
+                                self.inner.maintain(py);
                                 return Err(blocking::timeout_error(
                                     py,
                                     "pool checkout deadline expired",
@@ -899,53 +905,22 @@ impl SyncPoolCore {
                                     false,
                                 ));
                             }
-                            self.inner.reset_failures.fetch_add(1, Ordering::Relaxed);
-                            self.inner.maintain();
+                            if reset {
+                                self.inner.reset_failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                            self.inner.maintain(py);
                             continue;
                         },
-                        PendingResetResult::Py(err) => {
+                        CheckoutDrain::Py(err) => {
                             {
                                 let mut s = self.inner.state.lock();
                                 s.resetting = s.resetting.saturating_sub(1);
                             }
                             drop(permit);
-                            self.inner.maintain();
+                            self.inner.maintain(py);
                             return Err(err);
                         },
                     }
-                },
-                #[cfg(unix)]
-                Popped::NeedsDrain(session) => {
-                    let outcome = session
-                        .get()
-                        .direct_state()
-                        .map_or(IdleDrainOutcome::Dead, |d| {
-                            d.drain_idle_detached(self.inner.cleanup_timeout)
-                        });
-                    if outcome == IdleDrainOutcome::ResetFailed {
-                        self.inner.reset_failures.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if outcome == IdleDrainOutcome::Alive {
-                        let mut s = self.inner.state.lock();
-                        s.resetting = s.resetting.saturating_sub(1);
-                        if s.closed {
-                            s.closing = s.closing.saturating_add(1);
-                            drop(s);
-                            self.inner.spawn_retire(session, Some(permit));
-                            return Err(Failure::Interface("pool is closed").python(false, false));
-                        }
-                        s.checked_out.push(session.clone_ref(py));
-                        drop(s);
-                        return Ok((session, PoolSlot::new(permit), false));
-                    }
-                    {
-                        let mut s = self.inner.state.lock();
-                        s.resetting = s.resetting.saturating_sub(1);
-                        s.closing = s.closing.saturating_add(1);
-                    }
-                    session.get().retire_internal();
-                    self.inner.spawn_retire(session, None);
-                    continue;
                 },
                 Popped::Dead(dead) => {
                     dead.get().retire_internal();
@@ -955,7 +930,7 @@ impl SyncPoolCore {
                             if now >= end {
                                 self.inner.spawn_retire(dead, None);
                                 drop(permit);
-                                self.inner.maintain();
+                                self.inner.maintain(py);
                                 return Err(blocking::timeout_error(
                                     py,
                                     "pool checkout deadline expired",
@@ -981,7 +956,7 @@ impl SyncPoolCore {
                         Err(err) => {
                             self.inner.spawn_retire(dead, None);
                             drop(permit);
-                            self.inner.maintain();
+                            self.inner.maintain(py);
                             return Err(err);
                         },
                     }
@@ -998,7 +973,7 @@ impl SyncPoolCore {
                         self.inner.signal_if_drained(&s);
                         drop(s);
                         drop(permit);
-                        self.inner.maintain();
+                        self.inner.maintain(py);
                         return Err(blocking::timeout_error(
                             py,
                             "opening deadline expired",
@@ -1024,7 +999,7 @@ impl SyncPoolCore {
                     self.inner.signal_if_drained(&s);
                     drop(s);
                     drop(permit);
-                    self.inner.maintain();
+                    self.inner.maintain(py);
                     return Err(err);
                 },
             };
@@ -1154,7 +1129,7 @@ impl SyncPoolCore {
 
         if action == 0 {
             drop(permit);
-            self.inner.maintain();
+            self.inner.maintain(py);
             return Ok(0);
         }
         if action == 1 {
@@ -1180,7 +1155,7 @@ impl SyncPoolCore {
                         self.inner.spawn_retire(session, Some(permit));
                     } else {
                         drop(permit);
-                        self.inner.maintain();
+                        self.inner.maintain(py);
                     }
                     return Ok(u8::from(in_tx));
                 },
@@ -1200,7 +1175,7 @@ impl SyncPoolCore {
                         self.inner.signal_if_drained(&s);
                         drop(s);
                         drop(permit);
-                        self.inner.maintain();
+                        self.inner.maintain(py);
                     } else {
                         self.inner.spawn_retire(session, Some(permit));
                     }
@@ -1223,7 +1198,7 @@ impl SyncPoolCore {
             self.inner.signal_if_drained(&s);
             drop(s);
             drop(permit);
-            self.inner.maintain();
+            self.inner.maintain(py);
             Ok(0)
         } else {
             self.inner.spawn_retire(session, Some(permit));

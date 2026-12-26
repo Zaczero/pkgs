@@ -1,7 +1,7 @@
 //! Non-blocking caller-thread direct transports (Unix, TCP, and post-handshake TLS).
 use std::io::{self, ErrorKind, IoSlice, Read as _, Write as _};
 use std::net::{Shutdown, TcpStream};
-use std::os::fd::{AsRawFd as _, RawFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -42,16 +42,25 @@ impl SocketInterrupt {
     }
 }
 
-/// Handle to a detached non-blocking socket's file descriptor and readiness interest bitmask.
-///
-/// # Soundness invariant
-/// `DirectHandle` is private to `DirectSession` and does not own the file descriptor.
-/// `BorrowedFd::borrow_raw(self.raw_fd())` must ONLY be constructed while holding the
-/// owning `DirectSession` mutex, guaranteeing the underlying socket inside `Wire` cannot
-/// be dropped or closed concurrently.
+/// A readiness snapshot can outlive the session slot. Keep the stream alive
+/// through the poll, but give the supervisor only a weak interrupt handle.
+#[derive(Clone)]
+pub(crate) enum PollSocket {
+    Unix(Arc<UnixStream>),
+    Tcp(Arc<TcpStream>),
+}
+
+impl AsFd for PollSocket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Unix(socket) => socket.as_fd(),
+            Self::Tcp(socket) => socket.as_fd(),
+        }
+    }
+}
+
 pub(crate) struct DirectHandle {
-    fd: RawFd,
-    pub(crate) interrupt: SocketInterrupt,
+    pub(crate) socket: PollSocket,
     interest: Arc<AtomicU8>,
 }
 
@@ -64,14 +73,16 @@ impl DirectHandle {
         self.interest.load(Ordering::Relaxed)
     }
 
-    pub(crate) const fn raw_fd(&self) -> RawFd {
-        self.fd
+    pub(crate) fn interrupt(&self) -> SocketInterrupt {
+        match &self.socket {
+            PollSocket::Unix(socket) => SocketInterrupt::Unix(Arc::downgrade(socket)),
+            PollSocket::Tcp(socket) => SocketInterrupt::Tcp(Arc::downgrade(socket)),
+        }
     }
 
     pub(crate) fn clone_handle(&self) -> Self {
         Self {
-            fd: self.fd,
-            interrupt: self.interrupt.clone(),
+            socket: self.socket.clone(),
             interest: Arc::clone(&self.interest),
         }
     }
@@ -216,38 +227,28 @@ impl DirectTransport {
     pub(crate) fn from_unix(stream: UnixStream) -> io::Result<(Self, DirectHandle)> {
         stream.set_nonblocking(true)?;
         let stream = Arc::new(stream);
-        let interrupt = SocketInterrupt::Unix(Arc::downgrade(&stream));
-        let fd = stream.as_raw_fd();
+        let socket = PollSocket::Unix(Arc::clone(&stream));
         let interest = Arc::new(AtomicU8::new(0));
         Ok((
             Self::Unix {
                 stream,
                 interest: Arc::clone(&interest),
             },
-            DirectHandle {
-                fd,
-                interrupt,
-                interest,
-            },
+            DirectHandle { socket, interest },
         ))
     }
 
     pub(crate) fn from_tcp(stream: TcpStream) -> io::Result<(Self, DirectHandle)> {
         stream.set_nonblocking(true)?;
         let stream = Arc::new(stream);
-        let interrupt = SocketInterrupt::Tcp(Arc::downgrade(&stream));
-        let fd = stream.as_raw_fd();
+        let socket = PollSocket::Tcp(Arc::clone(&stream));
         let interest = Arc::new(AtomicU8::new(0));
         Ok((
             Self::Tcp {
                 stream,
                 interest: Arc::clone(&interest),
             },
-            DirectHandle {
-                fd,
-                interrupt,
-                interest,
-            },
+            DirectHandle { socket, interest },
         ))
     }
 
@@ -257,8 +258,7 @@ impl DirectTransport {
     ) -> io::Result<(Self, DirectHandle)> {
         stream.set_nonblocking(true)?;
         let stream = Arc::new(stream);
-        let interrupt = SocketInterrupt::Tcp(Arc::downgrade(&stream));
-        let fd = stream.as_raw_fd();
+        let socket = PollSocket::Tcp(Arc::clone(&stream));
         let interest = Arc::new(AtomicU8::new(0));
         Ok((
             Self::Tls(Box::new(DirectTls {
@@ -267,11 +267,7 @@ impl DirectTransport {
                 interest: Arc::clone(&interest),
                 shutdown_sent: false,
             })),
-            DirectHandle {
-                fd,
-                interrupt,
-                interest,
-            },
+            DirectHandle { socket, interest },
         ))
     }
 }

@@ -622,8 +622,8 @@ pub(crate) fn receive_direct(
     checks: Option<&LiteralChecks>,
     timeout: Option<Duration>,
 ) -> PyResult<CopyInput> {
-    let handle = ds.handle.clone_handle();
     let outcome = {
+        let handle = ds.handle.clone_handle();
         let fut = pin!(async {
             if let Err(err) = ds.drain_idle().await {
                 return Err((err, false));

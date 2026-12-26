@@ -559,8 +559,8 @@ pub(crate) fn run_direct<S: Sink + Send>(
     timeout: Option<Duration>,
     plan: impl FnOnce(std::borrow::Cow<'_, [Codec]>) -> S + Send,
 ) -> PyResult<DirectPortal<S>> {
-    let handle = ds.handle.clone_handle();
     let outcome = {
+        let handle = ds.handle.clone_handle();
         let fut = pin!(async {
             if let Err(err) = ds.drain_idle().await {
                 return Err((err, false));
