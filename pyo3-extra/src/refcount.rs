@@ -24,15 +24,10 @@ use pyo3::prelude::*;
 pub fn enable_deferred_refcount(obj: &Bound<'_, PyAny>) -> bool {
     std::cfg_select! {
         all(Py_3_14, Py_GIL_DISABLED, not(Py_LIMITED_API)) => {
-            unsafe extern "C" {
-                fn PyUnstable_Object_EnableDeferredRefcount(
-                    obj: *mut pyo3::ffi::PyObject,
-                ) -> std::ffi::c_int;
-            }
             // SAFETY: `obj` is a live Python object on an attached thread.
             // CPython 3.14+ accepts any live object and returns 1 if enabled
             // or 0 if unsupported, without setting an exception.
-            unsafe { PyUnstable_Object_EnableDeferredRefcount(obj.as_ptr()) != 0 }
+            unsafe { pyo3::ffi::PyUnstable_Object_EnableDeferredRefcount(obj.as_ptr()) != 0 }
         },
         _ => {
             let _ = obj;

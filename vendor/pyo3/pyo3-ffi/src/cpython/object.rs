@@ -382,7 +382,7 @@ extern_libpython! {
 
 #[cfg(Py_3_14)]
 extern_libpython! {
-    // skipped PyUnstable_Object_EnableDeferredRefcount
+    pub fn PyUnstable_Object_EnableDeferredRefcount(obj: *mut PyObject) -> c_int;
 
     pub fn PyUnstable_Object_IsUniqueReferencedTemporary(obj: *mut PyObject) -> c_int;
 
