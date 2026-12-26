@@ -1276,11 +1276,24 @@ pub(crate) unsafe extern "C" fn tp_dealloc<T: PyClass>(obj: *mut ffi::PyObject) 
     unsafe { crate::impl_::trampoline::dealloc(obj, <T as PyClassImpl>::Layout::tp_dealloc) }
 }
 
+// PySequence_{Get,Set,Del}Item add sq_length once before calling the slot.
+// Never let __getitem__ (or its write counterparts) wrap a still-negative
+// index a second time. Without sq_length, the original key must pass through.
+unsafe fn sequence_index(obj: *mut ffi::PyObject, index: ffi::Py_ssize_t) -> *mut ffi::PyObject {
+    // SAFETY: the sequence slots receive a live instance with Python attached.
+    // Check the actual type, since a subclass can inherit the length slot.
+    if index < 0 && !unsafe { ffi::PyType_GetSlot(ffi::Py_TYPE(obj), ffi::Py_sq_length) }.is_null() {
+        unsafe { ffi::PyErr_SetString(ffi::PyExc_IndexError, c"sequence index out of range".as_ptr()) };
+        return core::ptr::null_mut();
+    }
+    unsafe { ffi::PyLong_FromSsize_t(index) }
+}
+
 pub(crate) unsafe extern "C" fn get_sequence_item_from_mapping(
     obj: *mut ffi::PyObject,
     index: ffi::Py_ssize_t,
 ) -> *mut ffi::PyObject {
-    let index = unsafe { ffi::PyLong_FromSsize_t(index) };
+    let index = unsafe { sequence_index(obj, index) };
     if index.is_null() {
         return core::ptr::null_mut();
     }
@@ -1295,7 +1308,7 @@ pub(crate) unsafe extern "C" fn assign_sequence_item_from_mapping(
     value: *mut ffi::PyObject,
 ) -> c_int {
     unsafe {
-        let index = ffi::PyLong_FromSsize_t(index);
+        let index = sequence_index(obj, index);
         if index.is_null() {
             return -1;
         }

@@ -309,8 +309,8 @@ impl PyTypeBuilder {
         // If mapping methods implemented, define sequence methods get implemented too.
         // CPython does the same for Python `class` statements.
 
-        // NB we don't implement sq_length to avoid annoying CPython behaviour of automatically adding
-        // the length to negative indices.
+        // Only explicit sequences move mp_length to sq_length below. The slot
+        // adapters account for CPython normalizing negative indices in that case.
 
         // Don't add these methods for "pure" mappings.
 

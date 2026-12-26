@@ -254,6 +254,71 @@ fn test_inplace_repeat() {
 }
 
 #[pyclass(sequence)]
+struct SequenceIndices {
+    writes: Vec<(isize, Option<u8>)>,
+}
+
+#[pymethods]
+impl SequenceIndices {
+    fn __len__(&self) -> usize {
+        3
+    }
+
+    fn __getitem__(&self, idx: isize) -> isize {
+        idx
+    }
+
+    fn __setitem__(&mut self, idx: isize, value: u8) {
+        self.writes.push((idx, Some(value)));
+    }
+
+    fn __delitem__(&mut self, idx: isize) {
+        self.writes.push((idx, None));
+    }
+}
+
+#[test]
+fn sequence_indices_are_adjusted_only_once() {
+    Python::attach(|py| {
+        let s = Bound::new(py, SequenceIndices { writes: vec![] }).unwrap();
+        let value = 5u8.into_pyobject(py).unwrap();
+
+        // Subscription uses the mapping slots, which take the original key.
+        py_run!(py, s, "assert s[-1] == -1; s[-1] = 5; del s[-1]");
+        assert_eq!(s.borrow().writes, [(-1, Some(5)), (-1, None)]);
+        s.borrow_mut().writes.clear();
+
+        // SAFETY: s and value are live throughout, and GetItem returns a new reference.
+        unsafe {
+            let get =
+                |idx| Bound::from_owned_ptr_or_err(py, ffi::PySequence_GetItem(s.as_ptr(), idx));
+            assert!(get(-4).unwrap_err().is_instance_of::<PyIndexError>(py));
+            assert_eq!(ffi::PySequence_SetItem(s.as_ptr(), -4, value.as_ptr()), -1);
+            assert!(PyErr::fetch(py).is_instance_of::<PyIndexError>(py));
+            assert_eq!(ffi::PySequence_DelItem(s.as_ptr(), -4), -1);
+            assert!(PyErr::fetch(py).is_instance_of::<PyIndexError>(py));
+            assert!(s.borrow().writes.is_empty());
+
+            assert_py_eq!(get(-1).unwrap(), 2);
+            assert_eq!(ffi::PySequence_SetItem(s.as_ptr(), -1, value.as_ptr()), 0);
+            assert_eq!(ffi::PySequence_DelItem(s.as_ptr(), -1), 0);
+            assert_eq!(s.borrow().writes, [(2, Some(5)), (2, None)]);
+        }
+    });
+}
+
+#[test]
+fn sequence_without_sq_length_receives_negative_indices() {
+    Python::attach(|py| {
+        // ByteSequence has mp_length only; __delitem__ handles negative keys itself.
+        let d = seq_dict(py);
+        let s = d.get_item("s").unwrap().unwrap();
+        assert_eq!(unsafe { ffi::PySequence_DelItem(s.as_ptr(), -1) }, 0);
+        py_assert!(py, *d, "list(s) == [1, 2]");
+    });
+}
+
+#[pyclass(sequence)]
 struct SequenceOperators;
 
 #[pymethods]
