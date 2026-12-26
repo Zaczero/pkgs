@@ -299,16 +299,16 @@ jobs:
 
   python:
     needs: build
-    name: Python tests${{ matrix.batch.name && format(' ({0})', matrix.batch.name) || '' }}
-    if: ${{ !cancelled() && needs.build.result == 'success' && toJson(fromJson(inputs.build).tests) != '[]' }}
+    name: Python tests
+    if: ${{ !cancelled() && needs.build.result == 'success' && toJson(fromJson(inputs.build).batch-names) != '[]' }}
     strategy:
       fail-fast: false
       matrix:
-        batch: ${{ fromJson(inputs.build).tests }}
-    runs-on: ${{ matrix.batch.os }}
+        batch: ${{ fromJson(inputs.build).batch-names }}
+    runs-on: ${{ fromJson(inputs.build).tests[matrix.batch].os }}
 
     env:
-      TEST_BATCH: ${{ toJson(matrix.batch) }}
+      TEST_BATCH: ${{ toJson(fromJson(inputs.build).tests[matrix.batch]) }}
       WHEEL_PROVIDER: ${{ fromJson(inputs.meta).wheel-provider }}
       TEST_ONCE: ${{ toJson(fromJson(inputs.meta).test-once) }}
 
@@ -326,7 +326,7 @@ jobs:
       - uses: ./.github/actions/distribution-rust # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax
         if: >-
           contains(fromJson(inputs.meta).test-tools, 'rust') ||
-          (matrix.batch.typecheck != null && contains(fromJson(inputs.meta).typecheck-test-tools, 'rust'))
+          (fromJson(env.TEST_BATCH).typecheck != null && contains(fromJson(inputs.meta).typecheck-test-tools, 'rust'))
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -336,7 +336,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: env.WHEEL_PROVIDER != ''
         with:
-          pattern: dist-${{ env.WHEEL_PROVIDER }}-${{ matrix.batch.os }}-${{ matrix.batch.provider-abis }}
+          pattern: dist-${{ env.WHEEL_PROVIDER }}-${{ fromJson(env.TEST_BATCH).os }}-${{ fromJson(env.TEST_BATCH).provider-abis }}
           merge-multiple: true
           path: provider-dist
 
@@ -348,19 +348,19 @@ jobs:
         run: python3 .github/scripts/test_python_batch.py test
 
       - name: Check Python types
-        if: matrix.batch.typecheck != null
+        if: fromJson(env.TEST_BATCH).typecheck != null
         env:
           TYPECHECK_CHECK_COMMAND: ${{ toJson(fromJson(inputs.meta).typecheck-check) }}
         run: python3 .github/scripts/test_python_batch.py types
 
       - name: Check documentation contracts
-        if: toJson(fromJson(inputs.meta).docs-check) != '[]' && matrix.batch.typecheck != null
+        if: toJson(fromJson(inputs.meta).docs-check) != '[]' && fromJson(env.TEST_BATCH).typecheck != null
         env:
           DOCS_CHECK_COMMAND: ${{ toJson(fromJson(inputs.meta).docs-check) }}
         run: python3 .github/scripts/test_python_batch.py docs
 
       - name: Audit Python dependencies
-        if: matrix.batch.primary != null
+        if: fromJson(env.TEST_BATCH).primary != null
         run: python3 .github/scripts/test_python_batch.py audit
 
       - uses: ./.github/actions/test-diagnostics # zizmor: ignore[self-repository] -- actionlint does not yet accept $/ syntax

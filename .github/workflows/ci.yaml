@@ -240,7 +240,7 @@ jobs:
           python .github/scripts/check_rust.py clippy
 
   test:
-    name: ${{ matrix.package || 'Package tests' }}
+    name: Package tests
     needs: detect
     if: needs.detect.outputs.packages != '' && needs.detect.outputs.packages != '[]'
 
@@ -255,7 +255,7 @@ jobs:
       plan: ${{ toJson(fromJson(needs.detect.outputs.plans)[matrix.package]) }}
 
   test-providers:
-    name: ${{ matrix.package && format('{0} (provider)', matrix.package) || 'Provider tests' }}
+    name: Provider tests
     needs: detect
     if: needs.detect.outputs.providers != '' && needs.detect.outputs.providers != '[]'
     strategy:
@@ -268,7 +268,7 @@ jobs:
       plan: ${{ toJson(fromJson(needs.detect.outputs.plans)[matrix.package]) }}
 
   test-consumers:
-    name: ${{ matrix.package && format('{0} (consumer)', matrix.package) || 'Consumer tests' }}
+    name: Consumer tests
     needs: [detect, test-providers]
     if: needs.detect.outputs.consumers != '' && needs.detect.outputs.consumers != '[]'
     strategy:

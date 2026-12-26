@@ -848,6 +848,17 @@ def plan_ci(
                 infos[package], plan, required_by_provider[package]
             )
 
+    # Keep only readable labels on the Actions matrix axis. Index final batches
+    # after validation filtering and provider selection have changed the list.
+    for package, plan in plans.items():
+        for build in plan.get('builds', []):
+            batches = build['tests']
+            by_name = {batch['name']: batch for batch in batches}
+            if len(by_name) != len(batches):
+                fail(f'{package}: duplicate test batch name for {build["name"]}')
+            build['batch-names'] = list(by_name)
+            build['tests'] = by_name
+
     primary = (
         str(max(available_stable_cpython_minors(catalog_entries, freethreaded=False)))
         if catalog_entries

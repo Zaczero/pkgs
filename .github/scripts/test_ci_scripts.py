@@ -482,7 +482,7 @@ def test_plan_ci_handles_pure_rust_crate_without_dropping_it() -> None:
     assert plans['fast']['rust-test-runners'] == ['ubuntu-26.04', 'ubuntu-26.04-arm']
 
 
-def test_plan_ci_emits_lean_flat_build_and_batch_lists() -> None:
+def test_plan_ci_routes_batch_names_to_tests() -> None:
     outputs = plan.plan_ci(
         selected_packages=['gometry'],
         ref='refs/tags/gometry/2.1.1',
@@ -502,9 +502,9 @@ def test_plan_ci_emits_lean_flat_build_and_batch_lists() -> None:
     assert isinstance(gometry['builds'], list) and gometry['builds']
     for build in gometry['builds']:
         assert isinstance(build['name'], str) and build['name']
-        assert isinstance(build['tests'], list)
-        for batch in build['tests']:
-            assert isinstance(batch['name'], str) and batch['name']
+        assert build['batch-names'] == list(build['tests'])
+        for name in build['batch-names']:
+            assert name and build['tests'][name]['name'] == name
 
 
 def test_python_batch_name_omits_the_build_platform() -> None:
@@ -729,7 +729,7 @@ def test_provider_only_builds_target_consumer_hosts_not_every_linux_libc() -> No
     expected = {
         (batch['os'], plan.cpython_abi(runtime['python-version']))
         for build in plans['gres']['builds']
-        for batch in build['tests']
+        for batch in build['tests'].values()
         for runtime in batch['runtimes']
     }
     assert {(b['runner'], b['abi']) for b in provider['builds']} == expected
@@ -740,6 +740,7 @@ def test_provider_only_builds_target_consumer_hosts_not_every_linux_libc() -> No
         plan.WINDOWS_TEST_RUNNER,
     }
     for build in provider['builds']:
+        assert build['batch-names'] == []
         platform = 'manylinux_*' if build['runner'].startswith('ubuntu-') else '*'
         assert build['cibw-build'] == f'{build["abi"]}-{platform}'
     # The package under test still qualifies both glibc and musl distributions.

@@ -28,7 +28,8 @@ defaults:
 
 jobs:
   rust:
-    name: Rust tests${{ matrix.runner && format(' ({0})', matrix.runner) || '' }}
+    # GitHub appends the runner for active jobs; skipped jobs have no matrix.
+    name: Rust tests
     if: fromJson(inputs.plan).meta.type == 'rust'
     strategy:
       fail-fast: false
