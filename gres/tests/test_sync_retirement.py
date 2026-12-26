@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import gc
 import threading
 import time
+import weakref
 from typing import TYPE_CHECKING
 
 import pytest
-from gres import errors, scalar
+from gres import SyncPool, errors, scalar
 
 if TYPE_CHECKING:
     from conftest import Postgres
-    from gres import SyncConnection
+    from gres import PasswordRequest, SyncConnection
 
 
 def _wait_for_disconnect(observer: SyncConnection, pid: int) -> None:
@@ -22,8 +25,39 @@ def _wait_for_disconnect(observer: SyncConnection, pid: int) -> None:
         row=scalar(bool),
     ):
         if time.monotonic() >= end:
-            pytest.fail('expired backend still connected while the caller is paused')
+            pytest.fail('retired backend still connected')
         time.sleep(0.02)
+
+
+def test_abandoned_pool_retires_sessions_with_provider_cycle(
+    postgres: Postgres,
+) -> None:
+    def abandon() -> tuple[int, weakref.ReferenceType[SyncPool]]:
+        def password(_: PasswordRequest) -> str:
+            # Keep a back edge from the native session template to its pool.
+            assert not pool.closed
+            return postgres.password
+
+        pool = SyncPool(
+            host=postgres.host,
+            port=postgres.port,
+            user='gres_test',
+            dbname='postgres',
+            sslrootcert=postgres.cert,
+            password=password,
+            min_size=1,
+            max_size=1,
+        )
+        pool.open()
+        return pool.fetch_one('SELECT pg_backend_pid()', row=scalar(int)), weakref.ref(
+            pool
+        )
+
+    with postgres.sync_connect() as observer:
+        pid, ref = abandon()
+        gc.collect()
+        assert ref() is None
+        _wait_for_disconnect(observer, pid)
 
 
 def test_idle_transaction_deadline_releases_lock(postgres: Postgres) -> None:
@@ -105,3 +139,41 @@ def test_oversized_timeout_fails_before_dispatch(postgres: Postgres) -> None:
             db.execute('SELECT 1', timeout=1e30)
         assert rejected.value.dispatch_state == 'not_sent'
         assert db.fetch_one('SELECT 2', row=scalar(int)) == 2
+
+
+def test_close_interrupts_background_refill(postgres: Postgres) -> None:
+    stalled = threading.Event()
+
+    def run(port: int) -> None:
+        with SyncPool(
+            host='127.0.0.1',
+            port=port,
+            sslmode='disable',
+            user='gres_test',
+            dbname='postgres',
+            password=postgres.password,
+            min_size=1,
+            open_timeout=None,
+            cleanup_timeout=1,
+        ) as pool:
+            pid = pool.fetch_one('SELECT pg_backend_pid()', row=scalar(int))
+            with postgres.sync_connect() as observer:
+                observer.execute('SELECT pg_terminate_backend($1)', (pid,))
+            assert stalled.wait(5)
+            # Context exit must drain the refill without a server response.
+
+    async def proxy() -> None:
+        ready = False
+
+        async def forward(tag: bytes, body: bytes) -> tuple[bool, bool]:
+            nonlocal ready
+            if tag == b'Z':
+                ready = True
+            if ready and tag == b'R':
+                stalled.set()
+            return not stalled.is_set(), True
+
+        async with postgres.intercept_port(forward) as port:
+            await asyncio.to_thread(run, port)
+
+    asyncio.run(proxy())

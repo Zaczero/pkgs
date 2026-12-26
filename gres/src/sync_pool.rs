@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use pyo3::class::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
+use pyo3::types::PyWeakrefReference;
 #[cfg(unix)]
 use rustix::event::PollFlags;
 use tokio::runtime::Runtime;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use crate::auth;
 #[cfg(unix)]
@@ -33,7 +34,7 @@ use crate::supervisor::{SessionHandle, runtime};
 use crate::tls::Tls;
 
 /// Immutable startup blueprint shared by every physical connection created by a `SyncPool`.
-#[pyclass(frozen, module = "gres._lib")]
+#[pyclass(frozen, weakref, module = "gres._lib")]
 pub(crate) struct SessionTemplate {
     route: Py<Route>,
     tls: Option<Py<Tls>>,
@@ -124,7 +125,7 @@ struct PoolState {
     connecting: usize,
     resetting: usize,
     closing: usize,
-    refilling: bool,
+    refill: Option<oneshot::Sender<()>>,
     retry_at: Option<Instant>,
     closed: bool,
     timer: Option<tokio::task::JoinHandle<()>>,
@@ -143,7 +144,7 @@ struct PoolInner {
     open_timeout: Option<Duration>,
     cleanup_timeout: Duration,
     transaction_mode: bool,
-    template: Py<SessionTemplate>,
+    template: Py<PyWeakrefReference>,
     state: Mutex<PoolState>,
     drained: watch::Sender<bool>,
     drained_rx: watch::Receiver<bool>,
@@ -167,19 +168,19 @@ impl PoolInner {
         }
     }
 
-    fn watch_idle(self: &Arc<Self>, session: Py<SessionHandle>) {
-        let Some(mut rx) = session.get().tokio_finished_rx() else {
-            return;
-        };
+    // The completion channel identifies one physical session. Retaining the
+    // handle here would root its Python caches until the session disconnects.
+    fn watch_idle(self: &Arc<Self>, mut rx: watch::Receiver<()>) {
         let inner = Arc::clone(self);
         self.rt.spawn(async move {
             let _changed = rx.changed().await;
             let removed = {
                 let mut s = inner.state.lock();
-                let pos = s
-                    .idle
-                    .iter()
-                    .position(|(item, _)| item.as_ptr() == session.as_ptr());
+                let pos = s.idle.iter().position(|(item, _)| {
+                    item.get()
+                        .tokio_finished_rx()
+                        .is_some_and(|other| other.same_channel(&rx))
+                });
                 let evicted = pos.and_then(|idx| s.idle.remove(idx));
                 drop(s);
                 let found = evicted.is_some();
@@ -347,7 +348,7 @@ impl PoolInner {
         let total = healthy.saturating_add(s.closing);
 
         if healthy < self.min_size {
-            if s.refilling || total >= self.max_size {
+            if s.refill.is_some() || total >= self.max_size {
                 return;
             }
             if let Some(retry_at) = s.retry_at
@@ -364,10 +365,11 @@ impl PoolInner {
             let Ok(permit) = Arc::clone(&self.gate).try_acquire_owned() else {
                 return;
             };
-            s.refilling = true;
+            let (stop, stopped) = oneshot::channel();
+            s.refill = Some(stop);
             s.connecting = s.connecting.saturating_add(1);
             drop(s);
-            self.spawn_refill(permit);
+            self.spawn_refill(permit, stopped);
         } else if healthy > self.min_size
             && let Some(max_idle) = self.max_idle
             && let Some((_, inserted)) = s.idle.front()
@@ -396,50 +398,68 @@ impl PoolInner {
         }
     }
 
-    fn spawn_refill(self: &Arc<Self>, permit: OwnedSemaphorePermit) {
+    fn spawn_refill(
+        self: &Arc<Self>,
+        permit: OwnedSemaphorePermit,
+        stopped: oneshot::Receiver<()>,
+    ) {
         let inner = Arc::clone(self);
         self.rt.spawn(async move {
-            let session = Python::try_attach(|py| inner.template.get().spawn_session(py, inner.rt));
-            let Some(Ok(session)) = session else {
+            let session = Python::try_attach(|py| {
+                if inner.gate.is_closed() {
+                    return Ok(None);
+                }
+                let Some(template) = inner.template.bind(py).upgrade_as::<SessionTemplate>()?
+                else {
+                    return Ok(None);
+                };
+                template.get().spawn_session(py, inner.rt).map(Some)
+            });
+            let Some(Ok(Some(session))) = session else {
                 let mut s = inner.state.lock();
                 s.connecting = s.connecting.saturating_sub(1);
-                s.refilling = false;
-                s.retry_at = Instant::now().checked_add(Duration::from_secs(1));
+                s.refill = None;
+                let retry = matches!(session, Some(Err(_))) && !s.closed;
+                if retry {
+                    s.retry_at = Instant::now().checked_add(Duration::from_secs(1));
+                }
                 inner.signal_if_drained(&s);
                 drop(s);
                 drop(permit);
-                inner.maintain();
+                if retry {
+                    inner.maintain();
+                }
                 return;
             };
-            let ready = match inner.open_timeout {
-                Some(t) => tokio::time::timeout(t, session.get().wait_ready_internal())
-                    .await
-                    .unwrap_or(Err(Failure::ConnectTimeout)),
-                None => session.get().wait_ready_internal().await,
-            };
-            if ready.is_ok() {
-                let idle_copy = Python::attach(|py| session.clone_ref(py));
-                let unused_copy = {
-                    let mut s = inner.state.lock();
-                    s.connecting = s.connecting.saturating_sub(1);
-                    s.refilling = false;
-                    if !s.closed && !session.get().is_retiring() {
-                        s.idle.push_back((idle_copy, Instant::now()));
-                        drop(s);
-                        None
-                    } else {
-                        s.closing = s.closing.saturating_add(1);
-                        drop(s);
-                        Some(idle_copy)
+            // Closing interrupts even an unbounded startup. The refill still
+            // owns retirement and drain accounting until the socket is gone.
+            let opening = session.get().wait_ready_internal();
+            let ready = tokio::select! {
+                biased;
+                _ = stopped => false,
+                ready = async {
+                    match inner.open_timeout {
+                        Some(t) => matches!(tokio::time::timeout(t, opening).await, Ok(Ok(()))),
+                        None => opening.await.is_ok(),
                     }
-                };
-                let publish = unused_copy.is_none();
-                drop(unused_copy);
-                if publish {
-                    inner.watch_idle(session);
+                } => ready,
+            };
+            if ready {
+                let mut s = inner.state.lock();
+                s.connecting = s.connecting.saturating_sub(1);
+                s.refill = None;
+                if !s.closed && !session.get().is_retiring() {
+                    let finished = session.get().tokio_finished_rx();
+                    s.idle.push_back((session, Instant::now()));
+                    drop(s);
+                    if let Some(rx) = finished {
+                        inner.watch_idle(rx);
+                    }
                     drop(permit);
                     inner.maintain();
                 } else {
+                    s.closing = s.closing.saturating_add(1);
+                    drop(s);
                     inner.spawn_retire(session, Some(permit));
                 }
             } else {
@@ -447,7 +467,7 @@ impl PoolInner {
                 inner.wait_retired(session.get()).await;
                 let mut s = inner.state.lock();
                 s.connecting = s.connecting.saturating_sub(1);
-                s.refilling = false;
+                s.refill = None;
                 s.retry_at = Instant::now().checked_add(Duration::from_secs(1));
                 inner.signal_if_drained(&s);
                 drop(s);
@@ -585,6 +605,9 @@ impl PoolInner {
 
 #[pyclass(frozen, module = "gres._lib")]
 pub(crate) struct SyncPoolCore {
+    // Only the Python owner holds the template strongly. A native refill must
+    // acquire its own Python reference before it can call credential providers.
+    template: Py<SessionTemplate>,
     inner: Arc<PoolInner>,
 }
 
@@ -612,7 +635,9 @@ impl SyncPoolCore {
         let cleanup_timeout =
             blocking::timeout_duration(Some(cleanup_timeout))?.expect("cleanup timeout duration");
         let (drained, drained_rx) = watch::channel(false);
+        let weak_template = PyWeakrefReference::new(template.bind(py))?.unbind();
         Ok(Self {
+            template,
             inner: Arc::new(PoolInner {
                 rt,
                 gate: Arc::new(Semaphore::new(max_size)),
@@ -624,14 +649,14 @@ impl SyncPoolCore {
                 open_timeout,
                 cleanup_timeout,
                 transaction_mode,
-                template,
+                template: weak_template,
                 state: Mutex::new(PoolState {
                     idle: VecDeque::with_capacity(max_size),
                     checked_out: Vec::with_capacity(max_size),
                     connecting: 0,
                     resetting: 0,
                     closing: 0,
-                    refilling: false,
+                    refill: None,
                     retry_at: None,
                     closed: false,
                     timer: None,
@@ -671,7 +696,7 @@ impl SyncPoolCore {
                     );
                 },
             };
-            match self.inner.template.get().spawn_session(py, self.inner.rt) {
+            match self.template.get().spawn_session(py, self.inner.rt) {
                 Ok(session) => {
                     let mut s = self.inner.state.lock();
                     s.connecting = s.connecting.saturating_add(1);
@@ -728,9 +753,10 @@ impl SyncPoolCore {
             for (session, permit) in ready_list {
                 s.connecting = s.connecting.saturating_sub(1);
                 if !s.closed && !session.get().is_retiring() {
-                    let watch_copy = session.clone_ref(py);
+                    if let Some(rx) = session.get().tokio_finished_rx() {
+                        to_watch.push(rx);
+                    }
                     s.idle.push_back((session, now));
-                    to_watch.push(watch_copy);
                     to_drop_permits.push(permit);
                 } else {
                     s.closing = s.closing.saturating_add(1);
@@ -740,8 +766,8 @@ impl SyncPoolCore {
             drop(s);
         }
         drop(to_drop_permits);
-        for session in to_watch {
-            self.inner.watch_idle(session);
+        for rx in to_watch {
+            self.inner.watch_idle(rx);
         }
         for (session, permit) in to_retire {
             self.inner.spawn_retire(session, Some(permit));
@@ -990,7 +1016,7 @@ impl SyncPoolCore {
                 },
                 None => self.inner.open_timeout.map(|d| d.as_secs_f64()),
             };
-            let session = match self.inner.template.get().spawn_session(py, self.inner.rt) {
+            let session = match self.template.get().spawn_session(py, self.inner.rt) {
                 Ok(session) => session,
                 Err(err) => {
                     let mut s = self.inner.state.lock();
@@ -1020,7 +1046,9 @@ impl SyncPoolCore {
                         return Err(Failure::Interface("pool closed during acquisition")
                             .python(false, false));
                     }
-                    self.inner.watch_idle(session.clone_ref(py));
+                    if let Some(rx) = session.get().tokio_finished_rx() {
+                        self.inner.watch_idle(rx);
+                    }
                     return Ok((session, PoolSlot::new(permit), true));
                 },
                 Err(err) => {
@@ -1206,29 +1234,7 @@ impl SyncPoolCore {
     /// Close the pool and wait up to `cleanup_timeout` for all sessions to finish retiring.
     /// Returns `True` if fully drained, `False` if still pending after `cleanup_timeout`.
     fn close_sync(&self, py: Python<'_>) -> PyResult<bool> {
-        let to_retire: Vec<Py<SessionHandle>> = {
-            let mut s = self.inner.state.lock();
-            s.closed = true;
-            if let Some(handle) = s.timer.take() {
-                handle.abort();
-            }
-            #[cfg(unix)]
-            if let Some(handle) = s.idle_sweep.take() {
-                handle.abort();
-            }
-            self.inner.gate.close();
-            // A borrower may itself be closing the pool. Transfer retirement
-            // here rather than waiting for its context manager to return.
-            let mut list = std::mem::take(&mut s.checked_out);
-            list.extend(s.idle.drain(..).map(|(session, _)| session));
-            s.closing = s.closing.saturating_add(list.len());
-            self.inner.signal_if_drained(&s);
-            drop(s);
-            list
-        };
-        for session in to_retire {
-            self.inner.spawn_retire(session, None);
-        }
+        self.begin_close();
         let mut rx = self.inner.drained_rx.clone();
         if *rx.borrow() {
             return Ok(true);
@@ -1274,7 +1280,7 @@ impl SyncPoolCore {
 
     #[expect(clippy::same_name_method, reason = "PyO3 garbage collector slot")]
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.inner.template)?;
+        visit.call(&self.template)?;
         let s = self.inner.state.lock();
         for (session, _) in &s.idle {
             visit.call(session)?;
@@ -1287,7 +1293,47 @@ impl SyncPoolCore {
     }
 }
 
+impl Drop for SyncPoolCore {
+    fn drop(&mut self) {
+        // Idle watchers and timers otherwise keep an abandoned pool running.
+        // Never wait for cleanup here or touch the parent runtime after fork.
+        if self.inner.pid == std::process::id() {
+            self.begin_close();
+        }
+    }
+}
+
 impl SyncPoolCore {
+    fn begin_close(&self) {
+        let to_retire: Vec<Py<SessionHandle>> = {
+            let mut s = self.inner.state.lock();
+            if s.closed {
+                return;
+            }
+            s.closed = true;
+            s.refill = None;
+            if let Some(handle) = s.timer.take() {
+                handle.abort();
+            }
+            #[cfg(unix)]
+            if let Some(handle) = s.idle_sweep.take() {
+                handle.abort();
+            }
+            self.inner.gate.close();
+            // A borrower may itself be closing the pool. Transfer retirement
+            // here rather than waiting for its context manager to return.
+            let mut list = std::mem::take(&mut s.checked_out);
+            list.extend(s.idle.drain(..).map(|(session, _)| session));
+            s.closing = s.closing.saturating_add(list.len());
+            self.inner.signal_if_drained(&s);
+            drop(s);
+            list
+        };
+        for session in to_retire {
+            self.inner.spawn_retire(session, None);
+        }
+    }
+
     fn abort_warm(&self, py: Python<'_>, sessions: Vec<(Py<SessionHandle>, OwnedSemaphorePermit)>) {
         for (session, permit) in sessions {
             {
