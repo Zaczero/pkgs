@@ -112,13 +112,11 @@ impl<const N: usize> Default for DictEntryBuf<'_, N> {
 
 impl<const N: usize> Drop for DictEntryBuf<'_, N> {
     fn drop(&mut self) {
-        let initialized = self
-            .values
-            .get_mut(..self.len)
-            .expect("dict entry len stays within capacity");
-        // SAFETY: `values[..self.len]` were initialized by `push_*`.
-        unsafe {
-            initialized.assume_init_drop();
+        if let Some(initialized) = self.values.get_mut(..self.len) {
+            // SAFETY: `values[..self.len]` were initialized by `push_*`.
+            unsafe {
+                initialized.assume_init_drop();
+            }
         }
     }
 }

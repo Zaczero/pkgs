@@ -29,6 +29,7 @@ where
     match err.into().into_kind() {
         ErrorKind::Python(err) => err,
         ErrorKind::Io(err) => err.into(),
+        err @ ErrorKind::WaiterPanic(_) => PyRuntimeError::new_err(err.to_string()),
         ErrorKind::Join(err) => PyRuntimeError::new_err(format!("background task failed: {err}")),
         ErrorKind::Config(err) => PyValueError::new_err(err.to_string()),
         // A wrong Python type in an outbound message.

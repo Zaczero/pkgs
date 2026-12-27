@@ -72,8 +72,11 @@ your `uv` or `pip` command. On x86-64, source builds target the same
 `x86-64-v2` CPU baseline as the wheels.
 
 Install Rust nightly with rustup, a C/C++ toolchain, Make and CMake. On
-Debian or Ubuntu, install `build-essential` and `cmake`. In a fresh
-virtual environment, request source for h2corn only:
+Debian or Ubuntu, install `build-essential` and `cmake`. On Windows, install
+MSVC and the Windows SDK. On Windows Arm64, add `clang-cl` by selecting
+**C++ Clang Compiler for Windows** in Visual Studio Build Tools.
+
+In a fresh virtual environment, request source for h2corn only:
 
 ```bash
 rustup toolchain install nightly --profile minimal

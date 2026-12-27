@@ -29,7 +29,7 @@ A pending `receive()` reports `websocket.disconnect`:
 
 After initiating a normal close, h2corn waits briefly for the peer's Close before ending the transport. It still answers Ping, but skips in-flight data without inflating it or sending it to the application. This gives a proxy a chance to forward the final messages. Neither `await send(...)` nor a local `websocket.disconnect` proves that the client received them.
 
-The wait is bounded by 256 KiB of input and one second, shortened by [`timeout_graceful_shutdown`](../configuration.md#option-timeout_graceful_shutdown). A value of `0` skips the wait. On HTTP/1.1 the final TCP drain shares that budget. On HTTP/2 only the [WebSocket stream](operations.md#slow-http2-readers) ends. When the peer initiates Close, h2corn can reply and finish immediately.
+The wait is bounded by 256 KiB of input and one second, shortened by [`timeout_graceful_shutdown`](../configuration.md#option-timeout_graceful_shutdown). A value of `0` skips the wait. On HTTP/1.1 the final TCP drain shares that budget. On HTTP/2 only the [WebSocket stream](operations.md#slow-readers) ends. When the peer initiates Close, h2corn can reply and finish immediately.
 
 ## Limits and keep-alives
 
@@ -43,13 +43,13 @@ If the Pong deadline expires, h2corn aborts the WebSocket. On HTTP/2 it sends `R
 
 On HTTP/1.1, a blocked frame write can delay the next ping. After acceptance, h2corn drops the connection if a write or flush stalls for the ping interval plus the pong timeout. Each partial write restarts the timer, so it limits stalls, not total message time. A partially written frame leaves no safe way to append a Close frame.
 
-Setting either option to `None` disables this write limit. Timing out `send()` alone does not release the connection: queued bytes may outlive the application. HTTP/2 has separate [output and flow-control limits](operations.md#slow-http2-readers).
+Setting either option to `None` disables this write limit. Timing out `send()` alone does not release the connection: queued bytes may outlive the application. HTTP/2 has separate [output and flow-control limits](operations.md#slow-readers).
 
 ## Keep WebSockets on HTTP/1.1
 
 If the application requires HTTP/1.1 `Upgrade`, keep HTTP/1.1 enabled and disable only HTTP/2 extended `CONNECT`:
 
-```bash title="development command"
+```bash
 h2corn ws:app --no-h2-extended-connect
 ```
 
@@ -59,7 +59,9 @@ By default, h2corn advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL` on HTTP/2. Brow
 
 ## HTTP/2-only deployment
 
-```bash title="development command"
+Disable HTTP/1 to accept only HTTP/2 connections:
+
+```bash
 h2corn ws:app --no-http1
 ```
 

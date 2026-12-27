@@ -1,12 +1,12 @@
 use bytes::BytesMut;
 
 use crate::h2::frame;
-use crate::h2::writer::ENCODED_HEADER_BLOCK_CAPACITY;
+use crate::h2::writer::{ENCODED_HEADER_BLOCK_CAPACITY, Informational};
 use crate::hpack::Encoder;
 use crate::http::digits;
 use crate::http::types::{
-    EarlyHintLinks, HttpStatusCode, ResponseField, ResponseHeaders, ResponseTrailers,
-    common_status_codes, status_code,
+    HttpStatusCode, ResponseField, ResponseHeaders, ResponseTrailers, common_status_codes,
+    status_code,
 };
 
 macro_rules! common_status_hpack_index_match {
@@ -49,19 +49,21 @@ impl HeaderEncodeState {
         self.block.as_ref()
     }
 
-    /// One interim 103 block: the fixed status and one `link` field per value.
-    ///
-    /// No Date, Server, Content-Length or any other final-response default --
-    /// those belong to the response this hint precedes, not to the hint.
-    pub(super) fn encode_early_hint(&mut self, links: &EarlyHintLinks) -> &[u8] {
+    pub(super) fn encode_informational(&mut self, response: &Informational) {
         self.block.clear();
         self.encoder.begin_block(&mut self.block);
-        encode_status_header(&self.encoder, &mut self.block, status_code::EARLY_HINTS);
-        for link in links.values() {
-            self.encoder
-                .encode_field_bytes(b"link", link.as_bytes(), &mut self.block);
+        match response {
+            Informational::Continue => {
+                encode_status_header(&self.encoder, &mut self.block, status_code::CONTINUE);
+            },
+            Informational::EarlyHint(links) => {
+                encode_status_header(&self.encoder, &mut self.block, status_code::EARLY_HINTS);
+                for link in links.values() {
+                    self.encoder
+                        .encode_field_bytes(b"link", link.as_bytes(), &mut self.block);
+                }
+            },
         }
-        self.block.as_ref()
     }
 
     pub(super) fn encode_trailers(&mut self, trailers: &ResponseTrailers) -> &[u8] {
@@ -77,17 +79,17 @@ impl HeaderEncodeState {
     }
 
     #[cfg(test)]
-    pub(super) const fn encoder_max_size(&self) -> usize {
+    const fn encoder_max_size(&self) -> usize {
         self.encoder.max_size()
     }
 
     #[cfg(test)]
-    pub(super) fn encoder_table_size(&self) -> usize {
+    fn encoder_table_size(&self) -> usize {
         self.encoder.table_size()
     }
 
     #[cfg(test)]
-    pub(super) fn encoder_table_len(&self) -> usize {
+    fn encoder_table_len(&self) -> usize {
         self.encoder.table_len()
     }
 }

@@ -119,6 +119,10 @@ def _is_none(value: object) -> bool:
     return isinstance(value, str) and value.strip().lower() == 'none'
 
 
+def _parse_stream_window(value: str) -> int | None:
+    return None if _is_none(value) else _parse_integer(value)
+
+
 def _parse_optional_int(value: str) -> int | None:
     if _is_none(value):
         return None
@@ -713,13 +717,13 @@ _VALIDATE_POLICY_BODY_IDLE = _optional_seconds(
     'timeout_request_body_idle', positive=False
 )
 _VALIDATE_POLICY_RESPONSE_STALL = _optional_seconds(
-    'timeout_h2_response_stall', positive=False
+    'timeout_response_stall', positive=False
 )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RequestPolicy:
-    """Path-specific body and HTTP/2 response-stall policy overrides.
+    """Path-specific body and response-stall policy overrides.
 
     A matching rule overrides global [`Config`][h2corn.Config] settings and
     native gRPC streaming defaults. Omitted fields (`None`) inherit the
@@ -740,8 +744,8 @@ class RequestPolicy:
         limit_request_body_size: Maximum request body size in bytes (`0` through
             `2**64 - 1`).
         timeout_request_body_idle: Maximum idle seconds while reading a request body.
-        timeout_h2_response_stall: Maximum seconds HTTP/2 response bytes may
-            stay blocked by peer flow control.
+        timeout_response_stall: Maximum seconds a response may wait for
+            HTTP/1 socket progress or HTTP/2 flow-control credit.
 
     Raises:
         TypeError: A field has the wrong Python type.
@@ -751,7 +755,7 @@ class RequestPolicy:
     path: str
     limit_request_body_size: int | None = None
     timeout_request_body_idle: float | None = None
-    timeout_h2_response_stall: float | None = None
+    timeout_response_stall: float | None = None
 
     def __init__(
         self,
@@ -759,12 +763,12 @@ class RequestPolicy:
         path: str,
         limit_request_body_size: int | Literal['none'] | None = None,
         timeout_request_body_idle: float | Literal['none'] | None = None,
-        timeout_h2_response_stall: float | Literal['none'] | None = None,
+        timeout_response_stall: float | Literal['none'] | None = None,
     ) -> None:
         object.__setattr__(self, 'path', path)
         object.__setattr__(self, 'limit_request_body_size', limit_request_body_size)
         object.__setattr__(self, 'timeout_request_body_idle', timeout_request_body_idle)
-        object.__setattr__(self, 'timeout_h2_response_stall', timeout_h2_response_stall)
+        object.__setattr__(self, 'timeout_response_stall', timeout_response_stall)
         self.__post_init__()
 
     def __post_init__(self) -> None:
@@ -789,11 +793,11 @@ class RequestPolicy:
         )
         object.__setattr__(
             self,
-            'timeout_h2_response_stall',
+            'timeout_response_stall',
             _VALIDATE_POLICY_RESPONSE_STALL(
                 0
-                if _is_none(self.timeout_h2_response_stall)
-                else self.timeout_h2_response_stall
+                if _is_none(self.timeout_response_stall)
+                else self.timeout_response_stall
             ),
         )
 
@@ -817,7 +821,7 @@ def _request_policy_from_mapping(value: object) -> RequestPolicy:
         raise ValueError(
             f'{option_name("request_policies")} entries require path and accept only '
             'limit_request_body_size, timeout_request_body_idle, and '
-            'timeout_h2_response_stall (' + '; '.join(details) + ')'
+            'timeout_response_stall (' + '; '.join(details) + ')'
         )
     return RequestPolicy(
         path=cast('str', mapping['path']),
@@ -827,8 +831,8 @@ def _request_policy_from_mapping(value: object) -> RequestPolicy:
         timeout_request_body_idle=cast(
             'float | Literal["none"] | None', mapping.get('timeout_request_body_idle')
         ),
-        timeout_h2_response_stall=cast(
-            'float | Literal["none"] | None', mapping.get('timeout_h2_response_stall')
+        timeout_response_stall=cast(
+            'float | Literal["none"] | None', mapping.get('timeout_response_stall')
         ),
     )
 
@@ -1130,7 +1134,7 @@ OPTION_GROUPS: tuple[OptionGroup, ...] = (
             'timeout_keep_alive',
             'timeout_request_header',
             'timeout_request_body_idle',
-            'timeout_h2_response_stall',
+            'timeout_response_stall',
             'timeout_h2_write',
         ),
     ),
@@ -1721,21 +1725,28 @@ class Config:
         ),
         cli_type=_parse_integer,
     )
-    h2_initial_stream_window_size: int = _option(
-        default=8_388_608,
-        doc='HTTP/2 per-stream receive flow-control window in bytes (SETTINGS_INITIAL_WINDOW_SIZE). Controls inbound upload throughput; response throughput uses the peer-advertised send window. The default is 8 MiB.',
-        env_parse=_parse_integer,
-        normalize=_bounded_int(
+    h2_initial_stream_window_size: int | None = _option(
+        default=None,
+        doc=(
+            'HTTP/2 per-stream upload window in bytes (`SETTINGS_INITIAL_WINDOW_SIZE`). '
+            'An integer keeps the window fixed. With `None` (or `"none"`), streams start at '
+            '256 KiB and can grow to 8 MiB on the first body read or WebSocket acceptance. '
+            'Both sizes are capped by the connection window. Larger uploads can take an '
+            'extra round trip. Set `8388608` for the previous fixed 8 MiB window.'
+        ),
+        env_parse=_parse_stream_window,
+        normalize=_optional_bounded_int(
             'h2_initial_stream_window_size',
+            none=' or None ("none" in CLI, env or TOML) for automatic growth',
             minimum=_H2_MIN_WINDOW_SIZE,
             maximum=_H2_MAX_WINDOW_SIZE,
             unit='bytes',
         ),
-        cli_type=_parse_integer,
+        cli_type=_parse_stream_window,
     )
     h2_initial_connection_window_size: int = _option(
         default=8_388_608,
-        doc='HTTP/2 connection-wide receive flow-control window in bytes. Bounds total charged upload bytes per connection; the default matches the 8 MiB stream window so one upload can use the whole connection budget.',
+        doc='HTTP/2 connection-wide receive flow-control window in bytes. Bounds total charged upload bytes per connection; the default is 8 MiB.',
         env_parse=_parse_integer,
         normalize=_bounded_int(
             'h2_initial_connection_window_size',
@@ -1767,7 +1778,7 @@ class Config:
     request_policies: tuple[RequestPolicy, ...] = _option(
         default=(),
         doc=(
-            'Ordered path-specific body and HTTP/2 response-stall policies. '
+            'Ordered path-specific body and response-stall policies. '
             'The first exact path or terminal `/*` subtree match applies; '
             'omitted (`None`) fields inherit the global `Config` setting. '
             'Use `"none"` (or `0`) to disable a limit or timer for matching paths.\n\n'
@@ -1877,16 +1888,16 @@ class Config:
         normalize=_optional_seconds('timeout_request_body_idle', positive=True),
         cli_type=_parse_optional_float,
     )
-    timeout_h2_response_stall: float | None = _option(
+    timeout_response_stall: float | None = _option(
         default=60.0,
-        doc='Timeout in seconds for HTTP/2 response body bytes pinned behind peer flow control. Use None (or "none") to disable.',
+        doc='Maximum seconds without progress on a pending HTTP/1 write or an HTTP/2 response blocked by flow control. Use None (or "none") to disable.',
         env_parse=_parse_optional_float,
-        normalize=_optional_seconds('timeout_h2_response_stall', positive=True),
+        normalize=_optional_seconds('timeout_response_stall', positive=True),
         cli_type=_parse_optional_float,
     )
     timeout_h2_write: float | None = _option(
         default=60.0,
-        doc='Maximum time in seconds to finish pending HTTP/2 frame output and transport flushing. Progress does not renew the deadline; expiry closes the connection and every stream. Use None (or "none") to disable.',
+        doc='Maximum seconds without socket progress during HTTP/2 output or flushing; expiry closes the connection and every stream. Use None (or "none") to disable.',
         env_parse=_parse_optional_float,
         normalize=_optional_seconds('timeout_h2_write', positive=True),
         cli_type=_parse_optional_float,
@@ -2061,7 +2072,7 @@ class Config:
         h2_max_header_list_size: int | None = 1_048_576,
         h2_max_header_block_size: int | None = 1_048_576,
         h2_max_inbound_frame_size: int = 65_536,
-        h2_initial_stream_window_size: int = 8_388_608,
+        h2_initial_stream_window_size: int | None = None,
         h2_initial_connection_window_size: int = 8_388_608,
         limit_request_body_size: int | None = 1_073_741_824,
         request_policies: Iterable[RequestPolicy] = (),
@@ -2072,7 +2083,7 @@ class Config:
         timeout_keep_alive: float | None = 120.0,
         timeout_request_header: float | None = 10.0,
         timeout_request_body_idle: float | None = 60.0,
-        timeout_h2_response_stall: float | None = 60.0,
+        timeout_response_stall: float | None = 60.0,
         timeout_h2_write: float | None = 60.0,
         websocket_max_message_size: int | None = 16_777_216,
         websocket_per_message_deflate: bool = True,
@@ -2174,7 +2185,11 @@ class Config:
             raise ValueError(
                 f'{option_name(enabled)} requires at least one {option_name("trusted_peers")} entry'
             )
-        if self.h2_initial_stream_window_size > self.h2_initial_connection_window_size:
+        if (
+            self.h2_initial_stream_window_size is not None
+            and self.h2_initial_stream_window_size
+            > self.h2_initial_connection_window_size
+        ):
             raise ValueError(
                 f'{option_name("h2_initial_stream_window_size")} '
                 f"'{self.h2_initial_stream_window_size}' exceeds "

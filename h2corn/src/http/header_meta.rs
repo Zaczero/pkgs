@@ -5,7 +5,7 @@ use bytes::Bytes;
 
 use crate::base64;
 use crate::config::ForwardedFields;
-use crate::http::header::protocol_token_is_valid;
+use crate::http::header::{expects_continue, parse_content_length_header, protocol_token_is_valid};
 use crate::http::types::{BytesStr, KnownRequestHeaderName, RequestHeaderNameRef};
 use crate::websocket::{
     ParsedRequestedSubprotocols, ParsedWebSocketRequestMeta, WEBSOCKET_KEY_LEN, WEBSOCKET_VERSION,
@@ -30,7 +30,7 @@ impl ForwardedSlot {
         }
     }
 
-    pub(crate) const fn is_absent(self) -> bool {
+    const fn is_absent(self) -> bool {
         matches!(self, Self::Absent)
     }
 
@@ -143,10 +143,12 @@ pub(crate) struct WebSocketHandshakeMeta {
 
 bitflags! {
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    pub(crate) struct RequestHeaderFlags: u8 {
+    struct RequestHeaderFlags: u8 {
         const HAS_CONTENT_LENGTH = 1 << 0;
         const ACCEPTS_TRAILERS = 1 << 1;
         const IS_GRPC = 1 << 2;
+        const HAS_EXPECT = 1 << 3;
+        const EXPECTS_CONTINUE = 1 << 4;
     }
 }
 
@@ -157,6 +159,12 @@ pub(crate) struct RequestHeaderMeta {
     rare: Option<Box<RequestHeaderSidecar>>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum RequestContentLengthError {
+    Malformed,
+    Conflicting,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct RequestHeaderSidecar {
     websocket: WebSocketHandshakeMeta,
@@ -164,6 +172,14 @@ struct RequestHeaderSidecar {
 }
 
 impl RequestHeaderMeta {
+    pub(crate) const fn has_expect(&self) -> bool {
+        self.flags.contains(RequestHeaderFlags::HAS_EXPECT)
+    }
+
+    pub(crate) const fn expects_continue(&self) -> bool {
+        self.flags.contains(RequestHeaderFlags::EXPECTS_CONTINUE)
+    }
+
     pub(crate) const fn accepts_trailers(&self) -> bool {
         self.flags.contains(RequestHeaderFlags::ACCEPTS_TRAILERS)
     }
@@ -184,31 +200,27 @@ impl RequestHeaderMeta {
         }
     }
 
-    /// Record a declared body length, rejecting a second, different one.
+    /// Parse and record a Content-Length field, without changing metadata on rejection.
     ///
-    /// RFC 9112 6.3 rule 5 and RFC 9113 8.1.1 state the same rule for both
-    /// protocols, so it lives on the type that owns the field; each protocol
-    /// maps the unit error to its own wire error.
-    pub(crate) const fn try_set_content_length(&mut self, content_length: u64) -> Result<(), ()> {
-        if let Some(existing) = self.content_length()
-            && existing != content_length
-        {
-            return Err(());
+    /// All comma-separated values must agree within the field; a valid field
+    /// must also agree with any length already recorded by an earlier field.
+    pub(crate) fn record_content_length(
+        &mut self,
+        value: &[u8],
+    ) -> Result<(), RequestContentLengthError> {
+        let content_length =
+            parse_content_length_header(value).ok_or(RequestContentLengthError::Malformed)?;
+        match self.content_length() {
+            Some(existing) if existing != content_length => {
+                return Err(RequestContentLengthError::Conflicting);
+            },
+            Some(_) => {},
+            None => {
+                self.content_length = content_length;
+                self.flags.insert(RequestHeaderFlags::HAS_CONTENT_LENGTH);
+            },
         }
-        self.set_content_length(Some(content_length));
         Ok(())
-    }
-
-    pub(crate) const fn set_content_length(&mut self, content_length: Option<u64>) {
-        if let Some(content_length) = content_length {
-            self.content_length = content_length;
-            self.flags = self.flags.union(RequestHeaderFlags::HAS_CONTENT_LENGTH);
-        } else {
-            self.content_length = 0;
-            self.flags = self
-                .flags
-                .difference(RequestHeaderFlags::HAS_CONTENT_LENGTH);
-        }
     }
 
     pub(crate) fn websocket(&self) -> Option<&WebSocketHandshakeMeta> {
@@ -275,6 +287,13 @@ impl RequestHeaderMeta {
                 .expect("a request cannot contain 2^32 materialized headers")
         };
         match known_name {
+            KnownRequestHeaderName::Expect => {
+                // Repeated fields extend the list; any Expect excludes fast body collection.
+                self.flags.insert(RequestHeaderFlags::HAS_EXPECT);
+                if expects_continue(value_bytes) {
+                    self.flags.insert(RequestHeaderFlags::EXPECTS_CONTINUE);
+                }
+            },
             KnownRequestHeaderName::Forwarded => {
                 if collect_proxy_headers {
                     self.rare_mut().proxy_headers.forwarded.record(slot());
@@ -348,7 +367,6 @@ impl RequestHeaderMeta {
             | KnownRequestHeaderName::Connection
             | KnownRequestHeaderName::ContentLength
             | KnownRequestHeaderName::Cookie
-            | KnownRequestHeaderName::Expect
             | KnownRequestHeaderName::Host
             | KnownRequestHeaderName::Http2Settings
             | KnownRequestHeaderName::IfModifiedSince
@@ -373,12 +391,7 @@ fn is_grpc_content_type(value: &[u8]) -> bool {
         .next()
         .unwrap_or(value)
         .trim_ascii();
-    let Some((kind, subtype)) = media_type
-        .iter()
-        .position(|&byte| byte == b'/')
-        .and_then(|slash| media_type.split_at_checked(slash))
-        .and_then(|(head, tail)| tail.split_first().map(|(_, rest)| (head, rest)))
-    else {
+    let Some((kind, subtype)) = media_type.split_once(|&byte| byte == b'/') else {
         return false;
     };
     if !kind.eq_ignore_ascii_case(b"application") {
@@ -480,27 +493,54 @@ mod tests {
     use bytes::Bytes;
 
     use super::{
-        ParsedWebSocketKey, ParsedWebSocketVersion, ProxyHeaderSlots, RequestHeaderMeta,
-        websocket_key_is_syntactically_valid,
+        ParsedWebSocketKey, ParsedWebSocketVersion, ProxyHeaderSlots, RequestContentLengthError,
+        RequestHeaderMeta, websocket_key_is_syntactically_valid,
     };
     use crate::http::types::{BytesStr, KnownRequestHeaderName};
     use crate::websocket::{ParsedRequestedSubprotocols, RequestedSubprotocols};
 
     #[test]
     fn ordinary_header_metadata_stays_inline_without_a_rare_sidecar() {
-        let mut meta = RequestHeaderMeta::default();
-        meta.set_content_length(Some(0));
-        meta.set_accepts_trailers();
+        for length in [0, u64::MAX] {
+            let mut meta = RequestHeaderMeta::default();
+            assert_eq!(meta.content_length(), None);
+            meta.record_content_length(length.to_string().as_bytes())
+                .unwrap();
+            meta.set_accepts_trailers();
 
-        assert_eq!(meta.content_length(), Some(0));
-        meta.set_content_length(Some(u64::MAX));
-        assert_eq!(meta.content_length(), Some(u64::MAX));
-        meta.set_content_length(None);
-        assert_eq!(meta.content_length(), None);
-        assert!(meta.accepts_trailers());
-        assert!(meta.rare.is_none());
-        assert!(meta.proxy_headers().is_none());
-        assert!(meta.websocket().is_none());
+            assert_eq!(meta.content_length(), Some(length));
+            assert!(meta.accepts_trailers());
+            assert!(meta.rare.is_none());
+            assert!(meta.proxy_headers().is_none());
+            assert!(meta.websocket().is_none());
+        }
+    }
+
+    #[test]
+    fn request_content_length_preserves_metadata_on_rejection() {
+        let mut meta = RequestHeaderMeta::default();
+        meta.set_accepts_trailers();
+        let before = meta.clone();
+        assert_eq!(
+            meta.record_content_length(b"invalid"),
+            Err(RequestContentLengthError::Malformed)
+        );
+        assert_eq!(meta, before);
+
+        assert_eq!(meta.record_content_length(b"5, 05"), Ok(()));
+        assert_eq!(meta.record_content_length(b"5"), Ok(()));
+        assert_eq!(meta.content_length(), Some(5));
+        let before = meta.clone();
+        assert_eq!(
+            meta.record_content_length(b"5, 6"),
+            Err(RequestContentLengthError::Malformed)
+        );
+        assert_eq!(meta, before);
+        assert_eq!(
+            meta.record_content_length(b"6"),
+            Err(RequestContentLengthError::Conflicting)
+        );
+        assert_eq!(meta, before);
     }
 
     #[test]
@@ -658,7 +698,7 @@ mod tests {
     #[rstest::rstest]
     #[case::first_12_as_slice(b"12".as_slice(), b"13".as_slice())]
     #[case::first_13(b"13", b"12")]
-    #[case::first_13_f448dd85(b"13", b"13")]
+    #[case::repeated_version_13(b"13", b"13")]
     fn websocket_version_is_duplicate_after_any_second_occurrence(
         #[case] first: &'static [u8],
         #[case] second: &'static [u8],

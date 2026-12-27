@@ -43,9 +43,7 @@ impl ClientIdentity {
     /// A nonempty chain whose leaf distinguished name cannot be rendered fails
     /// the connection: a chain without a name would leave ASGI with
     /// `client_cert_name=None` despite verified certificates.
-    pub(crate) fn from_certificates(
-        certificates: &[CertificateDer<'_>],
-    ) -> io::Result<Option<Self>> {
+    fn from_certificates(certificates: &[CertificateDer<'_>]) -> io::Result<Option<Self>> {
         let Some(leaf_der) = certificates.first() else {
             return Ok(None);
         };

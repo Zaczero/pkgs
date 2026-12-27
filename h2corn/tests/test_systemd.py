@@ -123,7 +123,7 @@ def _fleet(config, ready_flags):
     supervisor = _supervisor._Supervisor(
         app=ImportSettings(target='example:app'),
         config=config,
-        fds=(),
+        sockets=(),
         identity=_server.ProcessIdentity(),
         prepared_config=prepare_config(config),
     )

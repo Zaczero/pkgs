@@ -67,17 +67,45 @@ impl Write for IpText {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ScopeView<'a> {
-    pub scheme: Cow<'a, str>,
-    pub client: Option<(ScopeHost<'a>, u16)>,
-    pub server: (ScopeHost<'a>, Option<u16>),
-    pub root_path: Cow<'a, str>,
-    stripped_prefix_len: usize,
+#[derive(Clone, Copy, Debug, Default)]
+struct ProxyHeaderView<'a> {
+    x_forwarded_proto: Option<&'a str>,
+    x_forwarded_host: Option<&'a str>,
+    x_forwarded_port: Option<&'a str>,
+    x_forwarded_prefix: Option<&'a str>,
 }
 
-impl<'a> ScopeView<'a> {
-    pub(super) fn stripped_prefix(&self) -> &str {
+pub(crate) fn default_server<'a>(
+    config: &'a ServerConfig,
+    info: &'a ConnectionInfo,
+) -> (ScopeHost<'a>, Option<u16>) {
+    if let Some(server) = &info.server {
+        return (ScopeHost::Ip(&server.ip), server.port.map(NonZeroU16::get));
+    }
+    if let Some(server) = &info.actual_server {
+        return match server {
+            ServerEndpoint::Tcp(server) => {
+                (ScopeHost::Ip(&server.ip), server.port.map(NonZeroU16::get))
+            },
+            #[cfg(unix)]
+            ServerEndpoint::Unix(path) => (ScopeHost::Text(Cow::Borrowed(path)), None),
+        };
+    }
+    match config.binds.first() {
+        Some(BindTarget::Tcp { host, port }) => (ScopeHost::Text(Cow::Borrowed(host)), Some(*port)),
+        Some(BindTarget::Unix { path }) => (ScopeHost::Text(Cow::Borrowed(path)), None),
+        Some(BindTarget::Fd) | None => (ScopeHost::Text(Cow::Borrowed("")), None),
+    }
+}
+
+pub(crate) fn default_client(info: &ConnectionInfo) -> Option<(ScopeHost<'_>, u16)> {
+    info.client
+        .as_ref()
+        .map(|client| (ScopeHost::Ip(&client.ip), client.port))
+}
+
+impl<'a> ResolvedScopeView<'a> {
+    pub(crate) fn stripped_prefix(&self) -> &str {
         self.root_path
             .get(..self.stripped_prefix_len)
             .expect("prefix length taken at a mount boundary")
@@ -114,62 +142,14 @@ impl<'a> ScopeView<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct ProxyHeaderView<'a> {
-    x_forwarded_proto: Option<&'a str>,
-    x_forwarded_host: Option<&'a str>,
-    x_forwarded_port: Option<&'a str>,
-    x_forwarded_prefix: Option<&'a str>,
-}
-
-fn default_server<'a>(
-    config: &'a ServerConfig,
-    info: &'a ConnectionInfo,
-) -> (ScopeHost<'a>, Option<u16>) {
-    if let Some(server) = &info.server {
-        return (ScopeHost::Ip(&server.ip), server.port.map(NonZeroU16::get));
-    }
-    if let Some(server) = &info.actual_server {
-        return match server {
-            ServerEndpoint::Tcp(server) => {
-                (ScopeHost::Ip(&server.ip), server.port.map(NonZeroU16::get))
-            },
-            #[cfg(unix)]
-            ServerEndpoint::Unix(path) => (ScopeHost::Text(Cow::Borrowed(path)), None),
-        };
-    }
-    match config.binds.first() {
-        Some(BindTarget::Tcp { host, port }) => (ScopeHost::Text(Cow::Borrowed(host)), Some(*port)),
-        Some(BindTarget::Unix { path }) => (ScopeHost::Text(Cow::Borrowed(path)), None),
-        Some(BindTarget::Fd) | None => (ScopeHost::Text(Cow::Borrowed("")), None),
-    }
-}
-
-fn default_client(info: &ConnectionInfo) -> Option<(ScopeHost<'_>, u16)> {
-    info.client
-        .as_ref()
-        .map(|client| (ScopeHost::Ip(&client.ip), client.port))
-}
-
-pub(crate) fn default_scope_view<'a>(
-    scheme: &'a str,
-    config: &'a ServerConfig,
-    info: &'a ConnectionInfo,
-) -> ScopeView<'a> {
-    ScopeView {
-        scheme: Cow::Borrowed(scheme),
-        client: default_client(info),
-        server: default_server(config, info),
-        root_path: Cow::Borrowed(config.root_path.as_ref()),
-        stripped_prefix_len: config.stripped_prefix_len,
-    }
-}
-
-#[derive(Clone, Debug)]
+/// Absent overrides reuse the connection's cached Python endpoints.
+#[derive(Debug)]
 pub(crate) struct ResolvedScopeView<'a> {
-    pub view: ScopeView<'a>,
-    pub server_overridden: bool,
-    pub client_overridden: bool,
+    pub scheme: Cow<'a, str>,
+    pub root_path: Cow<'a, str>,
+    stripped_prefix_len: usize,
+    pub client_override: Option<(ScopeHost<'a>, u16)>,
+    pub server_override: Option<(ScopeHost<'a>, Option<u16>)>,
     pub consumed_fields: ForwardedFields,
 }
 
@@ -231,59 +211,52 @@ pub(crate) fn forwarded_client<'a>(
     client_forwarding(request, config, request.header_meta.proxy_headers()?).client
 }
 
-/// Resolve the request's scope view and record whether trusted proxy headers
-/// replaced the connection's default client or server endpoints.
-///
-/// The untrusted fast path returns the connection defaults directly without
-/// cloning `ScopeView` or comparing endpoints against themselves.
+/// The ordinary path needs neither endpoint until the connection cache misses.
 pub(crate) fn resolve_scope_view_for_asgi<'a>(
     request: &'a RequestHead,
     config: &'a ServerConfig,
     info: &'a ConnectionInfo,
 ) -> ResolvedScopeView<'a> {
-    let defaults = default_scope_view(request.scheme_str(), config, info);
-
-    if !info.proxy_headers_trusted {
-        return ResolvedScopeView {
-            view: defaults,
-            server_overridden: false,
-            client_overridden: false,
-            consumed_fields: ForwardedFields::empty(),
-        };
-    }
-    let Some(slots) = request.header_meta.proxy_headers() else {
-        return ResolvedScopeView {
-            view: defaults,
-            server_overridden: false,
-            client_overridden: false,
-            consumed_fields: ForwardedFields::empty(),
-        };
+    let mut view = ResolvedScopeView {
+        scheme: Cow::Borrowed(request.scheme_str()),
+        root_path: Cow::Borrowed(config.root_path.as_ref()),
+        stripped_prefix_len: config.stripped_prefix_len,
+        client_override: None,
+        server_override: None,
+        consumed_fields: ForwardedFields::empty(),
     };
-
-    let mut view = defaults.clone();
+    let Some(slots) = request
+        .header_meta
+        .proxy_headers()
+        .filter(|_| info.proxy_headers_trusted)
+    else {
+        return view;
+    };
+    let default = default_server(config, info);
+    let mut server = default.clone();
     let ClientForwarding {
         client,
         forwarded,
         consumed: mut consumed_fields,
     } = client_forwarding(request, config, slots);
-    let client_overridden = client.is_some();
-    if client_overridden {
-        view.client = client;
-    }
+    view.client_override = client;
     let proxy_headers = request_proxy_headers(&request.headers, slots);
     let forwarded_fields = config.proxy.forwarded_fields;
     if let Some(forwarded) = forwarded {
         if let Some(proto) = forwarded.proto {
             view.scheme = match proto {
                 Cow::Borrowed(proto) => normalize_scheme(proto),
-                Cow::Owned(proto) => Cow::Owned(proto.to_ascii_lowercase()),
+                Cow::Owned(mut proto) => {
+                    proto.make_ascii_lowercase();
+                    Cow::Owned(proto)
+                },
             };
         }
         if let Some((host, port)) = forwarded.host {
-            view.server = (
+            server = (
                 ScopeHost::Text(host),
                 port.or_else(|| default_port_for_scheme(&view.scheme))
-                    .or(view.server.1),
+                    .or(server.1),
             );
         }
     }
@@ -305,10 +278,10 @@ pub(crate) fn resolve_scope_view_for_asgi<'a>(
         && let Some((host, port)) = parse_host_port(host)
     {
         consumed_fields.insert(ForwardedFields::HOST);
-        view.server = (
+        server = (
             ScopeHost::Text(Cow::Borrowed(host)),
             port.or_else(|| default_port_for_scheme(&view.scheme))
-                .or(view.server.1),
+                .or(server.1),
         );
     }
     if forwarded_fields.contains(ForwardedFields::PORT)
@@ -318,7 +291,7 @@ pub(crate) fn resolve_scope_view_for_asgi<'a>(
             .and_then(|value| parse_pos::<u16, false>(value.as_bytes()).ok())
     {
         consumed_fields.insert(ForwardedFields::PORT);
-        view.server.1 = Some(port);
+        server.1 = Some(port);
     }
 
     if forwarded_fields.intersects(ForwardedFields::PREFIX | ForwardedFields::STRIPPED_PREFIX)
@@ -334,23 +307,9 @@ pub(crate) fn resolve_scope_view_for_asgi<'a>(
         );
     }
 
-    let server_overridden = view.server != defaults.server;
-    ResolvedScopeView {
-        view,
-        server_overridden,
-        client_overridden,
-        consumed_fields,
-    }
-}
-
-/// The request's scope view alone, for callers with no use for the defaults.
-#[cfg(test)]
-fn resolve_scope_view<'a>(
-    request: &'a RequestHead,
-    config: &'a ServerConfig,
-    info: &'a ConnectionInfo,
-) -> ScopeView<'a> {
-    resolve_scope_view_for_asgi(request, config, info).view
+    view.server_override = (server != default).then_some(server);
+    view.consumed_fields = consumed_fields;
+    view
 }
 
 fn request_proxy_headers<'a>(
@@ -388,7 +347,7 @@ mod tests {
     use bytes::Bytes;
     use http::Method;
 
-    use super::resolve_scope_view;
+    use super::resolve_scope_view_for_asgi;
     use crate::config::{ForwardedFields, ServerConfig};
     use crate::http::header_meta::RequestHeaderMeta;
     use crate::http::types::{
@@ -430,7 +389,7 @@ mod tests {
         };
         config.proxy.forwarded_fields = ForwardedFields::PREFIX;
 
-        let view = resolve_scope_view(&request, &config, &info);
+        let view = resolve_scope_view_for_asgi(&request, &config, &info);
         assert!(matches!(view.root_path, Cow::Borrowed("/edge")));
     }
 
@@ -445,10 +404,10 @@ mod tests {
         };
         let config = test_fixtures::server_config_parts();
 
-        let view = super::default_scope_view("http", &config, &info);
+        let server = super::default_server(&config, &info);
 
-        assert_eq!(view.server.1, None);
-        view.server
+        assert_eq!(server.1, None);
+        server
             .0
             .with_text(|host| assert_eq!(host, "/run/h2corn.sock"));
     }
@@ -458,21 +417,25 @@ mod tests {
         Bytes::from_static(b"for=203.0.113.10;proto=\"https"),
         false
     )]
-    #[case::bytes_from_static_b_for_203_0_113_10_proto_1http_d255cd73(
+    #[case::scheme_starts_with_digit(
         Bytes::from_static(b"for=203.0.113.10;proto=1https;host=bad.example"),
         false
     )]
     #[case::bytes_from_static_b_for_xff(Bytes::from_static(b"for=\xff"), false)]
-    #[case::bytes_from_static_br_for_203_0_113_10_proto_http_9f80c9a0(
+    #[case::valid_literal_semicolon_in_extension(
         Bytes::from_static(
             br#"for=203.0.113.10;proto=https;host="good.example:8443";ext="edge;one""#,
         ),
         true
     )]
-    #[case::bytes_from_static_br_for_203_0_113_10_proto_http_ef722432(
+    #[case::valid_escaped_semicolon_in_extension(
         Bytes::from_static(
             br#"for=203.0.113.10;proto=https;host="good.example:8443";ext="edge\;one""#,
         ),
+        true
+    )]
+    #[case::escaped_mixed_case_scheme(
+        Bytes::from_static(br#"for=203.0.113.10;proto="H\TtPS";host="good.example:8443""#),
         true
     )]
     fn malformed_forwarded_dialect_changes_nothing_and_never_applies_prefix(
@@ -557,29 +520,22 @@ mod tests {
             ..test_fixtures::server_config_parts()
         };
         config.proxy.forwarded_fields = ForwardedFields::FORWARDED;
-        let view = resolve_scope_view(&request, &config, &info);
+        let view = resolve_scope_view_for_asgi(&request, &config, &info);
         if valid {
             assert_eq!(view.scheme, "https");
-            view.client
+            view.client_override
                 .unwrap()
                 .0
                 .with_text(|host| assert_eq!(host, "203.0.113.10"));
-            view.server
-                .0
-                .with_text(|host| assert_eq!(host, "good.example"));
-            assert_eq!(view.server.1, Some(8443));
+            let server = view.server_override.unwrap();
+            server.0.with_text(|host| assert_eq!(host, "good.example"));
+            assert_eq!(server.1, Some(8443));
             assert_eq!(view.root_path, "");
             return;
         }
         assert_eq!(view.scheme, "http");
-        view.client
-            .unwrap()
-            .0
-            .with_text(|host| assert_eq!(host, "192.0.2.66"));
-        view.server
-            .0
-            .with_text(|host| assert_eq!(host, "198.51.100.20"));
-        assert_eq!(view.server.1, Some(8443));
+        assert!(view.client_override.is_none());
+        assert!(view.server_override.is_none());
         assert_eq!(view.root_path, "");
     }
 }

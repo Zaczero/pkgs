@@ -329,7 +329,7 @@ impl DataCursor {
             .wire_len()
             .checked_sub(self.written)
             .expect("sendfile progress stays within frame");
-        let written = ready!(W::poll_send_file(writer, file, offset, remaining, cx))?;
+        let written = ready!(writer.get_mut().poll_send_file(file, offset, remaining, cx))?;
         if written == 0 {
             return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
         }
@@ -360,17 +360,11 @@ impl DataCursor {
                 },
                 BodyItem::File(file) => {
                     file.consume(frame.len.as_usize());
-                    file.is_drained() || file.needs_fill()
+                    file.is_drained()
                 },
             };
             if drained {
-                let remove = match item {
-                    BodyItem::Chunk(_) => true,
-                    BodyItem::File(file) => file.is_drained(),
-                };
-                if remove {
-                    self.body.pop_front();
-                }
+                self.body.pop_front();
             }
         }
     }
@@ -469,7 +463,7 @@ impl HeaderCursor {
     }
 }
 
-pub(super) fn poll_slices<W: AsyncWrite + Unpin>(
+fn poll_slices<W: AsyncWrite + Unpin>(
     writer: &mut W,
     cx: &mut Context<'_>,
     slices: &mut [IoSlice<'_>],

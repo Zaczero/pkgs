@@ -11,14 +11,15 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyTuple};
 
-use crate::bridge::HttpOutboundEvent;
+use crate::bridge::{CompleteResponse, HttpOutboundEvent};
+use crate::config::ConfiguredResponseHeader;
 use crate::http::header::{
     ApplicationResponseField, ResponseConnectionDirective, application_response_field,
     header_contains_token, lowercase_header_name_is_valid, protocol_token_is_valid,
     split_commas_bytes,
 };
 use crate::http::header_value::header_value_is_valid;
-use crate::http::types::{FinalResponseStatus, RequestHeaderNameRef, status_code};
+use crate::http::types::{FinalResponseStatus, status_code};
 use crate::runtime::RequestContext;
 
 const MAX_ENTRIES: usize = 16 * 1024;
@@ -37,6 +38,8 @@ const ACCEPT_ENCODING: &[&[u8]] = &[
     b"br",
     b"zstd",
     b"",
+    b"deflate, gzip, br, zstd",
+    b"gzip, compress, deflate, br",
 ];
 const ABSENT: u16 = 1 << ACCEPT_ENCODING.len();
 const MAX_ENCODING_CHOICES: usize = ACCEPT_ENCODING.len() + 1;
@@ -80,7 +83,7 @@ pub(crate) struct Table(HashMap<Box<[u8]>, Vec<Response>>);
 
 pub(crate) struct Response {
     encodings: u16,
-    headers: Box<[(Bytes, Bytes)]>,
+    headers: Box<[ConfiguredResponseHeader]>,
     body: Bytes,
 }
 
@@ -129,7 +132,8 @@ impl StaticResponses {
             if fields.len() > MAX_FIELDS {
                 return Err(PyValueError::new_err("too many static response fields"));
             }
-            let mut size = body.as_bytes().len().saturating_add(path.len());
+            let body_len = body.as_bytes().len();
+            let mut size = body_len.saturating_add(path.len());
             let mut headers = Vec::with_capacity(fields.len());
             let mut has_length = false;
             for field in fields.iter() {
@@ -147,7 +151,12 @@ impl StaticResponses {
                     return Err(PyValueError::new_err("invalid static response header"));
                 }
                 if name == b"content-length" {
-                    if has_length || value != body.as_bytes().len().to_string().as_bytes() {
+                    if has_length
+                        || value
+                            != body_len
+                                .format_into(&mut core::fmt::NumBuffer::new())
+                                .as_bytes()
+                    {
                         return Err(PyValueError::new_err("invalid static content-length"));
                     }
                     has_length = true;
@@ -159,7 +168,10 @@ impl StaticResponses {
                 // Only reuse the spelling: the same fields feed both transports.
                 let name =
                     crate::hpack::static_name(name).unwrap_or_else(|| Bytes::copy_from_slice(name));
-                headers.push((name, Bytes::copy_from_slice(value)));
+                headers.push(ConfiguredResponseHeader::new(
+                    name,
+                    Bytes::copy_from_slice(value),
+                ));
             }
             let Some(left) = remaining.checked_sub(size) else {
                 break;
@@ -204,11 +216,7 @@ impl Table {
         // and conditions, need the application. Never treat a forwarded
         // mount prefix as harmless address metadata.
         for header in request.headers.iter() {
-            let name = match header.name() {
-                RequestHeaderNameRef::Known(name) => name.as_bytes(),
-                RequestHeaderNameRef::Other(name) => name.as_bytes(),
-            };
-            match name {
+            match header.name().as_bytes() {
                 b"host"
                 | b"user-agent"
                 | b"connection"
@@ -247,14 +255,15 @@ impl Response {
     fn validate_encoding(&self) -> PyResult<()> {
         let mut varies = false;
         let mut encoded = false;
-        for (name, value) in &self.headers {
-            match name.as_ref() {
+        for header in &self.headers {
+            let value = header.value();
+            match header.name() {
                 b"vary" => varies |= header_contains_token(value, b"accept-encoding"),
                 b"content-encoding" => {
                     if encoded
                         || self.encodings == UNSCOPED
                         || !protocol_token_is_valid(value)
-                        || value.as_ref() == b"*"
+                        || value == b"*"
                         || value.eq_ignore_ascii_case(b"identity")
                         // Absence permits any coding. Present profiles (which
                         // include the empty field) must explicitly offer it.
@@ -286,8 +295,8 @@ impl Response {
         let mut types = self
             .headers
             .iter()
-            .filter(|(name, _)| name.as_ref() == b"content-type");
-        let Some((_, media)) = types.next() else {
+            .filter(|header| header.name() == b"content-type");
+        let Some(media) = types.next().map(ConfiguredResponseHeader::value) else {
             return false;
         };
         if types.next().is_some() || media.contains(&b';') || accept.contains(&b'"') {
@@ -322,21 +331,16 @@ impl Response {
     }
 
     pub(crate) fn events(&self) -> [HttpOutboundEvent; 2] {
-        [
-            HttpOutboundEvent::Start {
-                status: FinalResponseStatus::new(status_code::OK).expect("200 is a final status"),
-                headers: self
-                    .headers
-                    .iter()
-                    .map(|(name, value)| (name.clone().into(), value.clone().into()))
-                    .collect(),
-                trailers: false,
-                directive: ResponseConnectionDirective::None,
-            },
-            HttpOutboundEvent::Body {
-                body: self.body.clone().into(),
-                more_body: false,
-            },
-        ]
+        CompleteResponse {
+            status: FinalResponseStatus::new(status_code::OK).expect("200 is a final status"),
+            headers: self
+                .headers
+                .iter()
+                .map(ConfiguredResponseHeader::to_field)
+                .collect(),
+            directive: ResponseConnectionDirective::None,
+            body: self.body.clone().into(),
+        }
+        .into_events()
     }
 }

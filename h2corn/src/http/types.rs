@@ -6,6 +6,7 @@
 pub(crate) mod status_code {
     use crate::http::types::HttpStatusCode;
 
+    pub(crate) const CONTINUE: HttpStatusCode = HttpStatusCode::constant(100);
     pub(crate) const SWITCHING_PROTOCOLS: HttpStatusCode = HttpStatusCode::constant(101);
     /// Deliberately outside `common_status_codes!`: 103 is never a final
     /// status and never an HTTP/1 response line, so it has no entry there.
@@ -63,12 +64,15 @@ use bytes::Bytes;
 pub(crate) use common_status_codes;
 use http::Method;
 use http::method::InvalidMethod;
+use pyo3::prelude::{Bound, PyAnyMethods as _};
 use pyo3::pybacked::PyBackedBytes;
+use pyo3::types::{PyBytes, PyBytesMethods as _};
 use smallvec::SmallVec;
 
+use crate::ascii::trim_ows;
 use crate::http::header::{
-    lowercase_header_name_is_valid, protocol_is_websocket, protocol_token_is_valid,
-    request_authority_is_valid, request_header_name_needs_lowercase, request_path_is_valid,
+    lowercase_header_name_is_valid, parse_authority_port_presence, protocol_is_websocket,
+    protocol_token_is_valid, request_header_name_needs_lowercase, request_path_is_valid,
     request_scheme_is_valid, trailer_field_name_is_forbidden,
 };
 use crate::http::header_meta::RequestHeaderMeta;
@@ -233,7 +237,7 @@ impl HttpStatusCode {
         self.0.get()
     }
 
-    pub(crate) const fn is_informational(self) -> bool {
+    const fn is_informational(self) -> bool {
         matches!(self.get(), 100..=199)
     }
 
@@ -308,7 +312,7 @@ impl fmt::Display for HttpStatusCode {
 pub(crate) struct BytesStr(Bytes);
 
 impl BytesStr {
-    pub(crate) const fn from_static_bytes(value: &'static [u8]) -> Self {
+    const fn from_static_bytes(value: &'static [u8]) -> Self {
         Self(Bytes::from_static(value))
     }
 
@@ -318,10 +322,6 @@ impl BytesStr {
 
     pub(crate) fn from_valid_scheme(value: Bytes) -> Option<Self> {
         request_scheme_is_valid(value.as_ref()).then_some(Self(value))
-    }
-
-    pub(crate) fn from_valid_authority(value: Bytes) -> Option<Self> {
-        request_authority_is_valid(value.as_ref()).then_some(Self(value))
     }
 
     pub(crate) fn from_valid_path(method: &Method, value: Bytes) -> Option<Self> {
@@ -403,8 +403,11 @@ impl TryFrom<Bytes> for BytesStr {
 pub(crate) struct RequestAuthority(BytesStr);
 
 impl RequestAuthority {
-    pub(crate) const fn new(value: BytesStr) -> Self {
-        Self(value)
+    #[cfg(test)]
+    pub(crate) fn from_static(value: &'static str) -> Self {
+        ParsedAuthority::parse(Bytes::from_static(value.as_bytes()))
+            .expect("test authority is valid")
+            .into_authority()
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -415,7 +418,7 @@ impl RequestAuthority {
         self.0.as_ref()
     }
 
-    pub(crate) const fn as_bytes_str(&self) -> &BytesStr {
+    const fn as_bytes_str(&self) -> &BytesStr {
         &self.0
     }
 
@@ -444,27 +447,33 @@ impl AsRef<str> for RequestAuthority {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ConnectAuthority(RequestAuthority);
 
-impl TryFrom<BytesStr> for ConnectAuthority {
-    type Error = BytesStr;
+/// Authority syntax admitted at ingress, with the port presence kept until
+/// request target selection decides whether a port is required.
+#[derive(Debug)]
+pub(crate) struct ParsedAuthority {
+    authority: RequestAuthority,
+    has_port: bool,
+}
 
-    fn try_from(value: BytesStr) -> Result<Self, Self::Error> {
-        let bytes = value.as_bytes();
-        let has_port = bytes.strip_prefix(b"[").map_or_else(
-            || bytes.contains(&b':'),
-            |rest| {
-                rest.iter()
-                    .position(|byte| *byte == b']')
-                    .is_some_and(|close| {
-                        rest.get(close..)
-                            .is_some_and(|suffix| suffix.starts_with(b"]:"))
-                    })
-            },
-        );
-        if request_authority_is_valid(value.as_ref()) && has_port {
-            Ok(Self(RequestAuthority::new(value)))
-        } else {
-            Err(value)
-        }
+impl ParsedAuthority {
+    pub(crate) fn parse(bytes: Bytes) -> Option<Self> {
+        let has_port = parse_authority_port_presence(&bytes)?;
+        Some(Self {
+            authority: RequestAuthority(BytesStr(bytes)),
+            has_port,
+        })
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.authority.as_bytes()
+    }
+
+    pub(crate) fn into_authority(self) -> RequestAuthority {
+        self.authority
+    }
+
+    pub(crate) fn into_connect(self) -> Option<ConnectAuthority> {
+        self.has_port.then_some(ConnectAuthority(self.authority))
     }
 }
 
@@ -730,6 +739,15 @@ impl From<KnownRequestHeaderName> for RequestHeaderName {
 pub(crate) enum RequestHeaderNameRef<'a> {
     Known(KnownRequestHeaderName),
     Other(&'a str),
+}
+
+impl<'a> RequestHeaderNameRef<'a> {
+    pub(crate) const fn as_bytes(self) -> &'a [u8] {
+        match self {
+            Self::Known(name) => name.as_bytes(),
+            Self::Other(name) => name.as_bytes(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1011,16 +1029,44 @@ impl ResponseHeaderKind {
     }
 }
 
+// Borrowed fields must survive the emitting call, including when a response
+// waits for credit. Use the space already needed for a Bytes owner for short
+// copies; keep existing Rust and Python owners when no copy is needed.
+const INLINE_HEADER_CAPACITY: usize = size_of::<Bytes>();
+
+#[derive(Debug)]
+struct InlineHeaderBytes {
+    bytes: [u8; INLINE_HEADER_CAPACITY],
+    len: u8,
+}
+
+impl InlineHeaderBytes {
+    fn copy_from_slice(value: &[u8]) -> Option<Self> {
+        let mut bytes = [0; INLINE_HEADER_CAPACITY];
+        bytes.get_mut(..value.len())?.copy_from_slice(value);
+        Some(Self {
+            bytes,
+            len: value.len() as u8,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.bytes.split_at(usize::from(self.len)).0
+    }
+}
+
 macro_rules! response_header_bytes {
     ($($kind:ident),+ $(,)?) => {
         #[derive(Debug)]
         enum HeaderBytes {
+            Inline(InlineHeaderBytes, ResponseHeaderKind),
             $(${concat(Rust, $kind)}(Bytes), ${concat(Python, $kind)}(PyBackedBytes),)+
         }
 
         impl HeaderBytes {
             pub(crate) fn as_slice(&self) -> &[u8] {
                 match self {
+                    Self::Inline(bytes, _) => bytes.as_slice(),
                     $(
                         Self::${concat(Rust, $kind)}(bytes) => bytes.as_ref(),
                         Self::${concat(Python, $kind)}(bytes) => bytes.as_ref(),
@@ -1042,6 +1088,7 @@ macro_rules! response_header_bytes {
 
             const fn response_name_kind(&self) -> ResponseHeaderKind {
                 match self {
+                    Self::Inline(_, kind) => *kind,
                     $(
                         Self::${concat(Rust, $kind)}(_) | Self::${concat(Python, $kind)}(_) => {
                             ResponseHeaderKind::$kind
@@ -1071,21 +1118,51 @@ impl AsRef<[u8]> for HeaderBytes {
 pub(crate) struct ResponseHeaderName(HeaderBytes);
 
 impl ResponseHeaderName {
-    pub(crate) fn from_python(value: PyBackedBytes) -> Option<Self> {
-        let needs_lowercase = request_header_name_needs_lowercase(value.as_ref())?;
-        if !needs_lowercase {
-            let kind = ResponseHeaderKind::from_bytes(value.as_ref());
-            return Some(Self(HeaderBytes::response_name_python(value, kind)));
+    pub(crate) const CONTENT_LENGTH: Self = Self::builtin(b"content-length");
+    pub(crate) const DATE: Self = Self::builtin(b"date");
+    pub(crate) const SERVER: Self = Self::builtin(b"server");
+
+    const fn builtin(name: &'static [u8]) -> Self {
+        let kind = ResponseHeaderKind::from_bytes(name);
+        assert!(!matches!(kind, ResponseHeaderKind::Other));
+        Self::from_configured(Bytes::from_static(name), kind)
+    }
+
+    pub(crate) fn from_python(value: &Bound<'_, PyBytes>) -> Option<Self> {
+        let bytes = value.as_bytes();
+        let needs_lowercase = request_header_name_needs_lowercase(bytes)?;
+        // A short name fits in the owner itself. Don't carry an extra Python
+        // reference to the writer thread or change a subclass's lifetime.
+        if needs_lowercase
+            || (bytes.len() <= INLINE_HEADER_CAPACITY && value.is_exact_instance_of::<PyBytes>())
+        {
+            return Some(Self::copy_validated(bytes, needs_lowercase));
         }
-        let normalized = Bytes::from(
-            value
-                .as_ref()
-                .iter()
-                .map(u8::to_ascii_lowercase)
-                .collect::<Vec<_>>(),
-        );
+        let kind = ResponseHeaderKind::from_bytes(bytes);
+        let owner = PyBackedBytes::from(value.to_owned());
+        Some(Self(HeaderBytes::response_name_python(owner, kind)))
+    }
+
+    pub(crate) fn from_bytes(value: &[u8]) -> Option<Self> {
+        let needs_lowercase = request_header_name_needs_lowercase(value)?;
+        Some(Self::copy_validated(value, needs_lowercase))
+    }
+
+    fn copy_validated(value: &[u8], needs_lowercase: bool) -> Self {
+        if let Some(mut name) = InlineHeaderBytes::copy_from_slice(value) {
+            if needs_lowercase {
+                name.bytes.make_ascii_lowercase();
+            }
+            let kind = ResponseHeaderKind::from_bytes(name.as_slice());
+            return Self(HeaderBytes::Inline(name, kind));
+        }
+        let normalized = if needs_lowercase {
+            Bytes::from(value.to_ascii_lowercase())
+        } else {
+            Bytes::copy_from_slice(value)
+        };
         let kind = ResponseHeaderKind::from_bytes(normalized.as_ref());
-        Some(Self(HeaderBytes::response_name_rust(normalized, kind)))
+        Self(HeaderBytes::response_name_rust(normalized, kind))
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
@@ -1125,17 +1202,36 @@ pub(crate) enum ResponseHeaderValue {
 }
 
 impl ResponseHeaderValue {
+    /// Admit an ASGI value before its use in framing or on either wire format.
     pub(crate) fn from_python(value: PyBackedBytes) -> Option<Self> {
-        (header_value_is_valid(value.as_ref())
-            && !value
-                .as_ref()
-                .first()
-                .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
-            && !value
-                .as_ref()
+        let bytes = value.as_ref();
+        if !header_value_is_valid(bytes) {
+            return None;
+        }
+        if bytes
+            .first()
+            .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
+            || bytes
                 .last()
-                .is_some_and(|byte| matches!(*byte, b' ' | b'\t')))
-        .then_some(Self::Python(value))
+                .is_some_and(|byte| matches!(*byte, b' ' | b'\t'))
+        {
+            return Some(Self::from_padded(bytes));
+        }
+        Some(Self::Python(value))
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if !header_value_is_valid(bytes) {
+            return None;
+        }
+        Some(Self::Rust(Bytes::copy_from_slice(trim_ows(bytes))))
+    }
+
+    #[cold]
+    fn from_padded(bytes: &[u8]) -> Self {
+        // RFC 9110 §5.5 excludes OWS from the value, and RFC 9113 §8.2.1
+        // forbids it at the edges on the wire. The whole input is already valid.
+        Self::Rust(Bytes::copy_from_slice(trim_ows(bytes)))
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
@@ -1261,14 +1357,11 @@ impl AsRef<str> for Protocol {
 }
 
 fn slice_range(owner: &[u8], slice: &[u8]) -> Option<(u32, u32)> {
-    let owner_start = owner.as_ptr().addr();
-    let slice_start = slice.as_ptr().addr();
-    let start = slice_start.checked_sub(owner_start)?;
-    let end = start.checked_add(slice.len())?;
-    if end > owner.len() {
-        return None;
-    }
-    Some((u32::try_from(start).ok()?, u32::try_from(end).ok()?))
+    let range = owner.subslice_range(slice)?;
+    Some((
+        u32::try_from(range.start).ok()?,
+        u32::try_from(range.end).ok()?,
+    ))
 }
 
 pub(crate) fn parse_request_method(value: &[u8]) -> Result<Method, InvalidMethod> {
@@ -1316,12 +1409,45 @@ mod tests {
     use pyo3::types::PyBytes;
 
     use super::{
-        BytesStr, ConnectAuthority, H1_HEADER_INLINE_CAPACITY, H1RequestHeaders, HttpStatusCode,
-        HttpVersion, KnownRequestHeaderName, Protocol, RequestAuthority, RequestHead,
+        BytesStr, H1_HEADER_INLINE_CAPACITY, H1RequestHeaders, HttpStatusCode, HttpVersion,
+        KnownRequestHeaderName, ParsedAuthority, Protocol, RequestAuthority, RequestHead,
         RequestHeaderNameRef, RequestHeaders, RequestTarget, ResponseTrailers,
         parse_request_method,
     };
     use crate::http::header_meta::RequestHeaderMeta;
+
+    #[test]
+    fn inline_storage_fits_existing_response_fields() {
+        // A name already needs a tag word for the different header kinds.
+        assert_eq!(
+            size_of::<super::ResponseHeaderName>(),
+            size_of::<(Bytes, u8)>()
+        );
+    }
+
+    #[test]
+    fn borrowed_response_fields_own_normalized_bytes() {
+        use super::{
+            HeaderBytes, INLINE_HEADER_CAPACITY, ResponseHeaderKind, ResponseHeaderName,
+            ResponseHeaderValue,
+        };
+
+        let name = ResponseHeaderName::from_bytes(b"Content-Length").unwrap();
+        assert_eq!(name.as_bytes(), b"content-length");
+        assert_eq!(name.kind(), ResponseHeaderKind::ContentLength);
+        assert!(matches!(name.0, HeaderBytes::Inline(..)));
+        let value = ResponseHeaderValue::from_bytes(b" \t123\t").unwrap();
+        assert_eq!(value.as_bytes(), b"123");
+        assert!(ResponseHeaderName::from_bytes(b"bad name").is_none());
+        assert!(ResponseHeaderValue::from_bytes(b"\r123").is_none());
+
+        for len in [INLINE_HEADER_CAPACITY, INLINE_HEADER_CAPACITY + 1] {
+            let name = ResponseHeaderName::from_bytes(&vec![b'X'; len]).unwrap();
+            let value = ResponseHeaderValue::from_bytes(&vec![0xFF; len]).unwrap();
+            assert_eq!(name.as_bytes(), vec![b'x'; len]);
+            assert_eq!(value.as_bytes(), vec![0xFF; len]);
+        }
+    }
 
     #[rstest::rstest]
     #[case::get_as_slice(b"GET".as_slice())]
@@ -1371,10 +1497,8 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             for &(name, expected) in &classifications {
-                let name = super::ResponseHeaderName::from_python(
-                    pyo3::pybacked::PyBackedBytes::from(PyBytes::new(py, name)),
-                )
-                .expect("test header is valid");
+                let name = super::ResponseHeaderName::from_python(&PyBytes::new(py, name))
+                    .expect("test header is valid");
                 assert_eq!(name.kind(), expected);
             }
         });
@@ -1402,7 +1526,8 @@ mod tests {
 
     #[test]
     fn connect_request_target_without_path_uses_authority_for_logging() {
-        let authority = ConnectAuthority::try_from(BytesStr::from_static("example.com:443"))
+        let authority = ParsedAuthority::parse(Bytes::from_static(b"example.com:443"))
+            .and_then(ParsedAuthority::into_connect)
             .expect("test tunnel authority has a port");
         let target = RequestTarget::connect(authority);
 
@@ -1415,15 +1540,26 @@ mod tests {
 
     #[test]
     fn connect_authority_requires_a_port_after_generic_validation() {
-        drop(ConnectAuthority::try_from(BytesStr::from_static("example.com")).unwrap_err());
-        drop(ConnectAuthority::try_from(BytesStr::from_static("[::1]")).unwrap_err());
-        drop(ConnectAuthority::try_from(BytesStr::from_static("example.com:443")).unwrap());
+        for host in [b"example.com".as_slice(), b"[::1]"] {
+            assert!(
+                ParsedAuthority::parse(Bytes::from_static(host))
+                    .unwrap()
+                    .into_connect()
+                    .is_none()
+            );
+        }
+        assert!(
+            ParsedAuthority::parse(Bytes::from_static(b"example.com:443"))
+                .unwrap()
+                .into_connect()
+                .is_some()
+        );
     }
 
     #[test]
     fn extended_connect_request_target_preserves_optional_fields() {
         let target = RequestTarget::extended_connect(
-            RequestAuthority::new(BytesStr::from_static("example.com:443")),
+            RequestAuthority::from_static("example.com:443"),
             Protocol::from("websocket"),
             BytesStr::from_static("https"),
             BytesStr::from_static("/chat?room=blue"),
@@ -1445,7 +1581,7 @@ mod tests {
             http_version: HttpVersion::Http2,
             method: Method::CONNECT,
             target: RequestTarget::extended_connect(
-                RequestAuthority::new(BytesStr::from_static("example.com:443")),
+                RequestAuthority::from_static("example.com:443"),
                 Protocol::from("websocket"),
                 BytesStr::from_static("https"),
                 BytesStr::from_static("/chat"),
@@ -1465,6 +1601,16 @@ mod tests {
     }
 
     #[test]
+    fn header_offsets_preserve_empty_values_and_reject_partial_overlap() {
+        let bytes = b"_xyxy_";
+        let head = &bytes[1..5];
+        assert_eq!(super::slice_range(head, &bytes[3..5]), Some((2, 4)));
+        assert_eq!(super::slice_range(head, &bytes[5..5]), Some((4, 4)));
+        assert_eq!(super::slice_range(head, &bytes[..2]), None);
+        assert_eq!(super::slice_range(head, &bytes[4..]), None);
+    }
+
+    #[test]
     fn h1_header_arena_preserves_known_unknown_duplicate_and_value_bytes() {
         let head = Bytes::from_static(
             b"Host: example.com\r\nX-Demo: first\r\nx-demo: second\r\nUser-Agent: benchmark\r\n",
@@ -1472,7 +1618,7 @@ mod tests {
         let mut headers = H1RequestHeaders::new(head.clone());
         let mut lines = head.as_ref().split(|byte| *byte == b'\n');
         for line in lines.by_ref().take(4) {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let line = line.trim_suffix(b"\r");
             let colon = line.iter().position(|byte| *byte == b':').unwrap();
             headers
                 .push(&line[..colon], line[colon + 1..].trim_ascii())
@@ -1548,7 +1694,7 @@ mod tests {
         let head = Bytes::from(raw);
         let mut headers = H1RequestHeaders::new(head.clone());
         for line in head.as_ref().split(|byte| *byte == b'\n').take(count) {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let line = line.trim_suffix(b"\r");
             let (name, value) = line.split_once(|byte| *byte == b':').unwrap();
             headers.push(name, value.trim_ascii()).unwrap();
         }
@@ -1567,7 +1713,7 @@ mod tests {
         let head = Bytes::from(raw);
         let mut headers = H1RequestHeaders::new(head.clone());
         for line in head.as_ref().split(|byte| *byte == b'\n').take(count) {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let line = line.trim_suffix(b"\r");
             let colon = line.iter().position(|byte| *byte == b':').unwrap();
             headers
                 .push(&line[..colon], line[colon + 1..].trim_ascii())

@@ -6,6 +6,9 @@
 //! enum is boxed once at the queue boundary, keeping the record pointer-sized
 //! without a fat pointer or duplicated monomorphized builder code.
 
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
+
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use tokio::sync::mpsc;
@@ -15,10 +18,30 @@ use crate::bridge::{
     WebSocketOutboundEvent, WebSocketSendState,
 };
 use crate::http::app::{HttpRequestBody, HttpSendState};
-use crate::http::scope::{build_http_scope, build_websocket_scope};
-use crate::pyloop::Shard;
+use crate::http::scope::{ScopeRequest, build_websocket_scope};
+use crate::pyloop::{RequestSlot, Shard};
 use crate::runtime::RequestContext;
 use crate::websocket::RequestedSubprotocols;
+
+/// The scope may outlive its request. It must not pin the admission permit,
+/// task, connection, or event loop after the application has returned.
+#[pyclass(frozen, immutable_type, name = "_DisableCancellation", freelist = 64)]
+pub(crate) struct DisableCancellation(pub(crate) Weak<RequestSlot>);
+
+#[pymethods]
+impl DisableCancellation {
+    fn __call__(&self) {
+        self.disable();
+    }
+}
+
+impl DisableCancellation {
+    pub(crate) fn disable(&self) {
+        if let Some(slot) = self.0.upgrade() {
+            slot.finish_on_disconnect.store(true, Ordering::Release);
+        }
+    }
+}
 
 pub(crate) struct BuiltAppCall<'py> {
     pub(crate) scope: Bound<'py, PyDict>,
@@ -27,9 +50,9 @@ pub(crate) struct BuiltAppCall<'py> {
 }
 
 pub(crate) struct HttpAppCall {
-    ctx: Box<RequestContext>,
-    body: HttpRequestBody,
-    send_state: HttpSendState,
+    pub(crate) ctx: Box<RequestContext>,
+    pub(crate) body: HttpRequestBody,
+    pub(crate) send_state: HttpSendState,
 }
 
 pub(crate) struct WebSocketAppCall {
@@ -102,33 +125,67 @@ impl AppCallArgs {
         py: Python<'py>,
         shard: &Shard,
         state: Option<Bound<'py, PyDict>>,
+        slot: &Arc<RequestSlot>,
     ) -> PyResult<BuiltAppCall<'py>> {
         match self {
-            Self::Http(call) => call.build(py, shard, state),
+            Self::Http(call) => {
+                let scope = ScopeRequest::resolve(&call.ctx).build_http(
+                    py,
+                    state,
+                    DisableCancellation(Arc::downgrade(slot)),
+                )?;
+                call.build(py, shard, scope, slot)
+            },
             Self::WebSocket(call) => call.build(py, shard, state),
         }
     }
 }
 
 impl HttpAppCall {
-    fn build<'py>(
+    /// Share the ordinary request reader and sender. The provider chooses
+    /// which fields to keep, not a second set of body or cancellation rules.
+    pub(crate) fn start_provider_task<'py>(
         self,
         py: Python<'py>,
         shard: &Shard,
-        state: Option<Bound<'py, PyDict>>,
+        slot: &Arc<RequestSlot>,
+        start: &Py<PyAny>,
+        data: Py<PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let disable = Bound::new(py, DisableCancellation(Arc::downgrade(slot)))?;
+        let (receive, send) = self.callbacks(py, shard, slot)?;
+        start.bind(py).call1((data, receive, send, disable))
+    }
+
+    pub(crate) fn build<'py>(
+        self,
+        py: Python<'py>,
+        shard: &Shard,
+        scope: Bound<'py, PyDict>,
+        slot: &Arc<RequestSlot>,
     ) -> PyResult<BuiltAppCall<'py>> {
-        if let HttpRequestBody::Stream { disconnect, .. } = &self.body {
-            // Connection/body ownership may need to cancel this app before it
-            // reaches receive(). Publish pump ownership before constructing
-            // Python objects so cancellation remains deterministically
-            // ordered behind eager-start side effects.
-            disconnect.mark_app_started();
-        }
-        let scope = build_http_scope(py, &self.ctx, state)?;
+        let (receive, send) = self.callbacks(py, shard, slot)?;
+        Ok(BuiltAppCall {
+            scope,
+            receive,
+            send,
+        })
+    }
+
+    fn callbacks<'py>(
+        self,
+        py: Python<'py>,
+        shard: &Shard,
+        slot: &Arc<RequestSlot>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        self.send_state
+            .bind_request(DisableCancellation(Arc::downgrade(slot)));
         let receive = match self.body {
-            HttpRequestBody::NoBody => PyHttpReceive::new_no_body(shard, self.send_state.clone()),
+            HttpRequestBody::NoBody => {
+                PyHttpReceive::new_buffered(shard, bytes::Bytes::new(), self.send_state.clone())
+            },
             HttpRequestBody::Single(body) => {
-                PyHttpReceive::new_single(shard, body, self.send_state.clone())
+                PyHttpReceive::new_buffered(shard, body, self.send_state.clone())
             },
             HttpRequestBody::Stream { rx, disconnect } => {
                 PyHttpReceive::new_stream(shard, rx, disconnect)
@@ -138,11 +195,7 @@ impl HttpAppCall {
         let send = Py::new(py, PyHttpSend::new(py, shard, self.send_state))?
             .into_bound(py)
             .into_any();
-        Ok(BuiltAppCall {
-            scope,
-            receive,
-            send,
-        })
+        Ok((receive, send))
     }
 }
 

@@ -60,18 +60,14 @@ impl<const N: usize> SegmentCursor<N> {
     }
 
     pub(super) fn push(&mut self, segment: Bytes) {
-        if segment.is_empty() {
-            return;
-        }
-
-        self.len = self
-            .len
-            .checked_add(segment.len())
-            .expect("buffered transport length fits usize");
-        self.segments.push_back(BufferSegment::Shared(segment));
+        self.push_segment(BufferSegment::Shared(segment));
     }
 
     pub(super) fn push_mutable(&mut self, segment: BytesMut) {
+        self.push_segment(BufferSegment::Mutable(segment));
+    }
+
+    fn push_segment(&mut self, segment: BufferSegment) {
         if segment.is_empty() {
             return;
         }
@@ -80,7 +76,7 @@ impl<const N: usize> SegmentCursor<N> {
             .len
             .checked_add(segment.len())
             .expect("buffered transport length fits usize");
-        self.segments.push_back(BufferSegment::Mutable(segment));
+        self.segments.push_back(segment);
     }
 
     pub(super) fn peek_prefix(&self, len: usize, out: &mut [u8]) {

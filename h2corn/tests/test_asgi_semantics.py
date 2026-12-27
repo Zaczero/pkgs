@@ -10,6 +10,7 @@ and concurrent streams resolved in one pump batch never trip CPython's
 import asyncio
 import contextvars
 import gc
+import sys
 import weakref
 
 import anyio
@@ -17,6 +18,7 @@ import pytest
 from h2corn import Config
 
 from tests._support import (
+    HANG_BOUND,
     gil_is_disabled,
     h2_request,
     http1_request,
@@ -48,10 +50,8 @@ async def _respond(send, body: bytes) -> None:
     await send({'type': 'http.response.body', 'body': body})
 
 
-async def _streaming_exchange(port: int, *, body_parts: list[bytes], pause: float):
-    """Send headers first, then body parts after ``pause`` — forcing the app's
-    receive() onto the suspended duck-future path.
-    """
+async def _streaming_exchange(port: int, body: bytes, ready: asyncio.Event):
+    """Keep the upload open until the app reaches the receive under test."""
     reader, writer, conn, authority = await open_h2_connection(port=port)
     try:
         stream_id = conn.get_next_available_stream_id()
@@ -66,24 +66,52 @@ async def _streaming_exchange(port: int, *, body_parts: list[bytes], pause: floa
         )
         writer.write(conn.data_to_send())
         await writer.drain()
-        await asyncio.sleep(pause)
-        for i, part in enumerate(body_parts):
-            conn.send_data(stream_id, part, end_stream=i == len(body_parts) - 1)
-            writer.write(conn.data_to_send())
-            await writer.drain()
-            await asyncio.sleep(pause)
+        await ready.wait()
+        conn.send_data(stream_id, body, end_stream=True)
+        writer.write(conn.data_to_send())
+        await writer.drain()
         return await read_h2_response(reader, writer, conn, stream_id)
     finally:
         writer.close()
         await writer.wait_closed()
 
 
+async def test_buffered_request_uses_the_loops_schedule() -> None:
+    order = []
+
+    async def respond(send):
+        task = asyncio.current_task()
+        assert task is not None
+        order.append(task.get_name())
+        await _respond(send, b'ok')
+        order.append('finished')
+
+    def app(scope, receive, send):
+        # A non-eager task would enqueue its first step behind this callback.
+        asyncio.get_running_loop().call_soon(order.append, 'callback')
+        return respond(send)
+
+    async with running_server(app, _config()) as server:
+        assert await h2_request(port=server_port(server)) == (200, b'ok')
+    loop = asyncio.get_running_loop()
+    if (
+        sys.version_info >= (3, 14)
+        and type(loop).create_task is asyncio.BaseEventLoop.create_task
+    ):
+        assert order == ['h2corn.request', 'finished', 'callback']
+    else:
+        assert order == ['callback', 'h2corn.request', 'finished']
+
+
 async def test_current_task_identity_and_name_across_suspension() -> None:
     seen: dict[str, object] = {}
+    ready = asyncio.Event()
 
     async def app(scope, receive, send):
         task_before = asyncio.current_task()
         assert task_before is not None
+        seen['initial_name'] = task_before.get_name()
+        ready.set()
         message = await receive()  # suspends: body arrives later
         seen['same'] = asyncio.current_task() is task_before
         seen['name'] = task_before.get_name()
@@ -93,22 +121,46 @@ async def test_current_task_identity_and_name_across_suspension() -> None:
     config = _config()
     async with running_server(app, config) as server:
         status, body, _ = await asyncio.wait_for(
-            _streaming_exchange(
-                server_port(server), body_parts=[b'payload'], pause=0.05
-            ),
+            _streaming_exchange(server_port(server), b'payload', ready),
             timeout=5,
         )
     assert status == 200 and body == b'ok'
     assert seen['same'] is True
-    assert seen['name'] == 'h2corn.request'
+    assert seen['initial_name'] == seen['name'] == 'h2corn.request'
     assert seen['body'] == b'payload'
+
+
+async def test_sync_asgi_contextvars_pass_to_own_task_only() -> None:
+    seen: list[str] = []
+
+    async def respond(send):
+        await asyncio.sleep(0)
+        await _respond(send, _VAR.get().encode())
+
+    def app(scope, receive, send):
+        seen.append(_VAR.get())
+        _VAR.set(scope['path'])
+        if scope['path'] == '/error':
+            raise ValueError('synchronous application failure')
+        return respond(send)
+
+    async with running_server(app, _config()) as server:
+        port = server_port(server)
+        assert await h2_request(port=port, path='/first') == (200, b'/first')
+        status, _ = await h2_request(port=port, path='/error')
+        assert status == 500
+        assert await h2_request(port=port, path='/last') == (200, b'/last')
+
+    assert seen == ['unset', 'unset', 'unset']
 
 
 async def test_contextvars_survive_duck_future_suspension() -> None:
     seen: dict[str, str] = {}
+    ready = asyncio.Event()
 
     async def app(scope, receive, send):
         _VAR.set('inside-request')
+        ready.set()
         await receive()
         seen['after_await'] = _VAR.get()
         await _respond(send, b'ok')
@@ -116,7 +168,7 @@ async def test_contextvars_survive_duck_future_suspension() -> None:
     config = _config()
     async with running_server(app, config) as server:
         status, _, _ = await asyncio.wait_for(
-            _streaming_exchange(server_port(server), body_parts=[b'x'], pause=0.05),
+            _streaming_exchange(server_port(server), b'x', ready),
             timeout=5,
         )
     assert status == 200
@@ -125,14 +177,14 @@ async def test_contextvars_survive_duck_future_suspension() -> None:
 
 async def test_wait_for_receive_timeout_does_not_lose_body() -> None:
     seen: dict[str, bytes] = {}
+    ready = asyncio.Event()
 
     async def app(scope, receive, send):
         # First receive() times out and cancels the duck future; the body
         # arriving afterwards must be observed by the next receive().
-        try:
+        with pytest.raises(TimeoutError):
             await asyncio.wait_for(receive(), timeout=0.05)
-        except TimeoutError:
-            pass
+        ready.set()
         message = await receive()
         seen['body'] = message.get('body', b'')
         await _respond(send, b'ok')
@@ -140,9 +192,7 @@ async def test_wait_for_receive_timeout_does_not_lose_body() -> None:
     config = _config()
     async with running_server(app, config) as server:
         status, _, _ = await asyncio.wait_for(
-            _streaming_exchange(
-                server_port(server), body_parts=[b'late-body'], pause=0.2
-            ),
+            _streaming_exchange(server_port(server), b'late-body', ready),
             timeout=5,
         )
     assert status == 200
@@ -322,8 +372,10 @@ async def test_pending_callback_cycle_is_released_by_shutdown() -> None:
 
 async def test_gather_with_receive_and_timer() -> None:
     seen: dict[str, object] = {}
+    ready = asyncio.Event()
 
     async def app(scope, receive, send):
+        ready.set()
         message, _ = await asyncio.gather(receive(), asyncio.sleep(0.01))
         seen['body'] = message.get('body', b'')
         await _respond(send, b'ok')
@@ -331,9 +383,7 @@ async def test_gather_with_receive_and_timer() -> None:
     config = _config()
     async with running_server(app, config) as server:
         status, _, _ = await asyncio.wait_for(
-            _streaming_exchange(
-                server_port(server), body_parts=[b'gathered'], pause=0.05
-            ),
+            _streaming_exchange(server_port(server), b'gathered', ready),
             timeout=5,
         )
     assert status == 200
@@ -342,6 +392,7 @@ async def test_gather_with_receive_and_timer() -> None:
 
 async def test_anyio_cancellation_scope_and_task_group() -> None:
     seen: dict[str, object] = {}
+    ready = asyncio.Event()
 
     async def app(scope, receive, send):
         with anyio.move_on_after(0.05) as scope_:
@@ -350,6 +401,7 @@ async def test_anyio_cancellation_scope_and_task_group() -> None:
         message = None
         async with anyio.create_task_group() as tg:
             tg.start_soon(anyio.sleep, 0.01)
+            ready.set()
             message = await receive()
         assert message is not None
         seen['body'] = message.get('body', b'')
@@ -358,9 +410,7 @@ async def test_anyio_cancellation_scope_and_task_group() -> None:
     config = _config()
     async with running_server(app, config) as server:
         status, _, _ = await asyncio.wait_for(
-            _streaming_exchange(
-                server_port(server), body_parts=[b'anyio-body'], pause=0.2
-            ),
+            _streaming_exchange(server_port(server), b'anyio-body', ready),
             timeout=5,
         )
     assert status == 200
@@ -372,8 +422,15 @@ async def test_concurrent_streams_resolve_without_reentrancy_errors() -> None:
     """Multiple suspended app tasks resolved in the same pump batch must not
     trip the `_enter_task` guard (would surface as 500s/RuntimeErrors).
     """
+    count = 8
+    waiting = 0
+    ready = asyncio.Event()
 
     async def app(scope, receive, send):
+        nonlocal waiting
+        waiting += 1
+        if waiting == count:
+            ready.set()
         message = await receive()
         await _respond(send, message.get('body', b''))
 
@@ -381,12 +438,8 @@ async def test_concurrent_streams_resolve_without_reentrancy_errors() -> None:
     async with running_server(app, config) as server:
         results = await asyncio.wait_for(
             asyncio.gather(*[
-                _streaming_exchange(
-                    server_port(server),
-                    body_parts=[f'req-{i}'.encode()],
-                    pause=0.05,
-                )
-                for i in range(8)
+                _streaming_exchange(server_port(server), f'req-{i}'.encode(), ready)
+                for i in range(count)
             ]),
             timeout=10,
         )
@@ -450,39 +503,71 @@ async def test_statuses_that_forbid_content_send_none(
     assert (h2_status, h2_body) == (status, b'')
 
 
-async def test_extension_mutation_is_request_local() -> None:
-    """An app may add its own key under `extensions`; it must not persist.
-
-    Two things are deliberately *not* covered, both shared rather than rebuilt
-    per request because nothing writes to them. `scope["asgi"]` is constant
-    protocol metadata, and rebuilding it measured 599 instructions/request. An
-    individual extension's parameter mapping is server-published capability
-    metadata; the write convention this test does guard targets the
-    `extensions` mapping itself.
-    """
-    requests = 0
-    params_seen = []
+async def test_http_scope_mutation_is_request_local() -> None:
+    """Streams get their own mutable scope data but share read-only parameters."""
+    scopes = []
+    resource = object()
 
     async def app(scope, receive, send):
-        nonlocal requests
-        assert scope['asgi']['version'] == '3.0'
-        params_seen.append(id(scope['extensions']['http.response.pathsend']))
-        if requests == 0:
+        if scope['type'] == 'lifespan':
+            await receive()
+            scope['state']['resource'] = resource
+            await send({'type': 'lifespan.startup.complete'})
+            await receive()
+            await send({'type': 'lifespan.shutdown.complete'})
+            return
+        if not scopes:
+            scope['asgi']['version'] = 'changed'
+            del scope['state']['resource']
+            scope['headers'].append((b'x-private', b'first'))
             scope['extensions']['application.private'] = {}
-        else:
-            assert 'application.private' not in scope['extensions']
-        requests += 1
+            scope['extensions']['h2corn._http.v1']['private'] = True
+        scopes.append(scope)
         await _respond(send, b'ok')
 
-    async with running_server(app, _config()) as server:
-        first = await h2_request(port=server_port(server))
-        second = await h2_request(port=server_port(server))
+    config = Config(bind='127.0.0.1:0', lifespan='on')
+    async with running_server(app, config) as server:
+        reader, writer, conn, authority = await open_h2_connection(
+            port=server_port(server)
+        )
+        try:
+            for extra in ([(b'te', b'trailers')], []):
+                stream_id = conn.get_next_available_stream_id()
+                headers = [
+                    (b':method', b'GET'),
+                    (b':scheme', b'http'),
+                    (b':authority', authority),
+                    (b':path', b'/'),
+                    *extra,
+                ]
+                conn.send_headers(stream_id, headers, end_stream=True)
+                writer.write(conn.data_to_send())
+                await writer.drain()
+                response = await read_h2_response(reader, writer, conn, stream_id)
+                assert response == (200, b'ok', [])
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
-    assert first == (200, b'ok')
-    assert second == (200, b'ok')
-    assert requests == 2
-    # One object across both requests: the saving this buys is the point.
-    assert params_seen[0] == params_seen[1]
+    first, second = scopes
+    assert first['asgi']['version'] == 'changed'
+    assert second['asgi']['version'] == '3.0'
+    assert second['state']['resource'] is resource
+    assert (b'x-private', b'first') in first['headers']
+    assert (b'x-private', b'first') not in second['headers']
+    one, two = first['extensions'], second['extensions']
+    assert 'application.private' not in two
+    assert 'http.response.trailers' in one
+    assert 'http.response.trailers' not in two
+    assert 'tls' not in one
+    assert 'tls' not in two
+    a, b = one['h2corn._http.v1'], two['h2corn._http.v1']
+    assert 'private' not in b
+    assert a['disable_cancellation'] is not b['disable_cancellation']
+    for name in ('http.response.pathsend', 'h2corn.http.bytespan'):
+        assert one[name] is two[name]
+        with pytest.raises(TypeError):
+            one[name]['private'] = True
 
 
 async def test_peer_disconnect_cancels_abandoned_application_task() -> None:
@@ -519,18 +604,98 @@ async def test_peer_disconnect_cancels_abandoned_application_task() -> None:
         await asyncio.wait_for(cancelled.wait(), timeout=5)
 
 
-async def test_app_exception_after_cancelled_receive_yields_500() -> None:
+@pytest.mark.parametrize('protocol', ['h1', 'h2', 'h2-reset', 'h1-buffered'])
+async def test_peer_disconnect_reaches_queued_receive_before_app_cancellation(
+    protocol: str,
+) -> None:
+    queued = asyncio.Event()
+    finished = asyncio.Event()
+    observed = []
+
     async def app(scope, receive, send):
+        if protocol == 'h1-buffered':
+            body = receive._take_buffered(0)
+            assert type(body) is bytes
+            assert body == b''
+            assert receive._take_buffered(0) is None
+        else:
+            assert await read_http_request_body(receive) == b'x'
+        first = receive()  # Keep this waiter alive, but await the second directly.
+        second = receive()
+        assert not first.done() and not second.done()
+        # The client is on the same loop: it cannot close the connection until
+        # this task suspends on the pending second receive.
+        queued.set()
         try:
+            observed.append(await second)
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            observed.append('cancelled')
+            raise
+        finally:
+            finished.set()
+
+    async with running_server(app, _config()) as server:
+        port = server_port(server)
+        async with asyncio.timeout(HANG_BOUND):
+            if protocol in ('h1', 'h1-buffered'):
+                _, writer = await asyncio.open_connection('127.0.0.1', port)
+                h2 = None
+            else:
+                _, writer, conn, authority = await open_h2_connection(port=port)
+                h2 = conn, authority
+            try:
+                if h2 is not None:
+                    conn, authority = h2
+                    # End the body on DATA, not HEADERS, to select streamed input.
+                    conn.send_headers(
+                        1,
+                        [
+                            (b':method', b'POST'),
+                            (b':scheme', b'http'),
+                            (b':authority', authority),
+                            (b':path', b'/'),
+                        ],
+                    )
+                    conn.send_data(1, b'x', end_stream=True)
+                    writer.write(conn.data_to_send())
+                elif protocol == 'h1-buffered':
+                    writer.write(b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                else:
+                    # Chunked input cannot use the buffered fixed-body path.
+                    writer.write(
+                        b'POST / HTTP/1.1\r\nHost: localhost\r\n'
+                        b'Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n'
+                    )
+                await writer.drain()
+                await queued.wait()
+                if protocol == 'h2-reset':
+                    assert h2 is not None
+                    conn, _ = h2
+                    conn.reset_stream(1)
+                    writer.write(conn.data_to_send())
+                    await writer.drain()
+                    await finished.wait()
+            finally:
+                writer.close()
+            await writer.wait_closed()
+            await finished.wait()
+        assert observed == [{'type': 'http.disconnect'}, 'cancelled']
+
+
+async def test_app_exception_after_cancelled_receive_yields_500() -> None:
+    ready = asyncio.Event()
+
+    async def app(scope, receive, send):
+        with pytest.raises(TimeoutError):
             await asyncio.wait_for(receive(), timeout=0.05)
-        except TimeoutError:
-            pass
+        ready.set()
         raise RuntimeError('boom after cancellation')
 
     config = _config()
     async with running_server(app, config) as server:
         status, _, _ = await asyncio.wait_for(
-            _streaming_exchange(server_port(server), body_parts=[b'x'], pause=0.2),
+            _streaming_exchange(server_port(server), b'x', ready),
             timeout=5,
         )
     assert status == 500
@@ -551,22 +716,24 @@ async def test_receive_after_body_eof_waits_for_a_real_disconnect(
     up front and so have no channel to wait on; both had to be given the
     request's terminal signal.
     """
-    second: dict[str, str] = {}
+    cancelled = []
 
     async def app(scope, receive, send):
-        if scope['type'] != 'http':
+        if scope['path'] == '/checkpoint':
+            await _respond(send, b'checkpoint')
             return
-        while True:
-            message = await receive()
-            if not message.get('more_body', False):
-                break
-        try:
-            event = await asyncio.wait_for(receive(), timeout=1.0)
-            second['type'] = event['type']
-        except TimeoutError:
-            second['type'] = 'pending'
-        await send({'type': 'http.response.start', 'status': 200, 'headers': []})
-        await send({'type': 'http.response.body', 'body': b''})
+        assert await read_http_request_body(receive) == body
+        pending = receive()
+        # Drive the same server and pump through another complete request
+        # while this peer stays connected and its response hasn't started.
+        assert await h2_request(port=server_port(server), path='/checkpoint') == (
+            200,
+            b'checkpoint',
+        )
+        # Only an unresolved receive can still be cancelled. Completion
+        # after the final send is checked separately on a live connection.
+        cancelled.append(pending.cancel())
+        await _respond(send, b'')
 
     async with running_server(app, _config()) as server:
         if protocol == 'h1':
@@ -584,10 +751,7 @@ async def test_receive_after_body_eof_waits_for_a_real_disconnect(
                 h2_request(port=server_port(server), body=body), timeout=10
             )
 
-    assert second['type'] == 'pending', (
-        'a receive() after body EOF reported '
-        f'{second["type"]} while the peer was still connected'
-    )
+    assert cancelled == [True], 'receive completed at body EOF before response'
 
 
 @pytest.mark.parametrize('protocol', ['h1', 'h2'])
@@ -765,3 +929,76 @@ async def test_receive_reports_disconnect_once_the_response_is_complete(
             finally:
                 writer.close()
                 await writer.wait_closed()
+
+
+@pytest.mark.parametrize('protocol', ['h1', 'h2'])
+@pytest.mark.parametrize('shutdown', [False, True])
+async def test_disable_disconnect_cancellation(protocol: str, shutdown: bool) -> None:
+    from h2corn import SendAfterCloseError
+
+    started = asyncio.Event()
+    disconnected = asyncio.Event()
+    finish = asyncio.Event()
+    outcome = []
+    controls = []
+
+    async def mounted(scope):
+        disable = scope['extensions']['h2corn._http.v1']['disable_cancellation']
+        controls.append(disable)
+        disable()
+        disable()
+
+    async def app(scope, receive, send):
+        await read_http_request_body(receive)
+        # A mount or middleware can use a separate task and a copy of the scope.
+        await asyncio.create_task(mounted(scope.copy()))
+        started.set()
+        try:
+            assert (await receive())['type'] == 'http.disconnect'
+            disconnected.set()
+            await finish.wait()
+            with pytest.raises(SendAfterCloseError):
+                await _respond(send, b'closed')
+            outcome.append('finished')
+        except asyncio.CancelledError:
+            outcome.append('cancelled')
+            raise
+
+    config = Config(bind='127.0.0.1:0', lifespan='off', timeout_graceful_shutdown=0.15)
+    async with asyncio.timeout(5), running_server(app, config) as server:
+        port = server_port(server)
+        conn = None
+        if protocol == 'h1':
+            _, writer = await asyncio.open_connection('127.0.0.1', port)
+            writer.write(b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n')
+        else:
+            _, writer, conn, authority = await open_h2_connection(port=port)
+            conn.send_headers(
+                1,
+                [
+                    (b':method', b'GET'),
+                    (b':scheme', b'http'),
+                    (b':authority', authority),
+                    (b':path', b'/'),
+                ],
+                end_stream=True,
+            )
+            writer.write(conn.data_to_send())
+        await writer.drain()
+        await started.wait()
+        if conn is not None:
+            conn.reset_stream(1, error_code=8)
+            writer.write(conn.data_to_send())
+            await writer.drain()
+        else:
+            writer.close()
+        await disconnected.wait()
+        await asyncio.sleep(0.025)
+        assert not outcome
+        if not shutdown:
+            finish.set()
+        writer.close()
+        await writer.wait_closed()
+    assert outcome == ['cancelled' if shutdown else 'finished']
+    # Keeping the capability must not retain admission or the server.
+    controls[0]()

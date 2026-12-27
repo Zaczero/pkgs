@@ -6,8 +6,8 @@ standard-library asyncio loop always, and uvloop when it is installed (the
 parametrized as ``[asyncio]`` / ``[uvloop]`` so both the in-process test
 server and the test client exercise both loops. This is the coverage that
 keeps the pump (settable ``_asyncio_future_blocking``, the eventfd
-``add_reader`` doorbell, direct ``Task`` construction, the ``_enter_task``
-guard) working on whichever loop a deployment picks.
+``add_reader`` doorbell and the loop's task factory) working on whichever
+loop a deployment picks.
 """
 
 import asyncio

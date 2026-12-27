@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufWriter};
 
 use crate::async_util::{CloseBudget, linger_close, write_all_vectored, write_with_idle_limit};
-use crate::config::ServerConfig;
+use crate::config::{ResponseHeaderConfig, ServerConfig};
 use crate::error::H2CornError;
 use crate::h1::http::{H1ResponseState, append_header_lines, write_empty_response};
 use crate::http::header::apply_default_response_headers;
@@ -63,7 +63,13 @@ where
     }
 
     async fn send_empty_response(&mut self, status: HttpStatusCode) -> Result<(), H2CornError> {
-        write_empty_response(&mut self.writer, &self.config, status, true).await
+        write_empty_response(
+            &mut self.writer,
+            &self.config.response_headers,
+            status,
+            true,
+        )
+        .await
     }
 
     async fn send_accept(
@@ -74,7 +80,7 @@ where
     ) -> Result<(), H2CornError> {
         write_websocket_accept(
             &mut self.writer,
-            &self.config,
+            &self.config.response_headers,
             &self.key,
             subprotocol,
             headers,
@@ -95,7 +101,7 @@ where
 
     async fn apply_response_action(&mut self, action: ResponseAction) -> Result<(), H2CornError> {
         self.response
-            .apply_response_action(&mut self.writer, &self.config, action)
+            .apply_response_action(&mut self.writer, &self.config.response_headers, action)
             .await
     }
 
@@ -287,7 +293,7 @@ where
 
 async fn write_websocket_accept<W>(
     writer: &mut BufWriter<W>,
-    config: &ServerConfig,
+    defaults: &ResponseHeaderConfig,
     key: &[u8; WEBSOCKET_KEY_LEN],
     subprotocol: Option<&str>,
     mut headers: ResponseHeaders,
@@ -304,7 +310,7 @@ where
     out.extend_from_slice(&websocket_accept(key));
     out.extend_from_slice(b"\r\n");
     append_ws_accept_headers(&mut headers, subprotocol, per_message_deflate);
-    apply_default_response_headers(&mut headers, config);
+    apply_default_response_headers(&mut headers, defaults);
     append_header_lines(&mut out, &headers);
     out.extend_from_slice(b"\r\n");
     writer.write_all(out.as_slice()).await?;
@@ -315,72 +321,14 @@ where
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
 
     use bytes::Bytes;
-    use tokio::io::{AsyncWrite, BufWriter};
+    use tokio::io::BufWriter;
 
     use super::write_websocket_frames_vectored;
+    use crate::async_util::write_all_vectored_tests::ThrottledWriter;
     use crate::bridge::PayloadBytes;
     use crate::websocket::session::EncodedWebSocketFrame;
-
-    #[derive(Default)]
-    struct PartialVectoredWriter {
-        bytes: Vec<u8>,
-        vectored_calls: usize,
-    }
-
-    impl AsyncWrite for PartialVectoredWriter {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            let written = buf.len().min(3);
-            self.bytes.extend_from_slice(&buf[..written]);
-            Poll::Ready(Ok(written))
-        }
-
-        fn poll_write_vectored(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            bufs: &[io::IoSlice<'_>],
-        ) -> Poll<io::Result<usize>> {
-            self.vectored_calls = self
-                .vectored_calls
-                .checked_add(1)
-                .expect("fixture call count fits usize");
-            let mut remaining = 3;
-            let mut written = 0_usize;
-            for buf in bufs {
-                let take = remaining.min(buf.len());
-                self.bytes.extend_from_slice(&buf[..take]);
-                written = written
-                    .checked_add(take)
-                    .expect("fixture write stays within its budget");
-                remaining = remaining
-                    .checked_sub(take)
-                    .expect("fixture write stays within its budget");
-                if remaining == 0 {
-                    break;
-                }
-            }
-            Poll::Ready(Ok(written))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn is_write_vectored(&self) -> bool {
-            true
-        }
-    }
 
     /// The read loop hands the codec a mutable segment that unmasks in place
     /// while preserving the rolling slab's remaining capacity for later reads.
@@ -463,14 +411,14 @@ mod tests {
         let frames = [
             EncodedWebSocketFrame::Contiguous(Bytes::from_static(b"\x89\x00")),
             EncodedWebSocketFrame::segmented(
-                crate::websocket::FrameOpcode::Binary,
+                crate::websocket::DataOpcode::Binary,
                 PayloadBytes::from(payload),
                 false,
             ),
         ];
         assert_eq!(frames[1].segments().1.unwrap().as_ptr(), payload_ptr);
 
-        let mut writer = BufWriter::new(PartialVectoredWriter::default());
+        let mut writer = BufWriter::new(ThrottledWriter::new(3));
         write_websocket_frames_vectored(&mut writer, &frames, None)
             .await
             .unwrap();

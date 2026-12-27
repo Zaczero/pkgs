@@ -169,8 +169,12 @@ impl<V> InlineStreamMap<V> {
         {
             return &mut self.first.as_mut().expect("inline stream matched").1;
         }
-        if self.first.is_none() && !self.others.contains_key(&id) {
-            return &mut self.first.insert((id, create())).1;
+        if self.first.is_none() {
+            // A vacant entry could grow the overflow table just to refill the inline slot.
+            return match self.others.get_mut(&id) {
+                Some(value) => value,
+                None => &mut self.first.insert((id, create())).1,
+            };
         }
         self.others.entry(id).or_insert_with(create)
     }
@@ -190,8 +194,8 @@ impl<V> InlineStreamMap<V> {
 
     #[inline]
     pub(super) fn remove(&mut self, id: StreamId) -> Option<V> {
-        if self.first.as_ref().is_some_and(|(first, _)| *first == id) {
-            return self.first.take().map(|(_, value)| value);
+        if let Some((_, value)) = self.first.take_if(|(first, _)| *first == id) {
+            return Some(value);
         }
         if self.others.is_empty() {
             return None;
@@ -272,6 +276,11 @@ mod tests {
         assert_eq!(map.insert(sid(1), 10), None);
         assert_eq!(map.insert(sid(3), 30), None);
         assert_eq!(map.len(), 2);
+
+        assert_eq!(map.remove(sid(5)), None);
+        assert_eq!(map.remove(sid(3)), Some(30));
+        assert_eq!(map.get(sid(1)), Some(&10));
+        assert_eq!(map.insert(sid(3), 30), None);
 
         // Removing the inline slot leaves sid(3) in `others`; updating or
         // get_or_insert_with on sid(3) must not create a duplicate in `first`.

@@ -101,7 +101,7 @@ pub(crate) struct AccessLogRequest {
 }
 
 impl AccessLogRequest {
-    pub(crate) fn from_request(request: &RequestHead) -> Self {
+    fn from_request(request: &RequestHead) -> Self {
         Self {
             method: request.method.clone(),
             path_and_query: request.log_target().clone(),
@@ -164,13 +164,12 @@ impl AccessLogBuf {
     }
 
     fn append(&mut self, value: &[u8]) {
-        if let Self::Spilled(spilled) = self {
-            spilled.extend_from_slice(value);
-            return;
-        }
-
-        let Self::Inline { bytes, len } = self else {
-            unreachable!();
+        let (bytes, len) = match self {
+            Self::Spilled(spilled) => {
+                spilled.extend_from_slice(value);
+                return;
+            },
+            Self::Inline { bytes, len } => (bytes, len),
         };
         let used = usize::from(*len);
         let end = used
@@ -245,6 +244,83 @@ fn write_escaped(out: &mut impl fmt::Write, value: &str) -> fmt::Result {
         rest = chars.as_str();
     }
     out.write_str(rest)
+}
+
+const REDACTED_QUERY_VALUE: &str = "REDACTED";
+
+/// Query parameter keys whose values are redacted in default access logs so
+/// credentials carried in URLs (for example WebSocket auth tokens or OAuth
+/// callback codes) do not leak to stderr or log shippers.
+fn is_sensitive_query_key(key: &str) -> bool {
+    const SENSITIVE_KEYS: &[&str] = &[
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "api_key",
+        "apikey",
+        "key",
+        "secret",
+        "password",
+        "passwd",
+        "auth",
+        "ticket",
+        "code",
+        "sig",
+        "signature",
+        "jwt",
+        "session",
+        "session_id",
+    ];
+    SENSITIVE_KEYS
+        .iter()
+        .any(|sensitive| key.eq_ignore_ascii_case(sensitive))
+}
+
+/// Stream a request target with sensitive query parameter values replaced by
+/// `REDACTED`, without allocating a temporary `String`. When no `?` is present
+/// (the common case), `write_part` is called once on the entire target.
+fn write_redacted_target<W: fmt::Write>(
+    out: &mut W,
+    target: &str,
+    mut write_part: impl FnMut(&mut W, &str) -> fmt::Result,
+) -> fmt::Result {
+    let Some((path, query_and_frag)) = target.split_once('?') else {
+        return write_part(out, target);
+    };
+    write_part(out, path)?;
+    out.write_char('?')?;
+    let (query, fragment) = match query_and_frag.split_once('#') {
+        Some((query, fragment)) => (query, Some(fragment)),
+        None => (query_and_frag, None),
+    };
+    for (index, pair) in query.split('&').enumerate() {
+        if index > 0 {
+            out.write_char('&')?;
+        }
+        if let Some((key, _value)) = pair.split_once('=')
+            && is_sensitive_query_key(key)
+        {
+            write_part(out, key)?;
+            out.write_char('=')?;
+            out.write_str(REDACTED_QUERY_VALUE)?;
+            continue;
+        }
+        write_part(out, pair)?;
+    }
+    if let Some(fragment) = fragment {
+        out.write_char('#')?;
+        write_part(out, fragment)?;
+    }
+    Ok(())
+}
+
+struct RedactedTarget<'a>(&'a str);
+
+impl fmt::Display for RedactedTarget<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_redacted_target(f, self.0, fmt::Formatter::write_str)
+    }
 }
 
 fn format_client_label(format: LogFormat, append: impl FnOnce(&mut String)) -> String {
@@ -344,6 +420,7 @@ impl<F: Fn() -> u64> Drop for HttpAccessLogState<F> {
     }
 }
 
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct WebSocketAccessLogState(Option<ActiveAccessLog>);
 
 impl WebSocketAccessLogState {
@@ -403,7 +480,7 @@ impl ResponseLogState {
         self.status = Some(status);
     }
 
-    pub(crate) const fn sent_body(&mut self, len: usize) {
+    const fn sent_body(&mut self, len: usize) {
         self.response_body_bytes = self.response_body_bytes.saturating_add(len as u64);
     }
 
@@ -573,13 +650,6 @@ pub(crate) fn emit_banner(addresses: Vec<String>, format: LogFormat, http1: bool
         }
     }
 
-    if http1 {
-        drop(writeln!(
-            stderr,
-            "HTTP/1 compatibility is enabled; disable with http1=False (--no-http1)",
-        ));
-    }
-
     drop(writeln!(stderr));
 }
 
@@ -587,7 +657,7 @@ fn write_listen_target_line(stderr: &mut impl Write, prefix: &str, bind: &str) {
     drop(writeln!(stderr, "{prefix}{}", bind.bold()));
 }
 
-pub(crate) fn emit_http_access_log(entry: &HttpAccessLogEntry<'_>) {
+fn emit_http_access_log(entry: &HttpAccessLogEntry<'_>) {
     emit_access_log(
         entry.format,
         entry.client_label,
@@ -603,7 +673,7 @@ pub(crate) fn emit_http_access_log(entry: &HttpAccessLogEntry<'_>) {
     );
 }
 
-pub(crate) fn emit_websocket_access_log(entry: &WebSocketAccessLogEntry<'_>) {
+fn emit_websocket_access_log(entry: &WebSocketAccessLogEntry<'_>) {
     emit_access_log(
         entry.format,
         entry.client_label,
@@ -639,7 +709,7 @@ fn emit_access_log(
         event.emit_json(|f| {
             f.str("client", client_label);
             f.str("method", request.method.as_str());
-            f.str("target", request.path_and_query.as_str());
+            f.text("target", RedactedTarget(request.path_and_query.as_str()));
             f.str("protocol", request.http_version.log_label());
             f.num(code_field, code);
             f.num(
@@ -795,7 +865,7 @@ fn write_request_summary_to(
             out.write_str("WEBSOCKET ")?;
         },
     }
-    write_escaped(out, request.path_and_query.as_str())?;
+    write_redacted_target(out, request.path_and_query.as_str(), write_escaped)?;
     out.write_char(' ')?;
     out.write_str(request.http_version.log_label())?;
     out.write_char('"')
@@ -1016,13 +1086,14 @@ mod tests {
     use pyo3::Python;
 
     use super::{
-        AccessLogBuf, AccessLogRequest, ActiveAccessLog, RequestSummaryKind, append_client_label,
-        append_connection_client_label, write_bytes_to, write_duration_to, write_escaped,
-        write_io_summary_to, write_request_summary_to,
+        AccessLogBuf, AccessLogRequest, AccessLogWriter, ActiveAccessLog, Event, RedactedTarget,
+        RequestSummaryKind, append_client_label, append_connection_client_label, write_bytes_to,
+        write_duration_to, write_escaped, write_io_summary_to, write_redacted_target,
+        write_request_summary_to,
     };
-    use crate::config::{ForwardedFields, ProxyConfig, ServerConfig};
+    use crate::config::{ForwardedFields, LogFormat, ProxyConfig, ServerConfig};
     use crate::http::header_meta::RequestHeaderMeta;
-    use crate::http::scope::resolve_scope_view_for_asgi;
+    use crate::http::scope::{default_client, resolve_scope_view_for_asgi};
     use crate::http::types::{
         BytesStr, H1RequestHeaders, HttpVersion, RequestHead, RequestHeaders, RequestTarget,
     };
@@ -1071,7 +1142,7 @@ mod tests {
     #[case::vec_b_x_to_vec_129(vec![b"x".to_vec(); 129])]
     #[case::vec_vec_b_x_127_vec_b_y_vec_b_z(vec![vec![b'x'; 127], vec![b'y'], vec![b'z']])]
     #[case::vec_vec_b_q_128_b_suffix_to_vec(vec![vec![b'q'; 128], b"suffix".to_vec()])]
-    #[case::vec_b_get_to_vec_b_a_b_c_to_vec_b_http_1_1_to_ve_ccfd898c(vec![
+    #[case::backslash_and_quote_in_path(vec![
         b"GET ".to_vec(),
         b"/a\\b\"c".to_vec(),
         b" HTTP/1.1".to_vec(),
@@ -1265,8 +1336,11 @@ mod tests {
                     &connection.config,
                     &connection.info,
                 );
-                assert_eq!(resolved.client_overridden, overridden);
-                let (host, port) = resolved.view.client.expect("peer client");
+                assert_eq!(resolved.client_override.is_some(), overridden);
+                let (host, port) = resolved
+                    .client_override
+                    .or_else(|| default_client(&connection.info))
+                    .expect("peer client");
                 host.with_text(|host| assert_eq!(host, expected));
                 assert_eq!(port, expected_port);
                 let log = ActiveAccessLog::new(&context);
@@ -1434,5 +1508,96 @@ mod tests {
             format_request_summary(&request, RequestSummaryKind::WebSocket),
             "\"WEBSOCKET /ws HTTP/2\""
         );
+    }
+
+    #[test]
+    fn request_summary_redacts_sensitive_query_parameters() {
+        let request = AccessLogRequest {
+            method: Method::GET,
+            path_and_query: BytesStr::from("/api/v1/message/ws?token=eyJhbGciOi...&room=1"),
+            http_version: HttpVersion::Http1_1,
+        };
+
+        assert_eq!(
+            format_request_summary(&request, RequestSummaryKind::Http),
+            "\"GET /api/v1/message/ws?token=REDACTED&room=1 HTTP/1.1\""
+        );
+        assert_eq!(
+            format_request_summary(&request, RequestSummaryKind::WebSocket),
+            "\"WEBSOCKET /api/v1/message/ws?token=REDACTED&room=1 HTTP/1.1\""
+        );
+    }
+
+    #[test]
+    fn query_redaction_preserves_non_sensitive_and_no_query_targets() {
+        let mut buf = AccessLogBuf::new();
+        write_redacted_target(
+            &mut AccessLogWriter(&mut buf),
+            "/static/app.js",
+            write_escaped,
+        )
+        .expect("inline access log buffer accepts short target");
+        assert!(
+            matches!(buf, AccessLogBuf::Inline { .. }),
+            "no-query target must stay on the zero-allocation inline path"
+        );
+        assert_eq!(buf.as_slice(), b"/static/app.js");
+
+        let request = AccessLogRequest {
+            method: Method::GET,
+            path_and_query: BytesStr::from("/items?page=2&sort=asc"),
+            http_version: HttpVersion::Http2,
+        };
+        assert_eq!(
+            format_request_summary(&request, RequestSummaryKind::Http),
+            "\"GET /items?page=2&sort=asc HTTP/2\""
+        );
+    }
+
+    #[test]
+    fn query_redaction_matches_all_sensitive_keys_case_insensitively() {
+        for key in [
+            "token",
+            "TOKEN",
+            "access_token",
+            "Refresh_Token",
+            "id_token",
+            "api_key",
+            "ApiKey",
+            "key",
+            "secret",
+            "password",
+            "passwd",
+            "auth",
+            "ticket",
+            "code",
+            "sig",
+            "signature",
+            "jwt",
+            "session",
+            "session_id",
+        ] {
+            let target = format!("/cb?{key}=supersecret&page=3");
+            let redacted = RedactedTarget(&target).to_string();
+            assert_eq!(redacted, format!("/cb?{key}=REDACTED&page=3"));
+        }
+        // Fragments and flag-only keys without `=` are preserved cleanly.
+        assert_eq!(
+            RedactedTarget("/ws?token=abc&flag#frag").to_string(),
+            "/ws?token=REDACTED&flag#frag"
+        );
+    }
+
+    #[test]
+    fn json_access_log_redacts_sensitive_query_parameters() {
+        let line = Event::Request.encode(LogFormat::Json, format_args!(""), |fields| {
+            fields.text("target", RedactedTarget("/ws?token=secret123&room=7"));
+        });
+        let text = str::from_utf8(line.as_slice()).expect("valid utf-8 json");
+        assert!(
+            text.contains("\"target\":\"/ws?token=REDACTED&room=7\""),
+            "{text}"
+        );
+        assert!(!text.contains("secret123"), "{text}");
     }
 }

@@ -4,10 +4,11 @@ from typing import Literal, Never, Self, final
 from h2corn._config import Config
 from h2corn._lifespan import PreparedApplication
 from h2corn._server import TlsMaterial
-from h2corn.types import StaticResponseEntry
+from h2corn.types import State, StaticResponseEntry
 
 __all__ = [
     'SendAfterCloseError',
+    '_FastHttpHandler',
     '_PreparedConfig',
     '_StaticResponses',
     'duration_fits_monotonic_clock',
@@ -27,6 +28,18 @@ class _StaticResponses:
     accept_encoding: tuple[bytes, ...]
     accept_encoding_absent: Literal[True]
     def __new__(cls, entries: Iterable[StaticResponseEntry]) -> Self: ...
+
+@final
+class _FastHttpHandler:
+    dispatch_key: str
+    def __new__(
+        cls,
+        capsule: object,
+        context: object,
+        task: object,
+        asgi_task: object,
+        state: State,
+    ) -> Self: ...
 
 @final
 class _PreparedConfig:

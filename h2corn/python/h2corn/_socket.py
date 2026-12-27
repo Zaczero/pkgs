@@ -19,6 +19,7 @@ from h2corn._config import (
     format_tcp_bind,
     parse_bind_spec,
 )
+from h2corn._log import BindError
 
 TYPE_CHECKING = False
 
@@ -139,11 +140,14 @@ class _CreatedListener:
             raise RuntimeError('listener already released')
         return sock.fileno()
 
-    def release(self) -> None:
+    def close_socket(self) -> None:
         sock = self.socket
         self.socket = None
         if sock is not None:
             sock.close()
+
+    def release(self) -> None:
+        self.close_socket()
         path = self.path
         self.path = None
         if path is not None:
@@ -173,9 +177,7 @@ class _BorrowedListener:
 class _InheritedListener:
     """A descriptor a supervisor already transferred to this worker.
 
-    The transferred descriptor stays raw through native serving and is closed
-    when the lease is released. This avoids allocating a socket object for each
-    inherited listener on every worker start.
+    The transferred descriptor stays raw until native duplication.
     """
 
     fd: int | None
@@ -196,6 +198,19 @@ class _InheritedListener:
 # BoundListener holds a socket; _InheritedListener holds a raw fd transferred from the supervisor.
 BoundListener = _CreatedListener | _BorrowedListener
 ListenerLease = BoundListener | _InheritedListener
+
+
+def close_listener_sockets(listeners: Sequence[ListenerLease]) -> None:
+    """Keep Unix path claims until teardown, but leave only native listeners open."""
+    for listener in listeners:
+        try:
+            if isinstance(listener, _CreatedListener):
+                listener.close_socket()
+            else:
+                listener.release()
+        except OSError:
+            # Never abandon the native serve future on a close error.
+            pass
 
 
 def _build_unix_listener(
@@ -353,7 +368,7 @@ def _build_tcp_listener(host: str, port: int, config: Config) -> _CreatedListene
             return listener
     if last_error is None:
         raise OSError(f'could not resolve bind address: {host!r}')
-    raise OSError(
+    raise BindError(
         f'could not bind {format_tcp_bind(host, port)}: {last_error}'
     ) from last_error
 

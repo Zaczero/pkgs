@@ -25,6 +25,7 @@ from tests._support import (
     read_http_request_body,
     running_server,
     server_port,
+    upload_server,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -122,8 +123,29 @@ async def test_h2_response_budget_preserves_sibling_progress(chunk_size: int) ->
     depth = (H2_OUTBOUND_RESPONSE_BYTE_CAPACITY - reserve) // chunk_size
     body_admitted = asyncio.Queue()
     sibling = b's' * (16 * 1024)
+    competing_error = []
 
     async def app(scope, _receive, send):
+        if scope['path'] == '/competing':
+            # The download prevents this response from winning admission.
+            # A normal start wins, but the stream stays open for its body.
+            pending = send._complete(201, [], sibling * 4)
+            await send({'type': 'http.response.start', 'status': 200})
+            try:
+                await pending
+            except (RuntimeError, OSError) as exc:
+                competing_error.append(type(exc))
+            await send({'type': 'http.response.body', 'body': sibling})
+            return
+        if scope['path'] == '/complete':
+            # A larger body cannot take prefix credit. While the download
+            # holds the ordinary pool we can cancel without racing admission.
+            pending = asyncio.ensure_future(send._complete(201, [], sibling * 4))
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            await send._complete(200, [], sibling)
+            return
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
         if scope['path'] == '/small':
             await send({
@@ -177,14 +199,15 @@ async def test_h2_response_budget_preserves_sibling_progress(chunk_size: int) ->
 
             # No credit at all for the download. Reuse the reserve after the
             # first sibling, rather than depending on a reset for recovery.
-            for _ in range(3):
-                sid = request(b'/small')
+            for path in (b'/small', b'/small', b'/complete', b'/competing', b'/small'):
+                sid = request(path)
                 conn.increment_flow_control_window(len(sibling), stream_id=sid)
                 await replies.flush()
                 async with asyncio.timeout(3):
                     assert await replies.wait(sid) == sibling
                 assert replies.status[sid] == 200
                 assert body_admitted.empty()
+            assert competing_error == [RuntimeError]
 
             conn.increment_flow_control_window(chunk_size)
             conn.increment_flow_control_window(chunk_size, stream_id=stream)
@@ -215,7 +238,7 @@ async def test_application_failure_aborts_terminal_body_waiting_for_peer_credit(
             raise RuntimeError('failure after terminal admission')
 
     async with running_server(
-        app, Config(bind='127.0.0.1:0', lifespan='off', timeout_h2_response_stall=None)
+        app, Config(bind='127.0.0.1:0', lifespan='off', timeout_response_stall=None)
     ) as server:
         reader, writer, conn, authority = await open_h2_connection(
             port=server_port(server), initial_window_size=0
@@ -327,13 +350,22 @@ async def test_fastapi_request_state_defaults_without_scope_state() -> None:
     assert body == b'ready'
 
 
+def _check_http_callbacks(scope, receive, send) -> dict:
+    extensions = scope['extensions'].copy()
+    channels = extensions.pop('h2corn._http.v1')
+    assert channels['receive_type'] is type(receive)
+    assert channels['send_type'] is type(send)
+    assert callable(channels['disable_cancellation'])
+    return extensions
+
+
 async def test_http_scope_advertises_pathsend_extension() -> None:
-    extensions = None
+    extensions: dict = {}
     client = None
 
     async def app(scope, receive, send):
         nonlocal client, extensions
-        extensions = scope['extensions']
+        extensions = _check_http_callbacks(scope, receive, send)
         client = scope['client']
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
@@ -360,11 +392,11 @@ async def test_http_scope_advertises_pathsend_extension() -> None:
 async def test_http_scope_advertises_trailer_extension_when_request_accepts_it() -> (
     None
 ):
-    extensions = None
+    extensions: dict = {}
 
     async def app(scope, receive, send):
         nonlocal extensions
-        extensions = scope['extensions']
+        extensions = _check_http_callbacks(scope, receive, send)
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
@@ -963,7 +995,7 @@ async def test_h2_request_policy_allows_content_length_and_streaming_uploads() -
                 path='/upload/*',
                 limit_request_body_size=0,
                 timeout_request_body_idle=0,
-                timeout_h2_response_stall=0,
+                timeout_response_stall=0,
             ),
         ),
     )
@@ -1192,11 +1224,11 @@ async def test_h2_streaming_response_small_chunks_arrive_in_order() -> None:
 
 
 async def test_response_trailers_are_sent_when_request_accepts_them() -> None:
-    extensions = None
+    extensions: dict = {}
 
     async def app(scope, receive, send):
         nonlocal extensions
-        extensions = scope['extensions']
+        extensions = _check_http_callbacks(scope, receive, send)
         await send({
             'type': 'http.response.start',
             'status': 200,
@@ -1246,11 +1278,11 @@ async def test_response_trailers_are_sent_when_request_accepts_them() -> None:
 
 
 async def test_response_trailers_require_request_te_trailers() -> None:
-    extensions = None
+    extensions: dict = {}
 
     async def app(scope, receive, send):
         nonlocal extensions
-        extensions = scope['extensions']
+        extensions = _check_http_callbacks(scope, receive, send)
         await send({
             'type': 'http.response.start',
             'status': 200,
@@ -1651,14 +1683,14 @@ async def test_http_response_pathsend_can_be_followed_by_trailers(
     tmp_path: Path,
     declared: bytes | None,
 ) -> None:
-    extensions = None
+    extensions: dict = {}
     file_path = tmp_path / 'trailers.bin'
     payload = b'payload'
     file_path.write_bytes(payload)
 
     async def app(scope, receive, send):
         nonlocal extensions
-        extensions = scope['extensions']
+        extensions = _check_http_callbacks(scope, receive, send)
         headers = [(b'trailer', b'x-finished')]
         if declared is not None:
             headers.append((b'content-length', declared))
@@ -1836,31 +1868,8 @@ async def test_h2_no_body_request_preserves_buffered_start_when_falling_back() -
 
 
 async def test_h2_disconnect_on_aborted_upload() -> None:
-    events = []
-
-    async def app(scope, receive, send):
-        if scope['type'] == 'lifespan':
-            while True:
-                message = await receive()
-                if message['type'] == 'lifespan.startup':
-                    await send({'type': 'lifespan.startup.complete'})
-                elif message['type'] == 'lifespan.shutdown':
-                    await send({'type': 'lifespan.shutdown.complete'})
-                    return
-        try:
-            while True:
-                message = await receive()
-                events.append(message['type'])
-                if message['type'] == 'http.disconnect':
-                    break
-                if not message.get('more_body', False):
-                    break
-        except Exception as e:
-            events.append(f'error: {e}')
-
-    config = Config(bind='127.0.0.1:0')
-    async with running_server(app, config) as server:
-        _reader, writer, conn, auth = await open_h2_connection(port=server_port(server))
+    async with upload_server() as (port, abort):
+        _reader, writer, conn, auth = await open_h2_connection(port=port)
         stream_id = conn.get_next_available_stream_id()
         conn.send_headers(
             stream_id,
@@ -1875,13 +1884,7 @@ async def test_h2_disconnect_on_aborted_upload() -> None:
         )
         conn.send_data(stream_id, b'part1', end_stream=False)
         writer.write(conn.data_to_send())
-        await writer.drain()
-        await asyncio.sleep(0.1)
-        writer.close()
-        await writer.wait_closed()
-        await asyncio.sleep(0.1)
-
-    assert events == ['http.request', 'http.disconnect']
+        await abort(writer)
 
 
 async def test_h2_synchronous_app_failure_returns_500() -> None:

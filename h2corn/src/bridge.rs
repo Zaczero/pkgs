@@ -1,39 +1,34 @@
 mod http;
 mod websocket;
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::{future, ptr};
+use std::ptr;
 
 use bytes::Bytes;
-use parking_lot::Mutex as SyncMutex;
 use pyo3::exceptions::{PyRuntimeError, PyStopIteration};
 use pyo3::prelude::*;
 use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyInt, PyList, PyString, PyWeakrefReference, SendOutput,
 };
-use pyo3_extra::dict;
+use pyo3_extra::iter::iter_or_none;
 use pyo3_extra::types::cast_exact_first;
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard, mpsc};
+use tokio::sync::oneshot;
 /// Everything only `http.response.zerocopysend` needs, which exists only on
 /// Unix. Grouped so the extension leaves no trace in a build that cannot serve
 /// it, rather than seven separately gated imports.
 #[cfg(unix)]
 use {
-    pyo3::exceptions::{PyAttributeError, PyTypeError},
     pyo3::intern,
     rustix::fs::{FileType, fstat},
     std::fs::File,
     std::io,
 };
 
-use crate::async_util::{TryPush, try_push};
 use crate::bridge::http::ReceiveWaitGuard;
 pub(crate) use crate::bridge::http::{
-    DisconnectWaiter, DisconnectWaiters, PyHttpReceive, PyHttpSend, RequestBodyCounter,
-    RequestInputShared,
+    DisconnectWaiter, DisconnectWaiters, HTTP_RECEIVE_COALESCE_MAX_BYTES, PyHttpReceive,
+    PyHttpSend, RequestBodyCounter, RequestInputShared, collect_request_body,
 };
 #[cfg(test)]
 pub(crate) use crate::bridge::websocket::WebSocketSendDisposition;
@@ -46,7 +41,6 @@ use crate::error::{
     AsgiChannel, AsgiContainer, AsgiError, ErrorExt as _, H2CornError, HttpResponseError,
     WebSocketError,
 };
-use crate::http::app::HttpSendWaiter;
 use crate::http::header::{
     ApplicationResponseField, RESPONSE_DEFAULT_BUILTIN_SLOTS, ResponseConnectionDirective,
     application_response_field, protocol_token_is_valid, split_commas_bytes,
@@ -55,15 +49,13 @@ use crate::http::header::{
 #[cfg(unix)]
 use crate::http::pathsend::read_at;
 use crate::http::types::{
-    BytesStr, EarlyHintLinks, FinalResponseStatus, HttpStatusCode, ResponseHeaderName,
-    ResponseHeaderValue, ResponseHeaders, ResponseTrailers,
+    EarlyHintLinks, FinalResponseStatus, HttpStatusCode, ResponseHeaderName, ResponseHeaderValue,
+    ResponseHeaders, ResponseTrailers,
 };
 use crate::pyapi::errors::into_pyerr;
 use crate::pyloop::{
-    CancelTicket, CatchUnwindFuture, PumpEvent, ResolveOp, ResolvePayload, Shard, WeakShard,
-    new_rust_future, panic_message, runtime, spawn_observed_waiter,
+    ResolvePayload, RustFuture, Shard, new_rust_future, spawn_observed_waiter, thrown_exception,
 };
-use crate::runtime::H2InputCredit;
 use crate::websocket::{
     SEC_WEBSOCKET_EXTENSIONS_HEADER_BYTES, SEC_WEBSOCKET_PROTOCOL_HEADER_BYTES, WebSocketCloseCode,
     close_code,
@@ -181,38 +173,29 @@ asgi_outbound_types! {
     }
 }
 
-#[derive(Debug)]
-pub(crate) enum HttpInboundEvent {
-    Request {
-        body: Bytes,
-        more_body: bool,
-        credit: Option<H2InputCredit>,
-    },
-    RequestBatch {
-        bodies: Vec<Bytes>,
-        body_bytes: usize,
-        more_body: bool,
-        credit: Option<H2InputCredit>,
-    },
-    HttpDisconnect,
+/// A complete response cannot promise trailers or leave a body unfinished.
+pub(crate) struct CompleteResponse {
+    pub(crate) status: FinalResponseStatus,
+    pub(crate) headers: ResponseHeaders,
+    pub(crate) directive: ResponseConnectionDirective,
+    pub(crate) body: PayloadBytes,
 }
 
-#[derive(Debug)]
-pub(crate) enum WebSocketInboundEvent {
-    Connect,
-    ReceiveBytes(Bytes),
-    ReceiveText(BytesStr),
-    Disconnect {
-        code: WebSocketCloseCode,
-        reason: Option<BytesStr>,
-    },
-}
-
-/// A choice for one receive, never a setting on the connection or queued message.
-#[derive(Clone, Copy)]
-enum TextFormat {
-    Unicode,
-    Utf8,
+impl CompleteResponse {
+    pub(crate) fn into_events(self) -> [HttpOutboundEvent; 2] {
+        [
+            HttpOutboundEvent::Start {
+                status: self.status,
+                headers: self.headers,
+                trailers: false,
+                directive: self.directive,
+            },
+            HttpOutboundEvent::Body {
+                body: self.body,
+                more_body: false,
+            },
+        ]
+    }
 }
 
 #[derive(Debug)]
@@ -228,6 +211,7 @@ pub(crate) enum HttpOutboundEvent {
         more_body: bool,
     },
     PathSend {
+        written: Option<oneshot::Sender<()>>,
         path: PathBuf,
     },
     /// One `http.response.zerocopysend` segment.
@@ -240,6 +224,7 @@ pub(crate) enum HttpOutboundEvent {
     /// in-flight sendfile.
     #[cfg(unix)]
     ZeroCopySend {
+        written: Option<oneshot::Sender<()>>,
         file: File,
         /// Where to start reading, already resolved: the explicit `offset` when
         /// the application gave one, otherwise the descriptor's current
@@ -477,21 +462,9 @@ impl<'py> AsgiMessage<'py> {
         parse_response_trailers(container, self.headers_item()?)
     }
 
-    fn status(&self, container: AsgiContainer) -> Result<HttpStatusCode, H2CornError> {
+    fn final_status(&self, container: AsgiContainer) -> Result<FinalResponseStatus, H2CornError> {
         let value = Self::require(container, "status", self.status_item()?)?;
-        let status = cast_exact_first::<PyInt>(&value)
-            .map_err(|_| field_type_error(container, "status", "an int", &value))?
-            .extract::<i64>()
-            .map_err(|_| HttpResponseError::StatusOutsideSigned64BitRange { container })?;
-        let status = u16::try_from(status)
-            .map_err(|_| HttpResponseError::StatusMustBeThreeDigitCode { container, status })?;
-        HttpStatusCode::new(status).ok_or_else(|| {
-            HttpResponseError::StatusMustBeThreeDigitCode {
-                container,
-                status: i64::from(status),
-            }
-            .into_error()
-        })
+        parse_final_status(container, &value)
     }
 
     fn trailers_flag(&self, container: AsgiContainer) -> Result<bool, H2CornError> {
@@ -594,21 +567,11 @@ impl<'py> AsgiMessage<'py> {
         // or non-callable `fileno` is a wrong type; a `fileno()` that raises --
         // a closed file raises `ValueError` -- is the application's own error
         // and is propagated rather than relabelled as a type problem.
-        let fileno = match value.call_method0(intern!(value.py(), "fileno")) {
-            Ok(fileno) => fileno,
-            Err(err)
-                if err.is_instance_of::<PyAttributeError>(value.py())
-                    || err.is_instance_of::<PyTypeError>(value.py()) =>
-            {
-                return Err(field_type_error(
-                    container,
-                    "file",
-                    "an object with fileno()",
-                    &value,
-                ));
-            },
-            Err(err) => return Err(err.into()),
-        };
+        let fileno = value
+            .getattr_opt(intern!(value.py(), "fileno"))?
+            .filter(PyAnyMethods::is_callable)
+            .ok_or_else(|| field_type_error(container, "file", "an object with fileno()", &value))?
+            .call0()?;
         let raw = fileno.extract::<RawFd>().map_err(|_| {
             field_type_error(container, "file", "fileno() returning an int", &fileno)
         })?;
@@ -779,6 +742,30 @@ impl ReadyAwaitable {
         self.result = None;
     }
 
+    #[expect(
+        clippy::same_name_method,
+        reason = "PyO3 requires this name for the generated GC traversal slot"
+    )]
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        visit.call(&self.result)
+    }
+
+    fn __clear__(&mut self) {
+        self.result = None;
+    }
+
+    #[pyo3(signature = (exc_type, exc_val = None, exc_tb = None))]
+    fn throw(
+        &mut self,
+        exc_type: &Bound<'_, PyAny>,
+        exc_val: Option<Py<PyAny>>,
+        exc_tb: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let error = thrown_exception(exc_type, exc_val, exc_tb)?;
+        self.close();
+        Err(error)
+    }
+
     const fn __await__(self_: Py<Self>) -> Py<Self> {
         self_
     }
@@ -818,6 +805,20 @@ impl ReadyNone {
 
     const fn close(&self) {}
 
+    /// With `send`, `close` and `__await__` this makes both ready awaitables
+    /// `collections.abc.Coroutine`s, which asyncio requires in places where
+    /// ASGI only promises an awaitable.
+    #[expect(clippy::unused_self, reason = "Python calls this as a method")]
+    #[pyo3(signature = (exc_type, exc_val = None, exc_tb = None))]
+    fn throw(
+        &self,
+        exc_type: &Bound<'_, PyAny>,
+        exc_val: Option<Py<PyAny>>,
+        exc_tb: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        Err(thrown_exception(exc_type, exc_val, exc_tb)?)
+    }
+
     const fn __await__(self_: Py<Self>) -> Py<Self> {
         self_
     }
@@ -831,56 +832,18 @@ impl ReadyNone {
     }
 }
 
-/// A receive guard covers one pull through publication or cancellation.
-/// Both pull paths must serve a returned event before consuming new input.
-pub(crate) trait EventSource: Send + pyo3::marker::Ungil + 'static {
-    type Event: Send + pyo3::marker::Ungil + 'static;
-
-    fn pull(&mut self) -> impl future::Future<Output = Self::Event> + Send + '_;
-
-    fn try_pull(&mut self) -> Option<Self::Event>;
-
-    /// Return the unpublished event to its input owner unless already retired.
-    fn requeue(&mut self, event: Self::Event);
-
-    /// If input has been retired, this event supersedes any undelivered data.
-    fn retired_event(&self) -> Option<Self::Event> {
-        None
-    }
-
-    /// Mark a slow-path waiter as live. Request ownership uses this to
-    /// distinguish an application already awaiting disconnect from an
-    /// abandoned task that can be cancelled immediately.
-    fn wait_signal(&self) -> Option<Arc<RequestInputShared>> {
-        None
-    }
+/// Python owns the future. The native waiter holds only a weak reference to
+/// that same future so an abandoned awaitable can cancel its pending work.
+fn new_waiter_future(
+    py: Python<'_>,
+    shard: &Shard,
+) -> PyResult<(Py<RustFuture>, Py<PyWeakrefReference>)> {
+    let future = new_rust_future(py, shard)?;
+    let weak = PyWeakrefReference::new(future.bind(py).as_any())?.unbind();
+    Ok((future, weak))
 }
 
-/// Resolve payload for a consumed receive event: convert on the loop thread,
-/// or give the event back after a cancellation race.
-struct ReceiveResolve<S: EventSource> {
-    event: S::Event,
-    guard: OwnedMutexGuard<S>,
-    build_event: fn(Python<'_>, &S::Event) -> PyResult<Py<PyAny>>,
-}
-
-impl<S: EventSource> ResolveOp for ReceiveResolve<S> {
-    fn convert(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        // The worker can pull data just before retirement but the loop may
-        // not run until afterwards. The original event still owns its credit.
-        let terminal = self.guard.retired_event();
-        (self.build_event)(py, terminal.as_ref().unwrap_or(&self.event))
-    }
-
-    fn requeue(self: Box<Self>) {
-        let Self {
-            event, mut guard, ..
-        } = *self;
-        guard.requeue(event);
-    }
-}
-
-pub(crate) fn ready_awaitable(py: Python<'_>, result: Py<PyAny>) -> PyResult<Bound<'_, PyAny>> {
+fn ready_awaitable(py: Python<'_>, result: Py<PyAny>) -> PyResult<Bound<'_, PyAny>> {
     Ok(Py::new(py, ReadyAwaitable {
         result: Some(result),
     })?
@@ -895,340 +858,6 @@ struct ParkedReceive {
     wait_guard: Option<ReceiveWaitGuard>,
 }
 
-#[derive(Default)]
-struct ReceiveWaiterQueue {
-    next_ticket: u64,
-    queue: VecDeque<ParkedReceive>,
-    active_ticket: Option<u64>,
-    active_cancelled: bool,
-    worker_running: bool,
-    driver_dropped: bool,
-}
-
-impl ReceiveWaiterQueue {
-    #[expect(
-        clippy::missing_const_for_fn,
-        reason = "VecDeque::is_empty is not const on Kani's bundled rustc"
-    )]
-    fn is_idle(&self) -> bool {
-        self.active_ticket.is_none() && self.queue.is_empty()
-    }
-
-    fn is_cancelled(&self, ticket: u64) -> bool {
-        self.active_ticket == Some(ticket) && self.active_cancelled
-    }
-}
-
-struct ReceiveDriverShared<S: EventSource> {
-    source: Arc<Mutex<S>>,
-    waiter: SyncMutex<ReceiveWaiterQueue>,
-    wake: Notify,
-    cancel_notify: Notify,
-}
-
-impl<S: EventSource> CancelTicket for ReceiveDriverShared<S> {
-    fn cancel(&self, ticket: u64) {
-        let mut queue = self.waiter.lock();
-        if queue.active_ticket == Some(ticket) {
-            queue.active_cancelled = true;
-            drop(queue);
-            self.cancel_notify.notify_one();
-            return;
-        }
-        let pos = queue.queue.iter().position(|entry| entry.ticket == ticket);
-        let removed = pos.and_then(|index| queue.queue.remove(index));
-        drop(queue);
-        drop(removed);
-    }
-}
-
-/// Persistent per-stream receive coordinator.
-///
-/// The first parked `receive()` lazily spawns one Tokio worker task that stays
-/// alive for subsequent parked receives on the same stream, avoiding a per-chunk
-/// `tokio::spawn` while preserving FIFO ordering, cancellation, and requeueing.
-pub(crate) struct ReceiveDriver<S: EventSource> {
-    shared: Arc<ReceiveDriverShared<S>>,
-}
-
-impl<S: EventSource> ReceiveDriver<S> {
-    pub(crate) fn new(source: S) -> Self {
-        Self {
-            shared: Arc::new(ReceiveDriverShared {
-                source: Arc::new(Mutex::new(source)),
-                waiter: SyncMutex::new(ReceiveWaiterQueue::default()),
-                wake: Notify::new(),
-                cancel_notify: Notify::new(),
-            }),
-        }
-    }
-}
-
-impl<S: EventSource> Drop for ReceiveDriver<S> {
-    fn drop(&mut self) {
-        let mut queue = self.shared.waiter.lock();
-        queue.driver_dropped = true;
-        drop(queue);
-        self.shared.wake.notify_one();
-    }
-}
-
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "the receive guard travels with the event until it is committed or requeued"
-)]
-async fn run_receive_worker<S: EventSource>(
-    shared: Arc<ReceiveDriverShared<S>>,
-    build_event: fn(Python<'_>, &S::Event) -> PyResult<Py<PyAny>>,
-) {
-    loop {
-        let next = loop {
-            let notified = shared.wake.notified();
-            let step = {
-                let mut queue = shared.waiter.lock();
-                if let Some(entry) = queue.queue.pop_front() {
-                    queue.active_ticket = Some(entry.ticket);
-                    queue.active_cancelled = false;
-                    Some(Some(entry))
-                } else if queue.driver_dropped {
-                    queue.worker_running = false;
-                    Some(None)
-                } else {
-                    None
-                }
-            };
-            match step {
-                Some(Some(entry)) => break entry,
-                Some(None) => return,
-                None => notified.await,
-            }
-        };
-
-        let ParkedReceive {
-            ticket,
-            shard,
-            fut,
-            wait_guard,
-        } = next;
-
-        let outcome = CatchUnwindFuture(async {
-            let cancel = async {
-                loop {
-                    let notified = shared.cancel_notify.notified();
-                    if shared.waiter.lock().is_cancelled(ticket) {
-                        return;
-                    }
-                    notified.await;
-                }
-            };
-            let pull = async {
-                let mut guard = Arc::clone(&shared.source).lock_owned().await;
-                let wait_guard = wait_guard
-                    .or_else(|| guard.wait_signal().and_then(|signal| signal.begin_wait()));
-                let event = guard.pull().await;
-                let payload = ResolvePayload::Op(Box::new(ReceiveResolve {
-                    event,
-                    guard,
-                    build_event,
-                }));
-                (payload, wait_guard)
-            };
-            tokio::select! {
-                biased;
-                () = cancel => None,
-                result = pull => Some(result),
-            }
-        })
-        .await;
-
-        {
-            let mut queue = shared.waiter.lock();
-            if queue.active_ticket == Some(ticket) {
-                queue.active_ticket = None;
-                queue.active_cancelled = false;
-            }
-        }
-
-        match outcome {
-            Ok(Some((payload, wait_guard))) => {
-                shard.push(PumpEvent::Resolve { fut, payload });
-                // Drop strictly after pushing `PumpEvent::Resolve`, preserving
-                // the cancellation ordering handshake with request-input producers.
-                drop(wait_guard);
-            },
-            Ok(None) => {
-                drop(fut);
-            },
-            Err(panic_payload) => {
-                let detail = format!(
-                    "background task failed: {}",
-                    panic_message(panic_payload.as_ref())
-                );
-                crate::server::report_failure(
-                    shard.log_format,
-                    "receive waiter",
-                    Err(H2CornError::from(std::io::Error::other(detail.clone()))),
-                );
-                shard.push(PumpEvent::Resolve {
-                    fut,
-                    payload: ResolvePayload::Simple(Box::new(move |_| {
-                        Err(PyRuntimeError::new_err(detail))
-                    })),
-                });
-            },
-        }
-    }
-}
-
-pub(crate) fn receive_or_await<'py, S>(
-    py: Python<'py>,
-    shard: &WeakShard,
-    driver: &ReceiveDriver<S>,
-    build_event: fn(Python<'_>, &S::Event) -> PyResult<Py<PyAny>>,
-    disconnected: impl FnOnce() -> S::Event,
-) -> PyResult<Bound<'py, PyAny>>
-where
-    S: EventSource,
-{
-    let wait_signal = if let Ok(mut guard) = driver.shared.source.try_lock() {
-        if driver.shared.waiter.lock().is_idle()
-            && let Some(event) = guard.try_pull()
-        {
-            return ready_awaitable(py, build_event(py, &event)?);
-        }
-        guard.wait_signal()
-    } else {
-        None
-    };
-    // Register the common uncontended waiter before returning the awaitable
-    // to Python. A peer can close immediately after receive() is called; the
-    // producer must not mistake that scheduling window for an abandoned app.
-    let Some(shard) = shard.upgrade() else {
-        return ready_awaitable(py, build_event(py, &disconnected())?);
-    };
-    let wait_guard = wait_signal.and_then(|signal| signal.begin_wait());
-
-    // Slow path: a duck future resolved through the pump by this stream's
-    // persistent waiter task. Cancellation either unblocks the waiter before it
-    // consumes (mpsc recv is cancel-safe) or the pump requeues the in-flight event.
-    let fut = new_rust_future(py, &shard)?;
-    let waiter_fut = PyWeakrefReference::new(fut.bind(py).as_any())?.unbind();
-    let (ticket, should_spawn) = {
-        let mut queue = driver.shared.waiter.lock();
-        let ticket = queue.next_ticket;
-        queue.next_ticket = ticket.wrapping_add(1);
-        queue.queue.push_back(ParkedReceive {
-            ticket,
-            shard,
-            fut: waiter_fut,
-            wait_guard,
-        });
-        let should_spawn = !queue.worker_running;
-        if should_spawn {
-            queue.worker_running = true;
-        }
-        drop(queue);
-        (ticket, should_spawn)
-    };
-    let cancel_target: Arc<dyn CancelTicket> = Arc::clone(&driver.shared) as Arc<dyn CancelTicket>;
-    fut.get().set_cancel_ticket(cancel_target, ticket);
-    if should_spawn {
-        runtime().spawn(run_receive_worker(Arc::clone(&driver.shared), build_event));
-    } else {
-        driver.shared.wake.notify_one();
-    }
-    Ok(fut.into_bound(py).into_any())
-}
-
-pub(crate) fn build_http_inbound_event(
-    py: Python<'_>,
-    event: HttpInboundEvent,
-) -> PyResult<Py<PyAny>> {
-    let result = build_http_inbound_event_ref(py, &event);
-    if let HttpInboundEvent::Request {
-        credit: Some(credit),
-        ..
-    }
-    | HttpInboundEvent::RequestBatch {
-        credit: Some(credit),
-        ..
-    } = event
-    {
-        credit.release();
-    }
-    result
-}
-
-fn build_http_inbound_event_ref(py: Python<'_>, event: &HttpInboundEvent) -> PyResult<Py<PyAny>> {
-    let dict = match event {
-        HttpInboundEvent::Request {
-            body, more_body, ..
-        } => dict!(py, {
-            "type" => "http.request",
-            if !body.is_empty() => {
-                "body" => PyBytes::new(py, body.as_ref()),
-            },
-            if *more_body => {
-                "more_body" => true,
-            },
-        }),
-        HttpInboundEvent::RequestBatch {
-            bodies,
-            body_bytes,
-            more_body,
-            ..
-        } => {
-            debug_assert_eq!(*body_bytes, bodies.iter().map(Bytes::len).sum::<usize>());
-            let body = PyBytes::from_slices(py, bodies.iter().map(Bytes::as_ref))?;
-            dict!(py, {
-                "type" => "http.request",
-                "body" => body,
-                if *more_body => {
-                    "more_body" => true,
-                },
-            })
-        },
-        HttpInboundEvent::HttpDisconnect => dict!(py, {
-            "type" => "http.disconnect",
-        }),
-    };
-    Ok(dict.into_any().unbind())
-}
-
-fn build_websocket_inbound_event_ref(
-    py: Python<'_>,
-    event: &WebSocketInboundEvent,
-    format: TextFormat,
-) -> PyResult<Py<PyAny>> {
-    let dict = match event {
-        WebSocketInboundEvent::Connect => dict!(py, {
-            "type" => "websocket.connect",
-        }),
-        WebSocketInboundEvent::ReceiveBytes(body) => dict!(py, {
-            "type" => "websocket.receive",
-            "bytes" => PyBytes::new(py, body.as_ref()),
-        }),
-        WebSocketInboundEvent::ReceiveText(text) if matches!(format, TextFormat::Utf8) => {
-            dict!(py, {
-                "type" => "h2corn.websocket.utf8",
-                "bytes" => PyBytes::new(py, text.as_str().as_bytes()),
-            })
-        },
-        WebSocketInboundEvent::ReceiveText(text) => dict!(py, {
-            "type" => "websocket.receive",
-            "text" => text.as_str(),
-        }),
-        WebSocketInboundEvent::Disconnect { code, reason } => dict!(py, {
-            "type" => "websocket.disconnect",
-            "code" => code.get(),
-            if let Some(reason) = reason.as_ref().filter(|reason| !reason.is_empty()) => {
-                "reason" => reason.as_str(),
-            },
-        }),
-    };
-    Ok(dict.into_any().unbind())
-}
-
 trait HeaderSink {
     fn push(
         &mut self,
@@ -1237,7 +866,7 @@ trait HeaderSink {
     ) -> Result<(), H2CornError>;
 }
 
-struct ApplicationResponseHeaderBuilder {
+pub(crate) struct ApplicationResponseHeaderBuilder {
     headers: ResponseHeaders,
     directive: ResponseConnectionDirective,
     has_upgrade: bool,
@@ -1246,7 +875,7 @@ struct ApplicationResponseHeaderBuilder {
 struct TrailerHeaderSink(ResponseHeaders);
 
 impl ApplicationResponseHeaderBuilder {
-    fn with_capacity(capacity: usize) -> Self {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             headers: ResponseHeaders::with_capacity(capacity),
             directive: ResponseConnectionDirective::default(),
@@ -1254,7 +883,17 @@ impl ApplicationResponseHeaderBuilder {
         }
     }
 
-    fn finish(self) -> Result<(ResponseHeaders, ResponseConnectionDirective), H2CornError> {
+    pub(crate) fn push_field(
+        &mut self,
+        name: ResponseHeaderName,
+        value: ResponseHeaderValue,
+    ) -> Result<(), H2CornError> {
+        HeaderSink::push(self, name, value)
+    }
+
+    pub(crate) fn finish(
+        self,
+    ) -> Result<(ResponseHeaders, ResponseConnectionDirective), H2CornError> {
         if (self.directive == ResponseConnectionDirective::Upgrade) != self.has_upgrade {
             return Err(HttpResponseError::InvalidResponseHeaderValue.into());
         }
@@ -1339,6 +978,32 @@ impl HeaderSink for TrailerHeaderSink {
     }
 }
 
+fn parse_final_status(
+    container: AsgiContainer,
+    value: &Bound<'_, PyAny>,
+) -> Result<FinalResponseStatus, H2CornError> {
+    let status = cast_exact_first::<PyInt>(value)
+        .map_err(|_| field_type_error(container, "status", "an int", value))?
+        .extract::<i64>()
+        .map_err(|_| HttpResponseError::StatusOutsideSigned64BitRange { container })?;
+    let status = u16::try_from(status)
+        .map_err(|_| HttpResponseError::StatusMustBeThreeDigitCode { container, status })?;
+    let status = HttpStatusCode::new(status).ok_or_else(|| {
+        HttpResponseError::StatusMustBeThreeDigitCode {
+            container,
+            status: i64::from(status),
+        }
+        .into_error()
+    })?;
+    FinalResponseStatus::new(status).ok_or_else(|| {
+        HttpResponseError::InformationalStatusUnsupported {
+            container,
+            status: status.get(),
+        }
+        .into_error()
+    })
+}
+
 fn parse_application_response_headers(
     container: AsgiContainer,
     value: Option<Bound<'_, PyAny>>,
@@ -1349,19 +1014,20 @@ fn parse_application_response_headers(
             ResponseConnectionDirective::default(),
         ));
     };
-    if let Ok(list) = value.cast_exact::<PyList>() {
-        let capacity = list
-            .len()
-            .checked_add(RESPONSE_DEFAULT_BUILTIN_SLOTS)
-            .unwrap_or_else(|| list.len());
-        let mut builder = ApplicationResponseHeaderBuilder::with_capacity(capacity);
-        if try_parse_exact_header_list(list, &mut builder)? {
-            return builder.finish();
-        }
-    }
-    let mut builder = ApplicationResponseHeaderBuilder::with_capacity(0);
-    parse_header_iterable(container, &value, &mut builder)?;
-    builder.finish()
+    parse_supplied_headers(container, &value)
+}
+
+fn parse_supplied_headers(
+    container: AsgiContainer,
+    value: &Bound<'_, PyAny>,
+) -> Result<(ResponseHeaders, ResponseConnectionDirective), H2CornError> {
+    parse_header_iterable(
+        container,
+        value,
+        RESPONSE_DEFAULT_BUILTIN_SLOTS,
+        ApplicationResponseHeaderBuilder::with_capacity,
+    )?
+    .finish()
 }
 
 fn parse_response_trailers(
@@ -1371,23 +1037,25 @@ fn parse_response_trailers(
     let Some(value) = value else {
         return Ok(ResponseTrailers::new());
     };
-    if let Ok(list) = value.cast_exact::<PyList>() {
-        let mut sink = TrailerHeaderSink(ResponseHeaders::with_capacity(list.len()));
-        if try_parse_exact_header_list(list, &mut sink)? {
-            return Ok(ResponseTrailers::from_validated(sink.0));
-        }
-    }
-    let mut sink = TrailerHeaderSink(ResponseHeaders::new());
-    parse_header_iterable(container, &value, &mut sink)?;
+    let sink = parse_header_iterable(container, &value, 0, |capacity| {
+        TrailerHeaderSink(ResponseHeaders::with_capacity(capacity))
+    })?;
     Ok(ResponseTrailers::from_validated(sink.0))
 }
 
 fn parse_header_iterable<S: HeaderSink>(
     container: AsgiContainer,
     value: &Bound<'_, PyAny>,
-    sink: &mut S,
-) -> Result<(), H2CornError> {
-    let items = value.try_iter().map_err(|_| {
+    extra_slots: usize,
+    build: impl FnOnce(usize) -> S,
+) -> Result<S, H2CornError> {
+    // Reserve only from a real list, never a provider's length hint. Use
+    // Python's cursor even for a list: a pair callback can change its length.
+    let capacity = value.cast_exact::<PyList>().map_or(0, |list| {
+        let len = list.len();
+        len.checked_add(extra_slots).unwrap_or(len)
+    });
+    let items = iter_or_none(value)?.ok_or_else(|| {
         field_type_error(
             container,
             "headers",
@@ -1395,84 +1063,49 @@ fn parse_header_iterable<S: HeaderSink>(
             value,
         )
     })?;
+    let mut sink = build(capacity);
     for item in items {
-        let item = item.map_err(|_| {
-            field_type_error(
-                container,
-                "headers",
-                "an iterable of two-item (bytes, bytes) pairs",
-                value,
-            )
-        })?;
-        let invalid_pair =
-            || field_type_error(container, "headers", "two-item (bytes, bytes) pairs", &item);
-        let mut pair = item.try_iter().map_err(|_| invalid_pair())?;
-        let mut next_field = || {
-            pair.next()
-                .ok_or_else(invalid_pair)?
-                .map_err(|_| invalid_pair())
-        };
-        let name = next_field()?;
-        let value = next_field()?;
-        // One surplus item establishes rejection; an unbounded malformed pair
-        // must not trap the response parser while it drains the iterator.
-        if pair.next().is_some() {
-            return Err(invalid_pair());
-        }
-        let name = cast_exact_first::<PyBytes>(&name)
-            .map_err(|_| {
-                field_type_error(container, "headers", "two-item (bytes, bytes) pairs", &item)
-            })?
-            .to_owned();
-        let value = cast_exact_first::<PyBytes>(&value)
-            .map_err(|_| {
-                field_type_error(container, "headers", "two-item (bytes, bytes) pairs", &item)
-            })?
-            .to_owned();
-        let (name, value) =
-            parse_response_header(PyBackedBytes::from(name), PyBackedBytes::from(value))?;
+        let (name, value) = parse_header_pair(container, &item?)?;
         sink.push(name, value)?;
     }
-    Ok(())
+    Ok(sink)
 }
 
-fn try_parse_exact_header_list<S: HeaderSink>(
-    list: &Bound<'_, PyList>,
-    sink: &mut S,
-) -> Result<bool, H2CornError> {
-    for item in list.iter() {
-        let Ok(tuple) = item.cast_exact::<pyo3::types::PyTuple>() else {
-            return Ok(false);
-        };
+fn parse_header_pair(
+    container: AsgiContainer,
+    item: &Bound<'_, PyAny>,
+) -> Result<ParsedHeaderPair, H2CornError> {
+    let invalid_pair =
+        || field_type_error(container, "headers", "two-item (bytes, bytes) pairs", item);
+    let parse = |name: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>| {
+        let name = cast_exact_first::<PyBytes>(name).map_err(|_| invalid_pair())?;
+        let value = cast_exact_first::<PyBytes>(value).map_err(|_| invalid_pair())?;
+        parse_response_header(name, value)
+    };
+    if let Ok(tuple) = item.cast_exact::<pyo3::types::PyTuple>() {
         let mut pair = tuple.iter_borrowed();
         let (Some(name), Some(value), None) = (pair.next(), pair.next(), pair.next()) else {
-            return Ok(false);
+            return Err(invalid_pair());
         };
-        let Ok(name) = name
-            .cast_exact::<PyBytes>()
-            .map(|bytes| PyBackedBytes::from(bytes.to_owned()))
-        else {
-            return Ok(false);
-        };
-        let Ok(value) = value
-            .cast_exact::<PyBytes>()
-            .map(|bytes| PyBackedBytes::from(bytes.to_owned()))
-        else {
-            return Ok(false);
-        };
-        let (name, value) = parse_response_header(name, value)?;
-        sink.push(name, value)?;
+        return parse(&name, &value);
     }
-    Ok(true)
+    let mut pair = iter_or_none(item)?.ok_or_else(invalid_pair)?;
+    let name = pair.next().transpose()?.ok_or_else(invalid_pair)?;
+    let value = pair.next().transpose()?.ok_or_else(invalid_pair)?;
+    // One surplus item establishes rejection; a failed pull is not an item.
+    if pair.next().transpose()?.is_some() {
+        return Err(invalid_pair());
+    }
+    parse(&name, &value)
 }
 
 fn parse_response_header(
-    name: PyBackedBytes,
-    value: PyBackedBytes,
+    name: &Bound<'_, PyBytes>,
+    value: &Bound<'_, PyBytes>,
 ) -> Result<ParsedHeaderPair, H2CornError> {
     let name = ResponseHeaderName::from_python(name)
         .ok_or_else(|| H2CornError::from(HttpResponseError::InvalidResponseHeaderName))?;
-    let value = ResponseHeaderValue::from_python(value)
+    let value = ResponseHeaderValue::from_python(PyBackedBytes::from(value.to_owned()))
         .ok_or_else(|| H2CornError::from(HttpResponseError::InvalidResponseHeaderValue))?;
     Ok((name, value))
 }
@@ -1549,48 +1182,47 @@ fn field_type_error(
     AsgiError::invalid_field_type(container, field, expected, actual.into()).into_error()
 }
 
-pub(crate) fn try_send_or_await<'py, T: Send + 'static>(
-    py: Python<'py>,
-    shard: &WeakShard,
-    ready_none: &Py<ReadyNone>,
-    tx: &mpsc::Sender<T>,
-    event: T,
-) -> PyResult<Bound<'py, PyAny>> {
-    match try_push(tx, event) {
-        // The uncontended send never upgrades the weak shard; only the
-        // backpressure arm, which spawns, does.
-        TryPush::Sent => Ok(ready_none.bind(py).clone().into_any()),
-        TryPush::Full(event) => {
-            let shard = shard
-                .upgrade()
-                .ok_or_else(|| into_pyerr(AsgiError::SendAfterClose))?;
-            send_after_full(py, shard, tx.clone(), event)
-        },
-        TryPush::Closed(_) => Err(into_pyerr(AsgiError::SendAfterClose)),
+/// A whole response can lose to an earlier start while ordinary body sends
+/// are still legal. Keep that case distinct from a disconnected stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SendFailure {
+    Closed,
+    ResponseStarted,
+}
+
+impl From<SendFailure> for PyErr {
+    fn from(failure: SendFailure) -> Self {
+        match failure {
+            SendFailure::Closed => into_pyerr(AsgiError::SendAfterClose),
+            SendFailure::ResponseStarted => {
+                PyRuntimeError::new_err("send.complete requires an unstarted HTTP response")
+            },
+        }
     }
 }
 
-/// Resolve a Python awaitable from an asynchronous send whose commit point is
-/// admission into the transport channel (accepted for write, not peer receipt).
-///
-/// Cancelling the Python awaitable before `deliver` completes aborts the
-/// waiter before admission, so the event is not enqueued. Once `deliver` has
-/// enqueued the event, a racing Python cancellation cannot retract that
-/// committed admission.
+/// Resolve a backpressured send on local admission, not peer receipt.
+/// Cancellation requests a waiter abort; it cannot retract an admission
+/// that won the race, even if Python hasn't observed success yet.
 fn await_send_result<F>(py: Python<'_>, shard: Shard, deliver: F) -> PyResult<Bound<'_, PyAny>>
 where
     F: Future<Output = bool> + Send + 'static,
 {
-    let fut = new_rust_future(py, &shard)?;
-    let waiter_fut = PyWeakrefReference::new(fut.bind(py).as_any())?.unbind();
+    await_send_outcome(py, shard, async move {
+        deliver.await.ok_or(SendFailure::Closed)
+    })
+}
+
+fn await_send_outcome<F>(py: Python<'_>, shard: Shard, deliver: F) -> PyResult<Bound<'_, PyAny>>
+where
+    F: Future<Output = Result<(), SendFailure>> + Send + 'static,
+{
+    let (fut, waiter_fut) = new_waiter_future(py, &shard)?;
     let abort = spawn_observed_waiter(shard, waiter_fut, "send waiter", async move {
-        let sent = deliver.await;
+        let result = deliver.await;
         let payload = ResolvePayload::Simple(Box::new(move |py| {
-            if sent {
-                Ok(py.None())
-            } else {
-                Err(into_pyerr(AsgiError::SendAfterClose))
-            }
+            result?;
+            Ok(py.None())
         }));
         (payload, ())
     });
@@ -1598,26 +1230,22 @@ where
     Ok(fut.into_bound(py).into_any())
 }
 
-/// Install a waiter after a bounded channel has already reported full.
-/// Taking the sender by value makes the refcount transition explicit and
-/// keeps clones out of the uncontended path.
-pub(crate) fn send_after_full<T: Send + 'static>(
-    py: Python<'_>,
-    shard: Shard,
-    tx: mpsc::Sender<T>,
-    event: T,
-) -> PyResult<Bound<'_, PyAny>> {
-    await_send_result(py, shard, async move { tx.send(event).await.is_ok() })
-}
-
-/// Resolve an HTTP ASGI send after its connection-wide byte credit and event
-/// queue slot are both admitted. Cancellation drops any acquired credit.
-pub(crate) fn await_http_send(
-    py: Python<'_>,
-    shard: Shard,
-    waiter: HttpSendWaiter,
-) -> PyResult<Bound<'_, PyAny>> {
-    await_send_result(py, shard, async move { waiter.send().await })
+fn parse_complete_response(
+    status: &Bound<'_, PyAny>,
+    headers: &Bound<'_, PyAny>,
+    body: &Bound<'_, PyAny>,
+) -> Result<CompleteResponse, H2CornError> {
+    let container = AsgiContainer::HttpResponseStart;
+    let status = parse_final_status(container, status)?;
+    let (headers, directive) = parse_supplied_headers(container, headers)?;
+    let body = cast_exact_first::<PyBytes>(body)
+        .map_err(|_| field_type_error(AsgiContainer::HttpResponseBody, "body", "bytes", body))?;
+    Ok(CompleteResponse {
+        status,
+        headers,
+        directive,
+        body: PayloadBytes::from(PyBackedBytes::from(body.to_owned())),
+    })
 }
 
 pub(crate) fn parse_http_outbound_event(
@@ -1627,16 +1255,10 @@ pub(crate) fn parse_http_outbound_event(
 
     match message.http_outbound_type()? {
         HttpOutboundType::Start => {
-            let status = message.status(AsgiContainer::HttpResponseStart)?;
-            let status = FinalResponseStatus::new(status).ok_or_else(|| {
-                HttpResponseError::InformationalStatusUnsupported {
-                    container: AsgiContainer::HttpResponseStart,
-                    status: status.get(),
-                }
-            })?;
-            let (headers, directive) =
-                message.application_response_headers(AsgiContainer::HttpResponseStart)?;
-            let trailers = message.trailers_flag(AsgiContainer::HttpResponseStart)?;
+            let container = AsgiContainer::HttpResponseStart;
+            let status = message.final_status(container)?;
+            let (headers, directive) = message.application_response_headers(container)?;
+            let trailers = message.trailers_flag(container)?;
             Ok(HttpOutboundEvent::Start {
                 status,
                 headers,
@@ -1659,6 +1281,7 @@ pub(crate) fn parse_http_outbound_event(
             message.early_hint_links(AsgiContainer::HttpResponseEarlyHint)?,
         )),
         HttpOutboundType::Pathsend => Ok(HttpOutboundEvent::PathSend {
+            written: None,
             path: message.path(AsgiContainer::HttpResponsePathsend)?,
         }),
         #[cfg(unix)]
@@ -1666,6 +1289,7 @@ pub(crate) fn parse_http_outbound_event(
             let container = AsgiContainer::HttpResponseZeroCopySend;
             let (file, start, len) = message.zerocopysend(container)?;
             Ok(HttpOutboundEvent::ZeroCopySend {
+                written: None,
                 file,
                 start,
                 len,
@@ -1722,15 +1346,9 @@ pub(crate) fn parse_websocket_outbound_event(
             Ok(WebSocketOutboundEvent::Close { code, reason })
         },
         WebSocketOutboundType::HttpResponseStart => {
-            let status = message.status(AsgiContainer::WebSocketHttpResponseStart)?;
-            let status = FinalResponseStatus::new(status).ok_or_else(|| {
-                HttpResponseError::InformationalStatusUnsupported {
-                    container: AsgiContainer::WebSocketHttpResponseStart,
-                    status: status.get(),
-                }
-            })?;
-            let (headers, directive) =
-                message.application_response_headers(AsgiContainer::WebSocketHttpResponseStart)?;
+            let container = AsgiContainer::WebSocketHttpResponseStart;
+            let status = message.final_status(container)?;
+            let (headers, directive) = message.application_response_headers(container)?;
             Ok(WebSocketOutboundEvent::HttpResponseStart {
                 status,
                 headers,

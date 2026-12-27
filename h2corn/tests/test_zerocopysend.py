@@ -407,29 +407,24 @@ async def test_a_large_range_from_a_nonzero_offset_is_exact(tmp_path: Path) -> N
             assert body == payload
 
 
+@pytest.mark.parametrize('size', [4096, _LARGE])
 async def test_descriptor_closed_immediately_after_send_still_transfers(
-    tmp_path: Path,
+    tmp_path: Path, size: int
 ) -> None:
-    """The race the duplicate exists for.
+    """Closing the application's descriptor must not truncate a queued send.
 
-    The specification leaves the descriptor with the application -- "ASGI
-    servers are not responsible for closing descriptors" -- so a conforming app
-    may close it the moment `send()` returns, while the transfer is still in
-    flight. Without the `dup()` at ingress this reads from a closed or, worse, a
-    recycled descriptor.
+    A small range may still be in flight after send returns. A large send
+    can instead be interrupted by disconnect while awaiting the write, so
+    the application must close its descriptor on either exit.
     """
-    data = os.urandom(_LARGE)
+    data = os.urandom(size)
     path = _payload_file(tmp_path, data)
 
     async def app(scope, receive, send):
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
-        # ASYNC230/SIM115 are both correct in general and both wrong here: the
-        # point of this test is a descriptor opened and closed *inside* the
-        # handler, around the send, which is exactly the lifetime the extension
-        # has to survive.
-        handle = open(path, 'rb')  # ruff: ignore[blocking-open-call-in-async-function, open-file-without-context-manager]
-        await send({'type': 'http.response.zerocopysend', 'file': handle})
-        handle.close()
+        # The descriptor must live only around the send in this handler.
+        with open(path, 'rb') as handle:  # ruff: ignore[blocking-open-call-in-async-function]
+            await send({'type': 'http.response.zerocopysend', 'file': handle})
         # Churn descriptors so a stale number would be reused by something else
         # rather than merely being closed.
         spare = [open(os.devnull, 'rb') for _ in range(64)]  # ruff: ignore[blocking-open-call-in-async-function, open-file-without-context-manager]
@@ -575,6 +570,37 @@ async def test_a_file_whose_size_is_not_its_length_is_rejected() -> None:
     assert len(seen) == 1, seen
     assert isinstance(seen[0], ValueError)
     assert 'usable size' in str(seen[0])
+
+
+async def test_fileno_errors_reach_the_app_before_it_commits_the_body() -> None:
+    failure = TypeError('file provider failed')
+    lookups = []
+
+    class BrokenFile:
+        @property
+        def fileno(self):
+            lookups.append(self)
+
+            def fail():
+                raise failure
+
+            return fail
+
+    file = BrokenFile()
+    seen = []
+
+    async def app(scope, receive, send):
+        await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+        try:
+            await send({'type': 'http.response.zerocopysend', 'file': file})
+        except TypeError as exc:
+            seen.append(exc)
+        await send({'type': 'http.response.body', 'body': b'fallback'})
+
+    async with _serving(app) as server:
+        assert await _http1(server_port(server)) == (200, b'fallback')
+    assert lookups == [file]
+    assert seen == [failure]
 
 
 async def test_a_directory_is_rejected(tmp_path: Path) -> None:

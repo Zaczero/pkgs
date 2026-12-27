@@ -3,7 +3,7 @@ use std::fs::File;
 use smallvec::SmallVec;
 
 use crate::bridge::PayloadBytes;
-use crate::config::{ResponseHeaderConfig, ServerConfig};
+use crate::config::ResponseHeaderConfig;
 use crate::http::header::{
     ResponseConnectionDirective, ResponseHeaderScan, apply_default_response_headers_with_scan,
     inspect_response_headers, prepare_fixed_length_response_headers_with_scan,
@@ -173,15 +173,15 @@ impl ResponseStart {
         self.scan.content_length()
     }
 
-    pub(crate) fn apply_default_headers(&mut self, config: &ServerConfig) {
+    pub(crate) fn apply_default_headers(&mut self, defaults: &ResponseHeaderConfig) {
         if self.status().forbids_content_length() {
             prepare_response_headers_without_content_length(
                 &mut self.headers,
                 &mut self.scan,
-                &config.response_headers,
+                defaults,
             );
         } else {
-            apply_default_response_headers_with_scan(&mut self.headers, &mut self.scan, config);
+            apply_default_response_headers_with_scan(&mut self.headers, &mut self.scan, defaults);
         }
     }
 

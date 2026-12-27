@@ -14,8 +14,8 @@ use crate::app_call::AppCallArgs;
 use crate::bridge::RequestInputShared;
 use crate::error::H2CornError;
 pub(crate) use crate::http::app::buffered::{
-    AdmittedHttpOutboundEvent, FinishedRegistration, HttpSendBuffer, HttpSendDisposition,
-    HttpSendGate, HttpSendState, HttpSendWaiter, outbound_charge,
+    AdmittedHttpOutboundEvent, CompleteSendOutcome, CompleteSendWaiter, FinishedRegistration,
+    HttpSendBuffer, HttpSendDisposition, HttpSendGate, HttpSendState, outbound_charge,
 };
 use crate::http::response::{
     HttpResponseTransport, ResponseActions, ResponseController, apply_admitted_http_event,
@@ -104,13 +104,9 @@ pub(crate) async fn run_http_request<T: HttpResponseTransport>(
         HttpRequestBody::NoBody | HttpRequestBody::Single(_) => None,
     };
     let (send_state, mut send_buffer) = transport.new_http_send_state(input);
-    // HEAD never queues a body behind peer credit. Let the controller
-    // finish measuring it or substitute a 500 if the producer fails.
-    let failure = if head_only {
-        None
-    } else {
-        send_state.failure_notification()
-    };
+    // Even HEAD can wait for file credit. Only an action committing final
+    // headers, not a body event under measurement, arms a writer abort.
+    let failure = send_state.failure_notification();
     let app_task = start_app_call(
         shard,
         Arc::clone(&ctx.connection),
@@ -165,6 +161,7 @@ where
             // The response is terminal but the app task may still be running.
             // Reject and wake any later send before awaiting that task; events
             // accepted before closure remain drainable by `finish_response`.
+            send_buffer.flushed_inline();
             send_buffer.close_outbound();
             break;
         }
@@ -172,20 +169,22 @@ where
         // Completion owns draining every already-admitted send below.
         // Looking at the app first avoids an extra buffer wait when the
         // common single-body response and app return arrive together.
-        let next = {
-            let outbound = send_buffer.wait_ready();
-            tokio::pin!(outbound);
-            poll_fn(|cx| match app_task.as_mut().poll(cx) {
-                Poll::Ready(result) => Poll::Ready(Err(result)),
-                Poll::Pending => outbound.as_mut().poll(cx).map(Ok),
-            })
-            .await
-        };
+        let next = poll_fn(|cx| match app_task.as_mut().poll(cx) {
+            Poll::Ready(result) => Poll::Ready(Err(result)),
+            Poll::Pending => send_buffer.poll_ready(Some(cx)).map(Ok),
+        })
+        .await;
         match next {
             Ok(Some(event)) => {
-                if let Err(err) =
-                    apply_admitted_http_event(response, transport, actions, response_log, event)
-                        .await
+                if let Err(err) = apply_admitted_http_event(
+                    response,
+                    transport,
+                    actions,
+                    response_log,
+                    Some(send_buffer),
+                    event,
+                )
+                .await
                 {
                     if !send_buffer.close_send_gate() && err.is_writer_closed() {
                         // The writer retired during this handoff. The request
@@ -251,8 +250,15 @@ where
             // connection, or a sibling H2 stream, out of the blast radius.
             continue;
         }
-        if let Err(err) =
-            apply_admitted_http_event(response, transport, actions, response_log, event).await
+        if let Err(err) = apply_admitted_http_event(
+            response,
+            transport,
+            actions,
+            response_log,
+            Some(send_buffer),
+            event,
+        )
+        .await
         {
             if !send_buffer.close_send_gate() && err.is_writer_closed() {
                 return app_result;
@@ -281,7 +287,7 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use tokio::sync::Notify;
+    use tokio::sync::{Notify, oneshot};
     use tokio::time::timeout;
 
     use super::{HttpSendDisposition, HttpSendState, drive_response};
@@ -490,6 +496,129 @@ mod tests {
             rejected,
             "error finalization closes the application send gate"
         );
+    }
+
+    struct NoWriterAbort;
+
+    impl crate::runtime::ApplicationFailure for NoWriterAbort {
+        fn application_failed(&self) {
+            panic!("no writer abort expected");
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::before_flush(false)]
+    #[case::after_flush(true)]
+    #[tokio::test]
+    async fn file_handoff_survives_driver_teardown_only_after_flush(#[case] flushed: bool) {
+        let (send, mut buffer) =
+            HttpSendState::with_control(None, None, Some(Arc::new(NoWriterAbort)));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(1 << 20).unwrap();
+        let (tx, mut rx) = oneshot::channel();
+        assert!(
+            app_send(&send, HttpOutboundEvent::Start {
+                status: FinalResponseStatus::new(status_code::OK).unwrap(),
+                headers: ResponseHeaders::new(),
+                trailers: false,
+                directive: ResponseConnectionDirective::default(),
+            })
+            .await
+        );
+        assert!(
+            app_send(&send, HttpOutboundEvent::PathSend {
+                path: file.path().to_owned(),
+                written: Some(tx),
+            })
+            .await
+        );
+        let entered = Arc::new(Notify::new());
+        let mut transport = FinalizationBarrierTransport {
+            entered: Arc::clone(&entered),
+            release: Arc::new(Notify::new()),
+        };
+        let gate = buffer.send_gate().upgrade().unwrap();
+        let mut controller = ResponseController::new(false, false);
+        let mut actions = ResponseActions::new();
+        let mut log = ResponseLogState::default();
+        {
+            let app = std::pin::pin!(std::future::pending());
+            let mut driver = std::pin::pin!(drive_response(
+                &mut controller,
+                &mut buffer,
+                &mut actions,
+                app,
+                &mut transport,
+                &mut log,
+            ));
+            tokio::select! {
+                result = &mut driver => panic!("no transfer pending: {result:?}"),
+                () = entered.notified() => {},
+            }
+            if flushed {
+                gate.response_flushed();
+            }
+        }
+        assert_eq!(
+            rx.try_recv(),
+            if flushed {
+                Ok(())
+            } else {
+                Err(oneshot::error::TryRecvError::Closed)
+            }
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::producer_failed_first(true)]
+    #[case::cancelled_during_teardown(false)]
+    #[tokio::test]
+    async fn producer_cannot_withdraw_the_drivers_error(#[case] failed_first: bool) {
+        let (send, mut buffer) =
+            HttpSendState::with_control(None, None, Some(Arc::new(NoWriterAbort)));
+        for _ in 0..2 {
+            assert!(
+                app_send(&send, HttpOutboundEvent::Start {
+                    status: FinalResponseStatus::new(status_code::OK).unwrap(),
+                    headers: ResponseHeaders::new(),
+                    trailers: false,
+                    directive: ResponseConnectionDirective::default(),
+                })
+                .await
+            );
+        }
+        // All three events fit before the driver runs. The third cannot
+        // commit a response the controller rejects at the second.
+        assert!(app_send(&send, body_event(b"too late", false)).await);
+        let failure = send.failure_notification().unwrap();
+        let task = async {
+            if failed_first {
+                failure.application_failed();
+                Err(std::io::Error::other("application failed").into())
+            } else {
+                std::future::pending().await
+            }
+        };
+        let mut transport = RecordingTransport::default();
+        drive_response(
+            &mut ResponseController::new(false, false),
+            &mut buffer,
+            &mut ResponseActions::new(),
+            std::pin::pin!(task),
+            &mut transport,
+            &mut ResponseLogState::default(),
+        )
+        .await
+        .expect_err("duplicate start or application error");
+        // The writer can even flush the driver's 500 before teardown. It
+        // must not acknowledge the discarded body or spare the pending task.
+        buffer.send_gate().upgrade().unwrap().response_flushed();
+        assert!(!buffer.flushed());
+        drop(buffer);
+        if !failed_first {
+            failure.application_failed();
+        }
+        assert_eq!(transport.calls, ["internal_error", "flush"]);
     }
 
     #[tokio::test]

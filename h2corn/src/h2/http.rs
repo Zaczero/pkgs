@@ -1,13 +1,13 @@
 use bytes::Bytes;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::bridge::{HttpOutboundEvent, RequestBodyCounter, RequestInputShared};
-use crate::config::{ResponseHeaderConfig, ServerConfig};
+use crate::config::ResponseHeaderConfig;
 use crate::error::{ErrorExt as _, H2CornError, HttpResponseError};
 use crate::h2::frame::{ErrorCode, StreamId};
 use crate::h2::state::{Ingress, RequestTaskCancellation};
 use crate::h2::websocket::handle_request as handle_websocket_request;
-use crate::h2::writer::{WriterCommand, WriterCommandBatch};
+use crate::h2::writer::{Informational, WriterCommand, WriterCommandBatch};
 use crate::h2::{H2WriterHandle, InboundStream, RequestSpawnContext};
 use crate::http::app::{
     AdmittedHttpOutboundEvent, HttpRequestBody, HttpSendBuffer, HttpSendState, outbound_charge,
@@ -17,7 +17,8 @@ use crate::http::execution::{AppRequestInput, RequestExecution, prepare_request_
 use crate::http::planner::{RejectedResponse, plan_request};
 use crate::http::policy::ResolvedRequestPolicy;
 use crate::http::response::{
-    FinalResponseBody, HttpResponseTransport, ResponseAction, ResponseActions, ResponseStart,
+    FinalResponseBody, HttpResponseTransport, ResponseAction, ResponseActions, ResponseBytePermit,
+    ResponseStart,
 };
 use crate::http::types::{RequestHead, ResponseHeaders, status_code};
 use crate::runtime::{RequestAdmission, RequestContext, StreamInput};
@@ -72,6 +73,12 @@ impl HttpResponseTransport for H2HttpTransport<'_> {
         Ok(AdmittedHttpOutboundEvent::with_credit(event, credit))
     }
 
+    async fn reserve_pathsend(&self) -> Result<Option<ResponseBytePermit>, H2CornError> {
+        self.connection
+            .acquire_response_credit(self.stream_id, crate::config::PATHSEND_OPEN_CHARGE)
+            .await
+    }
+
     async fn apply_response_action(&mut self, action: ResponseAction) -> Result<(), H2CornError> {
         if matches!(action, ResponseAction::AbortIncomplete) {
             self.connection.abort_response(self.stream_id);
@@ -82,7 +89,7 @@ impl HttpResponseTransport for H2HttpTransport<'_> {
             self.stream_id,
             &mut commands,
             action,
-            self.connection.config(),
+            &self.connection.config().response_headers,
         )?;
         self.connection
             .send_commands(self.stream_id, &mut commands)
@@ -94,6 +101,40 @@ impl HttpResponseTransport for H2HttpTransport<'_> {
         // task, which flushes once per batch it drains. There is no
         // per-response buffer held here.
         Ok(())
+    }
+
+    fn abort_file(&self) {
+        self.connection.abort_response(self.stream_id);
+    }
+
+    async fn apply_file_actions(
+        &mut self,
+        actions: &mut ResponseActions,
+    ) -> Result<(), H2CornError> {
+        // HEAD and suppressed/empty responses need no DATA or peer window.
+        if !actions.iter().any(|action| {
+            matches!(
+                action,
+                ResponseAction::File(_)
+                    | ResponseAction::Body(_)
+                    | ResponseAction::Final {
+                        body: FinalResponseBody::File(_) | FinalResponseBody::Bytes(_),
+                        ..
+                    }
+            )
+        }) {
+            return self.apply_response_actions(actions).await;
+        }
+        let (written, completion) = oneshot::channel();
+        let mut commands = WriterCommandBatch::new();
+        commands.push_back(WriterCommand::BeginFile {
+            stream_id: self.stream_id,
+            written,
+        });
+        self.send_actions(actions, commands).await?;
+        completion
+            .await
+            .map_err(|_| crate::error::H2Error::ConnectionWriterClosed.into())
     }
 
     async fn apply_response_actions(
@@ -114,13 +155,22 @@ impl HttpResponseTransport for H2HttpTransport<'_> {
 
         // One batch, one handoff to the writer task: the per-action default
         // would send each command on its own.
-        let mut commands = WriterCommandBatch::new();
+        self.send_actions(actions, WriterCommandBatch::new()).await
+    }
+}
+
+impl H2HttpTransport<'_> {
+    async fn send_actions(
+        &self,
+        actions: &mut ResponseActions,
+        mut commands: WriterCommandBatch,
+    ) -> Result<(), H2CornError> {
         for action in actions.drain(..) {
             append_response_action(
                 self.stream_id,
                 &mut commands,
                 action,
-                self.connection.config(),
+                &self.connection.config().response_headers,
             )?;
         }
 
@@ -143,7 +193,7 @@ pub(super) fn spawn_request_stream(
     end_stream: bool,
     policy: ResolvedRequestPolicy,
     connection: &H2WriterHandle,
-    mut context: RequestSpawnContext<'_>,
+    context: &mut RequestSpawnContext<'_>,
 ) -> Option<RejectedResponse> {
     let config = &context.connection.config;
     let content_length = request.content_length();
@@ -165,8 +215,7 @@ pub(super) fn spawn_request_stream(
     }) {
         Ok(prepared) => prepared,
         Err(rejection) => {
-            register_inbound_stream(
-                &mut context,
+            context.streams.insert(
                 stream_id,
                 InboundStream::new(
                     None,
@@ -175,32 +224,49 @@ pub(super) fn spawn_request_stream(
                         ..policy
                     }),
                     end_stream,
-                    config.http2.initial_stream_window_size.get(),
+                    config.http2.initial_stream_window().get(),
                 ),
             );
             return Some(rejection);
         },
     };
-    let request = RequestContext::new(std::sync::Arc::clone(context.connection), request);
+    let ctx = RequestContext::new(std::sync::Arc::clone(context.connection), request);
     match prepared {
         RequestExecution::Http {
             mut admission,
             input,
         } => {
             context.tasks.track_admission(stream_id, &mut admission);
+            // Only admitted uploads get an invitation. Queue it on the stream
+            // before the app can publish a 103 or even a complete response.
+            if ctx.request.header_meta.expects_continue()
+                && !end_stream
+                && content_length != Some(0)
+                && !ctx.request.is_connect()
+            {
+                connection.send_continue(stream_id);
+            }
             let (input_tx, app_input) = input.split();
-            let cancellation = app_input.disconnect_signal().map_or(
+            let signal = app_input.disconnect_signal();
+            if !end_stream
+                && content_length
+                    .is_none_or(|n| n > u64::from(config.http2.initial_stream_window().get()))
+                && let Some(input) = &signal
+                && let Some(gate) = connection.input_gate(stream_id)
+            {
+                input.on_first_read(gate);
+            }
+            let cancellation = signal.map_or(
                 RequestTaskCancellation::Immediate,
                 RequestTaskCancellation::AfterPendingReceive,
             );
-            register_inbound_stream(
-                &mut context,
+            context.streams.insert(
                 stream_id,
                 InboundStream::new(
                     input_tx,
                     Ingress::http(content_length, app_input.body_bytes_read(), policy),
                     end_stream,
-                    config.http2.initial_stream_window_size.get(),
+                    config.http2.initial_stream_window().get(),
                 ),
             );
             spawn_http_request(
@@ -208,7 +274,7 @@ pub(super) fn spawn_request_stream(
                 stream_id,
                 cancellation,
                 H2HttpRequestContext {
-                    ctx: request,
+                    ctx,
                     connection: connection.clone(),
                     admission,
                     input: app_input,
@@ -221,20 +287,19 @@ pub(super) fn spawn_request_stream(
             input,
         } => {
             let (input_tx, input_rx, _, receive_signal) = input.into_parts();
-            register_inbound_stream(
-                &mut context,
+            context.streams.insert(
                 stream_id,
                 InboundStream::new(
                     Some(input_tx),
                     Ingress::WebSocket,
                     end_stream,
-                    config.http2.initial_stream_window_size.get(),
+                    config.http2.initial_stream_window().get(),
                 ),
             );
             spawn_websocket_request(
                 context.tasks,
                 WebSocketContext {
-                    request,
+                    request: ctx,
                     admission,
                     meta,
                     shutdown: context.shutdown.clone(),
@@ -302,14 +367,6 @@ fn spawn_websocket_request(
     });
 }
 
-fn register_inbound_stream(
-    context: &mut RequestSpawnContext<'_>,
-    stream_id: StreamId,
-    stream: InboundStream,
-) {
-    context.streams.insert(stream_id, stream);
-}
-
 async fn handle_http_request(
     stream_id: StreamId,
     task: H2HttpRequestContext,
@@ -320,7 +377,7 @@ async fn handle_http_request(
             rx,
             body_bytes_read,
             disconnect,
-        } => (HttpRequestBody::Stream { rx, disconnect }, body_bytes_read),
+        } => (coalesce_h2_body(rx, disconnect), body_bytes_read),
         AppRequestInput::None => (HttpRequestBody::NoBody, None),
     };
     run_http_request(
@@ -332,6 +389,41 @@ async fn handle_http_request(
         std::future::pending(),
     )
     .await
+}
+
+/// Give an already-complete single-frame upload to the buffered-body path.
+/// Never wait for DATA or EOF before dispatching the application.
+fn coalesce_h2_body(
+    mut rx: mpsc::Receiver<StreamInput>,
+    disconnect: std::sync::Arc<RequestInputShared>,
+) -> HttpRequestBody {
+    // This is the first dequeue. Backlog compaction only starts after the
+    // channel fills, so a complete single frame is [Data, EndStream] or
+    // [EndStream]. Leave longer queues to streaming receive coalescing.
+    if matches!(rx.len(), 1 | 2) {
+        match rx.try_recv() {
+            Ok(StreamInput::EndStream) => {
+                disconnect.finish_response();
+                return HttpRequestBody::Single(Bytes::new());
+            },
+            Ok(StreamInput::Data { body, credit }) => match rx.try_recv() {
+                Ok(StreamInput::EndStream) => {
+                    drop(credit);
+                    disconnect.finish_response();
+                    return HttpRequestBody::Single(body);
+                },
+                Ok(second) => disconnect.requeue_chunk_with_pending(body, credit, second),
+                Err(_) => disconnect.set_pending(StreamInput::Data { body, credit }),
+            },
+            Ok(
+                other @ (StreamInput::BufferedData { .. }
+                | StreamInput::DataBatch { .. }
+                | StreamInput::Reset(_)),
+            ) => disconnect.set_pending(other),
+            Err(_) => {},
+        }
+    }
+    HttpRequestBody::Stream { rx, disconnect }
 }
 
 fn push_final_response_commands(
@@ -382,24 +474,21 @@ fn append_response_action(
     stream_id: StreamId,
     commands: &mut WriterCommandBatch,
     action: ResponseAction,
-    config: &ServerConfig,
+    defaults: &ResponseHeaderConfig,
 ) -> Result<(), H2CornError> {
     match action {
         ResponseAction::EarlyHint(links) => {
-            commands.push_back(WriterCommand::SendEarlyHint { stream_id, links });
+            commands.push_back(WriterCommand::SendInformational {
+                stream_id,
+                response: Informational::EarlyHint(links),
+            });
         },
         ResponseAction::Final { mut start, body } => {
             if start.status() == status_code::UPGRADE_REQUIRED {
                 return HttpResponseError::Http2UpgradeUnsupported.err();
             }
             start.strip_http2_only_fields();
-            push_final_response_commands(
-                stream_id,
-                commands,
-                start,
-                body,
-                &config.response_headers,
-            );
+            push_final_response_commands(stream_id, commands, start, body, defaults);
         },
         ResponseAction::Start {
             mut start,
@@ -413,7 +502,7 @@ fn append_response_action(
             // advertise its exact length. Ordinary streams keep their checked
             // declaration, if any.
             let length = measured_length.or_else(|| start.declared_content_length());
-            start.prepare_final(&config.response_headers, length);
+            start.prepare_final(defaults, length);
             start.strip_http2_only_fields();
             let (status, headers) = start.into_status_headers();
             commands.push_back(WriterCommand::SendHeaders {
@@ -465,21 +554,26 @@ mod tests {
     use std::io::Write as _;
     use std::sync::Arc;
 
+    use bytes::Bytes;
+    use tokio::sync::{mpsc, oneshot};
+
     use super::{
-        FinalResponseBody, H2HttpTransport, WriterCommand, WriterCommandBatch,
+        FinalResponseBody, H2HttpTransport, WriterCommand, WriterCommandBatch, coalesce_h2_body,
         push_final_response_commands,
     };
-    use crate::bridge::HttpOutboundEvent;
+    use crate::bridge::{HttpOutboundEvent, RequestInputShared};
     use crate::config::ResponseHeaderConfig;
     use crate::h2::frame::{ErrorCode, StreamId};
     use crate::h2::writer::{GatedWriter, ResponseClose, init_writer};
-    use crate::http::app::HttpSendDisposition;
+    use crate::http::app::{HttpRequestBody, HttpSendDisposition};
     use crate::http::header::ResponseConnectionDirective;
     use crate::http::response::{
-        FileSegment, HttpResponseTransport as _, ResponseAction, ResponseStart,
+        FileSegment, HttpResponseTransport as _, ResponseActions, ResponseController,
+        ResponseStart, apply_admitted_http_event,
     };
     use crate::http::types::{FinalResponseStatus, ResponseHeaders, status_code};
-    use crate::runtime::test_fixtures;
+    use crate::log::ResponseLogState;
+    use crate::runtime::{StreamInput, test_fixtures};
 
     #[tokio::test]
     async fn retired_upgrade_stops_waiting_for_a_siblings_credit() {
@@ -611,8 +705,87 @@ mod tests {
         assert!(transport.new_http_send_state(None).0.is_closed());
     }
 
+    #[rstest::rstest]
+    #[case::failed_application(false)]
+    #[case::cancelled_send(true)]
     #[tokio::test]
-    async fn producer_failure_reaches_queued_output_after_send_buffer_teardown() {
+    async fn pathsend_does_not_wait_for_sibling_credit_after_cancellation(
+        #[case] cancel_send: bool,
+    ) {
+        let (mut writer, connection) = init_writer(
+            GatedWriter::new(usize::MAX, true),
+            test_fixtures::server_config(),
+            None,
+        )
+        .await
+        .unwrap();
+        let id = StreamId::new(1).unwrap();
+        writer.register_stream(id, None);
+        let mut transport = H2HttpTransport::new(&connection, id);
+        let (send, mut buffer) = transport.new_http_send_state(None);
+        let budget = connection.response_byte_budget_ref();
+        let _held = budget.try_acquire(budget.available()).unwrap();
+        let (written, ack) = oneshot::channel();
+        assert!(matches!(
+            send.push_or_forward(HttpOutboundEvent::Start {
+                status: FinalResponseStatus::new(status_code::OK).unwrap(),
+                headers: ResponseHeaders::new(),
+                trailers: false,
+                directive: ResponseConnectionDirective::default(),
+            }),
+            HttpSendDisposition::Buffered
+        ));
+        assert!(matches!(
+            send.push_or_forward(HttpOutboundEvent::PathSend {
+                path: "not-opened".into(),
+                written: Some(written),
+            }),
+            HttpSendDisposition::Buffered
+        ));
+        let mut controller = ResponseController::new(true, false);
+        let mut actions = ResponseActions::new();
+        let mut log = ResponseLogState::default();
+        let start = buffer.take_ready().unwrap();
+        apply_admitted_http_event(
+            &mut controller,
+            &mut transport,
+            &mut actions,
+            &mut log,
+            Some(&buffer),
+            start,
+        )
+        .await
+        .unwrap();
+        let event = buffer.take_ready().unwrap();
+        let mut pending = std::pin::pin!(apply_admitted_http_event(
+            &mut controller,
+            &mut transport,
+            &mut actions,
+            &mut log,
+            Some(&buffer),
+            event,
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        if cancel_send {
+            drop(ack);
+        } else {
+            send.failure_notification().unwrap().application_failed();
+        }
+        // A cancelled file operation reports its own failure. A failed
+        // producer instead delivers the original exception via the task.
+        let std::task::Poll::Ready(result) = pending.as_mut().poll(&mut cx) else {
+            panic!("a cancelled file operation must not require peer credit");
+        };
+        assert_eq!(result.is_err(), cancel_send);
+        assert!(writer.take_response_closes().is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::before_handoff(true)]
+    #[case::after_send_buffer_teardown(false)]
+    #[tokio::test]
+    async fn producer_failure_reaches_queued_output(#[case] failed_first: bool) {
         let target = GatedWriter::new(usize::MAX, true);
         let wire = Arc::clone(&target.0);
         let (mut writer, connection) =
@@ -624,10 +797,11 @@ mod tests {
         writer.register_stream(id, None);
         let (send, buffer) = {
             let mut transport = H2HttpTransport::new(&connection, id);
-            let (send, buffer) = transport.new_http_send_state(None);
+            let (send, mut buffer) = transport.new_http_send_state(None);
             for event in [
                 HttpOutboundEvent::Start {
-                    status: FinalResponseStatus::new(status_code::OK).unwrap(),
+                    // Same status as a driver's substitute, different owner.
+                    status: FinalResponseStatus::new(status_code::INTERNAL_SERVER_ERROR).unwrap(),
                     headers: ResponseHeaders::new(),
                     trailers: false,
                     directive: ResponseConnectionDirective::default(),
@@ -642,20 +816,31 @@ mod tests {
                     HttpSendDisposition::Buffered | HttpSendDisposition::Sent
                 ));
             }
-            transport
-                .apply_response_action(ResponseAction::Final {
-                    start: ResponseStart::new(status_code::OK, ResponseHeaders::new()),
-                    body: FinalResponseBody::Empty,
-                })
+            if failed_first {
+                send.failure_notification().unwrap().application_failed();
+            }
+            let mut controller = ResponseController::new(false, false);
+            while let Some(event) = buffer.take_ready() {
+                apply_admitted_http_event(
+                    &mut controller,
+                    &mut transport,
+                    &mut ResponseActions::new(),
+                    &mut ResponseLogState::default(),
+                    Some(&buffer),
+                    event,
+                )
                 .await
                 .unwrap();
+            }
             (send, buffer)
         };
         drop(connection);
         drop(buffer);
-        send.failure_notification()
-            .expect("HTTP/2 publishes producer failure independently of command admission")
-            .application_failed();
+        if !failed_first {
+            send.failure_notification()
+                .expect("HTTP/2 publishes producer failure independently of command admission")
+                .application_failed();
+        }
         drop(send);
         writer.drain_app_writes().unwrap();
         writer.flush().await.unwrap();
@@ -707,12 +892,14 @@ mod tests {
             },
             other @ (WriterCommand::SendFinal { .. }
             | WriterCommand::SendTrailers { .. }
-            | WriterCommand::SendEarlyHint { .. }
+            | WriterCommand::SendInformational { .. }
             | WriterCommand::SendData { .. }
             | WriterCommand::SendWebSocketData { .. }
+            | WriterCommand::BeginFile { .. }
             | WriterCommand::SendFile { .. }
             | WriterCommand::SendReset { .. }
             | WriterCommand::ResetStream { .. }
+            | WriterCommand::ExpandInput(_)
             | WriterCommand::SendSettingsAck
             | WriterCommand::StopRequest(_)
             | WriterCommand::SendWindowUpdate { .. }
@@ -761,12 +948,14 @@ mod tests {
             },
             other @ (WriterCommand::SendFinal { .. }
             | WriterCommand::SendTrailers { .. }
-            | WriterCommand::SendEarlyHint { .. }
+            | WriterCommand::SendInformational { .. }
             | WriterCommand::SendData { .. }
             | WriterCommand::SendWebSocketData { .. }
+            | WriterCommand::BeginFile { .. }
             | WriterCommand::SendFile { .. }
             | WriterCommand::SendReset { .. }
             | WriterCommand::ResetStream { .. }
+            | WriterCommand::ExpandInput(_)
             | WriterCommand::SendSettingsAck
             | WriterCommand::StopRequest(_)
             | WriterCommand::SendWindowUpdate { .. }
@@ -776,5 +965,80 @@ mod tests {
             },
         }
         assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn coalesce_h2_body_single_data_and_end_stream() {
+        let (tx, rx) = mpsc::channel(4);
+        let disconnect = std::sync::Arc::new(RequestInputShared::default());
+        tx.try_send(StreamInput::data(Bytes::from_static(b"hello")))
+            .unwrap();
+        tx.try_send(StreamInput::EndStream).unwrap();
+        match coalesce_h2_body(rx, std::sync::Arc::clone(&disconnect)) {
+            HttpRequestBody::Single(body) => assert_eq!(body.as_ref(), b"hello"),
+            HttpRequestBody::NoBody | HttpRequestBody::Stream { .. } => {
+                panic!("expected HttpRequestBody::Single")
+            },
+        }
+        assert!(disconnect.response_finished());
+    }
+
+    #[test]
+    fn coalesce_h2_body_empty_end_stream() {
+        let (tx, rx) = mpsc::channel(4);
+        let disconnect = std::sync::Arc::new(RequestInputShared::default());
+        tx.try_send(StreamInput::EndStream).unwrap();
+        match coalesce_h2_body(rx, std::sync::Arc::clone(&disconnect)) {
+            HttpRequestBody::Single(body) => assert!(body.is_empty()),
+            HttpRequestBody::NoBody | HttpRequestBody::Stream { .. } => {
+                panic!("expected HttpRequestBody::Single")
+            },
+        }
+        assert!(disconnect.response_finished());
+    }
+
+    #[test]
+    fn coalesce_h2_body_keeps_streaming_when_incomplete_or_multi_chunk() {
+        // Single chunk without EndStream stays Stream with item preserved in pending
+        let (tx, rx) = mpsc::channel(4);
+        let disconnect = std::sync::Arc::new(RequestInputShared::default());
+        tx.try_send(StreamInput::data(Bytes::from_static(b"part1")))
+            .unwrap();
+        match coalesce_h2_body(rx, std::sync::Arc::clone(&disconnect)) {
+            HttpRequestBody::Stream { .. } => {},
+            HttpRequestBody::NoBody | HttpRequestBody::Single(_) => {
+                panic!("expected HttpRequestBody::Stream")
+            },
+        }
+        assert!(!disconnect.response_finished());
+
+        // Two chunks stay Stream with both preserved (requeued + pending)
+        let (tx, rx) = mpsc::channel(4);
+        let disconnect = std::sync::Arc::new(RequestInputShared::default());
+        tx.try_send(StreamInput::data(Bytes::from_static(b"part1")))
+            .unwrap();
+        tx.try_send(StreamInput::data(Bytes::from_static(b"part2")))
+            .unwrap();
+        match coalesce_h2_body(rx, std::sync::Arc::clone(&disconnect)) {
+            HttpRequestBody::Stream { .. } => {},
+            HttpRequestBody::NoBody | HttpRequestBody::Single(_) => {
+                panic!("expected HttpRequestBody::Stream")
+            },
+        }
+        assert!(!disconnect.response_finished());
+
+        // Data followed by Reset stays Stream
+        let (tx, rx) = mpsc::channel(4);
+        let disconnect = std::sync::Arc::new(RequestInputShared::default());
+        tx.try_send(StreamInput::data(Bytes::from_static(b"part1")))
+            .unwrap();
+        tx.try_send(StreamInput::Reset(ErrorCode::CANCEL)).unwrap();
+        match coalesce_h2_body(rx, std::sync::Arc::clone(&disconnect)) {
+            HttpRequestBody::Stream { .. } => {},
+            HttpRequestBody::NoBody | HttpRequestBody::Single(_) => {
+                panic!("expected HttpRequestBody::Stream")
+            },
+        }
+        assert!(!disconnect.response_finished());
     }
 }

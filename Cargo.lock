@@ -1100,7 +1100,7 @@ dependencies = [
 
 [[package]]
 name = "h2corn"
-version = "7.0.0"
+version = "8.0.0"
 dependencies = [
  "anstream",
  "atoi_simd",
@@ -1108,6 +1108,7 @@ dependencies = [
  "bitflags",
  "bytes",
  "flate2",
+ "h2corn-fast",
  "http",
  "httpdate",
  "libc",
@@ -1130,6 +1131,10 @@ dependencies = [
  "x509-cert",
  "zerocopy",
 ]
+
+[[package]]
+name = "h2corn-fast"
+version = "0.1.0"
 
 [[package]]
 name = "h3o"

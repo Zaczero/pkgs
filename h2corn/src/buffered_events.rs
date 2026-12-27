@@ -9,6 +9,15 @@ pub(crate) struct BufferedStateInner<S, T, const N: usize> {
     pub(crate) queue: InlineFifo<T, N>,
 }
 
+impl<S, T, const N: usize> BufferedStateInner<S, T, N> {
+    pub(crate) fn new(state: S) -> Self {
+        Self {
+            state,
+            queue: InlineFifo::new(),
+        }
+    }
+}
+
 pub(crate) struct BufferedState<S, T, const N: usize> {
     inner: Mutex<BufferedStateInner<S, T, N>>,
     ready: Notify,
@@ -17,10 +26,7 @@ pub(crate) struct BufferedState<S, T, const N: usize> {
 impl<S, T, const N: usize> BufferedState<S, T, N> {
     pub(crate) fn new(state: S) -> Self {
         Self {
-            inner: Mutex::new(BufferedStateInner {
-                state,
-                queue: InlineFifo::new(),
-            }),
+            inner: Mutex::new(BufferedStateInner::new(state)),
             ready: Notify::new(),
         }
     }

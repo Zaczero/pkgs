@@ -15,7 +15,7 @@ use rustix::fs::{Advice, fadvise};
 use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
 use tokio::task::{JoinHandle, spawn_blocking};
 
-use crate::config::{PATHSEND_PRELOAD_MAX, PATHSEND_READ_BUFFER_SIZE};
+use crate::config::{PATHSEND_OPEN_CHARGE, PATHSEND_PRELOAD_MAX, PATHSEND_READ_BUFFER_SIZE};
 use crate::error::{H2CornError, PathsendError};
 use crate::http::response::ResponseBytePermit;
 
@@ -41,9 +41,7 @@ pub(crate) struct FileStreamer {
     ///
     /// Boxed, and this one is measured: inline it takes the streamer past a
     /// buffered chunk in size, which then sets every slot of the writer's
-    /// inline body queue. `None` for pathsend, so the allocation only happens
-    /// for a credited zerocopysend segment -- next to the file I/O it is
-    /// already doing.
+    /// inline body queue.
     credit: Option<Box<ResponseBytePermit>>,
 }
 
@@ -76,17 +74,10 @@ impl SendfileCursor<'_> {
 impl Drop for SendfileCursor<'_> {
     fn drop(&mut self) {
         debug_assert!(*self.file_offset >= self.initial_offset);
-        let advanced = self
-            .file_offset
-            .checked_sub(self.initial_offset)
-            .expect("sendfile offset only advances");
+        let advanced = self.file_offset.saturating_sub(self.initial_offset);
         debug_assert!(advanced <= *self.unread_file_len as u64);
-        let advanced =
-            usize::try_from(advanced).expect("sendfile advance fits admitted file segment");
-        *self.unread_file_len = self
-            .unread_file_len
-            .checked_sub(advanced)
-            .expect("sendfile advance fits unread file segment");
+        let advanced = usize::try_from(advanced).unwrap_or(*self.unread_file_len);
+        *self.unread_file_len = self.unread_file_len.saturating_sub(advanced);
     }
 }
 
@@ -381,8 +372,27 @@ pub(crate) enum PathSource {
     File(File),
 }
 
-pub(crate) async fn open_pathsend_file(path: PathBuf) -> Result<(PathSource, usize), H2CornError> {
-    Ok(spawn_blocking(move || open_pathsend_file_blocking(path)).await??)
+pub(crate) async fn open_pathsend_file(
+    path: PathBuf,
+    credit: Option<ResponseBytePermit>,
+) -> Result<(PathSource, usize, Option<ResponseBytePermit>), H2CornError> {
+    // Dropping the request cannot cancel an in-flight blocking open/read.
+    spawn_blocking(move || {
+        let mut credit = credit;
+        let (source, len) = open_pathsend_file_blocking(path)?;
+        if let PathSource::Buffered(_) = &source
+            && let Some(permit) = &mut credit
+        {
+            // Preloading closed the descriptor. Only the returned bytes remain.
+            permit.release_written(
+                PATHSEND_OPEN_CHARGE
+                    .checked_sub(len)
+                    .expect("bounded preload"),
+            );
+        }
+        Ok((source, len, credit))
+    })
+    .await?
 }
 
 /// Read at an explicit offset without disturbing the handle's position.
@@ -430,6 +440,7 @@ fn open_pathsend_file_blocking(path: PathBuf) -> Result<(PathSource, usize), Pat
             .map_err(|err| PathsendError::open_failed(&path, err))?;
         // Preloaded length is the bytes actually read, not the fstat snapshot
         // alone — a concurrent truncate is reflected in the response length.
+        data.shrink_to_fit();
         let read_len = data.len();
         return Ok((PathSource::Buffered(data.into()), read_len));
     }
@@ -462,6 +473,7 @@ fn open_pathsend_file_blocking(path: PathBuf) -> Result<(PathSource, usize), Pat
             .take(len as u64)
             .read_to_end(&mut data)
             .map_err(|err| PathsendError::open_failed(&path, err))?;
+        data.shrink_to_fit();
         let read_len = data.len();
         return Ok((PathSource::Buffered(data.into()), read_len));
     }
@@ -485,7 +497,7 @@ mod tests {
         FileStreamer, PATHSEND_SENDFILE_MIN, PathReadResult, PathReadState, PathSource,
         allocate_read_buffer, open_pathsend_file, open_pathsend_file_blocking, read_at_buffer,
     };
-    use crate::config::{PATHSEND_PRELOAD_MAX, PATHSEND_READ_BUFFER_SIZE};
+    use crate::config::{PATHSEND_OPEN_CHARGE, PATHSEND_PRELOAD_MAX, PATHSEND_READ_BUFFER_SIZE};
     use crate::error::{ErrorKind, PathsendError};
 
     #[test]
@@ -750,13 +762,22 @@ mod tests {
 
     #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot open files with O_NONBLOCK")]
-    async fn open_async_returns_descriptor_length() {
+    async fn preload_retains_only_the_actual_length() {
+        use crate::http::response::ResponseByteBudget;
         let payload = b"async-open";
         let path = temp_file(payload);
-        let (source, len) = open_pathsend_file(path.to_path_buf())
+        let pool = ResponseByteBudget::new(u32::try_from(PATHSEND_OPEN_CHARGE).unwrap());
+        let reserved = pool.try_acquire(PATHSEND_OPEN_CHARGE).unwrap();
+        let (source, len, credit) = open_pathsend_file(path.to_path_buf(), reserved)
             .await
             .expect("async open admits regular file");
         assert_eq!(len, payload.len());
         assert!(matches!(source, PathSource::Buffered(_)));
+        assert_eq!(
+            pool.available().checked_add(len),
+            Some(PATHSEND_OPEN_CHARGE)
+        );
+        drop(credit);
+        assert_eq!(pool.available(), PATHSEND_OPEN_CHARGE);
     }
 }

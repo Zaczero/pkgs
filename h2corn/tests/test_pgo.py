@@ -56,7 +56,7 @@ def test_generator_records_joined_worker_before_retirement(tmp_path, monkeypatch
             state = supervisor_type(
                 app=None,
                 config=h2corn.Config(),
-                fds=(),
+                sockets=(),
                 identity=None,
                 prepared_config=None,
                 selector=None,

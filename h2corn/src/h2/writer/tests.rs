@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::io;
-use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,9 +15,10 @@ use super::{
 use crate::bridge::PayloadBytes;
 use crate::h2::ResponseClose;
 use crate::h2::frame::{self, ErrorCode, FramePayloadLen, StreamId, WindowIncrement};
+use crate::h2::writer::Informational;
 use crate::http::pathsend::FileStreamer;
 use crate::http::response::ResponseByteBudget;
-use crate::http::types::{ResponseHeaders, status_code};
+use crate::http::types::{EarlyHintLinks, ResponseHeaders, status_code};
 use crate::runtime::{ApplicationFailure as _, test_fixtures};
 use crate::sendfile::WriteTarget;
 
@@ -441,7 +441,10 @@ async fn settings_replans_unstarted_data_without_spending_uncommitted_credit(
         .send_headers(id, status_code::OK, ResponseHeaders::new(), false)
         .unwrap();
     writer.flush().await.unwrap();
-    writer.writer = BufWriter::with_capacity(1, GatedWriter(Arc::clone(&gate)));
+    writer.writer = BufWriter::with_capacity(
+        1,
+        crate::write_progress::Output::new(GatedWriter(Arc::clone(&gate))),
+    );
     writer.peer_max_frame_size = FramePayloadLen::constant(64 * 1024);
     gate.lock().bytes.clear();
     gate.lock().allowance = 0;
@@ -536,7 +539,7 @@ async fn empty_terminal_file_finishes_after_the_last_connection_credit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn partial_progress_does_not_renew_the_socket_write_bound() {
+async fn partial_progress_renews_the_socket_write_bound() {
     let target = GatedWriter::new(7, true);
     let gate = Arc::clone(&target.0);
     let mut config = test_fixtures::server_config_parts();
@@ -556,7 +559,10 @@ async fn partial_progress_does_not_renew_the_socket_write_bound() {
     tokio::time::advance(std::time::Duration::from_secs(4)).await;
     gate.lock().allowance = 1;
     assert!(writer.poll_egress(&mut cx).is_pending());
-    assert_eq!(writer.next_write_deadline(), Some(deadline));
+    assert_eq!(
+        writer.next_write_deadline(),
+        deadline.checked_add(Duration::from_secs(4))
+    );
     assert!(writer.next_response_stall_deadline().is_none());
     drop(writer);
 }
@@ -825,7 +831,10 @@ async fn final_body_preserves_stall_anchor_when_settings_reduce_credit(
     let target = GatedWriter::new(0, true);
     let gate = Arc::clone(&target.0);
     let mut writer = WriterState::new_test(target);
-    writer.writer = BufWriter::with_capacity(1, GatedWriter(Arc::clone(&gate)));
+    writer.writer = BufWriter::with_capacity(
+        1,
+        crate::write_progress::Output::new(GatedWriter(Arc::clone(&gate))),
+    );
     let id = StreamId::new(1).unwrap();
     let budget = ResponseByteBudget::new(8);
     writer.register_stream(id, Some(Duration::from_secs(10)));
@@ -897,7 +906,10 @@ async fn failed_final_response_finishes_only_the_started_frame(#[case] data_star
     let target = GatedWriter::new(0, true);
     let gate = Arc::clone(&target.0);
     let mut writer = WriterState::new_test(target);
-    writer.writer = BufWriter::with_capacity(1, GatedWriter(Arc::clone(&gate)));
+    writer.writer = BufWriter::with_capacity(
+        1,
+        crate::write_progress::Output::new(GatedWriter(Arc::clone(&gate))),
+    );
     let id = StreamId::new(1).unwrap();
     let budget = ResponseByteBudget::new(8);
     writer
@@ -1140,11 +1152,11 @@ impl WriteTarget for FailingWriter {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn initial_settings_saturate_an_oversized_header_list_limit() {
     let mut config = test_fixtures::server_config_parts();
-    let max_wire_value = usize::try_from(u32::MAX).expect("64-bit test host");
-    config.http2.max_header_list_size = NonZeroUsize::new(max_wire_value + 1);
+    config.http2.max_header_list_size = std::num::NonZeroUsize::new(1_usize << 32);
 
     assert_eq!(
         super::initial_settings(&config).max_header_list_size,
@@ -1327,12 +1339,10 @@ async fn failed_headers_and_data_writes_mark_streams_as_abort() {
         .flush()
         .await
         .expect_err("header output failure ends the connection");
-    assert!(
-        writer
-            .take_response_closes()
-            .iter()
-            .all(|(kind, _)| *kind == ResponseClose::Abort)
-    );
+    assert_eq!(writer.take_response_closes().as_slice(), &[(
+        ResponseClose::Abort,
+        stream_id
+    )]);
     drop(writer);
 
     let fail_writes = Arc::new(AtomicBool::new(false));
@@ -1361,12 +1371,10 @@ async fn failed_headers_and_data_writes_mark_streams_as_abort() {
         })
         .expect("data enters the stream queue");
     writer.flush().await.unwrap_err();
-    assert!(
-        writer
-            .take_response_closes()
-            .iter()
-            .all(|(kind, _)| *kind == ResponseClose::Abort)
-    );
+    assert_eq!(writer.take_response_closes().as_slice(), &[(
+        ResponseClose::Abort,
+        stream_id
+    )]);
     drop(writer);
 }
 
@@ -1712,13 +1720,96 @@ fn settings_changes_preserve_signed_stream_window_debt() {
 }
 
 #[tokio::test]
-async fn reset_stream_before_flush_preserves_first_error_code() {
+async fn stalled_flush_keeps_upload_invitations_ordered_with_app_replies() {
     let target = GatedWriter::new(usize::MAX, true);
     let gate = Arc::clone(&target.0);
-    let mut writer = WriterState::new_test(target);
+    let (mut writer, connection) = super::init_writer(target, test_fixtures::server_config(), None)
+        .await
+        .unwrap();
+    gate.lock().flushable = false;
+    let download = StreamId::new(1).unwrap();
+    writer
+        .send_headers(download, status_code::OK, ResponseHeaders::new(), true)
+        .unwrap();
+    assert!(
+        writer
+            .poll_egress(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+
+    // More admitted uploads than the connection control queue can hold.
+    let uploads: Vec<_> = (3_u32..)
+        .step_by(2)
+        .take(65)
+        .map(|id| StreamId::new(id).unwrap())
+        .collect();
+    for &id in &uploads {
+        writer.register_stream(id, None);
+        connection.send_continue(id);
+    }
+    let early = uploads[0];
+    let mut commands = WriterCommandBatch::new();
+    commands.push_back(WriterCommand::SendInformational {
+        stream_id: early,
+        response: Informational::EarlyHint(EarlyHintLinks::default()),
+    });
+    connection
+        .send_commands(early, &mut commands)
+        .await
+        .unwrap();
+    connection
+        .send_headers(early, status_code::OK, ResponseHeaders::new(), true)
+        .await
+        .unwrap();
+    writer.ping_ack([0; 8]).unwrap();
+    release(&gate);
+    writer.flush().await.unwrap();
+
+    let mut decoder = crate::hpack::Decoder::new(4096);
+    let mut statuses = std::collections::BTreeMap::<_, Vec<(u8, [u8; 3])>>::new();
+    let output = frames(&gate.lock().bytes);
+    assert!(output.iter().any(|frame| frame.0 == 6));
+    for (kind, flags, stream, mut block) in output {
+        if kind == 1 {
+            decoder
+                .decode_bytes(&mut block, |field| {
+                    if field.name() == b":status" {
+                        statuses
+                            .entry(stream)
+                            .or_default()
+                            .push((flags & 1, field.value().try_into().unwrap()));
+                    }
+                })
+                .unwrap();
+        }
+    }
+    assert_eq!(statuses[&download.get()], [(1, *b"200")]);
+    for id in uploads {
+        if id == early {
+            assert_eq!(statuses[&id.get()], [
+                (0, *b"100"),
+                (0, *b"103"),
+                (1, *b"200")
+            ]);
+        } else {
+            assert_eq!(statuses[&id.get()], [(0, *b"100")]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn reset_before_flush_drops_continue_and_preserves_first_error_code() {
+    let target = GatedWriter::new(usize::MAX, true);
+    let gate = Arc::clone(&target.0);
+    let (mut writer, connection) = super::init_writer(target, test_fixtures::server_config(), None)
+        .await
+        .unwrap();
+    gate.lock().bytes.clear();
     let id = StreamId::new(1).unwrap();
     writer.register_stream(id, None);
+    connection.send_continue(id);
     writer.reset_stream(id, ErrorCode::PROTOCOL_ERROR).unwrap();
+    assert!(!writer.has_queued_app_writes());
     writer.reset_stream(id, ErrorCode::STREAM_CLOSED).unwrap();
     writer.flush().await.unwrap();
     let output = frames(&gate.lock().bytes);
@@ -1727,5 +1818,40 @@ async fn reset_stream_before_flush_preserves_first_error_code() {
     assert_eq!(
         output[0].3.as_ref(),
         &ErrorCode::PROTOCOL_ERROR.to_be_bytes()
+    );
+}
+
+#[tokio::test]
+async fn first_read_grant_is_once_only_and_loses_to_reset_or_end_stream() {
+    use crate::runtime::InputDemand as _;
+    let target = GatedWriter::new(usize::MAX, true);
+    let gate = Arc::clone(&target.0);
+    let mut writer = WriterState::new_test(target);
+    let stalled = StreamId::new(1).unwrap();
+    writer.register_stream(stalled, None);
+    writer.ingress.gate(stalled).unwrap().start_reading();
+    writer.drain_app_writes().unwrap();
+    writer.finish_input(stalled);
+    let [reset, ended, open] = [3, 5, 7].map(|n| StreamId::new(n).unwrap());
+    for id in [reset, ended, open] {
+        writer.register_stream(id, None);
+        let demand = writer.ingress.gate(id).unwrap();
+        demand.start_reading();
+        demand.start_reading();
+    }
+    writer.reset_stream(reset, ErrorCode::CANCEL).unwrap();
+    writer.finish_input(ended);
+    writer.flush().await.unwrap();
+    writer.drain_app_writes().unwrap();
+    writer.flush().await.unwrap();
+    let updates: Vec<_> = frames(&gate.lock().bytes)
+        .into_iter()
+        .filter(|frame| frame.0 == 8)
+        .collect();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].2, open.get());
+    assert_eq!(
+        updates[0].3.as_ref(),
+        &((8_u32 << 20) - (256 << 10)).to_be_bytes()
     );
 }

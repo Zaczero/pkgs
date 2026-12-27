@@ -5,7 +5,6 @@ import pytest
 from h2corn import Config
 
 from tests._support import (
-    find_free_port,
     h2_request,
     http1_request,
     proxy_v1_prefix,
@@ -13,6 +12,7 @@ from tests._support import (
     read_http1_response,
     running_server,
     server_port,
+    two_listener_server,
 )
 
 pytestmark = pytest.mark.asyncio
@@ -1025,16 +1025,8 @@ async def test_proxy_protocol_v2_zero_destination_uses_actual_multi_bind_listene
         })
         await send({'type': 'http.response.body', 'body': payload})
 
-    # Two listeners on one host need distinct ports; multiple port-0 binds
-    # deliberately share one ephemeral port (for 0.0.0.0 + [::] pairs), so
-    # this is one of the few in-process cases that must pre-allocate.
-    ports = (find_free_port(), find_free_port())
-    config = Config(
-        bind=tuple(f'127.0.0.1:{port}' for port in ports),
-        trusted_peers=('127.0.0.1',),
-        proxy_protocol='v2',
-    )
-    async with running_server(app, config):
+    config = Config(trusted_peers=('127.0.0.1',), proxy_protocol='v2')
+    async with two_listener_server(app, config) as ports:
         second_port = ports[1]
         status, body = await asyncio.wait_for(
             h2_request(

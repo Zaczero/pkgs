@@ -73,7 +73,7 @@ impl StreamLengthCheck {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SuppressedLengthMode {
+enum SuppressedLengthMode {
     Described,
     Absent,
     Zero,
@@ -106,7 +106,7 @@ impl SuppressedLengthMode {
 /// each forbids content for its own reason: a `HEAD` response describes a body
 /// it does not send, while 204 and 205 have no content to describe at all.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ResponsePayload {
+enum ResponsePayload {
     /// Written as the application sends it.
     Send,
     /// Suppressed, with `Content-Length` either describing the body (`HEAD`,
@@ -115,7 +115,7 @@ pub(crate) enum ResponsePayload {
 }
 
 impl ResponsePayload {
-    pub(crate) const fn resolve(head_only: bool, status: http::types::HttpStatusCode) -> Self {
+    const fn resolve(head_only: bool, status: http::types::HttpStatusCode) -> Self {
         match status.get() {
             204 => Self::Suppressed(SuppressedLengthMode::Absent),
             205 => Self::Suppressed(SuppressedLengthMode::Zero),
@@ -379,104 +379,22 @@ impl ResponseController {
         Ok(())
     }
 
-    pub(crate) fn handle_pathsend_substitute(
-        &mut self,
-        actions: &mut actions::ResponseActions,
-        status: http::types::HttpStatusCode,
-    ) -> Result<(), error::H2CornError> {
-        let started = self.take_started(error::HttpResponseError::PathsendBeforeStart)?;
-        let StartedPhase::Unsent { .. } = &started.phase else {
-            self.state = ResponseState::Started(started);
-            return error::HttpResponseError::PathsendMixedWithBody.err();
-        };
-        let start = actions::ResponseStart::from_final(
-            http::types::FinalResponseStatus::new(status)
-                .expect("pathsend substitutions are final response statuses"),
-            http::types::ResponseHeaders::new(),
-            http::header::ResponseConnectionDirective::default(),
-        );
-        // A 403 or 404 replaces the application's status and representation,
-        // but the request is still a HEAD and the app may still send trailers.
-        self.state = if self.head_only {
-            finish_suppressed(actions, start, None, started.expects_trailers)
-        } else if started.expects_trailers {
-            actions.push(actions::ResponseAction::Start {
-                start,
-                expects_trailers: true,
-                measured_length: None,
-            });
-            ResponseState::waiting_for_trailers()
-        } else {
-            actions.push(actions::ResponseAction::Final {
-                start,
-                body: actions::FinalResponseBody::Empty,
-            });
-            ResponseState::Complete
-        };
-        Ok(())
-    }
-
-    pub(crate) fn handle_pathsend(
-        &mut self,
-        actions: &mut actions::ResponseActions,
-        source: http::pathsend::PathSource,
-        len: usize,
-    ) -> Result<(), error::H2CornError> {
+    /// Validate the order before reserving credit or opening the file. The
+    /// borrowed controller cannot accept another event during the open.
+    pub(super) fn pathsend(&mut self) -> Result<PendingPath<'_>, error::H2CornError> {
         let started = self.take_started(error::HttpResponseError::PathsendBeforeStart)?;
         let StartedPhase::Unsent { start, payload } = started.phase else {
             self.state = ResponseState::Started(started);
             return error::HttpResponseError::PathsendMixedWithBody.err();
         };
-        let expects_trailers = started.expects_trailers;
-
-        // Pathsend is the whole representation, not a stream prefix. Its
-        // measured length (including zero) supersedes a stale declaration.
-        if let ResponsePayload::Suppressed(mode) = payload {
-            let content_length = mode.content_length(Some(len));
-            self.state = finish_suppressed(actions, start, content_length, expects_trailers);
-            return Ok(());
-        }
-
-        if expects_trailers {
-            actions.push(actions::ResponseAction::Start {
-                start,
-                expects_trailers: true,
-                measured_length: Some(len),
-            });
-            match source {
-                http::pathsend::PathSource::Buffered(data) => {
-                    if !data.is_empty() {
-                        actions.push(actions::ResponseAction::Body(actions::ResponseBody::new(
-                            data.into(),
-                        )));
-                    }
-                },
-                http::pathsend::PathSource::File(file) => {
-                    actions.push(actions::ResponseAction::File(actions::FileSegment::new(
-                        file, 0, len, None,
-                    )));
-                },
-            }
-            self.state = ResponseState::waiting_for_trailers();
-            return Ok(());
-        }
-
-        let body = match source {
-            // Preloaded files travel the ordinary body path (vectored
-            // chunk emission downstream); the file is already closed.
-            http::pathsend::PathSource::Buffered(data) if data.is_empty() => {
-                actions::FinalResponseBody::Empty
-            },
-            http::pathsend::PathSource::Buffered(data) => {
-                actions::FinalResponseBody::Bytes(actions::ResponseBody::new(data.into()))
-            },
-            http::pathsend::PathSource::File(file) => {
-                actions::FinalResponseBody::File(actions::FileSegment::new(file, 0, len, None))
-            },
-        };
-        actions.push(actions::ResponseAction::Final { start, body });
-        self.state = ResponseState::Complete;
-        Ok(())
+        // If the open fails without a substitute we still owe an error reply.
+        self.state = ResponseState::WaitingForStart;
+        Ok(PendingPath {
+            controller: self,
+            start,
+            payload,
+            expects_trailers: started.expects_trailers,
+        })
     }
 
     /// One `http.response.zerocopysend` segment.
@@ -646,6 +564,108 @@ impl ResponseController {
     }
 }
 
+pub(super) struct PendingPath<'a> {
+    controller: &'a mut ResponseController,
+    start: actions::ResponseStart,
+    payload: ResponsePayload,
+    expects_trailers: bool,
+}
+
+impl PendingPath<'_> {
+    pub(super) fn substitute(
+        self,
+        actions: &mut actions::ResponseActions,
+        status: http::types::HttpStatusCode,
+    ) {
+        let start = actions::ResponseStart::from_final(
+            http::types::FinalResponseStatus::new(status)
+                .expect("pathsend substitutions are final response statuses"),
+            http::types::ResponseHeaders::new(),
+            http::header::ResponseConnectionDirective::default(),
+        );
+        // A 403 or 404 replaces the application's status and representation,
+        // but the request is still a HEAD and the app may still send trailers.
+        self.controller.state = if self.controller.head_only {
+            finish_suppressed(actions, start, None, self.expects_trailers)
+        } else if self.expects_trailers {
+            actions.push(actions::ResponseAction::Start {
+                start,
+                expects_trailers: true,
+                measured_length: None,
+            });
+            ResponseState::waiting_for_trailers()
+        } else {
+            actions.push(actions::ResponseAction::Final {
+                start,
+                body: actions::FinalResponseBody::Empty,
+            });
+            ResponseState::Complete
+        };
+    }
+
+    pub(super) fn send(
+        self,
+        actions: &mut actions::ResponseActions,
+        source: http::pathsend::PathSource,
+        len: usize,
+        credit: Option<http::response::ResponseBytePermit>,
+    ) {
+        let Self {
+            controller,
+            start,
+            payload,
+            expects_trailers,
+        } = self;
+        // Pathsend is the whole representation, not a stream prefix. Its
+        // measured length (including zero) supersedes a stale declaration.
+        if let ResponsePayload::Suppressed(mode) = payload {
+            let content_length = mode.content_length(Some(len));
+            controller.state = finish_suppressed(actions, start, content_length, expects_trailers);
+            return;
+        }
+
+        if expects_trailers {
+            actions.push(actions::ResponseAction::Start {
+                start,
+                expects_trailers: true,
+                measured_length: Some(len),
+            });
+            match source {
+                http::pathsend::PathSource::Buffered(data) => {
+                    if !data.is_empty() {
+                        actions.push(actions::ResponseAction::Body(
+                            actions::ResponseBody::with_credit(data.into(), credit),
+                        ));
+                    }
+                },
+                http::pathsend::PathSource::File(file) => {
+                    actions.push(actions::ResponseAction::File(actions::FileSegment::new(
+                        file, 0, len, credit,
+                    )));
+                },
+            }
+            controller.state = ResponseState::waiting_for_trailers();
+            return;
+        }
+
+        let body = match source {
+            // Preloaded files travel the ordinary body path (vectored
+            // chunk emission downstream); the file is already closed.
+            http::pathsend::PathSource::Buffered(data) if data.is_empty() => {
+                actions::FinalResponseBody::Empty
+            },
+            http::pathsend::PathSource::Buffered(data) => actions::FinalResponseBody::Bytes(
+                actions::ResponseBody::with_credit(data.into(), credit),
+            ),
+            http::pathsend::PathSource::File(file) => {
+                actions::FinalResponseBody::File(actions::FileSegment::new(file, 0, len, credit))
+            },
+        };
+        actions.push(actions::ResponseAction::Final { start, body });
+        controller.state = ResponseState::Complete;
+    }
+}
+
 /// Complete on the wire even if the application still owes trailers. A
 /// chunk terminator or trailer fields would corrupt the next HTTP/1 response.
 fn finish_suppressed(
@@ -705,44 +725,12 @@ mod tests {
         actions: &mut http::response::ResponseActions,
         event: bridge::HttpOutboundEvent,
     ) -> Result<bool, error::H2CornError> {
-        actions.clear();
-        match event {
-            bridge::HttpOutboundEvent::EarlyHint(links) => {
-                controller.handle_early_hint(actions, links);
-                Ok(false)
-            },
-            bridge::HttpOutboundEvent::Start {
-                status,
-                headers,
-                trailers,
-                directive,
-            } => controller
-                .handle_start(status, headers, trailers, directive)
-                .map(|()| false),
-            bridge::HttpOutboundEvent::Body { body, more_body } => controller
-                .handle_body(actions, body, more_body)
-                .map(|()| false),
-            bridge::HttpOutboundEvent::PathSend { .. } => Ok(true),
-            #[cfg(unix)]
-            bridge::HttpOutboundEvent::ZeroCopySend {
-                file,
-                start,
-                len,
-                more_body,
-            } => controller
-                .handle_zerocopysend(
-                    actions,
-                    http::response::FileSegment::new(file, start, len, None),
-                    more_body,
-                )
-                .map(|()| false),
-            bridge::HttpOutboundEvent::Trailers {
-                headers,
-                more_trailers,
-            } => controller
-                .handle_trailers(actions, headers, more_trailers)
-                .map(|()| false),
-        }
+        http::response::driver::handle_http_event_sync(
+            controller,
+            actions,
+            http::app::AdmittedHttpOutboundEvent::unbounded(event),
+        )
+        .map(|path| path.is_some())
     }
 
     #[test]
@@ -909,13 +897,12 @@ mod tests {
         )
         .expect("response start is accepted");
 
-        controller
-            .handle_pathsend(
-                &mut actions,
-                http::pathsend::PathSource::Buffered(Bytes::from_static(b"hidden")),
-                6,
-            )
-            .expect("suppressed pathsend is accepted");
+        controller.pathsend().unwrap().send(
+            &mut actions,
+            http::pathsend::PathSource::Buffered(Bytes::from_static(b"hidden")),
+            6,
+            None,
+        );
 
         assert!(!controller.is_complete());
         assert!(matches!(
@@ -966,13 +953,12 @@ mod tests {
                 http::header::ResponseConnectionDirective::default(),
             )
             .expect("response start is accepted");
-        controller
-            .handle_pathsend(
-                &mut actions,
-                http::pathsend::PathSource::Buffered(Bytes::from_static(b"hidden")),
-                6,
-            )
-            .expect("suppressed pathsend is accepted");
+        controller.pathsend().unwrap().send(
+            &mut actions,
+            http::pathsend::PathSource::Buffered(Bytes::from_static(b"hidden")),
+            6,
+            None,
+        );
 
         assert!(matches!(
             actions.pop().expect("pathsend completes on the wire"),
@@ -1147,6 +1133,7 @@ mod tests {
                 &mut controller,
                 &mut actions,
                 bridge::HttpOutboundEvent::PathSend {
+                    written: None,
                     path: PathBuf::from("/tmp/demo"),
                 },
             ),
@@ -1154,13 +1141,12 @@ mod tests {
         ));
         let mut file = tempfile::NamedTempFile::new().expect("temp file is created");
         file.write_all(b"demo").unwrap();
-        controller
-            .handle_pathsend(
-                &mut actions,
-                http::pathsend::PathSource::File(file.reopen().expect("temp file opens")),
-                4,
-            )
-            .expect("pathsend is accepted");
+        controller.pathsend().unwrap().send(
+            &mut actions,
+            http::pathsend::PathSource::File(file.reopen().expect("temp file opens")),
+            4,
+            None,
+        );
 
         let Err(err) = event_requests_pathsend(
             &mut controller,
@@ -1228,49 +1214,40 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pathsend_substitute_emits_clean_404_after_start() {
+    #[rstest::rstest]
+    #[case::missing_file(http::types::status_code::NOT_FOUND)]
+    #[case::unreadable_file(http::types::status_code::FORBIDDEN)]
+    fn pathsend_substitute_emits_clean_error_after_start(
+        #[case] status: http::types::HttpStatusCode,
+    ) {
         let mut controller = ResponseController::new(false, false);
         let mut actions = http::response::ResponseActions::new();
 
         start_unary(&mut controller, &mut actions);
         controller
-            .handle_pathsend_substitute(&mut actions, http::types::status_code::NOT_FOUND)
-            .expect("missing file substitutes 404");
+            .pathsend()
+            .unwrap()
+            .substitute(&mut actions, status);
         assert!(controller.is_complete());
-        assert_substitute_final_response(&mut actions, http::types::status_code::NOT_FOUND);
+        assert_substitute_final_response(&mut actions, status);
     }
 
     #[test]
-    fn pathsend_substitute_emits_clean_403_after_start() {
+    fn pathsend_rejected_before_start() {
         let mut controller = ResponseController::new(false, false);
-        let mut actions = http::response::ResponseActions::new();
-
-        start_unary(&mut controller, &mut actions);
-        controller
-            .handle_pathsend_substitute(&mut actions, http::types::status_code::FORBIDDEN)
-            .expect("unreadable file substitutes 403");
-        assert!(controller.is_complete());
-        assert_substitute_final_response(&mut actions, http::types::status_code::FORBIDDEN);
-    }
-
-    #[test]
-    fn pathsend_substitute_rejects_pathsend_before_start() {
-        let mut controller = ResponseController::new(false, false);
-        let mut actions = http::response::ResponseActions::new();
 
         let err = controller
-            .handle_pathsend_substitute(&mut actions, http::types::status_code::NOT_FOUND)
-            .expect_err("pathsend before start is invalid");
+            .pathsend()
+            .err()
+            .expect("pathsend before start is invalid");
         assert!(matches!(
             err.kind(),
             error::ErrorKind::HttpResponse(error::HttpResponseError::PathsendBeforeStart)
         ));
-        assert!(actions.is_empty());
     }
 
     #[test]
-    fn pathsend_substitute_rejects_after_streaming_body() {
+    fn pathsend_rejected_after_streaming_body() {
         let mut controller = ResponseController::new(false, false);
         let mut actions = http::response::ResponseActions::new();
 
@@ -1297,8 +1274,9 @@ mod tests {
         actions.clear();
 
         let err = controller
-            .handle_pathsend_substitute(&mut actions, http::types::status_code::NOT_FOUND)
-            .expect_err("substituting after body is invalid");
+            .pathsend()
+            .err()
+            .expect("substituting after body is invalid");
         assert!(matches!(
             err.kind(),
             error::ErrorKind::HttpResponse(error::HttpResponseError::PathsendMixedWithBody)

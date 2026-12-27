@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, cast
 
 from h2corn._config import ImportSettings
 from h2corn._lifespan import ApplicationFactoryError, LifespanStartupError, cancel_task
-from h2corn._log import Event, ReportedError, exit_on_error, set_format
+from h2corn._log import Event, ImportTargetError, exit_on_error, set_format
 from h2corn._reload import take_reload_parent_liveness_fd
 from h2corn._socket import (
     SignalWakeupPipe,
@@ -32,6 +32,7 @@ from h2corn._socket import (
 from h2corn._systemd import notification_configured, notify_ready, notify_stopping
 
 if TYPE_CHECKING:
+    import socket
     from typing import Protocol
 
     class _WorkerProcess(Protocol):
@@ -131,6 +132,8 @@ class _Worker:
     forced_retirement_reap: bool = False
     #: Spawned to satisfy a SIGTTIN increment rather than to replace capacity.
     scale_up: bool = False
+    #: Present at the latest SIGHUP, even if still starting then.
+    before_reload: bool = False
 
 
 def _restart_worker(worker: _WorkerProcess) -> None:
@@ -208,7 +211,7 @@ def _worker_entry(
     *,
     config: Config,
     worker_max_requests: int | None = None,
-    fds: tuple[int, ...],
+    sockets: tuple[socket.socket, ...],
     identity: ProcessIdentity,
     prepared_config: _PreparedConfig,
     expected_supervisor_pid: int,
@@ -363,7 +366,7 @@ def _worker_entry(
             )
             try:
                 await server._serve_worker_fds(  # pyright: ignore[reportPrivateUsage] - Supervisor-owned entrypoint.
-                    list(fds),
+                    [sock.detach() for sock in sockets],
                     retire_trigger=(
                         (lambda: _send_control(_CONTROL_RETIRE))
                         if config.max_requests is not None
@@ -410,10 +413,14 @@ def _log_startup_failure(phase: str, error: BaseException) -> None:
             detail += (
                 '\n' + ''.join(traceback.format_exception(error.__cause__)).rstrip()
             )
+    elif isinstance(error, ImportTargetError):
+        detail = error.diagnostic()
     else:
         detail = ''.join(traceback.format_exception(error)).rstrip()
     Event.WORKER_FAILED.log(
-        'Worker [{worker_pid}] failed {phase}: {detail}',
+        'Worker [{worker_pid}]: {detail}'
+        if isinstance(error, LifespanStartupError)
+        else 'Worker [{worker_pid}] failed {phase}: {detail}',
         worker_pid=os.getpid(),
         phase=phase,
         detail=detail,
@@ -463,7 +470,7 @@ class _Supervisor:
 
     app: Application | Factory | ImportSettings
     config: Config
-    fds: tuple[int, ...]
+    sockets: tuple[socket.socket, ...]
     identity: ProcessIdentity
     prepared_config: _PreparedConfig
     pid_fd: int | None = None
@@ -485,6 +492,7 @@ class _Supervisor:
     respawn_at: float | None = None
     stopping: bool = False
     reload_requested: bool = False
+    reloading: bool = False
     fatal_error: str | None = None
     last_failure_exit_code: int | None = None
     target_workers: int = field(init=False)
@@ -636,7 +644,7 @@ class _Supervisor:
                 kwargs={
                     'config': self.config,
                     'worker_max_requests': worker_max_requests,
-                    'fds': self.fds,
+                    'sockets': self.sockets,
                     'identity': self.identity,
                     'prepared_config': self.prepared_config,
                     'expected_supervisor_pid': self.supervisor_pid,
@@ -759,6 +767,30 @@ class _Supervisor:
             # Include a SIGHUP received in this same selector turn.
             self.reload_requested = False
             self.reload_queue.clear()
+            if self.reloading:
+                self.reloading = False
+                workers = self.active_workers()
+                remaining = sum(
+                    peer.before_reload and not peer.expected_exit
+                    for peer in self.workers.values()
+                )
+                replaced = workers - remaining
+                detail = (
+                    ' Versions may be mixed: {previous} still running the previous code.'
+                    if replaced and remaining
+                    else ''
+                )
+                Event.REPLACEMENT_ABORTED.log(
+                    'Replacement worker [{worker_pid}] failed startup. '
+                    'Reload stopped: {replaced} of {workers} replaced.'
+                    + detail
+                    + ' Send SIGHUP to retry.',
+                    worker_pid=pid,
+                    workers=workers,
+                    replaced=replaced,
+                    previous=remaining,
+                )
+                return
             Event.REPLACEMENT_ABORTED.log(
                 'Replacement worker [{worker_pid}] failed startup; keeping '
                 '{workers} running workers and cancelling queued replacements. '
@@ -932,6 +964,9 @@ class _Supervisor:
             if _CONTROL_READY[0] in data and not worker.expected_exit:
                 if not worker.ready:
                     self.unready_failures = 0
+                    Event.WORKER_READY.log(
+                        'Worker [{worker_pid}] ready', worker_pid=worker.process.pid
+                    )
                 worker.ready = True
                 worker.scale_up = False
                 reload_cycle = self.reload_cycle
@@ -1074,7 +1109,11 @@ class _Supervisor:
             self.unready_failures = 0
             self.failure_backoff = _WORKER_FAILURE_BACKOFF_INITIAL
             self.respawn_at = None
-            for sentinel in self.workers:
+            # A second SIGHUP supersedes the first: the worker currently
+            # starting is queued too, so no intermediate success is reported.
+            self.reloading = True
+            for sentinel, worker in self.workers.items():
+                worker.before_reload = True
                 self.schedule_worker_retire(sentinel)
         while self.active_workers() > self.active_worker_capacity():
             if not self.request_scale_down():
@@ -1085,6 +1124,26 @@ class _Supervisor:
         # publishing READY. Only then may a rolling replacement add a second
         # process for a slot already counted in the initial fleet.
         self.note_fleet_ready()
+        # Readiness switches traffic, but old workers can still be draining.
+        # Wait for their actual exits, not just the last replacement's READY.
+        if (
+            self.reloading
+            and len(self.workers) == self.target_workers
+            and all(
+                not worker.before_reload
+                and worker.ready
+                and not worker.expected_exit
+                and worker.retirement is None
+                for worker in self.workers.values()
+            )
+        ):
+            self.reloading = False
+            Event.RELOAD_COMPLETE.log(
+                'Reload complete: {replaced} worker replaced'
+                if self.target_workers == 1
+                else 'Reload complete: {replaced} workers replaced',
+                replaced=self.target_workers,
+            )
         if self.respawn_at is not None and time.monotonic() < self.respawn_at:
             return
         self.respawn_at = None
@@ -1223,6 +1282,11 @@ class _Supervisor:
                     self.reconcile()
             finally:
                 self.stopping = True
+                # No more forks. Leave the last accept and close to workers;
+                # shutdown() would also disable caller-owned fd:// sockets.
+                for sock in self.sockets:
+                    with suppress(OSError):
+                        sock.close()
                 # Before draining, not after, so the unit's published state
                 # matches what the process is doing while it drains. This
                 # reports state only -- it neither starts nor extends
@@ -1284,11 +1348,10 @@ def serve_with_supervisor(
             bound_addresses(sockets),
             prepared_config,
         )
-        listener_fds = tuple(sock.fileno() for sock in sockets)
         supervisor = _Supervisor(
             app=app,
             config=config,
-            fds=listener_fds,
+            sockets=sockets,
             identity=identity,
             prepared_config=prepared_config,
             pid_fd=pid_fd,
@@ -1303,4 +1366,4 @@ def serve_with_supervisor(
 
         if supervisor.fatal_error is not None:
             Event.SUPERVISOR_FAILED.log('{detail}', detail=supervisor.fatal_error)
-            raise ReportedError(supervisor.fatal_error)
+            raise SystemExit(1)

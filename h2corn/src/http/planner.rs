@@ -25,14 +25,14 @@ pub(crate) struct RejectedResponse {
 }
 
 impl RejectedResponse {
-    pub(crate) const fn payload_too_large() -> Self {
+    const fn payload_too_large() -> Self {
         Self {
             status: status_code::PAYLOAD_TOO_LARGE,
             headers: ResponseHeaders::new(),
         }
     }
 
-    pub(crate) const fn not_implemented() -> Self {
+    const fn not_implemented() -> Self {
         Self {
             status: status_code::NOT_IMPLEMENTED,
             headers: ResponseHeaders::new(),
@@ -140,13 +140,13 @@ mod tests {
     };
     use crate::http::header_meta::RequestHeaderMeta;
     use crate::http::types::{
-        BytesStr, ConnectAuthority, HttpVersion, Protocol, RequestAuthority, RequestHead,
+        BytesStr, HttpVersion, ParsedAuthority, Protocol, RequestAuthority, RequestHead,
         RequestHeaders, RequestTarget, status_code,
     };
 
-    fn http_request(content_length: Option<u64>) -> RequestHead {
+    fn http_request(content_length: &[u8]) -> RequestHead {
         let mut header_meta = RequestHeaderMeta::default();
-        header_meta.set_content_length(content_length);
+        header_meta.record_content_length(content_length).unwrap();
         RequestHead {
             http_version: HttpVersion::Http1_1,
             method: Method::GET,
@@ -164,7 +164,7 @@ mod tests {
             http_version: HttpVersion::Http2,
             method: Method::CONNECT,
             target: RequestTarget::extended_connect(
-                RequestAuthority::new(BytesStr::from_static("example.com:443")),
+                RequestAuthority::from_static("example.com:443"),
                 Protocol::from("websocket"),
                 BytesStr::from_static("https"),
                 BytesStr::from_static("/chat"),
@@ -179,7 +179,8 @@ mod tests {
             http_version: HttpVersion::Http2,
             method: Method::CONNECT,
             target: RequestTarget::connect(
-                ConnectAuthority::try_from(BytesStr::from_static("example.com:443"))
+                ParsedAuthority::parse(bytes::Bytes::from_static(b"example.com:443"))
+                    .and_then(ParsedAuthority::into_connect)
                     .expect("test tunnel authority has a port"),
             ),
             headers: RequestHeaders::default(),
@@ -189,7 +190,7 @@ mod tests {
 
     #[test]
     fn oversized_requests_are_rejected() {
-        let request = http_request(Some(11));
+        let request = http_request(b"11");
         let rejection = reject_oversized_request(&request, NonZeroU64::new(10))
             .expect_err("oversized requests are rejected");
 

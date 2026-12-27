@@ -3,11 +3,13 @@
 #![feature(cfg_sanitize)]
 #![feature(const_index)]
 #![feature(const_trait_impl)]
+#![feature(integer_casts)]
 // Derives the response-header variant names in `http::types`.
 #![feature(macro_metavar_expr_concat)]
 // Used by SIMD fast paths in `ascii`, `http::header_value`, and
 // `websocket::codec::mask`.
 #![feature(portable_simd)]
+#![cfg_attr(kani, feature(slice_split_once))]
 #![feature(temporary_niche_types)]
 // zerocopy's `FromBytes` derive emits an uninhabited enum.
 #![expect(
@@ -38,6 +40,7 @@ mod sendfile;
 mod server;
 mod tls;
 mod websocket;
+mod write_progress;
 
 // Sanitizers must observe allocation lifetimes and allocator synchronization.
 std::cfg_select! {
@@ -58,6 +61,7 @@ fn init_lib_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pyo3_extra::add_functions!(m; pgo::begin, pgo::finish);
     m.add_class::<pyapi::PreparedConfig>()?;
     m.add_class::<http::static_responses::StaticResponses>()?;
+    m.add_class::<http::fast::FastHttpHandler>()?;
     m.add(
         "SendAfterCloseError",
         m.py().get_type::<pyapi::errors::SendAfterCloseError>(),

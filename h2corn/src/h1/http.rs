@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _, BufWriter};
 
 use crate::async_util::write_all_vectored;
-use crate::config::ServerConfig;
+use crate::config::{ResponseHeaderConfig, ServerConfig};
 use crate::error::H2CornError;
 use crate::h1::ConnectionPersistence;
 use crate::http::digits;
@@ -109,7 +109,7 @@ impl H1ResponseState {
     pub(super) async fn write_empty_response<W>(
         &mut self,
         writer: &mut BufWriter<W>,
-        config: &ServerConfig,
+        defaults: &ResponseHeaderConfig,
         status: HttpStatusCode,
         close_after: bool,
     ) -> Result<(), H2CornError>
@@ -117,7 +117,7 @@ impl H1ResponseState {
         W: AsyncWrite + Unpin,
     {
         self.progress = ResponseProgress::NonStreaming;
-        write_empty_response(writer, config, status, close_after).await
+        write_empty_response(writer, defaults, status, close_after).await
     }
 }
 
@@ -162,7 +162,12 @@ where
         close_after: bool,
     ) -> Result<(), H2CornError> {
         self.state
-            .write_empty_response(self.writer, self.config, status, close_after)
+            .write_empty_response(
+                self.writer,
+                &self.config.response_headers,
+                status,
+                close_after,
+            )
             .await
     }
 }
@@ -252,7 +257,7 @@ impl H1ResponseState {
     pub(super) async fn apply_response_action<W>(
         &mut self,
         writer: &mut BufWriter<W>,
-        config: &ServerConfig,
+        defaults: &ResponseHeaderConfig,
         action: ResponseAction,
     ) -> Result<(), H2CornError>
     where
@@ -269,7 +274,7 @@ impl H1ResponseState {
                 self.progress = ResponseProgress::NonStreaming;
                 let directive = start.directive();
                 self.close_after |= directive == ResponseConnectionDirective::Close;
-                start.apply_default_headers(config);
+                start.apply_default_headers(defaults);
                 let (status, headers) = start.into_status_headers();
                 write_final_response(writer, status, headers, body, self.close_after).await?;
                 if self.close_after {
@@ -284,7 +289,7 @@ impl H1ResponseState {
             } => {
                 let directive = start.directive();
                 self.close_after |= directive == ResponseConnectionDirective::Close;
-                let length = start.prepare_streaming(&config.response_headers, expects_trailers);
+                let length = start.prepare_streaming(defaults, expects_trailers);
                 let (status, headers) = start.into_status_headers();
                 self.progress = if length.is_some() {
                     ResponseProgress::KnownLength
@@ -308,7 +313,8 @@ impl H1ResponseState {
             },
             ResponseAction::InternalError => {
                 self.progress = ResponseProgress::NonStreaming;
-                write_empty_response(writer, config, status_code::INTERNAL_SERVER_ERROR, true).await
+                write_empty_response(writer, defaults, status_code::INTERNAL_SERVER_ERROR, true)
+                    .await
             },
             // Nothing to write: an HTTP/1 response the application abandoned
             // mid-body is truncated by closing the connection, which the
@@ -343,7 +349,7 @@ where
 
     async fn apply_response_action(&mut self, action: ResponseAction) -> Result<(), H2CornError> {
         self.state
-            .apply_response_action(self.writer, self.config, action)
+            .apply_response_action(self.writer, &self.config.response_headers, action)
             .await
     }
 
@@ -357,29 +363,25 @@ where
 
 common_status_codes!(common_status_line_match);
 
-pub(super) async fn write_simple_response<W>(
+pub(super) async fn write_empty_response_with_headers<W>(
     writer: &mut BufWriter<W>,
-    config: &ServerConfig,
+    defaults: &ResponseHeaderConfig,
     status: HttpStatusCode,
     mut headers: ResponseHeaders,
-    body: &[u8],
     close_after: bool,
 ) -> Result<(), H2CornError>
 where
     W: AsyncWrite + Unpin,
 {
-    apply_default_response_headers(&mut headers, config);
+    apply_default_response_headers(&mut headers, defaults);
     write_response_head(
         writer,
         status,
         &headers,
         close_after,
-        BodyFraming::KnownLength(body.len()),
+        BodyFraming::KnownLength(0),
     )
     .await?;
-    if !body.is_empty() {
-        writer.write_all(body).await?;
-    }
     writer.flush().await?;
     Ok(())
 }
@@ -478,7 +480,7 @@ where
 
 pub(super) async fn write_empty_response<W>(
     writer: &mut BufWriter<W>,
-    config: &ServerConfig,
+    defaults: &ResponseHeaderConfig,
     status: HttpStatusCode,
     close_after: bool,
 ) -> Result<(), H2CornError>
@@ -486,7 +488,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let headers = ResponseHeaders::new();
-    write_simple_response(writer, config, status, headers, &[], close_after).await
+    write_empty_response_with_headers(writer, defaults, status, headers, close_after).await
 }
 
 pub(super) async fn write_response_head<W>(
@@ -580,7 +582,7 @@ where
 
 pub(super) async fn write_h2c_upgrade_response<W>(
     writer: &mut BufWriter<W>,
-    config: &ServerConfig,
+    defaults: &ResponseHeaderConfig,
 ) -> Result<(), H2CornError>
 where
     W: AsyncWrite + Unpin,
@@ -590,7 +592,7 @@ where
         b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n",
     );
     let mut headers = ResponseHeaders::new();
-    apply_default_response_headers(&mut headers, config);
+    apply_default_response_headers(&mut headers, defaults);
     append_header_lines(&mut out, &headers);
     out.extend_from_slice(b"\r\n");
     writer.write_all(out.as_slice()).await?;

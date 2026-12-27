@@ -2,6 +2,7 @@ pub(crate) mod app;
 pub(crate) mod body;
 pub(crate) mod digits;
 pub(crate) mod execution;
+pub(crate) mod fast;
 pub(crate) mod header;
 pub(crate) mod header_meta;
 pub(crate) mod header_value;

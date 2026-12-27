@@ -16,7 +16,9 @@ use smallvec::SmallVec;
 
 use crate::ascii;
 use crate::config::{ResponseHeaderConfig, ServerConfig};
-use crate::http::types::{Protocol, ResponseHeaderKind, ResponseHeaderName, ResponseHeaders};
+use crate::http::types::{
+    Protocol, ResponseHeaderKind, ResponseHeaderName, ResponseHeaderValue, ResponseHeaders,
+};
 use crate::proxy_protocol::trusted_host_matches;
 
 /// `server`, `date`, and `content-length` are the only built-in response
@@ -220,13 +222,10 @@ impl<'a> ForwardedDelimiterCursor<'a> {
         let mut quoted = false;
         let mut escaped = false;
         for (index, &byte) in bytes.iter().enumerate() {
-            if (!quoted && byte < 0x20 && byte != b'\t') || byte == 0x7F {
+            if byte == 0x7F || ((!quoted || escaped) && byte < 0x20 && byte != b'\t') {
                 return Some(Err(()));
             }
             if escaped {
-                if !(byte == b'\t' || byte == b' ' || byte >= 0x21) || byte == 0x7F {
-                    return Some(Err(()));
-                }
                 escaped = false;
             } else if quoted && byte == b'\\' {
                 escaped = true;
@@ -285,7 +284,7 @@ impl ResponseHeaderScan {
     fn observe_content_length(&mut self, value: &[u8]) {
         self.content_length = match (
             self.content_length,
-            parse_content_length_header(value).and_then(|len| usize::try_from(len).ok()),
+            parse_content_length_header(value).and_then(u64::checked_cast::<usize>),
         ) {
             (ResponseContentLength::Missing, Some(len)) => ResponseContentLength::Valid(len),
             _ => ResponseContentLength::NeedsRewrite,
@@ -315,8 +314,7 @@ pub(crate) const fn application_response_field(name: &[u8]) -> ApplicationRespon
 
 /// Byte offsets of the top-level commas in a header value, skipping any that
 /// sit inside a quoted string.
-fn csv_delimiters(value: &str) -> impl Iterator<Item = usize> + '_ {
-    let bytes = value.as_bytes();
+fn csv_delimiters(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
     let mut in_quotes = false;
     let mut remaining = bytes;
 
@@ -347,7 +345,7 @@ pub(crate) fn last_csv_token(value: &str) -> &str {
     // The delimiter is ASCII, so `index + 1` is always a char boundary and
     // `get` always returns `Some`; taking the fallible form keeps the panic out
     // of the type rather than arguing it away in a comment.
-    csv_delimiters(value)
+    csv_delimiters(value.as_bytes())
         .last()
         .and_then(|index| value.get(index..)?.strip_prefix(','))
         .unwrap_or(value)
@@ -373,6 +371,21 @@ pub(crate) fn split_commas_bytes(value: &[u8]) -> impl Iterator<Item = &[u8]> {
             Some(current)
         }
     })
+}
+
+/// Unlike token-only lists, Expect allows extension values with quoted commas.
+pub(crate) fn expects_continue(mut value: &[u8]) -> bool {
+    loop {
+        let comma = csv_delimiters(value).next();
+        let (member, rest) = value.split_at(comma.unwrap_or(value.len()));
+        if member.trim_ascii().eq_ignore_ascii_case(b"100-continue") {
+            return true;
+        }
+        let Some((_, tail)) = rest.split_first() else {
+            return false;
+        };
+        value = tail;
+    }
 }
 
 pub(crate) fn header_contains_token(value: &[u8], token: &[u8]) -> bool {
@@ -431,12 +444,13 @@ pub(crate) fn request_scheme_is_valid(value: &[u8]) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'+' | b'-' | b'.'))
 }
 
-/// Check authority syntax without imposing a server-side port range.
+/// Parse authority syntax, returning whether the authority included a port.
+/// `None` means invalid syntax, not merely an absent port.
 ///
 /// The port is a decimal token in HTTP syntax; rejecting `99999` here merely
 /// turns an application routing decision into a parser limitation. IPv6 must
 /// be bracketed when it shares an authority with an optional port.
-pub(crate) fn request_authority_is_valid(value: &[u8]) -> bool {
+pub(super) fn parse_authority_port_presence(value: &[u8]) -> Option<bool> {
     if value.is_empty()
         || value.iter().any(|byte| {
             !byte.is_ascii()
@@ -445,43 +459,43 @@ pub(crate) fn request_authority_is_valid(value: &[u8]) -> bool {
         })
         || !percent_escapes_are_valid(value)
     {
-        return false;
+        return None;
     }
 
     if let Some(rest) = value.strip_prefix(b"[") {
-        let Some((host, suffix)) = rest
-            .iter()
-            .position(|&byte| byte == b']')
-            .and_then(|end| rest.split_at_checked(end))
-            .and_then(|(head, tail)| tail.split_first().map(|(_, suffix)| (head, suffix)))
-        else {
-            return false;
-        };
+        let (host, suffix) = rest.split_once(|&byte| byte == b']')?;
         if host.is_empty() || host.contains(&b'[') {
-            return false;
+            return None;
         }
         return match suffix {
-            [] => true,
-            [b':', port @ ..] => !port.is_empty() && port.iter().all(u8::is_ascii_digit),
-            _ => false,
+            [] => Some(false),
+            [b':', port @ ..] => {
+                (!port.is_empty() && port.iter().all(u8::is_ascii_digit)).then_some(true)
+            },
+            _ => None,
         };
     }
 
     if value.contains(&b'[') || value.contains(&b']') {
-        return false;
+        return None;
     }
     match memchr(b':', value) {
-        None => true,
+        None => Some(false),
         Some(colon) => {
             let Some((host, [b':', port @ ..])) = value.split_at_checked(colon) else {
-                return false;
+                return None;
             };
-            memchr(b':', port).is_none()
+            (memchr(b':', port).is_none()
                 && !host.is_empty()
                 && !port.is_empty()
-                && port.iter().all(u8::is_ascii_digit)
+                && port.iter().all(u8::is_ascii_digit))
+            .then_some(true)
         },
     }
+}
+
+pub(crate) fn request_authority_is_valid(value: &[u8]) -> bool {
+    parse_authority_port_presence(value).is_some()
 }
 
 /// Validate an origin-form path or the method-specific asterisk form.
@@ -666,8 +680,8 @@ pub(crate) fn canonicalize_fixed_length_response_headers_with_scan(
 
     if content_length == ResponseContentLength::Missing {
         headers.push((
-            Bytes::from_static(b"content-length").into(),
-            len_value.into(),
+            ResponseHeaderName::CONTENT_LENGTH,
+            ResponseHeaderValue::Rust(len_value),
         ));
         scan.set_content_length(len);
         return;
@@ -681,7 +695,7 @@ pub(crate) fn canonicalize_fixed_length_response_headers_with_scan(
         if seen {
             return false;
         }
-        *value = Bytes::clone(&len_value).into();
+        *value = ResponseHeaderValue::Rust(Bytes::clone(&len_value));
         seen = true;
         true
     });
@@ -737,9 +751,8 @@ fn format_http_date(unix_seconds: u64) -> Bytes {
 pub(crate) fn apply_default_response_headers_with_scan(
     headers: &mut ResponseHeaders,
     scan: &mut ResponseHeaderScan,
-    config: &ServerConfig,
+    defaults: &ResponseHeaderConfig,
 ) {
-    let defaults = &config.response_headers;
     headers.reserve(default_response_header_capacity(scan, defaults));
     append_default_response_headers(headers, scan, defaults);
 }
@@ -781,36 +794,30 @@ fn append_default_response_headers(
         // two of them on the wire.
         if headers
             .iter()
-            .any(|(name, _)| name.as_bytes().eq_ignore_ascii_case(header.name.as_ref()))
+            .any(|(name, _)| name.as_bytes().eq_ignore_ascii_case(header.name()))
         {
             continue;
         }
-        match header.kind {
+        match header.kind() {
             ResponseHeaderKind::Server => scan.flags.insert(ResponseScanFlags::HAS_SERVER),
             ResponseHeaderKind::Date => scan.flags.insert(ResponseScanFlags::HAS_DATE),
-            ResponseHeaderKind::ContentLength => scan.observe_content_length(header.value.as_ref()),
+            ResponseHeaderKind::ContentLength => scan.observe_content_length(header.value()),
             ResponseHeaderKind::Connection
             | ResponseHeaderKind::Other
             | ResponseHeaderKind::TransferEncoding => {},
         }
-        headers.push((
-            ResponseHeaderName::from_configured(Bytes::clone(&header.name), header.kind),
-            Bytes::clone(&header.value).into(),
-        ));
+        headers.push(header.to_field());
     }
     if let Some(server) = &defaults.server_header
         && !scan.has_server()
     {
-        headers.push((
-            Bytes::from_static(b"server").into(),
-            Bytes::clone(server).into(),
-        ));
+        headers.push((ResponseHeaderName::SERVER, Bytes::clone(server).into()));
         scan.flags = scan.flags.union(ResponseScanFlags::HAS_SERVER);
     }
     if defaults.date_header && !scan.has_date() {
         headers.push((
-            Bytes::from_static(b"date").into(),
-            cached_date_value().into(),
+            ResponseHeaderName::DATE,
+            ResponseHeaderValue::Rust(cached_date_value()),
         ));
         scan.flags = scan.flags.union(ResponseScanFlags::HAS_DATE);
     }
@@ -837,8 +844,7 @@ pub(crate) fn prepare_response_headers_without_content_length(
     scan: &mut ResponseHeaderScan,
     defaults: &ResponseHeaderConfig,
 ) {
-    headers.reserve(default_response_header_capacity(scan, defaults));
-    append_default_response_headers(headers, scan, defaults);
+    apply_default_response_headers_with_scan(headers, scan, defaults);
     if scan.content_length_state() != ResponseContentLength::Missing {
         headers.retain(|(name, _)| name.kind() != ResponseHeaderKind::ContentLength);
         scan.clear_content_length();
@@ -855,17 +861,19 @@ pub(crate) fn prepare_streaming_response_headers_with_scan(
 ) -> Option<usize> {
     let length = scan.content_length();
     if length.is_some() {
-        headers.reserve(default_response_header_capacity(scan, defaults));
-        append_default_response_headers(headers, scan, defaults);
+        apply_default_response_headers_with_scan(headers, scan, defaults);
     } else {
         prepare_response_headers_without_content_length(headers, scan, defaults);
     }
     length
 }
 
-pub(crate) fn apply_default_response_headers(headers: &mut ResponseHeaders, config: &ServerConfig) {
+pub(crate) fn apply_default_response_headers(
+    headers: &mut ResponseHeaders,
+    defaults: &ResponseHeaderConfig,
+) {
     let mut scan = inspect_response_default_headers(headers);
-    apply_default_response_headers_with_scan(headers, &mut scan, config);
+    apply_default_response_headers_with_scan(headers, &mut scan, defaults);
 }
 
 pub(crate) fn request_header_name_needs_lowercase(name: &[u8]) -> Option<bool> {
@@ -1308,7 +1316,7 @@ mod tests {
     #[case::example_other(b"example,other")]
     #[case::example_path(b"example/path")]
     #[case::authority_2001_db8_1(b"[2001:db8::1")]
-    #[case::authority_2001_db8_1_e83c4d88(b"2001:db8::1")]
+    #[case::unbracketed_ipv6_literal(b"2001:db8::1")]
     #[case::example_http(b"example:http")]
     fn request_authority_rejects_illegal_octets_and_malformed_ports(#[case] authority: &[u8]) {
         assert!(!request_authority_is_valid(authority), "{authority:?}");
@@ -1469,17 +1477,17 @@ mod tests {
     #[case::for_203_0_113_10_proto_https_host_good_example_8443_ext_edge_one(
         r#"for=203.0.113.10;proto=https;host="good.example:8443";ext="edge;one""#
     )]
-    #[case::for_203_0_113_10_proto_https_host_good_example_8443_ext_5a8d9014(
+    #[case::escaped_semicolon_in_extension(
         r#"for=203.0.113.10;proto=https;host="good.example:8443";ext="edge\;one""#
     )]
-    #[case::for_203_0_113_10_proto_https_host_good_example_8443_ext_39bd1bfc(
+    #[case::quoted_node_and_scheme_with_literal_semicolon(
         r#"for="203.0.113.10";proto="https";host="good.example:8443";ext="edge;one""#
     )]
     #[case::for_203_0_113_10_ext_edge_one(r#"for="203.0.113.10";ext="edge\;one""#)]
     #[case::for_203_0_113_10_ext_edge_one_for_198_51_100_7(
         r#"for=203.0.113.10;ext="edge,one",for=198.51.100.7"#
     )]
-    #[case::for_203_0_113_10_ext_edge_one_for_198_51_100_7_eaa1ab95(
+    #[case::escaped_comma_in_extension_before_next_hop(
         r#"for=203.0.113.10;ext="edge\,one",for=198.51.100.7"#
     )]
     #[case::for_203_0_113_10_ext_unknown("for=203.0.113.10;ext=unknown")]
@@ -1492,10 +1500,10 @@ mod tests {
     #[case::for_1_1_1_1_proto("for=1.1.1.1;proto")]
     #[case::for_1_1_1_1_proto_https_oops("for=1.1.1.1;proto=https=oops")]
     #[case::for_1_1_1_1_https("for=1.1.1.1;=https")]
-    #[case::for_1_1_1_1_proto_4c49a5e9("for=1.1.1.1;proto=")]
+    #[case::empty_unquoted_proto("for=1.1.1.1;proto=")]
     #[case::for_1_1_1_1_proto_https_junk("for=1.1.1.1;proto=\"https\"junk")]
     #[case::for_1_1_1_1_proto_https("for=1.1.1.1;proto=\"https")]
-    #[case::for_1_1_1_1_proto_https_bd7c46e9("for=1.1.1.1;proto=\"https\\")]
+    #[case::dangling_escape_in_quoted_proto("for=1.1.1.1;proto=\"https\\")]
     #[case::for_1_1_1_1_proto_https_proto_http("for=1.1.1.1;proto=https;proto=http")]
     #[case::for_1_1_1_1_ext_x_ext_y("for=1.1.1.1;ext=x;EXT=y")]
     #[case::for_1_1_1_1_ext_bad_u_0001("for=1.1.1.1;ext=\"bad\u{0001}\"")]
@@ -1511,7 +1519,7 @@ mod tests {
     #[rstest::rstest]
     #[case::for_1_1_1_1(";for=1.1.1.1;")]
     #[case::for_1_1_1_1_proto_https(";;for=1.1.1.1;;proto=https;;")]
-    #[case::for_1_1_1_1_proto_https_692577b2("for=1.1.1.1;;proto=https")]
+    #[case::empty_pair_between_node_and_proto("for=1.1.1.1;;proto=https")]
     fn forwarded_parser_accepts_empty_optional_pairs(#[case] value: &str) {
         let config = test_fixtures::server_config_parts();
         assert!(parse_forwarded_value(value, &config).is_some(), "{value:?}");
@@ -1519,7 +1527,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case::for_1_1_1_1(",for=1.1.1.1")]
-    #[case::for_1_1_1_1_d3d76263("for=1.1.1.1,")]
+    #[case::trailing_comma_after_node("for=1.1.1.1,")]
     #[case::for_1_1_1_1_proto_https("for=1.1.1.1,,proto=https")]
     fn forwarded_parser_accepts_empty_elements_beside_a_valid_element(#[case] value: &str) {
         let config = test_fixtures::server_config_parts();
@@ -1528,7 +1536,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case::value_empty("")]
-    #[case::value_empty_08b53b7d(",")]
+    #[case::comma_only(",")]
     #[case::t(", ,\t,")]
     fn forwarded_parser_rejects_lists_without_a_valid_element(#[case] value: &str) {
         let config = test_fixtures::server_config_parts();
@@ -1590,7 +1598,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case::for_unknown("for=UNKNOWN")]
-    #[case::for_unknown_70b4c87b("for=Unknown")]
+    #[case::mixed_case_unknown("for=Unknown")]
     #[case::for_unknown_443_by_unknown_trace(r#"for="unknown:443";by="Unknown:_trace""#)]
     #[case::for_hidden_123_by_hidden_port(r#"for="_hidden:123";by="_hidden:_port""#)]
     #[case::for_203_0_113_10_99999_by_2001_db8_1_port(
@@ -1699,6 +1707,21 @@ mod tests {
             scan.content_length_state(),
             ResponseContentLength::NeedsRewrite
         );
+    }
+
+    #[test]
+    fn response_header_scan_checks_the_platform_content_length_limit() {
+        let headers: ResponseHeaders = vec![(
+            Bytes::from_static(b"content-length").into(),
+            Bytes::from_static(b"18446744073709551615").into(),
+        )];
+        let expected = if usize::BITS >= u64::BITS {
+            ResponseContentLength::Valid(usize::MAX)
+        } else {
+            ResponseContentLength::NeedsRewrite
+        };
+        let scan = inspect_response_headers(&headers);
+        assert_eq!(scan.content_length_state(), expected);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::app_call::AppCallArgs;
 use crate::config::ServerConfig;
 use crate::error::H2CornError;
 use crate::h2::frame::{ErrorCode, StreamId};
-use crate::http::scope::{ScopeHost, default_scope_view};
+use crate::http::scope::{default_client, default_server};
 use crate::http::types::RequestHead;
 use crate::proxy_protocol::ConnectionInfo;
 use crate::pyloop::{PumpEvent, Shard, ShardHandle, SlotFuture, TaskSlot};
@@ -70,6 +70,15 @@ impl AppRuntime {
 
     pub(crate) fn into_teardown(self) -> (Option<Arc<RuntimeLimits>>, Box<[Shard]>) {
         (self.limits, self.shards)
+    }
+
+    /// Ordered with request disconnects on each loop's own queue.
+    pub(crate) fn end_request_grace(&self, pending: Option<&Arc<Notify>>) {
+        for shard in &self.shards {
+            shard.push(PumpEvent::EndRequestGrace {
+                pending: pending.cloned(),
+            });
+        }
     }
 
     /// Wait until every scoped `AppRuntime` owner — connection shares and
@@ -184,6 +193,17 @@ impl RuntimeLimits {
         })
     }
 
+    fn try_reserve(self: &Arc<Self>) -> Option<RequestReservation> {
+        let permit = match &self.concurrency {
+            Some(semaphore) => Some(Arc::clone(semaphore).try_acquire_owned().ok()?),
+            None => None,
+        };
+        Some(RequestReservation {
+            permit,
+            limits: self.request_limit.as_ref().map(|_| Arc::clone(self)),
+        })
+    }
+
     fn on_task_complete(&self) {
         let Some(limit) = &self.request_limit else {
             return;
@@ -208,6 +228,23 @@ impl RuntimeLimits {
             shard.push(PumpEvent::CallTrigger {
                 trigger: retirement.trigger,
             });
+        }
+    }
+}
+
+/// Capacity held while the transport is still accepting the request. A
+/// cancelled or failed interim write releases it without retiring a worker.
+pub(crate) struct RequestReservation {
+    permit: Option<OwnedSemaphorePermit>,
+    limits: Option<Arc<RuntimeLimits>>,
+}
+
+impl RequestReservation {
+    pub(crate) fn admit(self) -> RequestAdmission {
+        RequestAdmission {
+            permit: self.permit,
+            completion: RequestCompletion(self.limits),
+            settlement: RequestSettlement::default(),
         }
     }
 }
@@ -337,6 +374,12 @@ impl RequestAdmission {
         self.settlement = RequestSettlement::Shared(Arc::clone(&session));
         session
     }
+}
+
+/// The input queue consumes its one notification before polling for bytes.
+/// Delivery cannot suspend the Python loop or wait for outbound capacity.
+pub(crate) trait InputDemand: Send + Sync + std::fmt::Debug + pyo3::marker::Ungil {
+    fn start_reading(&self);
 }
 
 pub(crate) trait ApplicationFailure: Send + Sync + pyo3::marker::Ungil {
@@ -520,14 +563,13 @@ impl ConnectionShared {
 
     pub(crate) fn default_server_scope_value<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
         let value = self.scope_cache.default_server.get_or_init(py, || {
-            self.with_default_scope_endpoints(|_, server| {
-                server.0.with_text(|host| {
-                    (host, server.1)
-                        .into_pyobject(py)
-                        .expect("server scope tuple should be constructible")
-                        .into_any()
-                        .unbind()
-                })
+            let server = default_server(&self.config, &self.info);
+            server.0.with_text(|host| {
+                (host, server.1)
+                    .into_pyobject(py)
+                    .expect("server scope tuple should be constructible")
+                    .into_any()
+                    .unbind()
             })
         });
         value.clone_ref(py).into_bound(py)
@@ -538,29 +580,19 @@ impl ConnectionShared {
         py: Python<'py>,
     ) -> Option<Bound<'py, PyAny>> {
         let value = self.scope_cache.default_client.get_or_init(py, || {
-            self.with_default_scope_endpoints(|client, _| {
-                client.map(|(host, port)| {
-                    host.with_text(|host| {
-                        (host, port)
-                            .into_pyobject(py)
-                            .expect("client scope tuple should be constructible")
-                            .into_any()
-                            .unbind()
-                    })
+            default_client(&self.info).map(|(host, port)| {
+                host.with_text(|host| {
+                    (host, port)
+                        .into_pyobject(py)
+                        .expect("client scope tuple should be constructible")
+                        .into_any()
+                        .unbind()
                 })
             })
         });
         value
             .as_ref()
             .map(|value| value.clone_ref(py).into_bound(py))
-    }
-
-    fn with_default_scope_endpoints<T>(
-        &self,
-        f: impl FnOnce(Option<(ScopeHost<'_>, u16)>, (ScopeHost<'_>, Option<u16>)) -> T,
-    ) -> T {
-        let view = default_scope_view("", &self.config, &self.info);
-        f(view.client, view.server)
     }
 }
 
@@ -614,10 +646,9 @@ impl H2InputCreditQueue {
         let mut released = self.released.lock();
         if let Some(last) = released.last_mut()
             && last.stream_id == stream_id
-            && let Some(combined) = last.bytes.get().checked_add(bytes.get())
+            && let Some(combined) = last.bytes.checked_add(bytes.get())
         {
-            // Both operands are non-zero, so a non-overflowing sum is too.
-            last.bytes = NonZeroU32::new(combined).expect("sum of non-zero credits is non-zero");
+            last.bytes = combined;
         } else {
             released.push(ReleasedH2InputCredit { stream_id, bytes });
         }
@@ -684,10 +715,9 @@ impl H2InputCredit {
             .take()
             .expect("live credit has a non-zero charge");
         let combined = left
-            .get()
             .checked_add(right.get())
             .expect("batched credit cannot exceed the receive-window charge");
-        self.remaining_bytes = NonZeroU32::new(combined);
+        self.remaining_bytes = Some(combined);
     }
 
     pub(crate) fn release(self) {
@@ -906,28 +936,24 @@ pub(crate) fn merge_h2_input_credit(
     }
 }
 
+pub(crate) fn try_reserve_request_admission(app: &AppRuntime) -> Option<RequestReservation> {
+    app.limits.as_ref().map_or_else(
+        || {
+            Some(RequestReservation {
+                permit: None,
+                limits: None,
+            })
+        },
+        RuntimeLimits::try_reserve,
+    )
+}
+
 pub(crate) fn try_acquire_request_admission(app: &AppRuntime) -> Option<RequestAdmission> {
-    let Some(limits) = app.limits.as_ref() else {
-        return Some(RequestAdmission {
-            permit: None,
-            completion: RequestCompletion(None),
-            settlement: RequestSettlement::default(),
-        });
-    };
-    let permit = if let Some(semaphore) = limits.concurrency.as_ref() {
-        Some(Arc::clone(semaphore).try_acquire_owned().ok()?)
-    } else {
-        None
-    };
-    Some(RequestAdmission {
-        permit,
-        completion: RequestCompletion(limits.request_limit.as_ref().map(|_| Arc::clone(limits))),
-        settlement: RequestSettlement::default(),
-    })
+    try_reserve_request_admission(app).map(RequestReservation::admit)
 }
 
 /// Hand the request to the pump: the scope build, the app vectorcall, and
-/// the eager Task all run on the loop thread. This function never touches
+/// task construction all run on the loop thread. This function never touches
 /// Python and never fails — startup errors arrive through the returned
 /// future like any other app failure.
 pub(crate) fn start_app_call(
@@ -936,14 +962,14 @@ pub(crate) fn start_app_call(
     args: Box<AppCallArgs>,
     admission: RequestAdmission,
     failure: Option<Arc<dyn ApplicationFailure>>,
-) -> SlotFuture<Result<(), H2CornError>, RequestTaskGuard> {
+) -> SlotFuture<Result<(), H2CornError>> {
     let guard = RequestTaskGuard::new(admission, connection, failure);
     let slot = TaskSlot::with_guard(guard);
     shard.push(PumpEvent::StartTask {
         args,
         slot: Arc::clone(&slot),
     });
-    Arc::clone(&slot).wait(shard)
+    slot.wait(shard)
 }
 
 #[cfg(test)]
@@ -970,6 +996,23 @@ pub(crate) mod test_fixtures {
     };
     use crate::pyloop::ShardHandle;
 
+    /// Capture just this test's native stderr, not other tests' diagnostics
+    /// or the Rust test runner's panic-hook output from unrelated tasks.
+    pub(crate) fn diagnostic_stderr(name: &str) -> Option<String> {
+        const CHILD: &str = "H2CORN_DIAGNOSTIC_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            return None;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed: {stderr}");
+        Some(stderr.into_owned())
+    }
+
     pub(crate) fn server_config() -> Arc<ServerConfig> {
         Arc::new(server_config_parts())
     }
@@ -981,6 +1024,7 @@ pub(crate) mod test_fixtures {
                 host: Box::from("127.0.0.1"),
                 port: 8000,
             }]),
+            backlog: 1024,
             access_log: false,
             log_format: LogFormat::Text,
             root_path: Box::from(""),
@@ -1138,9 +1182,10 @@ mod tests {
     use tokio::sync::{Semaphore, mpsc as async_mpsc};
     use tokio::time::timeout;
 
+    use super::test_fixtures::request_task_guard;
     use super::{
         AppRuntimeHandle, H2InputCreditQueue, RequestAdmission, RequestCompletion,
-        RequestSettlement, RequestTaskGuard, RuntimeLimits, ScopedOwnerTracker,
+        RequestSettlement, RuntimeLimits, ScopedOwnerTracker,
     };
     use crate::h2::frame::StreamId;
     use crate::pyloop::TaskSlot;
@@ -1152,10 +1197,6 @@ mod tests {
     fn test_app_runtime() -> AppRuntimeHandle {
         pyo3::Python::initialize();
         pyo3::Python::attach(super::test_fixtures::app_runtime)
-    }
-
-    fn request_task_guard(app: &AppRuntimeHandle) -> RequestTaskGuard {
-        super::test_fixtures::request_task_guard(app)
     }
 
     #[test]
@@ -1190,9 +1231,8 @@ mod tests {
     }
 
     #[test]
-    fn request_admission_releases_permit_and_records_completion_once() {
+    fn only_a_committed_reservation_counts_towards_retirement() {
         let semaphore = Arc::new(Semaphore::new(1));
-        let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
         let limits = Arc::new(RuntimeLimits {
             concurrency: Some(Arc::clone(&semaphore)),
             request_limit: Some(super::RequestLimit {
@@ -1201,30 +1241,24 @@ mod tests {
                 retirement: parking_lot::Mutex::new(None),
             }),
         });
-        let admission = RequestAdmission {
-            permit: Some(permit),
-            completion: RequestCompletion(Some(Arc::clone(&limits))),
-            settlement: RequestSettlement::default(),
-        };
+        let completed = &limits.request_limit.as_ref().unwrap().completed_tasks;
+        let reservation = limits.try_reserve().unwrap();
+        assert!(limits.try_reserve().is_none());
+        drop(reservation);
+        assert_eq!(completed.load(Ordering::Relaxed), 0);
+        let admission = limits.try_reserve().unwrap().admit();
         assert_eq!(semaphore.available_permits(), 0);
+        assert_eq!(completed.load(Ordering::Relaxed), 0);
         drop(admission);
         assert_eq!(semaphore.available_permits(), 1);
-        assert_eq!(
-            limits
-                .request_limit
-                .as_ref()
-                .unwrap()
-                .completed_tasks
-                .load(Ordering::Relaxed),
-            1
-        );
+        assert_eq!(completed.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     async fn request_settlement_waits_for_the_done_callback_owner() {
         let app = test_app_runtime();
-        let slot = TaskSlot::<(), RequestTaskGuard>::with_guard(request_task_guard(&app));
+        let slot = crate::pyloop::RequestSlot::with_guard(request_task_guard(&app));
         let done_callback_owner = Arc::clone(&slot);
         let shard = app.main_shard();
 
@@ -1296,11 +1330,15 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     async fn request_settlement_normal_completion_releases_on_final_owner_drop() {
         let app = test_app_runtime();
-        let slot = TaskSlot::<(), RequestTaskGuard>::with_guard(request_task_guard(&app));
-        slot.fill(()).expect("runtime-test slot has a waiter");
+        let slot = TaskSlot::with_guard(request_task_guard(&app));
+        slot.fill_request(Ok(()))
+            .expect("runtime-test slot has a waiter");
         let shard = app.main_shard();
 
-        Arc::clone(&slot).wait(shard).await;
+        Arc::clone(&slot)
+            .wait(shard)
+            .await
+            .expect("successful request");
         assert_eq!(
             active_owners(&app.scoped_owners),
             1,
@@ -1372,7 +1410,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     async fn request_settlement_tracks_abandonment_after_task_assignment() {
         let app = test_app_runtime();
-        let slot = TaskSlot::<(), RequestTaskGuard>::with_guard(request_task_guard(&app));
+        let slot = crate::pyloop::RequestSlot::with_guard(request_task_guard(&app));
         pyo3::Python::attach(|py| {
             assert!(slot.set_task(py.None()).is_none());
         });

@@ -154,7 +154,7 @@ WebSocketExtensions = TypedDict(
         'tls': NotRequired[TLSExtension],
     },
 )
-#: Extensions advertised on the lifespan scope with `lifespan="on"`.
+#: Check the lifespan scope after receiving `lifespan.startup` in `auto` mode.
 LifespanExtensions = TypedDict(
     'LifespanExtensions',
     {

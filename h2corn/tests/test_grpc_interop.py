@@ -58,8 +58,7 @@ from tests._support import (
     http1_request,
     running_server,
     server_port,
-    stop_serving,
-    wait_for_server,
+    serving_task,
 )
 from tests.test_tls import (
     write_mutual_tls_certs,
@@ -226,12 +225,8 @@ async def _running_factory_server(
     config: Config,
 ) -> AsyncGenerator[Server, None]:
     server = Server(factory=factory, config=config)
-    serving = asyncio.create_task(server.serve())
-    await wait_for_server(server, serving)
-    try:
+    async with serving_task(server):
         yield server
-    finally:
-        await stop_serving(server, serving)
 
 
 @asynccontextmanager

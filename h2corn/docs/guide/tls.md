@@ -58,7 +58,7 @@ To rotate certificates:
 
 1. Write complete replacement files, set permissions, and atomically rename each file into place.
 2. Validate the new files with `h2corn` [`--check-config`](../configuration.md#command-check_config).
-3. Restart the supervisor, or start a second process with [`--reuse-port`](../configuration.md#option-reuse_port) before stopping the old one.
+3. Restart the supervisor, or use [a shared port](operations.md#shared-ports-across-processes) and wait for the new process to be ready before stopping the old one.
 
 ## Restrictions
 

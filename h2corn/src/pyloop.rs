@@ -6,8 +6,8 @@
 //! `write(2)` on an fd the loop watches — tokio threads never attach to
 //! Python on the request path; on Windows it is one coalesced
 //! `call_soon_threadsafe(pump)` (see [`Doorbell`]). The pump runs as a plain
-//! loop callback with the GIL already held: it builds scopes,
-//! vectorcalls the app, constructs eagerly-started `asyncio.Task`s, and
+//! loop callback attached to Python: it builds scopes,
+//! vectorcalls the app, starts request tasks, and
 //! resolves [`RustFuture`]s by invoking their stored done-callbacks directly.
 //!
 //! Invariant (the `CPython` `_enter_task` re-entrancy guard): task creation and
@@ -15,6 +15,7 @@
 //! from app `send()`/`receive()` context, and never while another task is
 //! being stepped.
 
+mod cleanup;
 mod future;
 mod pump;
 mod slot;
@@ -31,8 +32,8 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::thread::{Builder as ThreadBuilder, JoinHandle};
 
+use cleanup::RequestCleanup;
 use parking_lot::Mutex;
-use pump::RequestCleanup;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -40,18 +41,20 @@ use pyo3::types::{PyBool, PyCFunction, PyDict, PyString, PyTuple, PyWeakrefRefer
 #[cfg(unix)]
 use rustix::io::{Result as RustixResult, read, retry_on_intr, write};
 use tokio::runtime::Runtime;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::app_call::AppCallArgs;
 use crate::bridge::ReadyNone;
-use crate::error::H2CornError;
+use crate::error::{ErrorKind, H2CornError};
+use crate::http::fast::{FastBody, FastHttpHandler};
 use crate::http::static_responses::Table as StaticTable;
+use crate::pyapi::errors::into_pyerr;
 pub(crate) use crate::pyloop::future::{
-    CancelTicket, ResolveOp, ResolvePayload, RustFuture, new_rust_future,
+    CancelTicket, ResolveOp, ResolvePayload, RustFuture, new_rust_future, thrown_exception,
 };
-pub(crate) use crate::pyloop::slot::{SlotFuture, TaskSlot};
-use crate::runtime::{AppRuntimeHandle, RequestTaskGuard};
+pub(crate) use crate::pyloop::slot::{RequestSlot, SlotFuture, TaskSlot};
+use crate::runtime::AppRuntimeHandle;
 
 /// Maximum events processed per pump invocation before yielding back to the
 /// loop via `call_soon`, so app callbacks and timers interleave fairly.
@@ -218,11 +221,11 @@ impl Doorbell {
 }
 
 pub(crate) enum PumpEvent {
-    /// Start an ASGI app call: build args, vectorcall the app, create an
-    /// eager task, deliver the outcome through the slot.
+    /// Start an ASGI app call: build args, vectorcall the app, schedule its
+    /// task on the loop, deliver the outcome through the slot.
     StartTask {
         args: Box<AppCallArgs>,
-        slot: Arc<TaskSlot<Result<(), H2CornError>, RequestTaskGuard>>,
+        slot: Arc<RequestSlot>,
     },
     /// Resolve a future if its Python owner still retains it.
     Resolve {
@@ -240,12 +243,19 @@ pub(crate) enum PumpEvent {
         app: AppRuntimeHandle,
         done: oneshot::Sender<()>,
     },
-    /// Cancel an abandoned Python task on the event loop that owns it.
-    CancelTask { task: Py<PyAny>, request: bool },
-    /// Check previously cancelled requests for zero-grace shutdown.
-    CheckCleanup,
+    /// Cancel a lifecycle task or stop an unobservable task on its own loop.
+    CancelTask { task: Py<PyAny> },
+    /// Reserve the same FIFO position even during the first eager step.
+    /// A queued event must not keep an already completed request alive.
+    DisconnectRequest {
+        slot: Weak<RequestSlot>,
+        finish: bool,
+    },
+    /// Cancel tasks that had opted to finish. Only zero-grace shutdown
+    /// needs a report of tasks still running after cancellation delivery.
+    EndRequestGrace { pending: Option<Arc<Notify>> },
     /// Report a failed slot result whose waiter was abandoned after completion.
-    ReportUnraisable { error: UnraisableError },
+    ReportUnraisable { error: Box<UnraisableError> },
     /// Call a zero-argument Python callable on the loop thread — the
     /// supervisor notifications (ready, retire) whose Rust-side trigger can
     /// fire from any tokio thread, which must never attach to Python.
@@ -276,15 +286,12 @@ pub(crate) struct ShardHandle {
     call_soon_threadsafe: Py<PyAny>,
     call_soon: Py<PyAny>,
     event_loop: Py<PyAny>,
-    task_factory_accessor: TaskFactoryAccessor,
-    /// `asyncio.tasks.Task` type object (C-accelerated).
+    eager: Option<EagerStart>,
+    /// Private lifecycle tasks only. Request tasks belong to the loop.
     task_type: Py<PyAny>,
     /// Interned task name passed to every request task via vectorcall.
     task_name: Py<PyString>,
-    /// Cached keyword-name tuple for `Task(coroutine, loop=..., name=..., eager_start=...)`.
-    task_kwnames: Py<PyTuple>,
-    /// Cached keyword-name tuple for `loop.create_task(coroutine, name=..., eager_start=...)`.
-    create_task_kwnames: Py<PyTuple>,
+    name_kw: Py<PyTuple>,
     /// The bound pump callable handed to `call_soon*`. Set once right after
     /// construction (the pump pyclass needs the shard and vice versa).
     pump: PyOnceLock<Py<PyAny>>,
@@ -302,14 +309,87 @@ struct LoopApplication {
     app: Py<PyAny>,
     state: Option<Py<PyDict>>,
     notify_drain: Option<Py<PyAny>>,
+    fast_handler: Option<Py<FastHttpHandler>>,
 }
 
-enum TaskFactoryAccessor {
-    Stock,
-    Custom {
-        get_task_factory: Py<PyAny>,
-        stock_create_task: bool,
+pub(crate) enum RequestApplication<'py, 'body> {
+    Fast(Py<FastHttpHandler>, FastBody<'body>),
+    Asgi {
+        app: Py<PyAny>,
+        state: Option<Bound<'py, PyDict>>,
     },
+}
+
+/// Eligibility for one optional keyword, never a substitute scheduler. Only
+/// asyncio 3.14+ promises `eager_start` through the loop and its factories.
+struct EagerStart {
+    method_type: Py<PyAny>,
+    function: Py<PyAny>,
+    tasks: Py<PyDict>,
+    native_task: Py<PyAny>,
+    keywords: Py<PyTuple>,
+}
+
+impl EagerStart {
+    fn for_loop(event_loop: &Bound<'_, PyAny>, tasks: Bound<'_, PyDict>) -> PyResult<Option<Self>> {
+        let py = event_loop.py();
+        if py.version_info() < (3, 14) {
+            return Ok(None);
+        }
+        let base = py.import("asyncio.base_events")?;
+        let class = base.getattr("BaseEventLoop")?;
+        if !event_loop.is_instance(&class)? {
+            return Ok(None);
+        }
+        // A tracer may have replaced even BaseEventLoop.create_task before
+        // startup. Inspect the declaration without invoking a descriptor;
+        // @wraps copies names and module metadata, not the defining globals.
+        let function = class
+            .getattr("__dict__")?
+            .call_method1("get", ("create_task",))?;
+        let types = py.import("types")?;
+        if !function.is_exact_instance(&types.getattr("FunctionType")?)
+            || !function.getattr("__globals__")?.is(base.dict())
+        {
+            return Ok(None);
+        }
+        // A replacement Task may predate eager_start. Do not require the
+        // accelerator in order to serve, or import it on the app's behalf.
+        let accelerator = py
+            .import("sys")?
+            .getattr("modules")?
+            .call_method1("get", ("_asyncio",))?;
+        let Some(native_task) = accelerator.getattr_opt("Task")? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            method_type: types.getattr("MethodType")?.unbind(),
+            function: function.unbind(),
+            tasks: tasks.unbind(),
+            native_task: native_task.unbind(),
+            keywords: PyTuple::new(py, [
+                pyo3::intern!(py, "name"),
+                pyo3::intern!(py, "eager_start"),
+            ])?
+            .unbind(),
+        }))
+    }
+
+    fn applies(&self, method: &Bound<'_, PyAny>, event_loop: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let py = method.py();
+        Ok(method.is_exact_instance(self.method_type.bind(py))
+            && method
+                .getattr(pyo3::intern!(py, "__func__"))?
+                .is(self.function.bind(py))
+            && method
+                .getattr(pyo3::intern!(py, "__self__"))?
+                .is(event_loop)
+            && self
+                .tasks
+                .bind(py)
+                .get_item(pyo3::intern!(py, "Task"))?
+                .is_some_and(|task| task.is(self.native_task.bind(py))))
+    }
 }
 
 impl ShardHandle {
@@ -332,53 +412,14 @@ impl ShardHandle {
         event_loop: &Bound<'_, PyAny>,
         log_format: crate::config::LogFormat,
     ) -> PyResult<Shard> {
-        let asyncio = py.import("asyncio")?;
-        let event_loop = event_loop.clone();
-        let base_event_loop = asyncio.getattr("BaseEventLoop")?;
-        let base_get_task_factory = base_event_loop.getattr("get_task_factory")?;
-        let base_create_task = base_event_loop.getattr("create_task")?;
-        let event_loop_type = event_loop.get_type();
-        let stock_get_task_factory = event_loop_type
-            .getattr("get_task_factory")?
-            .is(&base_get_task_factory);
-        let stock_create_task = event_loop_type
-            .getattr("create_task")?
-            .is(&base_create_task);
-        let task_factory_accessor = if stock_get_task_factory && stock_create_task {
-            TaskFactoryAccessor::Stock
-        } else {
-            TaskFactoryAccessor::Custom {
-                get_task_factory: event_loop.getattr("get_task_factory")?.unbind(),
-                stock_create_task,
-            }
-        };
         #[cfg(unix)]
         let doorbell = Doorbell::new().map_err(|err| {
             PyRuntimeError::new_err(format!("failed to create shard doorbell: {err}"))
         })?;
         let tasks_mod = py.import("asyncio.tasks")?;
+        let eager = EagerStart::for_loop(event_loop, tasks_mod.dict())?;
         let task_type = tasks_mod.getattr("Task")?;
         let task_name = PyString::intern(py, "h2corn.request").unbind();
-        let eager = py.version_info() >= (3, 12);
-        let task_kwnames = if eager {
-            PyTuple::new(py, [
-                pyo3::intern!(py, "loop"),
-                pyo3::intern!(py, "name"),
-                pyo3::intern!(py, "eager_start"),
-            ])?
-        } else {
-            PyTuple::new(py, [pyo3::intern!(py, "loop"), pyo3::intern!(py, "name")])?
-        };
-        // Only the stock signature guarantees `eager_start`; custom loop methods may reject it.
-        let create_task_kwnames = if stock_create_task && py.version_info() >= (3, 14) {
-            PyTuple::new(py, [
-                pyo3::intern!(py, "name"),
-                pyo3::intern!(py, "eager_start"),
-            ])?
-        } else {
-            PyTuple::new(py, [pyo3::intern!(py, "name")])?
-        };
-
         #[cfg(windows)]
         let call_soon_threadsafe = event_loop.getattr("call_soon_threadsafe")?.unbind();
         let call_soon = event_loop.getattr("call_soon")?.unbind();
@@ -391,12 +432,11 @@ impl ShardHandle {
             #[cfg(windows)]
             call_soon_threadsafe,
             call_soon,
-            event_loop: event_loop.unbind(),
-            task_factory_accessor,
+            event_loop: event_loop.clone().unbind(),
+            eager,
             task_type: task_type.unbind(),
             task_name,
-            task_kwnames: task_kwnames.unbind(),
-            create_task_kwnames: create_task_kwnames.unbind(),
+            name_kw: PyTuple::new(py, [pyo3::intern!(py, "name")])?.unbind(),
             pump: PyOnceLock::new(),
             ready_none: Py::new(py, ReadyNone)?,
             application: Mutex::new(None),
@@ -450,11 +490,10 @@ impl ShardHandle {
             call_soon_threadsafe: py.None(),
             call_soon: py.None(),
             event_loop: py.None(),
-            task_factory_accessor: TaskFactoryAccessor::Stock,
+            eager: None,
             task_type: py.None(),
             task_name: PyString::intern(py, "h2corn.request").unbind(),
-            task_kwnames: PyTuple::empty(py).unbind(),
-            create_task_kwnames: PyTuple::empty(py).unbind(),
+            name_kw: PyTuple::empty(py).unbind(),
             pump: PyOnceLock::new(),
             ready_none: Py::new(py, ReadyNone).expect("test ready_none"),
             application: Mutex::new(None),
@@ -463,80 +502,56 @@ impl ShardHandle {
         })
     }
 
-    /// Construct Task directly only with no factory and the stock create_task
-    /// implementation; otherwise use the loop's task-creation contract.
-    /// Pump-only: must run from a plain loop callback.
-    pub(super) fn construct_task<'py>(
+    /// Pump-only: start from a plain loop callback. Resolve the method
+    /// exactly once per request. Only the loop chooses the task constructor
+    /// or factory; never retry a refusal after it may have run user code.
+    fn construct_task<'py>(
         &self,
         py: Python<'py>,
         coroutine: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let (factory_is_none, stock_create_task) = match &self.task_factory_accessor {
-            TaskFactoryAccessor::Stock => {
-                // This equals BaseEventLoop.get_task_factory() because setup verified both methods.
-                (
-                    self.event_loop
-                        .bind(py)
-                        .getattr(pyo3::intern!(py, "_task_factory"))?
-                        .is_none(),
-                    true,
-                )
-            },
-            TaskFactoryAccessor::Custom {
-                get_task_factory,
-                stock_create_task,
-            } => (
-                get_task_factory.bind(py).call0()?.is_none(),
-                *stock_create_task,
-            ),
-        };
-
-        let py_true = PyBool::new(py, true);
-        if factory_is_none && stock_create_task {
-            let kwnames = self.task_kwnames.bind(py);
-            let all_kwvalues = [
-                self.event_loop.bind_borrowed(py),
-                self.task_name.as_any().bind_borrowed(py),
-                py_true.as_any().as_borrowed(),
-            ];
-            let kwvalues = all_kwvalues
-                .get(..kwnames.len())
-                .expect("task_kwnames has at most 3 entries");
-            self.task_type.bind(py).call_vectorcall_kw(
-                &[coroutine.as_borrowed()],
-                kwnames,
-                kwvalues,
-            )
-        } else {
-            let kwnames = self.create_task_kwnames.bind(py);
-            let all_kwvalues = [
-                self.task_name.as_any().bind_borrowed(py),
-                py_true.as_any().as_borrowed(),
-            ];
-            let kwvalues = all_kwvalues
-                .get(..kwnames.len())
-                .expect("create_task_kwnames has at most 2 entries");
-            self.event_loop.bind(py).call_method_vectorcall_kw(
-                pyo3::intern!(py, "create_task"),
-                &[coroutine.as_borrowed()],
-                kwnames,
-                kwvalues,
-            )
+        let event_loop = self.event_loop.bind(py);
+        let create = event_loop.getattr(pyo3::intern!(py, "create_task"))?;
+        let args = [coroutine.as_borrowed()];
+        let name = self.task_name.as_any().bind_borrowed(py);
+        if let Some(eager) = &self.eager
+            && eager.applies(&create, event_loop)?
+        {
+            let start = PyBool::new(py, true);
+            let start = start.as_any().as_borrowed();
+            return create.call_vectorcall_kw(&args, eager.keywords.bind(py), &[name, start]);
         }
+        create.call_vectorcall_kw(&args, self.name_kw.bind(py), &[name])
     }
 
-    pub(super) fn disarm(&self) {
+    fn disarm(&self) {
         self.armed.store(false, Ordering::Release);
     }
 
     /// Schedule another pump pass on the same thread (remainder batches),
     /// suppressing redundant cross-thread doorbells from producers.
-    pub(super) fn reschedule_local(&self, py: Python<'_>) {
+    fn reschedule_local(&self, py: Python<'_>) {
         if !self.armed.swap(true, Ordering::AcqRel)
             && let Err(error) = self.schedule_pump(py, &self.call_soon)
         {
             error.write_unraisable(py, Some(self.call_soon.bind(py)));
         }
+    }
+
+    /// A caught panic is an internal failure, not a peer I/O error. Report
+    /// even if the Python waiter has already gone away.
+    pub(crate) fn waiter_panicked(
+        &self,
+        fut: Py<PyWeakrefReference>,
+        subject: &'static str,
+        panic: &(dyn Any + Send),
+    ) {
+        let mut error = H2CornError::from(ErrorKind::WaiterPanic(panic_message(panic)));
+        crate::server::report_error(self.log_format, subject, &mut error);
+        self.push(PumpEvent::Resolve {
+            fut,
+            payload: ResolvePayload::Simple(Box::new(move |_| Err(into_pyerr(error)))),
+        });
     }
 
     /// Enqueue an event from any thread and ring the doorbell if the pump is
@@ -579,7 +594,7 @@ impl ShardHandle {
     }
 
     /// Drain pending doorbell wakeups; called by the pump before processing.
-    pub(super) fn drain_doorbell(&self) {
+    fn drain_doorbell(&self) {
         #[cfg(unix)]
         self.doorbell.drain();
     }
@@ -614,9 +629,11 @@ impl ShardHandle {
         app: Py<PyAny>,
         state: Option<Py<PyDict>>,
         notify_drain: Option<Py<PyAny>>,
+        fast_handler: Option<Py<FastHttpHandler>>,
     ) -> PyResult<()> {
         let mut application = self.application.lock();
         if application.is_some() {
+            drop(application);
             return Err(PyRuntimeError::new_err(
                 "loop application already initialized",
             ));
@@ -625,6 +642,7 @@ impl ShardHandle {
             app,
             state,
             notify_drain,
+            fast_handler,
         });
         drop(application);
         Ok(())
@@ -643,14 +661,23 @@ impl ShardHandle {
         }
     }
 
-    pub(super) fn application_for_request<'py>(
+    /// Snapshot only the selected entry point. Copying state, calling the
+    /// handler and releasing its last reference may all reenter the pump.
+    pub(crate) fn application_for_request<'py, 'body>(
         &self,
         py: Python<'py>,
-    ) -> PyResult<(Py<PyAny>, Option<Bound<'py, PyDict>>)> {
+        body: Option<FastBody<'body>>,
+    ) -> PyResult<RequestApplication<'py, 'body>> {
         let owner = self.application.lock();
-        let application = owner
-            .as_ref()
-            .expect("application prepared before request admission");
+        let Some(application) = owner.as_ref() else {
+            drop(owner);
+            return Err(PyRuntimeError::new_err("loop application unavailable"));
+        };
+        if let Some(body) = body
+            && let Some(handler) = &application.fast_handler
+        {
+            return Ok(RequestApplication::Fast(handler.clone_ref(py), body));
+        }
         let app = application.app.clone_ref(py);
         let state = application.state.as_ref().map(|state| state.clone_ref(py));
         drop(owner);
@@ -662,7 +689,7 @@ impl ShardHandle {
         // Costs a measured ~430 instructions per request; a compatibility
         // break is not worth that.
         let state = state.map(|state| state.bind(py).copy()).transpose()?;
-        Ok((app, state))
+        Ok(RequestApplication::Asgi { app, state })
     }
 
     /// Release Python owners here, not when the last cross-thread shard handle drops.
@@ -689,7 +716,7 @@ impl ShardHandle {
         }
     }
 
-    pub(super) fn stop_loop(&self, py: Python<'_>) {
+    fn stop_loop(&self, py: Python<'_>) {
         self.detach(py);
         if let Err(error) = self
             .event_loop
@@ -756,7 +783,7 @@ impl Drop for ShardThread {
     }
 }
 
-pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> String {
+fn panic_message(panic: &(dyn Any + Send)) -> String {
     panic.downcast_ref::<String>().map_or_else(
         || {
             panic.downcast_ref::<&'static str>().map_or_else(
@@ -931,21 +958,7 @@ where
                     drop(guard);
                 },
                 Err(panic_payload) => {
-                    let detail = format!(
-                        "background task failed: {}",
-                        panic_message(panic_payload.as_ref())
-                    );
-                    crate::server::report_failure(
-                        shard.log_format,
-                        subject,
-                        Err(H2CornError::from(std::io::Error::other(detail.clone()))),
-                    );
-                    shard.push(PumpEvent::Resolve {
-                        fut: future,
-                        payload: ResolvePayload::Simple(Box::new(move |_| {
-                            Err(PyRuntimeError::new_err(detail))
-                        })),
-                    });
+                    shard.waiter_panicked(future, subject, panic_payload.as_ref());
                 },
             }
         })
@@ -999,10 +1012,7 @@ mod tests {
             shard
                 .armed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            shard.push(PumpEvent::CancelTask {
-                task: py.None(),
-                request: true,
-            });
+            shard.push(PumpEvent::CancelTask { task: py.None() });
             waiters.notify();
             drop(waiters);
             let mut batch = Vec::new();
@@ -1034,6 +1044,65 @@ mod tests {
             SecondaryLoopFactory::from_module("vendor.custom_loop"),
             SecondaryLoopFactory::Custom
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    fn waiter_panic_is_reported_once_and_resolves_the_future() {
+        use pyo3::prelude::*;
+        use pyo3::types::PyWeakrefReference;
+
+        use crate::config::LogFormat;
+        use crate::runtime::test_fixtures;
+
+        if let Some(stderr) = test_fixtures::diagnostic_stderr(
+            "pyloop::tests::waiter_panic_is_reported_once_and_resolves_the_future",
+        ) {
+            // The panic hook also prints the payload. Count only the diagnostic.
+            assert_eq!(
+                stderr
+                    .matches("send waiter failed: background task failed: injected")
+                    .count(),
+                1,
+                "{stderr}"
+            );
+            return;
+        }
+        super::init_runtime(1, |threads| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(threads)
+                .build()
+                .unwrap()
+        })
+        .unwrap();
+        Python::initialize();
+        Python::attach(|py| {
+            let asyncio = py.import("asyncio").unwrap();
+            let event_loop = asyncio.call_method0("new_event_loop").unwrap();
+            let shard =
+                super::ShardHandle::from_event_loop(py, &event_loop, LogFormat::Text).unwrap();
+            let future = super::new_rust_future(py, &shard).unwrap();
+            let weak = PyWeakrefReference::new(future.bind(py).as_any())
+                .unwrap()
+                .unbind();
+            let _task = super::spawn_observed_waiter::<_, ()>(
+                std::sync::Arc::clone(&shard),
+                weak,
+                "send waiter",
+                async { panic!("injected") },
+            );
+            let wait = asyncio.call_method1("wait_for", (future, 5)).unwrap();
+            let error = event_loop
+                .call_method1("run_until_complete", (wait,))
+                .unwrap_err();
+            drop(shard);
+            event_loop.call_method0("close").unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("background task failed: injected")
+            );
+        });
     }
 
     #[test]

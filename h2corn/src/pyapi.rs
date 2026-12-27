@@ -8,9 +8,9 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use bytes::Bytes;
-use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyCFunction, PyDict};
+use pyo3::types::{PyCFunction, PyDict, PySequence, PyString, PyTuple};
 use smallvec::SmallVec;
 use tokio::runtime::Builder as TokioRuntimeBuilder;
 use tokio::sync::{Notify, oneshot, watch};
@@ -36,7 +36,7 @@ use crate::pyloop::{
 };
 use crate::runtime::{AppRuntime, AppRuntimeHandle, RuntimeLimits};
 use crate::server::{
-    ListenerFd, OwnFdsError, PythonRawHandle, QuiesceFd, own_serve_fds, serve_from_fds,
+    ListenerFd, OwnFdsError, PythonRawHandle, QuiesceFd, Shutdown, own_serve_fds, serve_from_fds,
 };
 use crate::tls::{TlsMaterial, build_tls_config};
 
@@ -197,12 +197,7 @@ impl<'py> PyConfig<'py> {
     }
 
     fn binds(&self) -> PyResult<Box<[BindTarget]>> {
-        let raw_binds = self.get::<Vec<String>>("bind")?;
-        raw_binds
-            .iter()
-            .map(|raw| parse_bind_target(raw))
-            .collect::<PyResult<Vec<_>>>()
-            .map(Vec::into_boxed_slice)
+        parse_config_sequence(&self.attr("bind")?, parse_bind_target)
     }
 
     fn http1(&self) -> PyResult<Http1Config> {
@@ -227,8 +222,7 @@ impl<'py> PyConfig<'py> {
             max_header_block_size: self.nonzero_usize("h2_max_header_block_size")?,
             max_inbound_frame_size: NonZeroU32::new(self.get("h2_max_inbound_frame_size")?)
                 .expect("configured inbound frame size is non-zero"),
-            initial_stream_window_size: NonZeroU32::new(self.get("h2_initial_stream_window_size")?)
-                .expect("configured stream window is non-zero"),
+            fixed_stream_window: self.get("h2_initial_stream_window_size")?,
             initial_connection_window_size: NonZeroU32::new(
                 self.get("h2_initial_connection_window_size")?,
             )
@@ -242,34 +236,37 @@ impl<'py> PyConfig<'py> {
         let default = ResolvedRequestPolicy {
             limit_request_body_size: self.nonzero_u64("limit_request_body_size")?,
             timeout_request_body_idle: self.optional_duration("timeout_request_body_idle")?,
-            timeout_h2_response_stall: self.optional_duration("timeout_h2_response_stall")?,
+            timeout_response_stall: self.optional_duration("timeout_response_stall")?,
         };
         let mut rules = Vec::new();
         for item in self.attr("request_policies")?.try_iter()? {
             let item = item?;
-            let path = item.getattr("path")?.extract::<String>()?;
+            let py = item.py();
+            let path = item
+                .getattr(pyo3::intern!(py, "path"))?
+                .extract::<String>()?;
             let limit_request_body_size = item
-                .getattr("limit_request_body_size")?
+                .getattr(pyo3::intern!(py, "limit_request_body_size"))?
                 .extract::<Option<u64>>()?
                 .map_or(default.limit_request_body_size, NonZeroU64::new);
             let timeout_request_body_idle = match item
-                .getattr("timeout_request_body_idle")?
+                .getattr(pyo3::intern!(py, "timeout_request_body_idle"))?
                 .extract::<Option<f64>>()?
             {
                 None => default.timeout_request_body_idle,
                 Some(seconds) => policy_optional_duration("timeout_request_body_idle", seconds)?,
             };
-            let timeout_h2_response_stall = match item
-                .getattr("timeout_h2_response_stall")?
+            let timeout_response_stall = match item
+                .getattr(pyo3::intern!(py, "timeout_response_stall"))?
                 .extract::<Option<f64>>()?
             {
-                None => default.timeout_h2_response_stall,
-                Some(seconds) => policy_optional_duration("timeout_h2_response_stall", seconds)?,
+                None => default.timeout_response_stall,
+                Some(seconds) => policy_optional_duration("timeout_response_stall", seconds)?,
             };
             rules.push((path, ResolvedRequestPolicy {
                 limit_request_body_size,
                 timeout_request_body_idle,
-                timeout_h2_response_stall,
+                timeout_response_stall,
             }));
         }
         RequestPolicies::new(grpc_enabled, default, rules).map_err(PyValueError::new_err)
@@ -300,18 +297,17 @@ impl<'py> PyConfig<'py> {
     }
 
     fn response_headers(&self) -> PyResult<ResponseHeaderConfig> {
-        let raw_headers = self.get::<Vec<String>>("response_headers")?;
-        let mut headers = Vec::with_capacity(raw_headers.len());
-        parse_response_headers(&raw_headers, |name, value| {
-            headers.push(ConfiguredResponseHeader::new(
+        let extra_headers = parse_config_sequence(&self.attr("response_headers")?, |raw| {
+            let (name, value) = parse_response_header(raw)?;
+            Ok(ConfiguredResponseHeader::new(
                 Bytes::copy_from_slice(name),
                 Bytes::copy_from_slice(value),
-            ));
+            ))
         })?;
         Ok(ResponseHeaderConfig {
             server_header: self.server_header()?,
             date_header: self.get("date_header")?,
-            extra_headers: headers.into_boxed_slice(),
+            extra_headers,
         })
     }
 
@@ -339,6 +335,7 @@ impl<'py> PyConfig<'py> {
 
         Ok(ServerConfig {
             binds,
+            backlog: self.get("backlog")?,
             access_log: self.get("access_log")?,
             log_format: self.get("log_format")?,
             root_path: root_path.into_boxed_str(),
@@ -365,27 +362,52 @@ impl<'py> PyConfig<'py> {
     }
 }
 
-fn parse_response_headers(
-    raw_headers: &[String],
-    mut accept: impl FnMut(&[u8], &[u8]),
-) -> PyResult<()> {
-    for raw in raw_headers {
-        let Some((name, value)) = raw.split_once(':') else {
-            return Err(into_pyerr(ConfigError::invalid_response_header_format(raw)));
-        };
-        let name = name.trim();
-        let value = value.trim();
-        if !lowercase_header_name_is_valid(name.as_bytes())
-            || configured_response_field_is_forbidden(name.as_bytes())
-        {
-            return Err(into_pyerr(ConfigError::invalid_response_header_name(name)));
-        }
-        if !header_value_is_valid(value.as_bytes()) {
-            return Err(into_pyerr(ConfigError::invalid_response_header_value(name)));
-        }
-        accept(name.as_bytes(), value.as_bytes());
+/// Config normalizes to exact tuples. Borrow those entries directly, but honor
+/// iterator overrides on subclasses without asking Python for a size estimate.
+fn parse_config_sequence<T, C: FromIterator<T>>(
+    entries: &Bound<'_, PyAny>,
+    parse: impl Fn(&str) -> PyResult<T>,
+) -> PyResult<C> {
+    if let Ok(tuple) = entries.cast_exact::<PyTuple>() {
+        return tuple
+            .iter_borrowed()
+            .map(|item| parse(item.extract::<&str>()?))
+            .collect();
     }
-    Ok(())
+    if entries.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err("Can't extract `str` to `Vec`"));
+    }
+    // Keep sequence-protocol admission, including unregistered __getitem__ providers.
+    // SAFETY: entries is a live object bound to the attached interpreter.
+    if unsafe { pyo3::ffi::PySequence_Check(entries.as_ptr()) } == 0 {
+        return Err(pyo3::CastError::new(
+            entries.as_borrowed(),
+            entries.py().get_type::<PySequence>().into_any(),
+        )
+        .into());
+    }
+    let mut iter = entries.try_iter()?;
+    // Expose only next(), so collection cannot query a cursor's __length_hint__.
+    std::iter::from_fn(|| iter.next())
+        .map(|item| parse(item?.extract::<&str>()?))
+        .collect()
+}
+
+fn parse_response_header(raw: &str) -> PyResult<(&[u8], &[u8])> {
+    let Some((name, value)) = raw.split_once(':') else {
+        return Err(into_pyerr(ConfigError::invalid_response_header_format(raw)));
+    };
+    let name = name.trim();
+    let value = value.trim();
+    if !lowercase_header_name_is_valid(name.as_bytes())
+        || configured_response_field_is_forbidden(name.as_bytes())
+    {
+        return Err(into_pyerr(ConfigError::invalid_response_header_name(name)));
+    }
+    if !header_value_is_valid(value.as_bytes()) {
+        return Err(into_pyerr(ConfigError::invalid_response_header_value(name)));
+    }
+    Ok((name.as_bytes(), value.as_bytes()))
 }
 
 /// Check configured response header syntax without retaining a native copy.
@@ -396,12 +418,8 @@ fn parse_response_headers(
 /// Raises:
 ///     ValueError: A header has an invalid or reserved name or a malformed value.
 #[pyfunction]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "PyO3 extracts a Python sequence argument as an owned Vec"
-)]
-pub(crate) fn validate_response_headers(headers: Vec<String>) -> PyResult<()> {
-    parse_response_headers(&headers, |_, _| {})
+pub(crate) fn validate_response_headers(headers: &Bound<'_, PyAny>) -> PyResult<()> {
+    parse_config_sequence(headers, |raw| parse_response_header(raw).map(|_| ()))
 }
 
 /// Convert only seconds representable both as a Duration and as a deadline.
@@ -428,7 +446,11 @@ fn duration_from_seconds(name: &'static str, seconds: f64) -> PyResult<Duration>
 }
 
 fn positive_duration_from_seconds(name: &'static str, seconds: f64) -> PyResult<Duration> {
-    let duration = (seconds > 0.0).then(|| checked_duration(seconds)).flatten();
+    let duration = if seconds > 0.0 {
+        checked_duration(seconds)
+    } else {
+        None
+    };
     duration.ok_or_else(|| into_pyerr(ConfigError::invalid_duration(name, true)))
 }
 
@@ -594,6 +616,7 @@ fn install_prepared_application(
         prepared.getattr("app")?.unbind(),
         prepared.getattr("state")?.extract()?,
         prepared.getattr("notify_drain")?.extract()?,
+        prepared.getattr("fast_handler")?.extract()?,
     )
 }
 
@@ -920,9 +943,10 @@ async fn notify_serve_result(
 ) -> Result<(), H2CornError> {
     call_on_loop(main_shard, move |py, _| {
         let result = result.into_pyresult();
-        if let Err(notification_error) = trigger
-            .bind(py)
-            .call1((result.as_ref().err().map(|error| error.value(py)),))
+        if let Err(notification_error) = trigger.bind(py).call1((result
+            .as_ref()
+            .err()
+            .map(|error| error.clone_ref(py).into_value(py)),))
         {
             notification_error.write_unraisable(py, Some(trigger.bind(py)));
         }
@@ -931,6 +955,18 @@ async fn notify_serve_result(
     .await
     .map(drop)
     .map_err(H2CornError::from)
+}
+
+async fn cleanup_exceeded_deadline(pending: &Notify, settled: impl Future<Output = ()>) -> bool {
+    let overrun = pending.notified();
+    tokio::pin!(overrun);
+    // An overrun precedes the final owner release, but can arrive between
+    // the two polls in select. Inspect the same notification on settlement.
+    tokio::select! {
+        biased;
+        () = &mut overrun => true,
+        () = settled => overrun.as_mut().enable(),
+    }
 }
 
 async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc<RuntimeLimits>>) {
@@ -973,16 +1009,20 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
         drop(fds.take());
     }
     if result.is_ok() && !stopped {
-        let zero_grace = config.timeout_graceful_shutdown.is_zero();
+        let pending = (pending_trigger.is_some() && config.timeout_graceful_shutdown.is_zero())
+            .then(|| Arc::new(Notify::new()));
         result = serve_from_fds(
             Arc::clone(&app),
             fds.take()
                 .expect("listener ownership is transferred exactly once"),
             config,
-            shutdown_trigger,
+            Shutdown {
+                trigger: shutdown_trigger,
+                failure: &failure,
+                overrun: pending.as_ref(),
+            },
             ready_trigger,
             quiesce_fd,
-            &failure,
         )
         .await;
         if let Some(trigger) = pending_trigger {
@@ -991,16 +1031,8 @@ async fn run_serve_task(task: ServeTask) -> (Result<(), H2CornError>, Option<Arc
             // on a native owner that is still dispatching cancellation.
             let report = if result.is_err() {
                 true
-            } else if zero_grace {
-                let pending = Arc::new(Notify::new());
-                for shard in &app.shards {
-                    shard.watch_request_cleanup(Arc::clone(&pending));
-                }
-                tokio::select! {
-                    biased;
-                    () = pending.notified() => true,
-                    () = app.wait_for_scoped_owners() => false,
-                }
+            } else if let Some(pending) = pending {
+                cleanup_exceeded_deadline(&pending, app.wait_for_scoped_owners()).await
             } else {
                 false
             };
@@ -1204,7 +1236,11 @@ pub(crate) fn serve_fds<'py>(
         Ok::<_, PyErr>((
             prepared_application.getattr("secondary")?.unbind(),
             ApplicationPreparationConfig {
-                required: prepared_application.getattr("mode")?.extract::<String>()? == "on",
+                required: prepared_application
+                    .getattr("mode")?
+                    .cast::<pyo3::types::PyString>()?
+                    .to_str()?
+                    == "on",
                 startup_timeout,
                 shutdown_timeout,
             },
@@ -1351,6 +1387,25 @@ pub(crate) fn serve_fds<'py>(
     Ok(server_done.into_bound(py).into_any())
 }
 
+/// Require a full collection before checking *either* survival or release.
+/// CPython returns zero without collecting while another thread is collecting.
+/// Add an unreachable control cycle so even a test expecting no garbage can
+/// tell that its collection ran, independently of the object under test.
+#[cfg(test)]
+pub(crate) fn collect_cycles(py: Python<'_>) {
+    let collect = py.import("gc").unwrap().getattr("collect").unwrap();
+    for _ in 0..1000 {
+        let control = pyo3::types::PyList::empty(py);
+        control.append(&control).unwrap();
+        drop(control);
+        if collect.call0().unwrap().is_truthy().unwrap() {
+            return;
+        }
+        py.detach(|| std::thread::sleep(Duration::from_millis(1)));
+    }
+    panic!("no full collection observed");
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
@@ -1358,15 +1413,24 @@ mod tests {
     use std::sync::Barrier;
 
     use http::Method;
-    use pyo3::types::PyTuple;
 
     use super::*;
     use crate::config::LogFormat;
+    use crate::http::fast::{FastBody, FastHttpHandler};
     use crate::http::header_meta::RequestHeaderMeta;
     use crate::http::types::{
         BytesStr, HttpVersion, KnownRequestHeaderName, RequestHead, RequestHeaders, RequestTarget,
     };
     use crate::proxy_protocol::Cidr;
+    use crate::pyloop::RequestApplication;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn overrun_before_final_settlement_is_not_lost_between_polls() {
+        let pending = Notify::new();
+        assert!(!cleanup_exceeded_deadline(&pending, async {}).await);
+        let last_owner = async { pending.notify_one() };
+        assert!(cleanup_exceeded_deadline(&pending, last_owner).await);
+    }
 
     fn config_stub(py: Python<'_>) -> Bound<'_, PyAny> {
         let builtins = PyModule::import(py, "builtins").expect("builtins imports");
@@ -1542,10 +1606,16 @@ mod tests {
             prepared.setattr("state", state).unwrap();
             prepared.setattr("notify_drain", py.None()).unwrap();
             prepared.setattr("static_responses", py.None()).unwrap();
+            prepared.setattr("fast_handler", py.None()).unwrap();
             let shard = ShardHandle::test_stub(py);
 
             install_prepared_application(py, &prepared, &shard).unwrap();
-            let (app, state) = shard.application_for_request(py).unwrap();
+            let RequestApplication::Asgi { app, state } = shard
+                .application_for_request(py, Some(FastBody::Buffered(&[])))
+                .unwrap()
+            else {
+                panic!("no handler installed")
+            };
             assert!(app.bind(py).is(original.bind(py)));
             assert!(
                 state
@@ -1560,8 +1630,53 @@ mod tests {
         });
     }
 
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    fn release_application_drops_fast_handler_while_shard_survives() {
+        Python::initialize();
+        Python::attach(|py| {
+            let shard = ShardHandle::test_stub(py);
+            let weak = {
+                let task = py.eval(c"lambda: None", None, None).unwrap();
+                let handler = FastHttpHandler::test_handler(&task);
+                // A cycle must stay live while installed, then become collectible.
+                task.setattr("handler", &handler).unwrap();
+                let prepared = config_stub(py);
+                prepared.setattr("app", py.None()).unwrap();
+                prepared.setattr("state", py.None()).unwrap();
+                prepared.setattr("notify_drain", py.None()).unwrap();
+                prepared.setattr("static_responses", py.None()).unwrap();
+                prepared.setattr("fast_handler", handler).unwrap();
+                install_prepared_application(py, &prepared, &shard).unwrap();
+                pyo3::types::PyWeakrefReference::new(&task).unwrap()
+            };
+            collect_cycles(py);
+            assert!(weak.upgrade().is_some());
+            let RequestApplication::Fast(request, _) = shard
+                .application_for_request(py, Some(FastBody::Buffered(&[])))
+                .unwrap()
+            else {
+                panic!("expected a fast handler")
+            };
+            shard.release_application(py);
+            assert!(
+                shard
+                    .application_for_request(py, Some(FastBody::Buffered(&[])))
+                    .is_err()
+            );
+            collect_cycles(py);
+            assert!(weak.upgrade().is_some());
+            drop(request);
+            collect_cycles(py);
+            assert!(weak.upgrade().is_none());
+            // The loop released its Python owners before the last shard.
+            drop(shard);
+        });
+    }
+
     fn set_core_options(config: &Bound<'_, PyAny>, py: Python<'_>) {
         config.setattr("bind", ("127.0.0.9:48123",)).unwrap();
+        config.setattr("backlog", 1024).unwrap();
         config.setattr("grpc", true).unwrap();
         config.setattr("max_requests", 41).unwrap();
         config.setattr("max_requests_jitter", 7).unwrap();
@@ -1604,7 +1719,7 @@ mod tests {
         config.setattr("timeout_keep_alive", 2.5).unwrap();
         config.setattr("timeout_request_header", 4.5).unwrap();
         config.setattr("timeout_request_body_idle", 5.5).unwrap();
-        config.setattr("timeout_h2_response_stall", 6.0).unwrap();
+        config.setattr("timeout_response_stall", 6.0).unwrap();
         config.setattr("timeout_h2_write", 7.0).unwrap();
         config.setattr("timeout_lifespan_startup", 6.5).unwrap();
         config.setattr("timeout_lifespan_shutdown", 8.5).unwrap();
@@ -1705,10 +1820,7 @@ mod tests {
             Some(76_543),
         );
         assert_eq!(extracted.http2.max_inbound_frame_size.get(), 0x0001_0000);
-        assert_eq!(
-            extracted.http2.initial_stream_window_size.get(),
-            0x0008_0000
-        );
+        assert_eq!(extracted.http2.initial_stream_window().get(), 0x0008_0000);
         assert_eq!(
             extracted.http2.initial_connection_window_size.get(),
             0x0010_0000
@@ -1743,7 +1855,7 @@ mod tests {
             extracted
                 .request_policies
                 .default_policy()
-                .timeout_h2_response_stall,
+                .timeout_response_stall,
             Some(Duration::from_secs_f64(6.0))
         );
         assert_eq!(extracted.http2.timeout_write, Some(Duration::from_secs(7)));
@@ -1812,7 +1924,7 @@ mod tests {
             policy.setattr("path", "/example.Chat/*").unwrap();
             policy.setattr("limit_request_body_size", 123_456).unwrap();
             policy.setattr("timeout_request_body_idle", 1.25).unwrap();
-            policy.setattr("timeout_h2_response_stall", 2.5).unwrap();
+            policy.setattr("timeout_response_stall", 2.5).unwrap();
             // The public classes call into `h2corn._lib` while validating.
             // Serve it from this test binary so the check exercises this
             // build, not whichever extension the interpreter could import.
@@ -1895,7 +2007,7 @@ mod tests {
                 Some(Duration::from_secs_f64(1.25))
             );
             assert_eq!(
-                policy.timeout_h2_response_stall,
+                policy.timeout_response_stall,
                 Some(Duration::from_secs_f64(2.5))
             );
         });

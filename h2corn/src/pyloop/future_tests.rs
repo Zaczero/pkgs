@@ -4,12 +4,62 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pyo3::ffi::c_str;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
 #[cfg(not(PyPy))]
 use pyo3::types::iterator::PySendResult;
+use pyo3::types::{PyDict, PyWeakrefReference};
 
 use super::{ResolveOp, ResolvePayload, RustFuture, new_rust_future};
+use crate::pyapi::collect_cycles;
 use crate::pyloop::ShardHandle;
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+fn a_late_ticket_cancels_only_if_cancellation_won() {
+    #[derive(Default)]
+    struct Tickets(AtomicUsize);
+    impl super::CancelTicket for Tickets {
+        fn cancel(&self, ticket: u64) {
+            assert_eq!(ticket, 42);
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    Python::initialize();
+    Python::attach(|py| -> PyResult<()> {
+        let shard = ShardHandle::test_stub(py);
+        let tickets = Arc::new(Tickets::default());
+        for early in [true, false] {
+            let future = new_rust_future(py, &shard)?;
+            let install = || {
+                future
+                    .get()
+                    .set_cancel_ticket(Arc::clone(&tickets) as Arc<dyn super::CancelTicket>, 42);
+            };
+            if early {
+                install();
+            }
+            assert!(RustFuture::cancel(future.bind(py), None)?);
+            if !early {
+                install();
+            }
+        }
+        assert_eq!(tickets.0.load(Ordering::Relaxed), 2);
+        for result in [
+            Ok(py.None()),
+            Err(pyo3::exceptions::PyValueError::new_err("failed")),
+        ] {
+            let future = new_rust_future(py, &shard)?;
+            RustFuture::resolve(&future, py, ResolvePayload::Simple(Box::new(|_| result)));
+            future
+                .get()
+                .set_cancel_ticket(Arc::clone(&tickets) as Arc<dyn super::CancelTicket>, 42);
+            assert_eq!(Arc::strong_count(&tickets), 1);
+        }
+        drop(shard);
+        assert_eq!(tickets.0.load(Ordering::Relaxed), 2);
+        Ok(())
+    })
+    .unwrap();
+}
 
 #[rstest::rstest]
 #[case::none(c_str!("None"))]
@@ -279,21 +329,12 @@ fn python_cycles_are_collected(#[case] setup: &CStr) {
         let future = new_rust_future(py, &ShardHandle::test_stub(py)).expect("future");
         future.get().set_abort(waiter.abort_handle());
         let locals = PyDict::new(py);
-        locals.set_item("future", &future).expect("future local");
-        drop(future);
-        py.run(
-            c_str!("import gc, weakref\nreference = weakref.ref(future)"),
-            Some(&locals),
-            Some(&locals),
-        )
-        .expect("weak reference");
+        let weak = PyWeakrefReference::new(future.bind(py).as_any()).unwrap();
+        locals.set_item("future", future).expect("future local");
         py.run(setup, Some(&locals), Some(&locals)).expect("cycle");
-        py.run(
-            c_str!("del future\ngc.collect()\nassert reference() is None"),
-            Some(&locals),
-            Some(&locals),
-        )
-        .expect("future cycle collected");
+        locals.del_item("future").unwrap();
+        collect_cycles(py);
+        assert!(weak.upgrade().is_none());
     });
     let error = runtime
         .block_on(waiter)
@@ -309,8 +350,7 @@ fn completed_value_cycles_are_collected(#[case] failure: bool) {
     Python::initialize();
     Python::attach(|py| {
         let future = new_rust_future(py, &ShardHandle::test_stub(py)).expect("future");
-        let locals = PyDict::new(py);
-        locals.set_item("future", &future).expect("future local");
+        let weak = PyWeakrefReference::new(future.bind(py).as_any()).unwrap();
         let captured = future.clone_ref(py);
         RustFuture::resolve(
             &future,
@@ -326,20 +366,8 @@ fn completed_value_cycles_are_collected(#[case] failure: bool) {
             })),
         );
         drop(future);
-        py.run(
-            c_str!(
-                r#"
-import gc, weakref
-reference = weakref.ref(future)
-del future
-gc.collect()
-assert reference() is None
-"#
-            ),
-            Some(&locals),
-            Some(&locals),
-        )
-        .expect("completed cycle collected");
+        collect_cycles(py);
+        assert!(weak.upgrade().is_none());
     });
 }
 
@@ -359,31 +387,14 @@ fn future_loop_cycle_does_not_retain_shard() {
         let future = new_rust_future(py, &shard).expect("future");
         drop(shard);
         assert!(weak_shard.upgrade().is_none());
-        let locals = PyDict::new(py);
-        locals.set_item("future", &future).expect("future local");
-        locals
-            .set_item("event_loop", &event_loop)
-            .expect("loop local");
-        drop(future);
+        let weak_future = PyWeakrefReference::new(future.bind(py).as_any()).unwrap();
+        let weak_loop = PyWeakrefReference::new(&event_loop).unwrap();
+        event_loop.call_method0("close").unwrap();
+        event_loop.setattr("future", future).unwrap();
         drop(event_loop);
-        py.run(
-            c_str!(
-                r#"
-import gc, weakref
-event_loop.close()
-event_loop.future = future
-future_reference = weakref.ref(future)
-loop_reference = weakref.ref(event_loop)
-del event_loop, future
-gc.collect()
-assert future_reference() is None
-assert loop_reference() is None
-"#
-            ),
-            Some(&locals),
-            Some(&locals),
-        )
-        .expect("loop cycle collected");
+        collect_cycles(py);
+        assert!(weak_future.upgrade().is_none());
+        assert!(weak_loop.upgrade().is_none());
     });
 }
 

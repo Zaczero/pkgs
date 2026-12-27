@@ -1,23 +1,28 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+use std::task::{Context, Poll, Waker};
 
-use tokio::sync::{mpsc, watch};
+use parking_lot::Mutex;
+use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::app_call::DisableCancellation;
 use crate::async_util::{TryPush, try_push};
 use crate::bridge::{
-    DisconnectWaiter, DisconnectWaiters, HTTP_ASGI_QUEUE_CAPACITY, HttpOutboundEvent,
-    RequestInputShared,
+    CompleteResponse, DisconnectWaiter, DisconnectWaiters, HTTP_ASGI_QUEUE_CAPACITY,
+    HttpOutboundEvent, RequestInputShared, SendFailure,
 };
-use crate::buffered_events::BufferedState;
+use crate::buffered_events::BufferedStateInner;
 #[cfg(unix)]
-use crate::config::QUEUED_FILE_SEGMENT_MIN_CHARGE;
-use crate::http::response::{ResponseByteBudget, ResponseBytePermit, ResponsePayload};
-use crate::http::types::FinalResponseStatus;
+use crate::config::{PATHSEND_READ_BUFFER_SIZE, QUEUED_FILE_SEGMENT_MIN_CHARGE};
+use crate::http::response::{ResponseByteBudget, ResponseBytePermit};
 use crate::runtime::ApplicationFailure;
 
 enum HttpSendMode {
     Inline {
         accepted: InlineAdmissions,
+        // Only the response driver can wait. After promotion the channel
+        // owns all subsequent readiness notifications.
+        reader: Option<Waker>,
     },
     Streaming {
         tx: mpsc::Sender<AdmittedHttpOutboundEvent>,
@@ -47,8 +52,10 @@ impl InlineAdmissions {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HttpSendPhase {
     AwaitingStart,
+    // An event other than a hint preceded start. The driver reports it;
+    // the whole-response path must not treat it as an untouched response.
+    InvalidBeforeStart,
     Body {
-        status: FinalResponseStatus,
         expects_trailers: bool,
         // None before the first body, including a zero-length body. Count
         // cumulatively so a long stream of tiny chunks cannot use the reserve.
@@ -61,60 +68,84 @@ enum HttpSendPhase {
     Retired,
 }
 
+enum AdmissionFailure {
+    Closed,
+    StaleCredit,
+}
+
 impl HttpSendPhase {
     const fn is_closed(self) -> bool {
         matches!(self, Self::Terminal | Self::Retired)
     }
 
+    const fn complete_rejection(self) -> Option<SendFailure> {
+        match self {
+            Self::AwaitingStart => None,
+            Self::Terminal | Self::Retired => Some(SendFailure::Closed),
+            Self::InvalidBeforeStart | Self::Body { .. } | Self::Trailers => {
+                Some(SendFailure::ResponseStarted)
+            },
+        }
+    }
+
     fn prior_bytes(self) -> u32 {
         match self {
             Self::Body { sent, .. } => sent.unwrap_or(0),
-            Self::AwaitingStart | Self::Trailers | Self::Terminal | Self::Retired => u32::MAX,
+            Self::AwaitingStart
+            | Self::InvalidBeforeStart
+            | Self::Trailers
+            | Self::Terminal
+            | Self::Retired => u32::MAX,
         }
+    }
+
+    /// Recheck under the queue lock even after reserving a channel slot:
+    /// a competing send can close the gate or spend our prefix while we wait.
+    fn next(self, event: &AdmittedHttpOutboundEvent) -> Result<Self, AdmissionFailure> {
+        if self.is_closed() {
+            return Err(AdmissionFailure::Closed);
+        }
+        if let Some(credit) = &event.credit
+            && !credit.valid_after(self.prior_bytes())
+        {
+            return Err(AdmissionFailure::StaleCredit);
+        }
+        Ok(self.after(&event.event))
     }
 
     fn after(self, event: &HttpOutboundEvent) -> Self {
         match (self, event) {
             (
-                Self::AwaitingStart,
-                HttpOutboundEvent::Start {
-                    status, trailers, ..
-                },
+                Self::AwaitingStart | Self::InvalidBeforeStart,
+                HttpOutboundEvent::Start { trailers, .. },
             ) => Self::Body {
-                status: *status,
                 expects_trailers: *trailers,
                 sent: None,
             },
             (
                 Self::Body {
-                    status,
-                    expects_trailers,
-                    ..
+                    expects_trailers, ..
                 },
                 HttpOutboundEvent::Body {
                     body,
                     more_body: true,
                 },
             ) => Self::Body {
-                status,
                 expects_trailers,
                 sent: Some(
                     self.prior_bytes()
-                        .saturating_add(u32::try_from(body.retained_len()).unwrap_or(u32::MAX)),
+                        .saturating_add(body.retained_len().saturating_cast::<u32>()),
                 ),
             },
             #[cfg(unix)]
             (
                 Self::Body {
-                    status,
-                    expects_trailers,
-                    ..
+                    expects_trailers, ..
                 },
                 HttpOutboundEvent::ZeroCopySend {
                     more_body: true, ..
                 },
             ) => Self::Body {
-                status,
                 expects_trailers,
                 sent: Some(u32::MAX),
             },
@@ -139,7 +170,6 @@ impl HttpSendPhase {
                 Self::Body {
                     expects_trailers,
                     sent: None,
-                    ..
                 },
                 HttpOutboundEvent::PathSend { .. },
             ) => terminal_or_trailers(expects_trailers),
@@ -157,15 +187,40 @@ impl HttpSendPhase {
                     ..
                 },
             ) => Self::Trailers,
+            (Self::AwaitingStart, HttpOutboundEvent::EarlyHint(_)) => self,
+            (Self::AwaitingStart, _) => Self::InvalidBeforeStart,
             _ => self,
         }
+    }
+}
+
+// Only the controller can commit application output. Admission may already
+// have queued a whole body behind an event the controller will reject.
+enum Producer {
+    Preparing(Option<oneshot::Sender<()>>),
+    Committed,
+    Flushed,
+    FailedBeforeCommit,
+}
+
+impl Producer {
+    /// Once the writer owns the response, its flush/abort race decides
+    /// delivery. Preserve that fact even if failure was reported first.
+    fn stop_preparing(&mut self) -> Option<oneshot::Sender<()>> {
+        let Self::Preparing(waiter) = self else {
+            return None;
+        };
+        let waiter = waiter.take();
+        *self = Self::FailedBeforeCommit;
+        waiter
     }
 }
 
 struct HttpSendControl {
     mode: HttpSendMode,
     phase: HttpSendPhase,
-    close_signal: Option<watch::Sender<()>>,
+    producer: Producer,
+    close_signal: Option<watch::Sender<bool>>,
     input: RequestInput,
 }
 
@@ -178,8 +233,17 @@ enum RequestInput {
     Finished,
 }
 
+impl HttpSendControl {
+    fn subscribe(&mut self) -> watch::Receiver<bool> {
+        self.close_signal
+            .get_or_insert_with(|| watch::channel(false).0)
+            .subscribe()
+    }
+}
+
 struct HttpSendShared {
-    events: BufferedState<HttpSendControl, AdmittedHttpOutboundEvent, 2>,
+    request: OnceLock<DisableCancellation>,
+    events: Mutex<BufferedStateInner<HttpSendControl, AdmittedHttpOutboundEvent, 2>>,
     failure: Option<Arc<dyn ApplicationFailure>>,
     buffered_request_available: AtomicBool,
 }
@@ -187,6 +251,7 @@ struct HttpSendShared {
 /// Abort admission without owning the response driver or finishing input.
 pub(crate) trait HttpSendGate: Send + Sync + pyo3::marker::Ungil {
     fn retire(&self);
+    fn response_flushed(&self);
 }
 
 /// A pending future only needs to unregister its ticket. Do not couple the
@@ -244,7 +309,7 @@ impl AdmittedHttpOutboundEvent {
         Self { event, credit }
     }
 
-    fn into_event(self) -> HttpOutboundEvent {
+    pub(crate) fn into_event(self) -> HttpOutboundEvent {
         self.event
     }
 }
@@ -279,6 +344,21 @@ enum Admission {
     Closed,
 }
 
+pub(crate) enum CompleteSendOutcome {
+    Sent,
+    /// Nothing admitted. Only the rare path retains queue and cancellation state.
+    Backpressured(Box<CompleteSendWaiter>),
+    Rejected(SendFailure),
+}
+
+/// The reservation, budget and phase must belong to the same response.
+pub(crate) struct CompleteSendWaiter {
+    state: HttpSendState,
+    response: CompleteResponse,
+    stream: Option<mpsc::Sender<AdmittedHttpOutboundEvent>>,
+    closed: watch::Receiver<bool>,
+}
+
 /// A send that could not enter the bounded event/byte admission path. It
 /// acquires byte credit before awaiting a channel slot, so its body remains
 /// accounted while the sender is suspended.
@@ -299,6 +379,23 @@ pub(crate) struct HttpSendBuffer {
 }
 
 impl HttpSendState {
+    /// Once the reader has delivered EOF, the request task must see
+    /// the collected body exactly once, then wait for response completion.
+    pub(crate) fn promote_buffered_input(&self) -> bool {
+        let mut inner = self.shared.events.lock();
+        if !matches!(inner.state.input, RequestInput::Stream(_)) {
+            return false;
+        }
+        let stream = std::mem::replace(&mut inner.state.input, RequestInput::Buffered(None));
+        drop(inner);
+        stream.finish();
+        true
+    }
+
+    pub(crate) fn bind_request(&self, request: DisableCancellation) {
+        let _request = self.shared.request.set(request);
+    }
+
     #[cfg(test)]
     pub(crate) fn new() -> (Self, HttpSendBuffer) {
         Self::with_control(None, None, None)
@@ -326,14 +423,17 @@ impl HttpSendState {
         failure: Option<Arc<dyn ApplicationFailure>>,
     ) -> (Self, HttpSendBuffer) {
         let shared = Arc::new(HttpSendShared {
-            events: BufferedState::new(HttpSendControl {
+            request: OnceLock::new(),
+            events: Mutex::new(BufferedStateInner::new(HttpSendControl {
                 mode: HttpSendMode::Inline {
                     accepted: InlineAdmissions::None,
+                    reader: None,
                 },
                 phase: HttpSendPhase::AwaitingStart,
+                producer: Producer::Preparing(None),
                 close_signal: None,
                 input: input.map_or(RequestInput::Buffered(None), RequestInput::Stream),
-            }),
+            })),
             failure,
             buffered_request_available: AtomicBool::new(true),
         });
@@ -345,21 +445,81 @@ impl HttpSendState {
     }
 
     pub(crate) fn push_or_forward(&self, event: HttpOutboundEvent) -> HttpSendDisposition {
-        let admitted = match self.try_admit(event) {
-            Ok(event) => event,
-            Err(event) => {
-                let inner = self.shared.events.lock();
-                if inner.state.phase.is_closed() {
-                    return HttpSendDisposition::Closed;
-                }
+        match self.try_credit(outbound_charge(&event)) {
+            Ok(credit) => self.try_forward(AdmittedHttpOutboundEvent::with_credit(event, credit)),
+            Err(_) if self.is_closed() => HttpSendDisposition::Closed,
+            Err(_) => HttpSendDisposition::Backpressured(HttpSendWaiter {
+                state: self.clone(),
+                event,
+            }),
+        }
+    }
+
+    /// Admit both events or neither, including after middleware sent early hints.
+    pub(crate) fn try_push_complete(&self, response: CompleteResponse) -> CompleteSendOutcome {
+        let credit = self.try_credit(Some(response.body.retained_len()));
+        self.admit_complete(response, credit, None)
+    }
+
+    fn admit_complete(
+        &self,
+        response: CompleteResponse,
+        credit: Result<Option<ResponseBytePermit>, (&ResponseByteBudget, usize)>,
+        reserved: Option<mpsc::PermitIterator<'_, AdmittedHttpOutboundEvent>>,
+    ) -> CompleteSendOutcome {
+        // A terminal send retires input. Wake the reader only after the
+        // response admission lock is free, even on an eager loop.
+        let (input, reader) = {
+            let mut inner = self.shared.events.lock();
+            if let Some(reason) = inner.state.phase.complete_rejection() {
+                return CompleteSendOutcome::Rejected(reason);
+            }
+            let pending = match (credit, &inner.state.mode) {
+                (_, HttpSendMode::Closed) => {
+                    return CompleteSendOutcome::Rejected(SendFailure::Closed);
+                },
+                (Err(_), _) => Some(response),
+                (Ok(credit), HttpSendMode::Streaming { tx, .. }) => {
+                    if let Some(mut slots) = reserved.or_else(|| tx.try_reserve_many(2).ok()) {
+                        let [start, body] = response.admitted(credit);
+                        slots.next().expect("start slot").send(start);
+                        slots.next().expect("body slot").send(body);
+                        None
+                    } else {
+                        // A stalled hint queue must not retain connection-wide byte credit.
+                        Some(response)
+                    }
+                },
+                (Ok(credit), HttpSendMode::Inline { .. }) => {
+                    // The FIFO can spill for up to two preceding hints. No
+                    // further admissions are possible after this terminal pair.
+                    let [start, body] = response.admitted(credit);
+                    inner.queue.push_back(start);
+                    inner.queue.push_back(body);
+                    None
+                },
+            };
+            if let Some(response) = pending {
+                let stream = match &inner.state.mode {
+                    HttpSendMode::Streaming { tx, .. } => Some(tx.clone()),
+                    HttpSendMode::Inline { .. } | HttpSendMode::Closed => None,
+                };
+                let closed = inner.state.subscribe();
                 drop(inner);
-                return HttpSendDisposition::Backpressured(HttpSendWaiter {
+                return CompleteSendOutcome::Backpressured(Box::new(CompleteSendWaiter {
                     state: self.clone(),
-                    event,
-                });
-            },
+                    response,
+                    stream,
+                    closed,
+                }));
+            }
+            let input = self.publish_admission(&mut inner.state, HttpSendPhase::Terminal);
+            let reader = inner.state.mode.take_reader();
+            drop(inner);
+            (input, reader)
         };
-        self.try_forward(admitted)
+        input.finish_then_wake(reader);
+        CompleteSendOutcome::Sent
     }
 
     /// Either the first receive or ASGI completion claims the sole request
@@ -398,24 +558,19 @@ impl HttpSendState {
         })
     }
 
-    fn try_admit(
+    fn try_credit(
         &self,
-        event: HttpOutboundEvent,
-    ) -> Result<AdmittedHttpOutboundEvent, HttpOutboundEvent> {
-        let credit = match (outbound_charge(&event), &self.budget) {
-            (Some(charge), Some(budget)) => match budget.try_acquire(charge) {
-                Ok(credit) => credit,
-                Err(_) => return Err(event),
+        charge: Option<usize>,
+    ) -> Result<Option<ResponseBytePermit>, (&ResponseByteBudget, usize)> {
+        match (&self.budget, charge) {
+            (Some(budget), Some(charge)) => {
+                budget.try_acquire(charge).map_err(|_| (budget, charge))
             },
-            _ => None,
-        };
-        Ok(AdmittedHttpOutboundEvent { event, credit })
+            _ => Ok(None),
+        }
     }
 
     /// Whether any further send is already refused, logically or physically.
-    ///
-    /// Only the malformed-message path asks. A well-formed send learns the same
-    /// thing from `admit`, under the lock it was taking anyway.
     pub(crate) fn is_closed(&self) -> bool {
         let inner = self.shared.events.lock();
         inner.state.phase.is_closed()
@@ -426,20 +581,18 @@ impl HttpSendState {
     /// Owns the inline-to-streaming transition: installing the channel and
     /// publishing the consumer wakeup happen together under this lock.
     fn admit(&self, event: AdmittedHttpOutboundEvent) -> Admission {
-        let (admission, input) = {
+        let (admission, input, reader) = {
             let mut inner = self.shared.events.lock();
-            if inner.state.phase.is_closed() {
-                return Admission::Closed;
-            }
-            if let Some(credit) = &event.credit
-                && !credit.valid_after(inner.state.phase.prior_bytes())
-            {
-                drop(inner);
-                return Admission::Retry(event.into_event());
-            }
-            let next_phase = inner.state.phase.after(&event.event);
-            let accepted = match &inner.state.mode {
-                HttpSendMode::Inline { accepted } => *accepted,
+            let next_phase = match inner.state.phase.next(&event) {
+                Ok(next) => next,
+                Err(AdmissionFailure::Closed) => return Admission::Closed,
+                Err(AdmissionFailure::StaleCredit) => {
+                    drop(inner);
+                    return Admission::Retry(event.into_event());
+                },
+            };
+            let (accepted, reader) = match &mut inner.state.mode {
+                HttpSendMode::Inline { accepted, reader } => (*accepted, reader.take()),
                 HttpSendMode::Streaming { tx, .. } => {
                     let admission = match try_push(tx, event) {
                         TryPush::Sent => Admission::Sent,
@@ -457,7 +610,10 @@ impl HttpSendState {
             };
             let admission = if let Some(accepted) = accepted.after_admission() {
                 inner.queue.push_back(event);
-                inner.state.mode = HttpSendMode::Inline { accepted };
+                inner.state.mode = HttpSendMode::Inline {
+                    accepted,
+                    reader: None,
+                };
                 Admission::Buffered
             } else {
                 let (tx, rx) = mpsc::channel(HTTP_ASGI_QUEUE_CAPACITY);
@@ -471,10 +627,9 @@ impl HttpSendState {
             };
             let completion = self.publish_admission(&mut inner.state, next_phase);
             drop(inner);
-            (admission, completion)
+            (admission, completion, reader)
         };
-        input.finish();
-        self.shared.events.notify_ready();
+        input.finish_then_wake(reader);
         admission
     }
 
@@ -492,12 +647,14 @@ impl HttpSendState {
 
     fn publish_phase(state: &mut HttpSendControl, phase: HttpSendPhase) {
         if state.phase != phase {
-            state.phase = phase;
-            if matches!(phase, HttpSendPhase::Terminal)
-                && let Some(close_signal) = &state.close_signal
+            // A whole response loses eligibility as soon as a start wins.
+            // Single-event waiters remain eligible until terminal admission.
+            if let Some(signal) = &state.close_signal
+                && (state.phase == HttpSendPhase::AwaitingStart || phase.is_closed())
             {
-                close_signal.send_replace(());
+                signal.send_replace(phase.is_closed());
             }
+            state.phase = phase;
         }
     }
 
@@ -519,17 +676,13 @@ impl HttpSendState {
 
     /// Snapshot prefix eligibility and subscribe to cancellation under the
     /// same lock. Admission rechecks both after every wait.
-    fn watch_close(&self) -> Option<(watch::Receiver<()>, HttpSendPhase)> {
+    fn watch_close(&self) -> Option<(watch::Receiver<bool>, HttpSendPhase)> {
         let mut inner = self.shared.events.lock();
         if inner.state.phase.is_closed() {
             return None;
         }
         let phase = inner.state.phase;
-        let closed = inner
-            .state
-            .close_signal
-            .get_or_insert_with(|| watch::channel(()).0)
-            .subscribe();
+        let closed = inner.state.subscribe();
         drop(inner);
         Some((closed, phase))
     }
@@ -538,26 +691,20 @@ impl HttpSendState {
         &self,
         event: HttpOutboundEvent,
     ) -> Option<AdmittedHttpOutboundEvent> {
-        let credit = match (outbound_charge(&event), &self.budget) {
-            (Some(charge), Some(budget)) => {
-                if let Ok(credit) = budget.try_acquire(charge) {
-                    credit
+        let credit = match self.try_credit(outbound_charge(&event)) {
+            Ok(credit) => credit,
+            Err((budget, charge)) => {
+                let (mut closed, phase) = self.watch_close()?;
+                let prior = if matches!(event, HttpOutboundEvent::Body { .. }) {
+                    phase.prior_bytes()
                 } else {
-                    let (mut closed, phase) = self.watch_close()?;
-                    let prior = if matches!(event, HttpOutboundEvent::Body { .. }) {
-                        phase.prior_bytes()
-                    } else {
-                        u32::MAX
-                    };
-                    tokio::select! {
-                        credit = budget.acquire_body(charge, prior) => credit.ok()?,
-                        _ = closed.changed() => {
-                            return None;
-                        }
-                    }
+                    u32::MAX
+                };
+                tokio::select! {
+                    credit = budget.acquire_body(charge, prior) => credit.ok()?,
+                    _ = closed.wait_for(|closed| *closed) => return None,
                 }
             },
-            _ => None,
         };
         Some(AdmittedHttpOutboundEvent { event, credit })
     }
@@ -584,20 +731,18 @@ impl HttpSendState {
                             Ok(permit) => permit,
                             Err(_) => return false,
                         },
-                        _ = closed.changed() => return false,
+                        _ = closed.wait_for(|closed| *closed) => return false,
                     };
                     let mut inner = self.shared.events.lock();
-                    if inner.state.phase.is_closed() {
-                        return false;
-                    }
-                    if let Some(credit) = &event.credit
-                        && !credit.valid_after(inner.state.phase.prior_bytes())
-                    {
-                        drop(inner);
-                        pending = event.into_event();
-                        continue;
-                    }
-                    let next_phase = inner.state.phase.after(&event.event);
+                    let next_phase = match inner.state.phase.next(&event) {
+                        Ok(next) => next,
+                        Err(AdmissionFailure::Closed) => return false,
+                        Err(AdmissionFailure::StaleCredit) => {
+                            drop(inner);
+                            pending = event.into_event();
+                            continue;
+                        },
+                    };
                     permit.send(event);
                     let input = self.publish_admission(&mut inner.state, next_phase);
                     drop(inner);
@@ -610,14 +755,36 @@ impl HttpSendState {
 }
 
 impl HttpSendGate for HttpSendShared {
+    fn response_flushed(&self) {
+        // A separate writer can finish a driver-generated error before
+        // teardown. That is not successful delivery of the application's
+        // queued file, nor permission to leave its task running.
+        if self.failure.is_some() {
+            let mut inner = self.events.lock();
+            if !matches!(inner.state.producer, Producer::Committed) {
+                return;
+            }
+            inner.state.producer = Producer::Flushed;
+        }
+        // The ASGI send gate closes on admission, possibly long before
+        // delivery. Only the writer can turn a disconnect into normal cleanup.
+        if let Some(request) = self.request.get() {
+            request.disable();
+        }
+    }
+
     fn retire(&self) {
         let mut inner = self.events.lock();
         inner.state.phase = HttpSendPhase::Retired;
+        let preparing = inner.state.producer.stop_preparing();
         let signal = inner.state.close_signal.take();
+        let reader = inner.state.mode.take_reader();
         drop(inner);
-        // Both watch receivers treat sender drop as closure. Never wake them
-        // while the transport holds a lock on the send queue.
+        // Both preparation and admission treat sender drop as closure.
+        // Never wake either under the send queue lock.
         drop(signal);
+        drop(preparing);
+        drop(reader);
     }
 }
 
@@ -636,7 +803,24 @@ impl HttpSendShared {
     }
 }
 
+impl HttpSendMode {
+    const fn take_reader(&mut self) -> Option<Waker> {
+        match self {
+            Self::Inline { reader, .. } => reader.take(),
+            Self::Streaming { .. } | Self::Closed => None,
+        }
+    }
+}
+
 impl RequestInput {
+    /// Only after releasing the queue lock, including on channel promotion.
+    fn finish_then_wake(self, reader: Option<Waker>) {
+        self.finish();
+        if let Some(reader) = reader {
+            reader.wake();
+        }
+    }
+
     fn finish(self) {
         match self {
             Self::Buffered(Some(waiters)) => waiters.notify(),
@@ -649,26 +833,72 @@ impl RequestInput {
 impl ApplicationFailure for HttpSendShared {
     fn application_failed(&self) {
         let mut inner = self.events.lock();
-        let committed = match inner.state.phase {
-            HttpSendPhase::Terminal | HttpSendPhase::Trailers => true,
-            // Only non-HEAD requests install this observer. A suppressed
-            // chunk counts against the queue budget, but commits no headers.
-            HttpSendPhase::Body {
-                status,
-                sent: Some(_),
-                ..
-            } => ResponsePayload::resolve(false, status.get()) == ResponsePayload::Send,
-            HttpSendPhase::AwaitingStart
-            | HttpSendPhase::Body { sent: None, .. }
-            | HttpSendPhase::Retired => false,
-        };
-        if !committed {
+        if inner.state.phase == HttpSendPhase::Retired {
             return;
         }
         HttpSendState::publish_phase(&mut inner.state, HttpSendPhase::Terminal);
+        let committed = matches!(inner.state.producer, Producer::Committed);
+        let preparing = inner.state.producer.stop_preparing();
         drop(inner);
-        if let Some(failure) = &self.failure {
+        // Never wake the driver or call the writer under the queue lock.
+        // The writer can retire the send gate in the same call.
+        drop(preparing);
+        if committed && let Some(failure) = &self.failure {
             failure.application_failed();
+        }
+    }
+}
+
+impl CompleteResponse {
+    fn admitted(self, credit: Option<ResponseBytePermit>) -> [AdmittedHttpOutboundEvent; 2] {
+        let [start, body] = self.into_events();
+        [
+            AdmittedHttpOutboundEvent::unbounded(start),
+            AdmittedHttpOutboundEvent::with_credit(body, credit),
+        ]
+    }
+}
+
+impl CompleteSendWaiter {
+    /// Reserve both stream slots before acquiring any shared byte credit.
+    /// A concurrent hint may turn the inline queue into a channel while we
+    /// wait for credit. Only that transition can require another wait.
+    pub(crate) async fn send(mut self: Box<Self>) -> Result<(), SendFailure> {
+        loop {
+            let Self {
+                state,
+                response,
+                stream,
+                mut closed,
+            } = *self;
+            let admission = async {
+                let slots = match &stream {
+                    Some(tx) => Some(tx.reserve_many(2).await.map_err(|_| SendFailure::Closed)?),
+                    None => None,
+                };
+                let credit = match &state.budget {
+                    Some(budget) => budget
+                        .acquire_body(response.body.retained_len(), 0)
+                        .await
+                        .map_err(|_| SendFailure::Closed)?,
+                    None => None,
+                };
+                Ok::<_, SendFailure>(state.admit_complete(response, Ok(credit), slots))
+            };
+            let outcome = tokio::select! {
+                result = admission => result?,
+                _ = closed.changed() => {
+                    // A start or terminal admission invalidates our reservation.
+                    // Re-read the phase: teardown may also have won since then.
+                    let phase = state.shared.events.lock().state.phase;
+                    return Err(phase.complete_rejection().expect("only a phase change wakes a complete send"));
+                }
+            };
+            match outcome {
+                CompleteSendOutcome::Sent => return Ok(()),
+                CompleteSendOutcome::Rejected(reason) => return Err(reason),
+                CompleteSendOutcome::Backpressured(next) => self = next,
+            }
         }
     }
 }
@@ -680,6 +910,71 @@ impl HttpSendWaiter {
 }
 
 impl HttpSendBuffer {
+    /// A separate writer can outlive this buffer. Arm its abort before the
+    /// first handoff of application headers, never on a driver-generated 500.
+    /// If failure won the race, withdraw the output instead of publishing it.
+    pub(in crate::http) fn commit_output(&self) -> bool {
+        let Some(failure) = &self.shared.failure else {
+            return true;
+        };
+        let mut inner = self.shared.events.lock();
+        if inner.state.phase == HttpSendPhase::Retired
+            || matches!(inner.state.producer, Producer::Flushed)
+        {
+            return false;
+        }
+        if matches!(inner.state.producer, Producer::FailedBeforeCommit) {
+            drop(inner);
+            failure.application_failed();
+            return false;
+        }
+        let previous = std::mem::replace(&mut inner.state.producer, Producer::Committed);
+        drop(inner);
+        drop(previous);
+        true
+    }
+
+    /// An early hint or path open can block behind a sibling before the
+    /// controller decides whether there is application output to abort.
+    /// Subscribe before starting that work, never for ordinary body events.
+    pub(in crate::http) async fn until_failed<F: Future>(
+        source: Option<&Self>,
+        work: F,
+    ) -> Option<F::Output> {
+        let Some(buffer) = source.filter(|buffer| buffer.shared.failure.is_some()) else {
+            return Some(work.await);
+        };
+        tokio::select! {
+            biased;
+            () = buffer.preparation_cancelled() => None,
+            result = work => Some(result),
+        }
+    }
+
+    async fn preparation_cancelled(&self) {
+        let (previous, rx) = {
+            let mut inner = self.shared.events.lock();
+            let Producer::Preparing(waiter) = &mut inner.state.producer else {
+                return;
+            };
+            let (tx, rx) = oneshot::channel();
+            (waiter.replace(tx), rx)
+        };
+        drop(previous);
+        let _closed = rx.await;
+    }
+
+    pub(in crate::http) fn flushed(&self) -> bool {
+        matches!(self.shared.events.lock().state.producer, Producer::Flushed)
+    }
+
+    pub(super) fn flushed_inline(&self) {
+        // HTTP/2 installs a separate writer gate and reports its own flush.
+        if self.shared.failure.is_none() {
+            self.shared.response_flushed();
+        }
+    }
+
     /// Stop application admission without tearing down the driver's queue or
     /// request-finished observers. Finalization may await transport work, but
     /// no send that begins after finalization starts can belong to the response.
@@ -709,63 +1004,92 @@ impl HttpSendBuffer {
     }
 
     fn close(&mut self, discard_queued: bool) {
-        let (input, close_signal, queued) = {
+        let (input, close_signal, queued, mode) = {
             let mut inner = self.shared.events.lock();
             if inner.state.phase != HttpSendPhase::Retired {
                 inner.state.phase = HttpSendPhase::Terminal;
             }
-            let state = std::mem::replace(&mut inner.state.mode, HttpSendMode::Closed);
+            let mode = std::mem::replace(&mut inner.state.mode, HttpSendMode::Closed);
             let close_signal = inner.state.close_signal.take();
             let queued = (discard_queued && !inner.queue.is_empty())
                 .then(|| std::mem::take(&mut inner.queue));
-            if let HttpSendMode::Streaming { rx, .. } = state
-                && self.stream_rx.is_none()
-            {
-                self.stream_rx = rx;
-            }
             let completion = self.shared.take_input(&mut inner.state);
             drop(inner);
-            (completion, close_signal, queued)
+            (completion, close_signal, queued, mode)
         };
+        // Release any cancelled reader and the last sender outside the lock.
+        if let HttpSendMode::Streaming { rx, .. } = mode
+            && self.stream_rx.is_none()
+        {
+            self.stream_rx = rx;
+        }
         input.finish();
         if let Some(rx) = &mut self.stream_rx {
             rx.close();
         }
         if let Some(close_signal) = close_signal {
-            close_signal.send_replace(());
+            close_signal.send_replace(true);
         }
-        self.shared.events.notify_ready();
         drop(queued);
     }
 
-    pub(super) fn take_ready(&mut self) -> Option<AdmittedHttpOutboundEvent> {
+    pub(crate) fn take_ready(&mut self) -> Option<AdmittedHttpOutboundEvent> {
+        match self.poll_ready(None) {
+            Poll::Ready(event) => event,
+            Poll::Pending => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_ready(&mut self) -> Option<AdmittedHttpOutboundEvent> {
+        std::future::poll_fn(|cx| self.poll_ready(Some(cx))).await
+    }
+
+    /// Poll alongside application completion. `None` drains admitted events
+    /// without registering. Transport retirement cancels the subscription;
+    /// application settlement or cancellation still wakes the driver.
+    pub(super) fn poll_ready(
+        &mut self,
+        cx: Option<&mut Context<'_>>,
+    ) -> Poll<Option<AdmittedHttpOutboundEvent>> {
+        // Clone before locking and drop the cancelled or superseded waiter
+        // after unlocking: both operations can invoke executor code.
+        let next = if self.stream_rx.is_none() {
+            cx.as_ref().map(|cx| cx.waker().clone())
+        } else {
+            None
+        };
         let mut inner = self.shared.events.lock();
         if inner.state.phase == HttpSendPhase::Retired {
             // No consumer remains. Leave queued payloads to buffer teardown.
-            return None;
+            return Poll::Ready(None);
         }
         if let Some(event) = inner.queue.pop_front() {
-            return Some(event);
+            return Poll::Ready(Some(event));
         }
 
-        if self.stream_rx.is_none()
-            && let HttpSendMode::Streaming { rx, .. } = &mut inner.state.mode
-        {
-            self.stream_rx = rx.take();
+        if self.stream_rx.is_none() {
+            match &mut inner.state.mode {
+                HttpSendMode::Inline { reader, .. } => {
+                    let previous = std::mem::replace(reader, next);
+                    drop(inner);
+                    drop(previous);
+                    return Poll::Pending;
+                },
+                HttpSendMode::Streaming { rx, .. } => self.stream_rx = rx.take(),
+                HttpSendMode::Closed => return Poll::Ready(None),
+            }
         }
         drop(inner);
-        self.stream_rx.as_mut().and_then(|rx| rx.try_recv().ok())
-    }
-
-    pub(super) async fn wait_ready(&mut self) -> Option<AdmittedHttpOutboundEvent> {
-        loop {
-            if let Some(event) = self.take_ready() {
-                return Some(event);
-            }
-            if let Some(rx) = &mut self.stream_rx {
-                return rx.recv().await;
-            }
-            self.shared.events.wait_ready().await;
+        let rx = self
+            .stream_rx
+            .as_mut()
+            .expect("stream receiver transferred once");
+        // Drain queued sends even if the task exhausted its cooperative budget.
+        match rx.try_recv() {
+            Ok(event) => Poll::Ready(Some(event)),
+            Err(mpsc::error::TryRecvError::Empty) if let Some(cx) = cx => rx.poll_recv(cx),
+            Err(_) => Poll::Ready(None),
         }
     }
 }
@@ -786,16 +1110,15 @@ const fn terminal_or_trailers(expects_trailers: bool) -> HttpSendPhase {
 
 /// What one outbound event costs against the connection's response budget.
 ///
-/// A file segment is charged a floor as well as its length: while queued it
-/// holds a *descriptor*, which is a far scarcer resource than the couple of
-/// megabytes the byte budget guards, and a flood of one-byte ranges would
-/// otherwise be nearly free.
+/// A file pins a descriptor and at most one rolling buffer, not its length
+/// on disk. Keep the descriptor floor even for empty ranges. Pathsend
+/// reserves separately at open time, not when the app submits a path.
 pub(crate) fn outbound_charge(event: &HttpOutboundEvent) -> Option<usize> {
     match event {
         HttpOutboundEvent::Body { body, .. } => Some(body.retained_len()),
         #[cfg(unix)]
         HttpOutboundEvent::ZeroCopySend { len, .. } => {
-            Some((*len).max(QUEUED_FILE_SEGMENT_MIN_CHARGE))
+            Some((*len).clamp(QUEUED_FILE_SEGMENT_MIN_CHARGE, PATHSEND_READ_BUFFER_SIZE))
         },
         _ => None,
     }
@@ -807,18 +1130,24 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
-    use std::task::Poll;
+    use std::task::{Context, Poll, Wake, Waker};
 
     use bytes::Bytes;
     use tokio::time::{Duration, timeout};
 
-    use super::{HttpSendDisposition, HttpSendState};
+    use super::{
+        CompleteResponse, CompleteSendOutcome, CompleteSendWaiter, HttpSendDisposition,
+        HttpSendGate as _, HttpSendState,
+    };
     use crate::bridge::{
         DisconnectWaiter, HTTP_ASGI_QUEUE_CAPACITY, HttpOutboundEvent, PayloadBytes,
+        RequestInputShared, SendFailure,
     };
     use crate::http::header::ResponseConnectionDirective;
     use crate::http::response::ResponseByteBudget;
-    use crate::http::types::{FinalResponseStatus, ResponseHeaders, ResponseTrailers, status_code};
+    use crate::http::types::{
+        EarlyHintLinks, FinalResponseStatus, ResponseHeaders, ResponseTrailers, status_code,
+    };
     use crate::runtime::ApplicationFailure;
 
     fn body_event(body: &'static [u8]) -> HttpOutboundEvent {
@@ -851,23 +1180,24 @@ mod tests {
         }
     }
 
+    struct FailureSignal(AtomicBool);
+
+    impl ApplicationFailure for FailureSignal {
+        fn application_failed(&self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     #[rstest::rstest]
     #[case::start_only(false, false)]
     #[case::body_started(true, true)]
     fn failure_notification_preserves_the_response_commit_boundary(
         #[case] body_started: bool,
         #[case] expected_notification: bool,
+        #[values(false, true)] after_driver_close: bool,
     ) {
-        struct FailureSignal(AtomicBool);
-
-        impl ApplicationFailure for FailureSignal {
-            fn application_failed(&self) {
-                self.0.store(true, Ordering::Relaxed);
-            }
-        }
-
         let signal = Arc::new(FailureSignal(AtomicBool::new(false)));
-        let (send, _buffer) = HttpSendState::with_control(
+        let (send, buffer) = HttpSendState::with_control(
             None,
             Some(ResponseByteBudget::new(64)),
             Some(Arc::clone(&signal) as Arc<dyn ApplicationFailure>),
@@ -877,15 +1207,76 @@ mod tests {
             HttpSendDisposition::Buffered
         ));
         if body_started {
-            assert!(matches!(
-                send.push_or_forward(body_event(b"body")),
-                HttpSendDisposition::Buffered
-            ));
+            assert_admitted(send.push_or_forward(body_event(b"body")));
+            assert!(buffer.commit_output());
+        }
+        if after_driver_close {
+            // A driver error can queue an empty 500 and cancel the app.
+            // That cancellation must not withdraw the driver's own response.
+            assert!(buffer.close_send_gate());
+            drop(buffer);
+            assert!(send.is_closed());
         }
         send.failure_notification()
             .expect("the response has a failure observer")
             .application_failed();
         assert_eq!(signal.0.load(Ordering::Relaxed), expected_notification);
+        // The writer can have won the completion race before notifying
+        // the HTTP side. That result still belongs to the original owner.
+        send.shared.response_flushed();
+        assert_eq!(
+            matches!(
+                send.shared.events.lock().state.producer,
+                super::Producer::Flushed
+            ),
+            body_started
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::application_failed(false)]
+    #[case::retired(true)]
+    #[tokio::test]
+    async fn stalled_preparation_stops_before_work_resumes(#[case] retired: bool) {
+        let signal = Arc::new(FailureSignal(AtomicBool::new(false)));
+        let (send, buffer) = HttpSendState::with_control(
+            None,
+            None,
+            Some(Arc::clone(&signal) as Arc<dyn ApplicationFailure>),
+        );
+        {
+            let reader = Arc::new(ResponseReader {
+                send: send.clone(),
+                finished_input: None,
+                woke: AtomicBool::new(false),
+            });
+            let waker = Waker::from(Arc::clone(&reader));
+            let mut cx = Context::from_waker(&waker);
+            let mut started = false;
+            let mut work = std::pin::pin!(super::HttpSendBuffer::until_failed(
+                Some(&buffer),
+                poll_fn(|_| {
+                    assert!(!started, "resumed work after cancellation");
+                    started = true;
+                    Poll::<()>::Pending
+                })
+            ));
+            assert!(work.as_mut().poll(&mut cx).is_pending());
+            if retired {
+                buffer.retire();
+            } else {
+                send.failure_notification().unwrap().application_failed();
+            }
+            assert!(reader.woke.load(Ordering::SeqCst));
+            drop(reader);
+            assert_eq!(work.as_mut().poll(&mut cx), Poll::Ready(None));
+        }
+        let result = super::HttpSendBuffer::until_failed(Some(&buffer), async { true }).await;
+        assert_eq!(result, None);
+        if retired {
+            assert!(!buffer.commit_output());
+        }
+        assert!(!signal.0.load(Ordering::Relaxed));
     }
 
     fn assert_admitted(disposition: HttpSendDisposition) {
@@ -1067,6 +1458,164 @@ mod tests {
         assert_eq!(internal_count(), 1);
     }
 
+    fn complete(bytes: &'static [u8]) -> CompleteResponse {
+        CompleteResponse {
+            status: FinalResponseStatus::new(status_code::OK).unwrap(),
+            headers: ResponseHeaders::new(),
+            directive: ResponseConnectionDirective::default(),
+            body: Bytes::from_static(bytes).into(),
+        }
+    }
+
+    #[expect(
+        clippy::unnecessary_box_returns,
+        reason = "the test exercises the boxed waiter returned to the caller"
+    )]
+    fn deferred_complete(send: &HttpSendState, bytes: &'static [u8]) -> Box<CompleteSendWaiter> {
+        let CompleteSendOutcome::Backpressured(response) = send.try_push_complete(complete(bytes))
+        else {
+            panic!("expected a deferred response")
+        };
+        response
+    }
+
+    #[test]
+    fn a_body_before_start_is_not_an_early_hint() {
+        let (send, mut buffer) = HttpSendState::new();
+        assert_admitted(send.push_or_forward(body_event(b"wrong order")));
+        assert!(buffer.take_ready().is_some());
+        assert!(matches!(
+            send.try_push_complete(complete(b"data")),
+            CompleteSendOutcome::Rejected(SendFailure::ResponseStarted)
+        ));
+        assert!(buffer.take_ready().is_none());
+    }
+
+    #[test]
+    fn complete_after_hints_immediately_takes_available_stream_slots() {
+        let (send, mut buffer) = HttpSendState::new();
+        for _ in 0..3 {
+            assert_admitted(
+                send.push_or_forward(HttpOutboundEvent::EarlyHint(EarlyHintLinks::new(vec![]))),
+            );
+        }
+        assert!(matches!(
+            send.try_push_complete(complete(b"done")),
+            CompleteSendOutcome::Sent
+        ));
+        assert!(send.is_closed());
+        for _ in 0..3 {
+            assert!(matches!(
+                buffer.take_ready().unwrap().event,
+                HttpOutboundEvent::EarlyHint(_)
+            ));
+        }
+        assert!(matches!(
+            buffer.take_ready().unwrap().event,
+            HttpOutboundEvent::Start { .. }
+        ));
+        assert!(matches!(buffer.take_ready().unwrap().event,
+            HttpOutboundEvent::Body { body, more_body: false } if body.as_slice() == b"done"));
+    }
+
+    #[tokio::test]
+    async fn complete_after_hints_waits_for_both_stream_slots() {
+        let budget = ResponseByteBudget::new(4);
+        let (send, mut buffer) = HttpSendState::with_response_budget(budget.clone());
+        for _ in 0..HTTP_ASGI_QUEUE_CAPACITY + 2 {
+            assert_admitted(
+                send.push_or_forward(HttpOutboundEvent::EarlyHint(EarlyHintLinks::new(vec![]))),
+            );
+        }
+        let mut attempt = Box::pin(deferred_complete(&send, b"ok").send());
+        // Consume two inline hints and just one channel item.
+        for _ in 0..3 {
+            assert!(buffer.take_ready().is_some());
+        }
+        assert!(
+            poll_fn(|cx| Poll::Ready(attempt.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert_eq!(budget.available(), 4, "no byte credit behind a full queue");
+        assert!(buffer.take_ready().is_some());
+        assert_eq!(
+            timeout(Duration::from_secs(1), attempt).await.unwrap(),
+            Ok(())
+        );
+        assert_eq!(budget.available(), 2);
+        assert!(send.is_closed());
+    }
+
+    #[tokio::test]
+    async fn complete_waiter_loses_to_a_start_or_retirement_without_spending_credit() {
+        let budget = ResponseByteBudget::new(4);
+        let _held = budget.try_acquire(4).unwrap();
+        for retire in [false, true] {
+            let (send, mut buffer) = HttpSendState::with_response_budget(budget.clone());
+            let mut attempt = Box::pin(deferred_complete(&send, b"oversized").send());
+            assert!(
+                poll_fn(|cx| Poll::Ready(attempt.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            assert!(buffer.take_ready().is_none());
+            if retire {
+                buffer.retire();
+            } else {
+                assert_admitted(send.push_or_forward(start_event(false)));
+                assert!(matches!(
+                    buffer.take_ready().unwrap().event,
+                    HttpOutboundEvent::Start { .. }
+                ));
+            }
+            let expected = if retire {
+                SendFailure::Closed
+            } else {
+                SendFailure::ResponseStarted
+            };
+            assert_eq!(
+                timeout(Duration::from_secs(1), attempt).await.unwrap(),
+                Err(expected)
+            );
+            assert!(matches!(
+                send.try_push_complete(complete(b"data")),
+                CompleteSendOutcome::Rejected(reason) if reason == expected
+            ));
+            assert!(buffer.take_ready().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_complete_send_leaves_the_prefix_available_for_a_short_response() {
+        let budget = ResponseByteBudget::with_prefix(16, 4);
+        let _held = budget.try_acquire(8).unwrap();
+        let (send, mut buffer) = HttpSendState::with_response_budget(budget);
+        let mut attempt = Box::pin(deferred_complete(&send, b"oversized response").send());
+        assert!(
+            poll_fn(|cx| Poll::Ready(attempt.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        drop(attempt);
+        assert!(buffer.take_ready().is_none());
+        let short = deferred_complete(&send, b"done");
+        assert_eq!(
+            timeout(Duration::from_secs(1), short.send()).await.unwrap(),
+            Ok(())
+        );
+        assert!(matches!(
+            buffer.take_ready().unwrap().event,
+            HttpOutboundEvent::Start { .. }
+        ));
+        let body = buffer.take_ready().unwrap();
+        assert!(body.credit.is_some());
+        assert!(
+            matches!(body.event, HttpOutboundEvent::Body { body, more_body: false } if body.as_slice() == b"done")
+        );
+        assert!(send.is_closed());
+    }
+
     #[tokio::test]
     async fn a_former_sibling_cannot_occupy_both_prefixes_after_taking_over() {
         let budget = ResponseByteBudget::with_prefix(16, 4);
@@ -1125,6 +1674,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reserved_channel_slot_does_not_authorize_stale_prefix_credit() {
+        let budget = ResponseByteBudget::with_prefix(16, 4);
+        let ordinary = budget.try_acquire(8).unwrap();
+        let (send, mut buffer) = HttpSendState::with_response_budget(budget.clone());
+        assert_admitted(send.push_or_forward(start_event(false)));
+        for _ in 0..=HTTP_ASGI_QUEUE_CAPACITY {
+            assert_admitted(send.push_or_forward(body_event(b"")));
+        }
+        let mut first = std::pin::pin!(send.send_waiting(body_event(b"123")));
+        let mut last = std::pin::pin!(send.send_waiting(final_body(b"45")));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(last.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(budget.available(), 3);
+        // Drain both inline events and free a channel slot for each sender.
+        for _ in 0..4 {
+            assert!(buffer.take_ready().is_some());
+        }
+        assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(true));
+        assert!(last.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(budget.available(), 5);
+        assert!(!send.is_closed());
+        drop(ordinary);
+        assert!(last.await);
+        assert!(send.is_closed());
+    }
+
+    struct ResponseReader {
+        send: HttpSendState,
+        finished_input: Option<Arc<RequestInputShared>>,
+        woke: AtomicBool,
+    }
+
+    impl Wake for ResponseReader {
+        fn wake(self: Arc<Self>) {
+            assert!(self.send.shared.events.try_lock().is_some());
+            if let Some(input) = &self.finished_input {
+                assert!(input.response_finished());
+            }
+            self.woke.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for ResponseReader {
+        fn drop(&mut self) {
+            assert!(self.send.shared.events.try_lock().is_some());
+        }
+    }
+
+    #[test]
+    fn complete_response_wakes_the_latest_reader_after_finishing_input() {
+        let input = Arc::new(RequestInputShared::default());
+        let (send, mut buffer) = HttpSendState::with_control(Some(Arc::clone(&input)), None, None);
+        let reader = Arc::new(ResponseReader {
+            send: send.clone(),
+            finished_input: Some(input),
+            woke: AtomicBool::new(false),
+        });
+        {
+            assert!(
+                buffer
+                    .poll_ready(Some(&mut Context::from_waker(Waker::noop())))
+                    .is_pending()
+            );
+            let waker = Waker::from(Arc::clone(&reader));
+            let mut cx = Context::from_waker(&waker);
+            assert!(buffer.poll_ready(Some(&mut cx)).is_pending());
+            std::thread::spawn(move || {
+                assert!(matches!(
+                    send.try_push_complete(complete(b"done")),
+                    CompleteSendOutcome::Sent
+                ));
+            })
+            .join()
+            .unwrap();
+            assert!(reader.woke.load(Ordering::SeqCst));
+            drop(reader);
+            assert!(
+                matches!(buffer.poll_ready(Some(&mut cx)), Poll::Ready(Some(event)) if matches!(event.event, HttpOutboundEvent::Start { .. }))
+            );
+        }
+        assert!(matches!(
+            buffer.take_ready().unwrap().event,
+            HttpOutboundEvent::Body {
+                more_body: false,
+                ..
+            }
+        ));
+    }
+
+    #[rstest::rstest]
+    fn cancelled_reader_is_released_on_repoll_drain_or_teardown(
+        #[values(false, true)] retire: bool,
+    ) {
+        let (send, mut buffer) = HttpSendState::new();
+        let register = |buffer: &mut super::HttpSendBuffer| {
+            let reader = Arc::new(ResponseReader {
+                send: send.clone(),
+                finished_input: None,
+                woke: AtomicBool::new(false),
+            });
+            let weak = Arc::downgrade(&reader);
+            let waker = Waker::from(reader);
+            assert!(
+                buffer
+                    .poll_ready(Some(&mut Context::from_waker(&waker)))
+                    .is_pending()
+            );
+            weak
+        };
+        let first = register(&mut buffer);
+        let second = register(&mut buffer);
+        assert!(first.upgrade().is_none());
+        assert!(buffer.take_ready().is_none());
+        assert!(second.upgrade().is_none());
+        let last = register(&mut buffer);
+        if retire {
+            buffer.retire();
+            assert!(last.upgrade().is_none());
+            assert!(matches!(
+                buffer.poll_ready(Some(&mut Context::from_waker(Waker::noop()))),
+                Poll::Ready(None)
+            ));
+        } else {
+            drop(buffer);
+        }
+        assert!(last.upgrade().is_none());
+        assert!(send.is_closed());
+    }
+
+    #[tokio::test]
     async fn a_byte_blocked_send_wakes_the_consumer_when_it_starts_streaming() {
         // The inline FIFO holds two events, so the third installs the
         // streaming channel. Reaching that transition from the byte-budget
@@ -1145,26 +1825,39 @@ mod tests {
         else {
             panic!("the third body waits for the exhausted byte budget")
         };
-        let blocked = tokio::spawn(waiter.send());
-
-        // Draining returns the credit the waiter needs, so it proceeds into
-        // the inline-to-streaming transition.
-        let first = send_buffer.take_ready().expect("the first inline event");
-        drop(first);
-        let second = send_buffer.take_ready().expect("the second inline event");
-        drop(second);
-
-        let delivered = timeout(Duration::from_secs(5), send_buffer.wait_ready())
-            .await
-            .expect("installing the streaming channel wakes the waiting consumer");
-        assert!(delivered.is_some(), "the third event reaches the consumer");
+        let mut blocked = std::pin::pin!(waiter.send());
         assert!(
-            timeout(Duration::from_secs(5), blocked)
-                .await
-                .expect("the byte waiter completes")
-                .expect("the byte waiter task does not panic"),
-            "the send succeeds once credit is available"
+            blocked
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
         );
+
+        // Hold both permits while arming the reader. A timeout alone can
+        // re-poll a forgotten waiter and hide a missed wake.
+        let first = send_buffer.take_ready().expect("the first inline event");
+        let second = send_buffer.take_ready().expect("the second inline event");
+        let reader = Arc::new(ResponseReader {
+            send: send_state,
+            finished_input: None,
+            woke: AtomicBool::new(false),
+        });
+        let waker = Waker::from(Arc::clone(&reader));
+        assert!(
+            send_buffer
+                .poll_ready(Some(&mut Context::from_waker(&waker)))
+                .is_pending()
+        );
+        drop((first, second));
+        assert_eq!(
+            blocked
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(true)
+        );
+        assert!(reader.woke.load(Ordering::SeqCst));
+        drop(reader);
+        assert_body_event(send_buffer.take_ready().unwrap(), b"cc");
     }
 
     #[test]
@@ -1516,6 +2209,7 @@ mod tests {
     #[test]
     fn pathsend_closes_only_without_declared_trailers() {
         let pathsend = || HttpOutboundEvent::PathSend {
+            written: None,
             path: PathBuf::from("/tmp/h2corn-phase-test"),
         };
         let (plain_state, _plain_buffer) = HttpSendState::new();
@@ -1542,6 +2236,7 @@ mod tests {
         use std::fs::File;
 
         let segment = |more_body| HttpOutboundEvent::ZeroCopySend {
+            written: None,
             file: File::open("/dev/null").expect("null device opens"),
             start: 0,
             len: 0,
@@ -1695,7 +2390,7 @@ mod tests {
         );
 
         // Registered *after* logical closure: this is the arm that decides
-        // whether `Terminal` counts as "finished". It must not.
+        // whether shutting the gate counts as "finished". It must not.
         let fired = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&fired);
         let _registration = send_state.register_finish_waiter(DisconnectWaiter::Flag(flag));

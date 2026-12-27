@@ -1,4 +1,5 @@
-use std::num::{NonZeroU32, NonZeroU64};
+use std::mem::discriminant;
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -9,8 +10,8 @@ use tokio::spawn;
 use tokio::sync::mpsc;
 
 use super::{
-    ChunkDeliveryBatch, HeadLineCursor, HeadParseOutcome, MAX_CHUNK_SIZE_LINE_BYTES,
-    MAX_TRAILER_SECTION_BYTES, drain_chunked_trailers, parse_chunk_size, parse_http2_settings,
+    ChunkDeliveryBatch, HeadLineCursor, MAX_CHUNK_SIZE_LINE_BYTES, MAX_TRAILER_SECTION_BYTES,
+    RequestReader, drain_chunked_trailers, parse_chunk_size, parse_http2_settings, read_body,
     read_chunk_size_line, read_chunked_body, read_request, read_request_head,
 };
 use crate::config::{
@@ -18,7 +19,9 @@ use crate::config::{
     ResponseHeaderConfig, ServerConfig, WebSocketConfig,
 };
 use crate::error::{ErrorKind, H2CornError, Http1Error};
-use crate::h1::{ConnectionPersistence, RequestBodyKind, RequestRoute, UpgradeRequest};
+use crate::h1::{
+    ConnectionPersistence, RequestBodyKind, RequestRoute, StreamedBodyKind, UpgradeRequest,
+};
 use crate::h2::frame;
 use crate::http::body::RequestBodyState;
 use crate::http::policy::RequestPolicies;
@@ -27,17 +30,23 @@ use crate::proxy_protocol::ProxyProtocolMode;
 use crate::runtime::StreamInput;
 
 fn test_server_config() -> &'static ServerConfig {
-    static CONFIG: LazyLock<ServerConfig> = LazyLock::new(|| ServerConfig {
+    static CONFIG: LazyLock<ServerConfig> = LazyLock::new(|| make_server_config(None));
+    &CONFIG
+}
+
+fn make_server_config(limit_request_fields: Option<NonZeroUsize>) -> ServerConfig {
+    ServerConfig {
         binds: Box::new([BindTarget::Tcp {
             host: Box::from("127.0.0.1"),
             port: 8000,
         }]),
+        backlog: 1024,
         access_log: false,
         log_format: LogFormat::Text,
         root_path: Box::from(""),
         stripped_prefix_len: 0,
         root_path_scope: pyo3::sync::PyOnceLock::new(),
-        limit_request_fields: None,
+        limit_request_fields,
         http1: Http1Config {
             enabled: true,
             ..Default::default()
@@ -46,7 +55,7 @@ fn test_server_config() -> &'static ServerConfig {
             max_concurrent_streams: NonZeroU32::new(8).expect("non-zero"),
             max_inbound_frame_size: NonZeroU32::new(frame::DEFAULT_MAX_FRAME_SIZE as u32)
                 .expect("default HTTP/2 frame size is non-zero"),
-            initial_stream_window_size: NonZeroU32::new(1 << 20).expect("non-zero"),
+            fixed_stream_window: NonZeroU32::new(1 << 20),
             initial_connection_window_size: NonZeroU32::new(2 << 20).expect("non-zero"),
             ..Default::default()
         },
@@ -69,13 +78,12 @@ fn test_server_config() -> &'static ServerConfig {
         tls: None,
         timeout_handshake: Some(Duration::from_secs(5)),
         response_headers: ResponseHeaderConfig::default(),
-    });
-    &CONFIG
+    }
 }
 
 async fn read_test_request(request: &[u8]) -> Result<Option<super::ParsedRequest>, H2CornError> {
-    let (mut client, mut server) = duplex(512);
-    let mut writer = BufWriter::new(sink());
+    let (mut client, server) = duplex(512);
+    let mut writer = BufWriter::new(Vec::new());
     let request = request.to_vec();
     let write_task = spawn(async move {
         client
@@ -86,17 +94,23 @@ async fn read_test_request(request: &[u8]) -> Result<Option<super::ParsedRequest
     });
 
     let parsed = read_request(
-        &mut server,
-        &mut BytesMut::new(),
+        &mut RequestReader::new(server, BytesMut::new()),
         &mut writer,
         test_server_config(),
         "http",
         None,
         true,
-        false,
     )
     .await;
     write_task.await.expect("writer task finishes");
+    if matches!(parsed, Ok(None)) {
+        assert!(writer.buffer().is_empty(), "the response has been flushed");
+        assert!(
+            writer.get_ref().starts_with(b"HTTP/1.1 400 "),
+            "{:?}",
+            writer.get_ref()
+        );
+    }
     parsed
 }
 
@@ -167,18 +181,14 @@ fn parse_http2_settings_preserves_noncanonical_trailing_bit_acceptance() {
 
 #[tokio::test]
 async fn request_head_with_an_empty_field_section_is_accepted() {
-    let (mut client, mut server) = duplex(64);
+    let (mut client, server) = duplex(64);
     client
         .write_all(b"GET / HTTP/1.1\r\n\r\n")
         .await
         .expect("request write succeeds");
     client.shutdown().await.expect("request shutdown succeeds");
-    let mut writer = BufWriter::new(sink());
     let head = read_request_head(
-        &mut server,
-        &mut BytesMut::new(),
-        &mut writer,
-        test_server_config(),
+        &mut RequestReader::new(server, BytesMut::new()),
         None,
         true,
         None,
@@ -188,16 +198,16 @@ async fn request_head_with_an_empty_field_section_is_accepted() {
     .expect("request head is present");
 
     let mut lines = HeadLineCursor::new(&head);
-    let HeadParseOutcome::Parsed(Some(request_line)) = lines.next_line() else {
-        panic!("request line is available");
-    };
-    assert_eq!(request_line, b"GET / HTTP/1.1");
-    assert!(matches!(lines.next_line(), HeadParseOutcome::Parsed(None)));
+    assert_eq!(
+        lines.next_line().expect("valid line"),
+        Some(b"GET / HTTP/1.1".as_slice())
+    );
+    assert!(lines.next_line().expect("valid line ending").is_none());
 }
 
 #[tokio::test]
 async fn read_request_accepts_a_head_split_mid_crlf() {
-    let (mut client, mut server) = duplex(1);
+    let (mut client, server) = duplex(1);
     let write_task = spawn(async move {
         for chunk in [
             b"GET / HTTP/1.1\r".as_slice(),
@@ -215,14 +225,12 @@ async fn read_request_accepts_a_head_split_mid_crlf() {
 
     let mut writer = BufWriter::new(sink());
     let parsed = read_request(
-        &mut server,
-        &mut BytesMut::new(),
+        &mut RequestReader::new(server, BytesMut::new()),
         &mut writer,
         test_server_config(),
         "http",
         None,
         true,
-        false,
     )
     .await;
     write_task.await.expect("writer task finishes");
@@ -232,17 +240,14 @@ async fn read_request_accepts_a_head_split_mid_crlf() {
 
 #[tokio::test]
 async fn request_head_timeouts_distinguish_idle_keep_alive_from_partial_headers() {
-    let (_client, mut server) = duplex(64);
+    let (_client, server) = duplex(64);
     let mut writer = BufWriter::new(sink());
-    let mut buffer = BytesMut::new();
     let Err(idle) = read_request(
-        &mut server,
-        &mut buffer,
+        &mut RequestReader::new(server, BytesMut::new()),
         &mut writer,
         test_server_config(),
         "http",
         Some(Duration::ZERO),
-        false,
         false,
     )
     .await
@@ -254,17 +259,14 @@ async fn request_head_timeouts_distinguish_idle_keep_alive_from_partial_headers(
         "keep-alive connection did not receive the next request within timeout_keep_alive"
     );
 
-    let (_client, mut server) = duplex(64);
+    let (_client, server) = duplex(64);
     let mut writer = BufWriter::new(sink());
-    let mut buffer = BytesMut::from(&b"GET"[..]);
     let Err(partial) = read_request(
-        &mut server,
-        &mut buffer,
+        &mut RequestReader::new(server, BytesMut::from(&b"GET"[..])),
         &mut writer,
         test_server_config(),
         "http",
         Some(Duration::ZERO),
-        false,
         false,
     )
     .await
@@ -350,12 +352,17 @@ async fn read_request_parses_connect_as_a_tunnel_to_its_authority() {
 }
 
 #[tokio::test]
-async fn read_request_maps_portless_connect_to_a_bad_request_response() {
-    let parsed = read_test_request(b"CONNECT example.com HTTP/1.1\r\nHost: example.com\r\n\r\n")
-        .await
-        .expect("an invalid tunnel authority receives a response");
-
-    assert!(parsed.is_none());
+async fn connect_keeps_raw_decimal_port_without_narrowing() {
+    let parsed =
+        parse_test_request(b"CONNECT [::1]:99999 HTTP/1.1\r\nHost: [::1]:99999\r\n\r\n").await;
+    assert_eq!(
+        parsed
+            .request
+            .target
+            .authority()
+            .map(RequestAuthority::as_str),
+        Some("[::1]:99999")
+    );
 }
 
 #[tokio::test]
@@ -464,33 +471,103 @@ async fn read_request_classifies_bad_websocket_handshake() {
     ));
 }
 
+#[rstest::rstest]
+#[case::portless_connect(b"CONNECT example.com HTTP/1.1\r\nHost: example.com\r\n\r\n".as_slice())]
+#[case::space_before_colon(b"GET / HTTP/1.1\r\nHost : example.com\r\n\r\n")]
+#[case::control_after_whitespace(
+    b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Demo: \x0cvalue\r\n\r\n"
+)]
+#[case::extra_cr(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Demo: value\r\r\n\r\n")]
 #[tokio::test]
-async fn read_request_rejects_whitespace_before_header_colon() {
-    let parsed = read_test_request(b"GET / HTTP/1.1\r\nHost : example.com\r\n\r\n")
+async fn read_request_answers_malformed_heads_with_400(#[case] request: &[u8]) {
+    let parsed = read_test_request(request)
         .await
-        .expect("request parse succeeds");
-
+        .expect("a malformed head gets a response");
     assert!(parsed.is_none());
 }
 
+#[rstest::rstest]
+#[case::exact_count("X-Demo: 1\r\nX-Demo: 2\r\n", None)]
+#[case::malformed_after_limit("X-Demo: 1\r\nX-Demo: 2\r\nNo colon\r\n", Some(b"HTTP/1.1 431 ".as_slice()))]
+#[case::malformed_before_limit("No colon\r\nX-Demo: 1\r\nX-Demo: 2\r\n", Some(b"HTTP/1.1 400 ".as_slice()))]
+#[case::unsupported_before_limit("Transfer-Encoding: gzip, chunked\r\nX-Demo: 1\r\nX-Demo: 2\r\n", Some(b"HTTP/1.1 501 ".as_slice()))]
 #[tokio::test]
-async fn read_request_rejects_raw_header_value_controls_after_ows_trimming() {
-    let parsed =
-        read_test_request(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Demo: \x0cvalue\r\n\r\n")
-            .await
-            .expect("malformed request receives a response");
+async fn request_header_count_limit_preserves_rejection_order(
+    #[case] fields: &str,
+    #[case] rejection_prefix: Option<&[u8]>,
+) {
+    let config = make_server_config(NonZeroUsize::new(3));
+    let request = format!("GET / HTTP/1.1\r\nHost: example.com\r\n{fields}\r\n");
+    let mut input = RequestReader::new(request.as_bytes(), BytesMut::new());
+    let mut writer = BufWriter::new(Vec::new());
+    let parsed = read_request(&mut input, &mut writer, &config, "http", None, true)
+        .await
+        .expect("request accepted or rejected with a response");
 
-    assert!(parsed.is_none());
+    assert!(writer.buffer().is_empty(), "any response has been flushed");
+    if let Some(prefix) = rejection_prefix {
+        assert!(parsed.is_none());
+        assert!(
+            writer.get_ref().starts_with(prefix),
+            "{:?}",
+            writer.get_ref()
+        );
+    } else {
+        let parsed = parsed.expect("the exact field count is accepted");
+        assert_eq!(parsed.request.headers.len(), 3);
+        assert!(writer.get_ref().is_empty());
+    }
+}
+
+#[rstest::rstest]
+#[case::no_request_line(b"\r\n\r\n".as_slice(), Http1Error::EmptyRequestHead)]
+#[case::missing_fields(b"BAD\r\nHost: example.com\r\n\r\n".as_slice(), Http1Error::InvalidRequestLine)]
+#[case::invalid_method(b"G@T / HTTP/1.1\r\nHost: example.com\r\n\r\n".as_slice(), Http1Error::InvalidRequestMethod)]
+#[tokio::test]
+async fn unreadable_request_line_closes_without_writing_a_status(
+    #[case] request: &[u8],
+    #[case] expected: Http1Error,
+) {
+    let mut input = RequestReader::new(request, BytesMut::new());
+    let mut writer = BufWriter::new(Vec::new());
+    let Err(error) = read_request(
+        &mut input,
+        &mut writer,
+        test_server_config(),
+        "http",
+        None,
+        true,
+    )
+    .await
+    else {
+        panic!("expected the request line error");
+    };
+    let ErrorKind::Http1(actual) = error.kind() else {
+        panic!("expected an HTTP/1 error, got {error}");
+    };
+    assert_eq!(discriminant(actual), discriminant(&expected));
+    assert!(writer.buffer().is_empty() && writer.get_ref().is_empty());
 }
 
 #[tokio::test]
-async fn read_request_rejects_a_second_cr_before_the_line_terminator() {
-    let parsed =
-        read_test_request(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Demo: value\r\r\n\r\n")
-            .await
-            .expect("malformed request receives a response");
-
-    assert!(parsed.is_none());
+async fn failed_rejection_write_propagates_the_io_error() {
+    let mut input = RequestReader::new(b"GET / HTTP/1.1\r\n\r\n".as_slice(), BytesMut::new());
+    let (transport, peer) = duplex(128);
+    drop(peer);
+    let mut writer = BufWriter::new(transport);
+    let Err(error) = read_request(
+        &mut input,
+        &mut writer,
+        test_server_config(),
+        "http",
+        None,
+        true,
+    )
+    .await
+    else {
+        panic!("a missing host requires a 400 response");
+    };
+    assert!(matches!(error.kind(), ErrorKind::Io(_)));
 }
 
 #[tokio::test]
@@ -638,29 +715,67 @@ async fn read_request_rejects_duplicate_h2c_settings(#[case] settings: &str) {
     );
 }
 
+#[rstest::rstest]
+#[case::fixed(NonZeroU64::new(3), b"a", b"bc")]
+#[case::chunked(None, b"3;foo=bar\r\nabc\r\n0\r\nX-Ignored: y", b"es\r\n\r\n")]
+#[tokio::test]
+async fn streamed_body_ends_before_the_pipelined_head(
+    #[case] content_length: Option<NonZeroU64>,
+    #[case] buffered: &[u8],
+    #[case] on_wire: &[u8],
+) {
+    const NEXT_HEAD: &[u8] = b"GET /next HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    // The last framing bytes and the next head are ready in the same read.
+    let wire = [on_wire, NEXT_HEAD].concat();
+    let mut input = RequestReader::new(std::io::Cursor::new(wire), BytesMut::from(buffered));
+    let (tx, mut rx) = mpsc::channel(8);
+
+    read_body(
+        &mut input,
+        content_length.map_or(StreamedBodyKind::Chunked, StreamedBodyKind::ContentLength),
+        &tx,
+        RequestBodyState::new(content_length.map(NonZeroU64::get), None, None),
+        None,
+        unlimited_fields(),
+    )
+    .await
+    .expect("streamed body framing completes");
+
+    let mut payload = Vec::new();
+    loop {
+        match rx.try_recv().expect("body must queue an end marker") {
+            StreamInput::Data { body, credit: None } => payload.extend_from_slice(&body),
+            StreamInput::EndStream => break,
+            StreamInput::Data { .. }
+            | StreamInput::BufferedData { .. }
+            | StreamInput::DataBatch { .. }
+            | StreamInput::Reset(_) => panic!("expected body data or end marker"),
+        }
+    }
+    assert_eq!(payload, b"abc");
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(input.buffer.as_ref(), NEXT_HEAD);
+}
+
 #[tokio::test]
 async fn read_chunked_body_accepts_empty_trailer_block() {
-    let (mut client, mut server) = duplex(64);
+    let (mut client, server) = duplex(64);
     let writer = spawn(async move {
         client
             .write_all(b"3\r\nabc\r\n0\r\n\r\n")
             .await
             .expect("duplex write succeeds");
     });
-    let mut buffer = BytesMut::new();
+    let mut input = RequestReader::new(server, BytesMut::new());
     let (tx, mut rx) = mpsc::channel(4);
 
     let mut body = RequestBodyState::new(None, None, None);
-    read_chunked_body(
-        &mut server,
-        &mut buffer,
-        &tx,
-        &mut body,
-        None,
-        unlimited_fields(),
-    )
-    .await
-    .expect("empty trailer block is accepted");
+    read_chunked_body(&mut input, &tx, &mut body, None, unlimited_fields())
+        .await
+        .expect("empty trailer block is accepted");
     writer.await.expect("writer task finishes");
 
     let StreamInput::Data { body, credit: None } = rx.try_recv().expect("body chunk is forwarded")
@@ -783,27 +898,20 @@ async fn chunk_delivery_forwards_a_read_before_refill_without_copying() {
 
 #[tokio::test]
 async fn read_chunked_body_accepts_extensions_and_ignores_trailers() {
-    let (mut client, mut server) = duplex(128);
+    let (mut client, server) = duplex(128);
     let writer = spawn(async move {
         client
             .write_all(b"3;foo=bar\r\nabc\r\n4;baz=qux\r\ndefg\r\n0\r\nX-Test: yes\r\n\r\n")
             .await
             .expect("duplex write succeeds");
     });
-    let mut buffer = BytesMut::new();
+    let mut input = RequestReader::new(server, BytesMut::new());
     let (tx, mut rx) = mpsc::channel(8);
 
     let mut body = RequestBodyState::new(None, None, None);
-    read_chunked_body(
-        &mut server,
-        &mut buffer,
-        &tx,
-        &mut body,
-        None,
-        unlimited_fields(),
-    )
-    .await
-    .expect("chunk extensions and trailers are accepted");
+    read_chunked_body(&mut input, &tx, &mut body, None, unlimited_fields())
+        .await
+        .expect("chunk extensions and trailers are accepted");
     writer.await.expect("writer task finishes");
 
     let StreamInput::Data {
@@ -827,27 +935,20 @@ async fn read_chunked_body_batches_tiny_wire_chunks_by_decoded_size() {
     }
     request.extend_from_slice(b"0\r\n\r\n");
 
-    let (mut client, mut server) = duplex(1024);
+    let (mut client, server) = duplex(1024);
     let writer = spawn(async move {
         client
             .write_all(&request)
             .await
             .expect("duplex write succeeds");
     });
-    let mut buffer = BytesMut::new();
+    let mut input = RequestReader::new(server, BytesMut::new());
     let (tx, mut rx) = mpsc::channel(2);
     let mut body = RequestBodyState::new(None, None, None);
 
-    read_chunked_body(
-        &mut server,
-        &mut buffer,
-        &tx,
-        &mut body,
-        None,
-        unlimited_fields(),
-    )
-    .await
-    .expect("tiny chunks are accepted");
+    read_chunked_body(&mut input, &tx, &mut body, None, unlimited_fields())
+        .await
+        .expect("tiny chunks are accepted");
     writer.await.expect("writer task finishes");
 
     let StreamInput::Data {
@@ -863,14 +964,15 @@ async fn read_chunked_body_batches_tiny_wire_chunks_by_decoded_size() {
 
 #[tokio::test]
 async fn read_chunk_size_line_rejects_overlong_buffered_line() {
-    let (_client, mut server) = duplex(1);
+    let (_client, server) = duplex(1);
     let (tx, _rx) = mpsc::channel(1);
     let mut body = RequestBodyState::new(None, None, None);
     let mut batch = ChunkDeliveryBatch::new();
-    let mut buffer =
+    let buffer =
         BytesMut::from(format!("{}\r\n", "f".repeat(MAX_CHUNK_SIZE_LINE_BYTES + 1)).as_bytes());
+    let mut input = RequestReader::new(server, buffer);
 
-    let err = read_chunk_size_line(&mut server, &mut buffer, None, &mut batch, &tx, &mut body)
+    let err = read_chunk_size_line(&mut input, None, &mut batch, &tx, &mut body)
         .await
         .expect_err("overlong buffered chunk size line is rejected");
 
@@ -888,19 +990,18 @@ async fn read_chunk_size_line_accepts_the_exact_wire_boundary() {
     let line = format!("1;{}\r\n", "a".repeat(MAX_CHUNK_SIZE_LINE_BYTES - 2));
     assert_eq!(line.len(), MAX_CHUNK_SIZE_LINE_BYTES + 2);
 
-    let (_client, mut server) = duplex(1);
-    let mut buffered = BytesMut::from(line.as_bytes());
+    let (_client, server) = duplex(1);
+    let mut buffered = RequestReader::new(server, BytesMut::from(line.as_bytes()));
     assert_eq!(
-        read_chunk_size_line(&mut server, &mut buffered, None, &mut batch, &tx, &mut body)
+        read_chunk_size_line(&mut buffered, None, &mut batch, &tx, &mut body)
             .await
             .expect("the exact limit is accepted"),
         1
     );
 
     let (prefix, boundary) = line.as_bytes().split_at(line.len() - 3);
-    let mut split = BytesMut::from(prefix);
     let boundary = boundary.to_owned();
-    let (mut client, mut server) = duplex(1);
+    let (mut client, server) = duplex(1);
     let writer = spawn(async move {
         for byte in boundary {
             client
@@ -910,9 +1011,15 @@ async fn read_chunk_size_line_accepts_the_exact_wire_boundary() {
         }
     });
     assert_eq!(
-        read_chunk_size_line(&mut server, &mut split, None, &mut batch, &tx, &mut body)
-            .await
-            .expect("the byte-split exact limit is accepted"),
+        read_chunk_size_line(
+            &mut RequestReader::new(server, BytesMut::from(prefix)),
+            None,
+            &mut batch,
+            &tx,
+            &mut body,
+        )
+        .await
+        .expect("the byte-split exact limit is accepted"),
         1
     );
     writer.await.expect("writer task completes");
@@ -920,15 +1027,15 @@ async fn read_chunk_size_line_accepts_the_exact_wire_boundary() {
 
 #[tokio::test]
 async fn drain_chunked_trailers_rejects_oversized_total_section() {
-    let (_client, mut server) = duplex(1);
+    let (_client, server) = duplex(1);
     let mut payload = Vec::new();
     while payload.len() <= MAX_TRAILER_SECTION_BYTES {
         payload.extend_from_slice(b"X-Test: abcdefghijklmnop\r\n");
     }
     payload.extend_from_slice(b"\r\n");
-    let mut buffer = BytesMut::from(payload.as_slice());
+    let mut input = RequestReader::new(server, BytesMut::from(payload.as_slice()));
 
-    let err = drain_chunked_trailers(&mut server, &mut buffer, None, unlimited_fields())
+    let err = drain_chunked_trailers(&mut input, None, unlimited_fields())
         .await
         .expect_err("oversized trailer section is rejected");
 
@@ -940,27 +1047,20 @@ async fn drain_chunked_trailers_rejects_oversized_total_section() {
 
 #[tokio::test]
 async fn read_chunked_body_rejects_announced_chunk_over_limit_before_consuming_data() {
-    let (mut client, mut server) = duplex(64);
+    let (mut client, server) = duplex(64);
     let writer = spawn(async move {
         client
             .write_all(b"5\r\nhello\r\n")
             .await
             .expect("duplex write succeeds");
     });
-    let mut buffer = BytesMut::new();
+    let mut input = RequestReader::new(server, BytesMut::new());
     let (tx, mut rx) = mpsc::channel(4);
 
     let mut body = RequestBodyState::new(None, None, NonZeroU64::new(4));
-    let err = read_chunked_body(
-        &mut server,
-        &mut buffer,
-        &tx,
-        &mut body,
-        None,
-        unlimited_fields(),
-    )
-    .await
-    .expect_err("announced chunk beyond configured limit is rejected");
+    let err = read_chunked_body(&mut input, &tx, &mut body, None, unlimited_fields())
+        .await
+        .expect_err("announced chunk beyond configured limit is rejected");
     writer.await.expect("writer task finishes");
 
     assert!(matches!(
@@ -968,7 +1068,7 @@ async fn read_chunked_body_rejects_announced_chunk_over_limit_before_consuming_d
         ErrorKind::Http1(Http1Error::RequestBodyLimitExceeded)
     ));
     rx.try_recv().unwrap_err();
-    assert_eq!(&buffer[..], b"hello\r\n");
+    assert_eq!(&input.buffer[..], b"hello\r\n");
 }
 
 #[test]
@@ -979,16 +1079,16 @@ fn parse_chunk_size_accepts_hex_extensions_and_rejects_whitespace() {
 }
 
 #[rstest::rstest]
-#[case::line_1_foo_bar_token_baz_quoted_value(b"1;foo; bar = token;baz=\"quoted \\\"value\\\"\"".as_slice())]
-#[case::f_t_x_t_t_quoted(b"F \t; X\t=\t\"quoted\"")]
-fn parse_chunk_size_accepts_extension_grammar(#[case] line: &[u8]) {
-    assert!(parse_chunk_size(line).is_ok(), "{line:?} is legal");
+#[case::line_1_foo_bar_token_baz_quoted_value(b"1;foo; bar = token;baz=\"quoted \\\"value\\\"\"".as_slice(), 1)]
+#[case::f_t_x_t_t_quoted(b"F \t; X\t=\t\"quoted\"", 15)]
+fn parse_chunk_size_accepts_extension_grammar(#[case] line: &[u8], #[case] expected: usize) {
+    assert_eq!(parse_chunk_size(line).unwrap(), expected);
 }
 
 #[rstest::rstest]
 #[case::line_1(b" 1".as_slice())]
 #[case::line_0x1(b"0x1")]
-#[case::line_1_7dfe9bd4(b"1;")]
+#[case::semicolon_without_extension(b"1;")]
 #[case::line_1_value(b"1;=value")]
 #[case::line_1_0(b"1;\0")]
 #[case::line_1_foo_unterminated(b"1;foo=\"unterminated")]

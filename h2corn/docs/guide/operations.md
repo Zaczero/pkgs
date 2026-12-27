@@ -92,11 +92,57 @@ Each loop has its own ASGI lifespan and state. Use an [application factory](#app
 
 Secondary loops require the built-in `asyncio` or `uvloop` factory. Embedding in an unrecognized custom loop rules out secondary loops. [`--runtime-threads`](../configuration.md#option-runtime_threads) sets the size of the Rust I/O pool independently.
 
-### Slow HTTP/2 readers
+### Budget for uploads
+
+h2corn can read body bytes before your first `receive()`. A small upload may
+already be in the buffer that held the headers. An application memory limit
+can't count these bytes, socket buffers or TLS overhead.
+
+- **HTTP/1.1** handles one request at a time per connection. For streamed
+  bodies, the queue holds 32 messages and the parser can wait with another.
+  A run of 8 KiB reads can put about 264 KiB ahead of the app. That's an
+  example, not a byte limit: buffer sizes and chunk batching vary.
+- **HTTP/2** allows up to 8 MiB of outstanding upload data **in total per
+  connection** by default. Each stream starts with 256 KiB, so an upload
+  the app hasn't read yet leaves room for others. On the first body read
+  or WebSocket acceptance, the stream can grow to 8 MiB. A large upload
+  can take an extra round trip and can then use the whole connection.
+  Set [`h2_initial_stream_window_size`](../configuration.md#option-h2_initial_stream_window_size)
+  to an integer for a fixed window: `8388608` restores the previous behavior.
+  Lower [`h2_initial_connection_window_size`](../configuration.md#option-h2_initial_connection_window_size)
+  to reduce total buffering. Smaller windows can slow uploads on high-latency links.
+
+Use [`limit_connections`](../configuration.md#option-limit_connections) and
+[`limit_concurrency`](../configuration.md#option-limit_concurrency) to bound
+connections and active requests per worker. Neither has a default cap.
+[`limit_request_body_size`](../configuration.md#option-limit_request_body_size)
+limits each upload, not the memory used by simultaneous requests. The body
+idle timeout limits gaps in input, not the duration of a slow upload.
+
+### Slow readers
 
 `await send(...)` waits for h2corn to accept the bytes, not for the client to read them. A download can therefore advance several chunks before the application sees backpressure. If the client resets the stream, stop sending and [release the download resources](#cleanup-after-a-client-disconnect). Do not retry an interrupted write.
 
-HTTP/2 streams share a connection-wide budget. h2corn leaves room for short HTTP replies even when a download or WebSocket stalls; a blocked connection can still delay those replies. Send large downloads in bounded chunks. Use the [response stall timeout](../configuration.md#option-timeout_h2_response_stall) to bound a flow-control stall and the [write timeout](../configuration.md#option-timeout_h2_write) for a blocked socket.
+A slow download has no time limit as long as it keeps making progress.
+The [response stall timeout](../configuration.md#option-timeout_response_stall)
+(default 60 seconds) closes a blocked HTTP/1 connection or resets an HTTP/2
+stream waiting for flow-control credit. It does not time the application
+between writes. Use `RequestPolicy` to change this limit for a path.
+
+HTTP/2 streams share a socket. If the socket stalls, the separate
+[write timeout](../configuration.md#option-timeout_h2_write) closes the
+whole connection after 60 seconds by default.
+
+Socket writes renew these timers. On Linux and macOS, h2corn also checks
+whether the socket's send queue is shrinking, including over TLS. Elsewhere,
+a very slow reader may not free enough buffer space for another write in
+time. If a client reads ahead and stops taking data from the socket for
+longer than the timeout, raise the timeout to cover that gap.
+
+A timeout after headers leaves the client with an incomplete response, not
+a second status. Treat it like a disconnect: a pending `send()` may fail
+or the application task may be cancelled. Close files in `finally` or with
+a context manager. A `200` in the access log does not confirm delivery.
 
 After the [WebSocket closing handshake](websockets.md#closing-handshake), the server ends the HTTP/2 stream, not the connection. A client can wait to see `END_STREAM` before sending its own. If its half is still open one second after the server flushes `END_STREAM` (or sooner with a shorter `timeout_graceful_shutdown`), h2corn cancels only that stream. Neither this timeout nor a client reset after the flush cancels application cleanup. The normal shutdown deadline still applies.
 
@@ -132,12 +178,14 @@ Send signals to the supervisor PID (set [`--pidfile`](../configuration.md#option
 
 | Signal | Effect |
 | --- | --- |
-| `SIGINT` / `SIGTERM` | Graceful shutdown: stop accepting, drain in-flight requests, run lifespan shutdown, exit. |
+| `SIGINT` / `SIGTERM` | Graceful shutdown: take [queued connections](#shared-ports-across-processes) within budget, drain requests, run lifespan shutdown, exit. |
 | `SIGHUP` | Rolling application reload: spawn each replacement, wait for lifespan and listener readiness, then retire the predecessor. |
 | `SIGTTIN` | Scale up by one worker. |
 | `SIGTTOU` | Scale down by one worker (minimum one). |
 
 #### What `SIGHUP` reloads
+
+Watch for `worker_ready` after startup and `reload_complete` after all old workers exit; if `replacement_aborted` reports a partial reload, fix the failure and send `SIGHUP` again to replace the whole fleet.
 
 For rolling code updates, pass an import string and keep the launcher separate.
 The CLI puts [`--app-dir`](../configuration.md#command-app_dir) (default: the
@@ -159,6 +207,12 @@ supervisor, so don't import the application in the launcher.
 
 [`--reuse-port`](../configuration.md#option-reuse_port) sets `SO_REUSEPORT` on TCP listeners so independent server processes can bind the same port during blue/green deploys. Workers of one server already share the supervisor's inherited listener without it.
 
+Start both generations with `--reuse-port`. Wait for the new supervisor's `READY=1` or a response identifying the new version before sending `SIGTERM` to the old supervisor. A successful connection alone can still be reaching the old version.
+
+On shutdown, h2corn takes queued connections within the connection limit and shutdown budget, then closes its listeners before waiting for requests to finish. It waits briefly for a handshake and the first request byte, not the full shutdown budget for an unused connection. Without a replacement, new connections are refused. A shared `fd://` listener stays open in its owner (for example, systemd), which also retains its queue.
+
+A TCP handshake or connection entering the queue at the last close can still reset. To avoid that race, switch traffic between separate ports at a load balancer; on Linux, `net.ipv4.tcp_migrate_req=1` can also reduce resets between compatible listeners, but affects the whole network namespace.
+
 ### Worker recycling
 
 ```bash
@@ -176,7 +230,7 @@ The supervisor replaces a worker after [`--timeout-worker-healthcheck`](../confi
 seconds of silence. Set `none` to disable the check. A heartbeat doesn't show whether a
 secondary loop is stuck in a blocking call.
 
-Crashed workers restart with exponential backoff, from 0.1 s up to 1 s. When three workers in a row exit without any worker becoming ready in between, and none is serving, the supervisor stops. The CLI exits 1; [`run()`][h2corn.run] raises `RuntimeError`.
+Crashed workers restart with exponential backoff, from 0.1 s up to 1 s. When three workers in a row exit without any worker becoming ready in between, and none is serving, the supervisor stops. The CLI exits 1; [`run()`][h2corn.run] raises `SystemExit(1)`.
 
 If a running loop loses its ASGI lifespan, the worker stops accepting
 connections. The supervisor replaces that worker, not the entire pool.
@@ -207,7 +261,7 @@ even with lifespan disabled. The supervisor handles failures according to the wo
 
 | When startup fails | Result |
 | --- | --- |
-| Before every worker has become ready | The CLI exits 1; [`run()`][h2corn.run] raises `RuntimeError`. The supervisor does not retry startup. Other workers or loops may already have run their own startup code. |
+| Before every worker has become ready | The CLI exits 1; [`run()`][h2corn.run] raises `SystemExit(1)`. The supervisor does not retry startup. Other workers or loops may already have run their own startup code. |
 | Replacement during a `SIGHUP` reload or [`--max-requests`](../configuration.md#option-max_requests) recycle | The running workers keep serving and queued replacements are canceled. Send `SIGHUP` to retry. |
 | Worker added by `SIGTTIN` | The supervisor withdraws the increment unless a concurrent `SIGTTOU` already canceled it. Existing workers keep serving. Send `SIGTTIN` to retry. |
 | Replacement for a worker that crashed | Retried with the crash backoff above. |
@@ -360,11 +414,14 @@ setting them to empty values.
 
 [`--log-format`](../configuration.md#option-log_format) `json` writes one JSON object per line to stderr for lifecycle, error, and access records. Numeric fields remain numbers; timestamps are left to the log collector.
 
-The CLI exits with status 1 after reporting a fatal supervisor error. If your
-Python launcher uses [`run()`][h2corn.run], catch `RuntimeError` there to keep
-Python's uncaught exception traceback out of the JSON stream.
+After logging a fatal worker failure, the supervisor exits with status 1
+without adding a traceback to the log. Python launchers can catch `SystemExit`
+from [`run()`][h2corn.run]. This does not change exceptions from the embedded
+[`Server`][h2corn.Server].
 
-```json title="illustrative output (values vary)"
+Starting a worker and serving one request can produce records like these:
+
+```json
 {"level":"info","event":"listening","pid":1200,"url":"http://127.0.0.1:8000"}
 {"level":"info","event":"worker_started","pid":1200,"worker_pid":1234}
 {"level":"info","event":"request","pid":1234,"client":"203.0.113.7:54321","method":"GET","target":"/items?q=1","protocol":"HTTP/2","status":200,"duration_ms":0.420,"rx_bytes":0,"tx_bytes":218}
@@ -377,15 +434,22 @@ Every record includes `level` (`info`, `warning`, or `error`), `event`, and `pid
 | Event | Key fields and meaning |
 | --- | --- |
 | `starting`, `listening` | Server version and bound `url`. |
-| `worker_started`, `worker_stopped` | Worker spawned or reaped (not application readiness; use [`Server.wait_started()`][h2corn.Server.wait_started] or [systemd readiness](#systemd-readiness)). |
+| `worker_started`, `worker_ready`, `worker_stopped` | Worker spawned, ready to serve, or reaped (`worker_pid`). |
+| `reload_complete` | Rolling reload finished (`replaced` workers). |
 | `request` | `client`, `method`, `target` (includes query string; no headers or body), `protocol`, `status`, `duration_ms` (post-header handling), `rx_bytes` (request body bytes read), `tx_bytes` (response body bytes accepted for output). |
 | `websocket_closed` | Same connection/payload fields with `close_code` instead of `status`; handshake itself logs an HTTP `request` record. |
 | `failed` | `subject` and `detail` for server failures. |
 | `worker_failed`, `cli_error` | Uncaught failure `detail` including Python traceback and exception chain. For [startup failures](#startup-failures), `worker_failed` identifies the `phase` (application import, application factory or lifespan startup) and `detail` gives the reason. |
 | `supervisor_failed` | Fatal supervisor error. `detail` explains why the service stopped; check the worker records for the original failure. |
-| `replacement_aborted`, `scale_up_withdrawn` | A [startup failure](#startup-failures) after readiness: queued replacements were canceled, or a `SIGTTIN` increment was withdrawn; `workers` is the count kept serving. |
+| `replacement_aborted`, `scale_up_withdrawn` | A [startup failure](#startup-failures) after readiness: queued replacements were canceled, or a `SIGTTIN` increment was withdrawn; `workers` is the count kept serving; for `SIGHUP`, `replaced` and `previous` give the split. |
 
 Event names and existing field types/units remain stable within a major release; consumers should ignore newly added events or fields (see [Release policy](../about/compatibility.md#release-policy)). [`--no-access-log`](../configuration.md#option-access_log) with `--log-format json` suppresses per-request records while keeping JSON diagnostics.
+
+In text and JSON access logs, h2corn replaces the values of common query
+parameters such as `token`, `key` and `code` with `REDACTED`. It matches
+literal names without regard to ASCII case, not percent-encoded spellings.
+The application still receives the original query. Keep secrets out of URLs:
+other parameters and the path can appear in logs.
 
 #### Access logs under backpressure
 

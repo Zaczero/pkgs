@@ -37,8 +37,6 @@ from tests._support import (
     server_port,
 )
 
-pytestmark = pytest.mark.asyncio
-
 
 class _NegotiatedTLS(TypedDict):
     version: str
@@ -191,6 +189,7 @@ async def tls_h2_request(
             await writer.wait_closed()
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('close_mode', ['fin', 'rst', 'close-notify'])
 async def test_tls_http1_disconnect_after_complete_request(
     tmp_path: Path, close_mode: str
@@ -251,6 +250,38 @@ async def test_tls_http1_disconnect_after_complete_request(
                 await disconnected.wait()
 
 
+@pytest.mark.asyncio
+async def test_idle_tls_connection_does_not_consume_request_grace(
+    tmp_path: Path,
+) -> None:
+    cert, key = write_self_signed_cert(tmp_path)
+
+    async def app(scope, receive, send):
+        pytest.fail('no request was sent')
+
+    config = Config(
+        bind='127.0.0.1:0',
+        certfile=cert,
+        keyfile=key,
+        lifespan='off',
+        timeout_graceful_shutdown=10,
+    )
+    async with running_server(app, config) as server:
+        _, writer = await asyncio.open_connection(
+            '127.0.0.1',
+            server_port(server),
+            ssl=client_context(cert, alpn=['http/1.1']),
+        )
+        try:
+            server.shutdown()
+            await asyncio.wait_for(server.wait_closed(), timeout=3)
+        finally:
+            writer.close()
+            with suppress(ConnectionResetError, ConnectionAbortedError, ssl.SSLError):
+                await writer.wait_closed()
+
+
+@pytest.mark.asyncio
 async def test_tls_http2_alpn_round_trip(tmp_path: Path) -> None:
     certfile, keyfile = write_self_signed_cert(tmp_path)
 
@@ -305,6 +336,7 @@ async def test_tls_http2_alpn_round_trip(tmp_path: Path) -> None:
     assert body == b'https' * 16_384
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('encrypted', [False, True], ids=['h2c', 'tls'])
 @pytest.mark.parametrize('outcome', ['reset', 'failure'])
 async def test_h2_socket_backpressure_preserves_upload_reset_and_sibling_response(
@@ -354,7 +386,7 @@ async def test_h2_socket_backpressure_preserves_upload_reset_and_sibling_respons
         lifespan='off',
         certfile=certfile,
         keyfile=keyfile,
-        timeout_h2_response_stall=None,
+        timeout_response_stall=None,
         timeout_h2_write=None,
     )
     context = client_context(certfile, alpn=['h2']) if certfile is not None else None
@@ -435,6 +467,7 @@ async def test_h2_socket_backpressure_preserves_upload_reset_and_sibling_respons
                 await writer.wait_closed()
 
 
+@pytest.mark.asyncio
 async def test_tls_http2_overrides_spoofed_scheme(tmp_path: Path) -> None:
     certfile, keyfile = write_self_signed_cert(tmp_path)
 
@@ -459,6 +492,7 @@ async def test_tls_http2_overrides_spoofed_scheme(tmp_path: Path) -> None:
     assert body == b'https'
 
 
+@pytest.mark.asyncio
 async def test_tls_http2_trusted_forwarded_proto_overrides_tls_scheme(
     tmp_path: Path,
 ) -> None:
@@ -493,6 +527,7 @@ async def test_tls_http2_trusted_forwarded_proto_overrides_tls_scheme(
     assert body == b'http|example.com|80'
 
 
+@pytest.mark.asyncio
 async def test_tls_http1_absolute_form_preserves_tls_scheme(tmp_path: Path) -> None:
     certfile, keyfile = write_self_signed_cert(tmp_path)
 
@@ -523,6 +558,7 @@ async def test_tls_http1_absolute_form_preserves_tls_scheme(tmp_path: Path) -> N
     assert body == b'https|/absolute|x=1'
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('proxy_protocol', ['v1', 'v2'])
 async def test_tls_proxy_protocol_rewrites_h2_scope(
     tmp_path: Path,
@@ -568,6 +604,7 @@ async def test_tls_proxy_protocol_rewrites_h2_scope(
     assert body == b'https|203.0.113.10|41234|198.51.100.20|8443'
 
 
+@pytest.mark.asyncio
 async def test_tls_without_http1_rejects_http1_alpn_client(tmp_path: Path) -> None:
     certfile, keyfile = write_self_signed_cert(tmp_path)
 
@@ -600,6 +637,7 @@ async def test_tls_without_http1_rejects_http1_alpn_client(tmp_path: Path) -> No
             await writer.wait_closed()
 
 
+@pytest.mark.asyncio
 async def test_tls_without_http1_accepts_h2_when_client_also_offers_http1(
     tmp_path: Path,
 ) -> None:
@@ -627,6 +665,7 @@ async def test_tls_without_http1_accepts_h2_when_client_also_offers_http1(
     assert body == b'https'
 
 
+@pytest.mark.asyncio
 async def test_tls_http1_websocket_scope_uses_wss(tmp_path: Path) -> None:
     certfile, keyfile = write_self_signed_cert(tmp_path)
     state = {}
@@ -667,6 +706,7 @@ async def test_tls_http1_websocket_scope_uses_wss(tmp_path: Path) -> None:
     assert body == b''
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('scheme', [b'https', b'http'])
 async def test_tls_http2_websocket_scope_uses_wss(
     tmp_path: Path,
@@ -725,6 +765,7 @@ async def test_tls_http2_websocket_scope_uses_wss(
     assert body == b''
 
 
+@pytest.mark.asyncio
 async def test_tls_http2_pathsend_streams_file(tmp_path: Path) -> None:
     certfile, keyfile = write_self_signed_cert(tmp_path)
     file_path = tmp_path / 'payload.bin'
@@ -758,6 +799,7 @@ async def test_tls_http2_pathsend_streams_file(tmp_path: Path) -> None:
     assert body == payload
 
 
+@pytest.mark.asyncio
 async def test_tls_http1_fallback_without_alpn(tmp_path: Path) -> None:
     certfile, keyfile = write_self_signed_cert(tmp_path)
 
@@ -790,6 +832,7 @@ async def test_tls_http1_fallback_without_alpn(tmp_path: Path) -> None:
     assert body == b'https'
 
 
+@pytest.mark.asyncio
 async def test_tls_without_http1_rejects_no_alpn_client(tmp_path: Path) -> None:
     certfile, keyfile = write_self_signed_cert(tmp_path)
 
@@ -821,6 +864,7 @@ async def test_tls_without_http1_rejects_no_alpn_client(tmp_path: Path) -> None:
             await writer.wait_closed()
 
 
+@pytest.mark.asyncio
 async def test_required_client_certificate_accepts_trusted_client(
     tmp_path: Path,
 ) -> None:
@@ -847,6 +891,7 @@ async def test_required_client_certificate_accepts_trusted_client(
     assert body == b'mtls'
 
 
+@pytest.mark.asyncio
 async def test_required_client_certificate_rejects_missing_client_cert(
     tmp_path: Path,
 ) -> None:
@@ -875,6 +920,7 @@ async def test_required_client_certificate_rejects_missing_client_cert(
             )
 
 
+@pytest.mark.asyncio
 async def test_optional_client_certificate_allows_missing_client_cert(
     tmp_path: Path,
 ) -> None:
@@ -903,6 +949,7 @@ async def test_optional_client_certificate_allows_missing_client_cert(
     assert captured[0]['client_cert_chain'] == ()
 
 
+@pytest.mark.asyncio
 async def test_tls_material_is_read_before_privileges_drop(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -943,6 +990,7 @@ async def test_tls_material_is_read_before_privileges_drop(
     assert body == b'served'
 
 
+@pytest.mark.asyncio
 async def test_tls_extension_reports_the_verified_client_certificate(
     tmp_path: Path,
 ) -> None:
@@ -999,6 +1047,7 @@ async def test_tls_extension_reports_the_verified_client_certificate(
     assert tls['client_cert_error'] is None
 
 
+@pytest.mark.asyncio
 async def test_client_certificate_chain_exact_der_order(tmp_path: Path) -> None:
     """The TLS scope preserves the wire's leaf-first client chain exactly."""
     from cryptography.hazmat.primitives import serialization
@@ -1058,6 +1107,7 @@ async def test_client_certificate_chain_exact_der_order(tmp_path: Path) -> None:
     assert tls['client_cert_name'] == leaf.subject.rfc4514_string()
 
 
+@pytest.mark.asyncio
 async def test_tls_extension_reports_an_empty_chain_without_client_certs(
     tmp_path: Path,
 ) -> None:
@@ -1082,6 +1132,7 @@ async def test_tls_extension_reports_an_empty_chain_without_client_certs(
     assert tls['tls_version'] == 0x0304
 
 
+@pytest.mark.asyncio
 async def test_tls_extension_is_absent_on_a_plaintext_connection() -> None:
     """The extension requires the key to be missing, not empty, without TLS."""
     captured_extensions: list[dict[str, object]] = []
@@ -1105,6 +1156,7 @@ async def test_tls_extension_is_absent_on_a_plaintext_connection() -> None:
     assert 'tls' not in captured_extensions[0]
 
 
+@pytest.mark.asyncio
 async def test_tls_extension_reaches_an_http2_request(tmp_path: Path) -> None:
     """The extension is a property of the connection, not of HTTP/1."""
     certfile, keyfile = write_self_signed_cert(tmp_path)
@@ -1129,6 +1181,7 @@ async def test_tls_extension_reaches_an_http2_request(tmp_path: Path) -> None:
     assert tls['server_cert'].startswith('-----BEGIN CERTIFICATE-----')
 
 
+@pytest.mark.asyncio
 async def test_tls_extension_is_scope_local_and_reuses_the_client_chain(
     tmp_path: Path,
 ) -> None:
@@ -1179,6 +1232,7 @@ async def test_tls_extension_is_scope_local_and_reuses_the_client_chain(
     assert first['client_cert_chain'] is second['client_cert_chain']
 
 
+@pytest.mark.asyncio
 async def test_tls_extension_reaches_a_websocket_scope(tmp_path: Path) -> None:
     """
     A WebSocket scope is built by its own path, so it needs its own check —
@@ -1223,7 +1277,7 @@ async def test_tls_extension_reaches_a_websocket_scope(tmp_path: Path) -> None:
     assert tls['client_cert_chain'] == ()
 
 
-async def test_prepare_config_rejects_empty_and_malformed_pem(tmp_path: Path) -> None:
+def test_prepare_config_rejects_empty_and_malformed_pem(tmp_path: Path) -> None:
     """``prepare_config`` is the same ingress ``--check-config`` uses for PEM bytes."""
     from h2corn._lib import prepare_config
     from h2corn._server import TlsMaterial
@@ -1280,7 +1334,7 @@ async def test_prepare_config_rejects_empty_and_malformed_pem(tmp_path: Path) ->
         )
 
 
-async def test_check_config_validates_tls_in_subprocess(tmp_path: Path) -> None:
+def test_check_config_validates_tls_in_subprocess(tmp_path: Path) -> None:
     """``--check-config`` must enter the same PEM preparation path as serving."""
     valid_dir = tmp_path / 'valid'
     mismatched_dir = tmp_path / 'mismatched'
@@ -1338,6 +1392,7 @@ async def test_check_config_validates_tls_in_subprocess(tmp_path: Path) -> None:
         assert result.returncode != 0, (args, result.stdout, result.stderr)
 
 
+@pytest.mark.asyncio
 async def test_prepared_config_survives_source_file_removal(tmp_path: Path) -> None:
     """Workers reuse the prepared acceptor; PEM paths need not remain readable."""
     certfile, keyfile = write_self_signed_cert(tmp_path)
@@ -1360,6 +1415,7 @@ async def test_prepared_config_survives_source_file_removal(tmp_path: Path) -> N
     assert body == b'after-unlink'
 
 
+@pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX worker supervisor')
 async def test_supervisor_replacement_uses_inherited_tls_material(
     tmp_path: Path,
@@ -1470,6 +1526,7 @@ async def test_supervisor_replacement_uses_inherited_tls_material(
             await asyncio.wait_for(process.wait(), timeout=5)
 
 
+@pytest.mark.asyncio
 async def test_client_cert_name_matches_leaf_rfc4514(tmp_path: Path) -> None:
     """Nonempty client chain yields an exact RFC 4514 leaf name matching cryptography."""
     ca_cert, server_cert, server_key, client_cert, client_key = write_mutual_tls_certs(
@@ -1553,6 +1610,7 @@ def _rfc4514_subjects():
     ]
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('subject', _rfc4514_subjects())
 async def test_rfc4514_client_name_matches_cryptography(
     tmp_path: Path,
@@ -1639,6 +1697,7 @@ async def test_rfc4514_client_name_matches_cryptography(
         assert captured and captured[0]['client_cert_name'] == expected
 
 
+@pytest.mark.asyncio
 async def test_negotiated_cipher_suite_matches_scope(tmp_path: Path) -> None:
     certfile, keyfile = write_self_signed_cert(tmp_path)
     captured: list[TLSExtension] = []
@@ -1691,6 +1750,7 @@ async def test_negotiated_cipher_suite_matches_scope(tmp_path: Path) -> None:
         assert tls['cipher_suite'] == cipher_id & 0xFFFF, context_summary
 
 
+@pytest.mark.asyncio
 async def test_http1_plaintext_has_http_scheme_and_no_tls_extension() -> None:
     captured_scheme: list[str] = []
     captured_extensions: list[dict[str, object]] = []
@@ -1711,6 +1771,7 @@ async def test_http1_plaintext_has_http_scheme_and_no_tls_extension() -> None:
     assert 'tls' not in captured_extensions[0]
 
 
+@pytest.mark.asyncio
 async def test_http1_tls_has_https_scheme_and_tls_extension(tmp_path: Path) -> None:
     certfile, keyfile = write_self_signed_cert(tmp_path)
     captured: dict[str, object] = {}
@@ -1728,6 +1789,7 @@ async def test_http1_tls_has_https_scheme_and_tls_extension(tmp_path: Path) -> N
     assert captured == {'scheme': 'https', 'has_tls': True}
 
 
+@pytest.mark.asyncio
 async def test_http2_plaintext_preserves_scheme_without_tls_extension() -> None:
     from tests._support import h2_request
 
@@ -1747,6 +1809,7 @@ async def test_http2_plaintext_preserves_scheme_without_tls_extension() -> None:
     assert 'tls' not in captured_extensions[0]
 
 
+@pytest.mark.asyncio
 async def test_http2_tls_forces_https_and_has_tls_extension(tmp_path: Path) -> None:
     certfile, keyfile = write_self_signed_cert(tmp_path)
     captured: dict[str, object] = {}

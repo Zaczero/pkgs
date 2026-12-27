@@ -9,7 +9,9 @@ use crate::bridge::RequestInputShared;
 use crate::error::{ErrorExt as _, H2CornError, H2Error};
 use crate::h2::frame::StreamId;
 use crate::h2::stream_map::InlineStreamMap;
-use crate::h2::writer::{WRITER_CHANNEL_CAPACITY, WriterCommandBatch};
+use crate::h2::writer::{
+    Informational, WRITER_CHANNEL_CAPACITY, WriterCommand, WriterCommandBatch,
+};
 use crate::http::app::{HttpSendBuffer, HttpSendGate, HttpSendState};
 use crate::http::response::ResponseByteBudget;
 use crate::inline_fifo::InlineFifo;
@@ -28,6 +30,14 @@ pub(super) struct StreamGate {
     state: AtomicU8,
     closed: Notify,
     ingress: Weak<WriterIngress>,
+}
+
+impl crate::runtime::InputDemand for StreamGate {
+    fn start_reading(&self) {
+        if let Some(ingress) = self.ingress.upgrade() {
+            ingress.enqueue_once(WriterCommand::ExpandInput(self.stream_id));
+        }
+    }
 }
 
 impl StreamGate {
@@ -84,6 +94,7 @@ impl ApplicationFailure for StreamGate {
             // A response-controller abort can precede driver teardown too.
             let http = stream.http.as_ref().and_then(Weak::upgrade);
             let discarded = std::mem::take(&mut stream.commands);
+            open.discard_ready(self.stream_id, &discarded);
             open.aborts.push_back(self.stream_id);
             ingress.aborted.store(true, Ordering::Release);
             drop(queue);
@@ -196,6 +207,14 @@ pub(super) struct WriterIngress {
 }
 
 impl OpenWriterIngressQueue {
+    // A reset can free admission while the writer is still blocked.
+    // Don't accumulate one ready entry per cancelled upload.
+    fn discard_ready(&mut self, stream_id: StreamId, discarded: &QueuedStreamCommands) {
+        if !discarded.is_empty() {
+            self.ready_streams.retain(|&id| id != stream_id);
+        }
+    }
+
     fn enqueue_batch(
         &mut self,
         stream_id: StreamId,
@@ -261,7 +280,7 @@ impl WriterIngress {
         })
     }
 
-    pub(super) fn queued_permits(commands: &QueuedStreamCommands) -> usize {
+    fn queued_permits(commands: &QueuedStreamCommands) -> usize {
         commands
             .iter()
             .map(|batch| batch.permit_count as usize)
@@ -274,7 +293,7 @@ impl WriterIngress {
         }
     }
 
-    pub(super) fn release_drained(&self, drained: &mut DrainedEntries) {
+    fn release_drained(&self, drained: &mut DrainedEntries) {
         let released = drained
             .drain(..)
             .map(|(_, commands)| Self::queued_permits(&commands))
@@ -350,11 +369,16 @@ impl WriterIngress {
         {
             return false;
         }
-        let released = queue
+        let stream = queue
             .streams
             .remove(stream_id)
-            .map_or(0, |stream| Self::queued_permits(&stream.commands));
+            .expect("completed stream holds the queue lock");
+        queue.discard_ready(stream_id, &stream.commands);
         drop(guard);
+        if let Some(http) = stream.http.and_then(|gate| gate.upgrade()) {
+            http.response_flushed();
+        }
+        let released = Self::queued_permits(&stream.commands);
         self.release_permits(released);
         true
     }
@@ -392,10 +416,45 @@ impl WriterIngress {
         }
     }
 
+    pub(super) fn send_continue(&self, stream_id: StreamId) {
+        self.enqueue_once(WriterCommand::SendInformational {
+            stream_id,
+            response: Informational::Continue,
+        });
+    }
+
+    /// Admission and the first body read can each publish one command per
+    /// stream, ordered with its app writes. Stream admission bounds these
+    /// even when the socket stalls; neither needs a shared control slot or
+    /// an app permit. Retirement makes a late notification obsolete.
+    fn enqueue_once(&self, command: WriterCommand) {
+        let stream_id = command.response_stream_id().expect("stream notification");
+        let mut commands = WriterCommandBatch::new();
+        commands.push_back(command);
+        if self.publish(stream_id, &mut commands, 0).is_ok() {
+            self.notify.notify_one();
+        }
+    }
+
+    fn publish(
+        &self,
+        stream_id: StreamId,
+        commands: &mut WriterCommandBatch,
+        permit_count: u32,
+    ) -> Result<(), H2CornError> {
+        match &mut *self.queue.lock() {
+            WriterIngressQueue::Open(queue) => queue.enqueue_batch(stream_id, QueuedCommandBatch {
+                commands: std::mem::take(commands),
+                permit_count,
+            }),
+            WriterIngressQueue::Closed => H2Error::ConnectionWriterClosed.err(),
+        }
+    }
+
     pub(super) async fn enqueue(
         &self,
         stream_id: StreamId,
-        command: super::WriterCommand,
+        command: WriterCommand,
     ) -> Result<(), H2CornError> {
         let mut commands = WriterCommandBatch::new();
         commands.push_back(command);
@@ -404,7 +463,7 @@ impl WriterIngress {
 
     #[expect(
         clippy::significant_drop_tightening,
-        reason = "permit must stay live until queue admission succeeds so failed sends release it"
+        reason = "only transfer permits after publication; a refused write must return them"
     )]
     pub(super) async fn enqueue_batch(
         &self,
@@ -423,22 +482,7 @@ impl WriterIngress {
                 .await?
         };
 
-        let enqueued = {
-            let mut guard = self.queue.lock();
-            match &mut *guard {
-                WriterIngressQueue::Open(queue) => {
-                    queue.enqueue_batch(stream_id, QueuedCommandBatch {
-                        commands: std::mem::take(commands),
-                        permit_count: count,
-                    })
-                },
-                WriterIngressQueue::Closed => H2Error::ConnectionWriterClosed.err(),
-            }
-        };
-        if let Err(err) = enqueued {
-            drop(permit);
-            return Err(err);
-        }
+        self.publish(stream_id, commands, count)?;
         permit.forget();
         self.notify.notify_one();
         Ok(())
@@ -466,6 +510,7 @@ impl WriterIngress {
         let Some(stream) = queue.streams.remove(stream_id) else {
             return false;
         };
+        queue.discard_ready(stream_id, &stream.commands);
         drop(guard);
         stream.abort();
         self.release_permits(Self::queued_permits(&stream.commands));

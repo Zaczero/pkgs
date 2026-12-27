@@ -133,7 +133,7 @@ impl Capacity {
     }
 
     fn split(&self, len: usize) -> (u32, u32) {
-        let n = u32::try_from(len).unwrap_or(u32::MAX);
+        let n = len.saturating_cast::<u32>();
         (
             n.min(self.ordinary_limit),
             n.saturating_sub(self.ordinary_limit)
@@ -191,15 +191,16 @@ impl ResponseBytePermit {
     }
 
     pub(crate) fn release_written(&mut self, len: usize) {
+        let len = len.saturating_cast::<u32>();
         match &mut self.credit {
             Credit::WholeBody => {},
             Credit::Bytes(n) => {
-                let remaining = n.saturating_sub(u32::try_from(len).unwrap_or(u32::MAX));
+                let remaining = n.saturating_sub(len);
                 self.pool.release(*n, remaining);
                 *n = remaining;
             },
             Credit::Prefix(n) => {
-                let released = (*n).min(u32::try_from(len).unwrap_or(u32::MAX));
+                let released = (*n).min(len);
                 if released != 0 {
                     self.pool.reserve.add_permits(released as usize);
                     *n = n.checked_sub(released).expect("bounded by remaining");
@@ -350,26 +351,23 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_enormous_body_is_bounded_like_any_other() {
-        // Lengths past u32 must not be clamped into an early release: a
-        // hundreds-of-gigabytes response is rare, not a special case.
-        let budget = ResponseByteBudget::new(64);
-        let mut credit = budget
-            .try_acquire(300 * 1024 * 1024 * 1024)
-            .expect("budget is open")
-            .expect("non-empty body consumes credit");
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_length_past_the_u32_limit_holds_both_pools_until_drop() {
+        let oversized = 1_usize << 32;
+        let budget = ResponseByteBudget::with_prefix(16, 4);
+        let mut credit = budget.try_acquire(oversized).unwrap().unwrap();
         assert_eq!(budget.available(), 0);
 
-        credit.release_written(64 * 1024 * 1024 * 1024);
-        assert_eq!(
-            budget.available(),
-            0,
-            "writing more bytes than the whole budget must not free it"
-        );
+        // Neither a partial write beyond the pool size nor the last byte
+        // releases a whole-body permit before it is dropped.
+        credit.release_written(oversized / 2);
+        assert_eq!(budget.available(), 0);
+        credit.release_written(oversized / 2);
+        assert_eq!(budget.available(), 0);
 
         drop(credit);
-        assert_eq!(budget.available(), 64);
+        assert_eq!(budget.available(), 16);
     }
 
     #[tokio::test]

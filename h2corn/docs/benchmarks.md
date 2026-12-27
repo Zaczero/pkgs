@@ -32,10 +32,10 @@ Python handlers and protobuf codecs, not the host server in isolation.
 ## Reading the results {#measurement-method}
 
 Rates are medians; dots show individual trials and whiskers their observed
-range. Headline ratios use paired trials. Each scenario uses six fresh-start
-blocks, extended up to twelve for unresolved comparisons, with server order
-rotated on an unpinned, shared host. Paired comparisons report 95% intervals;
-host drift still limits their interpretation. “Inconclusive” does not mean equal.
+range. Each scenario starts with six rounds and can run up to twelve if the
+result is unclear. Servers restart each round and take turns going first. Headline
+ratios compare trials from the same round. Paired comparisons report 95%
+intervals; “inconclusive” does not mean equal.
 
 Latency curves show medians of per-trial percentiles under closed-loop load,
 not production arrival-rate guarantees. Memory is sampled peak proportional
@@ -48,12 +48,8 @@ Uvicorn's h11 parser, and Gunicorn's Python HTTP parser. HTTP/2 uses cleartext
 prior knowledge.
 
 The HTTP and gRPC runs used the same profile-guided h2corn build.
-To measure your own host, follow the wheel and load-generator setup in the
-[h2corn benchmark harness](https://github.com/Zaczero/pkgs/tree/main/h2corn/bench),
-then run `uv run --no-sync python bench/bench.py --wheel "$WHEELS"/*.whl` from
-`h2corn/`, where `WHEELS` is the directory containing the wheel you built and
-installed. The [harness used for these results](https://github.com/Zaczero/pkgs/tree/03bedb7f9a333a8a3b047cd98200b6f9740d7da5/h2corn/bench)
-defines the exact workloads and sampling rules.
+See the [workloads and sampling rules for these results](https://github.com/Zaczero/pkgs/tree/03bedb7f9a333a8a3b047cd98200b6f9740d7da5/h2corn/bench)
+or [run the benchmarks yourself](https://github.com/Zaczero/pkgs/tree/main/h2corn/bench).
 
 ### HTTP workload notes {#workloads-and-limits}
 

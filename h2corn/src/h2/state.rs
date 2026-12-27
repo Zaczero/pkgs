@@ -19,7 +19,7 @@ use crate::error::{H2CornError, unexpected_join_error};
 use crate::h2::deadline::DeadlineQueue;
 use crate::h2::frame::{self, FramePayloadLen, StreamId, WindowIncrement};
 use crate::h2::request::{HeaderBlockTarget, HeaderLimits, PendingHeaderBlock};
-use crate::h2::stream_map::InlineStreamMap;
+use crate::h2::stream_map::{InlineStreamMap, OccupiedStreamEntry};
 use crate::h2::writer::{H2WriterHandle, WriterState};
 use crate::hpack::Decoder;
 use crate::http::body::{RequestBodyFinish, RequestBodyProgress, RequestBodyState};
@@ -339,13 +339,6 @@ impl StreamLifecycle {
     pub(super) const fn request_is_closed(self) -> bool {
         matches!(self, Self::RequestClosed | Self::Closed)
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ClosedStreamDisposition {
-    Keep,
-    Retain,
-    Remove,
 }
 
 /// Per-connection `RST_STREAM` rate accounting (CVE-2023-44487 "rapid reset"
@@ -887,18 +880,6 @@ impl InboundStream {
         (!self.delivery.is_stopped() || tasks.response_pending(stream_id)).then_some(timeout)
     }
 
-    fn closed_disposition(&self, was_closed: bool) -> ClosedStreamDisposition {
-        if self.state != StreamLifecycle::Closed {
-            ClosedStreamDisposition::Keep
-        } else if !self.delivery.has_backlog() {
-            ClosedStreamDisposition::Remove
-        } else if was_closed {
-            ClosedStreamDisposition::Keep
-        } else {
-            ClosedStreamDisposition::Retain
-        }
-    }
-
     pub(super) fn new(
         input: Option<mpsc::Sender<StreamInput>>,
         ingress: Ingress,
@@ -935,7 +916,7 @@ impl InboundStream {
         }
     }
 
-    pub(super) fn mark_request_closed(&mut self) -> bool {
+    fn mark_request_closed(&mut self) -> bool {
         self.state = match self.state {
             StreamLifecycle::Open => StreamLifecycle::RequestClosed,
             StreamLifecycle::ResponseClosed => StreamLifecycle::Closed,
@@ -963,6 +944,25 @@ impl InboundStream {
         self.mark_request_closed();
         self.delivery.push(StreamInput::EndStream);
         RequestInputClose::Closed
+    }
+}
+
+/// A fully closed stream stays in the map only to deliver queued input.
+fn reconcile_closed_stream(
+    entry: OccupiedStreamEntry<'_, InboundStream>,
+    was_closed: bool,
+    retained_closed_streams: &mut usize,
+) {
+    let stream = entry.get();
+    if stream.state != StreamLifecycle::Closed {
+        return;
+    }
+    if !stream.delivery.has_backlog() {
+        entry.remove();
+    } else if !was_closed {
+        *retained_closed_streams = retained_closed_streams
+            .checked_add(1)
+            .expect("retained stream is present in the map");
     }
 }
 
@@ -1120,18 +1120,7 @@ impl<R, W> H2ConnectionState<R, W> {
                     );
                 }
             }
-            match entry.get().closed_disposition(was_closed) {
-                ClosedStreamDisposition::Keep => {},
-                ClosedStreamDisposition::Retain => {
-                    self.retained_closed_streams = self
-                        .retained_closed_streams
-                        .checked_add(1)
-                        .expect("retained stream is present in the map");
-                },
-                ClosedStreamDisposition::Remove => {
-                    entry.remove();
-                },
-            }
+            reconcile_closed_stream(entry, was_closed, &mut self.retained_closed_streams);
         }
     }
 
@@ -1139,21 +1128,11 @@ impl<R, W> H2ConnectionState<R, W> {
         &mut self,
         stream_id: StreamId,
     ) -> Option<RequestInputClose> {
+        self.writer.finish_input(stream_id);
         let result = if let Some(mut entry) = self.streams.occupied(stream_id) {
             let was_closed = entry.get().state == StreamLifecycle::Closed;
             let close = entry.get_mut().finish_request_input();
-            match entry.get().closed_disposition(was_closed) {
-                ClosedStreamDisposition::Keep => {},
-                ClosedStreamDisposition::Retain => {
-                    self.retained_closed_streams = self
-                        .retained_closed_streams
-                        .checked_add(1)
-                        .expect("retained stream is present in the map");
-                },
-                ClosedStreamDisposition::Remove => {
-                    entry.remove();
-                },
-            }
+            reconcile_closed_stream(entry, was_closed, &mut self.retained_closed_streams);
             Some(close)
         } else {
             None
@@ -1166,6 +1145,7 @@ impl<R, W> H2ConnectionState<R, W> {
     pub(super) fn remove_stream(&mut self, stream_id: StreamId) -> Option<InboundStream> {
         self.request_deadlines
             .cancel(RequestInputDeadlineKey::body(stream_id));
+        self.writer.finish_input(stream_id);
         let stream = self.streams.remove(stream_id)?;
         if stream.state == StreamLifecycle::Closed {
             self.retained_closed_streams = self
@@ -1203,7 +1183,7 @@ impl RequestInputDeadlineKey {
     const BODY_TAG: u32 = 1 << 31;
 
     pub(super) const fn headers(stream_id: StreamId) -> Self {
-        Self(NonZeroU32::new(stream_id.get()).expect("a stream identifier is nonzero"))
+        Self(stream_id.into_nonzero())
     }
 
     pub(super) const fn body(stream_id: StreamId) -> Self {
@@ -1268,12 +1248,12 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
 
     use super::{
-        ClosedStreamDisposition, ConnectionDrainState, INPUT_CHUNK_MAX_BYTES,
-        INPUT_COPY_MAX_FRAGMENT_BYTES, InboundStream, Ingress, InputDelivery, ReceiveWindowState,
-        RequestInputClose, RequestInputDeadline, RequestInputDeadlineKey, RequestTaskCancellation,
-        RequestTasks,
+        ConnectionDrainState, INPUT_CHUNK_MAX_BYTES, INPUT_COPY_MAX_FRAGMENT_BYTES, InboundStream,
+        Ingress, InputDelivery, ReceiveWindowState, RequestInputClose, RequestInputDeadline,
+        RequestInputDeadlineKey, RequestTaskCancellation, RequestTasks, reconcile_closed_stream,
     };
     use crate::h2::frame::{STREAM_ID_MASK, StreamId, WindowIncrement};
+    use crate::h2::stream_map::InlineStreamMap;
     use crate::http::policy::ResolvedRequestPolicy;
     use crate::runtime::{H2InputCreditQueue, StreamInput};
 
@@ -1579,28 +1559,52 @@ mod tests {
             (stream, rx)
         }
 
-        let (mut response_first, _rx) = backlogged_stream();
-        assert!(!response_first.mark_response_closed());
-        let was_closed = response_first.state == super::StreamLifecycle::Closed;
-        response_first.finish_request_input();
-        assert_eq!(
-            response_first.closed_disposition(was_closed),
-            ClosedStreamDisposition::Retain,
-        );
+        let id = StreamId::new(1).expect("nonzero stream id");
+        for response_first in [true, false] {
+            let (stream, _rx) = backlogged_stream();
+            let mut streams = InlineStreamMap::new();
+            assert!(streams.insert(id, stream).is_none());
+            let mut retained = 0;
 
-        let (mut request_first, _rx) = backlogged_stream();
-        request_first.finish_request_input();
-        let was_closed = request_first.state == super::StreamLifecycle::Closed;
-        request_first.mark_response_closed();
-        assert_eq!(
-            request_first.closed_disposition(was_closed),
-            ClosedStreamDisposition::Retain,
-        );
-        assert_eq!(
-            request_first.closed_disposition(true),
-            ClosedStreamDisposition::Keep,
-            "an already-retained closed stream is never counted twice",
-        );
+            let mut entry = streams.occupied(id).expect("open stream");
+            if response_first {
+                entry.get_mut().mark_response_closed();
+            } else {
+                entry.get_mut().finish_request_input();
+            }
+            reconcile_closed_stream(entry, false, &mut retained);
+            assert_eq!(retained, 0);
+
+            let mut entry = streams.occupied(id).expect("half-closed stream");
+            if response_first {
+                entry.get_mut().finish_request_input();
+            } else {
+                entry.get_mut().mark_response_closed();
+            }
+            reconcile_closed_stream(entry, false, &mut retained);
+            assert_eq!(retained, 1);
+
+            let entry = streams.occupied(id).expect("retained closed stream");
+            reconcile_closed_stream(entry, true, &mut retained);
+            assert_eq!(retained, 1, "a retained stream is not counted twice");
+            assert!(streams.contains_key(id));
+        }
+    }
+
+    #[test]
+    fn closed_stream_without_backlog_is_removed_without_retention() {
+        let id = StreamId::new(1).expect("nonzero stream id");
+        let stream = InboundStream::new(None, Ingress::WebSocket, true, 0xFFFF);
+        let mut streams = InlineStreamMap::new();
+        assert!(streams.insert(id, stream).is_none());
+        let mut retained = 0;
+        let mut entry = streams.occupied(id).expect("request-closed stream");
+        assert!(entry.get_mut().mark_response_closed());
+
+        reconcile_closed_stream(entry, false, &mut retained);
+
+        assert_eq!(retained, 0);
+        assert!(!streams.contains_key(id));
     }
 
     /// Regression: the terminal `EndStream` must queue behind backlogged

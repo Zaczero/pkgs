@@ -9,16 +9,17 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyList, PyMappingProxy, PyString};
 use pyo3_extra::{cached_bytes, cached_string, dict};
 
+use crate::app_call::DisableCancellation;
 use crate::ascii;
-use crate::bridge::{PyWebSocketReceive, PyWebSocketSend};
-use crate::config::{ForwardedFields, ServerConfig};
-use crate::http::header_meta::{ProxyHeaderSlots, proxy_header_kind};
+use crate::bridge::{PyHttpReceive, PyHttpSend, PyWebSocketReceive, PyWebSocketSend};
+use crate::config::ServerConfig;
+use crate::http::header_meta::proxy_header_kind;
 pub(crate) use crate::http::scope::forwarded::{
-    ResolvedScopeView, ScopeHost, default_scope_view, forwarded_client, resolve_scope_view_for_asgi,
+    ResolvedScopeView, ScopeHost, default_client, default_server, forwarded_client,
+    resolve_scope_view_for_asgi,
 };
 use crate::http::types::{
     BytesStr, HttpVersion, KnownRequestHeaderName, RequestHeaderNameRef, RequestHeaderRef,
-    RequestHeaders,
 };
 use crate::runtime::RequestContext;
 
@@ -67,18 +68,64 @@ fn decode_path<'a>(raw_path: &'a str, prefix: &str) -> Cow<'a, str> {
         return Cow::Borrowed(raw_path);
     };
     out.extend_from_slice(uncopied);
-    match String::from_utf8(out) {
-        Ok(decoded) => Cow::Owned(decoded),
-        Err(err) => Cow::Owned(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+    Cow::Owned(String::from_utf8_lossy_owned(out))
+}
+
+pub(super) struct ScopePath<'a> {
+    pub raw: &'a str,
+    pub query: &'a str,
+    pub decoded: Cow<'a, str>,
+}
+
+/// Native request facts shared by direct lookup and ASGI. Only build Python
+/// objects if dispatch actually selects a full scope.
+pub(crate) struct ScopeRequest<'a> {
+    pub(super) ctx: &'a RequestContext,
+    pub(super) view: ResolvedScopeView<'a>,
+    pub(super) path: ScopePath<'a>,
+    pub(super) filter_headers: bool,
+}
+
+impl<'a> ScopeRequest<'a> {
+    pub(crate) fn resolve(ctx: &'a RequestContext) -> Self {
+        let request = &ctx.request;
+        let config = &ctx.connection.config;
+        let view = resolve_scope_view_for_asgi(request, config, &ctx.connection.info);
+        let target = request.path_and_query().map_or("", BytesStr::as_str);
+        let (raw, query) = target.split_once('?').unwrap_or((target, ""));
+        let path = ScopePath {
+            raw,
+            query,
+            decoded: decode_path(raw, view.stripped_prefix()),
+        };
+        Self {
+            ctx,
+            view,
+            path,
+            filter_headers: config.proxy.trust_headers,
+        }
+    }
+
+    pub(crate) fn build_http<'py>(
+        self,
+        py: Python<'py>,
+        state: Option<Bound<'py, PyDict>>,
+        disable: DisableCancellation,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let extensions = http_scope_extensions(py, self.ctx, disable)?;
+        build_base_scope::<true>(py, self, extensions, &[], state)
     }
 }
 
-pub(crate) fn build_http_scope<'py>(
-    py: Python<'py>,
-    ctx: &RequestContext,
-    state: Option<Bound<'py, PyDict>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    build_base_scope::<true>(py, ctx, http_scope_extensions(py, ctx)?, &[], state)
+/// Proxies can report either the handshake scheme or the WebSocket scheme.
+pub(super) fn scope_scheme<const IS_HTTP: bool>(scheme: &str) -> &str {
+    match (IS_HTTP, scheme) {
+        (true, "ws") => "http",
+        (true, "wss") => "https",
+        (true, scheme) => scheme,
+        (false, "https" | "wss") => "wss",
+        (false, _) => "ws",
+    }
 }
 
 pub(crate) fn build_websocket_scope<'py>(
@@ -89,7 +136,7 @@ pub(crate) fn build_websocket_scope<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     build_base_scope::<false>(
         py,
-        ctx,
+        ScopeRequest::resolve(ctx),
         websocket_scope_extensions(py, ctx)?,
         requested_subprotocols,
         state,
@@ -98,31 +145,23 @@ pub(crate) fn build_websocket_scope<'py>(
 
 fn build_base_scope<'py, const IS_HTTP: bool>(
     py: Python<'py>,
-    ctx: &RequestContext,
+    scope: ScopeRequest<'_>,
     extensions: Bound<'py, PyDict>,
     websocket_subprotocols: &[BytesStr],
     state: Option<Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let headers = scope.headers_to_python(py)?;
+    let ScopeRequest {
+        ctx, view, path, ..
+    } = scope;
     let request = &ctx.request;
+    let resolved_scheme = scope_scheme::<IS_HTTP>(&view.scheme);
     let ResolvedScopeView {
-        view,
-        server_overridden,
-        client_overridden,
-        consumed_fields,
-    } = resolve_scope_view_for_asgi(request, &ctx.connection.config, &ctx.connection.info);
-    let path_and_query = request.path_and_query().map_or("", BytesStr::as_str);
-    let (raw_path, query) = path_and_query
-        .split_once('?')
-        .unwrap_or((path_and_query, ""));
-    let path = decode_path(raw_path, view.stripped_prefix());
-    // Proxies can report either the handshake scheme or the WebSocket scheme.
-    let resolved_scheme = match (IS_HTTP, view.scheme.as_ref()) {
-        (true, "ws") => "http",
-        (true, "wss") => "https",
-        (true, scheme) => scheme,
-        (false, "https" | "wss") => "wss",
-        (false, _) => "ws",
-    };
+        root_path,
+        server_override,
+        client_override,
+        ..
+    } = view;
     Ok(dict!(py, {
         "type" => scope_type_to_python::<IS_HTTP>(py),
         "asgi" => asgi_scope_dict(py)?,
@@ -131,25 +170,19 @@ fn build_base_scope<'py, const IS_HTTP: bool>(
             HttpVersion::Http2 => intern!(py, "2"),
         },
         "scheme" => scheme_to_python(py, resolved_scheme),
-        "raw_path" => raw_path_to_python(py, raw_path),
-        "path" => path_to_python(py, path.as_ref()),
-        "query_string" => query_string_to_python(py, query),
+        "raw_path" => raw_path_to_python(py, path.raw),
+        "path" => path_to_python(py, path.decoded.as_ref()),
+        "query_string" => query_string_to_python(py, path.query),
         // Omitted when empty, which the spec allows and every ASGI framework
         // already handles -- Starlette, FastAPI and Django all read it with
         // `scope.get("root_path", "")`. Emitting it anyway measured
         // +0.554% instructions/request (95% CI +0.500..+0.593), so the default
         // is served by not building it.
-        if !view.root_path.is_empty() => {
-            "root_path" => root_path_to_python(py, &ctx.connection.config, view.root_path.as_ref()),
+        if !root_path.is_empty() => {
+            "root_path" => root_path_to_python(py, &ctx.connection.config, root_path.as_ref()),
         },
-        "server" => server_scope_value(py, ctx, view.server, server_overridden)?,
-        "headers" => headers_to_python(
-            py,
-            &request.headers,
-            ctx.connection.config.proxy.trust_headers,
-            consumed_fields,
-            request.header_meta.proxy_headers(),
-        )?,
+        "server" => server_scope_value(py, ctx, server_override)?,
+        "headers" => headers,
         "extensions" => extensions,
         if !IS_HTTP => {
             "subprotocols" => PyList::new(
@@ -160,7 +193,7 @@ fn build_base_scope<'py, const IS_HTTP: bool>(
         if IS_HTTP => {
             "method" => method_to_python(py, &request.method),
         },
-        if let Some(client) = client_scope_value(py, ctx, view.client, client_overridden)? => {
+        if let Some(client) = client_scope_value(py, ctx, client_override)? => {
             "client" => client,
         },
         if let Some(state) = state => {
@@ -169,17 +202,15 @@ fn build_base_scope<'py, const IS_HTTP: bool>(
     }))
 }
 
-/// Cache a template dict once so per-request scopes can shallow-copy it
-/// without rebuilding interned keys/values from scratch.
-fn cached_dict<'py>(
+/// Return a fresh mapping for each scope. The shared template never escapes.
+fn copy_template<'py>(
     py: Python<'py>,
     cell: &'static PyOnceLock<Py<PyDict>>,
     build: impl FnOnce() -> PyResult<Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    Ok(cell
-        .get_or_try_init(py, || -> PyResult<Py<PyDict>> { Ok(build()?.unbind()) })?
+    cell.get_or_try_init(py, || -> PyResult<Py<PyDict>> { Ok(build()?.unbind()) })?
         .bind(py)
-        .clone())
+        .copy()
 }
 
 /// Shared read-only mapping for parameterless ASGI extensions (enforced at
@@ -198,32 +229,53 @@ fn empty_extension_params(py: Python<'_>) -> PyResult<Bound<'_, PyMappingProxy>>
 fn http_scope_extensions<'py>(
     py: Python<'py>,
     ctx: &RequestContext,
+    disable: DisableCancellation,
 ) -> PyResult<Bound<'py, PyDict>> {
-    static BYTE_SPAN: PyOnceLock<Py<PyMappingProxy>> = PyOnceLock::new();
-    // Outer dict is per-request (apps may add namespaced keys); inner param
-    // mappings are shared read-only proxies. Early hints are advertised on
-    // HTTP/2 only (h2corn policy; RFC 8297 permits refraining on HTTP/1.1 for
-    // compatibility); zerocopysend is Unix-only.
-    let empty = empty_extension_params(py)?;
-    let span = BYTE_SPAN.get_or_try_init(py, || -> PyResult<_> {
-        Ok(PyMappingProxy::try_new(py, dict!(py, { "version" => 1 }).as_any())?.unbind())
+    static HTTP1: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
+    static HTTP2: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
+    // Copy only the outer dict. Capabilities that don't depend on a request
+    // use shared immutable parameters. Only HTTP/2 advertises early hints.
+    let h2 = ctx.request.http_version == HttpVersion::Http2;
+    let extensions = copy_template(py, if h2 { &HTTP2 } else { &HTTP1 }, || {
+        let empty = empty_extension_params(py)?;
+        let span = PyMappingProxy::try_new(py, dict!(py, { "version" => 1 }).as_any())?;
+        // Reserve the private request slot too, to avoid resizing every copy.
+        let extensions = dict!(py, {
+            "h2corn.http.bytespan" => span,
+            "h2corn._http.v1" => py.None(),
+            "http.response.pathsend" => &empty,
+            if cfg!(unix) => {
+                "http.response.zerocopysend" => &empty,
+            },
+        });
+        if h2 {
+            extensions.set_item(
+                intern!(py, "http.response.early_hint"),
+                empty_extension_params(py)?,
+            )?;
+        }
+        Ok(extensions)
     })?;
-    Ok(dict!(py, {
-        "h2corn.http.bytespan" => span.bind(py),
-        "http.response.pathsend" => &empty,
-        if cfg!(unix) => {
-            "http.response.zerocopysend" => &empty,
-        },
-        if ctx.request.accepts_trailers() => {
-            "http.response.trailers" => &empty,
-        },
-        if ctx.request.http_version == HttpVersion::Http2 => {
-            "http.response.early_hint" => &empty,
-        },
-        if let Some(tls) = ctx.connection.tls_scope_extension(py)? => {
-            "tls" => tls,
-        },
-    }))
+    extensions.set_item(
+        intern!(py, "h2corn._http.v1"),
+        // Only the weak cancellation handle is request-specific. Middleware
+        // can replace either channel, so expose types, never another callback.
+        dict!(py, {
+            "receive_type" => py.get_type::<PyHttpReceive>(),
+            "send_type" => py.get_type::<PyHttpSend>(),
+            "disable_cancellation" => Py::new(py, disable)?,
+        }),
+    )?;
+    if ctx.request.accepts_trailers() {
+        extensions.set_item(
+            intern!(py, "http.response.trailers"),
+            empty_extension_params(py)?,
+        )?;
+    }
+    if let Some(tls) = ctx.connection.tls_scope_extension(py)? {
+        extensions.set_item(intern!(py, "tls"), tls)?;
+    }
+    Ok(extensions)
 }
 
 fn websocket_scope_extensions<'py>(
@@ -249,48 +301,56 @@ fn websocket_scope_extensions<'py>(
 
 fn asgi_scope_dict(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     static ASGI: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
-    cached_dict(py, &ASGI, || {
+    copy_template(py, &ASGI, || {
         Ok(dict!(py, {
             "version" => "3.0",
             "spec_version" => "2.5",
         }))
-    })?
-    .copy()
+    })
 }
 
-pub(crate) fn headers_to_python<'py>(
-    py: Python<'py>,
-    headers: &RequestHeaders,
-    strip_proxy_headers: bool,
-    consumed_fields: ForwardedFields,
-    proxy_headers: Option<&ProxyHeaderSlots>,
-) -> PyResult<Bound<'py, PyList>> {
-    let known_names = cached_known_header_names(py);
-    let to_python = |header: RequestHeaderRef<'_>| {
-        (
-            header_name_to_python(py, known_names, header.name()),
-            PyBytes::new(py, header.value()),
+impl<'a> ScopeRequest<'a> {
+    /// In proxy-header mode expose only the canonical field actually consumed.
+    pub(super) fn filtered_headers(&self) -> Option<impl Iterator<Item = RequestHeaderRef<'a>>> {
+        if !self.filter_headers {
+            return None;
+        }
+        let request = &self.ctx.request;
+        let proxy_headers = request.header_meta.proxy_headers();
+        let consumed_fields = self.view.consumed_fields;
+        Some(
+            request
+                .headers
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, header)| {
+                    if let Some((kind, canonical)) = proxy_header_kind(header.name())
+                        && (!canonical
+                            || !consumed_fields.contains(kind.field())
+                            || proxy_headers.is_none_or(|slots| kind.index(slots) != Some(index)))
+                    {
+                        return None;
+                    }
+                    Some(header)
+                }),
         )
-    };
-    // The unfiltered iterator has an exact length, so PyO3 can allocate
-    // the Python list at its final size.
-    if !strip_proxy_headers {
-        return PyList::new(py, headers.iter().map(to_python));
     }
 
-    PyList::new(
-        py,
-        headers.iter().enumerate().filter_map(|(index, header)| {
-            if let Some((kind, canonical)) = proxy_header_kind(header.name())
-                && (!canonical
-                    || !consumed_fields.contains(kind.field())
-                    || proxy_headers.is_none_or(|slots| kind.index(slots) != Some(index)))
-            {
-                return None;
-            }
-            Some(to_python(header))
-        }),
-    )
+    fn headers_to_python<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let known_names = cached_known_header_names(py);
+        let to_python = |header: RequestHeaderRef<'_>| {
+            (
+                header_name_to_python(py, known_names, header.name()),
+                PyBytes::new(py, header.value()),
+            )
+        };
+        // The unfiltered iterator has an exact length, so PyO3 can allocate
+        // the Python list at its final size.
+        if let Some(headers) = self.filtered_headers() {
+            return PyList::new(py, headers.map(to_python));
+        }
+        PyList::new(py, self.ctx.request.headers.iter().map(to_python))
+    }
 }
 
 /// The configured root path is the same string on every request under a
@@ -362,10 +422,9 @@ fn scheme_to_python<'py>(py: Python<'py>, scheme: &str) -> Bound<'py, PyString> 
 fn server_scope_value<'py>(
     py: Python<'py>,
     ctx: &RequestContext,
-    server: (ScopeHost<'_>, Option<u16>),
-    overridden: bool,
+    server: Option<(ScopeHost<'_>, Option<u16>)>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    if overridden {
+    if let Some(server) = server {
         server
             .0
             .with_text(|host| Ok((host, server.1).into_pyobject(py)?.into_any()))
@@ -378,10 +437,8 @@ fn client_scope_value<'py>(
     py: Python<'py>,
     ctx: &RequestContext,
     client: Option<(ScopeHost<'_>, u16)>,
-    overridden: bool,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    if overridden {
-        let (host, port) = client.expect("a changed client endpoint must exist");
+    if let Some((host, port)) = client {
         host.with_text(|host| Ok(Some((host, port).into_pyobject(py)?.into_any())))
     } else {
         Ok(ctx.connection.default_client_scope_value(py))
@@ -418,21 +475,18 @@ mod tests {
     };
     use pyo3::{PyResult, Python};
 
-    use super::{build_http_scope, build_websocket_scope, decode_path};
+    use super::{ScopeRequest, build_websocket_scope, decode_path};
     use crate::config::ServerConfig;
     use crate::http::header_meta::RequestHeaderMeta;
     use crate::http::types::{
         BytesStr, H1RequestHeaders, HttpVersion, KnownRequestHeaderName, RequestHead,
         RequestHeaders, RequestTarget,
     };
-    use crate::runtime::{ConnectionContext, RequestContext, test_fixtures};
+    use crate::runtime::test_fixtures::connection_context;
+    use crate::runtime::{RequestContext, test_fixtures};
 
     fn init_python() {
         Python::initialize();
-    }
-
-    fn test_connection(py: Python<'_>) -> ConnectionContext {
-        test_fixtures::connection_context(py)
     }
 
     fn test_request() -> RequestHead {
@@ -461,11 +515,19 @@ mod tests {
 
             let scope_one = {
                 let request = RequestContext::new(Arc::clone(&connection), test_request());
-                build_http_scope(py, &request, None)?
+                ScopeRequest::resolve(&request).build_http(
+                    py,
+                    None,
+                    crate::app_call::DisableCancellation(std::sync::Weak::new()),
+                )?
             };
             let scope_two = {
                 let request = RequestContext::new(Arc::clone(&connection), test_request());
-                build_http_scope(py, &request, None)?
+                ScopeRequest::resolve(&request).build_http(
+                    py,
+                    None,
+                    crate::app_call::DisableCancellation(std::sync::Weak::new()),
+                )?
             };
             drop(connection);
 
@@ -515,11 +577,19 @@ mod tests {
     fn http_scope_omits_empty_root_path_and_reuses_default_endpoint_objects() {
         init_python();
         Python::attach(|py| -> PyResult<()> {
-            let request_one = RequestContext::new(test_connection(py), test_request());
-            let scope_one = build_http_scope(py, &request_one, None)?;
+            let request_one = RequestContext::new(connection_context(py), test_request());
+            let scope_one = ScopeRequest::resolve(&request_one).build_http(
+                py,
+                None,
+                crate::app_call::DisableCancellation(std::sync::Weak::new()),
+            )?;
             let request_two =
                 RequestContext::new(Arc::clone(&request_one.connection), test_request());
-            let scope_two = build_http_scope(py, &request_two, None)?;
+            let scope_two = ScopeRequest::resolve(&request_two).build_http(
+                py,
+                None,
+                crate::app_call::DisableCancellation(std::sync::Weak::new()),
+            )?;
             drop(request_one);
             drop(request_two);
 
@@ -564,8 +634,12 @@ mod tests {
                 headers: RequestHeaders::from_h1(headers),
                 header_meta: RequestHeaderMeta::default(),
             };
-            let request = RequestContext::new(test_connection(py), request);
-            let scope = build_http_scope(py, &request, None)?;
+            let request = RequestContext::new(connection_context(py), request);
+            let scope = ScopeRequest::resolve(&request).build_http(
+                py,
+                None,
+                crate::app_call::DisableCancellation(std::sync::Weak::new()),
+            )?;
             drop(request);
             let headers = scope
                 .get_item("headers")?
@@ -580,14 +654,22 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
-    fn http_scope_shares_asgi_metadata_and_isolates_extensions() {
+    fn http_scope_isolates_mappings_and_shares_immutable_parameters() {
         init_python();
         Python::attach(|py| -> PyResult<()> {
-            let request_one = RequestContext::new(test_connection(py), test_request());
+            let request_one = RequestContext::new(connection_context(py), test_request());
             let request_two =
                 RequestContext::new(Arc::clone(&request_one.connection), test_request());
-            let scope_one = build_http_scope(py, &request_one, None)?;
-            let scope_two = build_http_scope(py, &request_two, None)?;
+            let scope_one = ScopeRequest::resolve(&request_one).build_http(
+                py,
+                None,
+                crate::app_call::DisableCancellation(std::sync::Weak::new()),
+            )?;
+            let scope_two = ScopeRequest::resolve(&request_two).build_http(
+                py,
+                None,
+                crate::app_call::DisableCancellation(std::sync::Weak::new()),
+            )?;
             drop(request_one);
             drop(request_two);
 
@@ -645,7 +727,7 @@ mod tests {
     fn websocket_scope_extension_dicts_are_isolated_per_request() {
         init_python();
         Python::attach(|py| -> PyResult<()> {
-            let request_one = RequestContext::new(test_connection(py), test_request());
+            let request_one = RequestContext::new(connection_context(py), test_request());
             let request_two =
                 RequestContext::new(Arc::clone(&request_one.connection), test_request());
             let scope_one = build_websocket_scope(py, &request_one, &[], None)?;
@@ -691,7 +773,7 @@ mod tests {
             {
                 let mut request = test_request();
                 request.http_version = http_version;
-                let request = RequestContext::new(test_connection(py), request);
+                let request = RequestContext::new(connection_context(py), request);
                 let scope = build_websocket_scope(py, &request, &[], None)?;
                 drop(request);
 
@@ -717,18 +799,15 @@ mod tests {
 
     #[test]
     fn decode_path_keeps_borrowed_input_without_valid_percent_escapes() {
-        assert_eq!(decode_path("/demo%zz", ""), Cow::Borrowed("/demo%zz"));
-        assert_eq!(decode_path("/demo%", ""), Cow::Borrowed("/demo%"));
+        assert!(matches!(
+            decode_path("/demo%zz", ""),
+            Cow::Borrowed("/demo%zz")
+        ));
+        assert!(matches!(decode_path("/demo%", ""), Cow::Borrowed("/demo%")));
         assert_eq!(decode_path("*", "/api"), Cow::Borrowed("*"));
         assert_eq!(decode_path("/%2F", "/a%20b"), "/a%20b//");
-        assert_eq!(
-            decode_path("/demo%2Fok", ""),
-            Cow::<'_, str>::Owned("/demo/ok".to_owned())
-        );
+        assert!(matches!(decode_path("/demo%2Fok", ""), Cow::Owned(s) if s == "/demo/ok"));
         // Valid percent-decoding must survive an unrelated invalid UTF-8 escape.
-        assert_eq!(
-            decode_path("/a%20b/%FF", ""),
-            Cow::<'_, str>::Owned("/a b/\u{FFFD}".to_owned())
-        );
+        assert!(matches!(decode_path("/a%20b/%FF", ""), Cow::Owned(s) if s == "/a b/\u{FFFD}"));
     }
 }

@@ -102,12 +102,12 @@ where
     }
 
     #[cfg(test)]
-    pub(super) const fn storage_len(&self) -> usize {
+    const fn storage_len(&self) -> usize {
         self.entries.len()
     }
 
     #[cfg(test)]
-    pub(super) const fn set_next_generation(&mut self, generation: u32) {
+    const fn set_next_generation(&mut self, generation: u32) {
         self.next_generation = generation;
     }
 }
@@ -119,6 +119,7 @@ mod tests {
     use tokio::time::Instant;
 
     use super::DeadlineQueue;
+    use crate::async_util::instant_without_one_second_of_headroom;
 
     #[test]
     fn update_cancel_and_expiry_never_return_stale_entries() {
@@ -181,21 +182,6 @@ mod tests {
             assert_eq!(deadlines.pop_expired(now), Some((key, now)));
         }
         assert_eq!(deadlines.next(), None);
-    }
-
-    fn instant_without_one_second_of_headroom(base: Instant) -> Instant {
-        let mut fits = 0_u64;
-        let mut overflows = u64::MAX;
-        while fits.abs_diff(overflows) > 1 {
-            let candidate = fits.midpoint(overflows);
-            if base.checked_add(Duration::from_secs(candidate)).is_some() {
-                fits = candidate;
-            } else {
-                overflows = candidate;
-            }
-        }
-        base.checked_add(Duration::from_secs(fits))
-            .expect("last whole-second instant fits")
     }
 
     #[test]

@@ -19,7 +19,9 @@ use crate::error::{ErrorExt as _, FailureDomain, H2CornError, WebSocketError};
 use crate::http::types::BytesStr;
 use crate::runtime::ShutdownState;
 use crate::websocket::app::RunningWebSocketApp;
-use crate::websocket::codec::{DecodedFrame, DecodedPeerClose, WebSocketCodec, encode_frame_into};
+use crate::websocket::codec::{
+    DecodedFrame, DecodedPeerClose, WebSocketCodec, encode_control_frame_into,
+};
 use crate::websocket::deflate::{
     PerMessageDeflateDisabled, PerMessageDeflateEnabled, PerMessageDeflateMode,
 };
@@ -482,26 +484,17 @@ where
         self.tx_bytes = self.tx_bytes.saturating_add(payload.len() as u64);
         let (payload, compressed) =
             compressed.map_or((payload, false), |compressed| (compressed.into(), true));
-        send_segmented_frame(
-            self.transport,
-            opcode.frame_opcode(),
-            payload,
-            FrameFlushMode::Buffered,
-            compressed,
-        )
-        .await?;
+        self.transport
+            .send_frame(
+                EncodedWebSocketFrame::segmented(opcode, payload, compressed),
+                FrameFlushMode::Buffered,
+            )
+            .await?;
         Ok(ControlFlow::Continue(()))
     }
 
     async fn send_ping_and_arm_timeout(&mut self) -> Result<(), H2CornError> {
-        send_encoded_frame(
-            self.transport,
-            crate::websocket::FrameOpcode::Ping,
-            &[],
-            FrameFlushMode::Immediate,
-            false,
-        )
-        .await?;
+        send_control_frame(self.transport, crate::websocket::FrameOpcode::Ping, &[]).await?;
         if let Some(ping) = &mut self.ping {
             ping.on_ping_sent(TokioInstant::now());
         }
@@ -608,12 +601,10 @@ where
                 Ok(ControlFlow::Continue(()))
             },
             DecodedFrame::Ping(payload) => {
-                send_encoded_frame(
+                send_control_frame(
                     self.transport,
                     crate::websocket::FrameOpcode::Pong,
                     payload.as_ref(),
-                    FrameFlushMode::Immediate,
-                    false,
                 )
                 .await?;
                 Ok(ControlFlow::Continue(()))
@@ -692,40 +683,23 @@ fn parse_accepted_outbound_event(
     }
 }
 
-async fn send_encoded_frame<T>(
+async fn send_control_frame<T>(
     transport: &mut T,
     opcode: crate::websocket::FrameOpcode,
     payload: &[u8],
-    flush: FrameFlushMode,
-    compressed: bool,
 ) -> Result<(), H2CornError>
 where
     T: AcceptedWebSocketTransport,
 {
     let frame = {
         let frame_buf = transport.frame_buf();
-        encode_frame_into(opcode, payload, compressed, frame_buf);
+        encode_control_frame_into(opcode, payload, frame_buf);
         frame_buf.split().freeze()
     };
     transport
-        .send_frame(EncodedWebSocketFrame::Contiguous(frame), flush)
-        .await
-}
-
-async fn send_segmented_frame<T>(
-    transport: &mut T,
-    opcode: crate::websocket::FrameOpcode,
-    payload: PayloadBytes,
-    flush: FrameFlushMode,
-    compressed: bool,
-) -> Result<(), H2CornError>
-where
-    T: AcceptedWebSocketTransport,
-{
-    transport
         .send_frame(
-            EncodedWebSocketFrame::segmented(opcode, payload, compressed),
-            flush,
+            EncodedWebSocketFrame::Contiguous(frame),
+            FrameFlushMode::Immediate,
         )
         .await
 }
@@ -756,14 +730,8 @@ pub(super) async fn complete_close_handshake<T: AcceptedWebSocketTransport>(
             };
             match frame {
                 Ok(Some(DecodedFrame::Ping(payload))) => {
-                    send_encoded_frame(
-                        transport,
-                        crate::websocket::FrameOpcode::Pong,
-                        &payload,
-                        FrameFlushMode::Immediate,
-                        false,
-                    )
-                    .await?;
+                    send_control_frame(transport, crate::websocket::FrameOpcode::Pong, &payload)
+                        .await?;
                     added = 0;
                 },
                 Ok(None) if budget.remaining != 0 => {
@@ -834,22 +802,8 @@ mod tests {
     use tokio::time::Instant;
 
     use super::{PingPhase, PingState};
+    use crate::async_util::instant_without_one_second_of_headroom;
     use crate::config::WebSocketKeepAlive;
-
-    fn instant_without_one_second_of_headroom(base: Instant) -> Instant {
-        let mut fits = 0_u64;
-        let mut overflows = u64::MAX;
-        while fits.abs_diff(overflows) > 1 {
-            let candidate = fits.midpoint(overflows);
-            if base.checked_add(Duration::from_secs(candidate)).is_some() {
-                fits = candidate;
-            } else {
-                overflows = candidate;
-            }
-        }
-        base.checked_add(Duration::from_secs(fits))
-            .expect("last whole-second instant fits")
-    }
 
     #[test]
     fn finite_ping_timeout_and_pong_rearm_keep_their_deadlines() {

@@ -40,7 +40,9 @@ std::cfg_select! {
 }
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::{Buf as _, BytesMut};
 use pyo3::prelude::*;
@@ -62,7 +64,7 @@ use tokio_rustls::server::TlsStream;
 use crate::async_util::{CloseBudget, linger_close, with_optional_timeout};
 use crate::config::{BindTarget, ServerConfig};
 use crate::error::{
-    ErrorKind, FailureDomain, H2CornError, H2Error, ProxyError, unexpected_join_error,
+    ErrorKind, FailureDomain, H2CornError, H2Error, Http1Error, ProxyError, unexpected_join_error,
 };
 use crate::h2::frame::{self, BufferedConnectionReader, ErrorCode};
 use crate::proxy_protocol::{
@@ -95,7 +97,28 @@ std::cfg_select! {
         type QuiesceReceiver = QuiesceFd;
     },
 }
-type TlsWriteHalf = WriteHalf<TlsStream<PrefixedIo>>;
+struct TlsWriteHalf {
+    // The write half keeps the unsplit TLS transport alive.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fd: std::os::fd::RawFd,
+    writer: WriteHalf<TlsStream<PrefixedIo>>,
+    progress: Arc<AtomicBool>,
+}
+impl AsyncWrite for TlsWriteHalf {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.writer).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.writer).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.writer).poll_shutdown(cx)
+    }
+}
 type TlsReadHalf = ReadHalf<TlsStream<PrefixedIo>>;
 type NegotiatedTlsConnection = (
     Option<ProxyInfo>,
@@ -108,6 +131,7 @@ type NegotiatedTlsConnection = (
 struct PrefixedIo {
     stream: TcpStream,
     prefix: Option<BytesMut>,
+    progress: Arc<AtomicBool>,
 }
 
 struct ConnectionArgs {
@@ -121,7 +145,11 @@ struct ConnectionArgs {
 impl PrefixedIo {
     fn new(stream: TcpStream, prefix: BytesMut) -> Self {
         let prefix = (!prefix.is_empty()).then_some(prefix);
-        Self { stream, prefix }
+        Self {
+            stream,
+            prefix,
+            progress: Arc::default(),
+        }
     }
 }
 
@@ -150,7 +178,11 @@ impl AsyncWrite for PrefixedIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        if matches!(result,Poll::Ready(Ok(n)) if n>0) {
+            self.progress.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     fn poll_write_vectored(
@@ -158,7 +190,11 @@ impl AsyncWrite for PrefixedIo {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+        let result = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        if matches!(result,Poll::Ready(Ok(n)) if n>0) {
+            self.progress.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -175,6 +211,13 @@ impl AsyncWrite for PrefixedIo {
 }
 
 impl WriteTarget for TlsWriteHalf {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn socket_fd(&self) -> Option<std::os::fd::RawFd> {
+        Some(self.fd)
+    }
+    fn socket_progress(&mut self) -> Option<bool> {
+        Some(self.progress.swap(false, Ordering::Relaxed))
+    }
     const SUPPORTS_SENDFILE: bool = false;
 }
 
@@ -392,14 +435,22 @@ pub(crate) fn dup_raw_fd_cloexec(raw: i32) -> io::Result<OwnedFd> {
     }
 }
 
+/// Stop accepting on a Python shutdown request or a secondary lifespan
+/// failure. Only an embedded server with zero grace needs the loop to
+/// signal an overrun at the cancellation boundary.
+pub(crate) struct Shutdown<'a> {
+    pub trigger: Py<PyAny>,
+    pub failure: &'a Notify,
+    pub overrun: Option<&'a Arc<Notify>>,
+}
+
 pub(crate) async fn serve_from_fds(
     app: AppRuntimeHandle,
     fds: Box<[ListenerFd]>,
     config: Arc<ServerConfig>,
-    shutdown_trigger: Py<PyAny>,
+    shutdown: Shutdown<'_>,
     ready_trigger: Option<Py<PyAny>>,
     quiesce_fd: Option<QuiesceFd>,
-    failure: &Notify,
 ) -> Result<(), H2CornError> {
     let listeners = adopt_listeners(&config.binds, fds, config.tls.is_some())?;
     let quiesce = std::cfg_select! {
@@ -422,7 +473,7 @@ pub(crate) async fn serve_from_fds(
         })
         .await?;
     }
-    serve_listeners(listeners, app, config, shutdown_trigger, quiesce, failure).await
+    serve_listeners(listeners, app, config, shutdown, quiesce).await
 }
 
 #[cfg(unix)]
@@ -468,15 +519,25 @@ pub(crate) fn report_failure(
     subject: &str,
     result: Result<(), H2CornError>,
 ) {
-    let Err(error) = result else {
+    if let Err(mut error) = result {
+        report_error(format, subject, &mut error);
+    }
+}
+
+pub(crate) fn report_error(
+    format: crate::config::LogFormat,
+    subject: &str,
+    error: &mut H2CornError,
+) {
+    if !error.claim_report() {
         return;
-    };
+    }
     match error.failure_domain() {
         FailureDomain::PeerProtocol | FailureDomain::TransportIo => {},
         FailureDomain::AppContract
         | FailureDomain::InternalInvariant
         | FailureDomain::Configuration => {
-            let detail = format_failure(&error);
+            let detail = format_failure(error);
             log::Event::Failed.emit(format, format_args!("{subject} failed: {detail}"), |f| {
                 f.str("subject", subject);
                 f.str("detail", &detail);
@@ -491,7 +552,11 @@ fn format_failure(error: &H2CornError) -> String {
     };
     Python::attach(|py| {
         py.import("traceback")
-            .and_then(|module| module.call_method1("format_exception", (error.value(py),)))
+            .and_then(|module| {
+                // `value` lacks the traceback before Python 3.12; `into_value` attaches it.
+                let exception = error.clone_ref(py).into_value(py);
+                module.call_method1("format_exception", (exception,))
+            })
             .and_then(|lines| lines.extract::<Vec<String>>())
             .map_or_else(|_| error.to_string(), |lines| lines.concat())
     })
@@ -509,6 +574,10 @@ pub(crate) fn report_request_failure(
     result: Result<(), H2CornError>,
 ) {
     report_failure(format, "request", result);
+}
+
+pub(crate) fn report_request_error(format: crate::config::LogFormat, error: &mut H2CornError) {
+    report_error(format, "request", error);
 }
 
 fn report_connection_join(
@@ -646,20 +715,71 @@ async fn accept_one(
     .await
 }
 
+/// Take immediately available connections before the last close discards
+/// the accept queue. A Tokio readiness event can still be in transit, so
+/// check the nonblocking socket itself. Never wait for new arrivals.
+fn finish_accepting(
+    listener: ListenerSource,
+    attempts: usize,
+    deadline: tokio::time::Instant,
+    mut serve: impl FnMut(AcceptedConnection),
+) -> io::Result<()> {
+    let mut drain = |accept: &mut dyn FnMut() -> io::Result<AcceptedConnection>| {
+        for _ in 0..attempts {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            match accept() {
+                Ok(connection) => serve(connection),
+                Err(err) if err.kind() == io::ErrorKind::ConnectionAborted => {},
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    };
+    match listener {
+        ListenerSource::Tcp(listener) => {
+            let listener = listener.into_std()?;
+            drain(&mut || {
+                let (stream, peer) = listener.accept()?;
+                stream.set_nonblocking(true)?;
+                Ok(AcceptedConnection::Tcp(TcpStream::from_std(stream)?, peer))
+            })
+        },
+        #[cfg(unix)]
+        ListenerSource::Unix { listener, path } => {
+            let listener = listener.into_std()?;
+            drain(&mut || {
+                let (stream, _) = listener.accept()?;
+                stream.set_nonblocking(true)?;
+                Ok(AcceptedConnection::Unix {
+                    stream: UnixStream::from_std(stream)?,
+                    path: path.clone(),
+                })
+            })
+        },
+    }
+}
+
 async fn serve_listeners(
     listeners: Box<[ListenerSource]>,
     app: AppRuntimeHandle,
     config: Arc<ServerConfig>,
-    shutdown_trigger: Py<PyAny>,
+    shutdown: Shutdown<'_>,
     quiesce: Option<QuiesceReceiver>,
-    failure: &Notify,
 ) -> Result<(), H2CornError> {
     let mut accept_start = 0;
+    let Shutdown {
+        trigger,
+        failure,
+        overrun,
+    } = shutdown;
     let shutdown = async {
         tokio::select! {
             biased;
-            () = failure.notified() => ShutdownKind::Stop,
-            kind = shutdown_future(shutdown_trigger, app.main_shard()) => kind,
+            () = failure.notified() => None,
+            kind = shutdown_future(trigger, app.main_shard()) => Some(kind),
         }
     };
     tokio::pin!(shutdown);
@@ -670,7 +790,7 @@ async fn serve_listeners(
     let shutdown_kind = loop {
         let accepted = tokio::select! {
             biased;
-            kind = &mut quiesce => break kind,
+            kind = &mut quiesce => break Some(kind),
             kind = &mut shutdown => break kind,
             () = join_connection_task(&mut tasks, config.log_format), if !tasks.is_empty() => {
                 continue;
@@ -682,6 +802,8 @@ async fn serve_listeners(
             Ok(accepted) => accepted,
             Err(err) => {
                 // No new request may enter the settlement set during teardown.
+                drop(listeners);
+                app.end_request_grace(None);
                 abort_connections(&mut tasks, config.log_format).await;
                 return Err(err.into());
             },
@@ -700,10 +822,48 @@ async fn serve_listeners(
     // this worker can still fail while it continues serving.
     let deadline = tokio::time::sleep(config.timeout_graceful_shutdown);
     tokio::pin!(deadline);
-    let _shutdown_result = shutdown_tx.send(ShutdownState::Graceful(shutdown_kind));
+    // Drop every listener before broadcasting drain. On replacement the
+    // successor owns the same queue, as does the caller of an fd:// bind.
+    for (listener, bind) in listeners.into_vec().into_iter().zip(&config.binds) {
+        if shutdown_kind == Some(ShutdownKind::Stop) && !matches!(bind, BindTarget::Fd) {
+            let slots = config
+                .limit_connections
+                .map_or(usize::MAX, |limit| limit.get().saturating_sub(tasks.len()));
+            // Linux can queue backlog + 1. Never chase a refilling queue
+            // past one full backlog, the connection limit or the deadline.
+            let result = finish_accepting(
+                listener,
+                slots.min(config.backlog.saturating_add(1)),
+                deadline.deadline(),
+                |connection| {
+                    spawn_connection(
+                        &mut tasks,
+                        Arc::clone(&app),
+                        Arc::clone(&config),
+                        connection,
+                        shutdown_rx.clone(),
+                    );
+                },
+            );
+            report_failure(
+                config.log_format,
+                "final accept",
+                result.map_err(Into::into),
+            );
+        }
+    }
     for shard in &app.shards {
         shard.notify_drain();
     }
+    // At zero grace, order the cutoff before *any* connection receives
+    // shutdown. One loop can drain many batches of cancellations while the
+    // native tasks are joining. Each task gets the same cancellation turn.
+    let immediate = config.timeout_graceful_shutdown.is_zero();
+    if immediate {
+        app.end_request_grace(overrun);
+    }
+    let _shutdown_result =
+        shutdown_tx.send(ShutdownState::Graceful(shutdown_kind.unwrap_or_default()));
     while !tasks.is_empty() {
         tokio::select! {
             biased;
@@ -713,6 +873,15 @@ async fn serve_listeners(
             }
             () = join_connection_task(&mut tasks, config.log_format) => {}
         }
+    }
+    // A disconnected application may still own admission after the last
+    // connection joined. Share the original deadline, never a second grace.
+    if !immediate {
+        if !deadline.is_elapsed() {
+            let _settled =
+                tokio::time::timeout_at(deadline.deadline(), app.wait_for_scoped_owners()).await;
+        }
+        app.end_request_grace(None);
     }
     Ok(())
 }
@@ -811,6 +980,16 @@ fn adopt_all<T>(
     Ok(listeners.into_boxed_slice())
 }
 
+/// Allow two 125 ms round trips for a queued TLS handshake and request.
+/// The server deadline still wins. Only an incomplete read registers a
+/// watch waiter, and only shutdown starts a timer.
+async fn idle_drain(shutdown: &watch::Receiver<ShutdownState>) {
+    const FIRST_BYTE_GRACE: Duration = Duration::from_millis(250);
+    if shutdown.clone().changed().await.is_ok() {
+        tokio::time::sleep(FIRST_BYTE_GRACE).await;
+    }
+}
+
 async fn serve_connection<R, W>(
     reader: R,
     mut writer: W,
@@ -833,29 +1012,56 @@ where
     let http1 = config.http1.enabled;
 
     let connection_start = with_optional_timeout(config.timeout_handshake, async {
-        let proxy = read_proxy_preamble(
-            preamble,
-            &mut reader,
-            &actual_peer,
-            &config.proxy.trusted_peers,
-        )
-        .await?;
+        let proxy = tokio::select! {
+            biased;
+            proxy = async {
+                let proxy = read_proxy_preamble(
+                    preamble,
+                    &mut reader,
+                    &actual_peer,
+                    &config.proxy.trusted_peers,
+                )
+                .await?;
+                if !reader.read_at_least(1).await? {
+                    return Err(H2CornError::from(ProxyError::ClosedBeforeAnyRequestBytes));
+                }
+                Ok(proxy)
+            } => proxy?,
+            () = idle_drain(&shutdown) => return Ok(None),
+        };
         let protocol = read_preamble_protocol(&mut reader, http1).await?;
-        Ok::<_, H2CornError>(ConnectionStart { proxy, protocol })
+        Ok::<_, H2CornError>(Some(ConnectionStart { proxy, protocol }))
     })
     .await
     .map_err(|_| H2Error::PlaintextHandshakeTimedOut)?;
     let connection_start = match connection_start {
-        Ok(start) => start,
-        Err(err)
-            if matches!(
-                err.kind(),
-                ErrorKind::Proxy(ProxyError::InvalidHttp2Preface)
-            ) =>
-        {
-            return close_invalid_h2_preface(&mut reader, &mut writer, &config, err).await;
+        Ok(None) => return Ok(()),
+        Ok(Some(start)) => start,
+        Err(err) if matches!(err.kind(), ErrorKind::Proxy(ProxyError::TlsOnPlaintext)) => {
+            // Some clients use the HTTP/ prefix to distinguish plaintext
+            // listeners from TLS handshake failures. No ASGI request or log.
+            const RESPONSE: &[u8] = b"HTTP/1.1 400 Bad Request\r\n\
+                Connection: close\r\nContent-Type: text/plain\r\n\r\n\
+                Client sent an HTTPS request to an HTTP server.\n";
+            return linger_close(
+                reader.inner_mut(),
+                async {
+                    writer.write_all(RESPONSE).await?;
+                    writer.shutdown().await.map_err(H2CornError::from)
+                },
+                CloseBudget::new(config.timeout_graceful_shutdown),
+            )
+            .await;
         },
-        Err(err) => return Err(err),
+        Err(error) => {
+            return Err(close_invalid_h2_preface(
+                &mut reader,
+                &mut writer,
+                config.timeout_graceful_shutdown,
+                error,
+            )
+            .await);
+        },
     };
     if let Some(proxy) = connection_start.proxy {
         info.apply_proxy_info(proxy);
@@ -896,11 +1102,41 @@ async fn serve_tls_connection(
         &config,
         actual_peer,
     ));
-    let connection_start = with_optional_timeout(config.timeout_handshake, negotiation)
-        .await
-        .map_err(|_| H2Error::TlsHandshakeTimedOut)?;
-    let Some((proxy, protocol, reader, writer, session)) = connection_start? else {
-        return Ok(());
+    // TLS may select HTTP/1 without receiving any application data. Share
+    // one idle drain window across handshake and first header read.
+    let (proxy, protocol, reader, writer, session) = {
+        let mut idle = std::pin::pin!(idle_drain(&shutdown));
+        let connection_start = tokio::select! {
+            biased;
+            result = with_optional_timeout(config.timeout_handshake, negotiation) =>
+                result.map_err(|_| H2Error::TlsHandshakeTimedOut)?,
+            () = &mut idle => return Ok(()),
+        };
+        let Some((proxy, protocol, mut reader, mut writer, session)) = connection_start? else {
+            return Ok(());
+        };
+        if protocol == DetectedProtocol::Http1 {
+            let cap = config
+                .http1
+                .limit_request_head_size
+                .map_or(frame::READ_BUFFER_INITIAL_CAPACITY, |size| {
+                    size.get().min(frame::READ_BUFFER_INITIAL_CAPACITY)
+                });
+            tokio::select! {
+                biased;
+                result = with_optional_timeout(config.timeout_request_header, reader.read_more_capped(cap)) => {
+                    if !result.map_err(|_| Http1Error::RequestHeadTimedOut)?? {
+                        writer.shutdown().await?;
+                        return Ok(());
+                    }
+                },
+                () = &mut idle => {
+                    writer.shutdown().await?;
+                    return Ok(());
+                },
+            }
+        }
+        (proxy, protocol, reader, writer, session)
     };
     if let Some(proxy) = proxy {
         info.apply_proxy_info(proxy);
@@ -942,12 +1178,27 @@ async fn negotiate_tls_connection(
         None if http1 => DetectedProtocol::Http1,
         _ => return Ok(None),
     };
-    let (reader, mut writer) = split(tls_stream);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&tls_stream.get_ref().0.stream);
+    let progress = Arc::clone(&tls_stream.get_ref().0.progress);
+    let (reader, writer) = split(tls_stream);
+    let mut writer = TlsWriteHalf {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        fd,
+        writer,
+        progress,
+    };
     let mut reader = BufferedConnectionReader::new(reader);
     if protocol == DetectedProtocol::Http2
         && let Err(error) = read_h2_preface(&mut reader).await
     {
-        close_invalid_h2_preface(&mut reader, &mut writer, config, error).await?;
+        return Err(close_invalid_h2_preface(
+            &mut reader,
+            &mut writer,
+            config.timeout_graceful_shutdown,
+            error,
+        )
+        .await);
     }
     Ok(Some((proxy, protocol, reader, writer, session)))
 }
@@ -974,32 +1225,38 @@ where
     }
 }
 
+/// Send GOAWAY and linger only for a malformed HTTP/2 preface. Report a
+/// failure to send or shut down in preference to the original error.
 pub(crate) async fn close_invalid_h2_preface<R, W>(
     reader: &mut BufferedConnectionReader<R>,
     writer: &mut W,
-    config: &ServerConfig,
+    grace: Duration,
     error: H2CornError,
-) -> Result<(), H2CornError>
+) -> H2CornError
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    if matches!(
+    if !matches!(
         error.kind(),
         ErrorKind::Proxy(ProxyError::InvalidHttp2Preface)
     ) {
-        linger_close(
-            reader.inner_mut(),
-            async {
-                let frame = frame::encode_goaway_frame(None, ErrorCode::PROTOCOL_ERROR);
-                writer.write_all(&frame).await?;
-                writer.shutdown().await
-            },
-            CloseBudget::new(config.timeout_graceful_shutdown),
-        )
-        .await?;
+        return error;
     }
-    Err(error)
+    match linger_close(
+        reader.inner_mut(),
+        async {
+            let frame = frame::encode_goaway_frame(None, ErrorCode::PROTOCOL_ERROR);
+            writer.write_all(&frame).await?;
+            writer.shutdown().await
+        },
+        CloseBudget::new(grace),
+    )
+    .await
+    {
+        Ok(()) => error,
+        Err(close_error) => close_error.into(),
+    }
 }
 
 async fn shutdown_future(trigger: Py<PyAny>, shard: Shard) -> ShutdownKind {

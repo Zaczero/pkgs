@@ -96,7 +96,12 @@ impl WebSocketHandshakeTransport for H2WebSocketTransport {
         append_ws_accept_headers(&mut response_headers, subprotocol, per_message_deflate);
         self.connection
             .send_headers(self.stream_id, status_code::OK, response_headers, false)
-            .await
+            .await?;
+        // The accepted tunnel reads DATA itself, not via HTTP receive().
+        if let Some(gate) = self.connection.input_gate(self.stream_id) {
+            gate.start_reading();
+        }
+        Ok(())
     }
 }
 

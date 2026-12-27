@@ -49,8 +49,8 @@ For [Connect WebSocket streaming](https://connectrpc.com/docs/protocol/#websocke
 
 ## Request policies and deadlines
 
-With `grpc=True` and no matching policy, native gRPC streams have no request body size or body idle limit. The HTTP/2 timers for [`timeout_h2_response_stall`](../configuration.md#option-timeout_h2_response_stall) and [`timeout_h2_write`](../configuration.md#option-timeout_h2_write) still apply. Connect and gRPC-Web use the global limits.
+With `grpc=True` and no matching policy, native gRPC streams have no request body size or body idle limit. The HTTP/2 timers for [`timeout_response_stall`](../configuration.md#option-timeout_response_stall) and [`timeout_h2_write`](../configuration.md#option-timeout_h2_write) still apply. Connect and gRPC-Web use the global limits.
 
-To override these defaults, add a [`RequestPolicy`](../api/config.md#h2corn.RequestPolicy) to [`request_policies`](../configuration.md#option-request_policies) for an exact path or a `/*` subtree. A rule can set [`limit_request_body_size`](../configuration.md#option-limit_request_body_size), [`timeout_request_body_idle`](../configuration.md#option-timeout_request_body_idle), and `timeout_h2_response_stall`.
+To override these defaults, add a [`RequestPolicy`](../api/config.md#h2corn.RequestPolicy) to [`request_policies`](../configuration.md#option-request_policies) for an exact path or a `/*` subtree. A rule can set [`limit_request_body_size`](../configuration.md#option-limit_request_body_size), [`timeout_request_body_idle`](../configuration.md#option-timeout_request_body_idle), and `timeout_response_stall`.
 
 **A matching rule inherits global `Config` values for omitted fields**, including fields set to `None` in Python. For native gRPC, setting only the stall timeout can therefore reintroduce both request body limits. Use `"none"` or `0` to disable a limit or timer. The body idle timeout bounds gaps between frames, not total RPC duration.

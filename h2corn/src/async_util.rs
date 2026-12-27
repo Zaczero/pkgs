@@ -10,6 +10,22 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::error::Elapsed;
 use tokio::time::{Instant, timeout, timeout_at};
 
+#[cfg(test)]
+pub(crate) fn instant_without_one_second_of_headroom(base: Instant) -> Instant {
+    let mut fits = 0_u64;
+    let mut overflows = u64::MAX;
+    while fits.abs_diff(overflows) > 1 {
+        let candidate = fits.midpoint(overflows);
+        if base.checked_add(Duration::from_secs(candidate)).is_some() {
+            fits = candidate;
+        } else {
+            overflows = candidate;
+        }
+    }
+    base.checked_add(Duration::from_secs(fits))
+        .expect("last whole-second instant fits")
+}
+
 const CLOSE_LINGER: Duration = Duration::from_secs(1);
 const CLOSE_DISCARD_LIMIT: usize = 256 * 1024;
 
@@ -157,7 +173,7 @@ where
 }
 
 #[cfg(test)]
-mod write_all_vectored_tests {
+pub(crate) mod write_all_vectored_tests {
     use std::io::{self, IoSlice};
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -167,10 +183,20 @@ mod write_all_vectored_tests {
     use super::write_all_vectored;
 
     #[derive(Default)]
-    struct ThrottledWriter {
-        bytes: Vec<u8>,
+    pub(crate) struct ThrottledWriter {
+        pub(crate) bytes: Vec<u8>,
         max_per_call: usize,
-        calls: usize,
+        pub(crate) vectored_calls: usize,
+        scalar_calls: usize,
+    }
+
+    impl ThrottledWriter {
+        pub(crate) fn new(max_per_call: usize) -> Self {
+            Self {
+                max_per_call,
+                ..Self::default()
+            }
+        }
     }
 
     impl AsyncWrite for ThrottledWriter {
@@ -181,8 +207,8 @@ mod write_all_vectored_tests {
         ) -> Poll<io::Result<usize>> {
             let take = buf.len().min(self.max_per_call);
             self.bytes.extend_from_slice(&buf[..take]);
-            self.calls = self
-                .calls
+            self.scalar_calls = self
+                .scalar_calls
                 .checked_add(1)
                 .expect("fixture call count fits usize");
             Poll::Ready(Ok(take))
@@ -208,43 +234,11 @@ mod write_all_vectored_tests {
                     break;
                 }
             }
-            self.calls = self
-                .calls
+            self.vectored_calls = self
+                .vectored_calls
                 .checked_add(1)
                 .expect("fixture call count fits usize");
             Poll::Ready(Ok(written))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn is_write_vectored(&self) -> bool {
-            true
-        }
-    }
-
-    struct ZeroWriter;
-
-    impl AsyncWrite for ZeroWriter {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            _buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Poll::Ready(Ok(0))
-        }
-
-        fn poll_write_vectored(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            _bufs: &[IoSlice<'_>],
-        ) -> Poll<io::Result<usize>> {
-            Poll::Ready(Ok(0))
         }
 
         fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -271,29 +265,28 @@ mod write_all_vectored_tests {
             IoSlice::new(b),
             IoSlice::new(b""),
         ];
-        let mut writer = ThrottledWriter {
-            max_per_call: 3,
-            ..ThrottledWriter::default()
-        };
+        let mut writer = ThrottledWriter::new(3);
         write_all_vectored(&mut writer, &mut slices, None)
             .await
             .expect("throttled writer eventually completes");
         assert_eq!(writer.bytes, b"abcdefgh");
-        assert!(writer.calls > 1);
+        assert!(writer.vectored_calls > 1);
     }
 
     #[tokio::test]
     async fn all_empty_slices_succeed_without_write_zero() {
         let mut slices = [IoSlice::new(b""), IoSlice::new(b"")];
-        write_all_vectored(&mut ZeroWriter, &mut slices, None)
+        let mut writer = ThrottledWriter::new(0);
+        write_all_vectored(&mut writer, &mut slices, None)
             .await
             .expect("empty vectors must not call write_vectored");
+        assert_eq!((writer.scalar_calls, writer.vectored_calls), (0, 0));
     }
 
     #[tokio::test]
     async fn zero_progress_with_remaining_bytes_is_write_zero() {
         let mut slices = [IoSlice::new(b"x")];
-        let err = write_all_vectored(&mut ZeroWriter, &mut slices, None)
+        let err = write_all_vectored(&mut ThrottledWriter::new(0), &mut slices, None)
             .await
             .expect_err("zero progress must fail");
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);

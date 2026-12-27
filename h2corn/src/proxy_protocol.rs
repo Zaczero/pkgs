@@ -354,7 +354,7 @@ pub(crate) async fn read_h2_preface<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let Some(preface) = reader.read_prefix(CONNECTION_PREFACE.len()).await? else {
+    let Some(preface) = reader.read_chunk::<{ CONNECTION_PREFACE.len() }>().await? else {
         return ProxyError::ClosedBeforeHttp2Preface.err();
     };
     if preface != CONNECTION_PREFACE {
@@ -370,19 +370,28 @@ async fn detect_protocol<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let Some([first]) = reader.read_chunk::<1>().await? else {
+    // The idle-drain race already buffered the first byte after the proxy header.
+    let Some(&first) = reader.buffered().first() else {
         return ProxyError::ClosedBeforeAnyRequestBytes.err();
     };
-    if *first != CONNECTION_PREFACE[0] {
+    // TLSPlaintext handshake record starting a ClientHello. Only this lead
+    // byte needs more data; use the existing preamble deadline for splits.
+    if first == 0x16
+        && let Some([_, 3, 1..=3, hi, lo, 1]) = reader.read_chunk::<6>().await?
+        && (1..=0x4000).contains(&u16::from_be_bytes([*hi, *lo]))
+    {
+        return ProxyError::TlsOnPlaintext.err();
+    }
+    if first != CONNECTION_PREFACE[0] {
         return Ok(DetectedProtocol::Http1);
     }
-    let Some(lead) = reader.read_prefix(CONNECTION_PREFACE.len()).await? else {
+    let Some(lead) = reader.read_chunk::<{ CONNECTION_PREFACE.len() }>().await? else {
         return ProxyError::ClosedBeforeProtocolDetection.err();
     };
     if lead == CONNECTION_PREFACE {
-        read_h2_preface(reader).await?;
+        reader.consume(CONNECTION_PREFACE.len());
         Ok(DetectedProtocol::Http2)
-    } else if reader.buffered().starts_with(HTTP2_PREFACE_LEAD) {
+    } else if lead.starts_with(HTTP2_PREFACE_LEAD) {
         ProxyError::InvalidHttp2Preface.err()
     } else {
         Ok(DetectedProtocol::Http1)
@@ -399,12 +408,7 @@ fn parse_proxy_v1(line: &[u8]) -> Result<Option<ProxyInfo>, H2CornError> {
         if current.is_empty() {
             return None;
         }
-        if let Some((part, tail)) = current
-            .iter()
-            .position(|&byte| byte == b' ')
-            .and_then(|space| current.split_at_checked(space))
-            .and_then(|(head, rest)| rest.split_first().map(|(_, tail)| (head, tail)))
-        {
+        if let Some((part, tail)) = current.split_once(|&byte| byte == b' ') {
             *line = tail;
             Some(part)
         } else {

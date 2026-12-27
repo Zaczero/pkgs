@@ -191,7 +191,9 @@ where
     T: WebSocketHandshakeTransport,
     E: Into<H2CornError>,
 {
-    let err = err.into();
+    let mut err = err.into();
+    // Handshake protocol errors can also originate outside the app slot.
+    crate::server::report_request_error(transport.log_format(), &mut err);
     transport.send_internal_error_response().await?;
     running_app.task.abort();
     access_log.emit_http_response(status_code::INTERNAL_SERVER_ERROR, 0);
@@ -237,6 +239,7 @@ mod tests {
         frame_buf: BytesMut,
         wire: Vec<u8>,
         close_remaining: Option<usize>,
+        fail_write: bool,
     }
 
     impl HttpResponseTransport for RecordingHandshakeTransport {
@@ -302,6 +305,9 @@ mod tests {
             _status: HttpStatusCode,
         ) -> Result<(), H2CornError> {
             self.calls.push("send_empty_response");
+            if self.fail_write {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+            }
             Ok(())
         }
 
@@ -328,6 +334,9 @@ mod tests {
             frame: EncodedWebSocketFrame,
             _flush: FrameFlushMode,
         ) -> Result<(), H2CornError> {
+            if self.fail_write {
+                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+            }
             let (head, payload) = frame.segments();
             self.wire.extend_from_slice(head);
             if let Some(payload) = payload {
@@ -389,13 +398,13 @@ mod tests {
         Python::attach(test_fixtures::app_runtime)
     }
 
-    /// Production app task whose slot resolves immediately with `Ok(())`.
-    fn completed_app_task(app: &AppRuntimeHandle) -> WebSocketAppTask {
+    fn completed_app_task(
+        app: &AppRuntimeHandle,
+        result: Result<(), H2CornError>,
+    ) -> WebSocketAppTask {
         let slot = TaskSlot::with_guard(test_fixtures::request_task_guard(app));
-        let task = WebSocketAppTask::new(std::sync::Arc::clone(&slot).wait(app.main_shard()));
-        slot.fill(Ok(()))
-            .expect("completed websocket task slot accepts outcome");
-        task
+        slot.fill_request(result).expect("new slot accepts outcome");
+        WebSocketAppTask::new(slot.wait(app.main_shard()))
     }
 
     /// Production app task whose slot never resolves; abandonment queues
@@ -429,6 +438,99 @@ mod tests {
 
     #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    async fn task_errors_survive_failed_writes_and_cancelled_closes() {
+        use pyo3::exceptions::PyValueError;
+
+        if let Some(stderr) = test_fixtures::diagnostic_stderr(
+            "websocket::session::handshake::tests::task_errors_survive_failed_writes_and_cancelled_closes",
+        ) {
+            for cause in ["handshake", "drain", "close", "cancelled"] {
+                assert_eq!(
+                    stderr.matches(&format!("ValueError: {cause}")).count(),
+                    1,
+                    "{stderr}"
+                );
+            }
+            return;
+        }
+        let app = test_app();
+        for cause in ["handshake", "drain", "close", "cancelled"] {
+            let mut running = running_app_with_buffered_event(
+                WebSocketOutboundEvent::Accept {
+                    subprotocol: None,
+                    headers: ResponseHeaders::new(),
+                },
+                completed_app_task(&app, Err(PyValueError::new_err(cause).into())),
+            );
+            let mut transport = RecordingHandshakeTransport {
+                fail_write: true,
+                ..Default::default()
+            };
+            if cause == "handshake" {
+                drop(running.send_buffer.take_ready());
+                let Err(error) = parse_handshake_step(running.next_handshake_step().await) else {
+                    panic!("expected a failure")
+                };
+                let error = super::fail_handshake(
+                    &mut transport,
+                    &mut running,
+                    &crate::log::WebSocketAccessLogState::default(),
+                    error,
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(error.kind(), ErrorKind::Io(_)));
+                continue;
+            }
+            assert!(matches!(
+                parse_handshake_step(running.next_handshake_step().await),
+                Ok(HandshakeEvent::Accept { .. })
+            ));
+            let (_shutdown_tx, shutdown) = watch::channel(ShutdownState::Running);
+            if cause == "drain" {
+                let (tx, rx) = mpsc::channel(1);
+                running.send_rx = rx;
+                tx.try_send(WebSocketOutboundEvent::SendBytes(PayloadBytes::from(
+                    Bytes::from_static(b"x"),
+                )))
+                .unwrap();
+            }
+            let result =
+                run_accepted_session(&mut transport, &mut running, AcceptedSessionConfig {
+                    max_message_size: None,
+                    per_message_deflate: false,
+                    keep_alive: None,
+                    shutdown,
+                })
+                .await;
+            drop(running);
+            if cause == "drain" {
+                assert!(matches!(result, Err(error) if matches!(error.kind(), ErrorKind::Io(_))));
+                continue;
+            }
+            let mut outcome = result.unwrap();
+            assert!(outcome.result.is_err());
+            if cause == "close" {
+                let frame = take_pending_close_frame(&mut outcome.state, &mut transport.frame_buf)
+                    .unwrap()
+                    .unwrap();
+                let error = transport
+                    .send_frame(
+                        EncodedWebSocketFrame::Contiguous(frame),
+                        FrameFlushMode::Immediate,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(matches!(error.kind(), ErrorKind::Io(_)));
+            }
+            // Cancellation after joining discards the outcome without returning
+            // it to the outer connection owner for reporting.
+            drop(outcome);
+        }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
     async fn initial_handshake_event_prefers_buffered_messages() {
         let app = test_app();
         let mut running_app = running_app_with_buffered_event(
@@ -455,7 +557,7 @@ mod tests {
                 subprotocol: None,
                 headers: ResponseHeaders::new(),
             },
-            completed_app_task(&test_app()),
+            completed_app_task(&test_app(), Ok(())),
         );
         assert!(matches!(
             parse_handshake_step(running.next_handshake_step().await).expect("accept handshake"),
@@ -501,7 +603,7 @@ mod tests {
                 subprotocol: None,
                 headers: ResponseHeaders::new(),
             },
-            completed_app_task(&test_app()),
+            completed_app_task(&test_app(), Ok(())),
         );
         assert!(matches!(
             parse_handshake_step(running.next_handshake_step().await).expect("accept"),
@@ -566,7 +668,7 @@ mod tests {
             send_state,
             send_buffer,
             send_rx,
-            task: completed_app_task(&test_app()),
+            task: completed_app_task(&test_app(), Ok(())),
             deferred: None,
         };
         let _keep_sender_alive = send_tx;
@@ -624,7 +726,7 @@ mod tests {
             send_state,
             send_buffer,
             send_rx,
-            task: completed_app_task(&test_app()),
+            task: completed_app_task(&test_app(), Ok(())),
             deferred: None,
         };
         let _keep_sender_alive = send_tx;
@@ -658,7 +760,7 @@ mod tests {
             send_state,
             send_buffer,
             send_rx,
-            task: completed_app_task(&test_app()),
+            task: completed_app_task(&test_app(), Ok(())),
             deferred: None,
         };
         let _keep_sender_alive = send_tx;
@@ -699,7 +801,7 @@ mod tests {
             send_state,
             send_buffer,
             send_rx,
-            task: completed_app_task(&test_app()),
+            task: completed_app_task(&test_app(), Ok(())),
             deferred: None,
         };
         let _keep_sender_alive = send_tx;

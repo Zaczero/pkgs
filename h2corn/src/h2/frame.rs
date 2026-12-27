@@ -128,6 +128,11 @@ impl StreamId {
     }
 
     #[inline]
+    pub(super) const fn into_nonzero(self) -> NonZeroU32 {
+        self.0
+    }
+
+    #[inline]
     pub(crate) const fn is_client_initiated(self) -> bool {
         self.get() & 1 != 0
     }
@@ -339,7 +344,7 @@ impl WireFrameHeader {
     }
 
     pub(crate) const fn has_end_stream(self) -> bool {
-        self.flags & FrameFlags::END_STREAM.bits() != 0
+        FrameFlags::new(self.flags).intersects(FrameFlags::END_STREAM)
     }
 }
 
@@ -670,11 +675,10 @@ where
         let payload_len = decode_u24(header.length);
         let stream_id = StreamId::new(header.stream_id.get() & STREAM_ID_MASK);
         if payload_len > max_frame_size {
-            return Err(H2CornError::from(H2Error::frame_length_exceeds_peer_max(
-                payload_len,
-                max_frame_size,
-            ))
-            .into());
+            return Err(FrameReadError::DeclaredPayloadLength {
+                reset_stream: None,
+                error: H2Error::frame_length_exceeds_peer_max(payload_len, max_frame_size),
+            });
         }
 
         let frame_type = FrameType::new(header.frame_type);
@@ -757,30 +761,26 @@ pub(crate) fn validate_declared_payload_length(
     flags: FrameFlags,
     payload_len: usize,
 ) -> Result<(), DeclaredLengthError> {
-    let exact = |expected, error| {
-        (payload_len == expected)
-            .then_some(())
-            .ok_or(DeclaredLengthError::Connection(error))
-    };
+    let exact =
+        |expected, error| (payload_len == expected).ok_or(DeclaredLengthError::Connection(error));
     match frame_type {
         FrameType::PING => exact(8, H2Error::PingPayloadInvalidLength),
         FrameType::RST_STREAM => exact(4, H2Error::RstStreamPayloadInvalidLength),
         FrameType::WINDOW_UPDATE => exact(4, H2Error::WindowUpdatePayloadInvalidLength),
-        FrameType::PRIORITY => (payload_len == 5)
-            .then_some(())
-            .ok_or(DeclaredLengthError::Stream(
-                H2Error::PriorityPayloadInvalidLength,
-            )),
+        FrameType::PRIORITY => (payload_len == 5).ok_or(DeclaredLengthError::Stream(
+            H2Error::PriorityPayloadInvalidLength,
+        )),
         FrameType::SETTINGS if flags.contains(FrameFlags::ACK) => {
             exact(0, H2Error::SettingsAckPayloadNotEmpty)
         },
-        FrameType::SETTINGS => (payload_len.is_multiple_of(SETTING_ENTRY_LEN))
-            .then_some(())
-            .ok_or(DeclaredLengthError::Connection(
-                H2Error::SettingsPayloadLengthInvalid,
-            )),
+        FrameType::SETTINGS => {
+            payload_len
+                .is_multiple_of(SETTING_ENTRY_LEN)
+                .ok_or(DeclaredLengthError::Connection(
+                    H2Error::SettingsPayloadLengthInvalid,
+                ))
+        },
         FrameType::GOAWAY => (payload_len >= GOAWAY_FIXED_PAYLOAD_LEN)
-            .then_some(())
             .ok_or(DeclaredLengthError::Connection(H2Error::InvalidGoawayFrame)),
         _ => Ok(()),
     }
@@ -971,6 +971,7 @@ pub(crate) fn parse_settings_payload(payload: &[u8]) -> Result<PeerSettings, H2C
 
 #[cfg(test)]
 mod tests {
+    use super::DeclaredLengthError::{Connection, Stream};
     use super::*;
 
     fn parse_wire_settings(bytes: &[u8]) -> Vec<(u16, u32)> {
@@ -1080,28 +1081,50 @@ mod tests {
     #[test]
     fn settings_and_goaway_lengths_fail_from_the_frame_header() {
         validate_declared_payload_length(FrameType::SETTINGS, FrameFlags::ACK, 0).unwrap();
-        assert!(validate_declared_payload_length(FrameType::SETTINGS, FrameFlags::ACK, 1).is_err());
+        assert!(matches!(
+            validate_declared_payload_length(FrameType::SETTINGS, FrameFlags::ACK, 1),
+            Err(Connection(H2Error::SettingsAckPayloadNotEmpty))
+        ));
         validate_declared_payload_length(FrameType::SETTINGS, FrameFlags::EMPTY, 6).unwrap();
-        assert!(
-            validate_declared_payload_length(FrameType::SETTINGS, FrameFlags::EMPTY, 5).is_err()
-        );
+        assert!(matches!(
+            validate_declared_payload_length(FrameType::SETTINGS, FrameFlags::EMPTY, 5),
+            Err(Connection(H2Error::SettingsPayloadLengthInvalid))
+        ));
         validate_declared_payload_length(FrameType::GOAWAY, FrameFlags::EMPTY, 8).unwrap();
-        assert!(validate_declared_payload_length(FrameType::GOAWAY, FrameFlags::EMPTY, 7).is_err());
+        assert!(matches!(
+            validate_declared_payload_length(FrameType::GOAWAY, FrameFlags::EMPTY, 7),
+            Err(Connection(H2Error::InvalidGoawayFrame))
+        ));
     }
 
     #[rstest::rstest]
-    #[case::frametype_ping(FrameType::PING, 8, [7, 9])]
-    #[case::frametype_rst_stream(FrameType::RST_STREAM, 4, [3, 5])]
-    #[case::frametype_window_update(FrameType::WINDOW_UPDATE, 4, [3, 5])]
-    #[case::frametype_priority(FrameType::PRIORITY, 5, [4, 6])]
+    #[case::frametype_ping(
+        FrameType::PING, 8, [7, 9],
+        |e: &DeclaredLengthError| matches!(e, Connection(H2Error::PingPayloadInvalidLength))
+    )]
+    #[case::frametype_rst_stream(
+        FrameType::RST_STREAM, 4, [3, 5],
+        |e: &DeclaredLengthError| matches!(e, Connection(H2Error::RstStreamPayloadInvalidLength))
+    )]
+    #[case::frametype_window_update(
+        FrameType::WINDOW_UPDATE, 4, [3, 5],
+        |e: &DeclaredLengthError| matches!(e, Connection(H2Error::WindowUpdatePayloadInvalidLength))
+    )]
+    #[case::frametype_priority(
+        FrameType::PRIORITY, 5, [4, 6],
+        |e: &DeclaredLengthError| matches!(e, Stream(H2Error::PriorityPayloadInvalidLength))
+    )]
     fn fixed_control_lengths_fail_from_the_nine_byte_header(
         #[case] frame_type: FrameType,
         #[case] valid: usize,
         #[case] invalid: [usize; 2],
+        #[case] expected: fn(&DeclaredLengthError) -> bool,
     ) {
         validate_declared_payload_length(frame_type, FrameFlags::EMPTY, valid).unwrap();
         for len in invalid {
-            assert!(validate_declared_payload_length(frame_type, FrameFlags::EMPTY, len).is_err());
+            let error =
+                validate_declared_payload_length(frame_type, FrameFlags::EMPTY, len).unwrap_err();
+            assert!(expected(&error), "length {len}: {error:?}");
         }
     }
 
@@ -1247,6 +1270,62 @@ mod tests {
         };
         assert_eq!(frame.header.frame_type, FrameType::PING);
         assert_eq!(frame.payload.as_ref(), &[0; 8]);
+    }
+
+    #[tokio::test]
+    async fn oversized_unknown_frame_is_rejected_from_its_header() {
+        const MAX_FRAME_SIZE: usize = 3;
+        let header = [0, 0, 4, 0xF0, 0, 0, 0, 0, 1]; // No payload follows.
+
+        let mut reader = BufferedConnectionReader::new(header.as_slice());
+        let ordinary = reader.read_frame(MAX_FRAME_SIZE).await;
+        let mut reader = BufferedConnectionReader::with_buffer(
+            tokio::io::empty(),
+            BytesMut::from(header.as_slice()),
+        );
+        let buffered = reader.try_read_buffered_frame(MAX_FRAME_SIZE);
+
+        for (path, result) in [("ordinary", ordinary), ("buffered", buffered)] {
+            assert!(
+                matches!(
+                    result,
+                    Err(FrameReadError::DeclaredPayloadLength {
+                        reset_stream: None,
+                        error: H2Error::FrameLengthExceedsPeerMax {
+                            payload_len: 4,
+                            max_frame_size: MAX_FRAME_SIZE,
+                        },
+                    })
+                ),
+                "{path} reader must report a connection-level length error, got {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_frame_at_maximum_length_is_ignored() {
+        const MAX_FRAME_SIZE: usize = 3;
+        let frame = [0, 0, 3, 0xF0, 0, 0, 0, 0, 1, 0x51, 0x52, 0x53];
+        let expected = FrameHeader {
+            frame_type: FrameType::new(0xF0),
+            flags: FrameFlags::EMPTY,
+            stream_id: StreamId::new(1),
+        };
+
+        let mut reader = BufferedConnectionReader::new(frame.as_slice());
+        let ordinary = reader.read_frame(MAX_FRAME_SIZE).await;
+        let mut reader = BufferedConnectionReader::with_buffer(
+            tokio::io::empty(),
+            BytesMut::from(frame.as_slice()),
+        );
+        let buffered = reader.try_read_buffered_frame(MAX_FRAME_SIZE);
+
+        for (path, result) in [("ordinary", ordinary), ("buffered", buffered)] {
+            assert!(
+                matches!(result, Ok(Some(FrameRead::Ignored(header))) if header == expected),
+                "{path} reader must accept and ignore the frame at the limit, got {result:?}"
+            );
+        }
     }
 
     #[tokio::test]

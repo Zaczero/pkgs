@@ -1,6 +1,7 @@
 """Loop-local static registration and fallthrough across both transports."""
 
 import gzip
+import zlib
 
 import pytest
 from h2corn import Config
@@ -16,8 +17,33 @@ from tests._support import (
 
 pytestmark = pytest.mark.asyncio
 
+CURL_COMPRESSED = b'deflate, gzip, br, zstd'
+OHA_DEFAULT = b'gzip, compress, deflate, br'
 
-async def test_static_get_and_dynamic_fallback():
+
+async def test_auto_does_not_publish_an_abandoned_registration():
+    registered = False
+
+    async def app(scope, receive, send):
+        nonlocal registered
+        await receive()
+        await send({
+            'type': 'h2corn.http.static',
+            'app': app,
+            'entries': [(b'/a', (), b'asset')],
+        })
+        registered = True
+        raise NotImplementedError
+
+    runner = LifespanRunner(app)
+    await runner.startup(required=False)
+    assert registered
+    assert runner.static_responses is None
+    assert runner.notify_drain is None
+
+
+@pytest.mark.parametrize('mode', ['auto', 'on'])
+async def test_static_get_and_dynamic_fallback(mode):
     calls = []
     body = b'x' * (128 * 1024)
 
@@ -36,6 +62,8 @@ async def test_static_get_and_dynamic_fallback():
                 b'br',
                 b'zstd',
                 b'',
+                CURL_COMPRESSED,
+                OHA_DEFAULT,
             )
             assert cap['accept_encoding_absent'] is True
             entries = [
@@ -51,7 +79,7 @@ async def test_static_get_and_dynamic_fallback():
         await send({'type': 'http.response.start', 'status': 204})
         await send({'type': 'http.response.body'})
 
-    async with running_server(app, Config(bind='127.0.0.1:0', lifespan='on')) as server:
+    async with running_server(app, Config(bind='127.0.0.1:0', lifespan=mode)) as server:
         port = server_port(server)
         status, headers, data, _ = await http1_request(
             port=port,
@@ -59,7 +87,7 @@ async def test_static_get_and_dynamic_fallback():
         )
         assert (status, headers[b'vary'], data) == (200, b'Accept', body)
         assert await h2_request(port=port, path='/a') == (200, body)
-        for value in (b'br', b'zstd', b''):
+        for value in (b'br', b'zstd', b'', CURL_COMPRESSED, OHA_DEFAULT):
             assert await h2_request(
                 port=port, path='/a', extra_headers=[(b'accept-encoding', value)]
             ) == (200, body)
@@ -91,6 +119,11 @@ async def test_static_get_and_dynamic_fallback():
             {'extra_headers': [(b'x-edge-client-ip', b'127.0.0.1')]},
             {'extra_headers': [(b'origin', b'https://example.org')]},
             {'extra_headers': [(b'accept-encoding', b'identity;q=0')]},
+            {'extra_headers': [(b'accept-encoding', b'identity;q=0.5, *;q=0')]},
+            {'extra_headers': [(b'accept-encoding', b'BR')]},
+            {'extra_headers': [(b'accept-encoding', b'gzip')] * 2},
+            {'extra_headers': [(b'accept-encoding', b'*;q=0')]},
+            {'extra_headers': [(b'accept-encoding', b'gzip, *;q=0')]},
             {'extra_headers': [(b'accept', b'*/*')] * 2},
             {'extra_headers': [(b'range', b'bytes=2-')]},
             {'extra_headers': [(b'if-none-match', b'*')]},
@@ -100,7 +133,7 @@ async def test_static_get_and_dynamic_fallback():
             assert await h2_request(port=port, **({'path': '/a'} | extra)) == (204, b'')
             assert len(calls) == count + 1
     async with running_server(
-        app, Config(bind='127.0.0.1:0', lifespan='on', root_path='/sub')
+        app, Config(bind='127.0.0.1:0', lifespan=mode, root_path='/sub')
     ) as server:
         assert await h2_request(port=server_port(server), path='/a') == (204, b'')
 
@@ -109,6 +142,8 @@ async def test_static_get_and_dynamic_fallback():
 async def test_exact_encoding_choices_and_capacity_cutoff(protocol):
     raw = b'hello'
     gzipped = gzip.compress(raw)
+    deflated = zlib.compress(raw)
+    browser = b'gzip, deflate, br, zstd'
     brotli = bytes.fromhex('0f028068656c6c6f03')  # Brotli encoding of b'hello'.
     zstandard = bytes.fromhex(
         '28b52ffd200529000068656c6c6f'
@@ -118,18 +153,20 @@ async def test_exact_encoding_choices_and_capacity_cutoff(protocol):
 
     def entries():
         gzip_headers = (*vary, (b'content-encoding', b'gzip'), (b'etag', b'"gz"'))
-        group = (b'gzip', None)
-        yield b'/a', gzip_headers, gzipped, group
-        yield b'/a', (*vary, (b'content-encoding', b'br')), brotli, (b'br', b'gzip, br')
+        # Same codings in a different order can select a different representation.
+        yield b'/a', gzip_headers, gzipped, (b'gzip', None, CURL_COMPRESSED)
+        yield b'/a', (*vary, (b'content-encoding', b'deflate')), deflated, (browser,)
+        br_headers = (*vary, (b'content-encoding', b'br'))
+        yield b'/a', br_headers, brotli, (b'br', b'gzip, br', OHA_DEFAULT)
         yield b'/a', (*vary, (b'content-encoding', b'zstd')), zstandard, (b'zstd',)
         # The app chooses identity even though gzip is acceptable for one profile.
         yield b'/a', vary, raw, (b'gzip, deflate', b'')
         yield b'/c', gzip_headers, gzipped, (b'gzip',)
-        for i in range(16_384 - 6):
+        for i in range(16_384 - 7):
             yield f'/{i}'.encode(), (), b''
         # Retain exactly one representation of /b, not a default for /b.
-        yield b'/b', gzip_headers, gzipped, group
-        yield b'/b', vary, raw, (b'', b'identity')
+        yield b'/b', gzip_headers, gzipped, (b'gzip', None, browser)
+        yield b'/b', vary, raw, (b'', b'identity', CURL_COMPRESSED)
 
     async def app(scope, receive, send):
         if scope['type'] == 'lifespan':
@@ -168,11 +205,15 @@ async def test_exact_encoding_choices_and_capacity_cutoff(protocol):
             ('/a', b'gzip', b'gzip', gzipped),
             ('/a', b'br', b'br', brotli),
             ('/a', b'gzip, br', b'br', brotli),
+            ('/a', browser, b'deflate', deflated),
+            ('/a', CURL_COMPRESSED, b'gzip', gzipped),
+            ('/a', OHA_DEFAULT, b'br', brotli),
             ('/a', b'zstd', b'zstd', zstandard),
             ('/a', b'gzip, deflate', None, raw),
             ('/a', b'', None, raw),
             ('/a', None, b'gzip', gzipped),
             ('/b', b'gzip', b'gzip', gzipped),
+            ('/b', browser, b'gzip', gzipped),
             ('/b', None, b'gzip', gzipped),
             ('/c', b'gzip', b'gzip', gzipped),
         ]:
@@ -198,14 +239,18 @@ async def test_exact_encoding_choices_and_capacity_cutoff(protocol):
             ('/a', [empty, empty]),
             ('/a', [empty, ae]),
             ('/a', [ae, empty]),
+            ('/a', [(b'accept-encoding', b'gzip, br, zstd')]),
             ('/a', [(b'accept-encoding', b'gzip,br')]),
             ('/a', [(b'accept-encoding', b'BR')]),
-            ('/a', [(b'accept-encoding', b'gzip, deflate, br, zstd')]),
+            ('/a', [(b'accept-encoding', b'br, zstd')]),
+            ('/a', [(b'accept-encoding', b'gzip;q=0.8, br;q=1.0')]),
+            ('/a', [(b'accept-encoding', b'*')]),
             ('/a', [ae, (b'accept', b'text/plain;q=0')]),
             ('/a', [ae, (b'if-none-match', b'"gz"')]),
             ('/a', [ae, (b'cookie', b'a=b')]),
             ('/a', [ae, (b'origin', b'https://example.org')]),
             ('/b', [empty]),
+            ('/b', [(b'accept-encoding', CURL_COMPRESSED)]),
             ('/b', [(b'accept-encoding', b'identity')]),
             ('/c', []),
         ]:
@@ -216,13 +261,13 @@ async def test_exact_encoding_choices_and_capacity_cutoff(protocol):
                 None,
                 b'',
                 [],
-            )
+            ), (path, fields)
             assert calls[count:] == [path]
 
 
 async def test_registration_is_owned_ordered_and_atomic():
     async def app(scope, receive, send):
-        valid = (b'/a', (), b'ok')
+        valid = (b'/a', ((b'content-length', b'2'),), b'ok')
         event = {'type': 'h2corn.http.static', 'app': app, 'entries': [valid]}
         with pytest.raises(RuntimeError):
             await send(event)
@@ -254,6 +299,14 @@ async def test_registration_is_owned_ordered_and_atomic():
             [(b'/a', (vary, coding), b'gz', (b'gzip', b'identity'))],
             [(b'/a', (vary, coding), b'gz', (None, b''))],
             [(b'/a', (vary, coding), b'gz', (None, b'br'))],
+            [
+                (
+                    b'/a',
+                    (vary, (b'content-encoding', b'zstd')),
+                    b'z',
+                    (CURL_COMPRESSED, OHA_DEFAULT),
+                )
+            ],
             [(b'/a', (vary, coding, coding), b'gz', (b'gzip',))],
             [(b'/a', ((b'vary', b'X-Accept-Encoding'), coding), b'gz', (b'gzip',))],
             [(b'/a', (), b'ok', (None,))],
@@ -269,6 +322,8 @@ async def test_registration_is_owned_ordered_and_atomic():
             (b'/a?x', (), b''),
             (b'/b', ((b'connection', b'close'),), b''),
             (b'/b', ((b'content-length', b'3'),), b''),
+            (b'/b', ((b'content-length', b'02'),), b'ok'),
+            (b'/b', ((b'content-length', b'2'),) * 2, b'ok'),
             (b'/b', ((b'x-test', b'a\rb'),), b''),
         ]:
             with pytest.raises(ValueError, match=r'static|absolute'):

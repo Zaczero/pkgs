@@ -7,15 +7,14 @@ use crate::error::{ErrorExt as _, H2CornError, H2Error};
 use crate::h2::frame::{self, ErrorCode, RawFrame, StreamId};
 use crate::hpack::{DecodeBlockError, Decoder, DecoderError, HpackField};
 use crate::http::header::{
-    parse_content_length_header, request_authority_is_valid, request_scheme_is_valid,
-    trailer_field_name_is_forbidden,
+    request_authority_is_valid, request_scheme_is_valid, trailer_field_name_is_forbidden,
 };
-use crate::http::header_meta::RequestHeaderMeta;
+use crate::http::header_meta::{RequestContentLengthError, RequestHeaderMeta};
 use crate::http::header_value::header_value_is_valid;
 use crate::http::types::{
-    BytesStr, ConnectAuthority, HeaderIndex, HttpStatusCode, HttpVersion, KnownRequestHeaderName,
-    Protocol, RequestAuthority, RequestHead, RequestHeaderName, RequestHeaderValue, RequestHeaders,
-    RequestTarget, parse_request_method, status_code,
+    BytesStr, HeaderIndex, HttpStatusCode, HttpVersion, KnownRequestHeaderName, ParsedAuthority,
+    Protocol, RequestHead, RequestHeaderName, RequestHeaderValue, RequestHeaders, RequestTarget,
+    parse_request_method, status_code,
 };
 
 /// The two octets RFC 9113 8.2.3 names for rejoining split `cookie` lines.
@@ -168,7 +167,7 @@ pub(super) struct RequestHeadOptions {
 struct RequestHeadBuilder {
     method: Option<Method>,
     scheme: Option<BytesStr>,
-    authority: Option<BytesStr>,
+    authority: Option<ParsedAuthority>,
     path: Option<Bytes>,
     protocol: Option<Protocol>,
     regular_headers: Vec<(RequestHeaderName, RequestHeaderValue)>,
@@ -279,7 +278,7 @@ impl RequestHeadBuilder {
                     .map_err(RequestHeadError::stream_protocol)
             },
             b"authority" => {
-                let value = BytesStr::from_valid_authority(value).ok_or_else(|| {
+                let value = ParsedAuthority::parse(value).ok_or_else(|| {
                     RequestHeadError::stream_protocol(H2Error::InvalidRequestAuthority)
                 })?;
                 push_request_pseudo(&mut self.authority, self.section, value)
@@ -318,11 +317,13 @@ impl RequestHeadBuilder {
                 self.header_meta.set_accepts_trailers();
             },
             Some(KnownRequestHeaderName::ContentLength) => {
-                let parsed = parse_content_length_header(value_bytes)
-                    .ok_or(H2Error::InvalidRequestContentLength)?;
+                use RequestContentLengthError::{Conflicting, Malformed};
                 self.header_meta
-                    .try_set_content_length(parsed)
-                    .map_err(|()| H2Error::ConflictingRequestContentLength)?;
+                    .record_content_length(value_bytes)
+                    .map_err(|error| match error {
+                        Malformed => H2Error::InvalidRequestContentLength,
+                        Conflicting => H2Error::ConflictingRequestContentLength,
+                    })?;
             },
             // RFC 9113 8.2.3: multiple `cookie` field lines MUST reach the
             // application as one `"; "`-joined value. Without this, anything
@@ -416,7 +417,7 @@ impl RequestHeadBuilder {
                 .expect("recorded host index must exist")
                 .1
                 .as_bytes()
-                .eq_ignore_ascii_case(authority.as_ref())
+                .eq_ignore_ascii_case(authority.as_bytes())
         {
             return Err(H2Error::ConflictingRequestAuthority);
         }
@@ -441,8 +442,9 @@ impl RequestHeadBuilder {
                     .take()
                     .ok_or(H2Error::MissingConnectAuthority)?;
                 RequestTarget::connect(
-                    ConnectAuthority::try_from(authority)
-                        .map_err(|_| H2Error::InvalidConnectAuthority)?,
+                    authority
+                        .into_connect()
+                        .ok_or(H2Error::InvalidConnectAuthority)?,
                 )
             },
             (true, Some(protocol)) => {
@@ -454,15 +456,9 @@ impl RequestHeadBuilder {
                     .take()
                     .ok_or(H2Error::MissingConnectAuthority)?;
                 debug_assert!(request_scheme_is_valid(scheme.as_ref()));
-                debug_assert!(request_authority_is_valid(authority.as_ref()));
                 let path =
                     BytesStr::from_valid_path(&method, path).ok_or(H2Error::InvalidRequestPath)?;
-                RequestTarget::extended_connect(
-                    RequestAuthority::new(authority),
-                    protocol,
-                    scheme,
-                    path,
-                )
+                RequestTarget::extended_connect(authority.into_authority(), protocol, scheme, path)
             },
         };
 
@@ -470,7 +466,10 @@ impl RequestHeadBuilder {
             let host = self
                 .authority
                 .take()
-                .map(|authority| RequestHeaderValue::from_h2_validated(authority.into_inner()))
+                .map(ParsedAuthority::into_authority)
+                .map(|authority| {
+                    RequestHeaderValue::from_h2_validated(authority.into_bytes_str().into_inner())
+                })
                 .or_else(|| {
                     target.authority().map(|authority| {
                         RequestHeaderValue::from_h2_validated(
@@ -571,20 +570,16 @@ pub(super) fn parse_header_block_fragment(
     let priority = header.flags.contains(frame::FrameFlags::PRIORITY);
 
     let pad_len = if padded {
-        let Some((&pad_len, rest)) = block.split_first() else {
+        let Some(&pad_len) = block.split_off_first() else {
             return H2Error::HeadersPaddedMissingPadLength.err();
         };
-        block = rest;
         usize::from(pad_len)
     } else {
         0
     };
 
-    if priority {
-        let Some((_, rest)) = block.split_first_chunk::<5>() else {
-            return H2Error::HeadersPriorityTooShort.err();
-        };
-        block = rest;
+    if priority && block.split_off(..5).is_none() {
+        return H2Error::HeadersPriorityTooShort.err();
     }
 
     let Some(block_len) = block.len().checked_sub(pad_len) else {
@@ -700,7 +695,9 @@ mod tests {
     use crate::h2::frame::ErrorCode;
     use crate::hpack::{DecodeBlockError, Decoder, DecoderError, Encoder, HpackField};
     use crate::http::header_meta::ProxyHeaderSlots;
-    use crate::http::types::{KnownRequestHeaderName, RequestHeaderNameRef, status_code};
+    use crate::http::types::{
+        KnownRequestHeaderName, RequestAuthority, RequestHeaderNameRef, status_code,
+    };
 
     const DIRECT_HTTP: RequestHeadOptions = RequestHeadOptions {
         force_https: false,
@@ -722,8 +719,8 @@ mod tests {
     #[case::flags_0x05(0x05, &b"\x82"[..], &b"\x82"[..])]
     #[case::flags_0x0d(0x0D, &b"\x02\x82\0\0"[..], &b"\x82"[..])]
     #[case::flags_0x2d(0x2D, &b"\x02\0\0\0\x01\x10\x82\0\0"[..], &b"\x82"[..])]
-    #[case::flags_0x2d_af51dafa(0x2D, &b"\x02\0\0\0\x01\x10\0\0"[..], &b""[..])]
-    #[case::flags_0x0d_0bedfdf6(0x0D, &b"\0"[..], &b""[..])]
+    #[case::priority_and_two_pad_bytes_no_fragment(0x2D, &b"\x02\0\0\0\x01\x10\0\0"[..], &b""[..])]
+    #[case::zero_padding_no_fragment(0x0D, &b"\0"[..], &b""[..])]
     fn header_fragment_excludes_priority_and_padding_at_empty_and_nonempty_boundaries(
         #[case] flags: u8,
         #[case] payload: &'static [u8],
@@ -748,8 +745,8 @@ mod tests {
     #[case::flags_0x08(0x08, &b""[..], H2Error::HeadersPaddedMissingPadLength)]
     #[case::flags_0x20(0x20, &b"\0\0\0\0"[..], H2Error::HeadersPriorityTooShort)]
     #[case::flags_0x28(0x28, &b"\0\0\0\0\0"[..], H2Error::HeadersPriorityTooShort)]
-    #[case::flags_0x08_e516fd57(0x08, &b"\x01"[..], H2Error::HeadersPaddingExceedsPayload)]
-    #[case::flags_0x28_509065df(0x28, &b"\x01\0\0\0\x01\x10"[..], H2Error::HeadersPaddingExceedsPayload)]
+    #[case::pad_length_exceeds_remaining_payload(0x08, &b"\x01"[..], H2Error::HeadersPaddingExceedsPayload)]
+    #[case::pad_length_exceeds_payload_after_priority(0x28, &b"\x01\0\0\0\x01\x10"[..], H2Error::HeadersPaddingExceedsPayload)]
     fn header_fragment_rejects_truncated_prefixes_and_excess_padding(
         #[case] flags: u8,
         #[case] payload: &'static [u8],
@@ -1087,6 +1084,98 @@ mod tests {
     }
 
     #[test]
+    fn connect_keeps_authority_error_precedence() {
+        let check = |fields: &[(&[u8], &[u8])], expected| {
+            let mut decoder = Decoder::new(4096);
+            let result = decode_request_head(
+                &mut decoder,
+                encode_request_block(fields),
+                HeaderLimits::new(None, None),
+                DIRECT_HTTP,
+            );
+            assert!(
+                matches!(&result, Err(RequestHeadError::Stream {
+                error_code: ErrorCode::PROTOCOL_ERROR,
+                error,
+            }) if std::mem::discriminant(error) == std::mem::discriminant(&expected)),
+                "{result:?}"
+            );
+        };
+        check(
+            &[
+                (b":method", b"CONNECT"),
+                (b":authority", b"example.com:443"),
+                (b":authority", b"example.com:bad"),
+            ],
+            H2Error::InvalidRequestAuthority,
+        );
+        check(
+            &[
+                (b":method", b"CONNECT"),
+                (b":authority", b"example.com:443"),
+                (b":authority", b"example.com"),
+            ],
+            H2Error::DuplicateRequestPseudoField,
+        );
+        check(
+            &[
+                (b":method", b"CONNECT"),
+                (b":authority", b"[::1]"),
+                (b":scheme", b"https"),
+            ],
+            H2Error::ConnectWithSchemeOrPath,
+        );
+        check(
+            &[
+                (b":method", b"CONNECT"),
+                (b":authority", b"[::1]"),
+                (b"host", b"example.com"),
+            ],
+            H2Error::ConflictingRequestAuthority,
+        );
+        check(
+            &[(b":method", b"CONNECT"), (b":authority", b"[::1]")],
+            H2Error::InvalidConnectAuthority,
+        );
+    }
+
+    #[test]
+    fn connect_keeps_authority_port_syntax() {
+        for (fields, expected) in [
+            (
+                &[
+                    (b":method".as_slice(), b"CONNECT".as_slice()),
+                    (b":authority", b"[::1]:99999"),
+                ][..],
+                "[::1]:99999",
+            ),
+            (
+                &[
+                    (b":method".as_slice(), b"CONNECT".as_slice()),
+                    (b":authority", b"[::1]"),
+                    (b":scheme", b"https"),
+                    (b":path", b"/chat"),
+                    (b":protocol", b"websocket"),
+                ][..],
+                "[::1]",
+            ),
+        ] {
+            let mut decoder = Decoder::new(4096);
+            let request = decode_request_head(
+                &mut decoder,
+                encode_request_block(fields),
+                HeaderLimits::new(None, None),
+                DIRECT_HTTP,
+            )
+            .expect("valid CONNECT authority");
+            assert_eq!(
+                request.target.authority().map(RequestAuthority::as_str),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn connect_accepts_host_matching_authority() {
         let block = encode_request_block(&[
             (b":method", b"CONNECT"),
@@ -1125,6 +1214,41 @@ mod tests {
             Err(RequestHeadError::Reject {
                 status: status_code::REQUEST_HEADER_FIELDS_TOO_LARGE,
             })
+        ));
+    }
+
+    #[test]
+    fn repeated_content_length_keeps_the_stream_error_cause() {
+        let reject = |second: &[u8]| {
+            let block = encode_request_block(&[
+                (b":method", b"POST"),
+                (b":scheme", b"http"),
+                (b":authority", b"example.com"),
+                (b":path", b"/"),
+                (b"content-length", b"5"),
+                (b"content-length", second),
+            ]);
+            let Err(RequestHeadError::Stream {
+                error_code: ErrorCode::PROTOCOL_ERROR,
+                error,
+            }) = decode_request_head(
+                &mut Decoder::new(4096),
+                block,
+                HeaderLimits::new(None, None),
+                DIRECT_HTTP,
+            )
+            else {
+                panic!("expected a stream protocol error for {second:?}");
+            };
+            error
+        };
+        assert!(matches!(
+            reject(b"5, 6"),
+            H2Error::InvalidRequestContentLength
+        ));
+        assert!(matches!(
+            reject(b"6"),
+            H2Error::ConflictingRequestContentLength
         ));
     }
 

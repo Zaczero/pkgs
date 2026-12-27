@@ -11,9 +11,26 @@ use crate::websocket::{WebSocketCloseCode, close_code};
 /// Crate-wide error: a single pointer wide so every `Result<T, H2CornError>`
 /// on the request path (and every future holding one) stays small; the
 /// payload is boxed because errors are cold.
-#[derive(Debug, Error)]
-#[error(transparent)]
-pub(crate) struct H2CornError(Box<ErrorKind>);
+#[derive(Debug)]
+pub(crate) struct H2CornError(Box<Failure>);
+
+#[derive(Debug)]
+struct Failure {
+    kind: ErrorKind,
+    reported: bool,
+}
+
+impl fmt::Display for H2CornError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.kind(), f)
+    }
+}
+
+impl std::error::Error for H2CornError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.kind().source()
+    }
+}
 
 // Safety: error payloads own native data or PyErr, never attached Python borrows.
 // The I/O and task-panic variants erase their native payload types.
@@ -27,6 +44,8 @@ pub(crate) enum ErrorKind {
     Io(#[from] io::Error),
     #[error(transparent)]
     Join(#[from] JoinError),
+    #[error("background task failed: {0}")]
+    WaiterPanic(String),
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error(transparent)]
@@ -50,7 +69,10 @@ where
     E: Into<ErrorKind>,
 {
     fn from(err: E) -> Self {
-        Self(Box::new(err.into()))
+        Self(Box::new(Failure {
+            kind: err.into(),
+            reported: false,
+        }))
     }
 }
 
@@ -65,11 +87,17 @@ pub(crate) enum FailureDomain {
 
 impl H2CornError {
     pub(crate) const fn kind(&self) -> &ErrorKind {
-        &self.0
+        &self.0.kind
     }
 
     pub(crate) fn into_kind(self) -> ErrorKind {
-        *self.0
+        self.0.kind
+    }
+
+    /// A reported failure still propagates: for example HTTP/1 must close
+    /// the connection, but the outer owner must not log the error again.
+    pub(crate) const fn claim_report(&mut self) -> bool {
+        !std::mem::replace(&mut self.0.reported, true)
     }
 
     /// A closed channel alone remains an invariant failure. Only an owner
@@ -84,7 +112,7 @@ impl H2CornError {
     pub(crate) const fn failure_domain(&self) -> FailureDomain {
         match self.kind() {
             ErrorKind::Io(_) => FailureDomain::TransportIo,
-            ErrorKind::Join(_) => FailureDomain::InternalInvariant,
+            ErrorKind::Join(_) | ErrorKind::WaiterPanic(_) => FailureDomain::InternalInvariant,
             ErrorKind::Config(_) => FailureDomain::Configuration,
             ErrorKind::Python(_) | ErrorKind::Asgi(_) | ErrorKind::HttpResponse(_) => {
                 FailureDomain::AppContract
@@ -369,10 +397,6 @@ pub(crate) enum Http1Error {
     InvalidHeaderValue,
     #[error("absolute-form request target authority conflicted with Host")]
     ConflictingAbsoluteFormAuthority,
-    #[error("invalid Content-Length header")]
-    InvalidContentLength,
-    #[error("unsupported transfer coding")]
-    UnsupportedTransferCoding,
     #[error("HTTP/1.1 request body exceeds limit_request_body_size")]
     RequestBodyTooLarge,
     #[error("HTTP/1.1 request body exceeded limit_request_body_size")]
@@ -425,8 +449,6 @@ impl Http1Error {
             | Self::InvalidHeaderName
             | Self::InvalidHeaderValue
             | Self::ConflictingAbsoluteFormAuthority
-            | Self::InvalidContentLength
-            | Self::UnsupportedTransferCoding
             | Self::RequestBodyTooLarge
             | Self::RequestBodyLimitExceeded
             | Self::ChunkMissingCrlf
@@ -573,8 +595,6 @@ pub(crate) enum H2Error {
     ReceiveFlowControlWindowUnderflow,
     #[error("send flow-control window overflow")]
     SendFlowControlWindowOverflow,
-    #[error("received a frame larger than the advertised max frame size")]
-    FrameExceedsAdvertisedMaxSize,
     #[error("received a non-CONTINUATION frame while a field block was open")]
     FieldBlockInterrupted,
     #[error("field block exceeds h2_max_header_block_size")]
@@ -732,7 +752,6 @@ impl H2Error {
             | Self::DataOnIdleStream
             | Self::ReceiveFlowControlWindowUnderflow
             | Self::SendFlowControlWindowOverflow
-            | Self::FrameExceedsAdvertisedMaxSize
             | Self::FieldBlockInterrupted
             | Self::FieldBlockTooLarge
             | Self::FieldBlockAbandoned
@@ -863,6 +882,8 @@ pub(crate) enum ProxyError {
     ClosedBeforeHttp2Preface,
     #[error("client did not start with the HTTP/2 prior-knowledge preface")]
     InvalidHttp2Preface,
+    #[error("received a TLS ClientHello on a plaintext connection")]
+    TlsOnPlaintext,
     #[error("connection closed before any request bytes arrived")]
     ClosedBeforeAnyRequestBytes,
     #[error("connection closed before protocol detection completed")]
@@ -911,6 +932,7 @@ impl ProxyError {
             | Self::ProxyV1HeaderTooLong
             | Self::ExpectedProxyV1HeaderBeforeHttp2Preface
             | Self::ExpectedProxyV2HeaderBeforeHttp2Preface
+            | Self::TlsOnPlaintext
             | Self::InvalidHttp2Preface
             | Self::InvalidProxyV1Header
             | Self::ProxyV1HeaderMissingCrlf
@@ -1175,7 +1197,7 @@ mod tests {
             Http1Error::RequestHeadTimedOut, Http1Error::KeepAliveTimedOut, Http1Error::RequestBodyTimedOut,
             Http1Error::RequestHeadClosed, Http1Error::EmptyRequestHead, Http1Error::MalformedHeaderLine,
             Http1Error::InvalidHeaderName, Http1Error::InvalidHeaderValue, Http1Error::ConflictingAbsoluteFormAuthority,
-            Http1Error::InvalidContentLength, Http1Error::RequestBodyTooLarge, Http1Error::RequestBodyLimitExceeded,
+            Http1Error::RequestBodyTooLarge, Http1Error::RequestBodyLimitExceeded,
             Http1Error::RequestBodyClosed, Http1Error::ChunkedBodyClosed, Http1Error::ChunkedTrailersClosed,
             Http1Error::ChunkClosed, Http1Error::ChunkMissingCrlf, Http1Error::TrailerFieldTooLarge,
             Http1Error::TooManyTrailerFields, Http1Error::InvalidRequestLine, Http1Error::InvalidRequestMethod,
@@ -1217,7 +1239,7 @@ mod tests {
             H2Error::InvalidRequestStreamId, H2Error::ClientStreamIdsNotIncreasing, H2Error::HeadersOnClosedStream,
             H2Error::UnexpectedContinuationFrame, H2Error::ContinuationStreamIdMismatch, H2Error::DataMustNotUseStreamZero,
             H2Error::DataOnIdleStream, H2Error::ReceiveFlowControlWindowUnderflow, H2Error::SendFlowControlWindowOverflow,
-            H2Error::FrameExceedsAdvertisedMaxSize, H2Error::FieldBlockInterrupted, H2Error::FieldBlockTooLarge,
+            H2Error::FieldBlockInterrupted, H2Error::FieldBlockTooLarge,
             H2Error::FirstClientFrameMustBeSettings, H2Error::FirstClientSettingsMustNotAck,
             H2Error::InvalidPeerSettings { detail: "detail".into() }, H2Error::PingMustUseStreamZero,
             H2Error::PingPayloadInvalidLength, H2Error::WindowUpdatePayloadInvalidLength,
@@ -1250,7 +1272,7 @@ mod tests {
             ProxyError::InvalidProxyV2Header, ProxyError::ClosedWhileReadingProxyV2Header,
             ProxyError::ProxyV1HeaderTooLong, ProxyError::ClosedWhileReadingProxyV1Header,
             ProxyError::ExpectedProxyV1HeaderBeforeHttp2Preface, ProxyError::ExpectedProxyV2HeaderBeforeHttp2Preface,
-            ProxyError::ClosedBeforeHttp2Preface, ProxyError::InvalidHttp2Preface,
+            ProxyError::ClosedBeforeHttp2Preface, ProxyError::InvalidHttp2Preface, ProxyError::TlsOnPlaintext,
             ProxyError::ClosedBeforeAnyRequestBytes, ProxyError::ClosedBeforeProtocolDetection,
             ProxyError::InvalidProxyV1Header, ProxyError::ProxyV1HeaderMissingCrlf,
             ProxyError::UnsupportedProxyV1Transport, ProxyError::InvalidProxyV1SourceAddress,
@@ -1376,7 +1398,7 @@ mod tests {
         H2CornError::from(H2Error::ResponseHeadersAlreadySent),
         FailureDomain::AppContract
     )]
-    #[case::h2cornerror_from_h2error_responsetrailersonclose_0ad19b48(
+    #[case::trailers_on_closed_or_unopened_stream(
         H2CornError::from(H2Error::ResponseTrailersOnClosedOrUnopenedStream),
         FailureDomain::AppContract
     )]

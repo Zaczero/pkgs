@@ -70,10 +70,7 @@ enum IngestEvent {
     Continue,
     ShutdownChanged,
     Frame(FrameRead),
-    FrameLengthExceeded {
-        reset_stream: Option<StreamId>,
-        error: H2Error,
-    },
+    FrameError(FrameReadError),
     PeerClosed,
     Deadline(ConnectionDeadline),
 }
@@ -119,10 +116,11 @@ impl ConnectionDeadline {
     }
 }
 
+/// Only bodyless HTTP/1 requests upgrade to h2c. The unread bytes belong
+/// to the new connection, not to the request that becomes stream 1.
 pub(crate) struct UpgradedH2Request {
     pub buffer: BytesMut,
     pub request: RequestHead,
-    pub body: Bytes,
     pub policy: ResolvedRequestPolicy,
     pub peer_settings: PeerSettings,
 }
@@ -170,9 +168,12 @@ where
                 stream_id,
                 error_code,
             } => self.reset_request_stream(stream_id, error_code),
-            failure @ H2PeerFailure::Goaway { .. } => {
-                apply_peer_failure(&mut self.writer, self.last_client_stream_id, failure)
-            },
+            H2PeerFailure::Goaway { error_code, error } => Err(send_fatal_goaway(
+                &mut self.writer,
+                self.last_client_stream_id,
+                error_code,
+                error,
+            )),
         }
     }
 
@@ -204,9 +205,7 @@ impl<R, W> H2ConnectionState<R, W> {
             connection_window_threshold: input_window_update_threshold(
                 http2.initial_connection_window_size,
             ),
-            stream_window_threshold: input_window_update_threshold(
-                http2.initial_stream_window_size,
-            ),
+            stream_window_threshold: input_window_update_threshold(http2.initial_stream_window()),
             data_len,
             discarded_len: flow_control_len
                 .checked_sub(data_len)
@@ -232,10 +231,9 @@ impl<R, W> H2ConnectionState<R, W> {
 
     /// Validate, account, and deliver one DATA frame.
     ///
-    /// An ordinary frame touches the stream map once: its window update is
-    /// taken while the entry is already borrowed. Only the frame that ends the
-    /// stream looks again, because whether a window update may still be sent
-    /// depends on state `finish_request_input` has yet to change.
+    /// Only open input needs fresh stream credit or a new idle deadline.
+    /// `finish_request_input` closes the request and cancels its deadline;
+    /// a length mismatch removes the stream instead.
     ///
     /// Window updates and terminal actions are returned, never sent while the
     /// map entry is borrowed.
@@ -294,12 +292,11 @@ impl<R, W> H2ConnectionState<R, W> {
             }
         }
 
-        // Taken here for an ordinary frame: the request cannot be closed at
-        // this point (a closed one returned above), so the guard the
-        // end-of-stream path needs cannot apply.
-        let open_stream_update = (!end_stream && !stream.delivery.is_stopped())
-            .then(|| stream.receive_window.take_update(stream_window_threshold))
-            .flatten();
+        let stream_update = if !end_stream && !stream.delivery.is_stopped() {
+            stream.receive_window.take_update(stream_window_threshold)
+        } else {
+            None
+        };
 
         if !data.is_empty() {
             if !stream.ingress.accepts_chunk(data.len()) {
@@ -317,7 +314,9 @@ impl<R, W> H2ConnectionState<R, W> {
                         .take_update(connection_window_threshold),
                 };
             }
-            if let Some(timeout) = stream.body_idle_timeout(stream_id, &self.request_tasks) {
+            if !end_stream
+                && let Some(timeout) = stream.body_idle_timeout(stream_id, &self.request_tasks)
+            {
                 self.request_deadlines.reschedule_after(
                     state::RequestInputDeadlineKey::body(stream_id),
                     TokioInstant::now(),
@@ -342,14 +341,6 @@ impl<R, W> H2ConnectionState<R, W> {
         let connection_update = self
             .connection_window
             .take_update(connection_window_threshold);
-        let stream_update = if end_stream {
-            self.streams
-                .get_mut(stream_id)
-                .filter(|stream| !stream.state.request_is_closed())
-                .and_then(|stream| stream.receive_window.take_update(stream_window_threshold))
-        } else {
-            open_stream_update
-        };
 
         DataIngress::Accepted {
             connection_update,
@@ -435,7 +426,7 @@ where
     let mut streams_with_credit = SmallVec::<[StreamId; 8]>::new();
     let mut ready_streams = SmallVec::<[StreamId; 8]>::new();
     let stream_window_threshold =
-        input_window_update_threshold(state.context.config.http2.initial_stream_window_size);
+        input_window_update_threshold(state.context.config.http2.initial_stream_window());
 
     {
         state
@@ -496,28 +487,22 @@ where
     Ok(())
 }
 
-fn apply_peer_failure<W>(
+/// Close writer ingress and enqueue a terminal GOAWAY. A failure to enqueue
+/// takes precedence; otherwise return the original error for connection shutdown.
+fn send_fatal_goaway<W>(
     writer: &mut WriterState<W>,
     last_stream_id: Option<StreamId>,
-    failure: H2PeerFailure,
-) -> Result<(), H2CornError>
+    error_code: ErrorCode,
+    error: H2CornError,
+) -> H2CornError
 where
     W: WriteTarget,
 {
-    match failure {
-        H2PeerFailure::Goaway { error_code, error } => {
-            let message = error.to_string().into_bytes();
-            writer.goaway(last_stream_id, error_code, message, true)?;
-            Err(error)
-        },
-        H2PeerFailure::Reset {
-            stream_id,
-            error_code,
-        } => {
-            writer.reset_stream(stream_id, error_code)?;
-            Ok(())
-        },
-    }
+    let message = error.to_string().into_bytes();
+    writer
+        .goaway(last_stream_id, error_code, message, true)
+        .err()
+        .unwrap_or(error)
 }
 
 fn begin_graceful_shutdown<W>(
@@ -559,7 +544,7 @@ where
                 .connection
                 .config
                 .http2
-                .initial_stream_window_size
+                .initial_stream_window()
                 .get(),
         ),
     );
@@ -583,24 +568,20 @@ where
             return reject_request_head(&mut ctx, stream_id, end_stream, None, status);
         },
         Err(RequestHeadError::Connection { error_code, error }) => {
-            apply_peer_failure(
+            return Err(send_fatal_goaway(
                 ctx.writer,
                 ctx.last_client_stream_id,
-                H2PeerFailure::connection(error_code, error),
-            )?;
-            return Ok(());
+                error_code,
+                error.into(),
+            ));
         },
         Err(RequestHeadError::Stream { error_code, error }) => {
             crate::server::report_request_failure(
                 ctx.spawn.connection.config.log_format,
                 Err(error.into()),
             );
-            apply_peer_failure(
-                ctx.writer,
-                ctx.last_client_stream_id,
-                H2PeerFailure::stream(stream_id, error_code),
-            )?;
-            return Ok(());
+            // The rejected request never acquired an inbound stream or task.
+            return ctx.writer.reset_stream(stream_id, error_code);
         },
     };
 
@@ -623,14 +604,14 @@ where
         },
     };
     ctx.writer
-        .register_stream(stream_id, policy.timeout_h2_response_stall);
+        .register_stream(stream_id, policy.timeout_response_stall);
     if let Some(rejected) = spawn_request_stream(
         stream_id,
         request,
         end_stream,
         policy,
         ctx.connection,
-        ctx.spawn,
+        &mut ctx.spawn,
     ) {
         ctx.writer
             .send_headers(stream_id, rejected.status, rejected.headers, true)?;
@@ -673,23 +654,18 @@ where
     .await
     .map_err(|_| H2Error::Http2HandshakeTimedOut)?;
     if let Err(error) = preface {
-        return crate::server::close_invalid_h2_preface(
+        return Err(crate::server::close_invalid_h2_preface(
             &mut reader,
             &mut writer,
-            &connection.config,
+            connection.config.timeout_graceful_shutdown,
             error,
         )
-        .await;
+        .await);
     }
     let peer_settings = upgraded.peer_settings;
     let mut connection =
         start_h2_connection(reader, writer, connection, shutdown, Some(peer_settings)).await?;
-    seed_upgraded_request(
-        &mut connection,
-        upgraded.request,
-        upgraded.body,
-        upgraded.policy,
-    )?;
+    seed_upgraded_request(&mut connection, upgraded.request, upgraded.policy)?;
     run_h2_connection(Box::new(connection)).await
 }
 
@@ -756,7 +732,6 @@ where
 fn seed_upgraded_request<R, W>(
     connection: &mut H2ConnectionState<R, W>,
     request: RequestHead,
-    body: Bytes,
     policy: ResolvedRequestPolicy,
 ) -> Result<(), H2CornError>
 where
@@ -765,14 +740,14 @@ where
     let stream_id = StreamId::new(1).expect("value is non-zero");
     connection
         .writer
-        .register_stream(stream_id, policy.timeout_h2_response_stall);
+        .register_stream(stream_id, policy.timeout_response_stall);
     if let Some(rejected) = spawn_request_stream(
         stream_id,
         request,
-        body.is_empty(),
+        true,
         policy,
         &connection.connection,
-        RequestSpawnContext {
+        &mut RequestSpawnContext {
             streams: &mut connection.streams,
             connection: &connection.context,
             tasks: &mut connection.request_tasks,
@@ -783,22 +758,6 @@ where
             .writer
             .send_headers(stream_id, rejected.status, rejected.headers, true)?;
     }
-    if !body.is_empty()
-        && let Some(stream) = connection.streams.get_mut(stream_id)
-    {
-        if stream.ingress.accepts_chunk(body.len()) {
-            stream.delivery.push(StreamInput::data(body));
-            if matches!(
-                connection.finish_request_input(stream_id),
-                Some(RequestInputClose::ContentLengthMismatch)
-            ) {
-                connection.reset_request_stream(stream_id, ErrorCode::PROTOCOL_ERROR)?;
-            }
-        } else {
-            connection.reset_request_stream(stream_id, ErrorCode::PROTOCOL_ERROR)?;
-        }
-    }
-    connection.refresh_body_deadline(stream_id);
     connection.last_client_stream_id = Some(stream_id);
     Ok(())
 }
@@ -817,8 +776,7 @@ where
     W: WriteTarget,
 {
     if state.header_block_too_large(fragment.block.len()) {
-        state.peer_failure(header_block_too_large())?;
-        return Ok(());
+        return state.peer_failure(header_block_too_large());
     }
     if fragment.end_headers {
         finish_header_block(state, stream_id, target, fragment.block)
@@ -910,8 +868,7 @@ where
         },
         HeaderBlockTarget::RejectedNew { error_code } => {
             if let Err(err) = decode_discarded_header_block(&mut state.decoder, block) {
-                state.peer_failure(discarded_block_compression_failure(err))?;
-                return Ok(());
+                return state.peer_failure(discarded_block_compression_failure(err));
             }
             state.writer.reset_stream(stream_id, error_code)?;
         },
@@ -943,8 +900,7 @@ where
     let stream_id = match frame.header.stream_id {
         Some(stream_id) if stream_id.is_client_initiated() => stream_id,
         _ => {
-            state.peer_failure(H2PeerFailure::protocol(H2Error::InvalidRequestStreamId))?;
-            return Ok(());
+            return state.peer_failure(H2PeerFailure::protocol(H2Error::InvalidRequestStreamId));
         },
     };
     let stream = state.streams.get(stream_id);
@@ -959,18 +915,16 @@ where
             .last_client_stream_id
             .is_some_and(|last| stream_id < last)
     {
-        state.peer_failure(H2PeerFailure::protocol(
+        return state.peer_failure(H2PeerFailure::protocol(
             H2Error::ClientStreamIdsNotIncreasing,
-        ))?;
-        return Ok(());
+        ));
     }
 
     // 1. Parse HEADERS framing and priority fields.
     let fragment = match parse_header_block_fragment(frame) {
         Ok(fragment) => fragment,
         Err(err) => {
-            state.peer_failure(H2PeerFailure::protocol(err))?;
-            return Ok(());
+            return state.peer_failure(H2PeerFailure::protocol(err));
         },
     };
 
@@ -988,11 +942,10 @@ where
             error_code: ErrorCode::STREAM_CLOSED,
         },
         Some(StreamLifecycle::Closed) => {
-            state.peer_failure(H2PeerFailure::connection(
+            return state.peer_failure(H2PeerFailure::connection(
                 ErrorCode::STREAM_CLOSED,
                 H2Error::HeadersOnClosedStream,
-            ))?;
-            return Ok(());
+            ));
         },
         None => {
             if state.should_refuse_new_streams() {
@@ -1033,25 +986,22 @@ where
     W: WriteTarget,
 {
     let Some(mut pending) = state.pending_headers.take() else {
-        state.peer_failure(H2PeerFailure::protocol(
+        return state.peer_failure(H2PeerFailure::protocol(
             H2Error::UnexpectedContinuationFrame,
-        ))?;
-        return Ok(());
+        ));
     };
     // Every CONTINUATION must use the pending stream.
     if frame.header.stream_id != Some(pending.stream_id) {
         state.cancel_header_deadline(pending.stream_id);
-        state.peer_failure(H2PeerFailure::protocol(
+        return state.peer_failure(H2PeerFailure::protocol(
             H2Error::ContinuationStreamIdMismatch,
-        ))?;
-        return Ok(());
+        ));
     }
 
     pending.block.extend_from_slice(frame.payload.as_ref());
     if state.header_block_too_large(pending.block.len()) {
         state.cancel_header_deadline(pending.stream_id);
-        state.peer_failure(header_block_too_large())?;
-        return Ok(());
+        return state.peer_failure(header_block_too_large());
     }
     if frame.header.flags.contains(FrameFlags::END_HEADERS) {
         state.cancel_header_deadline(pending.stream_id);
@@ -1084,13 +1034,11 @@ where
     let (data, end_stream) = match parse_data_payload(frame.payload, header.flags) {
         Ok(parsed) => parsed,
         Err(err) => {
-            state.peer_failure(H2PeerFailure::protocol(err))?;
-            return Ok(());
+            return state.peer_failure(H2PeerFailure::protocol(err));
         },
     };
     let Some(stream_id) = header.stream_id else {
-        state.peer_failure(H2PeerFailure::protocol(H2Error::DataMustNotUseStreamZero))?;
-        return Ok(());
+        return state.peer_failure(H2PeerFailure::protocol(H2Error::DataMustNotUseStreamZero));
     };
 
     match state.receive_data_frame(stream_id, data, flow_control_len, end_stream) {
@@ -1126,8 +1074,7 @@ where
                     .writer
                     .send_window_update(WindowTarget::Connection, increment)?;
             }
-            state.peer_failure(H2PeerFailure::stream(stream_id, ErrorCode::PROTOCOL_ERROR))?;
-            Ok(())
+            state.peer_failure(H2PeerFailure::stream(stream_id, ErrorCode::PROTOCOL_ERROR))
         },
         DataIngress::Accepted {
             connection_update,
@@ -1147,11 +1094,7 @@ where
             match end {
                 None | Some(DataEnd::Settled) => Ok(()),
                 Some(DataEnd::ContentLengthMismatch) => {
-                    state.peer_failure(H2PeerFailure::stream(
-                        stream_id,
-                        ErrorCode::PROTOCOL_ERROR,
-                    ))?;
-                    Ok(())
+                    state.peer_failure(H2PeerFailure::stream(stream_id, ErrorCode::PROTOCOL_ERROR))
                 },
             }
         },
@@ -1296,7 +1239,6 @@ where
             }
         }
         prepare_connection_egress(state).await?;
-        let mut stop_after_flush = false;
         let event = ingest_connection_input(state).await?;
         if matches!(&event, IngestEvent::Frame(_)) {
             consecutive_peer_frames = consecutive_peer_frames
@@ -1308,15 +1250,10 @@ where
         match event {
             IngestEvent::Continue => {},
             IngestEvent::PeerClosed => return Ok(()),
-            IngestEvent::FrameLengthExceeded {
-                reset_stream,
-                error,
-            } => {
-                handle_frame_length_exceeded(state, reset_stream, error)?;
-            },
+            IngestEvent::FrameError(error) => handle_frame_error(state, error)?,
             IngestEvent::Deadline(deadline) => match deadline {
                 ConnectionDeadline::Drain(_) | ConnectionDeadline::KeepAlive(_) => {
-                    stop_after_flush = true;
+                    return Ok(());
                 },
                 ConnectionDeadline::RequestInput(_) => {
                     if let Some(deadline) =
@@ -1334,6 +1271,9 @@ where
                     }
                 },
                 ConnectionDeadline::WriteStall(_) => {
+                    if !state.writer.write_stalled(TokioInstant::now()) {
+                        continue;
+                    }
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "HTTP/2 transport output stalled",
@@ -1352,15 +1292,12 @@ where
                 }
             },
             IngestEvent::Frame(frame) => {
-                if advance_connection_with_peer_frame(state, frame)? {
-                    stop_after_flush = true;
-                }
+                advance_connection_with_peer_frame(state, frame)?;
                 // Drain any additional complete frames already sitting in the
                 // read buffer before re-entering `tokio::select!` and
                 // recomputing deadlines. Bounded by `MAX_CONSECUTIVE_PEER_FRAMES`
                 // and shutdown visibility to preserve fairness and cancellation.
-                while !(stop_after_flush
-                    || state.should_stop()
+                while !(state.should_stop()
                     || consecutive_peer_frames >= MAX_CONSECUTIVE_PEER_FRAMES
                     || (state.drain_state.server_deadline().is_none()
                         && state.shutdown.has_changed().unwrap_or(false)))
@@ -1373,25 +1310,11 @@ where
                             consecutive_peer_frames = consecutive_peer_frames
                                 .checked_add(1)
                                 .expect("peer-frame turns are bounded by their fairness quantum");
-                            if advance_connection_with_peer_frame(state, buffered_frame)? {
-                                stop_after_flush = true;
-                            }
+                            advance_connection_with_peer_frame(state, buffered_frame)?;
                         },
                         Ok(None) => break,
                         Err(err) => {
-                            match map_frame_ingest_result(Err(err))? {
-                                IngestEvent::FrameLengthExceeded {
-                                    reset_stream,
-                                    error,
-                                } => handle_frame_length_exceeded(state, reset_stream, error)?,
-                                IngestEvent::Continue
-                                | IngestEvent::ShutdownChanged
-                                | IngestEvent::Frame(_)
-                                | IngestEvent::PeerClosed
-                                | IngestEvent::Deadline(_) => {
-                                    unreachable!("error mapping only produces FrameLengthExceeded")
-                                },
-                            }
+                            handle_frame_error(state, err)?;
                             break;
                         },
                     }
@@ -1399,24 +1322,33 @@ where
             },
         }
 
-        if stop_after_flush || state.should_stop() {
+        if state.should_stop() {
             return Ok(());
         }
-        if consecutive_peer_frames >= MAX_CONSECUTIVE_PEER_FRAMES {
+        // Preparation and select can both consume Pending while another
+        // branch is ready. Carry the writer's yield to the connection task.
+        if state.writer.take_write_yield() || consecutive_peer_frames >= MAX_CONSECUTIVE_PEER_FRAMES
+        {
             yield_now().await;
             consecutive_peer_frames = 0;
         }
     }
 }
 
-fn handle_frame_length_exceeded<R, W>(
+fn handle_frame_error<R, W>(
     state: &mut H2ConnectionState<R, W>,
-    reset_stream: Option<StreamId>,
-    error: H2Error,
+    error: FrameReadError,
 ) -> Result<(), H2CornError>
 where
     W: WriteTarget,
 {
+    let (reset_stream, error) = match error {
+        FrameReadError::Other(err) => return Err(err),
+        FrameReadError::DeclaredPayloadLength {
+            reset_stream,
+            error,
+        } => (reset_stream, error),
+    };
     // RFC 9113 6.3 makes a wrong-length PRIORITY a stream error,
     // but 6.4 forbids sending RST_STREAM for an idle stream and
     // requires a peer that receives one to fail the connection. An
@@ -1503,48 +1435,6 @@ where
     Ok(())
 }
 
-fn map_frame_ingest_result(
-    frame: Result<Option<FrameRead>, FrameReadError>,
-) -> Result<IngestEvent, H2CornError> {
-    match frame {
-        Ok(Some(frame)) => Ok(IngestEvent::Frame(frame)),
-        Ok(None) => Ok(IngestEvent::PeerClosed),
-        Err(FrameReadError::DeclaredPayloadLength {
-            reset_stream,
-            error,
-        }) => Ok(IngestEvent::FrameLengthExceeded {
-            reset_stream,
-            error,
-        }),
-        Err(FrameReadError::Other(err)) => match err.into_kind() {
-            ErrorKind::H2(
-                error @ (H2Error::FrameLengthExceedsPeerMax { .. }
-                | H2Error::SettingsAckPayloadNotEmpty
-                | H2Error::SettingsPayloadLengthInvalid
-                | H2Error::PingPayloadInvalidLength
-                | H2Error::WindowUpdatePayloadInvalidLength
-                | H2Error::RstStreamPayloadInvalidLength
-                | H2Error::PriorityPayloadInvalidLength
-                | H2Error::InvalidGoawayFrame),
-            ) => Ok(IngestEvent::FrameLengthExceeded {
-                reset_stream: None,
-                error,
-            }),
-            kind @ (ErrorKind::Python(_)
-            | ErrorKind::Io(_)
-            | ErrorKind::Join(_)
-            | ErrorKind::Config(_)
-            | ErrorKind::Asgi(_)
-            | ErrorKind::Http1(_)
-            | ErrorKind::HttpResponse(_)
-            | ErrorKind::H2(_)
-            | ErrorKind::Pathsend(_)
-            | ErrorKind::Proxy(_)
-            | ErrorKind::WebSocket(_)) => Err(kind.into()),
-        },
-    }
-}
-
 fn next_connection_deadline<R, W>(state: &H2ConnectionState<R, W>) -> Option<ConnectionDeadline>
 where
     W: WriteTarget,
@@ -1617,8 +1507,20 @@ where
             let output = state.writer.poll_egress(cx);
             let frame = std::pin::pin!(state.reader.read_frame(state.local_max_frame_size.as_usize())).as_mut().poll(cx);
             if let Poll::Ready(Err(error)) = output { return Poll::Ready(Err(error)); }
-            if let Poll::Ready(frame) = frame { return Poll::Ready(map_frame_ingest_result(frame)); }
-            if output.is_ready() { Poll::Ready(Ok(IngestEvent::Continue)) } else { Poll::Pending }
+            if let Poll::Ready(frame) = frame {
+                return Poll::Ready(Ok(match frame {
+                    Ok(Some(frame)) => IngestEvent::Frame(frame),
+                    Ok(None) => IngestEvent::PeerClosed,
+                    Err(error) => IngestEvent::FrameError(error),
+                }));
+            }
+            // Preparing a frame may have armed a deadline after the select
+            // captured its timer. A full socket need never wake us again.
+            if output.is_ready() || state.writer.next_write_deadline().is_some_and(|write| {
+                next_deadline.is_none_or(|current| write < current.instant())
+            }) {
+                Poll::Ready(Ok(IngestEvent::Continue))
+            } else { Poll::Pending }
         }) => result,
         () = &mut outbound_notified => Ok(IngestEvent::Continue),
         () = &mut input_notified => Ok(IngestEvent::Continue),
@@ -1653,7 +1555,7 @@ where
     Ok(())
 }
 
-/// Wire-shape validation for `SETTINGS`; `Ok(None)` is a valid ACK.
+/// Wire-shape validation for `SETTINGS`; an ACK carries no settings.
 fn validate_settings_frame(frame: &RawFrame) -> Result<SettingsFrame, H2PeerFailure> {
     if frame.header.stream_id.is_some() {
         return Err(H2PeerFailure::protocol(H2Error::SettingsMustUseStreamZero));
@@ -1698,7 +1600,7 @@ where
     }
 }
 
-/// Wire-shape validation for `PING`; `Ok(None)` is a valid ACK.
+/// Wire-shape validation for `PING`; an ACK needs no reply.
 fn validate_ping_frame(frame: &RawFrame) -> Result<PingFrame, H2PeerFailure> {
     if frame.header.stream_id.is_some() {
         return Err(H2PeerFailure::protocol(H2Error::PingMustUseStreamZero));
@@ -1754,7 +1656,7 @@ fn validate_window_update_frame(frame: &RawFrame) -> Result<WindowUpdateFrame, H
 fn handle_window_update_frame<R, W>(
     state: &mut H2ConnectionState<R, W>,
     frame: &RawFrame,
-) -> Result<bool, H2CornError>
+) -> Result<(), H2CornError>
 where
     W: WriteTarget,
 {
@@ -1763,21 +1665,18 @@ where
         increment,
     } = match validate_window_update_frame(frame) {
         Ok(update) => update,
-        Err(failure) => {
-            state.peer_failure(failure)?;
-            return Ok(false);
-        },
+        Err(failure) => return state.peer_failure(failure),
     };
     if let Some(stream_id) = stream_id {
         match state.receive_state(stream_id) {
             None => {
-                state.peer_failure(H2PeerFailure::protocol(H2Error::WindowUpdateOnIdleStream))?;
-                return Ok(false);
+                return state
+                    .peer_failure(H2PeerFailure::protocol(H2Error::WindowUpdateOnIdleStream));
             },
             // RFC 9113 §5.1 permits updates that raced with stream closure.
             // They have no send-window owner left, so ignoring them is the
             // only action that cannot recreate writer state.
-            Some(lifecycle) if !stream_owns_send_window(lifecycle) => return Ok(false),
+            Some(lifecycle) if !stream_owns_send_window(lifecycle) => return Ok(()),
             Some(_) => {},
         }
         if state
@@ -1785,21 +1684,19 @@ where
             .grant_stream_window(stream_id, increment)
             .is_err()
         {
-            state.peer_failure(H2PeerFailure::stream(
+            return state.peer_failure(H2PeerFailure::stream(
                 stream_id,
                 ErrorCode::FLOW_CONTROL_ERROR,
-            ))?;
+            ));
         }
-        Ok(false)
+        Ok(())
     } else {
         match state.writer.grant_connection_window(increment) {
-            Ok(()) => Ok(false),
-            Err(WindowOverflow) => state
-                .peer_failure(H2PeerFailure::connection(
-                    ErrorCode::FLOW_CONTROL_ERROR,
-                    H2Error::SendFlowControlWindowOverflow,
-                ))
-                .map(|()| true),
+            Ok(()) => Ok(()),
+            Err(WindowOverflow) => state.peer_failure(H2PeerFailure::connection(
+                ErrorCode::FLOW_CONTROL_ERROR,
+                H2Error::SendFlowControlWindowOverflow,
+            )),
         }
     }
 }
@@ -1845,8 +1742,7 @@ where
     };
     match state.receive_state(stream_id) {
         None => {
-            state.peer_failure(H2PeerFailure::protocol(H2Error::RstStreamOnIdleStream))?;
-            return Ok(());
+            return state.peer_failure(H2PeerFailure::protocol(H2Error::RstStreamOnIdleStream));
         },
         Some(StreamLifecycle::Closed) => return Ok(()),
         Some(
@@ -1910,73 +1806,24 @@ where
     }
 }
 
-fn reject_oversized_frame<R, W>(
-    state: &mut H2ConnectionState<R, W>,
-    frame: &RawFrame,
-) -> Result<bool, H2CornError>
-where
-    W: WriteTarget,
-{
-    if frame.payload.len() <= state.local_max_frame_size.as_usize() {
-        return Ok(false);
-    }
-    let error_code = ErrorCode::FRAME_SIZE_ERROR;
-    match frame.header.stream_id {
-        None => {
-            state.peer_failure(H2PeerFailure::connection(
-                error_code,
-                H2Error::FrameExceedsAdvertisedMaxSize,
-            ))?;
-        },
-        Some(_stream_id)
-            if matches!(
-                frame.header.frame_type,
-                FrameType::HEADERS
-                    | FrameType::CONTINUATION
-                    | FrameType::PUSH_PROMISE
-                    | FrameType::SETTINGS
-            ) =>
-        {
-            state.peer_failure(H2PeerFailure::connection(
-                error_code,
-                H2Error::FrameExceedsAdvertisedMaxSize,
-            ))?;
-        },
-        Some(stream_id) => {
-            state.peer_failure(H2PeerFailure::stream(stream_id, error_code))?;
-        },
-    }
-    Ok(true)
-}
-
 fn validate_frame_order<R, W>(
     state: &mut H2ConnectionState<R, W>,
     header: FrameHeader,
-) -> Result<bool, H2CornError>
-where
-    W: WriteTarget,
-{
+) -> Result<(), H2Error> {
     if state.pending_headers.is_some() && header.frame_type != FrameType::CONTINUATION {
-        state.peer_failure(H2PeerFailure::protocol(H2Error::FieldBlockInterrupted))?;
-        return Ok(false);
+        return Err(H2Error::FieldBlockInterrupted);
     }
     if state.client_preface == ClientPrefaceState::Active {
-        return Ok(true);
+        return Ok(());
     }
     if header.frame_type != FrameType::SETTINGS {
-        state.peer_failure(H2PeerFailure::protocol(
-            H2Error::FirstClientFrameMustBeSettings,
-        ))?;
-        return Ok(false);
+        return Err(H2Error::FirstClientFrameMustBeSettings);
     }
     if header.flags.contains(FrameFlags::ACK) {
-        state.peer_failure(H2PeerFailure::protocol(
-            H2Error::FirstClientSettingsMustNotAck,
-        ))?;
-        return Ok(false);
+        return Err(H2Error::FirstClientSettingsMustNotAck);
     }
     state.client_preface = ClientPrefaceState::Active;
-    Ok(true)
+    Ok(())
 }
 
 fn validate_goaway_frame(frame: &RawFrame) -> Result<(), H2PeerFailure> {
@@ -2003,89 +1850,39 @@ where
     Ok(())
 }
 
-fn reject_push_promise<R, W>(state: &mut H2ConnectionState<R, W>) -> Result<(), H2CornError>
-where
-    W: WriteTarget,
-{
-    state.peer_failure(H2PeerFailure::protocol(H2Error::UnexpectedPushPromise))
-}
-
 fn advance_connection_with_peer_frame<R, W>(
     state: &mut H2ConnectionState<R, W>,
     frame: FrameRead,
-) -> Result<bool, H2CornError>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static + WriteTarget,
-{
-    match frame {
-        FrameRead::Handled(frame, kind) => {
-            advance_connection_with_handled_frame(state, frame, kind)
-        },
-        FrameRead::Ignored(header) => advance_connection_with_ignored_frame(state, header),
-    }
-}
-
-fn advance_connection_with_handled_frame<R, W>(
-    state: &mut H2ConnectionState<R, W>,
-    frame: RawFrame,
-    kind: HandledFrameKind,
-) -> Result<bool, H2CornError>
+) -> Result<(), H2CornError>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static + WriteTarget,
 {
     apply_writer_feedback(state)?;
-
-    if reject_oversized_frame(state, &frame)? {
-        return Ok(false);
+    let header = match &frame {
+        FrameRead::Handled(frame, _) => frame.header,
+        FrameRead::Ignored(header) => *header,
+    };
+    if let Err(error) = validate_frame_order(state, header) {
+        return state.peer_failure(H2PeerFailure::protocol(error));
     }
-    if !validate_frame_order(state, frame.header)? {
-        return Ok(false);
-    }
-
+    let FrameRead::Handled(frame, kind) = frame else {
+        return Ok(());
+    };
     match kind {
-        HandledFrameKind::Settings => {
-            handle_settings_frame(state, &frame)?;
-        },
-        HandledFrameKind::Ping => {
-            handle_ping_frame(state, &frame)?;
-        },
-        HandledFrameKind::WindowUpdate => return handle_window_update_frame(state, &frame),
-        HandledFrameKind::RstStream => {
-            handle_rst_stream_frame(state, &frame)?;
-        },
-        HandledFrameKind::Goaway => {
-            handle_goaway_frame(state, &frame)?;
-        },
-        HandledFrameKind::Priority => {
-            handle_priority_frame(state, &frame)?;
-        },
+        HandledFrameKind::Settings => handle_settings_frame(state, &frame),
+        HandledFrameKind::Ping => handle_ping_frame(state, &frame),
+        HandledFrameKind::WindowUpdate => handle_window_update_frame(state, &frame),
+        HandledFrameKind::RstStream => handle_rst_stream_frame(state, &frame),
+        HandledFrameKind::Goaway => handle_goaway_frame(state, &frame),
+        HandledFrameKind::Priority => handle_priority_frame(state, &frame),
         HandledFrameKind::PushPromise => {
-            reject_push_promise(state)?;
+            state.peer_failure(H2PeerFailure::protocol(H2Error::UnexpectedPushPromise))
         },
-        HandledFrameKind::Headers => {
-            handle_headers_frame(state, frame)?;
-        },
-        HandledFrameKind::Continuation => {
-            handle_continuation_frame(state, &frame)?;
-        },
-        HandledFrameKind::Data => {
-            handle_data_frame(state, frame)?;
-        },
+        HandledFrameKind::Headers => handle_headers_frame(state, frame),
+        HandledFrameKind::Continuation => handle_continuation_frame(state, &frame),
+        HandledFrameKind::Data => handle_data_frame(state, frame),
     }
-    Ok(false)
-}
-
-fn advance_connection_with_ignored_frame<R, W>(
-    state: &mut H2ConnectionState<R, W>,
-    header: FrameHeader,
-) -> Result<bool, H2CornError>
-where
-    W: WriteTarget,
-{
-    apply_writer_feedback(state)?;
-    Ok(!validate_frame_order(state, header)?)
 }
 
 fn parse_data_payload(payload: Bytes, flags: FrameFlags) -> Result<(Bytes, bool), H2CornError> {
@@ -2333,6 +2130,69 @@ mod tests {
             7,
             "local progress must not require an unblocked write"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "context moves into connection state for the lifetime of the test"
+    )]
+    async fn preparing_data_during_select_arms_the_socket_deadline() {
+        use pyo3::Python;
+        use tokio::io::duplex;
+
+        use crate::runtime::test_fixtures;
+
+        Python::initialize();
+        let mut config = test_fixtures::server_config_parts();
+        config.http2.timeout_write = Some(Duration::from_secs(10));
+        config.timeout_keep_alive = None;
+        let context =
+            Python::attach(|py| test_fixtures::connection_context_with(py, Arc::new(config)));
+        let target = writer::GatedWriter::new(usize::MAX, true);
+        let gate = Arc::clone(&target.0);
+        let (mut output, handle) = writer::init_writer(target, Arc::clone(&context.config), None)
+            .await
+            .unwrap();
+        let id = StreamId::new(1).unwrap();
+        output.register_stream(id, None);
+        output
+            .send_headers(id, status_code::OK, ResponseHeaders::new(), false)
+            .unwrap();
+        output.flush().await.unwrap();
+        gate.lock().allowance = 0;
+        handle
+            .send_data(id, bytes::Bytes::from_static(b"blocked"), None, true)
+            .await
+            .unwrap();
+        handle.outbound_notified().await;
+        output.drain_app_writes().unwrap();
+        assert!(output.next_write_deadline().is_none());
+        let (_peer, input) = duplex(256);
+        let (_shutdown, shutdown_rx) = watch::channel(ShutdownState::Running);
+        let mut state = H2ConnectionState::new(
+            frame::BufferedConnectionReader::new(input),
+            handle,
+            output,
+            context,
+            shutdown_rx,
+            ConnectionDrainState::Accepting,
+        );
+        let event = tokio::time::timeout(Duration::from_secs(11), async {
+            loop {
+                let event = ingest_connection_input(&mut state).await.unwrap();
+                if !matches!(event, IngestEvent::Continue) {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("blocked output must wake without further input");
+        assert!(matches!(
+            event,
+            IngestEvent::Deadline(ConnectionDeadline::WriteStall(_))
+        ));
     }
 
     #[expect(

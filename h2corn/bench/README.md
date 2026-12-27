@@ -58,8 +58,7 @@ substitute for the deployment throughput and streaming comparisons.
 
 ## Comparison conditions
 
-- Server order is rotated within paired blocks. Servers and load generators
-  are not CPU-pinned.
+- Server order is rotated within paired blocks.
 - HTTP servers use the same application, standard asyncio, aligned settings,
   and access logging to `/dev/null`. HTTP/1 uses h11 for Uvicorn and the Python
   parser for Gunicorn. Their selected releases do not support the cleartext

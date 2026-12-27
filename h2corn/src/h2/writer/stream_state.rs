@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::mem;
 
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::bridge::PayloadBytes;
@@ -177,22 +178,28 @@ pub(super) enum ResponseWriteState {
 
 #[derive(Debug)]
 pub(super) struct StreamWriteState {
+    pub(super) can_expand_input: bool,
     pub(super) send_window: i32,
     pub(super) timeout_response_stall: Option<std::time::Duration>,
     pub(super) scheduled: bool,
     /// A peer half-close orders the final NO_ERROR reset after our DATA.
     pub(super) reset_after_body: bool,
+    /// The response driver waits before submitting another event, so the
+    /// next DATA drain marks exactly this segment (including preloaded paths).
+    pub(super) file_written: Option<oneshot::Sender<()>>,
     response: ResponseWriteState,
 }
 
 impl StreamWriteState {
     pub(super) fn new(initial_window: i64) -> Self {
         Self {
+            can_expand_input: true,
             send_window: i32::try_from(initial_window)
                 .expect("HTTP/2 stream send windows fit the signed 31-bit domain"),
             timeout_response_stall: None,
             scheduled: false,
             reset_after_body: false,
+            file_written: None,
             response: ResponseWriteState::AwaitingHeaders,
         }
     }
@@ -404,7 +411,7 @@ impl StreamWriteState {
 }
 
 impl StreamBodyState {
-    pub(super) const fn is_idle(&self) -> bool {
+    const fn is_idle(&self) -> bool {
         matches!(self, Self::Idle)
     }
 

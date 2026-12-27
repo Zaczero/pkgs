@@ -2,7 +2,7 @@ mod decoder;
 mod dynamic_table;
 mod encoder;
 mod field;
-pub(crate) mod huffman;
+mod huffman;
 mod static_table;
 
 pub(crate) use crate::hpack::decoder::{Decoder, DecoderError};

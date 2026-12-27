@@ -8,6 +8,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt as _, BufWriter};
 
 use super::{StreamWriteStates, WriterState};
 use crate::bridge::PayloadBytes;
+use crate::config::PATHSEND_READ_BUFFER_SIZE;
 use crate::error::H2CornError;
 use crate::h2::frame::{self, FrameFlags, FramePayloadLen, StreamId};
 use crate::h2::writer::header_encode::HeaderEncodeState;
@@ -16,7 +17,7 @@ use crate::h2::writer::wire::BYTE_QUANTUM;
 use crate::h2::writer::{ResponseClose, ResponseCloseBatch, WebSocketData};
 use crate::http::pathsend::FileStreamer;
 use crate::sendfile::WriteTarget;
-use crate::websocket::FrameOpcode;
+use crate::websocket::DataOpcode;
 use crate::websocket::session::EncodedWebSocketFrame;
 
 const INITIAL_STREAM_WINDOW_SIZE: u32 = 1 << 20;
@@ -33,7 +34,7 @@ async fn flush_pending_data(
     response_closes: &mut ResponseCloseBatch,
 ) -> Result<(), H2CornError> {
     let mut state = WriterState::new_test(RecordingWriter::default());
-    std::mem::swap(writer, &mut state.writer);
+    std::mem::swap(writer.get_mut(), &mut state.writer.get_mut().inner);
     std::mem::swap(streams, &mut state.streams);
     let mut ids: Vec<_> = state.streams.keys().copied().collect();
     ids.sort_unstable();
@@ -45,7 +46,7 @@ async fn flush_pending_data(
     state.peer_max_frame_size = peer_max_frame_size;
     std::mem::swap(header_state, &mut state.header_state);
     state.flush().await?;
-    std::mem::swap(writer, &mut state.writer);
+    std::mem::swap(writer.get_mut(), &mut state.writer.get_mut().inner);
     std::mem::swap(streams, &mut state.streams);
     std::mem::swap(ready_streams, &mut state.ready_streams);
     *connection_send_window = state.connection_send_window;
@@ -123,7 +124,7 @@ fn data_frames(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], u8, u32)> {
 
 fn binary_websocket_frame(payload: &'static [u8]) -> WebSocketData {
     match EncodedWebSocketFrame::segmented(
-        FrameOpcode::Binary,
+        DataOpcode::Binary,
         PayloadBytes::from(Bytes::from_static(payload)),
         false,
     ) {
@@ -242,49 +243,47 @@ async fn websocket_data_resumes_across_header_window_boundary_without_end_stream
 
 #[tokio::test]
 async fn pathsend_final_buffered_chunk_carries_end_stream() {
+    check_buffered_file(b"abc".to_vec(), None).await;
+}
+
+#[tokio::test]
+async fn buffered_file_refills_before_sending_queued_body_tail() {
+    let mut bytes = vec![b'x'; PATHSEND_READ_BUFFER_SIZE];
+    bytes.extend_from_slice(b"later-file-bytes");
+    check_buffered_file(bytes, Some(b"queued-body-tail")).await;
+}
+
+async fn check_buffered_file(mut expected: Vec<u8>, tail: Option<&'static [u8]>) {
     let stream_id = StreamId::new(1).unwrap();
     let mut file = tempfile::NamedTempFile::new().unwrap();
-    file.write_all(b"abc").unwrap();
+    file.write_all(&expected).unwrap();
 
-    let mut streams = StreamWriteStates::new();
-    let mut ready_streams = ReadyStreamQueue::new();
-    let mut response_closes = ResponseCloseBatch::new();
-    let mut connection_send_window = i64::from(INITIAL_CONNECTION_WINDOW_SIZE);
-    let mut header_state = HeaderEncodeState::new();
-
-    let stream = writer_stream(
-        &mut streams,
-        stream_id,
-        i64::from(INITIAL_STREAM_WINDOW_SIZE),
-    );
+    let mut writer = WriterState::new_test(RecordingWriter::default());
+    writer.initial_stream_send_window = i64::from(INITIAL_STREAM_WINDOW_SIZE);
+    writer.connection_send_window = i64::from(INITIAL_CONNECTION_WINDOW_SIZE);
+    writer.register_stream(stream_id, None);
+    let stream = writer.streams.get_mut(stream_id).unwrap();
     stream.open_response(false).unwrap();
     stream
         .queue_file(FileStreamer::new(
             file.reopen().unwrap(),
             0,
-            b"abc".len(),
-            true,
+            expected.len(),
+            tail.is_none(),
         ))
         .unwrap();
-    ready_streams.schedule(stream, stream_id, false);
-
-    let recording = RecordingWriter::default();
-    let mut writer = BufWriter::new(recording);
-
-    flush_pending_data(
-        &mut writer,
-        &mut streams,
-        &mut ready_streams,
-        &mut connection_send_window,
-        FramePayloadLen::constant(INITIAL_STREAM_WINDOW_SIZE as usize),
-        &mut header_state,
-        &mut response_closes,
-    )
-    .await
-    .unwrap();
+    if let Some(tail) = tail {
+        stream
+            .queue_data(Bytes::from_static(tail).into(), None, true)
+            .unwrap();
+        expected.extend_from_slice(tail);
+    }
+    writer.ready_streams.schedule(stream, stream_id, false);
     writer.flush().await.unwrap();
 
-    let frames = parse_data_frames(&writer.get_ref().bytes);
+    let bytes = &writer.test_writer_ref().bytes;
+    assert_eq!(parse_data_payload(bytes), expected);
+    let frames = parse_data_frames(bytes);
     let (last, preceding) = frames
         .split_last()
         .expect("file data reaches the transport");
@@ -297,10 +296,9 @@ async fn pathsend_final_buffered_chunk_carries_end_stream() {
         (last.1, last.2),
         (FrameFlags::END_STREAM.bits(), stream_id.get())
     );
-    assert_eq!(parse_data_payload(&writer.get_ref().bytes), b"abc");
-    assert!(ready_streams.is_empty());
-    assert!(streams.is_empty());
-    assert_eq!(response_closes.as_slice(), &[(
+    assert!(writer.ready_streams.is_empty());
+    assert!(writer.streams.is_empty());
+    assert_eq!(writer.take_response_closes().as_slice(), &[(
         ResponseClose::Clean,
         stream_id
     )]);

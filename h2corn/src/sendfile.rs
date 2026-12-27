@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::io;
-#[cfg(target_os = "linux")]
 use std::io::{Error, ErrorKind};
 use std::task::{Context, Poll};
 
@@ -19,8 +18,18 @@ use tokio::net::unix::OwnedWriteHalf as UnixOwnedWriteHalf;
 pub(crate) trait WriteTarget: AsyncWrite + Unpin + Send + Sync + 'static {
     const SUPPORTS_SENDFILE: bool;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn socket_fd(&self) -> Option<std::os::fd::RawFd> {
+        None
+    }
+
+    /// TLS reports encrypted socket admission separately from plaintext buffering.
+    fn socket_progress(&mut self) -> Option<bool> {
+        None
+    }
+
     fn poll_send_file(
-        _writer: &mut BufWriter<Self>,
+        &mut self,
         _file: &File,
         _offset: &mut u64,
         _len: usize,
@@ -34,33 +43,58 @@ pub(crate) trait WriteTarget: AsyncWrite + Unpin + Send + Sync + 'static {
 
     /// Send `len` bytes of `file` starting at `*offset`, advancing it.
     async fn send_file(
-        _writer: &mut BufWriter<Self>,
-        _file: &mut File,
-        _offset: &mut u64,
-        _len: usize,
+        writer: &mut BufWriter<Self>,
+        file: &mut File,
+        offset: &mut u64,
+        len: usize,
     ) -> io::Result<()>
     where
         Self: Sized,
     {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "transport does not support sendfile",
-        ))
+        let mut remaining = len;
+        while remaining != 0 {
+            match std::future::poll_fn(|cx| {
+                writer.get_mut().poll_send_file(file, offset, remaining, cx)
+            })
+            .await?
+            {
+                0 => {
+                    return Err(Error::new(
+                        ErrorKind::WriteZero,
+                        "sendfile wrote zero bytes",
+                    ));
+                },
+                written => {
+                    remaining = remaining.checked_sub(written).ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::InvalidData,
+                            "sendfile exceeded the requested byte count",
+                        )
+                    })?;
+                },
+            }
+        }
+        Ok(())
     }
 }
 
 impl WriteTarget for TcpOwnedWriteHalf {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn socket_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd as _;
+        Some(self.as_ref().as_raw_fd())
+    }
     const SUPPORTS_SENDFILE: bool = cfg!(target_os = "linux");
 
     #[cfg(target_os = "linux")]
     fn poll_send_file(
-        writer: &mut BufWriter<Self>,
+        &mut self,
         file: &File,
         offset: &mut u64,
         len: usize,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<usize>> {
-        let stream = writer.get_ref().as_ref();
+        let stream = self.as_ref();
         loop {
             std::task::ready!(stream.poll_write_ready(cx))?;
             match stream.try_io(Interest::WRITABLE, || {
@@ -71,56 +105,16 @@ impl WriteTarget for TcpOwnedWriteHalf {
             }
         }
     }
-
-    #[cfg(target_os = "linux")]
-    async fn send_file(
-        writer: &mut BufWriter<Self>,
-        file: &mut File,
-        offset: &mut u64,
-        len: usize,
-    ) -> io::Result<()> {
-        sendfile_all_tcp(writer, file, offset, len).await
-    }
 }
 
 #[cfg(unix)]
 impl WriteTarget for UnixOwnedWriteHalf {
-    const SUPPORTS_SENDFILE: bool = false;
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) async fn sendfile_all_tcp(
-    writer: &BufWriter<TcpOwnedWriteHalf>,
-    file: &File,
-    offset: &mut u64,
-    len: usize,
-) -> io::Result<()> {
-    let mut remaining = len;
-    while remaining != 0 {
-        let stream = writer.get_ref().as_ref();
-        match stream
-            .async_io(Interest::WRITABLE, || {
-                sendfile(stream, file, Some(offset), remaining).map_err(io::Error::from)
-            })
-            .await?
-        {
-            0 => {
-                return Err(Error::new(
-                    ErrorKind::WriteZero,
-                    "sendfile wrote zero bytes",
-                ));
-            },
-            written => {
-                remaining = remaining.checked_sub(written).ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::InvalidData,
-                        "sendfile exceeded the requested byte count",
-                    )
-                })?;
-            },
-        }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn socket_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd as _;
+        Some(self.as_ref().as_raw_fd())
     }
-    Ok(())
+    const SUPPORTS_SENDFILE: bool = false;
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -138,7 +132,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::runtime::Builder;
 
-    use super::sendfile_all_tcp;
+    use super::{TcpOwnedWriteHalf, WriteTarget as _};
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not emulate SO_SNDBUF or sendfile")]
@@ -204,7 +198,7 @@ mod tests {
             .expect("bound reader wait");
         let abort_stream = dup(&writer_stream).expect("clone writer for bounded cleanup");
         let (_, write_half) = writer_stream.into_split();
-        let writer = BufWriter::new(write_half);
+        let mut writer = BufWriter::new(write_half);
         let (reader_gate, reader_wait) = mpsc::channel();
         let reader_thread = thread::spawn(move || {
             reader_wait.recv().expect("release TCP reader");
@@ -217,7 +211,12 @@ mod tests {
         let transfer_thread = thread::spawn(move || {
             runtime.block_on(async move {
                 let mut offset = START as u64;
-                let mut transfer = Box::pin(sendfile_all_tcp(&writer, &source, &mut offset, LEN));
+                let mut transfer = Box::pin(TcpOwnedWriteHalf::send_file(
+                    &mut writer,
+                    &mut source,
+                    &mut offset,
+                    LEN,
+                ));
                 let first_poll =
                     poll_fn(|context| std::task::Poll::Ready(transfer.as_mut().poll(context)))
                         .await;

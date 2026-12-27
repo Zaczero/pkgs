@@ -13,7 +13,7 @@ use crate::bridge::{
 use crate::error::H2CornError;
 use crate::http::types::BytesStr;
 use crate::pyloop::SlotFuture;
-use crate::runtime::{RequestTaskGuard, start_app_call};
+use crate::runtime::start_app_call;
 use crate::websocket::WebSocketCloseCode;
 use crate::websocket::session::WebSocketContext;
 
@@ -32,13 +32,13 @@ pub(super) struct WebSocketAppTask {
 /// A raw handle and a joined outcome cannot coexist, and a surfaced or
 /// aborted task cannot accidentally be polled again.
 enum WebSocketAppTaskState {
-    Running(SlotFuture<Result<(), H2CornError>, RequestTaskGuard>),
+    Running(SlotFuture<Result<(), H2CornError>>),
     Joined(Result<(), H2CornError>),
     Settled,
 }
 
 impl WebSocketAppTask {
-    pub(super) const fn new(task: SlotFuture<Result<(), H2CornError>, RequestTaskGuard>) -> Self {
+    pub(super) const fn new(task: SlotFuture<Result<(), H2CornError>>) -> Self {
         Self {
             state: WebSocketAppTaskState::Running(task),
         }
@@ -267,7 +267,7 @@ mod tests {
     use super::WebSocketAppTask;
     use crate::error::H2CornError;
     use crate::pyloop::{Shard, SlotFuture, TaskSlot};
-    use crate::runtime::{AppRuntimeHandle, RequestTaskGuard, test_fixtures};
+    use crate::runtime::{AppRuntimeHandle, test_fixtures};
 
     fn test_app() -> AppRuntimeHandle {
         Python::initialize();
@@ -277,10 +277,10 @@ mod tests {
     fn completed_app_future(
         app: &AppRuntimeHandle,
         shard: &Shard,
-    ) -> SlotFuture<Result<(), H2CornError>, RequestTaskGuard> {
+    ) -> SlotFuture<Result<(), H2CornError>> {
         let slot = TaskSlot::with_guard(test_fixtures::request_task_guard(app));
         let future = Arc::clone(&slot).wait(Arc::clone(shard));
-        slot.fill(Ok(()))
+        slot.fill_request(Ok(()))
             .expect("completed websocket task slot accepts outcome");
         future
     }

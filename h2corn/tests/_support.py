@@ -2,8 +2,8 @@ import asyncio
 import os
 import socket
 import sys
-from collections.abc import AsyncGenerator, Callable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable, Generator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,6 +13,39 @@ import h2.events
 import h2.settings
 from h2corn import Config, Server
 from h2corn._config import TcpBindSpec, parse_bind_spec
+
+
+class ForwardingTask:
+    """A factory handle that forwards subscriptions to the underlying task."""
+
+    def __init__(self, task: asyncio.Task):
+        self.task = task
+
+    def __getattr__(self, name):
+        return getattr(self.task, name)
+
+    def __await__(self):
+        return self.task.__await__()
+
+
+@contextmanager
+def forward_tasks(
+    app, wrap: Callable[[asyncio.Task], ForwardingTask] = ForwardingTask
+) -> Generator[None, None, None]:
+    """Instrument only the supplied application coroutine, not its caller."""
+
+    def trace(loop, coro, **kwargs):
+        task = asyncio.Task(coro, loop=loop, **kwargs)
+        return wrap(task) if getattr(coro, 'cr_code', None) is app.__code__ else task
+
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    try:
+        # Exercise the loop's structural Future protocol, not a Future subclass.
+        loop.set_task_factory(trace)  # pyright: ignore[reportArgumentType]
+        yield
+    finally:
+        loop.set_task_factory(previous)
 
 
 def gil_is_disabled() -> bool:
@@ -257,18 +290,22 @@ async def finish_h2_connection(
             pass
 
 
-def find_free_port() -> int:
-    """Pick a candidate for in-process tests requiring distinct TCP ports.
-
-    This cannot reserve a port across subprocess startup. Use a port-zero
-    banner or pass an open listener to subprocesses instead.
-    """
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
-    finally:
-        sock.close()
+@asynccontextmanager
+async def two_listener_server(app, config: Config):
+    """Serve the same host on distinct ports, not a shared port-zero bind."""
+    with socket.create_server(('127.0.0.1', 0)) as first:
+        if sys.platform == 'win32':
+            # fd:// requires POSIX descriptors. Keep both choices distinct
+            # until we have to hand the port numbers back to the server.
+            with socket.create_server(('127.0.0.1', 0)) as second:
+                bind = tuple(f'127.0.0.1:{s.getsockname()[1]}' for s in (first, second))
+            first.close()
+        else:
+            bind = (f'fd://{first.fileno()}', '127.0.0.1:0')
+        async with running_server(app, replace(config, bind=bind)) as server:
+            ports = server_port(server), server_port(server, 1)
+            assert ports[0] != ports[1]
+            yield ports
 
 
 def proxy_v1_prefix(
@@ -485,10 +522,48 @@ async def running_server(app, config: Config, *, access_log: bool = False):
     # process-wide writer that can outlive an individual in-process test.
     config = replace(config, access_log=access_log)
     server = Server(app, config)
-    task = asyncio.create_task(server.serve())
-    await wait_for_server(server, task)
-    try:
+    async with serving_task(server):
         yield server
+
+
+@asynccontextmanager
+async def upload_server():
+    """Observe an incomplete request and its disconnect before shutting down."""
+    events: asyncio.Queue[str] = asyncio.Queue()
+
+    async def app(scope, receive, send):
+        if scope['type'] == 'lifespan':
+            assert (await receive())['type'] == 'lifespan.startup'
+            await send({'type': 'lifespan.startup.complete'})
+            assert (await receive())['type'] == 'lifespan.shutdown'
+            await send({'type': 'lifespan.shutdown.complete'})
+            return
+        while True:
+            message = await receive()
+            events.put_nowait(message['type'])
+            if not message.get('more_body', False):
+                return
+
+    async def abort(writer: asyncio.StreamWriter) -> None:
+        try:
+            await writer.drain()
+            assert await asyncio.wait_for(events.get(), HANG_BOUND) == 'http.request'
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        assert await asyncio.wait_for(events.get(), HANG_BOUND) == 'http.disconnect'
+
+    async with running_server(app, Config(bind='127.0.0.1:0')) as server:
+        yield server_port(server), abort
+
+
+@asynccontextmanager
+async def serving_task(server: Server, timeout: float = HANG_BOUND):
+    """Own a generation even if the caller leaves during startup."""
+    task = asyncio.create_task(server.serve())
+    try:
+        await _wait_for_readiness(server, task, timeout)
+        yield task
     finally:
         await stop_serving(server, task)
 
@@ -513,9 +588,11 @@ async def stop_serving(server: Server, task: asyncio.Task) -> None:
         done, _pending = await asyncio.wait((task,), timeout=HANG_BOUND)
         if not done:
             task.cancel()
-            await asyncio.wait((task,), timeout=HANG_BOUND)
+            done, _pending = await asyncio.wait((task,), timeout=HANG_BOUND)
+            if not done:
+                raise TimeoutError('serve() did not finish after cancellation')
     await asyncio.wait_for(server.wait_closed(), timeout=HANG_BOUND)
-    if task.done() and not task.cancelled() and (error := task.exception()) is not None:
+    if not task.cancelled() and (error := task.exception()) is not None:
         raise error
 
 
@@ -536,39 +613,45 @@ async def wait_for_server(
     task: asyncio.Task,
     timeout: float = HANG_BOUND,
 ) -> None:
+    """Hand a running server back to a test that manages shutdown itself."""
+    try:
+        await _wait_for_readiness(server, task, timeout)
+    except BaseException:
+        await stop_serving(server, task)
+        raise
+
+
+async def _wait_for_readiness(
+    server: Server, task: asyncio.Task, timeout: float
+) -> None:
     """Wait until `server` is accepting connections.
 
     `Server.wait_started()` is the server's own readiness signal, so there
     is nothing to poll; racing it against the serve task turns a startup
     failure into that failure rather than a timeout.
     """
-    waiting = asyncio.ensure_future(server.wait_started())
-    done, _pending = await asyncio.wait(
-        (waiting, task), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
-    )
-    if not done:
+    waiting = asyncio.create_task(server.wait_started())
+    try:
+        done, _pending = await asyncio.wait(
+            (waiting, task), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+        )
+        if not done:
+            raise TimeoutError('timed out waiting for the server to start serving')
+        if task in done:
+            task.result()
+            raise AssertionError('server task finished before it started serving')
+        await waiting
+    finally:
         waiting.cancel()
-        await stop_serving(server, task)
-        raise TimeoutError('timed out waiting for the server to start serving')
-    if task in done:
-        # Whatever ended the server is the real answer, even when readiness
-        # resolved in the same pass.
-        waiting.cancel()
-        await stop_serving(server, task)
-        raise AssertionError('server task finished before it started serving')
-    await waiting
+        await asyncio.gather(waiting, return_exceptions=True)
 
 
 async def assert_serve_reusable(server: Server, timeout: float = HANG_BOUND) -> None:
     """The server accepts a fresh serve() lifecycle after the previous ended."""
-    task = asyncio.create_task(server.serve())
-    try:
-        await wait_for_server(server, task, timeout=timeout)
+    async with serving_task(server, timeout) as task:
         server.shutdown()
         done, _pending = await asyncio.wait((task,), timeout=timeout)
         assert done, 'serve() did not return after shutdown()'
-    finally:
-        await stop_serving(server, task)
 
 
 async def wait_for_port(port: int, timeout: float = HANG_BOUND) -> None:

@@ -5,9 +5,9 @@
 //! which invokes the stored done-callbacks directly.
 
 use std::fmt::{self, Formatter};
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::mem;
 
 use parking_lot::Mutex;
 use pyo3::exceptions::asyncio::{CancelledError, InvalidStateError};
@@ -130,34 +130,12 @@ impl RustFuture {
     /// Attach the waiter task's abort handle as the Rust-side cancellation
     /// hook. Called once right after creation.
     pub(crate) fn set_abort(&self, handle: AbortHandle) {
-        let mut state = self.state.lock();
-        match &mut *state {
-            FutureState::Pending { cancellation, .. } => {
-                debug_assert!(cancellation.is_none(), "future waiter is installed once");
-                *cancellation = Some(Cancellation::Task(handle));
-            },
-            FutureState::Cancelled { .. } => {
-                drop(state);
-                handle.abort();
-            },
-            FutureState::Ready(_) | FutureState::Failed(_) => {},
-        }
+        self.install_cancellation(Cancellation::Task(handle));
     }
 
     /// Attach a ticketed cancellation target for a persistent waiter.
     pub(crate) fn set_cancel_ticket(&self, target: Arc<dyn CancelTicket>, ticket: u64) {
-        let mut state = self.state.lock();
-        match &mut *state {
-            FutureState::Pending { cancellation, .. } => {
-                debug_assert!(cancellation.is_none(), "future waiter is installed once");
-                *cancellation = Some(Cancellation::Ticket(target, ticket));
-            },
-            FutureState::Cancelled { .. } => {
-                drop(state);
-                target.cancel(ticket);
-            },
-            FutureState::Ready(_) | FutureState::Failed(_) => {},
-        }
+        self.install_cancellation(Cancellation::Ticket(target, ticket));
     }
 
     /// Keep the request-finish observer registered until completion or cancellation.
@@ -165,14 +143,23 @@ impl RustFuture {
     /// The registration owns only a weak native reference, so it adds no Python
     /// edges that this future's GC traversal would need to report.
     pub(crate) fn set_finished_registration(&self, registration: FinishedRegistration) {
+        self.install_cancellation(Cancellation::Registration(registration));
+    }
+
+    fn install_cancellation(&self, target: Cancellation) {
         let mut state = self.state.lock();
-        if let FutureState::Pending { cancellation, .. } = &mut *state {
-            debug_assert!(cancellation.is_none(), "future waiter is installed once");
-            *cancellation = Some(Cancellation::Registration(registration));
-            return;
+        match &mut *state {
+            FutureState::Pending { cancellation, .. } => {
+                debug_assert!(cancellation.is_none(), "future waiter is installed once");
+                *cancellation = Some(target);
+            },
+            FutureState::Cancelled { .. } => {
+                drop(state);
+                target.cancel();
+            },
+            // Drop unused targets after unlocking: unregistering takes the send lock.
+            FutureState::Ready(_) | FutureState::Failed(_) => drop(state),
         }
-        drop(state);
-        drop(registration);
     }
 
     /// Pump-only: resolve and invoke stored callbacks directly. The caller
@@ -204,7 +191,7 @@ impl RustFuture {
         let (result, operation) = payload.convert(py);
         let resolved = match result {
             Ok(value) => FutureState::Ready(value),
-            Err(err) => FutureState::Failed(err.value(py).clone().unbind().into_any()),
+            Err(err) => FutureState::Failed(err.into_value(py).into_any()),
         };
         let (callbacks, cancellation) = {
             let mut state = self_.get().state.lock();
@@ -555,58 +542,17 @@ impl RustFuture {
         }
     }
 
+    /// A task cancelled before its first step only ever calls this, so it also
+    /// cancels: an abandoned `receive()` must not consume the next event.
     #[pyo3(signature = (exc_type, exc_val = None, exc_tb = None))]
     fn throw(
-        &self,
+        self_: &Bound<'_, Self>,
         exc_type: &Bound<'_, PyAny>,
         exc_val: Option<Py<PyAny>>,
         exc_tb: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let py = exc_type.py();
-        let traceback = match exc_tb {
-            Some(traceback) => Some(
-                traceback
-                    .bind(py)
-                    .cast::<PyTraceback>()
-                    .map_err(|_| {
-                        PyTypeError::new_err("throw() third argument must be a traceback object")
-                    })?
-                    .clone(),
-            ),
-            None => None,
-        };
-
-        let error = if exc_type.is_instance_of::<PyBaseException>() {
-            if exc_val.is_some() {
-                return Err(PyTypeError::new_err(
-                    "instance exception may not have a separate value",
-                ));
-            }
-            PyErr::from_value(exc_type.clone())
-        } else {
-            let Ok(exception_type) = exc_type.cast::<PyType>() else {
-                return Err(invalid_throw_exception_type(exc_type)?);
-            };
-            if !exception_type.is_subclass_of::<PyBaseException>()? {
-                return Err(invalid_throw_exception_type(exc_type)?);
-            }
-
-            match exc_val {
-                None => PyErr::from_type(exception_type.clone(), ()),
-                Some(value) => {
-                    let value = value.bind(py);
-                    if value.is_instance(exception_type.as_any())? {
-                        PyErr::from_value(value.clone())
-                    } else {
-                        PyErr::from_type(exception_type.clone(), value.clone().unbind())
-                    }
-                },
-            }
-        };
-
-        if let Some(traceback) = traceback {
-            error.set_traceback(py, Some(traceback));
-        }
+        let error = thrown_exception(exc_type, exc_val, exc_tb)?;
+        Self::cancel(self_, None)?;
         Err(error)
     }
 
@@ -629,8 +575,64 @@ impl fmt::Debug for RustFuture {
     }
 }
 
+/// The exception `throw()` raises, built from its arguments as a native
+/// coroutine builds it. `Err` means the arguments themselves were invalid.
+pub(crate) fn thrown_exception(
+    exc_type: &Bound<'_, PyAny>,
+    exc_val: Option<Py<PyAny>>,
+    exc_tb: Option<Py<PyAny>>,
+) -> PyResult<PyErr> {
+    let py = exc_type.py();
+    let traceback = match exc_tb {
+        Some(traceback) => Some(
+            traceback
+                .bind(py)
+                .cast::<PyTraceback>()
+                .map_err(|_| {
+                    PyTypeError::new_err("throw() third argument must be a traceback object")
+                })?
+                .clone(),
+        ),
+        None => None,
+    };
+
+    let error = if exc_type.is_instance_of::<PyBaseException>() {
+        if exc_val.is_some() {
+            return Err(PyTypeError::new_err(
+                "instance exception may not have a separate value",
+            ));
+        }
+        PyErr::from_value(exc_type.clone())
+    } else {
+        let Ok(exception_type) = exc_type.cast::<PyType>() else {
+            return Err(invalid_throw_exception_type(exc_type)?);
+        };
+        if !exception_type.is_subclass_of::<PyBaseException>()? {
+            return Err(invalid_throw_exception_type(exc_type)?);
+        }
+
+        match exc_val {
+            None => PyErr::from_type(exception_type.clone(), ()),
+            Some(value) => {
+                let value = value.bind(py);
+                if value.is_instance(exception_type.as_any())? {
+                    PyErr::from_value(value.clone())
+                } else {
+                    PyErr::from_type(exception_type.clone(), value.clone().unbind())
+                }
+            },
+        }
+    };
+
+    if let Some(traceback) = traceback {
+        error.set_traceback(py, Some(traceback));
+    }
+    Ok(error)
+}
+
 fn invalid_throw_exception_type(exc_type: &Bound<'_, PyAny>) -> PyResult<PyErr> {
-    let type_name = exc_type.get_type().name()?.extract::<String>()?;
+    let type_name = exc_type.get_type().name()?;
+    let type_name = type_name.to_str()?;
     Ok(PyTypeError::new_err(format!(
         "exceptions must be classes or instances deriving from BaseException, not {type_name}"
     )))
@@ -643,7 +645,7 @@ fn cancelled_error(py: Python<'_>, msg: Option<&Py<PyAny>>) -> PyErr {
     )
 }
 
-/// Create a pending future plus its resolve handle.
+/// Create a pending future bound to the shard’s event loop.
 pub(crate) fn new_rust_future(py: Python<'_>, shard: &Shard) -> PyResult<Py<RustFuture>> {
     Py::new(py, RustFuture {
         state: Mutex::new(FutureState::Pending {
@@ -1074,7 +1076,7 @@ error = ValueError("same instance")
 expected, actual = assert_matches_native(error)
 assert expected is error
 assert actual is error
-assert not future.done()
+assert future.cancelled()
 "#
                 ),
             )

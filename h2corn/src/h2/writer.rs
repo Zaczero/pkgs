@@ -7,6 +7,7 @@ mod wire;
 #[cfg(test)]
 pub(super) use connection::tests::GatedWriter;
 use smallvec::SmallVec;
+use tokio::sync::oneshot;
 
 use crate::bridge::PayloadBytes;
 use crate::h2::frame::{ErrorCode, StreamId, WindowIncrement};
@@ -83,6 +84,13 @@ pub(super) enum WindowTarget {
     Stream(StreamId),
 }
 
+/// Informational blocks never end a stream or carry final response defaults.
+#[derive(Debug)]
+pub(super) enum Informational {
+    Continue,
+    EarlyHint(EarlyHintLinks),
+}
+
 #[derive(Debug)]
 pub(super) enum WriterCommand {
     SendHeaders {
@@ -102,11 +110,9 @@ pub(super) enum WriterCommand {
         stream_id: StreamId,
         headers: ResponseTrailers,
     },
-    /// One interim 103 HEADERS block. No status and no `end_stream` field:
-    /// the status is fixed and an informational block may never end a stream.
-    SendEarlyHint {
+    SendInformational {
         stream_id: StreamId,
-        links: EarlyHintLinks,
+        response: Informational,
     },
     SendData {
         stream_id: StreamId,
@@ -118,6 +124,10 @@ pub(super) enum WriterCommand {
         stream_id: StreamId,
         data: Box<WebSocketData>,
         credit: Option<ResponseBytePermit>,
+    },
+    BeginFile {
+        stream_id: StreamId,
+        written: oneshot::Sender<()>,
     },
     SendFile {
         stream_id: StreamId,
@@ -132,6 +142,7 @@ pub(super) enum WriterCommand {
         stream_id: StreamId,
         error_code: ErrorCode,
     },
+    ExpandInput(StreamId),
     SendSettingsAck,
     StopRequest(StreamId),
     SendWindowUpdate {
@@ -149,12 +160,14 @@ pub(super) enum WriterCommand {
 impl WriterCommand {
     const fn response_stream_id(&self) -> Option<StreamId> {
         match self {
-            Self::SendHeaders { stream_id, .. }
+            Self::ExpandInput(stream_id)
+            | Self::SendHeaders { stream_id, .. }
             | Self::SendFinal { stream_id, .. }
             | Self::SendTrailers { stream_id, .. }
-            | Self::SendEarlyHint { stream_id, .. }
+            | Self::SendInformational { stream_id, .. }
             | Self::SendData { stream_id, .. }
             | Self::SendWebSocketData { stream_id, .. }
+            | Self::BeginFile { stream_id, .. }
             | Self::SendFile { stream_id, .. }
             | Self::ResetStream { stream_id, .. } => Some(*stream_id),
             Self::SendReset { .. }

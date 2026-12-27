@@ -26,32 +26,21 @@ pub(crate) enum DataOpcode {
     Binary = 0x2,
 }
 
-impl DataOpcode {
-    pub(crate) const fn frame_opcode(self) -> FrameOpcode {
-        match self {
-            Self::Text => FrameOpcode::Text,
-            Self::Binary => FrameOpcode::Binary,
-        }
-    }
-}
-
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FrameOpcode {
-    Continuation = 0x0,
-    Text = 0x1,
-    Binary = 0x2,
-    Close = 0x8,
-    Ping = 0x9,
-    Pong = 0xA,
+    Continuation,
+    Data(DataOpcode),
+    Close,
+    Ping,
+    Pong,
 }
 
 impl FrameOpcode {
-    pub(crate) const fn from_wire(raw: u8) -> Option<Self> {
+    const fn from_wire(raw: u8) -> Option<Self> {
         match raw {
             0x0 => Some(Self::Continuation),
-            0x1 => Some(Self::Text),
-            0x2 => Some(Self::Binary),
+            0x1 => Some(Self::Data(DataOpcode::Text)),
+            0x2 => Some(Self::Data(DataOpcode::Binary)),
             0x8 => Some(Self::Close),
             0x9 => Some(Self::Ping),
             0xA => Some(Self::Pong),
@@ -60,7 +49,13 @@ impl FrameOpcode {
     }
 
     pub(crate) const fn bits(self) -> u8 {
-        self as u8
+        match self {
+            Self::Continuation => 0x0,
+            Self::Data(opcode) => opcode as u8,
+            Self::Close => 0x8,
+            Self::Ping => 0x9,
+            Self::Pong => 0xA,
+        }
     }
 }
 
@@ -90,7 +85,9 @@ use bytes::Bytes;
 use crate::http::types::BytesStr;
 pub(crate) use crate::websocket::codec::decode::WebSocketCodec;
 pub(crate) use crate::websocket::codec::frame::{EncodedFrameHeader, encode_frame_header};
-pub(super) use crate::websocket::codec::frame::{encode_close_frame_into, encode_frame_into};
+pub(super) use crate::websocket::codec::frame::{
+    encode_close_frame_into, encode_control_frame_into,
+};
 
 pub(super) const MAX_CLOSE_REASON_LEN: usize = 123;
 

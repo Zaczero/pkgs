@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import importlib
 import io
 import json
 import os
@@ -22,7 +23,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 from h2corn import Config, Server, _lib
 
-from tests._support import HANG_BOUND, gil_is_disabled, open_fd_count
+from tests._support import HANG_BOUND, gil_is_disabled, open_fd_count, server_port
 
 if TYPE_CHECKING:
     from h2corn._socket import ListenerLease
@@ -841,7 +842,7 @@ def test_worker_entry_imports_after_privilege_drop(
         _supervisor._worker_entry(
             import_settings,
             config=config,
-            fds=(),
+            sockets=(),
             identity=_server.ProcessIdentity(),
             prepared_config=prepare_config(config),
             expected_supervisor_pid=os.getppid(),
@@ -909,7 +910,7 @@ def test_worker_ready_is_emitted_only_by_serve_fds_ready_callback(
         _supervisor._worker_entry(
             app,
             config=config,
-            fds=(),
+            sockets=(),
             identity=_server.ProcessIdentity(),
             prepared_config=prepare_config(config),
             expected_supervisor_pid=os.getppid(),
@@ -1263,7 +1264,7 @@ def _supervisor_state(config: Config):
     return _supervisor._Supervisor(
         app=ImportSettings(target='example:app'),
         config=config,
-        fds=(),
+        sockets=(),
         identity=_server.ProcessIdentity(),
         prepared_config=prepare_config(config),
     )
@@ -1838,9 +1839,37 @@ async def app(scope, receive, send):
                 await process.wait()
     assert lines.count(b'Started worker') == attempts
     assert lines.count(b'LookupError: pool closed') == 1
-    assert b'failed lifespan startup' in lines
+    assert b']: lifespan crashed after startup' in lines
     if replacement:
-        assert b'keeping 1 running workers' in lines
+        assert b'Reload stopped: 0 of 1 replaced' in lines
+
+
+@_posix_supervisor
+def test_run_reports_explicit_startup_failure_without_traceback() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            '-c',
+            """
+from h2corn import Config, run
+
+async def app(scope, receive, send):
+    await receive()
+    await send({'type': 'lifespan.startup.failed', 'message': 'database offline'})
+
+run(app, Config(bind='127.0.0.1:0'))
+""",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=HANG_BOUND,
+        check=False,
+    )
+    assert result.returncode == 1, result.stderr
+    assert ']: lifespan startup failed: database offline' in result.stderr
+    assert result.stderr.count('lifespan startup') == 1
+    assert 'HTTP/1 compatibility' not in result.stderr
+    assert 'Traceback' not in result.stderr
 
 
 @_posix_supervisor
@@ -1877,8 +1906,8 @@ from h2corn import Config, run
 sys.path.insert(0, sys.argv[1])
 try:
     run(factory='shop:build', config=Config(bind='127.0.0.1:0', log_format='json'))
-except RuntimeError as error:
-    print(error)
+except SystemExit as error:
+    print(error.code)
 """,
             str(tmp_path),
         ]
@@ -1903,7 +1932,7 @@ except RuntimeError as error:
     ]
     assert failures[0]['phase'] == 'application factory'
     assert failures[0]['detail'].count('SystemExit: 2') == 1
-    assert result.stdout.strip() == ('' if cli else failures[1]['detail'])
+    assert result.stdout.strip() == ('' if cli else '1')
 
 
 @_posix_supervisor
@@ -2291,6 +2320,32 @@ def test_import_target_names_the_target_when_module_import_fails() -> None:
         _server.import_target(ImportSettings(target='nosuchmod:app'))
 
     assert isinstance(raised.value.__cause__, ModuleNotFoundError)
+
+
+def test_import_diagnostic_distinguishes_target_from_dependency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from h2corn import _server
+    from h2corn._cli import ImportSettings
+    from h2corn._log import ImportTargetError
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    target = ImportSettings(target='broken_shop:app')
+    with pytest.raises(ImportTargetError) as missing:
+        _server.import_target(target)
+    assert (
+        missing.value.diagnostic() == "'broken_shop:app': No module named 'broken_shop'"
+    )
+
+    (tmp_path / 'broken_shop.py').write_text('import absent_database_driver')
+    importlib.invalidate_caches()
+    with pytest.raises(ImportTargetError) as broken:
+        _server.import_target(target)
+    detail = broken.value.diagnostic()
+    assert 'broken_shop.py' in detail
+    assert "ModuleNotFoundError: No module named 'absent_database_driver'" in detail
+    assert '_server.py' not in detail
+    assert 'importlib' not in detail
 
 
 def test_tcp_listener_error_names_the_failed_bind() -> None:
@@ -3388,17 +3443,14 @@ async def test_pre_native_exit_releases_created_listener(
     entered = asyncio.Event()
     socket_path = unix_socket_dir / f'{exit_kind}.sock'
     port: int | None = None
-    if listener_kind == 'tcp':
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.bind(('127.0.0.1', 0))
-            port = probe.getsockname()[1]
-        bind = (f'127.0.0.1:{port}',)
-    else:
-        bind = (f'unix:{socket_path}',)
+    bind = ('127.0.0.1:0',) if listener_kind == 'tcp' else (f'unix:{socket_path}',)
 
     async def app(scope, receive, send):
+        nonlocal port
         assert scope['type'] == 'lifespan'
         assert (await receive())['type'] == 'lifespan.startup'
+        if listener_kind == 'tcp':
+            port = server_port(server)
         entered.set()
         if exit_kind == 'failed':
             await send({'type': 'lifespan.startup.failed', 'message': 'planned'})
@@ -4158,7 +4210,7 @@ def test_child_discard_fds_lists_explicit_provenance_set() -> None:
     supervisor = _supervisor._Supervisor(
         app=_unused_app,  # type: ignore[arg-type]
         config=Config(workers=2),
-        fds=(),
+        sockets=(),
         identity=ProcessIdentity(),
         prepared_config=prepare_config(Config()),
         pid_fd=42,
@@ -4196,7 +4248,7 @@ def test_supervisor_uses_poll_selector() -> None:
     supervisor = _supervisor._Supervisor(
         app=_unused_app,  # type: ignore[arg-type]
         config=Config(),
-        fds=(),
+        sockets=(),
         identity=ProcessIdentity(),
         prepared_config=prepare_config(Config()),
     )
@@ -4247,9 +4299,6 @@ def test_four_worker_children_drop_supervisor_provenance_fds(
         "        await send({'type': 'http.response.body', 'body': b''})\n"
     )
     pidfile = tmp_path / 'server.pid'
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(('127.0.0.1', 0))
-        port = probe.getsockname()[1]
     env = os.environ.copy()
     env['PYTHONPATH'] = (
         f'{tmp_path}:{env["PYTHONPATH"]}' if env.get('PYTHONPATH') else str(tmp_path)
@@ -4272,7 +4321,7 @@ def test_four_worker_children_drop_supervisor_provenance_fds(
                 '--host',
                 '127.0.0.1',
                 '--port',
-                str(port),
+                '0',
                 '--workers',
                 '4',
                 '--pidfile',

@@ -74,8 +74,8 @@ def test_failed_startup_has_a_hard_rollback_deadline(loops: int, failure: str) -
                             timeout_lifespan_startup=None if explicit else .2,
                             timeout_lifespan_shutdown=.3,
                             timeout_worker_healthcheck=None if explicit else 1))
-        except RuntimeError as error:
-            assert 'failed startup before the server was ready' in str(error), error
+        except SystemExit as error:
+            assert error.code == 1, error
         else:
             raise AssertionError('startup succeeded')
         """,
@@ -105,8 +105,8 @@ raise RuntimeError('pool unavailable')
         try:
             run('broken:app', Config(bind='127.0.0.1:0', timeout_lifespan_shutdown=.3,
                                      timeout_worker_healthcheck=1))
-        except RuntimeError as error:
-            assert 'failed startup before the server was ready' in str(error), error
+        except SystemExit as error:
+            assert error.code == 1, error
         else:
             raise AssertionError('import succeeded')
         """,

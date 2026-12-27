@@ -8,7 +8,7 @@ use crate::http::types::{HttpStatusCode, RequestHead, status_code};
 pub(crate) struct ResolvedRequestPolicy {
     pub(crate) limit_request_body_size: Option<NonZeroU64>,
     pub(crate) timeout_request_body_idle: Option<Duration>,
-    pub(crate) timeout_h2_response_stall: Option<Duration>,
+    pub(crate) timeout_response_stall: Option<Duration>,
 }
 
 #[derive(Clone, Debug)]
@@ -110,7 +110,7 @@ impl Default for RequestPolicies {
             default: ResolvedRequestPolicy {
                 limit_request_body_size: None,
                 timeout_request_body_idle: None,
-                timeout_h2_response_stall: None,
+                timeout_response_stall: None,
             },
             rules: Box::new([]),
         }
@@ -187,7 +187,7 @@ mod tests {
         ResolvedRequestPolicy {
             limit_request_body_size: size,
             timeout_request_body_idle: body_idle.map(Duration::from_secs),
-            timeout_h2_response_stall: stall.map(Duration::from_secs),
+            timeout_response_stall: stall.map(Duration::from_secs),
         }
     }
 
@@ -346,7 +346,7 @@ mod tests {
             http_version: HttpVersion::Http2,
             method: Method::CONNECT,
             target: RequestTarget::extended_connect(
-                RequestAuthority::new(BytesStr::from_static("example.test:443")),
+                RequestAuthority::from_static("example.test:443"),
                 Protocol::from("websocket"),
                 BytesStr::from_static("https"),
                 BytesStr::from_static("/chat"),

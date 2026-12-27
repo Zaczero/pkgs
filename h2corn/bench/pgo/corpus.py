@@ -63,7 +63,7 @@ class Leaf:
         if self.kind == 'ws-denial':
             families.append('drive_denial_response')
         if self.kind == 'early-hint':
-            families.append('encode_early_hint')
+            families.append('encode_informational')
         if self.kind == 'trailers':
             families.append('trailer_field_name_is_forbidden')
         return families

@@ -13,16 +13,19 @@ use rustix::fs::{OFlags, fcntl_setfl};
 use rustix::io::{FdFlags, fcntl_getfd};
 use rustix::net::sockopt::{set_socket_recv_buffer_size, set_socket_send_buffer_size};
 use rustix::pipe::pipe;
-use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _, duplex};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 use super::{
-    ListenerFd, OwnFdsError, PrefixedIo, adopt_all, adopt_listeners, format_failure, own_serve_fds,
+    ListenerFd, OwnFdsError, PrefixedIo, adopt_all, adopt_listeners, close_invalid_h2_preface,
+    format_failure, own_serve_fds,
 };
 use crate::async_util::write_all_vectored;
 use crate::config::BindTarget;
-use crate::error::H2CornError;
+use crate::error::{ErrorKind, H2CornError, ProxyError};
+use crate::h2::frame::{BufferedConnectionReader, ErrorCode, encode_goaway_frame};
 
 /// Pipe write ends to hand to the code under test, paired with their read ends.
 ///
@@ -225,7 +228,10 @@ fn application_failures_keep_the_python_traceback() {
             .expect_err("the Python application crashes");
         let message = format_failure(&H2CornError::from(err));
 
-        assert!(message.starts_with("Traceback (most recent call last):"));
+        assert!(
+            message.starts_with("Traceback (most recent call last):"),
+            "{message}"
+        );
         assert!(message.contains("line 2, in crash"));
         assert!(message.contains("ZeroDivisionError: division by zero"));
     });
@@ -271,6 +277,75 @@ fn normal_connection_join_reports_panics_and_keeps_cancellation_silent() {
 }
 
 #[tokio::test]
+async fn invalid_h2_preface_close_preserves_protocol_error_after_linger() {
+    let mut reader = BufferedConnectionReader::new(&b"queued input"[..]);
+    let (mut writer, mut peer) = duplex(64);
+    let error = close_invalid_h2_preface(
+        &mut reader,
+        &mut writer,
+        Duration::from_secs(1),
+        ProxyError::InvalidHttp2Preface.into(),
+    )
+    .await;
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::Proxy(ProxyError::InvalidHttp2Preface)
+    ));
+    assert!(reader.into_parts().0.is_empty());
+
+    let mut sent = Vec::new();
+    timeout(Duration::from_secs(1), peer.read_to_end(&mut sent))
+        .await
+        .expect("cleanup half-closes the output")
+        .expect("peer reads the closing frame");
+    assert_eq!(sent, encode_goaway_frame(None, ErrorCode::PROTOCOL_ERROR));
+}
+
+#[tokio::test]
+async fn invalid_h2_preface_close_reports_a_failed_goaway_write() {
+    let input = b"queued input";
+    let mut reader = BufferedConnectionReader::new(&input[..]);
+    let (mut writer, peer) = duplex(64);
+    drop(peer);
+    let error = close_invalid_h2_preface(
+        &mut reader,
+        &mut writer,
+        Duration::from_secs(1),
+        ProxyError::InvalidHttp2Preface.into(),
+    )
+    .await;
+    assert!(
+        matches!(error.kind(), ErrorKind::Io(error) if error.kind() == io::ErrorKind::BrokenPipe)
+    );
+    assert_eq!(reader.into_parts().0, input);
+}
+
+#[tokio::test]
+async fn invalid_h2_preface_close_leaves_other_errors_and_io_untouched() {
+    let input = b"queued input";
+    let mut reader = BufferedConnectionReader::new(&input[..]);
+    let (mut writer, mut peer) = duplex(64);
+    let error = close_invalid_h2_preface(
+        &mut reader,
+        &mut writer,
+        Duration::from_secs(1),
+        ProxyError::ClosedBeforeHttp2Preface.into(),
+    )
+    .await;
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::Proxy(ProxyError::ClosedBeforeHttp2Preface)
+    ));
+    assert_eq!(reader.into_parts().0, input);
+
+    writer.write_all(b"test").await.unwrap();
+    writer.shutdown().await.unwrap();
+    let mut sent = Vec::new();
+    peer.read_to_end(&mut sent).await.unwrap();
+    assert_eq!(sent, b"test");
+}
+
+#[tokio::test]
 #[cfg_attr(miri, ignore = "Miri does not support SO_RCVBUF socket configuration")]
 async fn prefixed_io_forwards_vectored_tcp_write_progress_and_errors() {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -283,7 +358,9 @@ async fn prefixed_io_forwards_vectored_tcp_write_progress_and_errors() {
         .accept()
         .await
         .expect("loopback connection is accepted");
-    set_socket_recv_buffer_size(&peer, 4_096).expect("peer accepts a small receive buffer");
+    // Keep the writer small enough to stall, but give the reader room to
+    // drain the remaining vector without repeated tiny TCP window updates.
+    set_socket_recv_buffer_size(&peer, 32 * 1024).expect("peer accepts its receive buffer");
     set_socket_send_buffer_size(&writer_stream, 4_096).expect("socket accepts a small send buffer");
     let mut writer = PrefixedIo::new(writer_stream, BytesMut::new());
     assert!(writer.is_write_vectored());

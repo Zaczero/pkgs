@@ -8,6 +8,7 @@ members = [
   "gometry",
   "gres",
   "h2corn",
+  "h2corn/fast-abi",
   "lrucache-rs",
   "native/cmake-flags",
   "native/libtiff-sys",

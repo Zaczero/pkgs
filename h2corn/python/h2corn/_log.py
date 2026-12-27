@@ -32,6 +32,8 @@ class Event(Enum):
     """
 
     WORKER_STARTED = ('worker_started', 'info')
+    WORKER_READY = ('worker_ready', 'info')
+    RELOAD_COMPLETE = ('reload_complete', 'info')
     WORKER_FAILED = ('worker_failed', 'error')
     WORKER_STOPPED = ('worker_stopped', 'info')
     WORKER_EXITED_UNEXPECTEDLY = ('worker_exited_unexpectedly', 'error')
@@ -96,8 +98,35 @@ def set_format(value: LogFormat) -> None:
     _format = value
 
 
-class ReportedError(RuntimeError):
-    """A failure already logged at its source, catchable by Python callers."""
+class BindError(OSError):
+    """The listener address and OS reason already describe the failure."""
+
+
+class ImportTargetError(RuntimeError):
+    """An application import failed. Show the caller's frames, not the loader."""
+
+    def __init__(self, target: str, message: str) -> None:
+        super().__init__(f'{message} from target {target!r}')
+        self.target = target
+
+    def diagnostic(self) -> str:
+        cause = self.__cause__
+        if cause is None:
+            return str(self)
+        # Skip import_target and the import machinery leading into the app.
+        tb = cause.__traceback__
+        if tb is not None:
+            tb = tb.tb_next
+        while tb and tb.tb_frame.f_globals.get('__name__') in {
+            'importlib',
+            'importlib._bootstrap',
+            'importlib._bootstrap_external',
+        }:
+            tb = tb.tb_next
+        if tb is None and isinstance(cause, (ModuleNotFoundError, AttributeError)):
+            return f'{self.target!r}: {cause}'
+        trace = ''.join(traceback.format_exception(type(cause), cause, tb)).rstrip()
+        return f'{self.target!r}\n{trace}'
 
 
 @contextmanager
@@ -107,12 +136,12 @@ def exit_on_error(
     """Report an uncaught process-entrypoint failure without a second traceback."""
     try:
         yield
-    except ReportedError:
-        raise SystemExit(1) from None
     except Exception as error:
-        event.log(
-            template,
-            detail=''.join(traceback.format_exception(error)).rstrip(),
-            **fields,
-        )
+        if isinstance(error, BindError):
+            detail = str(error)
+        elif isinstance(error, ImportTargetError):
+            detail = error.diagnostic()
+        else:
+            detail = ''.join(traceback.format_exception(error)).rstrip()
+        event.log(template, detail=detail, **fields)
         raise SystemExit(1) from None

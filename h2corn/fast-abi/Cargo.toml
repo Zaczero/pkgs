@@ -1,0 +1,12 @@
+[package]
+name = "h2corn-fast"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Private layout for h2corn's native HTTP dispatch"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/Zaczero/pkgs/tree/main/h2corn/fast-abi"
+include = ["/Cargo.toml", "/src/**"]
+
+[lints]
+workspace = true

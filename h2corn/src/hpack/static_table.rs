@@ -220,7 +220,7 @@ pub(super) fn name(index: usize) -> Bytes {
 }
 
 #[cfg(test)]
-pub(super) fn field_exact_index_bytes(name: &[u8], value: &[u8]) -> Option<usize> {
+fn field_exact_index_bytes(name: &[u8], value: &[u8]) -> Option<usize> {
     let entry = field_index_entry(name)?;
     (entry.exact_value == value).then_some(entry.index)
 }

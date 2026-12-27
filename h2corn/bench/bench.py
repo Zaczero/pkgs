@@ -345,8 +345,8 @@ def server_profiles(scenario: Scenario) -> dict[str, dict[str, object]]:
                 ),
                 no_equivalent(
                     'h2_initial_stream_window_size',
-                    8_388_608,
-                    'Hypercorn exposes no HTTP/2 flow-control window; it uses '
+                    None,
+                    'h2corn grows from 256 KiB to 8 MiB on demand. Hypercorn exposes no HTTP/2 flow-control window; it uses '
                     "h2's 65,535-byte default.",
                 ),
                 no_equivalent(

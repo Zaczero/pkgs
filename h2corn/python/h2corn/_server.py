@@ -21,11 +21,12 @@ from h2corn._lifespan import (
     PreparedApplication,
     StartupStopped,
 )
-from h2corn._log import Event, exit_on_error
+from h2corn._log import Event, ImportTargetError, exit_on_error
 from h2corn._socket import (
     ListenerLease,
     bound_addresses,
     bound_sockets,
+    close_listener_sockets,
     lease_owned_fds,
     nonblocking_pipe,
 )
@@ -606,8 +607,9 @@ class Server:
         Request graceful shutdown of the active `serve()` call.
 
         Safe to call from any thread or coroutine. Calling it while idle
-        has no effect on the next `serve()` call. The server stops accepting connections
-        immediately and gives cooperative tasks up to
+        has no effect on the next `serve()` call. The server stops waiting for new
+        connections. It takes queued connections within the connection limit,
+        closes its listeners and gives cooperative tasks up to
         `Config.timeout_graceful_shutdown` seconds to finish. With zero grace,
         h2corn checks for unfinished requests after the callbacks queued by
         cancellation, without waiting for another turn of the event loop.
@@ -1284,6 +1286,9 @@ class Server:
                 if drain_complete_trigger is None
                 else None,
             )
+            # Native now owns acceptance. Keeping a second descriptor until
+            # lifespan shutdown would keep routing connections during drain.
+            close_listener_sockets(listeners)
             native_serve = asyncio.ensure_future(native_result)
             # The native duck future also implements the coroutine protocol;
             # asyncio.wait rejects it. Only observe completion here, then read
@@ -1373,8 +1378,9 @@ def run(
             this platform.
         ModuleNotFoundError: If `config.loop == 'uvloop'` without `uvloop`
             installed.
-        RuntimeError: If workers fail to start or exit repeatedly during
-            supervision, or if lifespan startup/shutdown fails in-process.
+        SystemExit: With code 1 after the Unix supervisor reports a fatal
+            worker failure. Catch `SystemExit` to handle it in your launcher.
+        RuntimeError: If lifespan startup/shutdown fails in-process.
 
     Examples:
         On POSIX, with your ASGI application `app` already defined:
@@ -1470,16 +1476,16 @@ def import_target(import_settings: ImportSettings) -> Application | Factory:
     try:
         module = importlib.import_module(module_name)
     except Exception as exc:
-        raise RuntimeError(
-            f'could not import module {module_name!r} from target {target!r}'
+        raise ImportTargetError(
+            target, f'could not import module {module_name!r}'
         ) from exc
     target_obj: object = module
     try:
         for part in attr.split('.'):
             target_obj = getattr(target_obj, part)
     except AttributeError as exc:
-        raise RuntimeError(
-            f'could not resolve attribute {attr!r} from target {target!r}'
+        raise ImportTargetError(
+            target, f'could not resolve attribute {attr!r}'
         ) from exc
     if not callable(target_obj):
         raise TypeError(f'import target {target!r} is not callable')

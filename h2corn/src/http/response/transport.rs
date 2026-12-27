@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::bridge::{HttpOutboundEvent, RequestInputShared};
 use crate::error::H2CornError;
 use crate::http::app::{AdmittedHttpOutboundEvent, HttpSendBuffer, HttpSendState};
+use crate::http::response::ResponseBytePermit;
 use crate::http::response::actions::{ResponseAction, ResponseActions};
 
 pub(crate) trait HttpResponseTransport {
@@ -30,6 +31,12 @@ pub(crate) trait HttpResponseTransport {
         Ok(AdmittedHttpOutboundEvent::unbounded(event))
     }
 
+    /// A path queued by the application owns neither bytes nor a descriptor.
+    /// Charge the worker that opens it, before dispatching blocking work.
+    async fn reserve_pathsend(&self) -> Result<Option<ResponseBytePermit>, H2CornError> {
+        Ok(None)
+    }
+
     /// Put one action on the wire.
     ///
     /// The action enum is the whole vocabulary of a response, so a transport
@@ -45,6 +52,17 @@ pub(crate) trait HttpResponseTransport {
     /// batch, while a server-sent-events app that emits one small event and
     /// then waits does not leave that event sitting in a buffer.
     async fn flush_buffered(&mut self) -> Result<(), H2CornError>;
+
+    /// Unlike ordinary admission, wait for the last file byte to be flushed.
+    async fn apply_file_actions(
+        &mut self,
+        actions: &mut ResponseActions,
+    ) -> Result<(), H2CornError> {
+        self.apply_response_actions(actions).await
+    }
+
+    /// HTTP/1 writes inline and closes on error. Stop a separate writer too.
+    fn abort_file(&self) {}
 
     async fn apply_response_actions(
         &mut self,

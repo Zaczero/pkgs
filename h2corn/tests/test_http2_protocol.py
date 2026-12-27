@@ -17,6 +17,7 @@ from tests._support import (
     h2_request,
     open_h2_connection,
     read_raw_h2_frames,
+    read_raw_h2_stream,
     running_server,
     server_port,
     wait_for_server,
@@ -53,6 +54,17 @@ def _encode_h2_settings(
         )
     )
     return encode_h2_frame(0x04, payload, flags=0x01 if ack else 0, stream_id=0)
+
+
+async def _read_initial_settings(reader: asyncio.StreamReader) -> dict[int, int]:
+    """Consume the server preface through its ACK of our opening SETTINGS."""
+    frames = await read_raw_h2_frames(
+        reader, until=lambda frame: frame == (0x04, 0x01, 0, b'')
+    )
+    assert frames[-1] == (0x04, 0x01, 0, b''), frames
+    kind, flags, stream, payload = frames[0]
+    assert (kind, flags, stream) == (0x04, 0, 0), frames
+    return _decode_h2_settings_payload(payload)
 
 
 async def _read_through_ping_ack(
@@ -475,12 +487,13 @@ async def test_h2_limit_concurrency_rejects_second_stream_with_503() -> None:
             conn.send_headers(
                 fast_stream_id,
                 [
-                    (b':method', b'GET'),
+                    (b':method', b'POST'),
                     (b':scheme', b'http'),
                     (b':authority', authority),
                     (b':path', b'/fast'),
+                    (b'expect', b'100-continue'),
                 ],
-                end_stream=True,
+                end_stream=False,
             )
             writer.write(conn.data_to_send())
             await writer.drain()
@@ -492,6 +505,9 @@ async def test_h2_limit_concurrency_rejects_second_stream_with_503() -> None:
                 data = await asyncio.wait_for(reader.read(65535), timeout=5)
                 assert data
                 for event in conn.receive_data(data):
+                    assert not isinstance(
+                        event, h2.events.InformationalResponseReceived
+                    )
                     if isinstance(event, h2.events.ResponseReceived):
                         if event.stream_id == fast_stream_id:
                             fast_status = int(dict(event.headers)[b':status'])
@@ -854,6 +870,195 @@ async def test_rolling_pathsend_eof_resets_only_that_stream(tmp_path: Path) -> N
     assert second_body == b'second survives'
 
 
+async def test_unread_upload_leaves_credit_for_a_sibling() -> None:
+    release = asyncio.Event()
+    received = 0
+
+    async def app(scope, receive, send):
+        nonlocal received
+        assert receive._take_buffered(1 << 20) is None
+        if scope['path'] == '/hold':
+            await release.wait()
+        else:
+            while True:
+                message = await receive()
+                received += len(message.get('body', b''))
+                if not message.get('more_body'):
+                    break
+        await send({'type': 'http.response.start', 'status': 204})
+        await send({'type': 'http.response.body', 'body': b''})
+
+    config = Config(bind='127.0.0.1:0', lifespan='off')
+    async with running_server(app, config) as server:
+        reader, writer, conn, authority = await open_h2_connection(
+            port=server_port(server)
+        )
+        try:
+
+            async def events():
+                writer.write(conn.data_to_send())
+                await writer.drain()
+                data = await asyncio.wait_for(reader.read(65536), 3)
+                assert data
+                return conn.receive_data(data)
+
+            while conn.outbound_flow_control_window < 8 << 20:
+                await events()
+            prefix = conn.remote_settings.initial_window_size
+            assert prefix == 256 << 10
+            for stream_id, path in ((1, b'/hold'), (3, b'/read')):
+                conn.send_headers(
+                    stream_id,
+                    [
+                        (b':method', b'POST'),
+                        (b':scheme', b'http'),
+                        (b':authority', authority),
+                        (b':path', path),
+                    ],
+                )
+                assert conn.local_flow_control_window(stream_id) == prefix
+                for _ in range(prefix // 65536):
+                    conn.send_data(stream_id, b'x' * 65536)
+            # Reader can consume the whole prefix in several receives. Only
+            # its stream gets the extra grant, never the connection.
+            grants = []
+            while sum(e.delta for e in grants if e.stream_id == 3) < 8 << 20:
+                grants.extend(
+                    e for e in await events() if isinstance(e, h2.events.WindowUpdated)
+                )
+            conn.send_data(3, b'!', end_stream=True)
+            done = False
+            while not done:
+                for event in await events():
+                    if isinstance(event, h2.events.WindowUpdated):
+                        grants.append(event)
+                    if isinstance(event, h2.events.StreamEnded):
+                        assert event.stream_id == 3
+                        done = True
+            assert received == prefix + 1
+            assert sum(e.delta for e in grants if e.stream_id == 3) == 8 << 20
+            assert sum(e.delta for e in grants if e.stream_id == 0) == prefix
+            assert conn.local_flow_control_window(1) == 0
+        finally:
+            release.set()
+            writer.close()
+            await writer.wait_closed()
+
+
+@pytest.mark.parametrize('window', [None, 8 << 20])
+async def test_first_read_without_data_grows_only_automatic_windows(
+    window: int | None,
+) -> None:
+    started = asyncio.Event()
+
+    async def app(scope, receive, send):
+        started.set()
+        await receive()
+        await send({'type': 'http.response.start', 'status': 204})
+        await send({'type': 'http.response.body', 'body': b''})
+
+    config = Config(
+        bind='127.0.0.1:0', lifespan='off', h2_initial_stream_window_size=window
+    )
+    async with running_server(app, config) as server:
+        reader, writer, _conn, authority = await open_h2_connection(
+            port=server_port(server)
+        )
+        try:
+            block = hpack.Encoder().encode([
+                (b':method', b'POST'),
+                (b':scheme', b'http'),
+                (b':authority', authority),
+                (b':path', b'/'),
+            ])
+            writer.write(encode_h2_frame(1, block, flags=4, stream_id=1))
+            await writer.drain()
+            await asyncio.wait_for(started.wait(), 3)
+            if window is None:
+                frames = await read_raw_h2_frames(
+                    reader, timeout=3, until=lambda f: f[0] == 8 and f[2] == 1
+                )
+                assert int.from_bytes(frames[-1][3], 'big') == (8 << 20) - (256 << 10)
+            else:
+                frames = []
+            writer.write(encode_h2_frame(0, b'x', flags=1, stream_id=1))
+            await writer.drain()
+            frames += await read_raw_h2_frames(
+                reader, timeout=3, until=lambda f: f[2] == 1 and bool(f[1] & 1)
+            )
+            settings = next(
+                _decode_h2_settings_payload(payload)
+                for typ, flags, _, payload in frames
+                if typ == 4 and not flags
+            )
+            assert settings[4] == (window or 256 << 10)
+            assert sum(typ == 8 and sid == 1 for typ, _, sid, _ in frames) == int(
+                window is None
+            )
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+async def test_repeated_unread_uploads_return_connection_credit() -> None:
+    release = asyncio.Event()
+
+    async def app(scope, receive, send):
+        await release.wait()
+        release.clear()
+        await send({'type': 'http.response.start', 'status': 413})
+        await send({'type': 'http.response.body', 'body': b''})
+
+    config = Config(
+        bind='127.0.0.1:0', lifespan='off', h2_initial_connection_window_size=512 << 10
+    )
+    async with running_server(app, config) as server:
+        reader, writer, _conn, authority = await open_h2_connection(
+            port=server_port(server)
+        )
+        try:
+            writer.write(encode_h2_frame(6, b'opening!'))
+            await writer.drain()
+            await _read_through_ping_ack(reader, b'opening!')
+            writer.write(_encode_h2_settings(ack=True))
+            encoder = hpack.Encoder()
+            for sid in range(1, 12, 2):
+                block = encoder.encode([
+                    (b':method', b'POST'),
+                    (b':scheme', b'http'),
+                    (b':authority', authority),
+                    (b':path', b'/'),
+                ])
+                writer.write(
+                    encode_h2_frame(1, block, flags=4, stream_id=sid)
+                    + encode_h2_frame(0, b'x' * 65536, stream_id=sid) * 4
+                    + encode_h2_frame(6, b'unread!!')
+                )
+                await writer.drain()
+                frames = await _read_through_ping_ack(reader, b'unread!!')
+                assert not any(t == 8 for t, *_ in frames)
+                release.set()
+                credit = ended = False
+
+                def finished(frame, sid=sid):
+                    nonlocal credit, ended
+                    typ, flags, stream, payload = frame
+                    if typ == 8:
+                        assert (
+                            stream == 0 and int.from_bytes(payload, 'big') == 256 << 10
+                        )
+                        credit = True
+                    if stream == sid and typ in (0, 1) and flags & 1:
+                        ended = True
+                    return credit and ended
+
+                await read_raw_h2_frames(reader, timeout=3, until=finished)
+        finally:
+            release.set()
+            writer.close()
+            await writer.wait_closed()
+
+
 async def test_stream_window_overrun_resets_only_that_stream() -> None:
     """A stream that overruns its own window is a stream error (RFC 9113 §5.2).
 
@@ -1038,7 +1243,7 @@ async def test_generic_connect_without_port_resets_stream_before_app_dispatch() 
         writer.write(encode_h2_frame(0x01, headers, flags=0x05, stream_id=1))
         await writer.drain()
         try:
-            frames = await read_raw_h2_frames(reader, timeout=1, stop_at_goaway=False)
+            frames = await _read_until_stream_end(reader)
         finally:
             writer.close()
             await writer.wait_closed()
@@ -1150,8 +1355,17 @@ async def test_extended_connect_websocket_decodes_masked_h2_data_and_echoes() ->
         )
         await writer.drain()
 
+        # WebSocket frames can span HTTP/2 DATA frames. The server waits
+        # for our Close reply before ending the stream.
+        websocket_bytes = bytearray()
+
+        def received_close(frame):
+            if frame[0] == 0x00 and frame[2] == 1:
+                websocket_bytes.extend(frame[3])
+            return b'\x88\x02\x03\xe8' in websocket_bytes
+
         try:
-            frames = await read_raw_h2_frames(reader, timeout=1.0, stop_at_goaway=False)
+            frames = await read_raw_h2_frames(reader, until=received_close)
         finally:
             writer.close()
             await writer.wait_closed()
@@ -1163,11 +1377,6 @@ async def test_extended_connect_websocket_decodes_masked_h2_data_and_echoes() ->
     )
     decoded_headers = dict(hpack.Decoder().decode(response_headers, raw=True))
     assert decoded_headers[b':status'] == b'200'
-    websocket_bytes = b''.join(
-        payload
-        for frame_type, _flags, stream_id, payload in frames
-        if frame_type == 0x00 and stream_id == 1
-    )
     assert any(
         kind == 0x04
         and not flags & 0x01
@@ -1178,7 +1387,7 @@ async def test_extended_connect_websocket_decodes_masked_h2_data_and_echoes() ->
         for kind, flags, _, payload in frames
     )
     assert websocket_bytes.startswith(b'\x82\x07payload')
-    assert b'\x88\x02\x03\xe8' in websocket_bytes
+    assert websocket_bytes.endswith(b'\x88\x02\x03\xe8')
 
 
 async def test_max_concurrent_stream_limit_is_enforced() -> None:
@@ -1405,7 +1614,7 @@ async def test_closed_stream_backlog_does_not_consume_concurrency_quota() -> Non
     assert not app_cancelled.is_set()
 
 
-async def test_keep_alive_bounds_post_response_app_with_body_backlog() -> None:
+async def test_keep_alive_closes_idle_connection_without_cancelling_cleanup() -> None:
     backlog_ready = asyncio.Event()
     app_cancelled = asyncio.Event()
 
@@ -1424,6 +1633,7 @@ async def test_keep_alive_bounds_post_response_app_with_body_backlog() -> None:
         access_log=False,
         lifespan='off',
         timeout_keep_alive=0.1,
+        timeout_graceful_shutdown=0.2,
     )
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
@@ -1451,15 +1661,26 @@ async def test_keep_alive_bounds_post_response_app_with_body_backlog() -> None:
                 for event in conn.receive_data(data)
             )
 
-        # The awaited cancellation alone proves keep-alive bounds the retained
-        # app; probing "not yet cancelled" first would race the 0.1 s timer.
-        await asyncio.wait_for(app_cancelled.wait(), timeout=2)
+        # Keep-alive must close the idle socket even with a request backlog,
+        # but the completed response leaves cleanup to the shutdown deadline.
+        try:
+            await asyncio.wait_for(reader.read(), timeout=2)
+            assert not app_cancelled.is_set()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    assert app_cancelled.is_set()
 
-        writer.close()
-        await writer.wait_closed()
 
-
-async def test_client_must_send_settings_as_first_frame() -> None:
+@pytest.mark.parametrize(
+    'first_frame',
+    [
+        pytest.param(encode_h2_frame(0x06, b'first!!!'), id='ping'),
+        pytest.param(_encode_h2_settings(ack=True), id='settings-ack'),
+        pytest.param(encode_h2_frame(0xF0, b'extension'), id='unknown-extension'),
+    ],
+)
+async def test_client_must_send_settings_as_first_frame(first_frame: bytes) -> None:
     async def app(scope, receive, send):
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
@@ -1467,25 +1688,32 @@ async def test_client_must_send_settings_as_first_frame() -> None:
     config = Config(bind='127.0.0.1:0')
     async with running_server(app, config) as server:
         reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
-        writer.write(
-            b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'
-            + encode_h2_frame(0x06, b'\x00' * 8, stream_id=0)
-        )
-        await writer.drain()
         try:
-            frames = await read_raw_h2_frames(reader)
+            # A valid SETTINGS and PING cannot rescue an invalid first frame.
+            writer.write(
+                b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'
+                + first_frame
+                + _encode_h2_settings()
+                + encode_h2_frame(0x06, b'later!!!')
+            )
+            await writer.drain()
+            frames = await read_raw_h2_frames(reader, stop_at_goaway=False)
+            assert reader.at_eof(), frames
         finally:
             writer.close()
             await writer.wait_closed()
 
-    goaway = next(
-        payload
-        for frame_type, _flags, _stream_id, payload in frames
-        if frame_type == 0x07
-    )
+    assert frames and frames[-1][0] == 0x07, frames
+    assert sum(frame[0] == 0x07 for frame in frames) == 1, frames
+    _frame_type, _flags, stream_id, goaway = frames[-1]
+    assert stream_id == 0 and len(goaway) >= 8, frames
     assert int.from_bytes(goaway[4:8], 'big') == int(
         h2.errors.ErrorCodes.PROTOCOL_ERROR
     )
+    assert not any(
+        frame_type in (0x04, 0x06) and flags & 0x01
+        for frame_type, flags, _stream_id, _payload in frames
+    ), frames
 
 
 async def test_server_settings_advertise_max_frame_size() -> None:
@@ -1499,17 +1727,11 @@ async def test_server_settings_advertise_max_frame_size() -> None:
         writer.write(b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n' + _encode_h2_settings([]))
         await writer.drain()
         try:
-            frames = await read_raw_h2_frames(reader, timeout=0.2, stop_at_goaway=False)
+            settings = await _read_initial_settings(reader)
         finally:
             writer.close()
             await writer.wait_closed()
 
-    settings_payload = next(
-        payload
-        for frame_type, _flags, _stream_id, payload in frames
-        if frame_type == 0x04 and payload
-    )
-    settings = _decode_h2_settings_payload(settings_payload)
     assert (
         settings[int(h2.settings.SettingCodes.MAX_FRAME_SIZE)] == SERVER_MAX_FRAME_SIZE
     )
@@ -1530,17 +1752,11 @@ async def test_server_settings_advertise_header_list_size() -> None:
         writer.write(b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n' + _encode_h2_settings([]))
         await writer.drain()
         try:
-            frames = await read_raw_h2_frames(reader, timeout=0.2, stop_at_goaway=False)
+            settings = await _read_initial_settings(reader)
         finally:
             writer.close()
             await writer.wait_closed()
 
-    settings_payload = next(
-        payload
-        for frame_type, _flags, _stream_id, payload in frames
-        if frame_type == 0x04 and payload
-    )
-    settings = _decode_h2_settings_payload(settings_payload)
     assert settings[int(h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS)] == 456
     assert settings[int(h2.settings.SettingCodes.MAX_HEADER_LIST_SIZE)] == 123_456
 
@@ -1602,7 +1818,7 @@ async def test_response_data_frames_respect_peer_max_frame_size() -> None:
         writer.write(conn.data_to_send())
         await writer.drain()
         try:
-            frames = await read_raw_h2_frames(reader, timeout=0.2, stop_at_goaway=False)
+            frames = await read_raw_h2_stream(reader, stream_id)
         finally:
             writer.close()
             await writer.wait_closed()
@@ -1649,7 +1865,7 @@ async def test_response_data_frames_cap_at_server_target_when_peer_allows_more()
         writer.write(conn.data_to_send())
         await writer.drain()
         try:
-            frames = await read_raw_h2_frames(reader, timeout=0.2, stop_at_goaway=False)
+            frames = await read_raw_h2_stream(reader, stream_id)
         finally:
             writer.close()
             await writer.wait_closed()
@@ -1700,7 +1916,7 @@ async def test_streamed_multi_chunk_response_bytes_and_end_stream_placement() ->
         writer.write(conn.data_to_send())
         await writer.drain()
         try:
-            frames = await read_raw_h2_frames(reader, timeout=0.2, stop_at_goaway=False)
+            frames = await read_raw_h2_stream(reader, stream_id)
         finally:
             writer.close()
             await writer.wait_closed()
@@ -1904,7 +2120,7 @@ async def test_body_idle_timeout_spares_flow_controlled_final_response() -> None
         bind='127.0.0.1:0',
         lifespan='off',
         timeout_request_body_idle=0.2,
-        timeout_h2_response_stall=10,
+        timeout_response_stall=10,
     )
     async with running_server(app, config) as server:
         reader, writer, conn, authority = await open_h2_connection(
@@ -2031,7 +2247,7 @@ async def test_disabled_grpc_rejects_before_policy_and_keeps_h2_sibling_usable()
                 path='/rpc/*',
                 limit_request_body_size=0,
                 timeout_request_body_idle=0,
-                timeout_h2_response_stall=0,
+                timeout_response_stall=0,
             ),
         ),
     )
@@ -2230,7 +2446,7 @@ async def test_request_policy_owns_initial_and_refreshed_body_idle_deadlines() -
                 path='/designated',
                 limit_request_body_size=0,
                 timeout_request_body_idle=0.8,
-                timeout_h2_response_stall=0,
+                timeout_response_stall=0,
             ),
         ),
     )
@@ -2436,7 +2652,7 @@ async def test_h2_header_field_limit_rejects_indexed_cookie_bomb() -> None:
         writer.write(encode_h2_frame(0x01, block, flags=0x05, stream_id=1))
         await writer.drain()
         try:
-            frames = await read_raw_h2_frames(reader, timeout=0.2, stop_at_goaway=False)
+            frames = await read_raw_h2_stream(reader, 1)
         finally:
             writer.close()
             await writer.wait_closed()
@@ -2536,7 +2752,7 @@ async def test_h2_response_stall_timeout_resets_flow_control_blocked_stream() ->
 
     config = Config(
         bind='127.0.0.1:0',
-        timeout_h2_response_stall=0.05,
+        timeout_response_stall=0.05,
         timeout_keep_alive=10.0,
     )
     async with running_server(app, config) as server:
@@ -2579,19 +2795,19 @@ async def test_h2_response_stall_policies_are_owned_per_stream() -> None:
 
     config = Config(
         bind='127.0.0.1:0',
-        timeout_h2_response_stall=None,
+        timeout_response_stall=None,
         request_policies=(
             RequestPolicy(
                 path='/finite',
                 limit_request_body_size=0,
                 timeout_request_body_idle=0,
-                timeout_h2_response_stall=0.08,
+                timeout_response_stall=0.08,
             ),
             RequestPolicy(
                 path='/disabled',
                 limit_request_body_size=0,
                 timeout_request_body_idle=0,
-                timeout_h2_response_stall=0,
+                timeout_response_stall=0,
             ),
         ),
     )
@@ -2702,12 +2918,12 @@ async def test_h2_inbound_frame_size_limit_ignores_larger_peer_setting() -> None
         reader, writer, conn, _authority = await open_h2_connection(
             port=server_port(server)
         )
-        await read_raw_h2_frames(reader, timeout=0.2, stop_at_goaway=False)
-        conn.update_settings({h2.settings.SettingCodes.MAX_FRAME_SIZE: 32 * 1024})
-        oversized_settings = [(0x01, 4096)] * 2731
-        writer.write(conn.data_to_send() + _encode_h2_settings(oversized_settings))
-        await writer.drain()
         try:
+            await _read_initial_settings(reader)
+            conn.update_settings({h2.settings.SettingCodes.MAX_FRAME_SIZE: 32 * 1024})
+            oversized_settings = [(0x01, 4096)] * 2731
+            writer.write(conn.data_to_send() + _encode_h2_settings(oversized_settings))
+            await writer.drain()
             frames = await read_raw_h2_frames(reader, timeout=5, stop_at_goaway=True)
         finally:
             writer.close()
@@ -2796,13 +3012,19 @@ async def test_h2_receive_credit_waits_for_app_consumption_without_stalling_inpu
         await send({'type': 'http.response.start', 'status': 204, 'headers': []})
         await send({'type': 'http.response.body', 'body': b''})
 
-    config = Config(bind='127.0.0.1:0', access_log=False, lifespan='off')
+    # Keep both halves in flight before receive() to exercise the backlog.
+    config = Config(
+        bind='127.0.0.1:0',
+        access_log=False,
+        lifespan='off',
+        h2_initial_stream_window_size=512 << 10,
+    )
     async with running_server(app, config) as server:
         reader, writer, _conn, authority = await open_h2_connection(
             port=server_port(server)
         )
         try:
-            await read_raw_h2_frames(reader, timeout=0.2, stop_at_goaway=False)
+            await _read_initial_settings(reader)
             block = hpack.Encoder().encode([
                 (b':method', b'POST'),
                 (b':scheme', b'http'),
@@ -2874,7 +3096,7 @@ async def test_h2_backlogged_small_body_frames_are_coalesced_without_early_credi
             port=server_port(server)
         )
         try:
-            await read_raw_h2_frames(reader, timeout=0.2, stop_at_goaway=False)
+            await _read_initial_settings(reader)
             block = hpack.Encoder().encode([
                 (b':method', b'POST'),
                 (b':scheme', b'http'),
@@ -2975,7 +3197,7 @@ async def test_h2_priority_accepts_idle_self_dependency_without_reset() -> None:
             port=server_port(server)
         )
         try:
-            await read_raw_h2_frames(reader, timeout=0.2, stop_at_goaway=False)
+            await _read_initial_settings(reader)
             ping = b'prio-idl'
             writer.write(
                 encode_h2_frame(
@@ -3066,7 +3288,7 @@ async def test_h2_malformed_priority_on_an_idle_stream_ends_the_connection() -> 
             port=server_port(server)
         )
         try:
-            await read_raw_h2_frames(reader, timeout=0.2, stop_at_goaway=False)
+            await _read_initial_settings(reader)
             # Stream 99 has never carried HEADERS, so it is idle.
             writer.write(
                 conn.data_to_send()
@@ -3121,7 +3343,7 @@ async def test_h2_fixed_length_violation_on_a_live_stream_ends_the_connection(
             port=server_port(server)
         )
         try:
-            await read_raw_h2_frames(reader, timeout=0.2, stop_at_goaway=False)
+            await _read_initial_settings(reader)
             conn.send_headers(
                 1,
                 [

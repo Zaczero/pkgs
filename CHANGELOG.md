@@ -252,6 +252,19 @@
 
 ## h2corn
 
+### h2corn 8.0.0
+
+- **Breaking:** Rename `timeout_h2_response_stall` to `timeout_response_stall` in `Config`, `RequestPolicy` and TOML. Use `--timeout-response-stall` or `H2CORN_TIMEOUT_RESPONSE_STALL`. The 60-second default now covers stalled HTTP/1 writes too. HTTP/2 socket progress restarts `timeout_h2_write`.
+- **Breaking:** On POSIX, `run()` now raises `SystemExit(1)` instead of `RuntimeError` after logging a fatal worker failure. Catch `SystemExit` in custom launchers. This does not affect embedded `Server` instances.
+- **Breaking:** `h2_initial_stream_window_size` now defaults to `None`. HTTP/2 uploads start with a 256 KiB window that can grow to 8 MiB on the first body read. Set `8388608` to keep the previous fixed window and avoid an extra round trip on large uploads.
+- **Breaking:** With `lifespan="auto"`, allow `extensions` on the original scope after receiving `lifespan.startup`. Check there for `h2corn.drain` and `h2corn.http.static`. Static hits bypass authentication and middleware. If h2corn skips lifespan, requests no longer inherit partial startup state.
+- **Breaking:** Requests on queued connections can now start after `Server.shutdown()`. Keep resources available until `wait_closed()` completes.
+- Once h2corn writes the full response to the socket, a disconnect no longer cancels application cleanup. Set a deadline for cleanup that could hang.
+- `pathsend` and `zerocopysend` transfers over 128 KiB now wait for socket writes. You can delete or replace a file after `pathsend` returns.
+- HTTP/2 clients can wait for `100 Continue` before uploading. Busy HTTP/1.1 servers can return `503` before inviting the upload.
+- `asyncio.create_task()` now accepts `receive()` and `send()` even when they complete immediately. Cancelling a pending `receive()` leaves the body for the next read.
+- Access logs mask the values of common query parameters such as `token`, `key` and `code`. Applications still receive the original query.
+
 ### h2corn 7.0.0
 
 - **Breaking:** Replace standalone `h2corn.serve(app, config)` with `h2corn.run(app, config)`. For factories, use `run(factory=create_app, config=config)`.

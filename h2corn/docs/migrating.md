@@ -94,7 +94,7 @@ or [direct TLS](guide/tls.md).
 ### Long-lived connections
 
 If an event stream relies on Uvicorn's shutdown hooks to finish, switching the
-launch command alone won't notify it. Enable `--lifespan on` and use the
+launch command alone won't notify it. Use the
 [drain notification](asgi.md#graceful-drain-notification) to end the stream
 before the shutdown deadline. Don't wait for `lifespan.shutdown`: that comes
 after draining. Test with your actual client; it may stop reading on HTTP/2

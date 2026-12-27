@@ -17,9 +17,42 @@ from tests._support import (
     read_http_request_body,
     running_server,
     server_port,
+    upload_server,
 )
 
 pytestmark = pytest.mark.asyncio
+
+
+async def test_tls_on_plaintext_after_proxy_header() -> None:
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append(scope)
+
+    config = Config(
+        bind='127.0.0.1:0',
+        lifespan='off',
+        trusted_peers=('127.0.0.1',),
+        proxy_protocol='v1',
+    )
+    async with running_server(app, config) as server:
+        reader, writer = await asyncio.open_connection('127.0.0.1', server_port(server))
+        try:
+            writer.write(b'PROXY UNKNOWN\r\n\x16')
+            await writer.drain()
+            await asyncio.sleep(0.02)
+            # Split the record header; leave more than a read buffer in flight.
+            writer.write(b'\x03\x01\x40\x00\x01' + bytes(16_383))
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(), timeout=2)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    assert data.startswith(b'HTTP/1.1 400 ')
+    assert b'Connection: close' in data
+    assert b'HTTPS' in data.partition(b'\r\n\r\n')[2]
+    assert not seen
 
 
 async def test_http1_request_round_trip() -> None:
@@ -502,7 +535,6 @@ async def test_http1_keep_alive_request_head_still_honors_timeout_request_header
 
             writer.write(b'GET /two HTTP/1.1\r\nHo')
             await writer.drain()
-            await asyncio.sleep(0.2)
             closed = await asyncio.wait_for(reader.read(1), timeout=1)
         finally:
             writer.close()
@@ -576,7 +608,6 @@ async def test_http1_first_request_head_stall_honors_timeout_request_header() ->
         try:
             writer.write(b'GET /slow HTTP/1.1\r\nHo')
             await writer.drain()
-            await asyncio.sleep(0.2)
             closed = await asyncio.wait_for(reader.read(1), timeout=1)
         finally:
             writer.close()
@@ -1171,6 +1202,8 @@ async def test_http1_streaming_chunk_reaches_the_client_before_the_app_continues
         (['Transfer-Encoding: chunked, gzip'], 400),
         (['Content-Length: 5', 'Transfer-Encoding: chunked'], 400),
         (['Transfer-Encoding: chunked', 'Content-Length: 5'], 400),
+        (['Content-Length: 5, 6'], 400),
+        (['Content-Length: 5', 'Content-Length: 6'], 400),
     ],
 )
 async def test_http1_rejects_unsupported_request_framing(
@@ -1519,43 +1552,12 @@ async def test_http1_unix_disconnect_after_complete_request(
 
 
 async def test_http1_disconnect_on_aborted_upload() -> None:
-    events = []
-
-    async def app(scope, receive, send):
-        if scope['type'] == 'lifespan':
-            while True:
-                message = await receive()
-                if message['type'] == 'lifespan.startup':
-                    await send({'type': 'lifespan.startup.complete'})
-                elif message['type'] == 'lifespan.shutdown':
-                    await send({'type': 'lifespan.shutdown.complete'})
-                    return
-        try:
-            while True:
-                message = await receive()
-                events.append(message['type'])
-                if message['type'] == 'http.disconnect':
-                    break
-                if not message.get('more_body', False):
-                    break
-        except Exception as e:
-            events.append(f'error: {e}')
-
-    config = Config(bind='127.0.0.1:0')
-    async with running_server(app, config) as server:
-        _reader, writer = await asyncio.open_connection(
-            '127.0.0.1', server_port(server)
-        )
+    async with upload_server() as (port, abort):
+        _reader, writer = await asyncio.open_connection('127.0.0.1', port)
         writer.write(
-            f'POST / HTTP/1.1\r\nHost: 127.0.0.1:{server_port(server)}\r\nContent-Length: 1000\r\n\r\npart1'.encode()
+            f'POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 1000\r\n\r\npart1'.encode()
         )
-        await writer.drain()
-        await asyncio.sleep(0.1)
-        writer.close()
-        await writer.wait_closed()
-        await asyncio.sleep(0.1)
-
-    assert events == ['http.request', 'http.disconnect']
+        await abort(writer)
 
 
 async def test_http1_synchronous_app_failure_returns_500() -> None:
@@ -1802,7 +1804,7 @@ async def test_http1_request_policy_allows_buffered_and_chunked_uploads() -> Non
                 path='/upload/*',
                 limit_request_body_size=0,
                 timeout_request_body_idle=0,
-                timeout_h2_response_stall=0,
+                timeout_response_stall=0,
             ),
         ),
     )
@@ -1856,7 +1858,7 @@ async def test_http1_request_policy_selects_before_100_continue() -> None:
                 path='/upload',
                 limit_request_body_size=0,
                 timeout_request_body_idle=0,
-                timeout_h2_response_stall=0,
+                timeout_response_stall=0,
             ),
         ),
     )
@@ -1913,7 +1915,7 @@ async def test_http1_request_policy_owns_body_idle_timeout() -> None:
                 path='/slow',
                 limit_request_body_size=0,
                 timeout_request_body_idle=0.8,
-                timeout_h2_response_stall=0,
+                timeout_response_stall=0,
             ),
         ),
     )
@@ -1998,7 +2000,7 @@ async def test_http1_native_grpc_is_rejected_even_with_an_unlimited_path_policy(
                 path='/rpc',
                 limit_request_body_size=0,
                 timeout_request_body_idle=0,
-                timeout_h2_response_stall=0,
+                timeout_response_stall=0,
             ),
         ),
     )
@@ -2031,7 +2033,7 @@ async def test_h2c_native_grpc_upgrade_is_rejected_before_switching_protocols() 
                 path='/rpc',
                 limit_request_body_size=0,
                 timeout_request_body_idle=0,
-                timeout_h2_response_stall=0,
+                timeout_response_stall=0,
             ),
         ),
     )
@@ -2088,8 +2090,7 @@ async def test_http1_body_limit_closes_connection_before_buffered_bytes_are_repa
             await writer.drain()
             # Wait for the application to own the request before the oversized
             # chunk arrives. Without this the rejection races the app task's
-            # first step, which only wins on interpreters that start tasks
-            # eagerly (CPython >= 3.12) -- see `eager` in src/pyloop.rs.
+            # first step, which the loop may schedule for a later turn.
             await asyncio.wait_for(app_started.wait(), timeout=5)
             writer.write(
                 (

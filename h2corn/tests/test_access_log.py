@@ -16,8 +16,6 @@ import pytest
 
 from tests._support import HANG_BOUND, http1_request
 
-pytestmark = pytest.mark.asyncio
-
 
 def _json_records(err: str) -> list[dict]:
     """Every line of the stream, parsed.
@@ -133,7 +131,7 @@ asyncio.run(main(), debug=False)
     return log_path.read_text(encoding='utf-8')
 
 
-async def test_closed_log_pipe_does_not_raise(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_closed_log_pipe_does_not_raise(monkeypatch: pytest.MonkeyPatch) -> None:
     from h2corn._log import Event
 
     read_fd, write_fd = os.pipe()
@@ -146,6 +144,7 @@ async def test_closed_log_pipe_does_not_raise(monkeypatch: pytest.MonkeyPatch) -
         Event.CLI_ERROR.log('Error: {detail}', detail='collector disconnected')
 
 
+@pytest.mark.asyncio
 async def test_json_access_log_emits_one_parsable_record_per_request(
     tmp_path: Path,
     capfd: pytest.CaptureFixture[str],
@@ -181,6 +180,7 @@ async def test_json_access_log_emits_one_parsable_record_per_request(
     assert record['client'] == record['client'].strip()
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('address', [b'203.0.113.10', b'[2001:db8::1]:41234'])
 async def test_access_log_uses_only_the_forwarded_client_port(
     tmp_path: Path, address: bytes
@@ -191,6 +191,7 @@ async def test_access_log_uses_only_the_forwarded_client_port(
     assert _json_records(stderr)[-1]['client'] == address.decode()
 
 
+@pytest.mark.asyncio
 async def test_json_access_log_escapes_a_hostile_target(
     tmp_path: Path,
 ) -> None:
@@ -206,6 +207,7 @@ async def test_json_access_log_escapes_a_hostile_target(
     assert requests[0]['target'] == '/a"b\\c'
 
 
+@pytest.mark.asyncio
 async def test_access_log_off_still_emits_diagnostics(
     tmp_path: Path,
 ) -> None:
@@ -220,6 +222,7 @@ async def test_access_log_off_still_emits_diagnostics(
     assert 'Listening on' in stderr
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     'formats',
     [('json', 'text'), ('text', 'json')],
@@ -251,6 +254,7 @@ async def test_embedded_servers_keep_their_request_log_format(
         assert not text_requests[0].startswith('{')
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('formats', [('json', 'text'), ('text', 'json')])
 async def test_embedded_servers_keep_their_error_log_format(
     tmp_path: Path, formats: tuple[str, str]
@@ -273,6 +277,7 @@ async def app(scope, receive, send):
     assert sum(line.startswith('request failed:') for line in stderr.splitlines()) == 1
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     'exception',
     [
@@ -312,6 +317,7 @@ async def app(scope, receive, send):
     ) in detail
 
 
+@pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == 'win32', reason='worker supervisor requires Unix')
 @pytest.mark.parametrize(
     'fail_startup', [False, True], ids=['shutdown', 'startup-error']
@@ -334,11 +340,7 @@ async def app(scope, receive, send):
     assert (await receive())['type'] == 'lifespan.shutdown'
     await send({{'type': 'lifespan.shutdown.complete'}})
 
-try:
-    run(app, Config(bind='127.0.0.1:0', lifespan='on', log_format='json', loop='asyncio'))
-except RuntimeError as error:
-    assert {fail_startup!r} and 'failed startup before the server was ready' in str(error)
-    raise SystemExit(1) from None
+run(app, Config(bind='127.0.0.1:0', lifespan='on', log_format='json', loop='asyncio'))
 """
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -379,6 +381,7 @@ except RuntimeError as error:
         assert process.returncode == 0
 
 
+@pytest.mark.asyncio
 async def test_json_cli_startup_error_is_one_record(tmp_path: Path) -> None:
     certificate = tmp_path / 'missing-cert.pem'
     (tmp_path / 'startup_app.py').write_text(
@@ -416,6 +419,7 @@ async def test_json_cli_startup_error_is_one_record(tmp_path: Path) -> None:
     assert repr(str(certificate)) in records[0]['detail']
 
 
+@pytest.mark.asyncio
 async def test_json_websocket_close_has_its_own_event_and_code() -> None:
     script = """
 import asyncio
@@ -475,6 +479,7 @@ asyncio.run(main(), debug=False)
     assert sessions[0]['tx_bytes'] == 5
 
 
+@pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != 'linux', reason='controlled Linux pipe capacity')
 @pytest.mark.parametrize('recover', [False, True])
 async def test_blocked_access_log_pipe_does_not_block_requests_or_shutdown(
@@ -583,3 +588,31 @@ asyncio.run(main())
             if process.returncode is None:
                 process.kill()
                 await process.wait()
+
+
+@pytest.mark.asyncio
+async def test_access_log_redacts_sensitive_query_params_without_altering_scope(
+    tmp_path: Path,
+) -> None:
+    app_source = """
+async def app(scope, receive, send):
+    await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+    await send({'type': 'http.response.body', 'body': scope['query_string']})
+"""
+    stderr = await _serve_requests(
+        tmp_path / 'redacted.stderr',
+        (
+            ('text', True, b'/ws?token=secret123&room=1'),
+            ('json', True, b'/ws?token=secret123&room=1'),
+        ),
+        app_source=app_source,
+        expected_body=b'token=secret123&room=1',
+    )
+    assert 'secret123' not in stderr
+    assert '/ws?token=REDACTED&room=1' in stderr
+    json_lines = [
+        json.loads(line) for line in stderr.splitlines() if line.startswith('{')
+    ]
+    request_records = [r for r in json_lines if r['event'] == 'request']
+    assert len(request_records) == 1
+    assert request_records[0]['target'] == '/ws?token=REDACTED&room=1'

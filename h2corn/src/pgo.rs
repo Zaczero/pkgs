@@ -2,7 +2,7 @@
 
 use std::ffi::{CString, c_char, c_int};
 use std::process;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -20,15 +20,23 @@ struct Collection {
     finished: bool,
 }
 
-static COLLECTION: Mutex<Option<Collection>> = Mutex::new(None);
+fn control() -> PyResult<MutexGuard<'static, Option<Collection>>> {
+    static COLLECTION: Mutex<Option<Collection>> = Mutex::new(None);
+    COLLECTION.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => {
+            PyRuntimeError::new_err("profile control is already in progress")
+        },
+        TryLockError::Poisoned(_) => {
+            PyRuntimeError::new_err("profile control failed during a previous operation")
+        },
+    })
+}
 
 #[pyfunction(name = "_pgo_begin")]
 pub(crate) fn begin(filename: &str) -> PyResult<()> {
     let filename = CString::new(filename)
         .map_err(|_| PyValueError::new_err("profile filename contains a NUL byte"))?;
-    let mut state = COLLECTION
-        .try_lock()
-        .map_err(|_| PyRuntimeError::new_err("profile control is already in progress"))?;
+    let mut state = control()?;
     if state.is_some() {
         return Err(PyRuntimeError::new_err("profile collection already began"));
     }
@@ -49,9 +57,7 @@ pub(crate) fn begin(filename: &str) -> PyResult<()> {
 
 #[pyfunction(name = "_pgo_finish")]
 pub(crate) fn finish() -> PyResult<()> {
-    let mut state = COLLECTION
-        .try_lock()
-        .map_err(|_| PyRuntimeError::new_err("profile control is already in progress"))?;
+    let mut state = control()?;
     let collection = state
         .as_mut()
         .ok_or_else(|| PyRuntimeError::new_err("profile collection has not begun"))?;

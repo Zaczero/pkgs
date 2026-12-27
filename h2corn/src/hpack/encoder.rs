@@ -88,7 +88,7 @@ impl Encoder {
         self.pending_floor = None;
     }
 
-    pub(crate) fn encode_indexed(&self, index: usize, dst: &mut BytesMut) {
+    fn encode_indexed(&self, index: usize, dst: &mut BytesMut) {
         encode_int(index, 7, 0x80, dst);
     }
 
@@ -254,13 +254,10 @@ fn encode_string(value: &[u8], dst: &mut BytesMut) {
         return;
     }
 
-    let huffman_len = huffman::encoded_len(value);
-    if huffman_len < value.len() {
-        encode_int(huffman_len, 7, 0x80, dst);
-        // SAFETY: `huffman_len` was computed by `huffman::encoded_len(value)` for this exact slice.
-        unsafe {
-            huffman::encode_with_len(value, huffman_len, dst);
-        }
+    let encoding = huffman::Encoding::new(value);
+    if encoding.len() < value.len() {
+        encode_int(encoding.len(), 7, 0x80, dst);
+        encoding.append_to(dst);
         return;
     }
 
@@ -278,35 +275,46 @@ fn encode_int(value: usize, prefix: u8, mask: u8, dst: &mut BytesMut) {
         return;
     }
 
-    // 64-bit `usize` needs at most 1 prefix byte + 10 7-bit continuation bytes.
-    let mut buf = [0_u8; 11];
-    buf[0] = (max_prefix as u8) | mask;
-    let mut len = 1_usize;
+    dst.put_u8((max_prefix as u8) | mask);
     let mut remaining = value
         .checked_sub(max_prefix)
-        .expect("extended integer exceeds prefix");
+        .expect("extended integer reaches prefix");
     while remaining >= 128 {
-        if let Some(slot) = buf.get_mut(len) {
-            *slot = ((remaining & 0x7F) as u8) | 0x80;
-        }
-        len = len
-            .checked_add(1)
-            .expect("encoded HPACK integer fits stack buffer");
+        dst.put_u8(((remaining & 0x7F) as u8) | 0x80);
         remaining >>= 7;
     }
-    if let Some(slot) = buf.get_mut(len) {
-        *slot = remaining as u8;
-    }
-    len = len
-        .checked_add(1)
-        .expect("encoded HPACK integer fits stack buffer");
-    dst.extend_from_slice(buf.get(..len).expect("encoded HPACK integer fits buffer"));
+    dst.put_u8(remaining as u8);
 }
 
 #[cfg(test)]
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn integers_append_across_the_prefix_boundary() {
+        let mut dst = BytesMut::new();
+        encode_int(14, 4, 0x10, &mut dst);
+        encode_int(15, 4, 0x10, &mut dst);
+        encode_int(28, 4, 0, &mut dst); // Content-Length
+        encode_int(1337, 5, 0, &mut dst); // RFC 7541 Appendix C.1.2
+        assert_eq!(&dst[..], &[0x1E, 0x1F, 0, 0x0F, 0x0D, 0x1F, 0x9A, 0x0A]);
+    }
+
+    #[test]
+    fn string_uses_huffman_only_when_shorter() {
+        for (value, expected) in [
+            (&b""[..], &b"\x00"[..]),
+            (&b"00"[..], &b"\x0200"[..]),
+            (&b"ABC"[..], &b"\x03ABC"[..]),
+            (&b"\xff\xff\xff"[..], &b"\x03\xff\xff\xff"[..]),
+            (&b"000"[..], &b"\x82\x00\x01"[..]),
+        ] {
+            let mut dst = BytesMut::new();
+            encode_string(value, &mut dst);
+            assert_eq!(&dst[..], expected);
+        }
+    }
 
     #[test]
     fn repeated_header_uses_dynamic_table_index() {

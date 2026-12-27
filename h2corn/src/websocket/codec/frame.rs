@@ -151,19 +151,14 @@ pub(super) fn decode_control_frame(
         },
         FrameOpcode::Ping => Ok(DecodedFrame::Ping(payload)),
         FrameOpcode::Pong => Ok(DecodedFrame::Pong),
-        FrameOpcode::Continuation | FrameOpcode::Text | FrameOpcode::Binary => {
+        FrameOpcode::Continuation | FrameOpcode::Data(_) => {
             Err(WebSocketProtocolError::UnsupportedControlOpcode)
         },
     }
 }
 
-pub(crate) fn encode_frame_into(
-    opcode: FrameOpcode,
-    payload: &[u8],
-    compressed: bool,
-    out: &mut BytesMut,
-) {
-    let header = encode_frame_header(opcode, payload.len(), compressed);
+pub(crate) fn encode_control_frame_into(opcode: FrameOpcode, payload: &[u8], out: &mut BytesMut) {
+    let header = encode_frame_header(opcode, payload.len(), false);
     out.clear();
     out.reserve(
         payload
@@ -245,20 +240,20 @@ mod tests {
         DecodedFrame, DecodedPeerClose, FrameOpcode, MAX_CLOSE_REASON_LEN, decode_control_frame,
         encode_close_frame_into, encode_frame_header, wire,
     };
-    use crate::websocket::close_code;
+    use crate::websocket::{DataOpcode, close_code};
 
     #[test]
     fn segmented_frame_header_covers_all_wire_lengths_compactly() {
         assert_eq!(
-            encode_frame_header(FrameOpcode::Binary, 125, false).as_slice(),
+            encode_frame_header(FrameOpcode::Data(DataOpcode::Binary), 125, false).as_slice(),
             [0x82, 125]
         );
         assert_eq!(
-            encode_frame_header(FrameOpcode::Binary, 126, false).as_slice(),
+            encode_frame_header(FrameOpcode::Data(DataOpcode::Binary), 126, false).as_slice(),
             [0x82, 126, 0, 126]
         );
         assert_eq!(
-            encode_frame_header(FrameOpcode::Text, 0x0001_0000, true).as_slice(),
+            encode_frame_header(FrameOpcode::Data(DataOpcode::Text), 0x0001_0000, true).as_slice(),
             [0xC1, 127, 0, 0, 0, 0, 0, 1, 0, 0]
         );
     }

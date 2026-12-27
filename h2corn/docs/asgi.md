@@ -9,11 +9,28 @@ is for framework and middleware authors. If you're deploying an app, see
 [Operations](guide/operations.md), [WebSockets](guide/websockets.md), or
 [gRPC and Connect](guide/grpc.md).
 
-Check `scope.get("extensions", {})` before using an extension. Ordinary ASGI
-lifespan works in the default `auto` mode, but the lifespan scope then omits
-the `extensions` key. For long-lived responses, see
+Check `scope.get("extensions", {})` before using an extension.
+For lifespan, check **after** receiving `lifespan.startup`. In the default
+`auto` mode, h2corn leaves the initial probe unchanged and adds `extensions`
+to the original scope as it delivers that message. A copy made earlier won't
+see the addition. With [`lifespan="on"`](configuration.md#option-lifespan),
+extensions are present from the start and startup must succeed.
+
+For long-lived responses, see
 [graceful drain](#graceful-drain-notification) and
 [HTTP disconnects](#http-disconnects).
+
+## Response header values
+
+When sending ASGI events, h2corn removes leading and trailing spaces and tabs
+from response header and trailer values, including WebSocket handshake headers
+and early hint links. Interior spaces and tabs are preserved. Other control
+bytes, such as carriage returns and line feeds, still raise `ValueError`.
+
+If your header iterable or a pair raises an exception during iteration, it
+propagates through `send()`. This includes the check for
+a third item in a pair. A pair with the wrong number of items is a malformed
+header, not an iteration failure.
 
 ## Extensions
 
@@ -26,8 +43,8 @@ the `extensions` key. For long-lived responses, see
 | [`http.response.early_hint`](api/scopes.md#h2corn.types.HTTPExtensions.http.response.early_hint) | HTTP | The request is HTTP/2 |
 | [`websocket.http.response`](api/scopes.md#h2corn.types.WebSocketExtensions.websocket.http.response) | WebSocket | Always |
 | [`h2corn.websocket.utf8`](#websocket-text-as-utf-8-bytes) | WebSocket | Always on h2corn; check each callback before use |
-| [`h2corn.drain`](api/scopes.md#h2corn.types.LifespanExtensions.h2corn.drain) | Lifespan | [`lifespan="on"`](configuration.md#option-lifespan) only |
-| [`h2corn.http.static`](#constant-get-responses) | Lifespan | [`lifespan="on"`](configuration.md#option-lifespan) only |
+| [`h2corn.drain`](api/scopes.md#h2corn.types.LifespanExtensions.h2corn.drain) | Lifespan | `auto` at startup, `on` immediately |
+| [`h2corn.http.static`](#constant-get-responses) | Lifespan | `auto` at startup, `on` immediately |
 | [`tls`](api/scopes.md#h2corn.types.HTTPExtensions.tls) | HTTP and WebSocket | `h2corn` terminated the TLS itself |
 
 For `tls` connection parameters and client certificates, see
@@ -64,10 +81,10 @@ async def app(scope, receive, send):
     version_ok = type(version) is int and version == 1
     read = (
         receive.utf8
-        if version_ok and type(receive) is cap.get("receive_type")
+        if version_ok and cap.get("receive_type") is type(receive)
         else receive
     )
-    send_utf8 = version_ok and type(send) is cap.get("send_type")
+    send_utf8 = version_ok and cap.get("send_type") is type(send)
 
     if (await read())["type"] != "websocket.connect":
         return
@@ -140,20 +157,34 @@ For a short piece of an otherwise disposable large object, a slice may
 use less memory. Spans avoid a Python copy, not necessarily a TLS or
 transport copy.
 
-Middleware that handles only standard body events should remove the
-extension from the downstream scope.
+Use this only when all middleware passes byte spans through. Middleware
+that handles only standard body events should remove the extension from
+the downstream scope. If in doubt, send ordinary body events.
 
 ## Sending a file
 
-Both extensions bypass Python for file data:
+Both extensions bypass Python for file data. Check that the event is advertised
+and your middleware supports it before sending the headers:
 
 - `pathsend` opens a path and sends the entire file as the response body.
   Mixing it with `http.response.body` raises an error.
 - `zerocopysend` sends all or part of an open file. You can repeat it and
   interleave it with `http.response.body`.
 
+You can send a large file in one call. The worker gives other requests a
+turn even if the socket stays writable.
+
+`await send()` waits for the socket to accept the file bytes, not for the
+client to read them, so you can hold a download slot around the call.
+For up to 128 KiB, `zerocopysend` can return once the range is queued and
+`pathsend` once the file has been read into memory. After `await send()`
+returns for `pathsend`, you can delete, rename or replace the file without
+changing the response.
+
+For example, after checking `http.response.zerocopysend`:
+
 ```{.python .partial}
-async def app(scope, receive, send):
+async def send_clip(send):
     await send({
         "type": "http.response.start",
         "status": 200,
@@ -169,8 +200,9 @@ async def app(scope, receive, send):
 ```
 
 h2corn duplicates the descriptor, closes only its copy, and never moves your
-file offset, so you can close yours as soon as `send()` returns. Disconnect
-also releases the duplicate. Keep the underlying contents stable: if a file
+file offset. If `fileno()` raises, `send()` propagates that exception.
+Close your file in a `with` block or `finally` so cancellation during
+`await send()` also closes it. Disconnect releases the duplicate. Keep the underlying contents stable: if a file
 ends early after headers were sent, the transfer aborts rather than completing
 with a shorter body.
 
@@ -184,6 +216,11 @@ the range length when sending a `206` with `Content-Range`.
 h2corn sizes ranges from the descriptor's reported size. It rejects files
 whose reported size is unreliable, such as those under `/proc` and `/sys`.
 Read those files in Python and send `http.response.body` instead.
+
+On HTTP/2, a large file counts against the connection's response budget
+by its rolling buffer, not its size on disk. This leaves room for short
+replies on other streams. Await each send before starting the next: pending
+`zerocopysend` calls already hold duplicate descriptors.
 
 Zero-copy is best effort. TLS, Unix sockets, non-Linux platforms, and small
 ranges use buffered reads with identical output. On HTTP/1.1, h2corn also
@@ -203,6 +240,10 @@ async def lifespan(scope, receive, send):
 
 Each request receives a shallow copy of `scope["state"]`: startup values are
 shared, while keys added during a request stay local to that request.
+If an `auto` probe abandons startup, neither its state nor its registrations
+reach requests. In `auto`, read `extensions` from the original lifespan scope
+**after** receiving startup. A middleware copy made before `receive()` can
+miss the offers. Set `lifespan="on"` if the initial scope must include them.
 
 After `lifespan.startup.complete`, an exception, cancellation or explicit
 `lifespan.shutdown.failed` from the lifespan task stops the entire worker,
@@ -219,7 +260,7 @@ await `server.wait_closed()` before reusing the server.
 
 `lifespan.shutdown` arrives **after** requests drain. To end long-running
 requests when draining starts, share `h2corn.drain`'s `wait` callback via
-lifespan state. Run `h2corn app:app --lifespan on` to enable the drain extension.
+lifespan state.
 Each HTTP request ends on drain or after 20 seconds, whichever comes first.
 
 ```python title="app.py"
@@ -247,8 +288,7 @@ async def app(scope, receive, send):
         await send({"type": "websocket.close"})
 ```
 
-Only the lifespan scope advertises `h2corn.drain`. The default `auto` mode
-omits `extensions` there, even when startup succeeds. With `off` there is
+Only the lifespan scope advertises `h2corn.drain`. With `off` there is
 no lifespan scope. Each event loop gets a fresh notification for each
 lifespan. Call `wait()` separately for each waiter on that loop. Canceling
 one wait doesn't affect others. Once notified, even later waits return
@@ -262,8 +302,8 @@ Startup rollback, for example, can run cleanup without any drain notice.
 
 ## Constant GET responses
 
-Use `--lifespan on` to enable `h2corn.http.static`: the **top-level** ASGI
-callable can offer constant `200` responses.
+With `h2corn.http.static`, the **top-level** ASGI callable can offer constant
+`200` responses. Registration takes effect only after successful startup.
 Only offer in-memory representations that are the same for every host
 and client making a matching request. A hit skips the HTTP application
 entirely, including authentication, middleware, request IDs, metrics and
@@ -368,8 +408,8 @@ the next network read. Check `more_body` rather than the size of `body`
 to tell when the request ends.
 
 After the last `http.request` event, `receive()` waits until the response
-finishes or h2corn detects that the client has gone away. On disconnect,
-h2corn cancels the application task. If `receive()` is pending, h2corn
+finishes or h2corn detects that the client has gone away. If the client leaves before the whole response has been written to the socket,
+h2corn cancels the application task by default. If `receive()` is pending, h2corn
 delivers `http.disconnect` first.
 
 Once the final `send()` succeeds, `receive()` returns `http.disconnect`
@@ -378,9 +418,10 @@ ASGI exchange, not necessarily the connection. It does not confirm that
 the client received the bytes. Read any input you still need before
 sending the final body or promised trailers.
 
-A client can close the connection as soon as it receives the response. Even
-after a successful final `send()`, h2corn can then cancel the request task.
-Finish required work before that send or hand it off to a durable queue first.
+Once h2corn has written the entire response to the socket, a disconnect
+no longer cancels the application. Cleanup still counts against concurrency
+and is subject to the shutdown deadline. A final `send()` may return before
+the write finishes, so use `finally` for cleanup on an interrupted transfer.
 
 On HTTP/1.1, a client that closes its sending half after the request, such as a
 piped `ncat` or `nc` invocation that shuts down on input EOF, is treated as
@@ -434,6 +475,7 @@ several malformed messages that Uvicorn reports as `RuntimeError`.
 
 ## HTTP protocol rules
 
+- **`Expect: 100-continue`**: on HTTP/1.1 and HTTP/2, h2corn sends a known rejection (for example, `413` or `503`) without first inviting an upload. For an admitted request awaiting content, it sends `100 Continue` without waiting for the application to call `receive()`. This means the server is ready for the body, **not** that the application has authorized it. A request that has already sent content may skip the interim response.
 - **HTTP/1.0**: unsupported; an `HTTP/1.0` request line receives `400 Bad Request`. Translate HTTP/1.0 clients at a reverse proxy.
 - **HTTP/1.1 `Host` and `CONNECT`**: every HTTP/1.1 request must carry exactly one `Host` header, including absolute-form requests and `CONNECT`. An absolute-form authority that disagrees with `Host` receives `400 Bad Request`. Valid `CONNECT` requests receive `501 Not Implemented` (HTTP/1.1 tunneling is not supported).
 - **HTTP/3**: out of scope. Terminate HTTP/3 at an edge proxy and speak `h2c` over the internal upstream hop.

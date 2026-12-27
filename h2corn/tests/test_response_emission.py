@@ -6,8 +6,10 @@ import pytest
 from h2corn import Config, SendAfterCloseError
 
 from tests._support import (
+    h2_request_with_headers,
     http1_request,
     open_h2_connection,
+    read_h2_response,
     read_http1_response,
     running_server,
     server_port,
@@ -257,6 +259,77 @@ async def test_informational_start_does_not_desynchronise_http1_pipeline() -> No
     assert (first[0], first[2]) == (418, b'first')
     assert (second[0], second[2]) == (200, b'second')
     assert seen == ['/first', '/second']
+
+
+@pytest.mark.parametrize('protocol', ['h1', 'h2'])
+async def test_response_headers_drop_surrounding_spaces_and_tabs(protocol: str) -> None:
+    async def app(scope, receive, send):
+        await send({
+            'type': 'http.response.start',
+            'status': 200,
+            'headers': [
+                (b'content-security-policy', b"default-src 'self' "),
+                (b'content-length', b' \t3\t '),
+                (b'connection', b' close '),
+                (b'transfer-encoding', b' chunked '),
+                (b'x-empty', b' \t '),
+            ],
+        })
+        await send({'type': 'http.response.body', 'body': b'a', 'more_body': True})
+        await send({'type': 'http.response.body', 'body': b'bc'})
+
+    config = Config(
+        bind='127.0.0.1:0', lifespan='off', response_headers=('x-default: \tyes \t',)
+    )
+    async with running_server(app, config) as server:
+        status, headers, body = await _response(
+            protocol, server_port(server), h1_close=False
+        )
+
+    assert (status, body) == (200, b'abc')
+    assert headers[b'content-security-policy'] == b"default-src 'self'"
+    assert headers[b'content-length'] == b'3'
+    assert headers[b'x-empty'] == b''
+    assert headers[b'x-default'] == b'yes'
+    assert b'transfer-encoding' not in headers
+    assert headers.get(b'connection') == (b'close' if protocol == 'h1' else None)
+
+
+@pytest.mark.parametrize('protocol', ['h1', 'h2'])
+async def test_response_trailers_drop_surrounding_spaces_and_tabs(
+    protocol: str,
+) -> None:
+    async def app(scope, receive, send):
+        await send({
+            'type': 'http.response.start',
+            'status': 200,
+            'headers': [(b'trailer', b'x-checksum')],
+            'trailers': True,
+        })
+        await send({'type': 'http.response.body', 'body': b'abc'})
+        await send({
+            'type': 'http.response.trailers',
+            'headers': [(b'x-checksum', b' \tabc\t ')],
+        })
+
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
+        port = server_port(server)
+        if protocol == 'h1':
+            status, _, body, trailers = await http1_request(
+                port=port,
+                request=(
+                    b'GET / HTTP/1.1\r\nHost: x\r\nTE: trailers\r\n'
+                    b'Connection: TE, close\r\n\r\n'
+                ),
+            )
+        else:
+            status, _, body, trailers = await h2_request_with_headers(
+                port=port, extra_headers=[(b'te', b'trailers')]
+            )
+
+    assert (status, body, trailers) == (200, b'abc', [(b'x-checksum', b'abc')])
 
 
 @pytest.mark.parametrize('protocol', ['h1', 'h2'])
@@ -757,10 +830,14 @@ async def test_app_failure_before_response_commit_returns_500(
         received, headers, body = await _response(
             protocol, server_port(server), method=method, h1_bodyless=method == 'HEAD'
         )
+        # A peer can leave as soon as the 500 arrives. Its cause must already
+        # be logged, even if shutdown would otherwise race the request owner.
+        failure = 'ValueError: representation failed'
+        assert capfd.readouterr().err.count(failure) == 1
 
     assert (received, body) == (500, b'')
     assert b'x-original' not in headers
-    assert 'ValueError: representation failed' in capfd.readouterr().err
+    assert failure not in capfd.readouterr().err
 
 
 async def test_uncaught_invalid_response_header_is_complete_http1_500_and_closes() -> (
@@ -917,11 +994,103 @@ async def test_send_after_final_trailers_raises() -> None:
     ]
 
 
+async def test_flushed_head_does_not_acknowledge_a_later_file(tmp_path):
+    path = tmp_path / 'discarded'
+    path.write_bytes(b'not the response')
+    flushed = asyncio.Event()
+    result = asyncio.get_running_loop().create_future()
+
+    async def app(scope, receive, send):
+        await send({'type': 'http.response.start', 'status': 200, 'trailers': True})
+        await send({'type': 'http.response.body', 'body': b'original'})
+        # HEAD has already finished on the wire. The app still owes
+        # trailers, so send() can enqueue an event the driver must reject.
+        await flushed.wait()
+        try:
+            await send({'type': 'http.response.pathsend', 'path': str(path)})
+        except BaseException as exc:
+            result.set_result(type(exc))
+        else:
+            result.set_result(None)
+
+    async with (
+        asyncio.timeout(5),
+        running_server(app, Config(bind='127.0.0.1:0', lifespan='off')) as server,
+    ):
+        reader, writer, conn, authority = await open_h2_connection(
+            port=server_port(server)
+        )
+        try:
+            conn.send_headers(
+                1,
+                [
+                    (b':method', b'HEAD'),
+                    (b':scheme', b'http'),
+                    (b':authority', authority),
+                    (b':path', b'/'),
+                    (b'te', b'trailers'),
+                ],
+                end_stream=True,
+            )
+            writer.write(conn.data_to_send())
+            await writer.drain()
+            assert await read_h2_response(reader, writer, conn, 1) == (200, b'', [])
+            flushed.set()
+            assert await result is SendAfterCloseError
+        finally:
+            flushed.set()
+            writer.close()
+            await writer.wait_closed()
+
+
+@pytest.mark.parametrize('protocol', ['h1', 'h2'])
+@pytest.mark.parametrize('size', [None, 1024, 1 << 20], ids=['body', 'preload', 'file'])
+async def test_client_close_after_delivery_preserves_cleanup(protocol, size, tmp_path):
+    data = b'x' * (size or 32)
+    path = tmp_path / 'temporary'
+    if size:
+        path.write_bytes(data)
+    closed = asyncio.Event()
+    finished = asyncio.Event()
+    result = []
+
+    async def app(scope, receive, send):
+        try:
+            await send({
+                'type': 'http.response.start',
+                'status': 200,
+                'headers': [(b'content-length', str(len(data)).encode())],
+            })
+            if size:
+                await send({'type': 'http.response.pathsend', 'path': str(path)})
+                path.unlink()
+            else:
+                await send({'type': 'http.response.body', 'body': data})
+            await closed.wait()
+            # Keep cleanup suspended while the server observes the peer FIN.
+            await asyncio.sleep(0.05)
+            result.append('finished')
+        finally:
+            finished.set()
+
+    async with running_server(
+        app, Config(bind='127.0.0.1:0', lifespan='off')
+    ) as server:
+        status, _, body = await _response(protocol, server_port(server))
+        closed.set()
+        await asyncio.wait_for(finished.wait(), 3)
+    assert (status, len(body)) == (200, len(data))
+    assert body == data
+    assert not path.exists()
+    assert result == ['finished']
+
+
 @pytest.mark.parametrize('protocol', ['h1', 'h2'])
 async def test_send_after_pathsend_raises(protocol: str, tmp_path) -> None:
     path = tmp_path / 'terminal-pathsend.txt'
     path.write_bytes(b'pathsend')
     errors: list[BaseException] = []
+    checked = asyncio.Event()
 
     async def app(scope, receive, send):
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
@@ -930,9 +1099,11 @@ async def test_send_after_pathsend_raises(protocol: str, tmp_path) -> None:
             await send({'type': 'http.response.body', 'body': b'late'})
         except BaseException as exc:
             errors.append(exc)
+        checked.set()
 
     async with running_server(app, Config(bind='127.0.0.1:0')) as server:
         status, _headers, body = await _response(protocol, server_port(server))
+        await asyncio.wait_for(checked.wait(), 2)
 
     assert (status, body) == (200, b'pathsend')
     assert len(errors) == 1

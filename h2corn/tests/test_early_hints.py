@@ -92,7 +92,10 @@ async def _h2_exchange(app, *, hint_received: asyncio.Event | None = None):
 async def test_early_hint_reaches_the_wire_before_the_final_response() -> None:
     async def app(scope, receive, send):
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
-        await send({'type': 'http.response.early_hint', 'links': LINKS})
+        await send({
+            'type': 'http.response.early_hint',
+            'links': [b' \t' + LINKS[0] + b'\t ', LINKS[1]],
+        })
         await send({'type': 'http.response.body', 'body': b'done'})
 
     events, body = await _h2_exchange(app)
@@ -121,6 +124,23 @@ async def test_multiple_hints_each_produce_their_own_block() -> None:
     assert [kind for kind, _ in events] == ['interim', 'interim', 'final']
     assert _headers(events[0])[1] == (b'link', LINKS[0])
     assert _headers(events[1])[1] == (b'link', LINKS[1])
+
+
+@pytest.mark.parametrize('count', [1, 3])
+async def test_middleware_hints_can_precede_a_complete_response(count: int) -> None:
+    async def app(scope, receive, send):
+        assert type(send) is scope['extensions']['h2corn._http.v1']['send_type']
+        await send._complete(201, [], b'created')
+
+    async def middleware(scope, receive, send):
+        for _ in range(count):
+            await send({'type': 'http.response.early_hint', 'links': LINKS})
+        await app(scope, receive, send)
+
+    events, body = await _h2_exchange(middleware)
+    assert [kind for kind, _ in events] == ['interim'] * count + ['final']
+    assert events[-1] == ('final', b'201')
+    assert body == b'created'
 
 
 async def test_empty_links_and_a_generator_are_both_accepted() -> None:
@@ -176,7 +196,11 @@ async def test_the_extension_is_not_offered_on_http1() -> None:
             request=b'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n',
         )
 
-    expected = ['h2corn.http.bytespan', 'http.response.pathsend']
+    expected = [
+        'h2corn._http.v1',
+        'h2corn.http.bytespan',
+        'http.response.pathsend',
+    ]
     if sys.platform != 'win32':
         expected.append('http.response.zerocopysend')
     assert seen == [expected]

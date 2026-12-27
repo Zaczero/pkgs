@@ -83,7 +83,7 @@ impl WebSocketCodec {
         if let Some(frame) = &mut self.current
             && matches!(
                 frame.opcode,
-                FrameOpcode::Text | FrameOpcode::Binary | FrameOpcode::Continuation
+                FrameOpcode::Data(_) | FrameOpcode::Continuation
             )
         {
             frame.payload = BytesMut::new();
@@ -119,10 +119,7 @@ impl WebSocketCodec {
                     }
                     return decode_control_frame(frame.opcode, frame.payload.freeze()).map(Some);
                 },
-                FrameOpcode::Text
-                | FrameOpcode::Binary
-                | FrameOpcode::Continuation
-                | FrameOpcode::Pong => {
+                FrameOpcode::Data(_) | FrameOpcode::Continuation | FrameOpcode::Pong => {
                     let take = frame.remaining.min(self.segmented.len());
                     self.segmented.skip(take);
                     frame.remaining = frame
@@ -181,7 +178,12 @@ impl WebSocketCodec {
                 .expect("transport chunk fits remaining frame payload");
 
             if self.current_frame_is_compressed(&current) {
-                M::push_decompress(inflater, chunk.as_ref(), max_message_size)?;
+                if let Err(error) = M::push_decompress(inflater, chunk.as_ref(), max_message_size) {
+                    // The close handshake still has to find the peer's Close,
+                    // so keep the unread rest of this frame accounted for.
+                    self.current = Some(current);
+                    return Err(error);
+                }
             } else {
                 current.payload.unsplit(chunk);
             }
@@ -221,22 +223,14 @@ impl WebSocketCodec {
             return Ok(());
         }
         let Some(&mask) = prefix
-            .get(header.header_len..)
-            .and_then(<[u8]>::first_chunk::<{ wire::CLIENT_MASK_LEN }>)
+            .array_windows::<{ wire::CLIENT_MASK_LEN }>()
+            .nth(header.header_len)
         else {
             return Ok(());
         };
         self.segmented.skip(mask_end);
 
-        let data_opcode = match header.opcode {
-            FrameOpcode::Text => Some(DataOpcode::Text),
-            FrameOpcode::Binary => Some(DataOpcode::Binary),
-            FrameOpcode::Continuation
-            | FrameOpcode::Close
-            | FrameOpcode::Ping
-            | FrameOpcode::Pong => None,
-        };
-        if let Some(opcode) = data_opcode
+        if let FrameOpcode::Data(opcode) = header.opcode
             && !header.fin
         {
             self.fragmented = if header.compressed {
@@ -266,7 +260,7 @@ impl WebSocketCodec {
         max_message_size: Option<usize>,
     ) -> Result<(), WebSocketProtocolError> {
         match header.opcode {
-            FrameOpcode::Text | FrameOpcode::Binary => {
+            FrameOpcode::Data(_) => {
                 if self.fragmented != FragmentState::Idle {
                     return Err(WebSocketProtocolError::DataBeforeFragmentCompletion);
                 }
@@ -320,15 +314,7 @@ impl WebSocketCodec {
             FrameOpcode::Close | FrameOpcode::Ping | FrameOpcode::Pong => {
                 decode_control_frame(frame.opcode, frame.payload.freeze()).map(Some)
             },
-            FrameOpcode::Text | FrameOpcode::Binary => {
-                let data_opcode = match frame.opcode {
-                    FrameOpcode::Text => DataOpcode::Text,
-                    FrameOpcode::Binary => DataOpcode::Binary,
-                    FrameOpcode::Continuation
-                    | FrameOpcode::Close
-                    | FrameOpcode::Ping
-                    | FrameOpcode::Pong => unreachable!(),
-                };
+            FrameOpcode::Data(data_opcode) => {
                 if frame.fin {
                     let payload = if frame.compressed {
                         M::finish_decompress(inflater, max_message_size)?
@@ -408,15 +394,15 @@ mod tests {
     use super::super::super::deflate::{
         PerMessageDeflateDisabled, PerMessageDeflateEnabled, PerMessageDeflateMode as _,
     };
-    use super::super::{FrameOpcode, close_code, wire};
+    use super::super::{DataOpcode, FrameOpcode, close_code, wire};
     use super::{DecodedFrame, FragmentState, WebSocketCodec};
 
     mod opcode {
-        use super::FrameOpcode;
+        use super::{DataOpcode, FrameOpcode};
 
         pub(super) const CONTINUATION: u8 = FrameOpcode::Continuation.bits();
-        pub(super) const TEXT: u8 = FrameOpcode::Text.bits();
-        pub(super) const BINARY: u8 = FrameOpcode::Binary.bits();
+        pub(super) const TEXT: u8 = FrameOpcode::Data(DataOpcode::Text).bits();
+        pub(super) const BINARY: u8 = FrameOpcode::Data(DataOpcode::Binary).bits();
         pub(super) const PING: u8 = FrameOpcode::Ping.bits();
     }
 
@@ -765,12 +751,12 @@ mod tests {
         )));
 
         let decoded = decode(&mut codec).unwrap().expect("final fragment decodes");
-        match decoded {
-            DecodedFrame::Text(text) => assert_eq!(text.as_bytes(), b"hello"),
-            DecodedFrame::Binary(payload) => assert_eq!(payload.as_ref(), b"hello"),
-            DecodedFrame::Ping(_) | DecodedFrame::Pong | DecodedFrame::Close(_) => {
-                panic!("fragmented data must decode as its original opcode")
+        match (opcode, decoded) {
+            (opcode::TEXT, DecodedFrame::Text(text)) => assert_eq!(text.as_bytes(), b"hello"),
+            (opcode::BINARY, DecodedFrame::Binary(payload)) => {
+                assert_eq!(payload.as_ref(), b"hello");
             },
+            _ => panic!("fragmented data must decode as its original opcode"),
         }
     }
 
@@ -914,6 +900,36 @@ mod tests {
                 .close_code(),
             close_code::MESSAGE_TOO_BIG
         );
+    }
+
+    #[test]
+    fn closing_stays_on_frame_boundaries_after_a_failed_inflate() {
+        let mut codec = WebSocketCodec::default();
+        let mut inflater = PerMessageDeflateEnabled::new_inflater();
+        // BTYPE=11 is reserved, so inflation fails on the first byte.
+        let mut input = Bytes::from(encode_masked_client_frame_with_flags(
+            opcode::TEXT,
+            &[0x07; 8],
+            true,
+            wire::RSV1,
+        ));
+        codec.push_segment(input.split_to(8));
+        codec
+            .decode_next_with_inflater::<PerMessageDeflateEnabled>(&mut inflater)
+            .expect_err("reserved block type");
+        codec.discard_message();
+        codec.push_segment(input);
+        codec.push_segment(Bytes::from(encode_masked_client_frame(
+            FrameOpcode::Close.bits(),
+            b"",
+            true,
+        )));
+        assert!(matches!(
+            codec
+                .next_closing_control::<PerMessageDeflateEnabled>()
+                .unwrap(),
+            Some(DecodedFrame::Close(_))
+        ));
     }
 
     #[test]

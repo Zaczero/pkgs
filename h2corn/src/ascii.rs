@@ -1,4 +1,4 @@
-//! Byte classification tables shared by the HTTP and base64 parsers.
+//! ASCII byte classification and scanning helpers for HTTP parsing.
 
 use std::simd::Simd;
 use std::simd::cmp::SimdPartialOrd as _;
@@ -116,8 +116,6 @@ pub(crate) const HEX_VALUE: [u8; 256] = {
     let table = fill_linear_range(table, b'a', b'f', 10);
     fill_linear_range(table, b'A', b'F', 10)
 };
-pub(crate) const BASE64_VALUE: [u8; 256] = base64_value_table(b'+', b'/');
-pub(crate) const BASE64URL_VALUE: [u8; 256] = base64_value_table(b'-', b'_');
 
 /// Trim leading RFC 9112 OWS/BWS (`SP` / `HTAB`) bytes.
 ///
@@ -185,16 +183,6 @@ const fn fill_constant_range(
         *table.get_mut(byte).expect("byte table entry") = value;
         byte = byte.checked_add(1).expect("byte range cursor fits usize");
     }
-    table
-}
-
-const fn base64_value_table(char_62: u8, char_63: u8) -> [u8; 256] {
-    let table = [INVALID_VALUE; 256];
-    let table = fill_linear_range(table, b'A', b'Z', 0);
-    let table = fill_linear_range(table, b'a', b'z', 26);
-    let mut table = fill_linear_range(table, b'0', b'9', 52);
-    *table.get_mut(char_62 as usize).expect("base64 byte entry") = 62;
-    *table.get_mut(char_63 as usize).expect("base64 byte entry") = 63;
     table
 }
 

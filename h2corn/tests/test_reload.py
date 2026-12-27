@@ -1041,35 +1041,34 @@ def test_sigkill_watcher_stops_child_on_liveness_eof(tmp_path: Path) -> None:
         "'headers': [(b'content-length', b'4')]})\n"
         "        await send({'type': 'http.response.body', 'body': b'live'})\n"
     )
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(('127.0.0.1', 0))
-        port = probe.getsockname()[1]
     env = os.environ.copy()
     env['PYTHONPATH'] = (
         f'{tmp_path}:{env["PYTHONPATH"]}' if env.get('PYTHONPATH') else str(tmp_path)
     )
-    watcher = subprocess.Popen(
-        [
-            sys.executable,
-            '-m',
-            'h2corn',
-            'app:app',
-            '--reload',
-            '--app-dir',
-            str(tmp_path),
-            '--host',
-            '127.0.0.1',
-            '--port',
-            str(port),
-            '--no-access-log',
-            '--timeout-graceful-shutdown',
-            '0.5',
-        ],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    with socket.create_server(('127.0.0.1', 0)) as listener:
+        port = listener.getsockname()[1]
+        fd = listener.fileno()
+        watcher = subprocess.Popen(
+            [
+                sys.executable,
+                '-m',
+                'h2corn',
+                'app:app',
+                '--reload',
+                '--app-dir',
+                str(tmp_path),
+                '--bind',
+                f'fd://{fd}',
+                '--no-access-log',
+                '--timeout-graceful-shutdown',
+                '0.5',
+            ],
+            env=env,
+            pass_fds=(fd,),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
     try:
         _wait_http(port, b'live')
         children = _proc_children(watcher.pid)

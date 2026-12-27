@@ -143,6 +143,8 @@ builds = ["cp315-manylinux_x86_64", "cp315-manylinux_aarch64"]
 adapter = "bench.pgo.adapter"
 test-groups = ["freethreaded", "grpc-interop"]
 native-inputs = [
+  "h2corn/fast-abi/Cargo.toml",
+  "h2corn/fast-abi/src/**/*.rs",
   "pyo3-extra/Cargo.toml",
   "pyo3-extra/build.rs",
   "pyo3-extra/src/**/*.rs",
@@ -177,6 +179,8 @@ cache-keys = [
   { file = "Cargo.toml" },
   { file = "build.rs" },
   { file = "src/**/*.rs" },
+  { file = "fast-abi/Cargo.toml" },
+  { file = "fast-abi/src/**/*.rs" },
   { file = "python/h2corn/**/*.py" },
   { file = "python/h2corn/**/*.pyi" },
   { file = "python/h2corn/py.typed" },

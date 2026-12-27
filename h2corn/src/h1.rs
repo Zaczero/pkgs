@@ -4,24 +4,25 @@ mod websocket;
 
 use std::future::poll_fn;
 use std::io;
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncWriteExt as _, BufWriter, ReadBuf};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
-use crate::async_util::{CloseBudget, linger_close, send_best_effort};
+use crate::async_util::{CloseBudget, linger_close};
 use crate::bridge::RequestBodyCounter;
 use crate::config::ServerConfig;
 use crate::error::{ErrorKind, H2CornError, Http1Error};
 use crate::h1::http::{
-    H1HttpTransport, write_empty_response, write_h2c_upgrade_response, write_simple_response,
+    H1HttpTransport, write_empty_response, write_empty_response_with_headers,
+    write_h2c_upgrade_response,
 };
-use crate::h1::parse::read_request;
+use crate::h1::parse::{RequestReader, read_body, read_request};
 use crate::h2::frame::PeerSettings;
 use crate::h2::{UpgradedH2Request, serve_h2_upgraded_connection};
 use crate::http::app::{HttpRequestBody, poll_app_task_once, run_http_request};
@@ -31,8 +32,8 @@ use crate::http::planner::{RejectedResponse, reject_before_launch};
 use crate::http::policy::ResolvedRequestPolicy;
 use crate::http::types::{HttpVersion, RequestHead, status_code};
 use crate::runtime::{
-    ConnectionContext, RequestAdmission, RequestContext, ShutdownState, StreamInput,
-    try_acquire_request_admission,
+    ConnectionContext, RequestAdmission, RequestContext, ShutdownState,
+    try_acquire_request_admission, try_reserve_request_admission,
 };
 use crate::sendfile::WriteTarget;
 use crate::websocket::{WebSocketContext, WebSocketKey, WebSocketRequestMeta};
@@ -52,15 +53,6 @@ struct ParsedRequest {
 enum RequestRoute {
     Http(RequestBodyKind),
     Upgrade(UpgradeRequest),
-}
-
-impl RequestRoute {
-    const fn body_kind(&self) -> Option<RequestBodyKind> {
-        match self {
-            Self::Http(body_kind) => Some(*body_kind),
-            Self::Upgrade(_) => None,
-        }
-    }
 }
 
 enum UpgradeRequest {
@@ -101,17 +93,6 @@ struct H1UpgradeContext {
     shutdown: watch::Receiver<ShutdownState>,
 }
 
-struct H1Io<'a, R, W> {
-    reader: &'a mut R,
-    buffer: &'a mut BytesMut,
-    writer: &'a mut BufWriter<W>,
-}
-
-struct H1BodyReadParts<'a, R> {
-    reader: &'a mut R,
-    buffer: &'a mut BytesMut,
-}
-
 pub(crate) fn serve_connection<R, W>(
     reader: R,
     buffer: BytesMut,
@@ -135,8 +116,8 @@ where
 }
 
 async fn drive_connection<R, W>(
-    mut reader: R,
-    mut buffer: BytesMut,
+    reader: R,
+    buffer: BytesMut,
     writer: W,
     connection: ConnectionContext,
     shutdown: watch::Receiver<ShutdownState>,
@@ -145,7 +126,11 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: WriteTarget,
 {
-    let mut writer = BufWriter::with_capacity(H1_WRITER_BUFFER_CAPACITY, writer);
+    let mut input = RequestReader::new(reader, buffer);
+    let mut writer = BufWriter::with_capacity(
+        H1_WRITER_BUFFER_CAPACITY,
+        crate::write_progress::Output::new(writer),
+    );
     let mut first_request = true;
     // Armed once per connection rather than once per request. Constructing
     // `changed()` inside the select registers a waiter on one of tokio's
@@ -159,12 +144,15 @@ where
     let mut shutdown_changed = Box::pin(shutdown_signal.changed());
 
     let result = loop {
-        if shutdown.borrow().kind().is_some() {
+        // An accepted connection can reach the parser after the stop
+        // signal, especially over TLS. Serve its first request within the
+        // original grace period, but never start another keep-alive read.
+        if !first_request && shutdown.borrow().kind().is_some() {
             break Ok(());
         }
 
         let parsed = tokio::select! {
-            changed = &mut shutdown_changed => {
+            changed = &mut shutdown_changed, if !first_request => {
                 if changed.is_ok() && shutdown.borrow().kind().is_some() {
                     break Ok(());
                 }
@@ -175,14 +163,12 @@ where
                 continue;
             }
             parsed = read_request(
-                &mut reader,
-                &mut buffer,
+                &mut input,
                 &mut writer,
                 &connection.config,
                 connection.security.h1_scheme(),
                 request_head_timeout(&connection.config, first_request),
                 first_request,
-                connection.config.proxy.trust_headers,
             ) => parsed,
         };
 
@@ -200,23 +186,24 @@ where
         } = parsed;
         match route {
             RequestRoute::Http(body_kind) => {
+                writer.get_mut().timeout = policy.timeout_response_stall;
                 match handle_http_request(
                     RequestContext::new(Arc::clone(&connection), request),
                     &connection.config,
                     policy,
                     body_kind,
                     persistence,
-                    H1Io {
-                        reader: &mut reader,
-                        buffer: &mut buffer,
-                        writer: &mut writer,
-                    },
+                    &mut input,
+                    &mut writer,
                 )
                 .await
                 {
                     Ok(ConnectionPersistence::Close) => break Ok(()),
-                    Ok(ConnectionPersistence::KeepAlive) => {},
+                    Ok(ConnectionPersistence::KeepAlive) => writer.get_mut().timeout = None,
                     Err(err) => {
+                        if matches!(err.kind(), ErrorKind::Io(_)) {
+                            break Err(err);
+                        }
                         crate::server::report_request_failure(
                             connection.config.log_format,
                             Err(err),
@@ -226,6 +213,7 @@ where
                 }
             },
             RequestRoute::Upgrade(upgrade) => {
+                let (reader, buffer) = input.into_parts();
                 return handle_upgrade_request(
                     request,
                     upgrade,
@@ -243,7 +231,13 @@ where
         }
     };
 
-    close_connection(&mut reader, &mut writer, &connection.config, result).await
+    close_connection(
+        input.closing_reader(),
+        &mut writer,
+        &connection.config,
+        result,
+    )
+    .await
 }
 
 /// Settle a closing HTTP/1 connection after its final response or WebSocket
@@ -298,7 +292,7 @@ where
             let Some(admission) = try_acquire_request_admission(&context.connection.app) else {
                 write_empty_response(
                     &mut writer,
-                    &context.connection.config,
+                    &context.connection.config.response_headers,
                     status_code::SERVICE_UNAVAILABLE,
                     true,
                 )
@@ -336,12 +330,11 @@ where
         },
         UpgradeRequest::WebSocketUnsupportedVersion => {
             let response = RejectedResponse::unsupported_websocket_version();
-            write_simple_response(
+            write_empty_response_with_headers(
                 &mut writer,
-                &context.connection.config,
+                &context.connection.config.response_headers,
                 response.status,
                 response.headers,
-                &[],
                 true,
             )
             .await?;
@@ -350,7 +343,7 @@ where
         UpgradeRequest::WebSocketBadRequest => {
             write_empty_response(
                 &mut writer,
-                &context.connection.config,
+                &context.connection.config.response_headers,
                 status_code::BAD_REQUEST,
                 true,
             )
@@ -380,7 +373,7 @@ where
     W: WriteTarget,
 {
     request.http_version = HttpVersion::Http2;
-    write_h2c_upgrade_response(&mut writer, &context.connection.config).await?;
+    write_h2c_upgrade_response(&mut writer, &context.connection.config.response_headers).await?;
     let H1UpgradeContext {
         connection,
         shutdown,
@@ -393,7 +386,6 @@ where
         UpgradedH2Request {
             buffer,
             request,
-            body: Bytes::new(),
             policy,
             peer_settings: settings,
         },
@@ -411,40 +403,40 @@ async fn handle_http_request<R, W>(
     policy: ResolvedRequestPolicy,
     body_kind: RequestBodyKind,
     persistence: ConnectionPersistence,
-    io: H1Io<'_, R, W>,
+    input: &mut RequestReader<R>,
+    writer: &mut BufWriter<W>,
 ) -> Result<ConnectionPersistence, H2CornError>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: WriteTarget,
 {
-    let H1Io {
-        reader,
-        buffer,
-        writer,
-    } = io;
     if let Err(rejection) = reject_before_launch(&ctx.request, policy.limit_request_body_size) {
-        write_simple_response(
+        write_empty_response_with_headers(
             writer,
-            config,
+            &config.response_headers,
             rejection.status,
             rejection.headers,
-            &[],
             true,
         )
         .await?;
         return Ok(ConnectionPersistence::Close);
     }
 
-    let Some(admission) = try_acquire_request_admission(&ctx.connection.app) else {
+    let Some(reservation) = try_reserve_request_admission(&ctx.connection.app) else {
         write_empty_response(
             writer,
-            &ctx.connection.config,
+            &ctx.connection.config.response_headers,
             status_code::SERVICE_UNAVAILABLE,
             true,
         )
         .await?;
         return Ok(ConnectionPersistence::Close);
     };
+    if ctx.request.header_meta.expects_continue() && input.awaiting_content(body_kind) {
+        writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        writer.flush().await?;
+    }
+    let admission = reservation.admit();
     let mut transport =
         H1HttpTransport::new(writer, config, persistence == ConnectionPersistence::Close);
 
@@ -456,7 +448,7 @@ where
                 admission,
                 &mut transport,
                 || 0,
-                watch_peer(reader, buffer),
+                input.watch_peer(),
             )
             .await?;
             return Ok(transport.persistence(persistence));
@@ -473,7 +465,7 @@ where
         config.access_log,
         admission,
         &mut transport,
-        H1BodyReadParts { reader, buffer },
+        input,
     )
     .await
 }
@@ -487,14 +479,13 @@ async fn handle_streaming_http_request<R, W>(
     count_body_bytes: bool,
     admission: RequestAdmission,
     transport: &mut H1HttpTransport<'_, W>,
-    read_parts: H1BodyReadParts<'_, R>,
+    input: &mut RequestReader<R>,
 ) -> Result<ConnectionPersistence, H2CornError>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: WriteTarget,
 {
-    let H1BodyReadParts { reader, buffer } = read_parts;
-    if let Some(body) = take_buffered_request_body(body_kind, buffer)? {
+    if let Some(body) = input.take_buffered_body(body_kind)? {
         let read_body_bytes = body.len() as u64;
         run_http_request(
             ctx,
@@ -502,7 +493,7 @@ where
             admission,
             transport,
             move || read_body_bytes,
-            watch_peer(reader, buffer),
+            input.watch_peer(),
         )
         .await?;
         return Ok(transport.persistence(persistence));
@@ -533,10 +524,9 @@ where
         // every admitted request invokes the app while body parsing and app
         // execution remain concurrent afterwards.
         let app_ready = poll_app_task_once(app_future.as_mut());
-        let mut body_future = Box::pin(read_request_body(
+        let mut body_future = Box::pin(read_body(
+            input,
             body_kind,
-            reader,
-            buffer,
             &tx,
             RequestBodyState::new(
                 match body_kind {
@@ -547,10 +537,7 @@ where
                 policy.limit_request_body_size,
             ),
             policy.timeout_request_body_idle,
-            parse::FieldLimits {
-                max_fields: config.limit_request_fields.map(NonZeroUsize::get),
-                max_field_size: config.http1.limit_request_field_size.map(NonZeroUsize::get),
-            },
+            parse::FieldLimits::from_config(config),
         ));
 
         match app_ready {
@@ -577,15 +564,16 @@ where
                                 drop(app_future);
                                 return result.map(|()| transport.persistence(persistence));
                             },
-                            err = watch_peer(reader, buffer) => err.into(),
+                            err = input.watch_peer() => err.into(),
                         },
                         Err(err) => err,
                     };
-                    // Closing the sole producer queues `http.disconnect` for
-                    // a pending receive before dropping the app future queues
-                    // cancellation. An app not receiving needs no grace timer.
+                    // A terminal read failure supersedes any undelivered body.
+                    // Publish pending disconnects before dropping the app future
+                    // queues cancellation, even with a body still in the pump.
                     drop(tx);
                     disconnect.wait_app_started().await;
+                    disconnect.retire();
                     if let Some(pending) = disconnect.seal_receives() {
                         pending.wait().await;
                     }
@@ -610,20 +598,6 @@ where
         },
         Err(err) => Err(err),
     }
-}
-
-fn take_buffered_request_body(
-    body_kind: StreamedBodyKind,
-    buffer: &mut BytesMut,
-) -> Result<Option<Bytes>, H2CornError> {
-    let StreamedBodyKind::ContentLength(len) = body_kind else {
-        return Ok(None);
-    };
-    let len = usize::try_from(len.get()).map_err(|_| Http1Error::RequestBodyTooLarge)?;
-    if buffer.len() < len {
-        return Ok(None);
-    }
-    Ok(Some(buffer.split_to(len).freeze()))
 }
 
 /// Observe EOF or a transport error while no request body owns the reader.
@@ -656,44 +630,4 @@ where
             Poll::Pending => Poll::Pending,
         }
     })
-}
-
-async fn read_request_body<R>(
-    body_kind: StreamedBodyKind,
-    reader: &mut R,
-    buffer: &mut BytesMut,
-    tx: &mpsc::Sender<StreamInput>,
-    mut body: RequestBodyState,
-    timeout_request_body_idle: Option<Duration>,
-    field_limits: parse::FieldLimits,
-) -> Result<(), H2CornError>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    match body_kind {
-        StreamedBodyKind::ContentLength(len) => {
-            parse::read_fixed_body(
-                reader,
-                buffer,
-                len.get(),
-                tx,
-                &mut body,
-                timeout_request_body_idle,
-            )
-            .await?;
-        },
-        StreamedBodyKind::Chunked => {
-            parse::read_chunked_body(
-                reader,
-                buffer,
-                tx,
-                &mut body,
-                timeout_request_body_idle,
-                field_limits,
-            )
-            .await?;
-        },
-    }
-    send_best_effort(tx, StreamInput::EndStream).await;
-    Ok(())
 }

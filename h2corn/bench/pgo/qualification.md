@@ -16,7 +16,7 @@ against other server stacks, which is a different comparison.
 - CPython 3.15.0 with the GIL and LLVM 23.1.4.
 - `release-dist`, explicit `x86_64-unknown-linux-gnu`, x86-64-v2, identical
   non-PGO compilation inputs.
-- AMD Ryzen 9 5950X, Linux 7.2.9, shared loaded host, no CPU pinning.
+- AMD Ryzen 9 5950X, Linux 7.2.9.
 - One worker, standard asyncio, two native runtime threads, no access logging.
   The training corpus separately includes multiple workers, uvloop, logging,
   proxy deployments, direct TLS, mutual TLS, WebSockets, transfers, and gRPC.

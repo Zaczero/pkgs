@@ -9,8 +9,12 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::PyString;
 use tokio_rustls::TlsAcceptor;
 
+use crate::http::header::lowercase_header_name_is_valid;
+use crate::http::header_value::header_value_is_valid;
 use crate::http::policy::RequestPolicies;
-use crate::http::types::ResponseHeaderKind;
+use crate::http::types::{
+    ResponseField, ResponseHeaderKind, ResponseHeaderName, ResponseHeaderValue,
+};
 use crate::proxy_protocol::{ProxyProtocolMode, TrustedPeer};
 
 pub(crate) const DEFAULT_MAX_INBOUND_FRAME_SIZE: u32 = 0x0001_0000;
@@ -23,11 +27,19 @@ pub(crate) const DEFAULT_MAX_INBOUND_FRAME_SIZE: u32 = 0x0001_0000;
 /// budget guards. Charging a floor turns that budget into a descriptor bound
 /// too: with the 2 MiB connection capacity this admits at most 32 queued
 /// segments per connection before the application's next `send()` waits.
+/// This bounds admitted segments, not the application's open files or the
+/// duplicates already taken by calls still awaiting admission.
 #[cfg(unix)]
 pub(crate) const QUEUED_FILE_SEGMENT_MIN_CHARGE: usize = 64 * 1024;
 
 pub(crate) const PATHSEND_PRELOAD_MAX: usize = 128 * 1024;
 pub(crate) const PATHSEND_READ_BUFFER_SIZE: usize = 128 * 1024;
+/// Reserve before opening, then retain only the bytes actually preloaded.
+pub(crate) const PATHSEND_OPEN_CHARGE: usize = if PATHSEND_READ_BUFFER_SIZE > PATHSEND_PRELOAD_MAX {
+    PATHSEND_READ_BUFFER_SIZE
+} else {
+    PATHSEND_PRELOAD_MAX
+};
 
 /// How this server names itself when asked to.
 pub(crate) const SERVER_NAME: &str = "h2corn";
@@ -52,9 +64,9 @@ pub(crate) struct Http2Config {
     pub max_header_list_size: Option<NonZeroUsize>,
     pub max_header_block_size: Option<NonZeroUsize>,
     pub max_inbound_frame_size: NonZeroU32,
-    /// Receive-side flow-control window advertised per stream. Bounds the
-    /// worst-case buffered request bytes per stream.
-    pub initial_stream_window_size: NonZeroU32,
+    /// An explicit window stays fixed. Otherwise new streams share the
+    /// connection until the consumer asks to read.
+    pub fixed_stream_window: Option<NonZeroU32>,
     /// Receive-side connection flow-control window.
     pub initial_connection_window_size: NonZeroU32,
     pub timeout_write: Option<Duration>,
@@ -80,6 +92,28 @@ impl Default for ForwardedFields {
     }
 }
 
+impl Http2Config {
+    pub(crate) fn initial_stream_window(&self) -> NonZeroU32 {
+        self.fixed_stream_window.unwrap_or_else(|| {
+            self.initial_connection_window_size
+                .min(NonZeroU32::new(256 << 10).expect("non-zero"))
+        })
+    }
+
+    /// Extra stream credit only: expanding a stream never expands the connection.
+    pub(crate) fn stream_window_growth(&self) -> Option<NonZeroU32> {
+        if self.fixed_stream_window.is_some() {
+            return None;
+        }
+        let target = self.initial_connection_window_size.get().min(8 << 20);
+        NonZeroU32::new(
+            target
+                .checked_sub(self.initial_stream_window().get())
+                .expect("initial window fits target"),
+        )
+    }
+}
+
 impl Default for Http2Config {
     fn default() -> Self {
         Self {
@@ -89,8 +123,7 @@ impl Default for Http2Config {
             max_header_block_size: None,
             max_inbound_frame_size: NonZeroU32::new(DEFAULT_MAX_INBOUND_FRAME_SIZE)
                 .expect("default HTTP/2 inbound frame size is non-zero"),
-            initial_stream_window_size: NonZeroU32::new(8 << 20)
-                .expect("default stream window is non-zero"),
+            fixed_stream_window: None,
             initial_connection_window_size: NonZeroU32::new(8 << 20)
                 .expect("default connection window is non-zero"),
             timeout_write: None,
@@ -159,15 +192,38 @@ pub(crate) struct ResponseHeaderConfig {
 
 #[derive(Debug)]
 pub(crate) struct ConfiguredResponseHeader {
-    pub name: Bytes,
-    pub value: Bytes,
-    pub kind: ResponseHeaderKind,
+    name: Bytes,
+    value: Bytes,
+    kind: ResponseHeaderKind,
 }
 
 impl ConfiguredResponseHeader {
+    /// Callers validate application or configuration rules first. Check wire
+    /// invariants once at registration, never on a response hit.
     pub(crate) fn new(name: Bytes, value: Bytes) -> Self {
+        assert!(lowercase_header_name_is_valid(&name));
+        assert!(header_value_is_valid(&value));
         let kind = ResponseHeaderKind::from_bytes(name.as_ref());
         Self { name, value, kind }
+    }
+
+    pub(crate) fn name(&self) -> &[u8] {
+        &self.name
+    }
+
+    pub(crate) fn value(&self) -> &[u8] {
+        &self.value
+    }
+
+    pub(crate) const fn kind(&self) -> ResponseHeaderKind {
+        self.kind
+    }
+
+    pub(crate) fn to_field(&self) -> ResponseField {
+        (
+            ResponseHeaderName::from_configured(self.name.clone(), self.kind),
+            ResponseHeaderValue::Rust(self.value.clone()),
+        )
     }
 }
 
@@ -201,6 +257,7 @@ impl<'a, 'py> pyo3::FromPyObject<'a, 'py> for LogFormat {
 
 pub(crate) struct ServerConfig {
     pub binds: Box<[BindTarget]>,
+    pub backlog: usize,
     pub access_log: bool,
     pub log_format: LogFormat,
     /// Full static ASGI mount: stripped prefix followed by the retained root.

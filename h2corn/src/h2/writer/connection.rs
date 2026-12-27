@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use smallvec::SmallVec;
 use tokio::io::{AsyncWrite as _, AsyncWriteExt as _, BufWriter};
 use tokio::sync::futures::Notified;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::async_util::with_optional_timeout;
@@ -52,7 +53,7 @@ pub(crate) struct H2WriterHandle {
 
 pub(crate) struct WriterState<W> {
     ingress: Arc<WriterIngress>,
-    writer: BufWriter<W>,
+    writer: BufWriter<crate::write_progress::Output<W>>,
     config: Arc<ServerConfig>,
     streams: StreamWriteStates,
     ready_streams: ReadyStreamQueue,
@@ -64,6 +65,7 @@ pub(crate) struct WriterState<W> {
     header_state: HeaderEncodeState,
     response_closes: ResponseCloseBatch,
     unflushed_closes: SmallVec<[StreamId; 8]>,
+    unflushed_files: Vec<(StreamId, oneshot::Sender<()>)>,
     input_credits: SmallVec<[(WindowTarget, WindowIncrement); 8]>,
     connection_send_window: i64,
     initial_stream_send_window: i64,
@@ -72,6 +74,27 @@ pub(crate) struct WriterState<W> {
     dirty: bool,
     flushing: bool,
     output_started: Option<Instant>,
+}
+
+impl<W> WriterState<W> {
+    /// A peer END_STREAM may overtake a first-read notification still in
+    /// ingress. Revoke the grant before applying any more app commands.
+    pub(crate) fn finish_input(&mut self, stream_id: StreamId) {
+        if let Some(stream) = self.streams.get_mut(stream_id) {
+            stream.can_expand_input = false;
+        }
+        // A selected control frame can still be waiting for writer space.
+        // Never withdraw a partial frame: its remaining bytes are owed.
+        if matches!(self.active, Some(ActiveOutput::Control {
+            written: 0, input_credit: Some((WindowTarget::Stream(id), _)),
+        }) if id == stream_id)
+        {
+            self.active = None;
+            if !self.dirty && !self.flushing {
+                self.output_started = None;
+            }
+        }
+    }
 }
 
 impl<W> Drop for WriterState<W> {
@@ -114,6 +137,20 @@ impl Wake for FileReadWake {
 }
 
 impl H2WriterHandle {
+    pub(crate) fn send_continue(&self, stream_id: StreamId) {
+        self.ingress.send_continue(stream_id);
+    }
+
+    pub(crate) fn input_gate(
+        &self,
+        stream_id: StreamId,
+    ) -> Option<Arc<dyn crate::runtime::InputDemand>> {
+        self.config.http2.stream_window_growth()?;
+        self.ingress
+            .gate(stream_id)
+            .map(|gate| gate as Arc<dyn crate::runtime::InputDemand>)
+    }
+
     pub(crate) fn failure_notification(
         &self,
         stream_id: StreamId,
@@ -175,7 +212,7 @@ impl H2WriterHandle {
         mut headers: ResponseHeaders,
         end_stream: bool,
     ) -> Result<(), H2CornError> {
-        apply_default_response_headers(&mut headers, &self.config);
+        apply_default_response_headers(&mut headers, &self.config.response_headers);
         self.ingress
             .enqueue(stream_id, WriterCommand::SendHeaders {
                 stream_id,
@@ -236,7 +273,10 @@ impl<W: WriteTarget> WriterState<W> {
         let drained_app_writes = DrainedIngressWrites::new(Arc::clone(&ingress));
         Self {
             ingress,
-            writer: BufWriter::with_capacity(H2_WRITER_BUFFER_CAPACITY, writer),
+            writer: BufWriter::with_capacity(
+                H2_WRITER_BUFFER_CAPACITY,
+                crate::write_progress::Output::new(writer),
+            ),
             config,
             streams: StreamWriteStates::new(),
             ready_streams: ReadyStreamQueue::new(),
@@ -248,6 +288,7 @@ impl<W: WriteTarget> WriterState<W> {
             header_state: HeaderEncodeState::new(),
             response_closes: ResponseCloseBatch::new(),
             unflushed_closes: SmallVec::new(),
+            unflushed_files: Vec::new(),
             input_credits: SmallVec::new(),
             connection_send_window: i64::from(frame::DEFAULT_WINDOW_SIZE),
             initial_stream_send_window: i64::from(frame::DEFAULT_WINDOW_SIZE),
@@ -266,7 +307,7 @@ impl<W: WriteTarget> WriterState<W> {
     }
     #[cfg(test)]
     pub(crate) fn test_writer_ref(&self) -> &W {
-        self.writer.get_ref()
+        &self.writer.get_ref().inner
     }
 
     pub(crate) fn register_stream(
@@ -352,6 +393,22 @@ impl<W: WriteTarget> WriterState<W> {
         Ok(true)
     }
 
+    fn begin_window_update(&mut self, target: WindowTarget, increment: WindowIncrement) {
+        self.frame_buf.clear();
+        frame::append_window_update(
+            &mut self.frame_buf,
+            match target {
+                WindowTarget::Connection => None,
+                WindowTarget::Stream(stream_id) => Some(stream_id),
+            },
+            increment,
+        );
+        self.active = Some(ActiveOutput::Control {
+            written: 0,
+            input_credit: Some((target, increment)),
+        });
+    }
+
     fn begin_reset(&mut self, stream_id: StreamId, error_code: ErrorCode) {
         self.frame_buf.clear();
         frame::append_rst_stream(&mut self.frame_buf, stream_id, error_code);
@@ -390,8 +447,11 @@ impl<W: WriteTarget> WriterState<W> {
                     self.schedule(stream_id, false);
                 }
             },
-            WriterCommand::SendEarlyHint { stream_id, links } => {
-                self.header_state.encode_early_hint(&links);
+            WriterCommand::SendInformational {
+                stream_id,
+                response,
+            } => {
+                self.header_state.encode_informational(&response);
                 self.begin_headers(stream_id, false);
             },
             WriterCommand::SendData {
@@ -419,6 +479,12 @@ impl<W: WriteTarget> WriterState<W> {
                 if let Some(stream) = self.streams.get_mut(stream_id) {
                     stream.queue_websocket_data(data, credit)?;
                     self.schedule(stream_id, false);
+                }
+            },
+            WriterCommand::BeginFile { stream_id, written } => {
+                if let Some(stream) = self.streams.get_mut(stream_id) {
+                    debug_assert!(stream.file_written.is_none());
+                    stream.file_written = Some(written);
                 }
             },
             WriterCommand::SendFile {
@@ -485,20 +551,20 @@ impl<W: WriteTarget> WriterState<W> {
                     input_credit: None,
                 });
             },
+            WriterCommand::ExpandInput(stream_id) => {
+                if let Some(stream) = self.streams.get_mut(stream_id)
+                    && !stream.is_closed()
+                    && std::mem::take(&mut stream.can_expand_input)
+                    && let Some(growth) = self.config.http2.stream_window_growth()
+                {
+                    self.begin_window_update(
+                        WindowTarget::Stream(stream_id),
+                        WindowIncrement::new(growth.get()).expect("growth fits configured window"),
+                    );
+                }
+            },
             WriterCommand::SendWindowUpdate { target, increment } => {
-                self.frame_buf.clear();
-                frame::append_window_update(
-                    &mut self.frame_buf,
-                    match target {
-                        WindowTarget::Connection => None,
-                        WindowTarget::Stream(stream_id) => Some(stream_id),
-                    },
-                    increment,
-                );
-                self.active = Some(ActiveOutput::Control {
-                    written: 0,
-                    input_credit: Some((target, increment)),
-                });
+                self.begin_window_update(target, increment);
             },
             WriterCommand::PingAck(payload) => {
                 self.frame_buf.clear();
@@ -539,6 +605,7 @@ impl<W: WriteTarget> WriterState<W> {
     }
 
     fn retire_response(&mut self, stream_id: StreamId, kind: ResponseClose) {
+        self.finish_input(stream_id);
         // Even a drained batch can return the credit of a pending ASGI send.
         // Revoke admission first, while all of this stream's credit is held.
         let owned = self.ingress.drop_stream(stream_id)
@@ -547,6 +614,7 @@ impl<W: WriteTarget> WriterState<W> {
         self.drained_app_writes.remove_stream(stream_id);
         self.streams.remove(stream_id);
         self.response_deadlines.cancel(stream_id);
+        self.unflushed_files.retain(|(id, _)| *id != stream_id);
         self.unflushed_closes.retain(|id| *id != stream_id);
         self.commands
             .retain(|command| command.response_stream_id() != Some(stream_id));
@@ -583,9 +651,7 @@ impl<W: WriteTarget> WriterState<W> {
                             {
                                 self.ingress.release_permits(done.permit_count as usize);
                             }
-                            if drained.last().is_some_and(|entry| entry.1.is_empty()) {
-                                drained.pop();
-                            }
+                            drained.pop_if(|entry| entry.1.is_empty());
                             self.drained_app_writes.set_entries(drained);
                             return Err(err);
                         }
@@ -601,9 +667,7 @@ impl<W: WriteTarget> WriterState<W> {
                         {
                             self.ingress.release_permits(done.permit_count as usize);
                         }
-                        if drained.last().is_some_and(|entry| entry.1.is_empty()) {
-                            drained.pop();
-                        }
+                        drained.pop_if(|entry| entry.1.is_empty());
                         self.drained_app_writes.set_entries(drained);
                         return Ok(progressed);
                     }
@@ -783,6 +847,12 @@ impl<W: WriteTarget> WriterState<W> {
             ActiveOutput::Data(data) => {
                 data.consume();
                 if !data.retired {
+                    if (data.end_stream || data.body.is_empty())
+                        && let Some(stream) = self.streams.get_mut(data.stream_id)
+                        && let Some(written) = stream.file_written.take()
+                    {
+                        self.unflushed_files.push((data.stream_id, written));
+                    }
                     if data.end_stream {
                         self.streams.remove(data.stream_id);
                         self.response_deadlines.cancel(data.stream_id);
@@ -861,6 +931,9 @@ impl<W: WriteTarget> WriterState<W> {
                             error_code: ErrorCode::INTERNAL_ERROR,
                         })?;
                     }
+                }
+                for (_, written) in self.unflushed_files.drain(..) {
+                    let _result = written.send(());
                 }
                 // Admission may already have notified a blocked driver. Expose
                 // its queued work before preparation consumes this completion.
@@ -977,8 +1050,15 @@ impl<W: WriteTarget> WriterState<W> {
 
     pub(crate) fn poll_egress(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), H2CornError>> {
         let result = self.poll_output(cx);
+        if self.writer.get_mut().take_progress() || self.output_started.is_none() {
+            self.writer.get_mut().reset_queue();
+            if self.output_started.is_some() {
+                self.output_started = Some(Instant::now());
+            }
+        }
         if matches!(result, Poll::Ready(Err(_))) {
             self.ingress.close();
+            self.unflushed_files.clear();
             self.commands.clear();
             self.drained_app_writes.clear();
             self.active = None;
@@ -995,6 +1075,10 @@ impl<W: WriteTarget> WriterState<W> {
             }
         }
         result
+    }
+
+    pub(crate) fn take_write_yield(&mut self) -> bool {
+        self.writer.get_mut().take_yield()
     }
 
     pub(crate) fn has_ready_streams(&self) -> bool {
@@ -1025,8 +1109,28 @@ impl<W: WriteTarget> WriterState<W> {
         self.response_deadlines.pop_expired(now)
     }
     pub(crate) fn next_write_deadline(&self) -> Option<Instant> {
-        self.output_started
-            .and_then(|since| since.checked_add(self.config.http2.timeout_write?))
+        self.output_started.and_then(|since| {
+            since.checked_add(
+                self.writer
+                    .get_ref()
+                    .next_check(self.config.http2.timeout_write?),
+            )
+        })
+    }
+    pub(crate) fn write_stalled(&mut self, now: Instant) -> bool {
+        // The select may still be sleeping on the pre-progress deadline.
+        if self
+            .next_write_deadline()
+            .is_none_or(|deadline| deadline > now)
+        {
+            return false;
+        }
+        if self.writer.get_mut().queue_drained() {
+            self.output_started = Some(now);
+            return false;
+        }
+        self.next_write_deadline()
+            .is_some_and(|deadline| deadline <= now)
     }
     pub(crate) async fn flush(&mut self) -> Result<(), H2CornError> {
         while self.needs_flush() || self.has_ready_streams() {
@@ -1071,9 +1175,9 @@ impl<W: WriteTarget> WriterState<W> {
             self.config
                 .request_policies
                 .default_policy()
-                .timeout_h2_response_stall,
+                .timeout_response_stall,
         );
-        apply_default_response_headers(&mut headers, &self.config);
+        apply_default_response_headers(&mut headers, &self.config.response_headers);
         self.process_command(WriterCommand::SendHeaders {
             stream_id,
             status,
@@ -1244,12 +1348,12 @@ fn initial_settings(config: &ServerConfig) -> Settings {
         header_table_size: Some(frame::DEFAULT_HEADER_TABLE_SIZE as u32),
         enable_push: Some(false),
         max_concurrent_streams: Some(config.http2.max_concurrent_streams.get()),
-        initial_window_size: Some(config.http2.initial_stream_window_size.get()),
+        initial_window_size: Some(config.http2.initial_stream_window().get()),
         max_frame_size: Some(config.http2.max_inbound_frame_size),
         max_header_list_size: config
             .http2
             .max_header_list_size
-            .map(|size| u32::try_from(size.get()).unwrap_or(u32::MAX)),
+            .map(|size| size.get().saturating_cast::<u32>()),
         enable_connect_protocol: config.http2.extended_connect.then_some(true),
     }
 }

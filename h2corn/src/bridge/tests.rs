@@ -9,53 +9,19 @@ use pyo3::{Py, PyResult, Python};
 use pyo3_extra::dict;
 
 use super::{
-    AsgiMessage, HttpInboundEvent, HttpOutboundType, ReadyAwaitable, ReadyNone,
-    WebSocketOutboundEvent, WebSocketOutboundType, build_http_inbound_event,
-    parse_http_outbound_event, parse_websocket_outbound_event,
+    AsgiMessage, HttpOutboundType, ReadyAwaitable, ReadyNone, WebSocketOutboundEvent,
+    WebSocketOutboundType, parse_http_outbound_event, parse_websocket_outbound_event,
 };
 use crate::config::{ConfiguredResponseHeader, ResponseHeaderConfig};
 use crate::error::{AsgiContainer, AsgiError, ErrorKind, HttpResponseError, WebSocketError};
-use crate::http::app::HttpSendState;
 use crate::http::header::{
     ResponseConnectionDirective, inspect_response_headers,
     prepare_fixed_length_response_headers_with_scan,
 };
 use crate::http::types::status_code;
-use crate::pyloop::ShardHandle;
 
 fn init_python() {
     Python::initialize();
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
-fn finished_http_receive_does_not_need_a_live_pump() {
-    init_python();
-    Python::attach(|py| -> PyResult<()> {
-        // A transient shard owner can outlive the reader detached at shutdown.
-        let shard = ShardHandle::test_stub(py);
-        let (send, buffer) = HttpSendState::new();
-        let receive = super::PyHttpReceive::new_no_body(&shard, send);
-        drop(buffer);
-        let globals = PyDict::new(py);
-        globals.set_item("receive", Py::new(py, receive)?)?;
-        py.run(
-            c_str!(
-                r#"
-import asyncio
-
-async def check():
-    for _ in range(2):
-        assert await receive() == {'type': 'http.disconnect'}
-
-asyncio.run(check())
-"#
-            ),
-            Some(&globals),
-            None,
-        )
-    })
-    .unwrap();
 }
 
 #[test]
@@ -702,10 +668,7 @@ class Headers:
                 "Pair([b'x', 1], None)",
                 Some("http.response.start headers must be two-item (bytes, bytes) pairs, got Pair"),
             ),
-            (
-                "Pair([b'x', b'y'], 'late')",
-                Some("http.response.start headers must be two-item (bytes, bytes) pairs, got Pair"),
-            ),
+            ("Pair([b'x', b'y'], 'late')", Some("RuntimeError: late")),
         ];
         for (pair, expected) in cases {
             let pair_code = CString::new(pair).unwrap();
@@ -748,17 +711,15 @@ class Headers:
 
         let pair = py.eval(c_str!("Pair([b'x', b'y'], 'inner')"), Some(&locals), None)?;
         locals.set_item("pair", &pair)?;
-        let headers = py.eval(c_str!("Headers(pair)"), Some(&locals), None)?;
+        let headers = py.eval(c_str!("Headers(pair, 'outer')"), Some(&locals), None)?;
         let message = dict!(py, {
             "type" => "http.response.start",
             "status" => 200,
             "headers" => headers,
         });
-        assert!(
-            parse_http_outbound_event(&message)
-                .unwrap_err()
-                .to_string()
-                .contains("two-item (bytes, bytes) pairs")
+        assert_eq!(
+            parse_http_outbound_event(&message).unwrap_err().to_string(),
+            "RuntimeError: inner"
         );
 
         let message = dict!(py, {
@@ -781,11 +742,9 @@ class Headers:
             "status" => 200,
             "headers" => headers,
         });
-        assert!(
-            parse_http_outbound_event(&message)
-                .unwrap_err()
-                .to_string()
-                .contains("an iterable of two-item (bytes, bytes) pairs")
+        assert_eq!(
+            parse_http_outbound_event(&message).unwrap_err().to_string(),
+            "RuntimeError: outer"
         );
         Ok(())
     })
@@ -937,26 +896,36 @@ fn response_headers_and_trailers_enforce_their_own_field_policies() {
             });
             let _error = parse_http_outbound_event(&message).unwrap_err();
 
-            for value in [b"".as_slice(), b"internal\t whitespace"] {
-                let message = dict!(py, {
-                    "type" => "http.response.start",
-                    "status" => 200,
-                    "headers" => [(PyBytes::new(py, b"x-test"), PyBytes::new(py, value))],
-                });
-                assert!(parse_http_outbound_event(&message).is_ok(), "{value:?}");
-            }
-            for value in [
-                b" leading".as_slice(),
-                b"trailing ",
-                b"\tleading",
-                b"trailing\t",
+            for (value, expected) in [
+                (b"".as_slice(), b"".as_slice()),
+                (b"internal\t whitespace", b"internal\t whitespace"),
+                (b" leading", b"leading"),
+                (b"trailing ", b"trailing"),
+                (b"\tleading", b"leading"),
+                (b"trailing\t", b"trailing"),
+                (b" \t ", b""),
             ] {
                 let message = dict!(py, {
                     "type" => "http.response.start",
                     "status" => 200,
                     "headers" => [(PyBytes::new(py, b"x-test"), PyBytes::new(py, value))],
                 });
-                assert!(parse_http_outbound_event(&message).is_err(), "{value:?}");
+                assert!(matches!(
+                    parse_http_outbound_event(&message).unwrap(),
+                    super::HttpOutboundEvent::Start { headers, .. }
+                        if headers[0].1.as_bytes() == expected
+                ), "{value:?}");
+            }
+            for value in [b" A\rB ".as_slice(), b" A\nB ", b" A\0B ", b"A\x7fB", b" \x0c "] {
+                let message = dict!(py, {
+                    "type" => "http.response.start",
+                    "status" => 200,
+                    "headers" => [(PyBytes::new(py, b"x-test"), PyBytes::new(py, value))],
+                });
+                assert!(matches!(
+                    parse_http_outbound_event(&message).unwrap_err().kind(),
+                    ErrorKind::HttpResponse(HttpResponseError::InvalidResponseHeaderValue)
+                ), "{value:?}");
             }
 
             for name in [
@@ -1034,67 +1003,6 @@ fn response_connection_directive_has_exactly_one_meaning() {
         drop(
             parse_http_outbound_event(&contradictory)
                 .expect_err("contradictory connection directives are rejected"),
-        );
-        Ok(())
-    })
-    .unwrap();
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
-fn http_request_event_omits_default_body_and_more_body() {
-    init_python();
-    Python::attach(|py| -> PyResult<()> {
-        let event = build_http_inbound_event(py, HttpInboundEvent::Request {
-            body: Bytes::new(),
-            more_body: false,
-            credit: None,
-        })?
-        .bind(py)
-        .clone()
-        .cast_into::<PyDict>()?;
-
-        assert!(event.get_item("type")?.is_some());
-        assert!(event.get_item("body")?.is_none());
-        assert!(event.get_item("more_body")?.is_none());
-        Ok(())
-    })
-    .unwrap();
-}
-
-#[rstest::rstest]
-#[cfg_attr(miri, ignore = "Miri cannot execute CPython FFI")]
-fn batched_http_request_materializes_one_contiguous_python_body(
-    #[values(true, false)] more_body: bool,
-) {
-    init_python();
-    Python::attach(|py| -> PyResult<()> {
-        let event = build_http_inbound_event(py, HttpInboundEvent::RequestBatch {
-            bodies: vec![
-                Bytes::from_static(b"segmented-"),
-                Bytes::from_static(b"body"),
-            ],
-            body_bytes: b"segmented-body".len(),
-            more_body,
-            credit: None,
-        })?
-        .bind(py)
-        .clone()
-        .cast_into::<PyDict>()?;
-
-        assert_eq!(
-            event
-                .get_item("body")?
-                .expect("body is present")
-                .extract::<Vec<u8>>()?,
-            b"segmented-body"
-        );
-        assert_eq!(
-            event
-                .get_item("more_body")?
-                .map(|value| value.extract::<bool>())
-                .transpose()?,
-            more_body.then_some(true)
         );
         Ok(())
     })

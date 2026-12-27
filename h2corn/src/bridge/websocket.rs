@@ -1,24 +1,24 @@
 use std::collections::VecDeque;
+use std::mem;
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyWeakrefReference};
+use pyo3::types::{PyBytes, PyDict};
+use pyo3_extra::dict;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
-use crate::bridge::{
-    ParkedReceive, RequestInputShared, TextFormat, WebSocketInboundEvent, WebSocketOutboundEvent,
-    build_websocket_inbound_event_ref, parse_websocket_outbound_event, ready_awaitable,
-    try_send_or_await,
+use super::{
+    ParkedReceive, RequestInputShared, WebSocketOutboundEvent, new_waiter_future,
+    parse_websocket_outbound_event, ready_awaitable,
 };
+use crate::async_util::{TryPush, try_push};
 use crate::buffered_events::BufferedState;
 use crate::error::AsgiError;
 use crate::http::types::BytesStr;
 use crate::pyapi::errors::{IntoPyResult as _, into_pyerr};
-use crate::pyloop::{
-    CancelTicket, PumpEvent, ResolveOp, ResolvePayload, Shard, WeakShard, new_rust_future,
-};
+use crate::pyloop::{CancelTicket, PumpEvent, ResolveOp, ResolvePayload, Shard, WeakShard};
 use crate::websocket::{
     RequestedSubprotocols, WebSocketCloseCode, close_code, validate_accepted_subprotocol,
 };
@@ -76,9 +76,7 @@ impl Drop for WebSocketInboundSender {
 
 impl WebSocketInboundSender {
     fn permit_cost(&self, len: usize) -> u32 {
-        u32::try_from(len.max(1))
-            .unwrap_or(u32::MAX)
-            .min(self.byte_capacity)
+        len.max(1).saturating_cast::<u32>().min(self.byte_capacity)
     }
 
     /// Return the message only when a live reader needs backpressure. Once
@@ -122,8 +120,8 @@ impl WebSocketInboundSender {
     pub(crate) fn disconnect(&self, disconnect: WebSocketDisconnect) {
         if let Some(receiver) = self.receiver.upgrade() {
             receiver.publish(|state| {
-                if !state.disconnected && state.terminal.is_none() {
-                    state.terminal = Some(disconnect);
+                if matches!(state.terminal, WebSocketReceiveTerminal::Unpublished) {
+                    state.terminal = WebSocketReceiveTerminal::Pending(disconnect);
                 }
             });
         }
@@ -167,15 +165,14 @@ impl WebSocketSendState {
         event: WebSocketOutboundEvent,
     ) -> WebSocketSendDisposition {
         let mut inner = self.shared.lock();
-        if matches!(inner.state, WebSocketSendMode::Handshake) {
-            inner.queue.push_back(event);
-            inner.state = WebSocketSendMode::Forwarding;
-            drop(inner);
-            self.shared.notify_ready();
-            return WebSocketSendDisposition::Buffered;
-        }
-        match &inner.state {
-            WebSocketSendMode::Handshake => unreachable!("handshake state returned above"),
+        match inner.state {
+            WebSocketSendMode::Handshake => {
+                inner.queue.push_back(event);
+                inner.state = WebSocketSendMode::Forwarding;
+                drop(inner);
+                self.shared.notify_ready();
+                WebSocketSendDisposition::Buffered
+            },
             WebSocketSendMode::Forwarding => WebSocketSendDisposition::Forward(event),
             WebSocketSendMode::Closed => WebSocketSendDisposition::Closed,
         }
@@ -222,13 +219,39 @@ struct Inbox {
     receive_signal: Option<Arc<RequestInputShared>>,
 }
 
+#[derive(Debug)]
+enum WebSocketInboundEvent {
+    Connect,
+    ReceiveBytes(Bytes),
+    ReceiveText(BytesStr),
+    Disconnect {
+        code: WebSocketCloseCode,
+        reason: Option<BytesStr>,
+    },
+}
+
+/// A choice for one receive, never a setting on the connection or queued message.
+#[derive(Clone, Copy)]
+enum TextFormat {
+    Unicode,
+    Utf8,
+}
+
+#[derive(Default)]
+enum WebSocketReceiveTerminal {
+    #[default]
+    Unpublished,
+    Pending(WebSocketDisconnect),
+    // The first disconnect has been pulled; cancellation can replay it via `requeued`.
+    Consumed,
+}
+
 #[derive(Default)]
 struct WebSocketReceiveState {
     messages: VecDeque<QueuedWebSocketInboundMessage>,
     waiters: VecDeque<(ParkedReceive, TextFormat)>,
     next_ticket: u64,
-    terminal: Option<WebSocketDisconnect>,
-    disconnected: bool,
+    terminal: WebSocketReceiveTerminal,
     requeued: Option<WebSocketInboundEvent>,
     resolving: bool,
 }
@@ -238,13 +261,9 @@ impl WebSocketReceiveState {
         if let Some(event) = self.requeued.take() {
             return Some(event);
         }
-        if self.disconnected {
-            return Some(WebSocketInboundEvent::Disconnect {
-                code: close_code::NO_STATUS_RECEIVED,
-                reason: None,
-            });
-        }
-        if let Some(queued) = self.messages.pop_front() {
+        if !matches!(self.terminal, WebSocketReceiveTerminal::Consumed)
+            && let Some(queued) = self.messages.pop_front()
+        {
             // Do not retain burst-sized queue storage on a long-lived socket.
             if self.messages.is_empty() && self.messages.capacity() > 32 {
                 self.messages = VecDeque::new();
@@ -254,12 +273,22 @@ impl WebSocketReceiveState {
                 WebSocketInboundMessage::Text(text) => WebSocketInboundEvent::ReceiveText(text),
             });
         }
-        let disconnect = self.terminal.take()?;
-        self.disconnected = true;
-        Some(WebSocketInboundEvent::Disconnect {
-            code: disconnect.code,
-            reason: (!disconnect.reason.is_empty()).then_some(disconnect.reason),
-        })
+        match &mut self.terminal {
+            WebSocketReceiveTerminal::Unpublished => None,
+            WebSocketReceiveTerminal::Pending(WebSocketDisconnect { code, reason }) => {
+                let code = *code;
+                let reason = mem::take(reason);
+                self.terminal = WebSocketReceiveTerminal::Consumed;
+                Some(WebSocketInboundEvent::Disconnect {
+                    code,
+                    reason: (!reason.is_empty()).then_some(reason),
+                })
+            },
+            WebSocketReceiveTerminal::Consumed => Some(WebSocketInboundEvent::Disconnect {
+                code: close_code::NO_STATUS_RECEIVED,
+                reason: None,
+            }),
+        }
     }
 }
 
@@ -346,6 +375,40 @@ impl Drop for Delivery {
     }
 }
 
+fn build_websocket_inbound_event_ref(
+    py: Python<'_>,
+    event: &WebSocketInboundEvent,
+    format: TextFormat,
+) -> PyResult<Py<PyAny>> {
+    let dict = match event {
+        WebSocketInboundEvent::Connect => dict!(py, {
+            "type" => "websocket.connect",
+        }),
+        WebSocketInboundEvent::ReceiveBytes(body) => dict!(py, {
+            "type" => "websocket.receive",
+            "bytes" => PyBytes::new(py, body.as_ref()),
+        }),
+        WebSocketInboundEvent::ReceiveText(text) if matches!(format, TextFormat::Utf8) => {
+            dict!(py, {
+                "type" => "h2corn.websocket.utf8",
+                "bytes" => PyBytes::new(py, text.as_str().as_bytes()),
+            })
+        },
+        WebSocketInboundEvent::ReceiveText(text) => dict!(py, {
+            "type" => "websocket.receive",
+            "text" => text.as_str(),
+        }),
+        WebSocketInboundEvent::Disconnect { code, reason } => dict!(py, {
+            "type" => "websocket.disconnect",
+            "code" => code.get(),
+            if let Some(reason) = reason.as_ref().filter(|reason| !reason.is_empty()) => {
+                "reason" => reason.as_str(),
+            },
+        }),
+    };
+    Ok(dict.into_any().unbind())
+}
+
 #[pyclass(frozen, immutable_type, name = "_WebSocketReceive")]
 pub(crate) struct PyWebSocketReceive {
     shard: WeakShard,
@@ -390,8 +453,7 @@ impl PyWebSocketReceive {
             .receive_signal
             .as_ref()
             .and_then(RequestInputShared::begin_wait);
-        let fut = new_rust_future(py, &shard)?;
-        let weak = PyWeakrefReference::new(fut.bind(py).as_any())?.unbind();
+        let (fut, weak) = new_waiter_future(py, &shard)?;
         fut.get()
             .set_cancel_ticket(Arc::clone(&self.inbox) as Arc<dyn CancelTicket>, ticket);
         self.inbox.publish(|state| {
@@ -448,6 +510,26 @@ impl PyWebSocketSend {
             requested_subprotocols,
         }
     }
+
+    fn forward<'py>(
+        &self,
+        py: Python<'py>,
+        event: WebSocketOutboundEvent,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        match try_push(&self.tx, event) {
+            TryPush::Sent => Ok(self.ready_none.bind(py).clone().into_any()),
+            TryPush::Full(event) => {
+                // Only a parked send needs to own the shard and sender.
+                let shard = self
+                    .shard
+                    .upgrade()
+                    .ok_or_else(|| into_pyerr(AsgiError::SendAfterClose))?;
+                let tx = self.tx.clone();
+                super::await_send_result(py, shard, async move { tx.send(event).await.is_ok() })
+            },
+            TryPush::Closed(_) => Err(into_pyerr(AsgiError::SendAfterClose)),
+        }
+    }
 }
 
 #[pymethods]
@@ -493,9 +575,7 @@ impl PyWebSocketSend {
         }
         match self.state.push_or_forward(event) {
             WebSocketSendDisposition::Buffered => Ok(self.ready_none.bind(py).clone().into_any()),
-            WebSocketSendDisposition::Forward(event) => {
-                try_send_or_await(py, &self.shard, &self.ready_none, &self.tx, event)
-            },
+            WebSocketSendDisposition::Forward(event) => self.forward(py, event),
             WebSocketSendDisposition::Closed => Err(into_pyerr(AsgiError::SendAfterClose)),
         }
     }
@@ -505,7 +585,7 @@ pub(crate) fn websocket_inbound_channel(
     byte_capacity: usize,
     receive_signal: Option<Arc<RequestInputShared>>,
 ) -> (WebSocketInboundSender, WebSocketInboundReceiver) {
-    let byte_capacity = u32::try_from(byte_capacity.max(1)).unwrap_or(u32::MAX);
+    let byte_capacity = byte_capacity.max(1).saturating_cast::<u32>();
     let inbox = Arc::new(Inbox {
         state: Mutex::new(WebSocketReceiveState {
             requeued: Some(WebSocketInboundEvent::Connect),
@@ -563,6 +643,12 @@ mod tests {
             Some(WebSocketInboundEvent::Connect)
         ));
         cancel();
+        // The first disconnect has been pulled, but cancellation returned it for replay.
+        tx.disconnect(WebSocketDisconnect {
+            code: close_code::GOING_AWAY,
+            reason: BytesStr::from("duplicate"),
+        });
+        drop(tx);
         assert!(matches!(
             rx.0.state.lock().try_pull(),
             Some(WebSocketInboundEvent::Disconnect {
@@ -570,11 +656,27 @@ mod tests {
                 reason: Some(reason),
             }) if reason.as_str() == "done"
         ));
+        assert!(matches!(
+            rx.0.state.lock().try_pull(),
+            Some(WebSocketInboundEvent::Disconnect {
+                code: close_code::NO_STATUS_RECEIVED,
+                reason: None
+            })
+        ));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn inbound_byte_credit_saturates_without_wrapping() {
+        let oversized = 1_usize << 32;
+        let (tx, _rx) = websocket_inbound_channel(oversized, None);
+        assert_eq!(tx.byte_budget.available_permits(), u32::MAX as usize);
+        assert_eq!(tx.permit_cost(oversized), u32::MAX);
     }
 
     #[tokio::test]
     async fn releasing_the_last_reader_unblocks_a_full_queue() {
-        let (tx, rx) = websocket_inbound_channel(1, None);
+        let (tx, rx) = websocket_inbound_channel(0, None);
         let empty = || WebSocketInboundMessage::Bytes(Bytes::new());
         assert!(tx.try_send(empty()).is_none());
         let message = tx

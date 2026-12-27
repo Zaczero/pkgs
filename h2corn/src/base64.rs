@@ -1,8 +1,27 @@
 //! Base64 codecs shared by WebSocket and HTTP/2 upgrade headers.
 
-use crate::ascii::{BASE64_VALUE, BASE64URL_VALUE, INVALID_VALUE};
+use crate::ascii::INVALID_VALUE;
 
-const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const TABLE: [u8; 64] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_VALUE: [u8; 256] = invert_alphabet(&TABLE);
+const BASE64URL_VALUE: [u8; 256] = {
+    let mut alphabet = TABLE;
+    let [.., penultimate, last] = &mut alphabet;
+    *penultimate = b'-';
+    *last = b'_';
+    invert_alphabet(&alphabet)
+};
+
+const fn invert_alphabet(mut alphabet: &[u8]) -> [u8; 256] {
+    let mut inverse = [INVALID_VALUE; 256];
+    let mut value = 0_u8;
+    while let [byte, rest @ ..] = alphabet {
+        *inverse.get_mut(*byte as usize).expect("base64 byte entry") = value;
+        value = value.checked_add(1).expect("base64 alphabet has 64 bytes");
+        alphabet = rest;
+    }
+    inverse
+}
 
 /// Whether a byte is in the standard alphabet, padding excluded.
 pub(crate) const fn is_base64(byte: u8) -> bool {
@@ -92,6 +111,7 @@ mod tests {
         assert!(is_base64(b'A') && is_base64(b'z') && is_base64(b'0'));
         assert!(is_base64(b'+') && is_base64(b'/'));
         assert!(!is_base64(b'=') && !is_base64(b'-') && !is_base64(b'_'));
+        assert!(!is_base64(b' ') && !is_base64(0xFF));
     }
 
     #[test]
@@ -104,6 +124,7 @@ mod tests {
     #[test]
     fn decode_url_accepts_its_dialect_and_rejects_the_rest() {
         assert_eq!(decode_url(b"").expect("empty input decodes"), b"");
+        assert_eq!(decode_url(b"--__"), Ok(vec![0xFB, 0xEF, 0xFF]));
         assert_eq!(
             decode_url(b"AAMAAABkAARAAAAA")
                 .expect("a settings payload decodes")
@@ -118,6 +139,8 @@ mod tests {
         decode_url(b"A").unwrap_err();
         // Padding and the standard alphabet are both outside this dialect.
         decode_url(b"AA==").unwrap_err();
-        decode_url(b"a+b/").unwrap_err();
+        decode_url(b"a+b_").unwrap_err();
+        decode_url(b"a-b/").unwrap_err();
+        decode_url(b"a-b\xFF").unwrap_err();
     }
 }

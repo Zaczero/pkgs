@@ -94,7 +94,11 @@ def _encode_ws_client_frame(
         header = bytes([first, 0x80 | 126]) + length.to_bytes(2, 'big')
     else:
         header = bytes([first, 0x80 | 127]) + length.to_bytes(8, 'big')
-    masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+    # Repeat the four-byte wire mask, including a partial final word.
+    key = (mask * ((length + 3) // 4))[:length]
+    masked = (int.from_bytes(payload, 'big') ^ int.from_bytes(key, 'big')).to_bytes(
+        length, 'big'
+    )
     return header + mask + masked
 
 
@@ -1056,7 +1060,7 @@ async def test_http1_websocket_idle_session_ignores_timeout_request_body_idle() 
                 path='/*',
                 limit_request_body_size=0,
                 timeout_request_body_idle=0.01,
-                timeout_h2_response_stall=0,
+                timeout_response_stall=0,
             ),
         ),
     )
@@ -1542,13 +1546,13 @@ async def test_http1_h2c_upgrade_round_trip() -> None:
 
     config = Config(
         bind='127.0.0.1:0',
-        timeout_h2_response_stall=0.05,
+        timeout_response_stall=0.05,
         request_policies=(
             RequestPolicy(
                 path='/stream',
                 limit_request_body_size=0,
                 timeout_request_body_idle=0,
-                timeout_h2_response_stall=0,
+                timeout_response_stall=0,
             ),
         ),
     )
@@ -2162,7 +2166,7 @@ async def test_websocket_ping_interval_zero_emits_no_ping() -> None:
             return
         await receive()
         await send({'type': 'websocket.accept'})
-        await asyncio.Event().wait()
+        assert (await receive())['type'] == 'websocket.disconnect'
 
     config = Config(
         bind='127.0.0.1:0',
@@ -3111,7 +3115,7 @@ async def test_websocket_accept_strips_application_connection_fields(
 
 async def test_http1_websocket_accept_owns_transport_headers_once() -> None:
     application_fields = [
-        (b'x-before', b'one'),
+        (b'x-before', b' \tone\t '),
         (b'connection', b'upgrade'),
         (b'upgrade', b'not-websocket'),
         (b'sec-websocket-accept', b'bogus'),
@@ -3156,10 +3160,10 @@ async def test_http1_websocket_accept_owns_transport_headers_once() -> None:
         if name.lower() == b'sec-websocket-accept'
     ] == [b's3pPLMBiTxaQ9kYGzzhZRbK+xOo=']
     assert [
-        (name.lower(), value.strip())
+        (name.lower(), value)
         for name, value in fields
         if name.lower() in {b'x-before', b'x-after'}
-    ] == [(b'x-before', b'one'), (b'x-after', b'two')]
+    ] == [(b'x-before', b' one'), (b'x-after', b' two')]
 
 
 async def test_h2_websocket_accept_strips_http1_handshake_fields() -> None:
@@ -3170,7 +3174,7 @@ async def test_h2_websocket_accept_strips_http1_handshake_fields() -> None:
         await send({
             'type': 'websocket.accept',
             'headers': [
-                (b'x-before', b'one'),
+                (b'x-before', b' \tone\t '),
                 (b'connection', b'upgrade'),
                 (b'upgrade', b'not-websocket'),
                 (b'sec-websocket-accept', b'bogus'),
@@ -4486,14 +4490,17 @@ async def test_h2_websocket_backpressure_preserves_sibling_progress(
 
     progress = asyncio.Event()
     released = asyncio.Event()
+    websocket_send = None
 
     async def app(scope, receive, send):
+        nonlocal websocket_send
         if scope['type'] == 'http':
             await send({'type': 'http.response.start', 'status': 200, 'headers': []})
             await send({'type': 'http.response.body', 'body': b'ok'})
             return
         await receive()
         await send({'type': 'websocket.accept'})
+        websocket_send = send
         try:
             for index in range(512):
                 await send({'type': 'websocket.send', 'bytes': chunk(index)})
@@ -4539,6 +4546,13 @@ async def test_h2_websocket_backpressure_preserves_sibling_progress(
             assert replies.status[sid] == replies.status[ws] == 200
             assert not released.is_set()
             if resume:
+                # The stream still has no credit. Cancel a second waiter
+                # behind the blocked payload; it must never reach the wire.
+                assert websocket_send is not None
+                marker = websocket_send({'type': 'websocket.send', 'bytes': b'cancel'})
+                assert marker.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await marker
                 conn.increment_flow_control_window(65535, stream_id=ws)
                 await replies.flush()
                 async with asyncio.timeout(5):

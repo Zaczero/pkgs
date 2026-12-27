@@ -3,42 +3,42 @@
 mod chunk;
 
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::ops::Range;
-use std::str;
+use std::range::Range;
 use std::sync::LazyLock;
+use std::{io, str};
 
 use bytes::{Buf as _, Bytes, BytesMut};
 use http::{Method, Uri};
 use memchr::{memchr, memchr2, memmem};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, BufWriter};
 use tokio::sync::mpsc;
 use tokio::time::Duration;
 
 use crate::ascii::trim_ows;
-use crate::async_util::send_if_open;
+use crate::async_util::{send_best_effort, send_if_open, with_optional_timeout};
 use crate::config::ServerConfig;
-use crate::error::{ErrorExt as _, ErrorKind, H2CornError, Http1Error};
+use crate::error::{ErrorExt as _, H2CornError, Http1Error};
 use crate::h1::http::write_empty_response;
 use crate::h1::parse::chunk::parse_chunk_size;
 use crate::h1::{
-    ConnectionPersistence, ParsedRequest, RequestBodyKind, RequestRoute, UpgradeRequest,
+    ConnectionPersistence, ParsedRequest, RequestBodyKind, RequestRoute, StreamedBodyKind,
+    UpgradeRequest,
 };
 use crate::h2::frame::{PeerSettings, SETTING_ENTRY_LEN, parse_settings_payload};
 use crate::http::body::{RequestBodyFinish, RequestBodyProgress, RequestBodyState};
 use crate::http::header::{
     ConnectionHeaderTokens, TransferCoding, classify_transfer_coding, header_contains_token,
-    parse_connection_header_tokens, parse_content_length_header, request_authority_is_valid,
+    parse_connection_header_tokens, request_authority_is_valid,
     request_header_name_needs_lowercase, request_path_is_valid, request_scheme_is_valid,
     trailer_field_name_is_forbidden,
 };
 use crate::http::header_meta::{ParsedWebSocketKey, ParsedWebSocketVersion, RequestHeaderMeta};
 use crate::http::header_value::header_value_is_valid;
-use crate::http::planner::reject_before_launch;
 use crate::http::policy::RequestPolicies;
 use crate::http::types::{
     BytesStr, ConnectAuthority, H1RequestHeaders, H1RequestHeadersBuilder, HeaderIndex,
-    HttpStatusCode, HttpVersion, KnownRequestHeaderName, RequestHead, RequestHeaders,
-    RequestTarget as DomainRequestTarget, parse_request_method, status_code,
+    HttpStatusCode, HttpVersion, KnownRequestHeaderName, ParsedAuthority, RequestHead,
+    RequestHeaders, RequestTarget as DomainRequestTarget, parse_request_method, status_code,
 };
 use crate::runtime::StreamInput;
 
@@ -53,6 +53,97 @@ static HEADER_TERMINATOR_FINDER: LazyLock<memmem::Finder<'static>> =
     LazyLock::new(|| memmem::Finder::new(HEADER_TERMINATOR));
 static LINE_TERMINATOR_FINDER: LazyLock<memmem::Finder<'static>> =
     LazyLock::new(|| memmem::Finder::new(LINE_TERMINATOR));
+
+/// Owns the read half and its unread bytes until HTTP/1 gives up the connection.
+/// Head, body, and disconnect observation borrow this same cursor in turn.
+pub(super) struct RequestReader<R> {
+    reader: R,
+    buffer: BytesMut,
+}
+
+impl<R: AsyncRead + Unpin> RequestReader<R> {
+    pub(super) const fn new(reader: R, buffer: BytesMut) -> Self {
+        Self { reader, buffer }
+    }
+
+    /// Only bytes still upstream of the HTTP parser need draining on close.
+    pub(super) const fn closing_reader(&mut self) -> &mut R {
+        &mut self.reader
+    }
+
+    /// Transfer the unread bytes with the transport on upgrade.
+    pub(super) fn into_parts(self) -> (R, BytesMut) {
+        (self.reader, self.buffer)
+    }
+
+    /// With fixed framing, any read-ahead is content (RFC 9110 §10.1.1).
+    /// A chunk size line alone is not: the client can still be waiting.
+    pub(super) fn awaiting_content(&self, kind: RequestBodyKind) -> bool {
+        match kind {
+            RequestBodyKind::None => false,
+            RequestBodyKind::ContentLength(_) => self.buffer.is_empty(),
+            RequestBodyKind::Chunked => true,
+        }
+    }
+
+    /// Watch the socket only when no buffered bytes await the next request.
+    pub(super) fn watch_peer(&mut self) -> impl Future<Output = io::Error> + '_ {
+        super::watch_peer(&mut self.reader, &mut self.buffer)
+    }
+
+    /// Take a complete fixed body without reading or consuming a following request.
+    pub(super) fn take_buffered_body(
+        &mut self,
+        body_kind: StreamedBodyKind,
+    ) -> Result<Option<Bytes>, H2CornError> {
+        let StreamedBodyKind::ContentLength(len) = body_kind else {
+            return Ok(None);
+        };
+        let len = usize::try_from(len.get()).map_err(|_| Http1Error::RequestBodyTooLarge)?;
+        if self.buffer.len() < len {
+            return Ok(None);
+        }
+        Ok(Some(self.buffer.split_to(len).freeze()))
+    }
+
+    /// Bound only the next read, not time spent delivering buffered body data.
+    async fn read_body_more(
+        &mut self,
+        timeout_duration: Option<Duration>,
+        read_cap: Option<usize>,
+        closed: Http1Error,
+    ) -> Result<(), H2CornError> {
+        if !self
+            .read_more(timeout_duration, Http1Error::RequestBodyTimedOut, read_cap)
+            .await?
+        {
+            return closed.err();
+        }
+        Ok(())
+    }
+
+    async fn read_more(
+        &mut self,
+        timeout_duration: Option<Duration>,
+        timeout_error: Http1Error,
+        max_bytes: Option<usize>,
+    ) -> Result<bool, H2CornError> {
+        let read = if let Some(max_bytes) = max_bytes {
+            debug_assert!(max_bytes != 0);
+            self.buffer.reserve(max_bytes.min(CHUNK_BUFFER_SIZE));
+            let mut limited = (&mut self.reader).take(max_bytes as u64);
+            with_optional_timeout(timeout_duration, limited.read_buf(&mut self.buffer))
+                .await
+                .map_err(|_| timeout_error.into_error())??
+        } else {
+            self.buffer.reserve(CHUNK_BUFFER_SIZE);
+            with_optional_timeout(timeout_duration, self.reader.read_buf(&mut self.buffer))
+                .await
+                .map_err(|_| timeout_error.into_error())??
+        };
+        Ok(read != 0)
+    }
+}
 
 struct BufferedTerminatorFinder<'a> {
     finder: &'a memmem::Finder<'static>,
@@ -99,9 +190,7 @@ struct HeaderParseState {
     connection: ConnectionHeaderTokens,
     upgrade: UpgradeHeaderFlags,
     chunked: bool,
-    expect_continue: bool,
     http2_settings: Option<PeerSettings>,
-    header_field_count: usize,
     header_meta: RequestHeaderMeta,
     collect_proxy_headers: bool,
 }
@@ -114,8 +203,17 @@ struct HeaderParseState {
 /// through a second parser that knew nothing about `limit_request_fields`.
 #[derive(Clone, Copy)]
 pub(super) struct FieldLimits {
-    pub(super) max_fields: Option<usize>,
-    pub(super) max_field_size: Option<usize>,
+    max_fields: Option<usize>,
+    max_field_size: Option<usize>,
+}
+
+impl FieldLimits {
+    pub(super) fn from_config(config: &ServerConfig) -> Self {
+        Self {
+            max_fields: config.limit_request_fields.map(NonZeroUsize::get),
+            max_field_size: config.http1.limit_request_field_size.map(NonZeroUsize::get),
+        }
+    }
 }
 
 /// Coalesce decoded chunked-body bytes before handing them to Python.
@@ -202,25 +300,15 @@ impl ChunkDeliveryBatch {
     /// backpressure before starting the next network idle timeout.
     async fn refill<R: AsyncRead + Unpin>(
         &mut self,
-        reader: &mut R,
-        buffer: &mut BytesMut,
+        input: &mut RequestReader<R>,
         tx: &mpsc::Sender<StreamInput>,
         body: &mut RequestBodyState,
         timeout_duration: Option<Duration>,
     ) -> Result<(), H2CornError> {
         self.flush(tx, body).await;
-        if !read_more(
-            reader,
-            buffer,
-            timeout_duration,
-            Http1Error::RequestBodyTimedOut,
-            None,
-        )
-        .await?
-        {
-            return Http1Error::ChunkClosed.err();
-        }
-        Ok(())
+        input
+            .read_body_more(timeout_duration, None, Http1Error::ChunkClosed)
+            .await
     }
 }
 
@@ -232,7 +320,7 @@ enum ParsedRequestTarget {
     Origin(BytesStr),
     Absolute(Uri),
     Asterisk,
-    Authority(BytesStr),
+    Authority(ConnectAuthority),
 }
 
 struct RequestLineParts<'a> {
@@ -248,47 +336,24 @@ impl HeaderParseState {
             connection: ConnectionHeaderTokens::default(),
             upgrade: UpgradeHeaderFlags::default(),
             chunked: false,
-            expect_continue: false,
             http2_settings: None,
-            header_field_count: 0,
             header_meta: RequestHeaderMeta::default(),
             collect_proxy_headers,
         }
     }
 
-    fn header_too_large(
-        &mut self,
-        line: &[u8],
-        limit_request_fields: Option<usize>,
-        limit_request_field_size: Option<usize>,
-    ) -> bool {
-        let too_many_header_fields = if let Some(limit) = limit_request_fields {
-            let Some(count) = self.header_field_count.checked_add(1) else {
-                return true;
-            };
-            self.header_field_count = count;
-            self.header_field_count > limit
-        } else {
-            false
-        };
-        too_many_header_fields || limit_request_field_size.is_some_and(|limit| line.len() > limit)
-    }
-
-    fn push_header(&mut self, head: &[u8], line: &[u8]) -> Result<(), H2CornError> {
+    fn push_header(&mut self, head: &[u8], line: &[u8]) -> Result<(), HttpStatusCode> {
         let Some((name, [b':', raw_value @ ..])) =
             memchr(b':', line).and_then(|at| line.split_at_checked(at))
         else {
-            return Http1Error::MalformedHeaderLine.err();
+            return Err(status_code::BAD_REQUEST);
         };
         let value = trim_ows(raw_value);
         let index = self.headers.len();
-        let known_name = self.headers.push(head, name, value).map_err(|()| {
-            if request_header_name_needs_lowercase(name).is_none() {
-                Http1Error::InvalidHeaderName
-            } else {
-                Http1Error::InvalidHeaderValue
-            }
-        })?;
+        let known_name = self
+            .headers
+            .push(head, name, value)
+            .map_err(|()| status_code::BAD_REQUEST)?;
         let Some(known_name) = known_name else {
             return Ok(());
         };
@@ -301,7 +366,7 @@ impl HeaderParseState {
         known_name: KnownRequestHeaderName,
         value: &[u8],
         index: usize,
-    ) -> Result<(), H2CornError> {
+    ) -> Result<(), HttpStatusCode> {
         self.header_meta.observe_known_header_slice(
             known_name,
             value,
@@ -310,11 +375,8 @@ impl HeaderParseState {
         );
         match known_name {
             KnownRequestHeaderName::Host => {
-                if !request_authority_is_valid(value) {
-                    return Http1Error::InvalidRequestTargetForm.err();
-                }
-                if self.host_header_index.is_some() {
-                    return Http1Error::ConflictingAbsoluteFormAuthority.err();
+                if !request_authority_is_valid(value) || self.host_header_index.is_some() {
+                    return Err(status_code::BAD_REQUEST);
                 }
                 self.host_header_index =
                     Some(HeaderIndex::new(index).expect("materialized header index fits isize"));
@@ -336,46 +398,34 @@ impl HeaderParseState {
             },
             KnownRequestHeaderName::ContentLength => {
                 if self.chunked {
-                    return Http1Error::InvalidContentLength.err();
+                    return Err(status_code::BAD_REQUEST);
                 }
-                let parsed =
-                    parse_content_length_header(value).ok_or(Http1Error::InvalidContentLength)?;
-                if self.header_meta.try_set_content_length(parsed).is_err() {
-                    return Http1Error::InvalidContentLength.err();
-                }
+                self.header_meta
+                    .record_content_length(value)
+                    .map_err(|_| status_code::BAD_REQUEST)?;
             },
             KnownRequestHeaderName::TransferEncoding => {
                 // A repeated field line is a second application of chunked,
                 // and Content-Length alongside Transfer-Encoding is RFC 9112
                 // 6.3 rule 3. Both are unframed, so both stay 400.
                 if self.chunked || self.header_meta.content_length().is_some() {
-                    return Http1Error::MalformedHeaderLine.err();
+                    return Err(status_code::BAD_REQUEST);
                 }
                 match classify_transfer_coding(value) {
-                    TransferCoding::Chunked => {
-                        self.chunked = true;
-                        self.header_meta.set_content_length(None);
-                    },
+                    TransferCoding::Chunked => self.chunked = true,
                     TransferCoding::Unsupported => {
-                        return Http1Error::UnsupportedTransferCoding.err();
+                        // RFC 9112 6.1: valid framing, but we do not implement the coding.
+                        return Err(status_code::NOT_IMPLEMENTED);
                     },
                     TransferCoding::Malformed => {
-                        return Http1Error::MalformedHeaderLine.err();
+                        return Err(status_code::BAD_REQUEST);
                     },
                 }
             },
-            KnownRequestHeaderName::Expect => {
-                // RFC 9110 10.1.1 makes Expect a list, and repeated field
-                // lines extend that list. Whole-value equality missed every
-                // list form, and *assigning* let a later `Expect: foo` clear
-                // an earlier `100-continue` -- either way the client waits for
-                // an interim response that never comes, until it times out.
-                self.expect_continue |= header_contains_token(value, b"100-continue");
-            },
             KnownRequestHeaderName::Http2Settings => {
-                let settings = parse_http2_settings(value)?;
+                let settings = parse_http2_settings(value).map_err(|_| status_code::BAD_REQUEST)?;
                 if self.http2_settings.replace(settings).is_some() {
-                    return Http1Error::MalformedHeaderLine.err();
+                    return Err(status_code::BAD_REQUEST);
                 }
             },
             KnownRequestHeaderName::Accept
@@ -385,6 +435,7 @@ impl HeaderParseState {
             | KnownRequestHeaderName::CacheControl
             | KnownRequestHeaderName::ContentType
             | KnownRequestHeaderName::Cookie
+            | KnownRequestHeaderName::Expect
             | KnownRequestHeaderName::Forwarded
             | KnownRequestHeaderName::IfModifiedSince
             | KnownRequestHeaderName::IfNoneMatch
@@ -408,14 +459,24 @@ impl HeaderParseState {
     }
 }
 
-enum HeadParseOutcome<T> {
-    Parsed(T),
+#[derive(Debug)]
+enum HeadReadError {
+    /// End the connection without writing a response.
+    Close(H2CornError),
+    /// Write an empty response with this status before closing.
     Reject(HttpStatusCode),
 }
 
-struct ParsedHead {
-    request: ParsedRequest,
-    expect_continue: bool,
+impl From<H2CornError> for HeadReadError {
+    fn from(error: H2CornError) -> Self {
+        Self::Close(error)
+    }
+}
+
+impl From<HttpStatusCode> for HeadReadError {
+    fn from(status: HttpStatusCode) -> Self {
+        Self::Reject(status)
+    }
 }
 
 struct HeadLineCursor<'a> {
@@ -429,151 +490,133 @@ impl<'a> HeadLineCursor<'a> {
         }
     }
 
-    fn next_line(&mut self) -> HeadParseOutcome<Option<&'a [u8]>> {
+    fn next_line(&mut self) -> Result<Option<&'a [u8]>, HttpStatusCode> {
         let Some(remaining) = self.remaining else {
-            return HeadParseOutcome::Parsed(None);
+            return Ok(None);
         };
         let Some(delimiter_start) = memchr2(b'\r', b'\n', remaining) else {
             self.remaining = None;
-            return HeadParseOutcome::Parsed(Some(remaining));
+            return Ok(Some(remaining));
         };
         let (line, delimiter) = remaining.split_at(delimiter_start);
         let [b'\r', b'\n', rest @ ..] = delimiter else {
-            return HeadParseOutcome::Reject(status_code::BAD_REQUEST);
+            return Err(status_code::BAD_REQUEST);
         };
         self.remaining = Some(rest);
-        HeadParseOutcome::Parsed(Some(line))
+        Ok(Some(line))
     }
 }
 
-async fn read_request_head<R, W>(
-    reader: &mut R,
-    buffer: &mut BytesMut,
-    writer: &mut BufWriter<W>,
-    config: &ServerConfig,
+async fn read_request_head<R>(
+    input: &mut RequestReader<R>,
     timeout_duration: Option<Duration>,
     first_request: bool,
     limit_request_head_size: Option<usize>,
-) -> Result<Option<Bytes>, H2CornError>
+) -> Result<Option<Bytes>, HeadReadError>
 where
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
 {
     let mut header_search =
         BufferedTerminatorFinder::new(&HEADER_TERMINATOR_FINDER, HEADER_TERMINATOR.len());
     let (header_len, total_len) = loop {
-        if let Some(end) = header_search.find(buffer) {
+        if let Some(end) = header_search.find(&input.buffer) {
             let total_len = end
                 .checked_add(HEADER_TERMINATOR.len())
                 .expect("located header terminator fits buffer");
             if limit_request_head_size.is_some_and(|limit| total_len > limit) {
-                write_empty_response(
-                    writer,
-                    config,
-                    status_code::REQUEST_HEADER_FIELDS_TOO_LARGE,
-                    true,
-                )
-                .await?;
-                return Ok(None);
+                return Err(status_code::REQUEST_HEADER_FIELDS_TOO_LARGE.into());
             }
             break (end, total_len);
         }
-        let read_cap = limit_request_head_size.map(|limit| limit.saturating_sub(buffer.len()));
+        let read_cap =
+            limit_request_head_size.map(|limit| limit.saturating_sub(input.buffer.len()));
         if read_cap == Some(0) {
-            write_empty_response(
-                writer,
-                config,
-                status_code::REQUEST_HEADER_FIELDS_TOO_LARGE,
-                true,
-            )
-            .await?;
-            return Ok(None);
+            return Err(status_code::REQUEST_HEADER_FIELDS_TOO_LARGE.into());
         }
-        let timeout_error = if !first_request && buffer.is_empty() {
+        let timeout_error = if !first_request && input.buffer.is_empty() {
             Http1Error::KeepAliveTimedOut
         } else {
             Http1Error::RequestHeadTimedOut
         };
-        if !read_more(reader, buffer, timeout_duration, timeout_error, read_cap).await? {
-            if buffer.is_empty() {
+        if !input
+            .read_more(timeout_duration, timeout_error, read_cap)
+            .await?
+        {
+            if input.buffer.is_empty() {
                 return Ok(None);
             }
-            return Http1Error::RequestHeadClosed.err();
+            return Err(HeadReadError::Close(
+                Http1Error::RequestHeadClosed.into_error(),
+            ));
         }
     };
 
-    let mut head = buffer.split_to(total_len);
+    let mut head = input.buffer.split_to(total_len);
     head.truncate(header_len);
     Ok(Some(head.freeze()))
 }
 
-fn parse_request_line_or_reject(
-    request_line: &[u8],
-    limit_request_line_size: Option<usize>,
-) -> Result<HeadParseOutcome<RequestLineParts<'_>>, H2CornError> {
-    if limit_request_line_size.is_some_and(|limit| request_line.len() > limit) {
-        return Ok(HeadParseOutcome::Reject(status_code::URI_TOO_LONG));
+fn parse_request_line(
+    line: &[u8],
+    max_size: Option<usize>,
+) -> Result<RequestLineParts<'_>, HeadReadError> {
+    if max_size.is_some_and(|limit| line.len() > limit) {
+        return Err(status_code::URI_TOO_LONG.into());
     }
-    let (method, target, version) = parse_request_line(request_line)?;
-    match version {
-        b"HTTP/1.1" => {},
-        // Every other version is refused with 400, including HTTP/1.0. Not
-        // 505: RFC 9110 15.6.6 scopes that status to the *major* version, and
-        // major version 1 is supported. h2corn does not serve HTTP/1.0 -- that
-        // needs close-delimited framing, no chunked, no keep-alive-by-default
-        // and no 100-continue, a second framing regime through the whole
-        // response path -- but saying so with 505 misstated the reason.
-        _ => return Ok(HeadParseOutcome::Reject(status_code::BAD_REQUEST)),
+    let Some((method_bytes, [b' ', after_method @ ..])) =
+        memchr(b' ', line).and_then(|at| line.split_at_checked(at))
+    else {
+        return Err(HeadReadError::Close(
+            Http1Error::InvalidRequestLine.into_error(),
+        ));
+    };
+    let Some((target, [b' ', version @ ..])) =
+        memchr(b' ', after_method).and_then(|at| after_method.split_at_checked(at))
+    else {
+        return Err(HeadReadError::Close(
+            Http1Error::InvalidRequestLine.into_error(),
+        ));
+    };
+    let method = parse_request_method(method_bytes)
+        .map_err(|_| Http1Error::InvalidRequestMethod.into_error())?;
+    // Every other version is refused with 400, including HTTP/1.0. Not
+    // 505: RFC 9110 15.6.6 scopes that status to the *major* version, and
+    // major version 1 is supported. h2corn does not serve HTTP/1.0 -- that
+    // needs close-delimited framing, no chunked, no keep-alive-by-default
+    // and no 100-continue, a second framing regime through the whole
+    // response path -- but saying so with 505 misstated the reason.
+    if version != b"HTTP/1.1" {
+        return Err(status_code::BAD_REQUEST.into());
     }
-    Ok(HeadParseOutcome::Parsed(RequestLineParts {
-        method,
-        target,
-    }))
+    Ok(RequestLineParts { method, target })
 }
 
-fn parse_headers_or_reject(
+fn parse_headers(
     lines: &mut HeadLineCursor<'_>,
     head: &[u8],
-    limit_request_fields: Option<usize>,
-    limit_request_field_size: Option<usize>,
+    limits: FieldLimits,
     collect_proxy_headers: bool,
-) -> HeadParseOutcome<HeaderParseState> {
-    let mut header_state = HeaderParseState::new(collect_proxy_headers);
-    loop {
-        let line = match lines.next_line() {
-            HeadParseOutcome::Parsed(Some(line)) => line,
-            HeadParseOutcome::Parsed(None) => break,
-            HeadParseOutcome::Reject(status) => return HeadParseOutcome::Reject(status),
-        };
+) -> Result<HeaderParseState, HttpStatusCode> {
+    let mut state = HeaderParseState::new(collect_proxy_headers);
+    while let Some(line) = lines.next_line()? {
         if line.is_empty() {
             continue;
         }
-        if header_state.header_too_large(line, limit_request_fields, limit_request_field_size) {
-            return HeadParseOutcome::Reject(status_code::REQUEST_HEADER_FIELDS_TOO_LARGE);
+        // Earlier nonempty lines have each inserted a field. Apply the limits
+        // before interpreting this line, so an over-limit field returns 431
+        // regardless of its name or value.
+        if limits
+            .max_fields
+            .is_some_and(|limit| state.headers.len() >= limit)
+            || limits
+                .max_field_size
+                .is_some_and(|limit| line.len() > limit)
+        {
+            return Err(status_code::REQUEST_HEADER_FIELDS_TOO_LARGE);
         }
-        if let Err(err) = header_state.push_header(head, line) {
-            return HeadParseOutcome::Reject(match err.into_kind() {
-                // RFC 9112 6.1: the message was framed, we just do not
-                // implement the coding. Every other rejection here is a
-                // malformed field line.
-                ErrorKind::Http1(Http1Error::UnsupportedTransferCoding) => {
-                    status_code::NOT_IMPLEMENTED
-                },
-                ErrorKind::Python(_)
-                | ErrorKind::Io(_)
-                | ErrorKind::Join(_)
-                | ErrorKind::Config(_)
-                | ErrorKind::Asgi(_)
-                | ErrorKind::Http1(_)
-                | ErrorKind::HttpResponse(_)
-                | ErrorKind::H2(_)
-                | ErrorKind::Pathsend(_)
-                | ErrorKind::Proxy(_)
-                | ErrorKind::WebSocket(_) => status_code::BAD_REQUEST,
-            });
-        }
+        state.push_header(head, line)?;
     }
-    HeadParseOutcome::Parsed(header_state)
+    Ok(state)
 }
 
 fn parsed_request_from_head(
@@ -583,7 +626,7 @@ fn parsed_request_from_head(
     header_state: HeaderParseState,
     scheme: &'static str,
     request_policies: &RequestPolicies,
-) -> HeadParseOutcome<ParsedHead> {
+) -> Result<ParsedRequest, HttpStatusCode> {
     let scheme = BytesStr::from_static(scheme);
     let HeaderParseState {
         headers,
@@ -593,14 +636,13 @@ fn parsed_request_from_head(
         chunked,
         http2_settings,
         header_meta,
-        expect_continue,
         ..
     } = header_state;
     // Every way a target can fail to parse is the client's, and the framing is
     // intact by the time we get here, so each one is answerable with a status
     // rather than a dropped connection.
     let Some(host_header_index) = host_header_index else {
-        return HeadParseOutcome::Reject(status_code::BAD_REQUEST);
+        return Err(status_code::BAD_REQUEST);
     };
     let headers = headers.finish(head);
     let target_bytes = headers
@@ -610,17 +652,12 @@ fn parsed_request_from_head(
     let Ok(request_target) =
         parse_request_target(&method, target_bytes, &headers, host_header_index)
     else {
-        return HeadParseOutcome::Reject(status_code::BAD_REQUEST);
+        return Err(status_code::BAD_REQUEST);
     };
     let target = match request_target {
         // The authority is the whole target: `CONNECT` asks for a tunnel to it,
         // which the shared planner answers with 501 for both protocols.
-        ParsedRequestTarget::Authority(authority) => {
-            let Ok(authority) = ConnectAuthority::try_from(authority) else {
-                return HeadParseOutcome::Reject(status_code::BAD_REQUEST);
-            };
-            DomainRequestTarget::connect(authority)
-        },
+        ParsedRequestTarget::Authority(authority) => DomainRequestTarget::connect(authority),
         ParsedRequestTarget::Origin(path) => DomainRequestTarget::normal(scheme, path),
         ParsedRequestTarget::Absolute(uri) => DomainRequestTarget::normal(
             scheme,
@@ -652,7 +689,7 @@ fn parsed_request_from_head(
     };
     let route = if upgrade.websocket && connection.upgrade() {
         if body_kind != RequestBodyKind::None {
-            return HeadParseOutcome::Reject(status_code::BAD_REQUEST);
+            return Err(status_code::BAD_REQUEST);
         }
         let bad_request = RequestRoute::Upgrade(UpgradeRequest::WebSocketBadRequest);
         match request.header_meta.websocket() {
@@ -691,165 +728,124 @@ fn parsed_request_from_head(
                 | UpgradeRequest::WebSocketUnsupportedVersion
         )
     ) {
-        Ok(request_policies.default_policy())
+        request_policies.default_policy()
     } else {
-        request_policies.resolve(&request)
-    };
-    let policy = match policy {
-        Ok(policy) => policy,
-        Err(status) => return HeadParseOutcome::Reject(status),
+        request_policies.resolve(&request)?
     };
 
-    HeadParseOutcome::Parsed(ParsedHead {
-        request: ParsedRequest {
-            request,
-            route,
-            persistence: if connection.close() {
-                ConnectionPersistence::Close
-            } else {
-                ConnectionPersistence::KeepAlive
-            },
-            policy,
+    Ok(ParsedRequest {
+        request,
+        route,
+        persistence: if connection.close() {
+            ConnectionPersistence::Close
+        } else {
+            ConnectionPersistence::KeepAlive
         },
-        expect_continue,
+        policy,
     })
 }
 
-pub(super) async fn read_request<R, W>(
-    reader: &mut R,
-    buffer: &mut BytesMut,
-    writer: &mut BufWriter<W>,
+async fn read_parsed_head<R: AsyncRead + Unpin>(
+    input: &mut RequestReader<R>,
     config: &ServerConfig,
     scheme: &'static str,
     timeout_duration: Option<Duration>,
     first_request: bool,
-    collect_proxy_headers: bool,
-) -> Result<Option<ParsedRequest>, H2CornError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
+) -> Result<Option<ParsedRequest>, HeadReadError> {
     let http1 = &config.http1;
-    let limit_request_head_size = http1.limit_request_head_size.map(NonZeroUsize::get);
-    let limit_request_line_size = http1.limit_request_line_size.map(NonZeroUsize::get);
-    let limit_request_fields = config.limit_request_fields.map(NonZeroUsize::get);
-    let limit_request_field_size = http1.limit_request_field_size.map(NonZeroUsize::get);
-
     let Some(head) = read_request_head(
-        reader,
-        buffer,
-        writer,
-        config,
+        input,
         timeout_duration,
         first_request,
-        limit_request_head_size,
+        http1.limit_request_head_size.map(NonZeroUsize::get),
     )
     .await?
     else {
         return Ok(None);
     };
-    let (method, target_range, header_state) = {
-        let mut lines = HeadLineCursor::new(head.as_ref());
-        let mut next_line = || match lines.next_line() {
-            HeadParseOutcome::Parsed(line) => Ok(line),
-            HeadParseOutcome::Reject(status) => Err(status),
-        };
-        let mut first = match next_line() {
-            Ok(line) => line,
-            Err(status) => {
-                write_empty_response(writer, config, status, true).await?;
-                return Ok(None);
-            },
-        };
-        // RFC 9112 2.2: a server SHOULD ignore at least one empty line received
-        // before the request-line. Clients have historically left a stray CRLF
-        // after a request body, and dropping the connection over it is the least
-        // robust thing available.
-        if first == Some(&b""[..]) {
-            first = match next_line() {
-                Ok(line) => line,
-                Err(status) => {
-                    write_empty_response(writer, config, status, true).await?;
-                    return Ok(None);
-                },
-            };
-        }
-        let Some(request_line) = first else {
-            return Http1Error::EmptyRequestHead.err();
-        };
-        let line = match parse_request_line_or_reject(request_line, limit_request_line_size)? {
-            HeadParseOutcome::Parsed(line) => line,
-            HeadParseOutcome::Reject(status) => {
-                write_empty_response(writer, config, status, true).await?;
-                return Ok(None);
-            },
-        };
-        let target_start = line
-            .target
-            .as_ptr()
-            .addr()
-            .checked_sub(head.as_ptr().addr())
-            .expect("request target belongs to head");
-        let target_range = target_start
-            ..target_start
-                .checked_add(line.target.len())
-                .expect("request target end fits head");
-        let method = line.method;
-        let header_state = match parse_headers_or_reject(
-            &mut lines,
-            head.as_ref(),
-            limit_request_fields,
-            limit_request_field_size,
-            collect_proxy_headers,
-        ) {
-            HeadParseOutcome::Parsed(header_state) => header_state,
-            HeadParseOutcome::Reject(status) => {
-                write_empty_response(writer, config, status, true).await?;
-                return Ok(None);
-            },
-        };
-        (method, target_range, header_state)
-    };
 
-    let parsed = match parsed_request_from_head(
+    let mut lines = HeadLineCursor::new(head.as_ref());
+    let mut first = lines.next_line()?;
+    // RFC 9112 2.2: a server SHOULD ignore at least one empty line received
+    // before the request-line. Clients have historically left a stray CRLF
+    // after a request body, and dropping the connection over it is the least
+    // robust thing available.
+    if first == Some(&b""[..]) {
+        first = lines.next_line()?;
+    }
+    let request_line = first.ok_or_else(|| Http1Error::EmptyRequestHead.into_error())?;
+    let RequestLineParts { method, target } = parse_request_line(
+        request_line,
+        http1.limit_request_line_size.map(NonZeroUsize::get),
+    )?;
+    let target_range = head
+        .subslice_range(target)
+        .expect("request target belongs to head");
+    let header_state = parse_headers(
+        &mut lines,
+        head.as_ref(),
+        FieldLimits::from_config(config),
+        config.proxy.trust_headers,
+    )?;
+    let parsed = parsed_request_from_head(
         head,
         method,
         target_range,
         header_state,
         scheme,
         &config.request_policies,
-    ) {
-        HeadParseOutcome::Parsed(parsed) => parsed,
-        HeadParseOutcome::Reject(status) => {
-            write_empty_response(writer, config, status, true).await?;
-            return Ok(None);
-        },
-    };
-    // Only invite a body the server is actually willing to read. A request
-    // already destined for 413 or 501 used to be told "100 Continue" first,
-    // so the client uploaded a body purely to have it refused.
-    if parsed.expect_continue
-        && parsed
-            .request
-            .route
-            .body_kind()
-            .is_some_and(|body| body != RequestBodyKind::None)
-        && reject_before_launch(
-            &parsed.request.request,
-            parsed.request.policy.limit_request_body_size,
-        )
-        .is_ok()
-    {
-        writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
-        writer.flush().await?;
-    }
-
-    Ok(Some(parsed.request))
+    )?;
+    Ok(Some(parsed))
 }
 
-pub(super) async fn read_fixed_body<R>(
-    reader: &mut R,
-    buffer: &mut BytesMut,
+pub(super) async fn read_request<R, W>(
+    input: &mut RequestReader<R>,
+    writer: &mut BufWriter<W>,
+    config: &ServerConfig,
+    scheme: &'static str,
+    timeout_duration: Option<Duration>,
+    first_request: bool,
+) -> Result<Option<ParsedRequest>, H2CornError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    match read_parsed_head(input, config, scheme, timeout_duration, first_request).await {
+        Ok(parsed) => Ok(parsed),
+        Err(HeadReadError::Close(error)) => Err(error),
+        Err(HeadReadError::Reject(status)) => {
+            write_empty_response(writer, &config.response_headers, status, true).await?;
+            Ok(None)
+        },
+    }
+}
+
+/// Deliver a streamed body through its framing boundary, then queue end-of-stream.
+pub(super) async fn read_body<R>(
+    input: &mut RequestReader<R>,
+    kind: StreamedBodyKind,
+    tx: &mpsc::Sender<StreamInput>,
+    mut body: RequestBodyState,
+    timeout_duration: Option<Duration>,
+    limits: FieldLimits,
+) -> Result<(), H2CornError>
+where
+    R: AsyncRead + Unpin,
+{
+    match kind {
+        StreamedBodyKind::ContentLength(len) => {
+            read_fixed_body(input, len.get(), tx, &mut body, timeout_duration).await?;
+        },
+        StreamedBodyKind::Chunked => {
+            read_chunked_body(input, tx, &mut body, timeout_duration, limits).await?;
+        },
+    }
+    send_best_effort(tx, StreamInput::EndStream).await;
+    Ok(())
+}
+
+async fn read_fixed_body<R>(
+    input: &mut RequestReader<R>,
     len: u64,
     tx: &mpsc::Sender<StreamInput>,
     body: &mut RequestBodyState,
@@ -861,20 +857,13 @@ where
     let mut remaining = usize::try_from(len).map_err(|_| Http1Error::RequestBodyTooLarge)?;
 
     while remaining > 0 {
-        if buffer.is_empty()
-            && !read_more(
-                reader,
-                buffer,
-                timeout_duration,
-                Http1Error::RequestBodyTimedOut,
-                None,
-            )
-            .await?
-        {
-            return Http1Error::RequestBodyClosed.err();
+        if input.buffer.is_empty() {
+            input
+                .read_body_more(timeout_duration, None, Http1Error::RequestBodyClosed)
+                .await?;
         }
-        let chunk_len = usize::min(buffer.len(), remaining);
-        consume_body_bytes(buffer, chunk_len, tx, body).await?;
+        let chunk_len = usize::min(input.buffer.len(), remaining);
+        consume_body_bytes(&mut input.buffer, chunk_len, tx, body).await?;
         remaining = remaining
             .checked_sub(chunk_len)
             .expect("consumed bytes fit remaining fixed body");
@@ -883,9 +872,8 @@ where
     Ok(())
 }
 
-pub(super) async fn read_chunked_body<R>(
-    reader: &mut R,
-    buffer: &mut BytesMut,
+async fn read_chunked_body<R>(
+    input: &mut RequestReader<R>,
     tx: &mpsc::Sender<StreamInput>,
     body: &mut RequestBodyState,
     timeout_duration: Option<Duration>,
@@ -896,11 +884,10 @@ where
 {
     let mut batch = ChunkDeliveryBatch::new();
     loop {
-        let size =
-            read_chunk_size_line(reader, buffer, timeout_duration, &mut batch, tx, body).await?;
+        let size = read_chunk_size_line(input, timeout_duration, &mut batch, tx, body).await?;
         if size == 0 {
             batch.flush(tx, body).await;
-            drain_chunked_trailers(reader, buffer, timeout_duration, limits).await?;
+            drain_chunked_trailers(input, timeout_duration, limits).await?;
             return match body.finish() {
                 RequestBodyFinish::Complete => Ok(()),
                 RequestBodyFinish::ContentLengthMismatch => Http1Error::RequestBodyClosed.err(),
@@ -920,28 +907,24 @@ where
 
         let mut remaining = size;
         while remaining > 0 {
-            if buffer.is_empty() {
-                batch
-                    .refill(reader, buffer, tx, body, timeout_duration)
-                    .await?;
+            if input.buffer.is_empty() {
+                batch.refill(input, tx, body, timeout_duration).await?;
             }
-            let chunk_len = buffer.len().min(remaining);
-            batch.push(buffer, chunk_len, tx, body).await?;
+            let chunk_len = input.buffer.len().min(remaining);
+            batch.push(&mut input.buffer, chunk_len, tx, body).await?;
             remaining = remaining
                 .checked_sub(chunk_len)
                 .expect("consumed bytes fit remaining chunk");
         }
 
-        while buffer.len() < LINE_TERMINATOR.len() {
-            batch
-                .refill(reader, buffer, tx, body, timeout_duration)
-                .await?;
+        while input.buffer.len() < LINE_TERMINATOR.len() {
+            batch.refill(input, tx, body, timeout_duration).await?;
         }
-        if buffer.first_chunk::<2>() != Some(LINE_TERMINATOR) {
+        if input.buffer.first_chunk::<2>() != Some(LINE_TERMINATOR) {
             batch.flush(tx, body).await;
             return Http1Error::ChunkMissingCrlf.err();
         }
-        buffer.advance(LINE_TERMINATOR.len());
+        input.buffer.advance(LINE_TERMINATOR.len());
     }
 }
 
@@ -968,8 +951,7 @@ async fn consume_body_bytes(
 }
 
 async fn read_chunk_size_line<R>(
-    reader: &mut R,
-    buffer: &mut BytesMut,
+    input: &mut RequestReader<R>,
     timeout_duration: Option<Duration>,
     batch: &mut ChunkDeliveryBatch,
     tx: &mpsc::Sender<StreamInput>,
@@ -981,29 +963,25 @@ where
     let mut line_search =
         BufferedTerminatorFinder::new(&LINE_TERMINATOR_FINDER, LINE_TERMINATOR.len());
     loop {
-        if let Some(end) = line_search.find(buffer) {
-            let size = consume_chunk_size_line(buffer, end);
+        if let Some(end) = line_search.find(&input.buffer) {
+            let size = consume_chunk_size_line(&mut input.buffer, end);
             if size.is_err() {
                 batch.flush(tx, body).await;
             }
             return size;
         }
         batch.flush(tx, body).await;
-        let read_cap = MAX_CHUNK_SIZE_LINE_WIRE_BYTES.saturating_sub(buffer.len());
+        let read_cap = MAX_CHUNK_SIZE_LINE_WIRE_BYTES.saturating_sub(input.buffer.len());
         if read_cap == 0 {
             return Http1Error::InvalidChunkSize.err();
         }
-        if !read_more(
-            reader,
-            buffer,
-            timeout_duration,
-            Http1Error::RequestBodyTimedOut,
-            Some(read_cap),
-        )
-        .await?
-        {
-            return Http1Error::ChunkedBodyClosed.err();
-        }
+        input
+            .read_body_more(
+                timeout_duration,
+                Some(read_cap),
+                Http1Error::ChunkedBodyClosed,
+            )
+            .await?;
     }
 }
 
@@ -1048,8 +1026,7 @@ fn validate_trailer_line(line: &[u8], limits: FieldLimits) -> Result<(), H2CornE
 }
 
 async fn drain_chunked_trailers<R>(
-    reader: &mut R,
-    buffer: &mut BytesMut,
+    input: &mut RequestReader<R>,
     timeout_duration: Option<Duration>,
     limits: FieldLimits,
 ) -> Result<(), H2CornError>
@@ -1061,24 +1038,20 @@ where
         BufferedTerminatorFinder::new(&LINE_TERMINATOR_FINDER, LINE_TERMINATOR.len());
     let mut byte_budget = MAX_TRAILER_SECTION_BYTES;
     loop {
-        let Some(end) = line_search.find(buffer) else {
+        let Some(end) = line_search.find(&input.buffer) else {
             let Some(read_cap) = byte_budget
-                .checked_sub(buffer.len())
+                .checked_sub(input.buffer.len())
                 .filter(|&bytes| bytes != 0)
             else {
                 return Http1Error::MalformedHeaderLine.err();
             };
-            if !read_more(
-                reader,
-                buffer,
-                timeout_duration,
-                Http1Error::RequestBodyTimedOut,
-                Some(read_cap),
-            )
-            .await?
-            {
-                return Http1Error::ChunkedTrailersClosed.err();
-            }
+            input
+                .read_body_more(
+                    timeout_duration,
+                    Some(read_cap),
+                    Http1Error::ChunkedTrailersClosed,
+                )
+                .await?;
             continue;
         };
         let line_len = end
@@ -1088,7 +1061,7 @@ where
             .checked_sub(line_len)
             .ok_or(Http1Error::MalformedHeaderLine)?;
         if end == 0 {
-            buffer.advance(line_len);
+            input.buffer.advance(line_len);
             return Ok(());
         }
         if let Some(remaining) = &mut field_budget {
@@ -1096,29 +1069,13 @@ where
                 .checked_sub(1)
                 .ok_or(Http1Error::TooManyTrailerFields)?;
         }
-        let Some(line) = buffer.get(..end) else {
+        let Some(line) = input.buffer.get(..end) else {
             return Http1Error::MalformedHeaderLine.err();
         };
         validate_trailer_line(line, limits)?;
-        buffer.advance(line_len);
+        input.buffer.advance(line_len);
         line_search.reset();
     }
-}
-
-fn parse_request_line(line: &[u8]) -> Result<(Method, &[u8], &[u8]), H2CornError> {
-    let Some((method_bytes, [b' ', after_method @ ..])) =
-        memchr(b' ', line).and_then(|at| line.split_at_checked(at))
-    else {
-        return Http1Error::InvalidRequestLine.err();
-    };
-    let Some((target, [b' ', version @ ..])) =
-        memchr(b' ', after_method).and_then(|at| after_method.split_at_checked(at))
-    else {
-        return Http1Error::InvalidRequestLine.err();
-    };
-    let method =
-        parse_request_method(method_bytes).map_err(|_| Http1Error::InvalidRequestMethod)?;
-    Ok((method, target, version))
 }
 
 fn parse_request_target(
@@ -1134,7 +1091,8 @@ fn parse_request_target(
         // Authority-form is the host and port of the tunnel destination and
         // nothing else (RFC 9112 §3.2.3), which also makes the authority the
         // whole target — so it borrows the head rather than being rebuilt.
-        let Some(authority) = BytesStr::from_valid_authority(headers.head().slice_ref(target))
+        let Some(authority) = ParsedAuthority::parse(headers.head().slice_ref(target))
+            .and_then(ParsedAuthority::into_connect)
         else {
             return Http1Error::InvalidRequestTargetForm.err();
         };
@@ -1178,12 +1136,11 @@ fn parse_request_target(
     {
         return Http1Error::InvalidAbsoluteFormTarget.err();
     }
-    if let Some(authority) = uri.authority()
-        && !headers
-            .get(host_header_index.as_inner())
-            .expect("recorded host index must exist")
-            .value()
-            .eq_ignore_ascii_case(authority.as_str().as_bytes())
+    if !headers
+        .get(host_header_index.as_inner())
+        .expect("recorded host index must exist")
+        .value()
+        .eq_ignore_ascii_case(authority.as_str().as_bytes())
     {
         return Http1Error::ConflictingAbsoluteFormAuthority.err();
     }
@@ -1222,32 +1179,6 @@ fn parse_http2_settings(value: &[u8]) -> Result<PeerSettings, H2CornError> {
         return Http1Error::InvalidHttp2SettingsPayloadLength.err();
     }
     parse_settings_payload(decoded.as_ref())
-}
-
-async fn read_more<R>(
-    reader: &mut R,
-    buffer: &mut BytesMut,
-    timeout_duration: Option<Duration>,
-    timeout_error: Http1Error,
-    max_bytes: Option<usize>,
-) -> Result<bool, H2CornError>
-where
-    R: AsyncRead + Unpin,
-{
-    let read = if let Some(max_bytes) = max_bytes {
-        debug_assert!(max_bytes != 0);
-        buffer.reserve(max_bytes.min(CHUNK_BUFFER_SIZE));
-        let mut limited = reader.take(max_bytes as u64);
-        crate::async_util::with_optional_timeout(timeout_duration, limited.read_buf(buffer))
-            .await
-            .map_err(|_| timeout_error.into_error())??
-    } else {
-        buffer.reserve(CHUNK_BUFFER_SIZE);
-        crate::async_util::with_optional_timeout(timeout_duration, reader.read_buf(buffer))
-            .await
-            .map_err(|_| timeout_error.into_error())??
-    };
-    Ok(read != 0)
 }
 
 #[cfg(test)]
