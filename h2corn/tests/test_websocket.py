@@ -4490,17 +4490,16 @@ async def test_h2_websocket_backpressure_preserves_sibling_progress(
 
     progress = asyncio.Event()
     released = asyncio.Event()
-    websocket_send = None
+    websocket_send = asyncio.get_running_loop().create_future()
 
     async def app(scope, receive, send):
-        nonlocal websocket_send
         if scope['type'] == 'http':
             await send({'type': 'http.response.start', 'status': 200, 'headers': []})
             await send({'type': 'http.response.body', 'body': b'ok'})
             return
         await receive()
         await send({'type': 'websocket.accept'})
-        websocket_send = send
+        websocket_send.set_result(send)
         try:
             for index in range(512):
                 await send({'type': 'websocket.send', 'bytes': chunk(index)})
@@ -4548,8 +4547,8 @@ async def test_h2_websocket_backpressure_preserves_sibling_progress(
             if resume:
                 # The stream still has no credit. Cancel a second waiter
                 # behind the blocked payload; it must never reach the wire.
-                assert websocket_send is not None
-                marker = websocket_send({'type': 'websocket.send', 'bytes': b'cancel'})
+                send = websocket_send.result()
+                marker = send({'type': 'websocket.send', 'bytes': b'cancel'})
                 assert marker.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await marker
