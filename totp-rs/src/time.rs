@@ -22,19 +22,19 @@ fn time_seconds_or_default(time: Option<TimeInput>) -> Result<i64, TotpError> {
             Ok(value.floor() as i64)
         },
         None => {
-        let seconds = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(duration) => i128::from(duration.as_secs()),
-            Err(error) => {
-                let duration = error.duration();
-                i128::from(duration.as_secs())
-                    .checked_neg()
-                    .and_then(|seconds| {
-                        seconds.checked_sub(i128::from(duration.subsec_nanos() != 0))
-                    })
-                    .expect("negative u64 seconds and a fractional-second adjustment fit i128")
-            },
-        };
-        i64::try_from(seconds).map_err(|_| TotpError::TimeSecondsOutOfRange)
+            let seconds = match SystemTime::now().duration_since(UNIX_EPOCH) {
+                Ok(duration) => i128::from(duration.as_secs()),
+                Err(error) => {
+                    let duration = error.duration();
+                    i128::from(duration.as_secs())
+                        .checked_neg()
+                        .and_then(|seconds| {
+                            seconds.checked_sub(i128::from(duration.subsec_nanos() != 0))
+                        })
+                        .expect("negative u64 seconds and a fractional-second adjustment fit i128")
+                },
+            };
+            i64::try_from(seconds).map_err(|_| TotpError::TimeSecondsOutOfRange)
         },
     }
 }

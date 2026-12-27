@@ -190,7 +190,11 @@ fn accumulate_dc_f64(rgb: &[u8], pixels: usize) -> [f32; 3] {
         sum[2] += f64::from(srgb::srgb_u8_to_linear(b));
     }
     let inv = 1.0_f64 / pixels as f64;
-    [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
+    [
+        (sum[0] * inv) as f32,
+        (sum[1] * inv) as f32,
+        (sum[2] * inv) as f32,
+    ]
 }
 
 fn accumulate_factors(
@@ -203,33 +207,30 @@ fn accumulate_factors(
     blocks: usize,
 ) -> [f64; 3] {
     match blocks {
-        1 =>
-            accumulate_factors_with_blocks::<1>(
-                factors,
-                rgb,
-                width,
-                height,
-                x_components,
-                y_components,
-            ),
-        2 =>
-            accumulate_factors_with_blocks::<2>(
-                factors,
-                rgb,
-                width,
-                height,
-                x_components,
-                y_components,
-            ),
-        3 =>
-            accumulate_factors_with_blocks::<3>(
-                factors,
-                rgb,
-                width,
-                height,
-                x_components,
-                y_components,
-            ),
+        1 => accumulate_factors_with_blocks::<1>(
+            factors,
+            rgb,
+            width,
+            height,
+            x_components,
+            y_components,
+        ),
+        2 => accumulate_factors_with_blocks::<2>(
+            factors,
+            rgb,
+            width,
+            height,
+            x_components,
+            y_components,
+        ),
+        3 => accumulate_factors_with_blocks::<3>(
+            factors,
+            rgb,
+            width,
+            height,
+            x_components,
+            y_components,
+        ),
         _ => unreachable!("component counts are validated before encoding"),
     }
 }
@@ -362,7 +363,7 @@ fn encode_factors(factors: &Factors, mut out: &mut [Char]) {
         .expect("admitted component grid fits usize");
     let maximum_value = max_ac_value(factors);
     let (quantised_max_value, maximum_value) = if num_components > 1 {
-        let quantised = ((maximum_value * 166.0 - 0.5).floor() as i32).clamp(0, 82) as u32;
+        let quantised = ((maximum_value * 166.0 - 0.5) as i32).clamp(0, 82) as u32;
         (quantised, (quantised as f32 + 1.0) / 166.0)
     } else {
         (0, 1.0)
@@ -389,20 +390,13 @@ fn encode_factors(factors: &Factors, mut out: &mut [Char]) {
         | u32::from(srgb::linear_to_srgb_u8(dc_b));
     out = base83::write_base83::<4>(out, dc_value);
 
+    let quantize = |value| {
+        let digit = sign_pow_05(value / maximum_value) * 9.0 + 9.5;
+        (digit as i32).clamp(0, 18) as u32
+    };
     for [red, green, blue] in factors.ac_blocks() {
         for ((&r, &g), &b) in red.iter().zip(green).zip(blue) {
-            let r = r / maximum_value;
-            let g = g / maximum_value;
-            let b = b / maximum_value;
-
-            let quant_r = (sign_pow_05(r) * 9.0 + 9.5).floor() as i32;
-            let quant_g = (sign_pow_05(g) * 9.0 + 9.5).floor() as i32;
-            let quant_b = (sign_pow_05(b) * 9.0 + 9.5).floor() as i32;
-
-            let quant_r = quant_r.clamp(0, 18) as u32;
-            let quant_g = quant_g.clamp(0, 18) as u32;
-            let quant_b = quant_b.clamp(0, 18) as u32;
-
+            let [quant_r, quant_g, quant_b] = [r, g, b].map(quantize);
             let ac_value = quant_r
                 .checked_mul(19)
                 .and_then(|value| value.checked_add(quant_g))

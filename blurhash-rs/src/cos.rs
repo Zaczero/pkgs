@@ -96,7 +96,11 @@ fn cached<T>(
 }
 
 pub(crate) fn cos_axis_cached(len: usize, components: usize) -> SharedAxis<f32> {
-    COS_AXIS_CACHE.with(|cache| cached(cache, (len, components), || precompute_cos_axis(len, components)))
+    COS_AXIS_CACHE.with(|cache| {
+        cached(cache, (len, components), || {
+            precompute_cos_axis(len, components)
+        })
+    })
 }
 
 pub(crate) fn cos_axis_simd_cached(len: usize, components: usize) -> SharedAxis<V4> {

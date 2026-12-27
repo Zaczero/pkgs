@@ -1,4 +1,3 @@
-#![deny(unsafe_code)]
 #![feature(temporary_niche_types)]
 
 mod cache;

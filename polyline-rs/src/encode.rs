@@ -6,7 +6,7 @@ use crate::constants::{ASCII_OFFSET, CHUNK_BITS, CHUNK_MASK, CONTINUATION_BIT, P
 use crate::errors::{Coordinate, PolylineError};
 use crate::zigzag::zigzag_encode;
 
-const ZERO_CHAR: Char = Char::from_u8(ASCII_OFFSET).expect("polyline ASCII offset is valid ASCII");
+const MAX_INITIAL_BYTES: usize = 1 << 16;
 
 /// Admits the protocol's ASCII offset without a dependent alphabet-table load.
 #[inline]
@@ -21,23 +21,12 @@ const fn encode_chunk(chunk: u8) -> Char {
 
 fn encode_value(out: &mut Vec<Char>, delta: i32) {
     let mut value = zigzag_encode(delta);
-    let mut buf = [ZERO_CHAR; 7];
-    let mut len = 0_usize;
     while value >= u32::from(CONTINUATION_BIT) {
         let chunk = ((value as u8) & CHUNK_MASK) | CONTINUATION_BIT;
-        *buf.get_mut(len)
-            .expect("32-bit zigzag value fits in 7 five-bit chunks") = encode_chunk(chunk);
-        len = len
-            .checked_add(1)
-            .expect("encoded chunk count fits within 7");
+        out.push(encode_chunk(chunk));
         value >>= CHUNK_BITS;
     }
-    *buf.get_mut(len)
-        .expect("32-bit zigzag value fits in 7 five-bit chunks") = encode_chunk(value as u8);
-    len = len
-        .checked_add(1)
-        .expect("encoded chunk count fits within 7");
-    out.extend_from_slice(buf.get(..len).expect("encoded chunk count is at most 7"));
+    out.push(encode_chunk(value as u8));
 }
 
 fn encode_coordinate(
@@ -71,7 +60,10 @@ pub(crate) struct Encoder {
 }
 
 impl Encoder {
-    pub(crate) fn new(scale: &PrecisionScale, capacity: usize) -> Self {
+    pub(crate) fn new(scale: &PrecisionScale, point_hint: usize) -> Self {
+        // A provider can report many more points than it yields. Only grow beyond
+        // the initial estimate as we emit chunks.
+        let capacity = point_hint.saturating_mul(12).min(MAX_INITIAL_BYTES);
         Self {
             out: Vec::with_capacity(capacity),
             scale: scale.scale,

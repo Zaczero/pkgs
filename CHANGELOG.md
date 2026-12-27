@@ -9,6 +9,11 @@
 
 ## blurhash-rs
 
+### blurhash-rs 3.0.4
+
+- `decode()` and `decode_rgb()` are faster for common 4×3 BlurHashes at the default `punch=1`.
+- Fixed source installations failing when GitHub was inaccessible because of an unused Rust dependency.
+
 ### blurhash-rs 3.0.3
 
 - Decoding rejects reserved size flags and out-of-range base colors. Pickling a decode error preserves the original BlurHash.
@@ -546,6 +551,10 @@
 
 ## lrucache-rs
 
+### lrucache-rs 2.0.5
+
+- Fixed source installations failing when GitHub was inaccessible because of an unused Rust dependency.
+
 ### lrucache-rs 2.0.4
 
 - Membership checks on `cache.items()` return `False` for inputs that are not two-element tuples, including two-element lists.
@@ -604,6 +613,10 @@
 
 ## osm-shortlink
 
+### osm-shortlink 3.0.4
+
+- Fixed source installations failing when GitHub was inaccessible because of an unused Rust dependency.
+
 ### osm-shortlink 3.0.3
 
 - Type checkers now accept `zoom` values that implement `__index__` in `encode()`.
@@ -652,6 +665,11 @@
 - Initial release: encode longitude, latitude, and zoom as OpenStreetMap shortlink codes and decode codes back into map locations.
 
 ## polyline-rs
+
+### polyline-rs 3.0.3
+
+- `encode()` no longer panics when an iterable reports a huge length but yields only a few coordinates.
+- Fixed source installations failing when GitHub was inaccessible because of an unused Rust dependency.
 
 ### polyline-rs 3.0.2
 
@@ -843,6 +861,10 @@
 
 ## totp-rs
 
+### totp-rs 3.0.3
+
+- Fixed source installations failing when GitHub was inaccessible because of an unused Rust dependency.
+
 ### totp-rs 3.0.2
 
 - `counter()`, `generate()` and `verify()` preserve exact integer timestamps even above 2⁵³ seconds.
@@ -870,6 +892,10 @@
 - Generate and verify RFC 6238 one-time passwords with SHA-1, SHA-256, or SHA-512 and raw-byte or Base32 secrets. Verification can allow clock drift across adjacent time steps.
 
 ## zid
+
+### zid 3.0.3
+
+- Fixed source installations failing when GitHub was inaccessible because of an unused Rust dependency.
 
 ### zid 3.0.2
 

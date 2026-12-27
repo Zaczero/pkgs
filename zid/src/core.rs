@@ -59,7 +59,7 @@ fn time() -> u64 {
     let Ok(duration) = SystemTime::now().duration_since(UNIX_EPOCH) else {
         return 0;
     };
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+    duration.as_millis().saturating_cast::<u64>()
 }
 
 const fn make_zid(time: u64, sequence: u16) -> u64 {

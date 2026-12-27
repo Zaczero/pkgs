@@ -1,4 +1,4 @@
-#![deny(unsafe_code)]
+#![feature(integer_casts)]
 #![feature(likely_unlikely)]
 #![feature(random)]
 
@@ -163,7 +163,11 @@ mod tests {
                 PyErr::from(ZidError::TimestampExhausted).is_instance_of::<PyOverflowError>(py)
             );
             let too_many = 0x0001_0001_i64.into_pyobject(py).unwrap().into_any();
-            assert!(parse_count(&too_many).unwrap_err().is_instance_of::<PyValueError>(py));
+            assert!(
+                parse_count(&too_many)
+                    .unwrap_err()
+                    .is_instance_of::<PyValueError>(py)
+            );
             let bad_provider = py
                 .eval(
                     c"type('BadIdx', (), {'__index__': lambda self: (_ for _ in ()).throw(OverflowError('provider'))})()",
@@ -171,7 +175,11 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            assert!(parse_count(&bad_provider).unwrap_err().is_instance_of::<PyOverflowError>(py));
+            assert!(
+                parse_count(&bad_provider)
+                    .unwrap_err()
+                    .is_instance_of::<PyOverflowError>(py)
+            );
         });
     }
 }

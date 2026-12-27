@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "blurhash_rs"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "pyo3",
  "thiserror",
@@ -1576,7 +1576,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lrucache_rs"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "hashbrown 0.17.2",
  "parking_lot 0.13.0",
@@ -1807,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "osm_shortlink"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "pyo3",
  "thiserror",
@@ -1934,7 +1934,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "polyline_rs"
-version = "3.0.2"
+version = "3.0.3"
 dependencies = [
  "pyo3",
  "pyo3-extra",
@@ -2871,7 +2871,7 @@ dependencies = [
 
 [[package]]
 name = "totp_rs"
-version = "3.0.2"
+version = "3.0.3"
 dependencies = [
  "hmac",
  "pyo3",
@@ -3271,7 +3271,7 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zid"
-version = "3.0.2"
+version = "3.0.3"
 dependencies = [
  "pyo3",
  "rstest",

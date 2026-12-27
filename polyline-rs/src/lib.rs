@@ -1,4 +1,3 @@
-#![deny(unsafe_code)]
 #![feature(ascii_char)]
 
 mod constants;
@@ -61,17 +60,14 @@ fn encode_with<const LATLON: bool>(
     let scale =
         precision_scale(precision).ok_or(PolylineError::PrecisionOutOfRange { precision })?;
     if let Ok(tuple) = coordinates.cast_exact::<PyTuple>() {
-        let mut encoder = Encoder::new(&scale, tuple.len().checked_mul(12).unwrap_or(0));
+        let mut encoder = Encoder::new(&scale, tuple.len());
         for (index, coord) in tuple.iter_borrowed().enumerate() {
             encoder.push::<LATLON>(extract_coord_pair(&coord, index)?, index)?;
         }
         return Ok(encoder.finish());
     }
-    let iter = coordinates.try_iter()?;
-    let capacity = pyo3_extra::iter::optional_len(coordinates)?
-        .and_then(|n| n.checked_mul(12))
-        .unwrap_or(0);
-    let mut encoder = Encoder::new(&scale, capacity);
+    let (iter, len) = pyo3_extra::iter::iter_with_len(coordinates)?;
+    let mut encoder = Encoder::new(&scale, len.unwrap_or(0));
     for (index, coord) in iter.enumerate() {
         encoder.push::<LATLON>(extract_coord_pair(&coord?, index)?, index)?;
     }

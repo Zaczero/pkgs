@@ -1,4 +1,5 @@
 import gc
+import sys
 import weakref
 from math import ulp
 from typing import Any, Literal
@@ -83,6 +84,20 @@ def test_invalid_order_and_kwonly_options():
         encode([], 5)  # pyright: ignore[reportCallIssue]
     with pytest.raises(TypeError):
         decode('', 5)  # pyright: ignore[reportCallIssue]
+
+
+@pytest.mark.parametrize('order', ['latlon', 'lonlat'])
+def test_encode_uses_yielded_rows_when_length_overstates_capacity(order: Order):
+    class Coordinates:
+        def __iter__(self):
+            return iter([(1.0, -1.0), (1.0, 0.0)])
+
+        def __len__(self):
+            # The estimated byte count fits usize but exceeds isize::MAX.
+            return sys.maxsize // 12 + 1
+
+    expected = 'A@?A' if order == 'latlon' else '@AA?'
+    assert encode(Coordinates(), precision=0, order=order) == expected
 
 
 @pytest.mark.parametrize('order', ['latlon', 'lonlat'])

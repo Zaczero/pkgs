@@ -403,9 +403,8 @@ def test_large_integer_time_is_exact_above_float64_precision() -> None:
     assert counter(base, step_seconds=1, t0=base) == 0
     assert counter(base + 1, step_seconds=1, t0=base) == 1
     assert counter(base + 2, step_seconds=1, t0=base) == 2
-    assert (
-        generate(SECRET_SHA1, time=base + 1, step_seconds=1, t0=base)
-        == generate(SECRET_SHA1, counter=1)
+    assert generate(SECRET_SHA1, time=base + 1, step_seconds=1, t0=base) == generate(
+        SECRET_SHA1, counter=1
     )
     assert verify(
         SECRET_SHA1,

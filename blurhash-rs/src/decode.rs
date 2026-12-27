@@ -373,6 +373,39 @@ fn render_pixels_with_blocks<const BLOCKS: usize, const SCALE_AC: bool>(
         let (pixels, []) = out_row.as_chunks_mut::<3>() else {
             unreachable!("output rows are validated to contain whole pixels")
         };
+        let (cos_x_pixels, pixels) = if BLOCKS == 1 && !SCALE_AC {
+            let (basis_quads, basis_tail) = cos_x_pixels.as_chunks::<LANES>();
+            let (pixel_quads, pixel_tail) = pixels.as_chunks_mut::<LANES>();
+            for (basis, out) in basis_quads.iter().zip(pixel_quads) {
+                let [a, b, c, d] = basis
+                    .each_ref()
+                    .map(|pixel| *pixel.first().expect("the cosine basis includes one block"));
+                // Transpose from one pixel per vector to one component per vector.
+                let (ac_lo, ac_hi) = a.interleave(c);
+                let (bd_lo, bd_hi) = b.interleave(d);
+                let (_, x1) = ac_lo.interleave(bd_lo);
+                let (x2, x3) = ac_hi.interleave(bd_hi);
+                let [r, g, b] = row.map(|[channel, ..]| {
+                    let [c0, c1, c2, c3] = channel.to_array().map(V4::splat);
+                    // The first basis column is cos(0) = 1. Keep component order;
+                    // dropping the initial +0 can only change a zero's sign.
+                    #[expect(
+                        clippy::arithmetic_side_effects,
+                        reason = "this reduces one cosine block in component order"
+                    )]
+                    let values = c0 + x1 * c1 + x2 * c2 + x3 * c3;
+                    srgb::linear_to_srgb_quad(values)
+                });
+                for (pixel, (r, (g, b))) in
+                    out.iter_mut().zip(r.into_iter().zip(g.into_iter().zip(b)))
+                {
+                    *pixel = [r, g, b].map(MaybeUninit::new);
+                }
+            }
+            (basis_tail, pixel_tail)
+        } else {
+            (cos_x_pixels, pixels)
+        };
         for (cos_x_pixel, pixel) in cos_x_pixels.iter().zip(pixels) {
             let mut acc_r = zero;
             let mut acc_g = zero;
@@ -404,13 +437,13 @@ fn render_pixels_with_blocks<const BLOCKS: usize, const SCALE_AC: bool>(
                 g = scale(g, dc_g);
                 b = scale(b, dc_b);
             }
-            *pixel = [
-                MaybeUninit::new(srgb::linear_to_srgb_u8(r)),
-                MaybeUninit::new(srgb::linear_to_srgb_u8(g)),
-                MaybeUninit::new(srgb::linear_to_srgb_u8(b)),
-            ];
+            *pixel = to_srgb_pixel([r, g, b]);
         }
     }
+}
+
+fn to_srgb_pixel(rgb: [f32; 3]) -> [MaybeUninit<u8>; 3] {
+    rgb.map(|channel| MaybeUninit::new(srgb::linear_to_srgb_u8(channel)))
 }
 
 #[cfg(test)]
@@ -418,12 +451,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        unsafe_code,
-        reason = "checks the same successful initialization contract as PyBytes"
-    )]
     fn every_rgb_byte_is_initialized_before_publication() {
-        let dims = RgbDimensions::new(5, 3).unwrap();
         // Red DC and neutral AC: the answer is known for any grid or contrast.
         for hash in [
             "00TI:j",
@@ -433,14 +461,32 @@ mod tests {
         ] {
             for punch in [0.0, 1.0, 0.5] {
                 let decoded = decode_hash(hash.as_bytes(), punch).unwrap();
-                let mut buf = vec![MaybeUninit::uninit(); dims.rgb_len()];
-                decoded.render_rgb_into(&dims, &mut buf).unwrap();
-                // SAFETY: success promises every RGB byte is initialized. Under
-                // Miri this read checks that even the last pixel was written.
-                let rgb = unsafe { buf.assume_init_ref() };
-                assert_eq!(rgb, [255, 0, 0].repeat(15));
+                for width in [3, 4, 5] {
+                    let dims = RgbDimensions::new(width, 3).unwrap();
+                    let mut buf = vec![MaybeUninit::uninit(); dims.rgb_len()];
+                    decoded.render_rgb_into(&dims, &mut buf).unwrap();
+                    // SAFETY: success promises every RGB byte is initialized. Under
+                    // Miri this covers a tail alone, a whole quad and both together.
+                    let rgb = unsafe { buf.assume_init_ref() };
+                    assert_eq!(rgb, [255, 0, 0].repeat(width * 3));
+                }
             }
         }
+    }
+
+    #[test]
+    fn packed_and_tail_pixels_keep_basis_order_across_rows() {
+        let dims = RgbDimensions::new(7, 2).unwrap();
+        let decoded = decode_hash(b"LEHV6nWB2yk8pyo0adR*.7kCMdnj", 1.0).unwrap();
+        let mut buf = vec![MaybeUninit::uninit(); dims.rgb_len()];
+        decoded.render_rgb_into(&dims, &mut buf).unwrap();
+        // SAFETY: successful rendering initializes both complete RGB rows.
+        let rgb = unsafe { buf.assume_init_ref() };
+        assert_eq!(rgb, [
+            135, 164, 177, 146, 167, 177, 166, 175, 176, 180, 179, 173, 179, 178, 171, 164, 173,
+            173, 146, 168, 178, 120, 148, 162, 129, 142, 154, 145, 131, 133, 157, 124, 111, 156,
+            128, 111, 146, 138, 134, 132, 145, 157,
+        ]);
     }
 
     #[test]

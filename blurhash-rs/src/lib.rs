@@ -1,4 +1,3 @@
-#![deny(unsafe_code)]
 #![feature(ascii_char)]
 #![feature(const_index)]
 #![feature(const_trait_impl)]
@@ -230,10 +229,6 @@ fn encode_rgb<'py>(
 ///     If Python cannot allocate the output byte buffer.
 #[pyfunction]
 #[pyo3(signature = (blurhash, width, height, *, punch = 1.0))]
-#[expect(
-    unsafe_code,
-    reason = "the decoder initializes the private bytes directly"
-)]
 fn decode_rgb(
     py: Python<'_>,
     blurhash: &str,
