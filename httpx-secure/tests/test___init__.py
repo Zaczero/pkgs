@@ -52,17 +52,19 @@ asyncio.run(main())
     )
 
 
-def test_readme_examples(api, tmp_path, capsys):
+def test_readme_examples(api, tmp_path, capsys, monkeypatch):
     readme = (Path(__file__).parents[1] / 'README.md').read_text(encoding='utf-8')
     examples = re.findall(r'^```python\n(.*?)^```$', readme, re.MULTILINE | re.DOTALL)
     assert len(examples) == readme.count('```python')
-    script = tmp_path / 'example.py'
+    # asyncio debug tracebacks need a module loader, which run_path omits.
+    monkeypatch.syspath_prepend(tmp_path)
     check_endpoint = None
-    for source in examples:
+    for index, source in enumerate(examples):
         if api is httpx2:
             source = source.replace('import httpx\n', 'import httpx2 as httpx\n')
-        script.write_text(source, encoding='utf-8')
-        namespace = runpy.run_path(str(script))
+        module = f'readme_{api.__name__}_{index}'
+        (tmp_path / f'{module}.py').write_text(source, encoding='utf-8')
+        namespace = runpy.run_module(module)
         if 'check_endpoint' in namespace:
             check_endpoint = namespace['check_endpoint']
     assert capsys.readouterr().out == 'Destination not allowed\n' * 2
