@@ -54,9 +54,11 @@ _TEMPORAL_UNITS = {'s', 'ms', 'us', 'ns'}
 
 
 def _temporal_bounds(values: np.ndarray) -> tuple[int, int]:
+    if not values.size:
+        return 0, 0
     # fmin/fmax ignore NaT unless the entire operand is NaT.
-    low = np.fmin.reduce(values, initial='NaT')
-    high = np.fmax.reduce(values, initial='NaT')
+    low = np.fmin.reduce(values)
+    high = np.fmax.reduce(values)
     if np.isnat(low):
         return 0, 0
     return int(low.astype('i8')), int(high.astype('i8'))
