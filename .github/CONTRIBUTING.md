@@ -43,15 +43,18 @@ not release candidates.
 1. **Publish to PyPI** checks the full build matrix and sends only missing files to
    PyPI using Trusted Publishing. Existing files must match by size and SHA-256.
 2. **Publish GitHub release** independently checks every distribution against PyPI,
-   attests the tested files and `SHA256SUMS`, then fills a draft. It checks
-   the complete asset list and digests before making the release public. No
+   attests the tested files and `SHA256SUMS`, then attaches the signed
+   `attestation.json` bundle to the draft alongside them. It checks the signature,
+   complete asset list and digests before making the release public. No
    rebuild, site deployment or repository-wide “Latest” selection is involved.
 
 **Retry the original tag CI run**, not **Prepare package release** or all jobs:
 `gh run rerun RUN_ID --failed`. Tag distributions are retained for 30 days.
 A PyPI failure blocks GitHub publication. A GitHub-only retry does not upload
-to PyPI. Matching draft uploads are reused and an identical public release
-is a no-op. A fresh build can have different bytes even at the same commit.
+to PyPI. Matching draft uploads are reused, including the original bundle if
+already uploaded. A new signature can differ even for identical files. An
+identical public release is a no-op. A fresh build can have different bytes
+even at the same commit.
 
 If the tag moved, an artifact expired, or names, notes or digests conflict,
 stop and reconcile the original run with both destinations. An interrupted
@@ -78,6 +81,30 @@ To check a batch, verify `SHA256SUMS` with the same command, then run
 `sha256sum --check SHA256SUMS` alongside all the named files. A checksum
 from an editable release alone does not authenticate the publisher.
 
+### Verify offline
+
+When a release includes `attestation.json`, download it alongside the file.
+It's one Sigstore bundle for all named downloads and `SHA256SUMS`, not a
+file listed in its own manifest. Older releases can still use the online
+command above when GitHub holds the attestation.
+
+On a trusted, connected machine, run `gh attestation trusted-root > trusted_root.jsonl`
+when importing new releases. Transfer the roots independently of the downloads.
+With `TAG`, `COMMIT` and `FILE` as above, set `WORKFLOW` to `ci.yaml` for
+Python or `rjai-candidates.yaml` for RJAI. On the offline machine:
+
+```sh
+gh attestation verify "$FILE" --repo Zaczero/pkgs \
+  --signer-workflow "Zaczero/pkgs/.github/workflows/$WORKFLOW" \
+  --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" \
+  --bundle attestation.json --custom-trusted-root trusted_root.jsonl \
+  --format json --jq '.[].verificationResult.signature.certificate.sourceRepositoryIdentifier'
+```
+
+Require a successful exit and repository ID `1115982748`. A local bundle
+alone cannot tell you if a repository name has changed hands. See GitHub's
+[offline verification guide](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/verify-attestations-offline).
+
 ## Other release producers
 
 After qualification, a tag job can reuse [the GitHub publisher](actions/github-release/action.yaml)
@@ -87,6 +114,8 @@ validate the complete set of downloads in a flat `dist/` directory, then call
 and `attestations: write`. Use `package-X.Y.Z` for standalone archive tags.
 The caller owns its build, platform checks, tag trigger and per-tag serialization.
 Use its signing workflow when verifying downloads.
+Supply at most 998 files: the publisher reserves two of GitHub's 1,000 asset
+slots for `SHA256SUMS` and `attestation.json`. Don't stage these yourself.
 
 For download selectors, paginate the public releases API, filter published
 non-prereleases by the project's exact tag format and compare numeric versions.
