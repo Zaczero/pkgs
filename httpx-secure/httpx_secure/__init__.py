@@ -1,100 +1,162 @@
+"""Authorize endpoints for direct HTTPX and HTTPX2 clients."""
+
 from __future__ import annotations
 
-from collections import OrderedDict
-from dataclasses import dataclass
-from inspect import isawaitable
-from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
+from inspect import isawaitable, iscoroutinefunction
 from math import isfinite
-from time import monotonic
+from typing import Generic, TypeVar, overload
 from weakref import WeakValueDictionary
 
-from anyio import CancelScope, Lock, connect_tcp
+from anyio import CancelScope, Lock, connect_tcp, current_time
 from anyio.abc import SocketAttribute
-from httpcore import ConnectError
-from httpx import AsyncClient, RequestError
+from anyio.lowlevel import checkpoint_if_cancelled
 
+from httpx_secure import _policy
+from httpx_secure._network import client_stack as _client_stack
 from httpx_secure._network import protect_client as _protect_client
+from httpx_secure._sync import SyncPolicy as _SyncPolicy
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-    from typing import Self, TypeVar
+    import sys
+    from collections.abc import Callable, Mapping
+    from typing import Protocol, Self
 
-    from httpx import Request
+    if sys.version_info >= (3, 13):
+        from typing import TypeVar as _TypeVar
+    else:
+        from typing_extensions import TypeVar as _TypeVar
 
-    _IPAddress = IPv4Address | IPv6Address
+    # A union containing an uninstalled optional client leaks Unknown into
+    # callers. Describe the shared surface, then check class identity at setup.
+    class _URL(Protocol):
+        @property
+        def scheme(self) -> str: ...
+        @property
+        def host(self) -> str: ...
+        @property
+        def port(self) -> int | None: ...
+        @property
+        def path(self) -> str: ...
+        @property
+        def raw_path(self) -> bytes: ...
+        @property
+        def query(self) -> bytes: ...
 
-    _CacheKey = tuple[str, int, str | None]  # hostname, port, local address
+    class _Request(Protocol):
+        @property
+        def method(self) -> str: ...
+        @property
+        def url(self) -> _URL: ...
+        @property
+        def headers(self) -> Mapping[str, str]: ...
+        @property
+        def extensions(self) -> Mapping[str, object]: ...
 
-    _AsyncClientT = TypeVar('_AsyncClientT', bound=AsyncClient)
+    class _SyncClient(Protocol):
+        def build_request(self, method: str, url: str, /) -> _Request: ...
+        def close(self) -> None: ...
+
+    class _AsyncClient(Protocol):
+        def build_request(self, method: str, url: str, /) -> _Request: ...
+        async def aclose(self) -> None: ...
+
+    _RequestT = _TypeVar('_RequestT', bound=_Request, default=_Request)
+
+    _SyncClientT = TypeVar('_SyncClientT', bound=_SyncClient)
+    _AsyncClientT = TypeVar('_AsyncClientT', bound=_AsyncClient)
+    _ClientT = TypeVar('_ClientT', bound=_SyncClient | _AsyncClient)
+else:
+    _RequestT = TypeVar('_RequestT')
 
 __all__ = ('SSRFProtectionError', 'httpx_ssrf_protection')
-__version__ = '2.0.5'
-
-_NAT64_WELL_KNOWN_PREFIX = IPv6Network('64:ff9b::/96')
+__version__ = '3.0.0'
 
 
 def _reconstruct_ssrf_error(
     message: str,
     hostname: str,
-    ip_addr: _IPAddress | None,
+    ip_addr: _policy.IPAddress | None,
     port: int,
+    error_type: type[SSRFProtectionError] | None = None,
+    reason: _policy.DenialReason | None = None,
 ) -> SSRFProtectionError:
-    return SSRFProtectionError(
+    # Older pickles predate client-specific subclasses.
+    if error_type is None:
+        error_type = SSRFProtectionError
+    return error_type(
         message,
+        reason=reason,
         hostname=hostname,
         ip_addr=ip_addr,
         port=port,
     )
 
 
-def _is_public_unicast(ip_addr: _IPAddress) -> bool:
-    if isinstance(ip_addr, IPv4Address):
-        return ip_addr.is_global and not ip_addr.is_multicast
-    if ip_addr.scope_id is not None or ip_addr.is_multicast or ip_addr.is_site_local:
-        return False
-    if not ip_addr.is_global:
-        return False
-    if ip_addr.ipv4_mapped is not None:
-        return _is_public_unicast(ip_addr.ipv4_mapped)
-    if ip_addr in _NAT64_WELL_KNOWN_PREFIX:
-        return _is_public_unicast(IPv4Address(ip_addr.packed[-4:]))
-    return True
+class SSRFProtectionError(Exception, Generic[_RequestT]):
+    """A destination was denied. Branch on ``reason`` rather than message text.
 
-
-class SSRFProtectionError(RequestError):
-    """Raised when a request would access restricted network resources."""
+    ``reason`` is None for unclassified errors (including older pickles).
+    Treat request and endpoint attributes as sensitive diagnostic context.
+    """
 
     def __init__(
         self,
         message: str,
         *,
-        request: Request | None = None,
+        request: _RequestT | None = None,
+        reason: _policy.DenialReason | None = None,
         hostname: str,
-        ip_addr: _IPAddress | None,
+        ip_addr: _policy.IPAddress | None,
         port: int,
     ) -> None:
-        super().__init__(message, request=request)
+        super().__init__(message)
+        self.reason: _policy.DenialReason | None = reason
+        self._request = request
         self.hostname = hostname
         self.ip_addr = ip_addr
         self.port = port
+
+    @property
+    def request(self) -> _RequestT:
+        """Request that triggered this denial, if bound by the client."""
+        if self._request is None:
+            raise RuntimeError('No request is attached to this denial.')
+        return self._request
+
+    @request.setter
+    def request(self, request: _RequestT) -> None:
+        self._request = request
 
     def __reduce__(
         self,
     ) -> tuple[Callable[..., SSRFProtectionError], tuple[object, ...]]:
         # Live HTTPX requests/streams are not serializable; preserve endpoint context.
-        return (_reconstruct_ssrf_error, (str(self), self.hostname, self.ip_addr, self.port))
+        return (
+            _reconstruct_ssrf_error,
+            (
+                str(self),
+                self.hostname,
+                self.ip_addr,
+                self.port,
+                type(self),
+                self.reason,
+            ),
+        )
 
+    # Keep the 2.x factory signatures, but never interpolate raw peer text.
     @classmethod
     def invalid_ip(
         cls,
-        ip_str: str,
+        ip_str: str = '',
         *,
         hostname: str,
         port: int,
     ) -> Self:
+        del ip_str
         return cls(
-            f'ip_str must be a valid IP address, got {ip_str!r}',
+            f'invalid peer IP address on port {port}',
+            reason='invalid_ip',
             hostname=hostname,
             ip_addr=None,
             port=port,
@@ -103,14 +165,16 @@ class SSRFProtectionError(RequestError):
     @classmethod
     def non_global(
         cls,
-        ip_str: str,
+        ip_str: str = '',
         *,
         hostname: str,
-        ip_addr: _IPAddress,
+        ip_addr: _policy.IPAddress,
         port: int,
     ) -> Self:
+        del ip_str
         return cls(
-            f'access denied: IP address {ip_str!r} is not globally reachable',
+            f'destination is not a globally reachable unicast address (port {port})',
+            reason='non_global',
             hostname=hostname,
             ip_addr=ip_addr,
             port=port,
@@ -119,129 +183,51 @@ class SSRFProtectionError(RequestError):
     @classmethod
     def custom_validation_failed(
         cls,
-        ip_str: str,
+        ip_str: str = '',
         *,
         hostname: str,
-        ip_addr: _IPAddress,
+        ip_addr: _policy.IPAddress,
         port: int,
     ) -> Self:
+        del ip_str
         return cls(
-            f'access denied: IP address {ip_str!r} failed custom validation',
+            f'custom_validator returned False (port {port})',
+            reason='custom_validation_failed',
             hostname=hostname,
             ip_addr=ip_addr,
             port=port,
         )
 
 
-@dataclass(frozen=True, slots=True)
-class _DeniedAddress:
-    message: str
-    hostname: str
-    ip_addr: _IPAddress | None
-    port: int
-
-    @classmethod
-    def from_exception(cls, error: SSRFProtectionError) -> Self:
-        return cls(
-            message=str(error),
-            hostname=error.hostname,
-            ip_addr=error.ip_addr,
-            port=error.port,
-        )
-
-    def exception(self) -> SSRFProtectionError:
-        return SSRFProtectionError(
-            self.message,
-            hostname=self.hostname,
-            ip_addr=self.ip_addr,
-            port=self.port,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class _AdmittedEndpoint:
-    """The validated numeric destination and the connection parameters it admits."""
-
-    address: str
-    port: int
-    local_address: str | None
-
-
-class _DNSCache:
-    __slots__ = ('_cache', '_max_size', '_ttl')
-
-    def __init__(self, max_size: int, ttl: float) -> None:
-        self._cache: OrderedDict[
-            _CacheKey,
-            tuple[float, _AdmittedEndpoint | _DeniedAddress],
-        ] = OrderedDict()
-        self._max_size = max_size
-        self._ttl = ttl
-
-    def get(
-        self,
-        key: _CacheKey,
-        /,
-    ) -> _AdmittedEndpoint | _DeniedAddress | None:
-        cached_value = self._cache.get(key)
-        if cached_value is None:
-            return None
-
-        timestamp, value = cached_value
-
-        current_time = monotonic()
-        if current_time - timestamp > self._ttl:
-            del self._cache[key]
-            return None
-
-        self._cache.move_to_end(key)
-        return value
-
-    def put(
-        self,
-        key: _CacheKey,
-        value: _AdmittedEndpoint | _DeniedAddress,
-        /,
-    ) -> None:
-        if self._max_size == 0:
-            return
-        current_time = monotonic()
-        cache_hit = key in self._cache
-        self._cache[key] = (current_time, value)
-
-        if cache_hit:
-            self._cache.move_to_end(key)
-        elif len(self._cache) > self._max_size:
-            self._cache.popitem(last=False)
+async def _check_deadline(scope: CancelScope) -> None:
+    # A synchronous validator can outlast the deadline without giving the event
+    # loop a chance to run its timer. Honor outer cancellations as well.
+    if current_time() >= scope.deadline:
+        scope.cancel()
+    await checkpoint_if_cancelled()
 
 
 class _AddressPolicy:
     __slots__ = (
         '_cache',
+        '_connect_error',
         '_locks',
-        'check_globally_reachable',
-        'custom_validator',
+        '_rules',
         'happy_eyeballs_delay',
     )
 
     def __init__(
         self,
         *,
-        cache: _DNSCache,
-        check_globally_reachable: bool,
-        custom_validator: (
-            Callable[
-                [str, _IPAddress, int],
-                bool | Awaitable[bool],
-            ]
-            | None
-        ),
+        cache: _policy.DNSCache,
+        connect_error: type[Exception],
+        rules: _policy.Rules,
         happy_eyeballs_delay: float,
     ) -> None:
         self._cache = cache
-        self._locks: WeakValueDictionary[_CacheKey, Lock] = WeakValueDictionary()
-        self.check_globally_reachable = check_globally_reachable
-        self.custom_validator = custom_validator
+        self._connect_error = connect_error
+        self._rules = rules
+        self._locks: WeakValueDictionary[_policy.CacheKey, Lock] = WeakValueDictionary()
         self.happy_eyeballs_delay = happy_eyeballs_delay
 
     async def _resolve(
@@ -250,11 +236,7 @@ class _AddressPolicy:
         port: int,
         local_address: str | None,
     ) -> str:
-        try:
-            return str(ip_address(hostname))
-        except ValueError:
-            pass
-
+        """Select a hostname's address via a plain TCP probe, never a data stream."""
         try:
             stream = await connect_tcp(
                 hostname,
@@ -271,181 +253,190 @@ class _AddressPolicy:
                 with CancelScope(shield=True):
                     await stream.aclose()
         except OSError as e:
-            raise ConnectError(str(e)) from e
+            raise self._connect_error(str(e)) from e
 
-    async def _validate(
-        self,
-        ip_str: str,
-        port: int,
-        hostname: str,
-        local_address: str | None,
-    ) -> _AdmittedEndpoint | _DeniedAddress:
-        try:
-            ip_addr = ip_address(ip_str)
-        except ValueError:
-            return _DeniedAddress.from_exception(
-                SSRFProtectionError.invalid_ip(
-                    ip_str,
-                    hostname=hostname,
-                    port=port,
+    async def _select(
+        self, key: _policy.CacheKey, scope: CancelScope
+    ) -> _policy.Decision:
+        hostname, port, local_address = key
+        ip_addr = _policy.literal_ip(hostname)
+        if ip_addr is None:
+            peer = await self._resolve(hostname, port, local_address)
+            ip_addr = _policy.literal_ip(peer)
+            if ip_addr is None:
+                return _policy.DeniedAddress.from_exception(
+                    self._rules.denial.invalid_ip(hostname=hostname, port=port)
                 )
-            )
 
-        if self.check_globally_reachable and not _is_public_unicast(ip_addr):
-            return _DeniedAddress.from_exception(
-                SSRFProtectionError.non_global(
-                    ip_str,
-                    hostname=hostname,
-                    ip_addr=ip_addr,
-                    port=port,
-                )
-            )
-
-        if self.custom_validator is not None:
-            result = self.custom_validator(hostname, ip_addr, port)
-            if isawaitable(result):
-                result = await result
-            if not result:
-                return _DeniedAddress.from_exception(
-                    SSRFProtectionError.custom_validation_failed(
-                        ip_str,
-                        hostname=hostname,
-                        ip_addr=ip_addr,
-                        port=port,
-                    )
-                )
-        return _AdmittedEndpoint(ip_str, port, local_address)
+        await _check_deadline(scope)
+        result = self._rules.check(key, ip_addr)
+        if isawaitable(result):
+            result = await result
+        if self._rules.custom_validator is not None:
+            await _check_deadline(scope)
+        return self._rules.decide(key, ip_addr, result)
 
     async def admit(
         self,
         hostname: str,
         port: int,
         local_address: str | None,
-    ) -> _AdmittedEndpoint:
+        scope: CancelScope,
+    ) -> _policy.AdmittedEndpoint:
         cache_key = (hostname, port, local_address)
+        if not self._cache.enabled:
+            return self._rules.require(await self._select(cache_key, scope))
         result = self._cache.get(cache_key)
-        if result is not None:
-            if isinstance(result, _DeniedAddress):
-                raise result.exception()
-            return result
+        if result is None:
+            lock = self._locks.get(cache_key)
+            if lock is None:
+                lock = self._locks[cache_key] = Lock()
 
-        lock = self._locks.get(cache_key)
-        if lock is None:
-            lock = self._locks[cache_key] = Lock()
+            async with lock:
+                result = self._cache.get(cache_key)
+                if result is None:
+                    result = await self._select(cache_key, scope)
+                    self._cache.put(cache_key, result)
 
-        async with lock:
-            result = self._cache.get(cache_key)
-            if result is not None:
-                if isinstance(result, _DeniedAddress):
-                    raise result.exception()
-                return result
-
-            ip_str = await self._resolve(hostname, port, local_address)
-
-            decision = await self._validate(ip_str, port, hostname, local_address)
-            self._cache.put(cache_key, decision)
-            if isinstance(decision, _DeniedAddress):
-                raise decision.exception()
-            return decision
+        return self._rules.require(result)
 
 
+def _check_seconds(name: str, value: float) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise TypeError(
+            f'{name} must be a number of seconds, got {type(value).__name__}'
+        )
+    try:
+        if isfinite(value) and value >= 0:
+            return
+    except OverflowError:
+        pass
+    raise ValueError(f'{name} must be a finite non-negative number of seconds')
+
+
+@overload
+def httpx_ssrf_protection(
+    client: _SyncClientT,
+    *,
+    check_globally_reachable: bool = True,
+    custom_validator: _policy.SyncValidator | None = None,
+    dns_cache_size: int = 1000,
+    dns_cache_ttl: float = 600,
+) -> _SyncClientT: ...
+
+
+@overload
 def httpx_ssrf_protection(
     client: _AsyncClientT,
     *,
     check_globally_reachable: bool = True,
-    custom_validator: (
-        Callable[
-            [str, _IPAddress, int],
-            bool | Awaitable[bool],
-        ]
-        | None
-    ) = None,
+    custom_validator: _policy.Validator | None = None,
     dns_cache_size: int = 1000,
     dns_cache_ttl: float = 600,
     happy_eyeballs_delay: float = 0.25,
-) -> _AsyncClientT:
+) -> _AsyncClientT: ...
+
+
+def httpx_ssrf_protection(
+    client: _ClientT,
+    *,
+    check_globally_reachable: bool = True,
+    custom_validator: _policy.Validator | None = None,
+    dns_cache_size: int = 1000,
+    dns_cache_ttl: float = 600,
+    happy_eyeballs_delay: float | None = None,
+) -> _ClientT:
     """
-    Protect new connections of an existing, quiescent HTTPX AsyncClient.
+    Protect new connections of an existing HTTPX or HTTPX2 Client or AsyncClient.
 
     Standard direct transports and direct mounts are supported. Existing idle
     connections are retired before reuse. URLs, Host headers, TLS names, cookies
-    and redirects retain HTTPX's normal origin semantics. Configure the client
-    exclusively on its owning async runtime, before sharing it with other tasks.
+    and redirects retain the client's normal origin semantics. Configure the
+    client exclusively before sharing it with other threads or async tasks.
 
-    Hostname selection may open and close a TCP probe, including to a denied
-    address, without sending HTTP or application data. The data-bearing connection
-    uses only the selected, validated numeric IP and port. Authorization lasts
-    for that connection's lifetime; cache expiry affects new connections only.
+    Selecting a hostname may open TCP even to a denied address. The blocking
+    connector checks the connected peer before returning the stream; the async
+    connector probes and reconnects to the approved numeric IP. Neither sends
+    TLS or HTTP data to a denied peer. Authorization lasts for the connection's
+    lifetime; cache expiry affects new connections only.
     Close and recreate the client to apply changed custom policy immediately.
 
     Requests can raise ``SSRFProtectionError`` with the current request,
     hostname, selected IP, and port. DNS/connect failures and connect deadlines
-    retain HTTPX's ``ConnectError``/``ConnectTimeout`` behavior. Custom-validator
-    exceptions propagate.
+    retain the client's ``ConnectError``/``ConnectTimeout`` behavior. Blocking
+    operations can delay timeout delivery. Validator exceptions propagate.
 
     Args:
         client: Existing client with no pending requests or open response streams.
         check_globally_reachable: Block non-global IPs, including non-global IPv4
             destinations embedded in the well-known NAT64 prefix, multicast,
             site-local, and scoped addresses.
-        custom_validator: Optional sync or async ``(hostname, ip, port) -> bool``
-            hook run after the global check. Required when
+        custom_validator: Optional ``(hostname, ip, port) -> bool`` hook run after
+            the global check. Only AsyncClient accepts awaitable results. Use a
+            thread-safe hook for a shared Client. Required when
             ``check_globally_reachable`` is ``False``.
         dns_cache_size: Maximum cached address selections or denials, as a
             nonnegative integer. Zero disables retention. Entries distinguish
             hostname, port, and local bind address.
-        dns_cache_ttl: Cache lifetime in seconds. Expiry does not revoke
-            established connections.
-        happy_eyeballs_delay: Probe connection-attempt delay in seconds.
+        dns_cache_ttl: Cache lifetime in seconds. Zero disables retention.
+            Expiry does not revoke established connections.
+        happy_eyeballs_delay: AsyncClient only. Probe connection-attempt delay
+            in seconds (default 0.25).
 
     Returns:
         The same client instance with SSRF protection configured.
 
     Raises:
-        TypeError: The client is not an HTTPX ``AsyncClient`` or
-            ``custom_validator`` is neither callable nor ``None``.
+        TypeError: Unsupported client, invalid validator or wrong option type.
         ValueError: No policy is enabled, or a proxy, Unix socket, custom routing,
             custom transport/backend, or unsupported transport layout is present.
         RuntimeError: The client is closed, already protected, or has active or
             pending requests. Finish or close outstanding responses before retrying.
     """
-    if not isinstance(client, AsyncClient):  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise TypeError(
-            f'client must be an HTTPX AsyncClient, got {type(client).__name__}'
-        )
+    native_client, stack = _client_stack(client)
     if custom_validator is not None and not callable(custom_validator):
         raise TypeError(
             'custom_validator must be callable or None, '
             f'got {type(custom_validator).__name__}'
         )
+    if type(check_globally_reachable) is not bool:
+        raise TypeError(
+            f'check_globally_reachable must be a bool, got {type(check_globally_reachable).__name__}'
+        )
     if not check_globally_reachable and custom_validator is None:
         raise ValueError(
             'custom_validator must be provided when check_globally_reachable is False'
         )
-    if (
-        not isinstance(dns_cache_size, int)  # pyright: ignore[reportUnnecessaryIsInstance]
-        or isinstance(dns_cache_size, bool)
-        or dns_cache_size < 0
-    ):
-        raise ValueError(
-            f'dns_cache_size must be a non-negative int, got {dns_cache_size!r}'
+    if not isinstance(dns_cache_size, int) or isinstance(dns_cache_size, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise TypeError(
+            f'dns_cache_size must be an int, got {type(dns_cache_size).__name__}'
         )
-    if isinstance(dns_cache_ttl, bool) or not isfinite(dns_cache_ttl) or dns_cache_ttl < 0:
-        raise ValueError(
-            f'dns_cache_ttl must be a finite non-negative number, got {dns_cache_ttl!r}'
+    if dns_cache_size < 0:
+        raise ValueError('dns_cache_size must be a non-negative int')
+    _check_seconds('dns_cache_ttl', dns_cache_ttl)
+    rules = _policy.Rules(check_globally_reachable, custom_validator, stack.denial)
+    cache = _policy.DNSCache(dns_cache_size, dns_cache_ttl)
+    if isinstance(native_client, stack.client.Client):
+        if happy_eyeballs_delay is not None:
+            raise ValueError('happy_eyeballs_delay is only supported with AsyncClient')
+        if custom_validator is not None and (
+            iscoroutinefunction(custom_validator)
+            or iscoroutinefunction(type(custom_validator).__call__)
+        ):
+            raise TypeError('Client requires a synchronous custom_validator')
+        policy = _SyncPolicy(
+            cache, rules, stack.core.ConnectTimeout, stack.core.ConnectError
         )
-    if isinstance(happy_eyeballs_delay, bool) or not isfinite(happy_eyeballs_delay) or happy_eyeballs_delay < 0:
-        raise ValueError(
-            f'happy_eyeballs_delay must be a finite non-negative number, got {happy_eyeballs_delay!r}'
-        )
-
-    _protect_client(
-        client,
-        _AddressPolicy(
-            cache=_DNSCache(dns_cache_size, dns_cache_ttl),
-            check_globally_reachable=check_globally_reachable,
-            custom_validator=custom_validator,
+    else:
+        if happy_eyeballs_delay is None:
+            happy_eyeballs_delay = 0.25
+        else:
+            _check_seconds('happy_eyeballs_delay', happy_eyeballs_delay)
+        policy = _AddressPolicy(
+            cache=cache,
+            connect_error=stack.core.ConnectError,
+            rules=rules,
             happy_eyeballs_delay=happy_eyeballs_delay,
-        ),
-    )
+        )
+    _protect_client(native_client, stack, policy)
     return client

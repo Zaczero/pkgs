@@ -13,7 +13,7 @@ For archived wheels and source distributions, find the `package/version` tag in
 | [blurhash-rs](blurhash-rs/README.md) | Encode and decode BlurHash image placeholders. |
 | [fast](fast/README.md) | Compare Linux commands with timing and resource measurements. |
 | [githead](githead/README.md) | Read Git HEAD without launching Git. |
-| [httpx-secure](httpx-secure/README.md) | Destination-address protection for HTTPX. |
+| [httpx-secure](httpx-secure/README.md) | Destination-address protection for synchronous and asynchronous HTTPX and HTTPX2 clients. |
 | [jinja2-htmlmin](jinja2-htmlmin/README.md) | Minify HTML templates before Jinja compiles them. |
 | [lrucache-rs](lrucache-rs/README.md) | A bounded least-recently-used cache for Python. |
 | [osm-shortlink](osm-shortlink/README.md) | Encode and decode OpenStreetMap shortlinks. |

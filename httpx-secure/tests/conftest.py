@@ -9,6 +9,8 @@ import anyio
 import h2.config
 import h2.connection
 import h2.events
+import httpx
+import httpx2
 import pytest
 import trustme
 from anyio.abc import SocketAttribute
@@ -16,6 +18,11 @@ from anyio.streams.tls import TLSAttribute, TLSStream
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+
+
+@pytest.fixture(params=[httpx, httpx2], ids=['httpx', 'httpx2'])
+def api(request):
+    return request.param
 
 
 @pytest.fixture(params=['asyncio', 'trio'])

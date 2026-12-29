@@ -4,11 +4,10 @@ import socket
 from ipaddress import ip_address
 
 import anyio
-import httpx
 import pytest
 
 import httpx_secure
-from httpx_secure import SSRFProtectionError, httpx_ssrf_protection
+from httpx_secure import SSRFProtectionError, _policy, httpx_ssrf_protection
 
 pytestmark = pytest.mark.anyio
 
@@ -22,9 +21,9 @@ def protect(client, **kwargs):
     )
 
 
-async def test_hostname_denial_sends_no_application_bytes(server_factory):
+async def test_hostname_denial_sends_no_application_bytes(api, server_factory):
     async with server_factory() as server:
-        async with httpx_ssrf_protection(httpx.AsyncClient(trust_env=False)) as client:
+        async with httpx_ssrf_protection(api.AsyncClient(trust_env=False)) as client:
             with pytest.raises(SSRFProtectionError) as error:
                 await client.post(
                     f'http://localhost:{server.port}/denied', content=b'must-not-send'
@@ -36,7 +35,7 @@ async def test_hostname_denial_sends_no_application_bytes(server_factory):
 
 @pytest.mark.parametrize('http2', [False, True], ids=['http1', 'http2'])
 async def test_tls_relative_redirect_preserves_authority_and_pool(
-    server_factory, tls_contexts, http2
+    api, server_factory, tls_contexts, http2
 ):
     server_tls, client_tls = tls_contexts
     responses = {
@@ -49,7 +48,7 @@ async def test_tls_relative_redirect_preserves_authority_and_pool(
     async with server_factory(
         tls=server_tls, http2=http2, responses=responses
     ) as server:
-        client = httpx.AsyncClient(
+        client = api.AsyncClient(
             verify=client_tls, http2=http2, trust_env=False, follow_redirects=True
         )
         transport, pool = client._transport, client._transport._pool
@@ -76,15 +75,15 @@ async def test_tls_relative_redirect_preserves_authority_and_pool(
 
 @pytest.mark.parametrize('http2', [False, True], ids=['http1', 'http2'])
 async def test_same_ip_different_origin_requires_its_own_verified_tls(
-    server_factory, tls_contexts, http2
+    api, server_factory, tls_contexts, http2
 ):
     server_tls, client_tls = tls_contexts
     async with server_factory(tls=server_tls, http2=http2) as server:
         async with protect(
-            httpx.AsyncClient(verify=client_tls, http2=http2, trust_env=False)
+            api.AsyncClient(verify=client_tls, http2=http2, trust_env=False)
         ) as client:
             await client.get(f'https://localhost:{server.port}/first')
-            with pytest.raises(httpx.ConnectError):
+            with pytest.raises(api.ConnectError):
                 await client.post(
                     f'https://127.0.0.1:{server.port}/second',
                     headers={'Authorization': 'Bearer must-not-send'},
@@ -93,7 +92,9 @@ async def test_same_ip_different_origin_requires_its_own_verified_tls(
         assert [request.path for request in server.requests] == ['/first']
 
 
-async def test_absolute_redirect_rechecks_destination_and_strips_auth(server_factory):
+async def test_absolute_redirect_rechecks_destination_and_strips_auth(
+    api, server_factory
+):
     async with server_factory() as destination:
         responses = {
             '/start': (
@@ -110,7 +111,7 @@ async def test_absolute_redirect_rechecks_destination_and_strips_auth(server_fac
                 return ip.is_loopback
 
             async with httpx_ssrf_protection(
-                httpx.AsyncClient(trust_env=False, follow_redirects=True),
+                api.AsyncClient(trust_env=False, follow_redirects=True),
                 check_globally_reachable=False,
                 custom_validator=allow,
             ) as client:
@@ -125,7 +126,9 @@ async def test_absolute_redirect_rechecks_destination_and_strips_auth(server_fac
             ]
 
 
-async def test_absolute_redirect_to_denied_endpoint_sends_no_payload(server_factory):
+async def test_absolute_redirect_to_denied_endpoint_sends_no_payload(
+    api, server_factory
+):
     async with server_factory() as destination:
         responses = {
             '/start': (
@@ -136,7 +139,7 @@ async def test_absolute_redirect_to_denied_endpoint_sends_no_payload(server_fact
         }
         async with server_factory(responses=responses) as origin:
             async with httpx_ssrf_protection(
-                httpx.AsyncClient(trust_env=False, follow_redirects=True),
+                api.AsyncClient(trust_env=False, follow_redirects=True),
                 check_globally_reachable=False,
                 custom_validator=lambda _host, _ip, port: port == origin.port,
             ) as client:
@@ -150,10 +153,10 @@ async def test_absolute_redirect_to_denied_endpoint_sends_no_payload(server_fact
 
 
 async def test_connection_lifetime_admission_and_new_connection_ttl(
-    server_factory, monkeypatch
+    api, server_factory, monkeypatch
 ):
     clock = [1.0]
-    monkeypatch.setattr(httpx_secure, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(_policy, 'monotonic', lambda: clock[0])
     allowed = [True]
     calls = []
 
@@ -163,7 +166,7 @@ async def test_connection_lifetime_admission_and_new_connection_ttl(
 
     async with server_factory() as server:
         async with httpx_ssrf_protection(
-            httpx.AsyncClient(trust_env=False),
+            api.AsyncClient(trust_env=False),
             check_globally_reachable=False,
             custom_validator=validate,
             dns_cache_ttl=5,
@@ -185,10 +188,10 @@ async def test_connection_lifetime_admission_and_new_connection_ttl(
 
 
 async def test_new_connections_share_cached_admission_until_expiry(
-    server_factory, monkeypatch
+    api, server_factory, monkeypatch
 ):
     clock = [1.0]
-    monkeypatch.setattr(httpx_secure, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(_policy, 'monotonic', lambda: clock[0])
     calls = []
 
     def validate(host, ip, port):
@@ -197,7 +200,7 @@ async def test_new_connections_share_cached_admission_until_expiry(
 
     async with server_factory() as server:
         async with httpx_ssrf_protection(
-            httpx.AsyncClient(trust_env=False),
+            api.AsyncClient(trust_env=False),
             check_globally_reachable=False,
             custom_validator=validate,
             dns_cache_ttl=5,
@@ -210,7 +213,9 @@ async def test_new_connections_share_cached_admission_until_expiry(
         assert calls == [server.port, server.port]
 
 
-async def test_current_request_connect_timeout_bounds_async_validation(server_factory):
+async def test_current_request_connect_timeout_bounds_async_validation(
+    api, server_factory
+):
     entered = anyio.Event()
 
     async def stalled(host, ip, port):
@@ -219,17 +224,53 @@ async def test_current_request_connect_timeout_bounds_async_validation(server_fa
 
     async with server_factory() as server:
         async with httpx_ssrf_protection(
-            httpx.AsyncClient(trust_env=False, timeout=None),  # ruff: ignore[request-without-timeout] - The per-request deadline must override an unbounded client default.
+            api.AsyncClient(trust_env=False, timeout=None),
             check_globally_reachable=False,
             custom_validator=stalled,
         ) as client:
-            with pytest.raises(httpx.ConnectTimeout):
+            with pytest.raises(api.ConnectTimeout):
                 await client.get(f'http://127.0.0.1:{server.port}/', timeout=0.02)
         assert entered.is_set()
         assert server.requests == []
 
 
+@pytest.mark.parametrize('cache_size', [0, 1])
+async def test_sync_validator_cannot_publish_after_async_connect_deadline(
+    api, monkeypatch, cache_size
+):
+    calls = []
+
+    def validate(host, ip, port):
+        calls.append(ip)
+        return False
+
+    async with httpx_ssrf_protection(
+        api.AsyncClient(trust_env=False),
+        check_globally_reachable=False,
+        custom_validator=validate,
+        dns_cache_size=cache_size,
+    ) as client:
+        url = 'http://127.0.0.1'
+        with pytest.raises(api.ConnectTimeout):
+            await client.get(url, timeout=0)
+        assert not calls
+        # Model a hook that occupied the event loop past the attempt's deadline.
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                httpx_secure,
+                'current_time',
+                lambda: anyio.current_time() + (10 if calls else 0),
+            )
+            with pytest.raises(api.ConnectTimeout) as caught:
+                await client.get(f'{url}/late', timeout=5)
+            assert caught.value.request.url.path == '/late'
+        with pytest.raises(SSRFProtectionError):
+            await client.get(f'{url}/next')
+        assert len(calls) == 2
+
+
 async def test_cancelled_validator_releases_admission_without_caching_denial(
+    api,
     server_factory,
 ):
     entered = anyio.Event()
@@ -244,7 +285,7 @@ async def test_cancelled_validator_releases_admission_without_caching_denial(
 
     async with server_factory() as server:
         async with httpx_ssrf_protection(
-            httpx.AsyncClient(trust_env=False),
+            api.AsyncClient(trust_env=False),
             check_globally_reachable=False,
             custom_validator=validate,
         ) as client:
@@ -265,7 +306,7 @@ async def test_cancelled_validator_releases_admission_without_caching_denial(
         assert [request.path for request in server.requests] == ['/next']
 
 
-async def test_cancelled_waiter_does_not_cancel_shared_admission(server_factory):
+async def test_cancelled_waiter_does_not_cancel_shared_admission(api, server_factory):
     validating = anyio.Event()
     release = anyio.Event()
     waiter_connecting = anyio.Event()
@@ -283,7 +324,7 @@ async def test_cancelled_waiter_does_not_cancel_shared_admission(server_factory)
 
     async with server_factory() as server:
         async with httpx_ssrf_protection(
-            httpx.AsyncClient(trust_env=False),
+            api.AsyncClient(trust_env=False),
             check_globally_reachable=False,
             custom_validator=validate,
         ) as client:
@@ -311,7 +352,7 @@ async def test_cancelled_waiter_does_not_cancel_shared_admission(server_factory)
         assert [request.path for request in server.requests] == ['/first', '/cached']
 
 
-async def test_cancelled_tls_setup_closes_the_owned_stream():
+async def test_cancelled_tls_setup_closes_the_owned_stream(api):
     hello = anyio.Event()
     closed = anyio.Event()
 
@@ -329,7 +370,7 @@ async def test_cancelled_tls_setup_closes_the_owned_stream():
     port = listener.extra(anyio.abc.SocketAttribute.local_port)
     async with listener, anyio.create_task_group() as group:
         group.start_soon(listener.serve, stall)
-        async with protect(httpx.AsyncClient(trust_env=False, timeout=30)) as client:
+        async with protect(api.AsyncClient(trust_env=False, timeout=30)) as client:
 
             async def request(*, task_status):
                 with anyio.CancelScope() as scope:
@@ -345,10 +386,11 @@ async def test_cancelled_tls_setup_closes_the_owned_stream():
 
 
 async def test_later_request_hook_cannot_bypass_actual_destination_policy(
+    api,
     server_factory,
 ):
     async with server_factory() as server:
-        async with httpx_ssrf_protection(httpx.AsyncClient(trust_env=False)) as client:
+        async with httpx_ssrf_protection(api.AsyncClient(trust_env=False)) as client:
 
             async def change_destination(request):
                 request.url = request.url.copy_with(host='127.0.0.1', port=server.port)
@@ -360,7 +402,7 @@ async def test_later_request_hook_cannot_bypass_actual_destination_policy(
 
 
 async def test_data_connection_is_pinned_to_the_selected_validated_ip(
-    server_factory, monkeypatch
+    api, server_factory, monkeypatch
 ):
     real_resolution = socket.getaddrinfo
     resolutions = []
@@ -380,7 +422,7 @@ async def test_data_connection_is_pinned_to_the_selected_validated_ip(
     ):
         monkeypatch.setattr(socket, 'getaddrinfo', resolve)
         async with httpx_ssrf_protection(
-            httpx.AsyncClient(trust_env=False),
+            api.AsyncClient(trust_env=False),
             check_globally_reachable=False,
             custom_validator=lambda _host, ip, _port: str(ip) == '127.0.0.1',
         ) as client:
@@ -394,16 +436,16 @@ async def test_data_connection_is_pinned_to_the_selected_validated_ip(
         assert resolutions == ['destination.test']
 
 
-async def test_ipv6_literal_keeps_bracketed_authority(server_factory):
+async def test_ipv6_literal_keeps_bracketed_authority(api, server_factory):
     async with server_factory(host='::1') as server:
-        async with protect(httpx.AsyncClient(trust_env=False)) as client:
+        async with protect(api.AsyncClient(trust_env=False)) as client:
             response = await client.get(f'http://[::1]:{server.port}/ipv6')
         assert response.content == b'OK'
         assert server.requests[0].headers['host'] == f'[::1]:{server.port}'
 
 
 @pytest.mark.parametrize('cache_size', [0, 1])
-async def test_cache_size_controls_revalidation(server_factory, cache_size):
+async def test_cache_size_controls_revalidation(api, server_factory, cache_size):
     calls = []
 
     def allow(host, ip, port):
@@ -412,7 +454,7 @@ async def test_cache_size_controls_revalidation(server_factory, cache_size):
 
     async with server_factory() as server:
         async with httpx_ssrf_protection(
-            httpx.AsyncClient(trust_env=False),
+            api.AsyncClient(trust_env=False),
             check_globally_reachable=False,
             custom_validator=allow,
             dns_cache_size=cache_size,
@@ -425,7 +467,9 @@ async def test_cache_size_controls_revalidation(server_factory, cache_size):
         assert calls == (hosts if cache_size == 0 else hosts[1:])
 
 
-async def test_custom_validator_raising_ssrf_error_propagates_uncached(server_factory):
+async def test_custom_validator_raising_ssrf_error_propagates_uncached(
+    api, server_factory
+):
     class CustomSSRFError(SSRFProtectionError):
         pass
 
@@ -446,7 +490,7 @@ async def test_custom_validator_raising_ssrf_error_propagates_uncached(server_fa
     async with (
         server_factory() as server,
         httpx_ssrf_protection(
-            httpx.AsyncClient(trust_env=False),
+            api.AsyncClient(trust_env=False),
             check_globally_reachable=False,
             custom_validator=validate,
         ) as client,
@@ -459,14 +503,16 @@ async def test_custom_validator_raising_ssrf_error_propagates_uncached(server_fa
     assert calls == [server.port, server.port]
 
 
-async def test_expired_denial_can_admit_a_new_connection(server_factory, monkeypatch):
+async def test_expired_denial_can_admit_a_new_connection(
+    api, server_factory, monkeypatch
+):
     clock = [1.0]
-    monkeypatch.setattr(httpx_secure, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(_policy, 'monotonic', lambda: clock[0])
     allowed = [False]
 
     async with server_factory() as server:
         async with httpx_ssrf_protection(
-            httpx.AsyncClient(trust_env=False),
+            api.AsyncClient(trust_env=False),
             check_globally_reachable=False,
             custom_validator=lambda _host, _ip, _port: allowed[0],
             dns_cache_ttl=5,
@@ -480,7 +526,9 @@ async def test_expired_denial_can_admit_a_new_connection(server_factory, monkeyp
         assert len(server.requests) == 1
 
 
-async def test_dns_failures_are_request_bound_and_not_cached_as_denials(monkeypatch):
+async def test_dns_failures_are_request_bound_and_not_cached_as_denials(
+    api, monkeypatch
+):
     calls = []
 
     def fail_resolution(host, *args, **kwargs):
@@ -488,11 +536,11 @@ async def test_dns_failures_are_request_bound_and_not_cached_as_denials(monkeypa
         raise socket.gaierror(socket.EAI_NONAME, 'No such hostname')
 
     monkeypatch.setattr(socket, 'getaddrinfo', fail_resolution)
-    async with httpx_ssrf_protection(httpx.AsyncClient(trust_env=False)) as client:
-        with pytest.raises(httpx.ConnectError) as first:
+    async with httpx_ssrf_protection(api.AsyncClient(trust_env=False)) as client:
+        with pytest.raises(api.ConnectError) as first:
             await client.get('http://nonexistent.invalid/first')
         first_calls = len(calls)
-        with pytest.raises(httpx.ConnectError) as second:
+        with pytest.raises(api.ConnectError) as second:
             await client.get('http://nonexistent.invalid/second')
     assert first_calls > 0
     assert len(calls) > first_calls
@@ -502,7 +550,7 @@ async def test_dns_failures_are_request_bound_and_not_cached_as_denials(monkeypa
 
 @pytest.mark.parametrize('error_type', [ValueError, TimeoutError])
 async def test_validator_exceptions_propagate_without_poisoning_admission(
-    server_factory, error_type
+    api, server_factory, error_type
 ):
     calls = []
     errors = []
@@ -517,7 +565,7 @@ async def test_validator_exceptions_propagate_without_poisoning_admission(
 
     async with server_factory() as server:
         async with httpx_ssrf_protection(
-            httpx.AsyncClient(trust_env=False),
+            api.AsyncClient(trust_env=False),
             check_globally_reachable=False,
             custom_validator=validate,
         ) as client:
@@ -532,7 +580,7 @@ async def test_validator_exceptions_propagate_without_poisoning_admission(
         assert calls == [server.port, server.port, server.port]
 
 
-async def test_falsey_async_validator_still_runs(server_factory):
+async def test_falsey_async_validator_still_runs(api, server_factory):
     calls = []
 
     class FalseyValidator:
@@ -548,7 +596,7 @@ async def test_falsey_async_validator_still_runs(server_factory):
     async with (
         server_factory() as server,
         httpx_ssrf_protection(
-            httpx.AsyncClient(trust_env=False),
+            api.AsyncClient(trust_env=False),
             check_globally_reachable=False,
             custom_validator=validator,
         ) as client,
@@ -559,7 +607,7 @@ async def test_falsey_async_validator_still_runs(server_factory):
     assert calls == [('127.0.0.1', ip_address('127.0.0.1'), server.port)]
 
 
-async def test_falsey_sync_validator_can_deny_and_cache_denial(server_factory):
+async def test_falsey_sync_validator_can_deny_and_cache_denial(api, server_factory):
     calls = []
 
     class FalseyValidator:
@@ -575,7 +623,7 @@ async def test_falsey_sync_validator_can_deny_and_cache_denial(server_factory):
     async with (
         server_factory() as server,
         httpx_ssrf_protection(
-            httpx.AsyncClient(trust_env=False),
+            api.AsyncClient(trust_env=False),
             check_globally_reachable=False,
             custom_validator=validator,
         ) as client,
@@ -592,7 +640,7 @@ async def test_falsey_sync_validator_can_deny_and_cache_denial(server_factory):
     assert second.value.request.url.path == '/denied'
 
 
-async def test_sync_validator_exception_identity_and_retry(server_factory):
+async def test_sync_validator_exception_identity_and_retry(api, server_factory):
     calls = []
     provider_error = ValueError('synchronous policy provider failed')
 
@@ -605,7 +653,7 @@ async def test_sync_validator_exception_identity_and_retry(server_factory):
     async with (
         server_factory() as server,
         httpx_ssrf_protection(
-            httpx.AsyncClient(trust_env=False),
+            api.AsyncClient(trust_env=False),
             check_globally_reachable=False,
             custom_validator=validate,
         ) as client,

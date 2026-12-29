@@ -1,6 +1,6 @@
 [project]
 name = "httpx-secure"
-description = "Connection-level SSRF protection for existing HTTPX async clients"
+description = "Connection-level SSRF protection for synchronous and asynchronous HTTPX and HTTPX2 clients"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "0BSD"
@@ -14,9 +14,11 @@ keywords = [
   "dns-cache",
   "http",
   "httpx",
+  "httpx2",
   "security",
   "ssrf",
   "ssrf-protection",
+  "sync",
   "trio",
   "web-security",
 ]
@@ -40,8 +42,12 @@ classifiers = [
   "Topic :: System :: Networking",
   "Typing :: Typed",
 ]
-dependencies = ["anyio>=4", "httpcore>=1.0.9", "httpx>=0.28.1"]
+dependencies = ["anyio>=4"]
 dynamic = ["version"]
+
+[project.optional-dependencies]
+httpx = ["httpcore>=1.0.9", "httpx>=0.28.1"]
+httpx2 = ["httpx2>=2.18.2"]
 
 [project.urls]
 Changelog = "https://github.com/Zaczero/pkgs/blob/main/CHANGELOG.md#httpx-secure"
@@ -50,13 +56,17 @@ Repository = "https://github.com/Zaczero/pkgs/tree/main/httpx-secure"
 
 [dependency-groups]
 dev = [
+  "httpcore>=1.0.9",
   "httpx[http2]>=0.28.1",
+  "httpx2[http2,ws]>=2.18.2",
   "pyperf>=2.9",
   "pytest>=9.1",
   "pytest-timeout>=2.4",
   "pytest-xdist[psutil]>=3.8",
   "trio",
   "trustme",
+  # Pyright checks the 3.11 API even on newer developer interpreters.
+  "typing-extensions>=4.12",
 ]
 
 [build-system]
@@ -70,7 +80,7 @@ exclude = ["/pytest.toml"]
 path = "httpx_secure/__init__.py"
 
 [tool.pyright]
-include = ["httpx_secure"]
+include = ["httpx_secure", "tests/typing"]
 pythonPlatform = "All"
 pythonVersion = "3.11"
 typeCheckingMode = "strict"

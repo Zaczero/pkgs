@@ -458,6 +458,14 @@
 
 ## httpx-secure
 
+### httpx-secure 3.0.0
+
+- **Upgrade:** If you relied on `httpx-secure` to install HTTPX, use `pip install 'httpx-secure[httpx]'`. The bare package no longer installs an HTTP client. For HTTPX2, use `httpx-secure[httpx2]`.
+- `httpx_ssrf_protection()` now accepts both `Client` and `AsyncClient` from HTTPX and HTTPX2. Use a synchronous validator with `Client`.
+- Pass a `bool` for `check_globally_reachable` and return `True` or `False` from validators. Wrong option types, including a non-integer `dns_cache_size`, now raise `TypeError`.
+- Catch `SSRFProtectionError` and check `exc.reason` instead of parsing messages. Denial messages omit the hostname and IP; `exc.hostname`, `exc.ip_addr` and `exc.port` retain the details. Denials raised during requests still match the client's `RequestError`; errors you construct yourself no longer do.
+- Validator results that arrive after the connect deadline are discarded rather than cached. Blocking calls can still delay the timeout.
+
 ### httpx-secure 2.0.5
 
 - You can install `httpx-secure` with HTTPX 0.29. The package no longer caps HTTPX, HTTPCore or AnyIO versions. Minimum versions and request handling are unchanged.
