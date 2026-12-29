@@ -4,9 +4,9 @@ import asyncio
 import copy
 import pickle
 import re
-import runpy
 import subprocess
 import sys
+from importlib.util import module_from_spec, spec_from_file_location
 from ipaddress import ip_address
 from pathlib import Path
 
@@ -52,21 +52,24 @@ asyncio.run(main())
     )
 
 
-def test_readme_examples(api, tmp_path, capsys, monkeypatch):
+def test_readme_examples(api, tmp_path, capsys):
     readme = (Path(__file__).parents[1] / 'README.md').read_text(encoding='utf-8')
     examples = re.findall(r'^```python\n(.*?)^```$', readme, re.MULTILINE | re.DOTALL)
     assert len(examples) == readme.count('```python')
-    # asyncio debug tracebacks need a module loader, which run_path omits.
-    monkeypatch.syspath_prepend(tmp_path)
     check_endpoint = None
     for index, source in enumerate(examples):
         if api is httpx2:
             source = source.replace('import httpx\n', 'import httpx2 as httpx\n')
-        module = f'readme_{api.__name__}_{index}'
-        (tmp_path / f'{module}.py').write_text(source, encoding='utf-8')
-        namespace = runpy.run_module(module)
-        if 'check_endpoint' in namespace:
-            check_endpoint = namespace['check_endpoint']
+        # Keep a loader for asyncio debug tracebacks without relying on a
+        # directory cache to notice files created in the same clock tick.
+        script = tmp_path / f'example_{index}.py'
+        script.write_text(source, encoding='utf-8')
+        spec = spec_from_file_location(script.stem, script)
+        assert spec is not None and spec.loader is not None
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        if hasattr(module, 'check_endpoint'):
+            check_endpoint = module.check_endpoint
     assert capsys.readouterr().out == 'Destination not allowed\n' * 2
 
     async def check():
