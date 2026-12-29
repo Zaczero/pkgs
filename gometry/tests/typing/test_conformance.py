@@ -77,6 +77,7 @@ NULLABLE_MULTILINES = gm.GeometryArray([MULTILINE, None])
 MULTIPOINTS = gm.GeometryArray([MULTIPOINT])
 NULLABLE_MULTIPOINTS = gm.GeometryArray([MULTIPOINT, None])
 POLYS = gm.GeometryArray([POLY])
+_Float64Array1D = np.ndarray[tuple[int], np.dtype[np.float64]]
 _Int64Array1D = np.ndarray[tuple[int], np.dtype[np.int64]]
 NULLABLE_POLYGONS = gm.GeometryArray([POLY, None])
 MULTIPOLYGONS = gm.GeometryArray([MULTIPOLYGON])
@@ -1306,13 +1307,12 @@ def _check_linework_group_types(
     routes: gm.GeometryArray[gm.LineString],
     nullable_routes: gm.GeometryArray[gm.LineString | None],
 ) -> None:
-    stations = gm.ListArray(np.array([0.25, 0.75, 0.5], dtype=np.float64), [0, 2, 3])
-    nullable_stations = gm.ListArray(
-        np.array([0.25], dtype=np.float64), [0, 1, 1], missing=[False, True]
-    )
-    assert_type(stations, gm.ListArray[npt.NDArray[np.float64]])
-    assert_type(nullable_stations, gm.ListArray[npt.NDArray[np.float64] | None])
-    assert_type(stations.values, npt.NDArray[np.float64])
+    distances: _Float64Array1D = np.array([0.25, 0.75, 0.5], dtype=np.float64)
+    stations = gm.ListArray(distances, [0, 2, 3])
+    nullable_stations = gm.ListArray(distances, [0, 3, 3], missing=[False, True])
+    assert_type(stations, gm.ListArray[_Float64Array1D])
+    assert_type(nullable_stations, gm.ListArray[_Float64Array1D | None])
+    assert_type(stations.values, _Float64Array1D)
     assert_type(routes.segments(), gm.ListArray[gm.GeometryArray[gm.LineString]])
     assert_type(
         nullable_routes.segments(), gm.ListArray[gm.GeometryArray[gm.LineString] | None]
@@ -1344,9 +1344,10 @@ def _check_groups_construction_types(
     numeric: npt.NDArray[np.int64] | npt.NDArray[np.float64],
     missing: list[bool] | None,
 ) -> None:
-    integers = gm.ListArray(np.array([2**53 + 1], dtype=np.int64), [0, 1])
-    assert_type(integers, gm.ListArray[npt.NDArray[np.int64]])
-    assert_type(integers.values, npt.NDArray[np.int64])
+    ids: _Int64Array1D = np.array([2**53 + 1], dtype=np.int64)
+    integers = gm.ListArray(ids, [0, 1])
+    assert_type(integers, gm.ListArray[_Int64Array1D])
+    assert_type(integers.values, _Int64Array1D)
     assert_type(
         gm.ListArray(geometries, [0, 0], missing=[True]),
         gm.ListArray[gm.GeometryArray[gm.Point | None] | None],
